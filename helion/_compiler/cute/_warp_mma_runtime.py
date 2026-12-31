@@ -20,18 +20,26 @@ from ._flash_row_mma_runtime import pack_bf16x2  # noqa: F401
 from ._flash_row_mma_runtime import pack_f16x2  # noqa: F401
 from .device.ptx import ASM_KW
 from .device.ptx import cp_async_4  # noqa: F401
+from .device.ptx import cp_async_4_pred  # noqa: F401
 from .device.ptx import cp_async_16  # noqa: F401
 from .device.ptx import cp_async_16_ca  # noqa: F401
+from .device.ptx import cp_async_16_l2  # noqa: F401
 from .device.ptx import floats
+from .device.ptx import l2_policy_evict_first  # noqa: F401
+from .device.ptx import l2_policy_evict_last  # noqa: F401
+from .device.ptx import ldg_bf16_as_f32_pred  # noqa: F401
+from .device.ptx import ldg_f16_as_f32_pred  # noqa: F401
 from .device.ptx import ldmatrix_x2  # noqa: F401
 from .device.ptx import ldmatrix_x2_trans  # noqa: F401
 from .device.ptx import ldmatrix_x4  # noqa: F401
 from .device.ptx import ldmatrix_x4_trans  # noqa: F401
 from .device.ptx import lds_bf16_as_f32  # noqa: F401
 from .device.ptx import lds_f16_as_f32  # noqa: F401
+from .device.ptx import lds_f32  # noqa: F401
 from .device.ptx import lds_s32  # noqa: F401
 from .device.ptx import lds_v2_b32  # noqa: F401
 from .device.ptx import lds_v4_b32  # noqa: F401
+from .device.ptx import lds_v4_f32  # noqa: F401
 from .device.ptx import mask_bool_zero_false_u4_b16  # noqa: F401
 from .device.ptx import mask_bool_zero_true_u4_b16  # noqa: F401
 from .device.ptx import mask_range_u4_b16  # noqa: F401
@@ -53,6 +61,7 @@ from .device.ptx import stg_v2_f32  # noqa: F401
 from .device.ptx import stg_v4_b32  # noqa: F401
 from .device.ptx import stg_v4_f32  # noqa: F401
 from .device.ptx import sts_v4_b32  # noqa: F401
+from .device.ptx import sts_v4_f32  # noqa: F401
 from .device.ptx import unpack_f16x2  # noqa: F401
 from .device.ptx import words
 

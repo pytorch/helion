@@ -162,8 +162,8 @@ def seeded_grad_x(
     whose B is the widened transposed w tile, with the half-typed ``acc +=
     2.0 * grad_out * s`` seeding the carry, a value derived at the root,
     outside any ring iteration.  The subject of the tf32 derived-chain tests
-    of the register-MMA DAGs (``TF32_SE_BLOCK`` in test_cute_mma_dag.py) and
-    on the GPU."""
+    of the register-MMA DAGs (``TF32_SE_BLOCK`` in
+    ``helion._testing.cute_mma_dag``) and on the GPU."""
     m, n = x.size()
     grad_x = torch.empty([m, n], dtype=torch.float32, device=x.device)
     for tile_m, tile_n in hl.tile([m, n]):

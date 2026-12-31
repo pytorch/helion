@@ -14,6 +14,7 @@ from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import TCGEN05_SWAP_AB_CONFIG_KEY
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import tcgen05_overlay_base
 from helion._testing.cute_row_reduction import mm_acc_stats
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
@@ -263,9 +264,7 @@ def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
                 s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is True for s in seeds[:4]
             )
             for seed in swap_seeds:
-                cfg = dict(bound.config_spec.default_config().config) | dict(
-                    seed.config
-                )
+                cfg = tcgen05_overlay_base(bound.config_spec) | dict(seed.config)
                 bound.config_spec.normalize(cfg, _fix_invalid=False)
 
         # M=64 16-bit wide-N shapes (N >= 8192, both N % 128 == 0 and partial
@@ -333,7 +332,7 @@ def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
         assert surface.dense_swap_ab_search_enabled(b56.config_spec.tcgen05)
         with pytest.raises(helion.exc.InvalidConfig, match="one-CTA"):
             b56.config_spec.normalize(
-                dict(b56.config_spec.default_config().config)
+                tcgen05_overlay_base(b56.config_spec)
                 | {
                     "block_sizes": [64, 128, 128],
                     "pid_type": "persistent_interleaved",
@@ -417,9 +416,7 @@ def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
             for seed in fp8_swap_seeds:
                 assert seed.config["block_sizes"][0] >= 16
                 assert seed.config["block_sizes"][2] == 128
-                cfg = dict(fp8_bound.config_spec.default_config().config) | dict(
-                    seed.config
-                )
+                cfg = tcgen05_overlay_base(fp8_bound.config_spec) | dict(seed.config)
                 fp8_bound.config_spec.normalize(cfg, _fix_invalid=False)
 
         # In-kernel .T on contiguous (N, K) FP8 weight is K-major logical B.
@@ -508,7 +505,7 @@ def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
             row_red_bound.config_spec.block_sizes.block_id_lookup(rr_m_id).min_size
             >= 64
         )
-        rr_bad = dict(row_red_bound.config_spec.default_config().config) | {
+        rr_bad = tcgen05_overlay_base(row_red_bound.config_spec) | {
             "block_sizes": [16, 128, 64],
             "pid_type": "persistent_interleaved",
             "tcgen05_persistence_model": "static_persistent",
@@ -523,7 +520,7 @@ def test_dense_swap_ab_normalization_refusals_and_fuzz() -> None:
     with gb300_target(), forbid_cuda_work():
         bound = _bind_plain(1, 192, 192)
         spec = bound.config_spec
-        base = dict(spec.default_config().config)
+        base = tcgen05_overlay_base(spec)
 
         # Non-swapped tcgen05 clamps bm < 64 back to 64 in both strict and
         # fix_invalid=True normalization so existing provided configs still work.
@@ -592,7 +589,7 @@ def test_dense_swap_ab_normalization_refusals_and_fuzz() -> None:
                 torch.empty((256, 256), dtype=torch.bfloat16).T,
             )
         )
-        flat_swap = dict(bound_no_fet.config_spec.default_config().config) | {
+        flat_swap = tcgen05_overlay_base(bound_no_fet.config_spec) | {
             "block_sizes": [8, 64, 64],
             "pid_type": "flat",
             "tcgen05_persistence_model": "non_persistent",
@@ -647,7 +644,7 @@ def test_dense_swap_ab_codegen_structure() -> None:
             for s in bound.config_spec.compiler_seed_configs
             if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
         )
-        cfg = dict(bound.config_spec.default_config().config) | dict(swap_seed.config)
+        cfg = tcgen05_overlay_base(bound.config_spec) | dict(swap_seed.config)
         bound.config_spec.normalize(cfg, _fix_invalid=False)
         code = bound.to_code(helion.Config(**cfg))
         assert "'kind': 'tcgen05_ab_tma'" in code
@@ -669,7 +666,7 @@ def test_dense_swap_ab_codegen_structure() -> None:
                 torch.empty((256, 256), dtype=torch.bfloat16),
             )
         )
-        cfg_c = dict(bound_c.config_spec.default_config().config) | {
+        cfg_c = tcgen05_overlay_base(bound_c.config_spec) | {
             "block_sizes": [16, 64, 128],
             "pid_type": "persistent_interleaved",
             "tcgen05_persistence_model": "static_persistent",
@@ -691,7 +688,7 @@ def test_dense_swap_ab_codegen_structure() -> None:
                 torch.empty((5, 256), dtype=torch.bfloat16),
             )
         )
-        cfg_res = dict(bound_res.config_spec.default_config().config) | {
+        cfg_res = tcgen05_overlay_base(bound_res.config_spec) | {
             "block_sizes": [8, 64, 128],
             "pid_type": "flat",
             "tcgen05_ab_stages": 4,
@@ -719,7 +716,7 @@ def test_dense_swap_ab_fp8_normalization_and_rowwise_codegen() -> None:
                 torch.empty((1, 14336), dtype=torch.float32),
             )
         )
-        cfg_m32 = dict(bound_m32.config_spec.default_config().config) | {
+        cfg_m32 = tcgen05_overlay_base(bound_m32.config_spec) | {
             "block_sizes": [32, 128, 128],
             "pid_type": "persistent_interleaved",
             "tcgen05_persistence_model": "static_persistent",
@@ -747,7 +744,7 @@ def test_dense_swap_ab_fp8_normalization_and_rowwise_codegen() -> None:
                 torch.empty((14336,), dtype=torch.bfloat16),
             )
         )
-        tw_cfg = dict(tw_bound.config_spec.default_config().config) | {
+        tw_cfg = tcgen05_overlay_base(tw_bound.config_spec) | {
             "block_sizes": [32, 128, 128],
             "pid_type": "persistent_interleaved",
             "tcgen05_persistence_model": "static_persistent",
@@ -771,7 +768,7 @@ def test_dense_swap_ab_fp8_normalization_and_rowwise_codegen() -> None:
             )
         )
         spec = bound.config_spec
-        base = dict(spec.default_config().config)
+        base = tcgen05_overlay_base(spec)
         valid_fp8 = dict(base) | {
             "block_sizes": [16, 128, 128],
             "pid_type": "persistent_interleaved",
@@ -799,7 +796,7 @@ def test_dense_swap_ab_fp8_normalization_and_rowwise_codegen() -> None:
                 torch.empty((4096,), dtype=torch.bfloat16),
             )
         )
-        bf16_mixed_cfg = dict(bf16_mixed_bound.config_spec.default_config().config) | {
+        bf16_mixed_cfg = tcgen05_overlay_base(bf16_mixed_bound.config_spec) | {
             "block_sizes": [16, 128, 64],
             "pid_type": "persistent_interleaved",
             "tcgen05_persistence_model": "static_persistent",
@@ -821,7 +818,7 @@ def test_dense_swap_ab_fp8_normalization_and_rowwise_codegen() -> None:
                 torch.empty((4096,), dtype=torch.bfloat16),
             )
         )
-        bf16_dot_cfg = dict(bf16_dot_bound.config_spec.default_config().config) | {
+        bf16_dot_cfg = tcgen05_overlay_base(bf16_dot_bound.config_spec) | {
             "block_sizes": [16, 128, 64],
             "pid_type": "persistent_interleaved",
             "tcgen05_persistence_model": "static_persistent",
@@ -939,7 +936,7 @@ def test_dense_swap_ab_caps_bm_when_m_fits_min_tile() -> None:
                 for s in bound.config_spec.compiler_seed_configs
                 if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
             )
-            valid = dict(bound.config_spec.default_config().config) | dict(seed.config)
+            valid = tcgen05_overlay_base(bound.config_spec) | dict(seed.config)
             bound.config_spec.normalize(valid, _fix_invalid=False)
             assert valid["block_sizes"][0] == 8
             bad = dict(valid) | {
@@ -967,9 +964,7 @@ def test_dense_swap_ab_caps_bm_when_m_fits_min_tile() -> None:
             for s in bound_m16.config_spec.compiler_seed_configs
             if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
         )
-        ok_m16 = dict(bound_m16.config_spec.default_config().config) | dict(
-            seed_m16.config
-        )
+        ok_m16 = tcgen05_overlay_base(bound_m16.config_spec) | dict(seed_m16.config)
         ok_m16["block_sizes"] = [16, ok_m16["block_sizes"][1], ok_m16["block_sizes"][2]]
         bound_m16.config_spec.normalize(ok_m16, _fix_invalid=False)
         assert ok_m16["block_sizes"][0] == 16
@@ -988,9 +983,7 @@ def test_dense_swap_ab_caps_bm_when_m_fits_min_tile() -> None:
             for s in bound_fp8.config_spec.compiler_seed_configs
             if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
         )
-        valid_fp8 = dict(bound_fp8.config_spec.default_config().config) | dict(
-            seed_fp8.config
-        )
+        valid_fp8 = tcgen05_overlay_base(bound_fp8.config_spec) | dict(seed_fp8.config)
         bound_fp8.config_spec.normalize(valid_fp8, _fix_invalid=False)
         bad_fp8 = dict(valid_fp8) | {
             "block_sizes": [
@@ -1055,7 +1048,7 @@ def test_simt_gemv_admission_codegen_and_roundtrip() -> None:
         b1 = _plain_mm._bind_isolated(
             (torch.empty((1, 4096), dtype=bf), torch.empty((6144, 4096), dtype=bf).T)
         )
-        bad_gv = dict(b1.config_spec.default_config().config) | {
+        bad_gv = tcgen05_overlay_base(b1.config_spec) | {
             "cute_matmul_family": "simt_gemv",
             "block_sizes": [1, 16, 128],
             "pid_type": "flat",
@@ -1093,9 +1086,7 @@ def test_simt_gemv_admission_codegen_and_roundtrip() -> None:
             == b_aux.config_spec.tcgen05.tcgen05_min_search_n
         )
         assert b_aux.config_spec.block_sizes.block_id_lookup(n_bid).min_size >= 8
-        aux_cfg = dict(b_aux.config_spec.default_config().config) | {
-            "block_sizes": [1, 2, 64]
-        }
+        aux_cfg = tcgen05_overlay_base(b_aux.config_spec) | {"block_sizes": [1, 2, 64]}
         b_aux.config_spec.normalize(aux_cfg, _fix_invalid=True)
         assert aux_cfg["block_sizes"][0] >= 8
         assert (

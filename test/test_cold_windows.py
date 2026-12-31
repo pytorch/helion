@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import gc
 import statistics
+from types import SimpleNamespace
+import weakref
 
 import pytest
 import torch
@@ -92,6 +95,38 @@ def test_a_regime_that_is_not_one_of_the_two_is_refused() -> None:
     assert cold_windows.REGIMES == ("standard", "swept")
     with pytest.raises(ValueError, match="regime 'warm': one of"):
         ColdWindows(3, "warm")
+
+
+@pytest.mark.parametrize("regime", cold_windows.REGIMES)
+def test_windows_give_their_flush_buffer_back_with_their_last_reference(
+    regime: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A window's release buffer lives as long as the flush buffer it stands
+    # beside (benchmarking._window_release_buffer). Windows that held
+    # themselves through their flush would keep both, 256 MB each on a
+    # device, until a collection.
+    runtime = pytest.importorskip("triton.runtime")
+    active = SimpleNamespace(
+        get_empty_cache_for_benchmark=lambda: torch.empty(64, dtype=torch.int32),
+        clear_cache=lambda buffer: None,
+    )
+    monkeypatch.setattr(runtime.driver, "_active", active)
+    monkeypatch.setattr(cold_windows, "_release_l2_pins", lambda buffer: None)
+    monkeypatch.setattr(
+        cold_windows, "_make_batched_cudagraph_replay", lambda fn, clear, calls: clear
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        windows = ColdWindows(3, regime)
+        flush = weakref.ref(windows._cache)
+        release = weakref.ref(cold_windows._window_release_buffer(windows._cache))
+        del windows
+        assert flush() is None and release() is None
+    finally:
+        if collecting:
+            gc.enable()
 
 
 @pytest.mark.cuda

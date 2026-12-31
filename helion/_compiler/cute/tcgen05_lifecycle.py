@@ -26,6 +26,12 @@ class Tcgen05LifecycleContext:
     acc_tmem_cols: str
     is_two_cta: bool
     use_tma: bool
+    # A staged in a ring of its own (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``):
+    # the second A/B-load warp, which issues A's stages, runs that ring's
+    # ``producer_tail``. Empty while one ring holds both operands.
+    split_a_warp: str = ""
+    split_a_pipeline: str = ""
+    split_a_producer_state: str = ""
     tmem_permit_released_early: bool = False
     # Plain single-CTA kernels (merged pipeline init, see
     # ``tcgen05_use_merged_pipeline_init`` in ``cute_mma``) use the short
@@ -166,6 +172,20 @@ class Tcgen05LifecycleContext:
                 if self.tmem_a_pipe
                 else ""
             )
+            if self.split_a_pipeline:
+                # Ahead of the first warp's tail: the late join reads that
+                # ring's producer state, which its ``producer_tail``
+                # advances inside the ``if`` (a value staged there cannot
+                # be read after it).
+                post_loop_lines.append(
+                    f"if {self.split_a_warp}:\n"
+                    + late_join
+                    + emit_producer_tail_tma_umma(
+                        self.split_a_pipeline,
+                        self.split_a_producer_state,
+                        indent="    ",
+                    )
+                )
             post_loop_lines.append(
                 f"if {self.tma_warp}:\n"
                 + late_join

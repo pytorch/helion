@@ -766,7 +766,7 @@ A server that keeps one captured graph per batch size therefore holds one
 workspace per graph (about 0.6 GB for fifty graphs at 40 columns), beside
 those of its eager streams.
 
-The launcher's exchange workspaces (the partial slabs and arrival counters of
+The launcher's exchange workspaces (the partial slabs and counters of
 the `cute_mma_dag` fixup split and of tcgen05 split-K, and the sync counters
 of merged barrier phases and the cached row statistics of a tcgen05 side
 K-reduction, zeroed once and kept per stream and capture on the kernel:

@@ -10809,7 +10809,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-overlapping-views-left-unordered
 
 - Area: CuTe backend, two accesses, one of them a store, through two names
-  of one storage: two views that the host code makes, a device pointer
+  of one storage: two views that the host code makes, two arguments that
+  share storage (`first` and `first[0, 0]`), a device pointer
   (`hl.stacktensor_like`), or one tensor whose rows overlap
   (`x.as_strided((3, 64), (32, 1))`). A load behind a store inside an `if`
   or `while`, and a store behind a load or another store anywhere.
@@ -10831,6 +10832,29 @@ inputs with two seeds, six element layouts and three loop layouts.
   CPU render at `block_sizes=[8]`, with and without `static_shapes`; not
   run on a GPU. Without the branch the walk places a barrier, but not where
   the two statements stand the other way round, nor between two stores.
+
+  A store behind a load, through two arguments:
+
+  ```python
+  for tile_m, tile_n in hl.tile([m, n]):
+      acc = hl.zeros([tile_m, tile_n], dtype=torch.float64)
+      for tile_k in hl.tile(k):
+          acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+      saved = scale[()]
+      first[tile_m, tile_n] = acc
+      out[tile_m, tile_n] = acc + saved
+  ```
+
+  called with a zero `first` and `scale = first[0, 0]`, with
+  `static_shapes=True`. The program adds 0. Each thread loads the scalar
+  ahead of its own store, and nothing orders the thread that stores
+  `first[0, 0]` behind the other threads' loads. On a GB300 at `main` `e073a804c`, fp64 `[1, 256] @ [256, 256]` at
+  `block_sizes=[1, 256, 64]` (one tile of 256 threads, a column each)
+  added the product's first element, 3.697, in the worst of 20 calls.
+  `[4, 64] @ [64, 256]` at `block_sizes=[4, 256, 64]` matched eager in 20
+  calls, which is no guarantee: its code has no more order. The fp16 call
+  takes the tcgen05 pipeline, which loads the scalar ahead of its stores,
+  and matched in 20 calls.
 - Since: on `main` when the entry was added.
 - Why deferred: a barrier hangs where threads take the branch differently,
   and a refusal takes kernels that are right, such as one that uses
@@ -10931,7 +10955,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-static-shapes-leave-overlapping-arguments-unordered
 
 - Area: CuTe barrier walk for tensor arguments that share storage, with
-  `static_shapes=True` or with FakeTensor arguments of an outer trace.
+  `static_shapes=True` or with FakeTensor arguments of an outer trace,
+  within a tile body and from one root loop to the next.
 - What is wrong: `mark_intra_loop_raw_barriers` relates accesses by
   `_storage_id`, and each argument gets its own fake storage unless the
   backend sets `orders_overlapping_inputs`, which CuTe does not. This
@@ -10979,6 +11004,33 @@ inputs with two seeds, six element layouts and three loop layouts.
 
   Both are right with real tensors without `static_shapes`. The outer
   trace case was rendered on CPU and not run on a device.
+
+  Two root loops are ordered no better than one tile body. A root loop
+  that stores through `scratch` ahead of a GEMM over `a`:
+
+  ```python
+  for tile_r, tile_c in hl.tile([m, k]):
+      scratch[tile_r, tile_c] = scratch[tile_r, tile_c] * 0
+  for tile_m, tile_n in hl.tile([m, n]):
+      acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+      for tile_k in hl.tile(k):
+          acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+      out[tile_m, tile_n] = acc.to(out.dtype)
+  ```
+
+  called as `gemm(a, a, b)` with bf16 `a` of [777, 555] and `b` of
+  [555, 520] at the default config (the operand is read in place:
+  `stage_aligned_operands` copies no operand beside an argument that may
+  share its storage). The program returns zeros. On a GB300 the kernel
+  returned max |out| 16.0 to 23.6 in each of 7 calls, the 23.6 on
+  `main` at `aef806fc4`, and 22.1 and (on `main`) 19.5 with
+  `a.view_as(a)` as `scratch`: the two loops share a launch, and no
+  barrier stands
+  between the first loop's stores and the GEMM's loads through the other
+  name. It returned zeros in each of 5 calls without `static_shapes`.
+  With the first loop storing through `a` itself the default config is
+  refused under `static_shapes` (no `pid_type` is left: the barrier
+  between the loops needs a persistent kernel).
 - Since: on `main` when the entry was added (reproduced at `2058e0628`,
   with the same counts).
 - Why deferred: setting `orders_overlapping_inputs` for CuTe changes the
@@ -11367,9 +11419,13 @@ inputs with two seeds, six element layouts and three loop layouts.
 - What is wrong: the launch is an ordinary one, and its forward progress
   rests on an order of dispatch that CUDA does not document. The CTAs of
   a row tile (its N tiles; under the pair split each with its cluster
-  peer) add an arrival to the row tile's counter in the launcher's
-  workspace and spin until all of them have arrived
-  (`emit_fixup_exchange`, `spin_until_reached_acquire_gpu_u32`). A
+  peer) store their partials of an exchange round in the launcher's
+  workspace, as records that carry the launch's tag, and every thread
+  reads the records of its row again until each of them carries that
+  tag (`emit_fixup_exchange`, `ld_relaxed_gpu_b64`): a CTA spins until
+  every CTA of its row tile has stored. (On `main` the CTAs added an
+  arrival to a counter of the row tile and thread 0 spun until all had
+  arrived; the wait is for the same peers.) A
   spinning CTA keeps its SM. Where CUDA starts a launch's CTAs in the
   order of their block index, at most one row tile is partly resident at
   any time and its CTAs are fewer than the SMs, so another CTA always
@@ -11379,10 +11435,17 @@ inputs with two seeds, six element layouts and three loop layouts.
   host can (`cooperative_residency.require_waiting_grid_residency`: a
   regular stream of the current context with the device's full SM
   allocation, and one SM per CTA that waits for another); that is
-  necessary and not sufficient. No launch has been seen to hang: the
-  grids' GPU tests and benchmarks ran on a GB300 at 4, 8 and 16 N
-  tiles. Those runs show no more about the order of dispatch than that,
-  and no reproducer is known.
+  necessary and not sufficient. Nor does the check see other launches:
+  fixup grids on several streams at once, each with a partly resident
+  row tile, can together hold every SM with CTAs whose peers no SM is
+  left for, under any order of dispatch. No launch has been seen to
+  hang: the grids' GPU tests and benchmarks ran on a GB300 at 4, 8 and
+  16 N tiles, and fixup grids of a GEMM that centers its rows, launched
+  from several streams at once (24 and 48 streams with one grid of 8192
+  CTAs each at a time, 60 rounds; 16 and 48 streams with grids of 1024
+  CTAs, 200 rounds), all returned on its 152 SMs. Those runs show no
+  more about the order of dispatch than that, and no reproducer is
+  known.
 - Since: the fixup grid was on `main` when the entry was added, without
   the launcher's check: there a launch on a green-context stream, or on
   a device with fewer SMs than the CTAs that wait for each other, could
@@ -11391,11 +11454,17 @@ inputs with two seeds, six element layouts and three loop layouts.
   work by arrival (a CTA takes a ticket and runs that ticket's tile)
   instead of by block index: a ticket base per launch in the workspace,
   adjacent tickets for the two CTAs of a pair, and every coordinate of
-  the grid's emitter read from the ticket. That is a redesign of the
+  the grid's emitter read from the ticket. (The ticket a CTA draws today,
+  `emit_fixup_ticket`, names the launch its records belong to and no
+  tile.) That is a redesign of the
   grid, it changes the code and the timing of every kernel on it, and it
   can be judged only by runs on a device. A cooperative launch sized to
   the grid would refuse the grids of more CTAs than are resident at
-  once, which run today.
+  once, which run today. Launches that hold each other's SMs are beyond
+  the tickets as well: they take that cooperative launch, or an exchange
+  in which a resident CTA gives up its place before its peers arrive
+  (the accumulator lives in the CTA's tensor memory until the row sums
+  are known), which is another design of the split.
 - Pinned by: `test_cute_mma_dag_tcgen05.py::test_an_exchange_grid_is_refused_where_its_ctas_cannot_be_resident`
   (the launcher's check).
 
@@ -11770,6 +11839,82 @@ inputs with two seeds, six element layouts and three loop layouts.
   commit that added this entry does not touch. And a program that updates a saved
   tensor by a kernel on purpose, such as a cache, would raise.
 - Pinned by: none.
+## static-layout-outlives-an-in-place-change-under-another-name
+
+- Area: every backend with `static_shapes=True`. The bound kernel's key
+  holds each tensor argument's sizes and strides, and the device code is
+  written with them: the Triton backend's loads, and in the CuTe backend
+  what reads an operand in place by the layout of its binding (the
+  `cp.async` producer of an M-contiguous A). The register-MMA family
+  addresses its operands by the bound strides too and is not in the
+  area: its launch refuses a tensor of other sizes or strides
+  (`launcher._validate_held_layouts`).
+- What is wrong: host code that replaces an argument's storage, strides
+  or shape in place ahead of the loops, through another argument that is
+  the same tensor, leaves the device code with the layout that was
+  bound. The trace gives each parameter a tensor of its own, so
+  `scratch.set_(fresh)` changes nothing about `a` there.
+
+  ```python
+  def gemm(a, scratch, b, fresh):
+      m = a.size(0)
+      k, n = b.size()
+      scratch.set_(fresh)
+      out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+      for tile_m, tile_n in hl.tile([m, n]):
+          acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+          for tile_k in hl.tile(k):
+              acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+          out[tile_m, tile_n] = acc.to(out.dtype)
+      return out
+  ```
+
+  called as `gemm(a, a, b, fresh)` with bf16 tensors on a GB300, against
+  the same function under `helion.RefMode.EAGER`:
+  1. The Triton backend, `a` every other column of a [777, 1110] buffer
+     (strides (1110, 2)), `b` of [555, 520] and a contiguous `fresh` of
+     [777, 555]: the kernel differs by another value each run (661,
+     2.0e4, 2.9e4). Its load is
+     `tl.load(a + (indices_0[:, None] * 1110 + indices_2[None, :] * 2), ...)`,
+     which reads past the end of the new storage. With `a` of
+     [777, 555], `b` of [16, 520] and `fresh` of [777, 16]: NaN.
+  2. The CuTe backend with `cute_stage_unaligned_operands=False`, an
+     M-contiguous `a` (`randn(512, 1018).T`) replaced by its contiguous
+     copy, `b` of [512, 640]: the `cp.async` producer copies by the bound
+     strides, and the kernel differs by 164 (so does the Triton backend).
+
+  Where the new tensor has the bound layout over the elements the kernel
+  reads (the tensor whose first rows the operand was, a tensor of the
+  same shape and strides) the results are eager's within the tolerance
+  of the accumulation order (0.25 and 0.5 on these operands), and with
+  `static_shapes=False` the Triton cases are. An operand that the CuTe
+  backend re-lays out on the host (`stage_aligned_operands`) is read from
+  a copy that the host function takes first, of the tensor as it was
+  passed; the pass leaves an operand in place where host code may write
+  it through another argument, so the operand of the call above is read
+  in place at the default setting too (no staging statement in a CPU
+  bind of it; not run on a device with the pass on).
+- Since: on `main` when the entry was added. At `4f3c195e0` the two
+  cases return the same.
+- Why deferred: the specialization is what `static_shapes` is for, and
+  every load of every static-shape kernel is written with it. A fix
+  either compares each tensor argument's layout with the bound one where
+  the kernel launches, on every call of every static-shape kernel (code
+  and timing of programs that work today, in both backends), or follows
+  in the trace which names are one tensor. The second was tried for the
+  case above (a host call traced on one input's tensor refreshes the
+  other inputs whose source is the same object, and a global that is
+  it): the Triton cases then equalled eager, and its review found what
+  it did not model: the other names' storage provenance and the
+  disjointness proofs read from it, the hints of the symbols the
+  refreshed tensors get, a mutation through a conditional selection of
+  two tensors, a global reached through another module, and bindings
+  made by an outer trace. That is a model of one tensor under several
+  names in the compile environment, which every backend's storage and
+  layout proofs read: a redesign of how inputs are traced, with its own
+  review and lanes.
+- Pinned by: none.
+
 ## callable-record-closure-not-keyed
 
 - Area: the dispatch keys of a callable record argument
@@ -11883,6 +12028,59 @@ inputs with two seeds, six element layouts and three loop layouts.
   #5698. The fix is the order in which a bind narrows and restores its
   pid types together with those repairs, for every tcgen05 GEMM under
   the setting, judged with the setting on a device.
+- Pinned by: none.
+
+## cute-bare-product-in-a-fixed-k-loop-reduces-the-whole-k
+
+- Area: the CuTe backend's MMA lowerings of a product without an
+  accumulator (`hl.dot(a[tm, tk], b[tk, tn])` with nothing added to it)
+  in a K loop whose block size the program holds below K
+  (`hl.register_block_size(64, 64)`): the tcgen05 pipeline, and the
+  register-MMA family (`cute_matmul_family="warp_mma"`) on every tile it
+  runs, a partial last M tile among them.
+- What is wrong: the program overwrites the product in every trip of the
+  loop, so its result is the product of the last K block, and the MMA
+  lowerings return the product over the whole K.
+  `cute_mma._mma_accumulates_its_loop_carry` takes a product without an
+  accumulator for a reduction of the whole K extent. That is the program
+  where the config sizes the K tile (eager PyTorch runs such a loop as
+  one tile), and not where the program sizes it. With
+
+  ```python
+  bk = hl.register_block_size(64, 64)
+  out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+  for tm, tn in hl.tile([m, n]):
+      part = hl.zeros([tm, tn], dtype=torch.float32)
+      for tk in hl.tile(k, block_size=bk):
+          part = hl.dot(a[tm, tk], b[tk, tn], out_dtype=torch.float32)
+      out[tm, tn] = part
+  ```
+
+  on all-ones bf16 `[16, 256] @ [256, 128]` the program returns 64: four
+  trips of 64 under `helion.RefMode.EAGER` (run on the CPU with fp32
+  operands and `torch.matmul` as the product, since the eager `hl.dot`
+  has no CPU kernel for `out_dtype`). The code generated for the kernel's
+  default config (`block_sizes=[64, 64, 64]`, the tcgen05 pipeline) adds
+  the `cute.gemm` of every k-block of `range(0, 256, 64)` into one
+  accumulator fragment, which it commits behind the loop, and the
+  register-MMA family's body (`block_sizes=[64, 16, 32]`, two warps) runs
+  the `mma.sync` steps of all four chunks into one set of accumulators:
+  256 each. That is read from the code generated on the CPU for a modelled
+  148-SM device; the kernels were not run on a device. The default config
+  is the pipeline's at 64, 65 and 1 rows as well.
+- Since: on `main` when the entry was added (the generated code is that
+  of `57fd9c067`).
+- Why deferred: the matcher's rule is every MMA lowering's, and what
+  replaces it is first a statement about the language. With a range
+  (`hl.register_block_size(32, 64)`) the program's result is another one
+  for every block size a config picks, so a fix has to say what such a
+  program means (eager's largest block, or no program at all) before it
+  can say which kernels keep an MMA lowering. And it changes results that
+  callers read today: a kernel written with a bare product over a K block
+  it registers returns the whole GEMM on the tcgen05 pipeline, the one
+  every dense GEMM takes, and would return the last block's product (or be
+  refused) afterwards. Judging that takes the programs that use the form
+  and runs of both lowerings on a device.
 - Pinned by: none.
 
 ## fp32-quotient-within-2-ulp-or-contracted

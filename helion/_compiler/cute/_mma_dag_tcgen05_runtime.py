@@ -17,12 +17,14 @@ import cutlass.experimental.primitives as prims
 
 from ._flash_row_mma_runtime import pack_bf16x2  # noqa: F401
 from ._flash_row_mma_runtime import pack_f16x2  # noqa: F401
-from .device.ptx import atom_add_release_gpu_u32
+from .device.ptx import atom_add_relaxed_gpu_u32
+from .device.ptx import clock_u32
 from .device.ptx import fence_acq_rel_gpu
 from .device.ptx import ld_acquire_gpu_u32
-from .device.ptx import ldcg_f32
+from .device.ptx import ld_relaxed_gpu_b64
 from .device.ptx import lds_v4_f32  # noqa: F401
 from .device.ptx import lds_volatile_s32
+from .device.ptx import st_relaxed_gpu_b64
 from .device.ptx import sts_v4_f32
 from .device.sync import ASM_KW
 from .device.sync import mbar_wait
@@ -31,12 +33,13 @@ from .device.sync import mbar_wait_sleep
 from .device.sync import st_async_remote_f32
 
 __all__ = [
-    "atom_add_release_gpu_u32",
+    "atom_add_relaxed_gpu_u32",
+    "clock_u32",
     "cta2_mbar",
     "cuda",
     "fence_acq_rel_gpu",
     "ld_acquire_gpu_u32",
-    "ldcg_f32",
+    "ld_relaxed_gpu_b64",
     "make_tensor_map",
     "mbar_wait",
     "mbar_wait_cluster",
@@ -44,9 +47,10 @@ __all__ = [
     "pack_relu_bf16x2",
     "pack_relu_f16x2",
     "prims",
+    "spin_cycles_u32",
     "spin_until_progress",
-    "spin_until_reached_acquire_gpu_u32",
     "st_async_remote_f32",
+    "st_relaxed_gpu_b64",
     "sts_v4_f32",
     "tma_swizzle",
 ]
@@ -173,13 +177,13 @@ def spin_until_progress(smem_address, count) -> object:
     return progress
 
 
-# -- the fixup split's global exchange (``emit_fixup_allreduce``) ---------------
+# -- the fixup split's global exchange (``emit_fixup_exchange``) ----------------
 
 
 @cute.jit
-def spin_until_reached_acquire_gpu_u32(gmem_address, target) -> None:
-    """Spin until the u32 counter at ``gmem_address`` reached ``target`` in
-    modular arithmetic: the counter only grows and wraps, so "reached" is
-    ``counter - target`` (mod 2^32) below 2^31."""
-    while (ld_acquire_gpu_u32(gmem_address) - target) >= cutlass.Uint32(2147483648):
+def spin_cycles_u32(cycles) -> None:
+    """Spin for ``cycles`` of the SM's cycle counter (``%clock``).  The
+    difference is modular, so the counter's wrap is harmless."""
+    start = cutlass.Uint32(clock_u32())
+    while cutlass.Uint32(clock_u32()) - start < cycles:
         pass

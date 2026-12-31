@@ -30,7 +30,14 @@ from ..cute_warp_mma_gemm import MATMUL_FAMILIES
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_TCGEN05
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
+from ..cute_warp_mma_gemm import WARP_MMA_AUX_LOAD_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_AUX_LOADS
+from ..cute_warp_mma_gemm import WARP_MMA_DEFAULT_STAGES
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_K_SPLIT_CHOICES
+from ..cute_warp_mma_gemm import WARP_MMA_K_SPLIT_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_STAGE_CHOICES
+from ..cute_warp_mma_gemm import WARP_MMA_STAGES_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARP_CHOICES
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
 from ..dense_aligned_n import ALL_ALIGNED_N_CHOICES
@@ -71,6 +78,8 @@ from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_PID_TYPES
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_CHOICES
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_CHOICES
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY
@@ -89,6 +98,9 @@ from ..tcgen05.tmem_a_xform import tmem_a_prologue_eligible
 from ..tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CHOICES
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AB_RING_SHIFT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AB_RING_SHIFT_SEARCH_CHOICES
+from ..tcgen05_constants import TCGEN05_AB_RING_SHIFTS
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
@@ -158,6 +170,11 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
+from ..tcgen05_constants import TCGEN05_L2_POLICIES
+from ..tcgen05_constants import TCGEN05_L2_POLICY_B_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_CONFIG_KEYS
+from ..tcgen05_constants import TCGEN05_L2_POLICY_NONE
+from ..tcgen05_constants import TCGEN05_L2_POLICY_SEARCH_CHOICES
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
@@ -749,6 +766,7 @@ def allow_cluster_m2_search(
     one_wave_only: bool = False,
     edge_pair128_only: bool = False,
     whole_k: bool = False,
+    k_tail: bool = False,
 ) -> None:
     if (
         state.has_col_reduction_sink
@@ -759,6 +777,7 @@ def allow_cluster_m2_search(
     assert max_k_tiles > 0, "cluster_m=2 max K tiles must be positive"
     assert allow_one_wave_tiles or not one_wave_only
     assert allow_edge_k_tail_family or not edge_pair128_only
+    assert not (k_tail and (whole_k or allow_edge_k_tail_family))
     state.cluster_m2_search_constraints = Tcgen05ClusterM2SearchConstraints(
         static_k=static_k,
         max_k_tiles=max_k_tiles,
@@ -769,6 +788,7 @@ def allow_cluster_m2_search(
         one_wave_only=one_wave_only,
         edge_pair128_only=edge_pair128_only,
         whole_k=whole_k,
+        k_tail=k_tail,
     )
     restrict_cluster_m_search(state, (1, 2))
 
@@ -984,6 +1004,131 @@ def fallback_cluster_searched(state: CuteTcgen05Config) -> bool:
     )
 
 
+def batched_tma_hints(state: CuteTcgen05Config) -> bool:
+    """Whether a ``load_eviction_policies`` hint can reach the TMA copies of
+    a GEMM of this kernel (``cute_mma._tma_cache_keywords``): a batched GEMM
+    that is not grouped, the kernel's own or one of its launches
+    (``materialized_matmul_has_leading_passthrough``), whose operands both
+    carry the batch dim. A batch with one shared matrix takes no hint. The
+    rule counts loads by rank: two loads of rank 3 or more stand for the
+    two operands, so a third tensor of that rank beside a shared matrix
+    counts as well. The facts tag a GEMM's operand loads
+    (``MemoryOpFact.matmul_operand``, which
+    ``search_surface._batched_tma_slots`` reads); this rule was checked
+    over the test kernels without the tag and is left that wide, and which
+    copies a config's lowering issues is not the facts' to say. One copy
+    takes one ``cache_policy``: a config of such a kernel names an operand
+    policy or a hint, not both (``repair._normalize_operand_l2_policy``;
+    the lowering refuses the pair by the copies' own condition, behind
+    ``cute_mma._tma_cache_keywords``)."""
+    return (
+        (state.matmul_has_leading_passthrough and not state.matmul_rhs_is_grouped)
+        or any(state.materialized_matmul_has_leading_passthrough)
+    ) and sum(
+        op.ndim >= 3 and op.eviction_index is not None
+        for op in state.config_spec.memory_op_facts
+    ) >= 2
+
+
+def operand_l2_policy_admitted(state: CuteTcgen05Config) -> bool:
+    """Whether a config of this kernel may name an L2 cache policy for an
+    operand's TMA loads (``TCGEN05_L2_POLICY_A_CONFIG_KEY``): a dense GEMM,
+    whose AB pipeline issues the copies that carry it. The grouped
+    schedules reuse one descriptor per group and take their hint from
+    ``load_eviction_policies`` (``cute_mma._tma_cache_keywords``; a
+    batch's copies take either, ``batched_tma_hints``); a
+    kernel with an operand prologue, a TMEM-A ring or a side K-reduction
+    (``prologue_active``) issues its raw stages through copies of its own
+    (``cute_mma._tma_copy_prologue_src``; the TMEM-A ring's take
+    ``tmem_a_evict_first``) and has not been run with a policy. One copy
+    takes one ``cache_policy``."""
+    return (
+        state.search_enabled
+        and state.grouped_worklist_smem_facts is None
+        and not state.prologue_active
+    )
+
+
+def operand_l2_policy_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether the two policies are coordinates of the search: where they
+    are admitted, the tcgen05 family runs the GEMM (a search of the
+    register-MMA family alone for a cast operand has no such coordinates:
+    ``repair._pin_warp_mma_inert_knobs``) and both operands pass the
+    TensorMap proof, so that some config loads them through TMA. A GEMM of
+    one row that the register-MMA family is offered
+    (``single_row_gemm``) has operands read as loaded: the family's hinted
+    packets carry B's policy as they do beside the tcgen05 family on any
+    other GEMM (bf16 1x4096x4096 on GB300, the family's two-warp 16x32 tile
+    on a 12-chunk ring: 9.4 us without a policy, 8.8 to 9.1 with
+    ``evict_first`` on B), and not A's (``operand_l2_policy_search_keys``).
+    ``flat_fields`` takes them out again where the seeds name a grouped
+    mode, and ``search_surface.cute_flat_fields`` where the search draws
+    the hints of a batch's TMA copies (``batched_tma_hints``) and not the
+    register-MMA family."""
+    return (
+        operand_l2_policy_admitted(state)
+        and state.tcgen05_family_admitted
+        and state.matmul_inputs_tma_provable
+    )
+
+
+def operand_l2_policy_search_keys(state: CuteTcgen05Config) -> tuple[str, ...]:
+    """The operand policies that are coordinates of the search: both where
+    ``operand_l2_policy_search_enabled``, and B's alone for a GEMM of one
+    row that the register-MMA family is offered (``single_row_gemm``). The
+    family's A packets of its one row inside M are predicated per lane,
+    and the launcher's SASS check refuses every hinted ``cp.async`` of
+    that form (``cute_mma_dag.MMA_DAG_HINTED_CP_ASYNC_CHECK``: it keeps a
+    uniform register in its shared address), so a policy on A there is a
+    kernel that does not launch: every one of the 82 configs with one in
+    two cold searches of bf16 1x4096x4096 on GB300. A config of the family
+    that names it runs A's packets plain
+    (``repair._pin_warp_mma_inert_knobs``). The tcgen05 family's
+    zero-filled tile of the same search (``tcgen05_shape_rejected``) reads
+    its one row of A once and streams B, the operand the policy is for; A's
+    policy has not been run on that tile and is no coordinate there
+    either. Where the search also draws the swapped tcgen05 tile
+    (``dense_swap_ab_search_enabled``) both are coordinates: a swapped
+    kernel's A is the GEMM's B, the operand it streams, and its B is the one
+    row that every tile reads again. A's policy is then the swapped
+    config's alone (``repair._fix_single_row_policy_a_search_config``)."""
+    if not operand_l2_policy_search_enabled(state):
+        return ()
+    if state.single_row_gemm and not dense_swap_ab_search_enabled(state):
+        return (TCGEN05_L2_POLICY_B_CONFIG_KEY,)
+    return TCGEN05_L2_POLICY_CONFIG_KEYS
+
+
+def persistent_grid_rounds_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether ``tcgen05_persistent_grid_rounds`` is a coordinate of the
+    search (``TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY``): on the dense
+    GEMMs whose operands the tcgen05 family loads through TMA
+    (``operand_l2_policy_search_enabled``, which leaves out a kernel with
+    an operand prologue, a TMEM-A ring or a side K-reduction: such a launch
+    keeps the cap grid, ``repair._persistent_grid_rounds_live``), whose
+    static-persistent launches walk their tiles in rounds. A sample whose
+    launch takes one round, or keeps the cap grid whatever the knob, keeps
+    the default (``repair._fix_persistent_grid_rounds_search_config``)."""
+    return operand_l2_policy_search_enabled(state)
+
+
+def ab_ring_shift_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether ``tcgen05_ab_ring_shift`` is a coordinate of the search
+    (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``): where the tcgen05 family runs a
+    dense GEMM and the search samples the two-warp producer that a ring per
+    operand runs on (``shared_ring_producer_search_enabled``). A grouped
+    schedule's configs never take the shift, and neither do the kernels
+    whose stages hold more than one copy of an operand or walk more than
+    one K range (``repair.ab_ring_shift_admitted``,
+    ``repair.ab_ring_shift_split``)."""
+    return (
+        state.tcgen05_family_admitted
+        and state.grouped_worklist_smem_facts is None
+        and shared_ring_producer_search_enabled(state)
+        and repair.ab_ring_shift_admitted(state)
+    )
+
+
 def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     """The ``tcgen05_split_k`` values the GEMM can take: splits no deeper than
     the K loop of the smallest K tile the search admits, for a static-shape
@@ -1173,7 +1318,9 @@ def prepare_normalization(
         repair._normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
     repair._normalize_warp_mma_family(state, config, fix_invalid=fix_invalid)
     repair._normalize_batch_raster(state, config, fix_invalid=fix_invalid)
+    repair._normalize_operand_l2_policy(state, config, fix_invalid=fix_invalid)
     repair._normalize_persistent_grid_cap(state, config, fix_invalid=fix_invalid)
+    repair._normalize_persistent_grid_rounds(state, config, fix_invalid=fix_invalid)
     # An explicit physical schedule owns its projection.  Validate the
     # requested carrier before generic block normalization can repair it.
     repair._normalize_grouped_row_union(
@@ -1599,7 +1746,10 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     batched shapes, whose pair tiles the CLC candidates
     (``repair._is_validated_clc_persistence_search_candidate``) do not run,
     keep their static search, and a grouped GEMM's passthrough is its group
-    loop, scheduled by its own families.
+    loop, scheduled by its own families. So do the pairs of a batch over a
+    K that ends in a partial k-block (``constraints.k_tail``): the pair
+    whose producer zero-fills that k-block was run on the static schedules
+    alone, and the batched CLC pairs on whole k-blocks alone.
     """
     constraints = state.cluster_m2_search_constraints
     rank2_aux_clc = (
@@ -1620,6 +1770,7 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
         )
         and constraints is not None
         and not constraints.one_wave_only
+        and not constraints.k_tail
     )
 
 
@@ -1800,6 +1951,7 @@ def narrow_autotune_to_validated_configs(
     cluster_m2_one_wave_only: bool = False,
     cluster_m2_edge_pair128_only: bool = False,
     cluster_m2_whole_k: bool = False,
+    cluster_m2_k_tail: bool = False,
     ab_stages_three_dtype_bytes: int | None = None,
     ab_stages_three_device: torch.device | None = None,
     ab_stages_three_output_dtype_bytes: int | None = None,
@@ -1857,6 +2009,7 @@ def narrow_autotune_to_validated_configs(
             one_wave_only=cluster_m2_one_wave_only,
             edge_pair128_only=cluster_m2_edge_pair128_only,
             whole_k=cluster_m2_whole_k,
+            k_tail=cluster_m2_k_tail,
         )
     else:
         restrict_cluster_m_search(state, (1,))
@@ -2257,6 +2410,32 @@ def optional_fragments(
         fragments[TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY] = EnumFragment(
             TCGEN05_PERSISTENT_GRID_CAP_CHOICES
         )
+    if not for_search or persistent_grid_rounds_search_enabled(state):
+        # How many of its cap's clusters a static-persistent launch of
+        # several rounds takes (see
+        # ``TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY``).
+        fragments[TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY] = EnumFragment(
+            TCGEN05_PERSISTENT_GRID_ROUNDS_CHOICES
+        )
+    # The L2 cache policy of each operand's TMA loads (see
+    # ``TCGEN05_L2_POLICY_A_CONFIG_KEY``). The search draws no
+    # ``evict_last``: its lines survive the timers' L2 flush.
+    for key in (
+        operand_l2_policy_search_keys(state)
+        if for_search
+        else TCGEN05_L2_POLICY_CONFIG_KEYS
+    ):
+        fragments[key] = EnumFragment(
+            TCGEN05_L2_POLICIES,
+            search_choices=TCGEN05_L2_POLICY_SEARCH_CHOICES,
+        )
+    if not for_search or ab_ring_shift_search_enabled(state):
+        # Stages moved between the operands' rings (see
+        # ``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``).
+        fragments[TCGEN05_AB_RING_SHIFT_CONFIG_KEY] = EnumFragment(
+            TCGEN05_AB_RING_SHIFTS,
+            search_choices=TCGEN05_AB_RING_SHIFT_SEARCH_CHOICES,
+        )
     if not for_search or (2 in cluster_n_choices and fallback_cluster_searched(state)):
         # The 4-CTA pair cluster launched with its pair as the fallback,
         # filling the SMs its clusters leave over (see
@@ -2458,6 +2637,25 @@ def optional_fragments(
         fragments[WARP_MMA_FAMILY_KEY] = EnumFragment(families)
         if not for_search or state.warp_mma_admitted:
             fragments[WARP_MMA_WARPS_KEY] = EnumFragment(WARP_MMA_WARP_CHOICES)
+            # (a cast operand is staged over the whole K: where the family
+            # runs it the ring is no coordinate of the search)
+            fragments[WARP_MMA_STAGES_KEY] = EnumFragment(
+                WARP_MMA_STAGE_CHOICES
+                if not for_search or not facts._warp_mma_whole_k(state)
+                else (WARP_MMA_DEFAULT_STAGES,)
+            )
+            if not for_search or state.aux_kernel_detected:
+                # How the family loads epilogue aux operands: a coordinate
+                # of the search only where the kernel has one.
+                fragments[WARP_MMA_AUX_LOAD_KEY] = EnumFragment(WARP_MMA_AUX_LOADS)
+            if not for_search or not facts._warp_mma_whole_m_at_bind(state):
+                # The warps that share each atom's K steps: a coordinate of
+                # the search where the body runs them (a cast operand and
+                # the grouped row union keep one warp an atom). Decided by
+                # what the binding knew when it was made: a cache that
+                # takes it afterwards leaves the field where the searches
+                # that exist laid it out (``facts._warp_mma_whole_m``).
+                fragments[WARP_MMA_K_SPLIT_KEY] = EnumFragment(WARP_MMA_K_SPLIT_CHOICES)
     region_launches = bool(state.materialized_matmul_block_ids) and two_cta_regions
     if region_launches:
         fragments["tcgen05_region_ab_stages"] = ListOf(
@@ -3121,6 +3319,12 @@ def repair_search_proposal(
     the shift or its overrides name it. Where the options are coordinates
     (the gate lifted) a reply may name them as a draw may.
 
+    The operand L2 policies (``TCGEN05_L2_POLICY_CONFIG_KEYS``) are held to
+    the values a draw can take in the same way: a policy on a kernel whose
+    search has no such coordinate, and ``evict_last`` on any kernel, go
+    back to ``none`` and the key is named among the returned options,
+    unless the overrides name it.
+
     An option the overrides name is the user's, for every candidate of the
     search: the overrides are layered over each decoded candidate, and over
     a proposal after this hook (``ConfigGeneration.layer_overrides``). Its
@@ -3135,7 +3339,22 @@ def repair_search_proposal(
     )
     for key in returned:
         del config[key]
-    return returned
+    # An operand policy goes back to the plain loads where this kernel's
+    # search has no such coordinate (operands without the TensorMap proof,
+    # a grouped mode among the seeds, the register-MMA family alone), and
+    # ``evict_last`` everywhere: a legal value that no search draws
+    # (``TCGEN05_L2_POLICY_A_CONFIG_KEY``: its lines survive the timers'
+    # L2 flush).
+    unsearched = tuple(
+        key
+        for key in TCGEN05_L2_POLICY_CONFIG_KEYS
+        if key not in overrides
+        and config.get(key, TCGEN05_L2_POLICY_NONE) != TCGEN05_L2_POLICY_NONE
+        and (key not in fields or config[key] not in TCGEN05_L2_POLICY_SEARCH_CHOICES)
+    )
+    for key in unsearched:
+        config[key] = TCGEN05_L2_POLICY_NONE
+    return returned + unsearched
 
 
 def grouped_mn_search_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
@@ -3234,6 +3453,13 @@ def flat_fields(
             )
         )
     if modes:
+        # A grouped mode takes no operand policy
+        # (``repair._normalize_operand_l2_policy``).
+        for key in TCGEN05_L2_POLICY_CONFIG_KEYS:
+            fields.pop(key, None)
+        # A grouped mode sizes its launch from its own facts
+        # (``repair._normalize_persistent_grid_rounds``).
+        fields.pop(TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY, None)
         # A worklist whose lanes store its values (placed rows, a program) is
         # searched as a worklist. The kernel's generic lowering is no
         # candidate beside it: it runs orders of magnitude slower, or cannot

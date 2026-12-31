@@ -424,6 +424,13 @@ class Tcgen05Facts:
     # ... the latter (``region_split_exchange``): the split epilogue runs
     # only on the fixup grid, whose rounds carry the halves' partials.
     split_exchange: bool = False
+    # Region programs that reduce a fragment's rows along the axis a split
+    # may take (``region_split_rounds``): the CTAs of a split exchange their
+    # row partials in rounds.
+    split_rounds: bool = False
+    # Region programs that load a side vector along a fragment's columns
+    # (``region_side_vectors``): ``cute_mma_dag_side`` has a subject.
+    side_vectors: bool = False
     # Region programs whose one ring loop is a fresh dot and the derived
     # values over it (``region_lookahead``): the loop and the dot's slot
     # ``cute_mma_dag_lookahead='on'`` runs one iteration ahead (-1: none).
@@ -2323,11 +2330,13 @@ def plan_tcgen05(
     exchange_mode: str = MMA_DAG_EXCHANGE_AUTO,
     mma_warp: bool = False,
     pair: bool = False,
+    stage_side: bool = True,
 ) -> Tcgen05Plan:
     """The tcgen05 plan for the resolved ``sizes`` (the config passed
     :func:`tcgen05_config_reason`); ``mma_warp`` is
-    ``cute_mma_dag_pass_warps='mma'`` and ``pair`` ``cute_mma_dag_split =
-    "pair"`` (the region renderer's)."""
+    ``cute_mma_dag_pass_warps='mma'``, ``pair`` ``cute_mma_dag_split =
+    "pair"`` and ``stage_side`` ``cute_mma_dag_side = "staged"`` (the
+    region renderer's)."""
     env = CompileEnvironment.current()
     tc = facts.tcgen05
     assert tc is not None
@@ -2350,6 +2359,7 @@ def plan_tcgen05(
             persistent=persistent,
             mma_warp=mma_warp,
             pair=pair,
+            stage_side=stage_side,
         )
     if pair:
         raise _decline(
@@ -2811,6 +2821,8 @@ def codegen_mma_dag_tcgen05(cg: GenerateAST, plan: MmaDagPlan) -> None:
         # launch dim holds the same count in another order (the two row
         # tiles of a pair fastest, ``Tcgen05RegionMmaDagEmitter.render``),
         # in clusters of two.
+        from .cute_mma_dag_tcgen05_regions import FIXUP_COUNTERS
+        from .cute_mma_dag_tcgen05_regions import FIXUP_RECORD_BYTES
         from .cute_mma_dag_tcgen05_regions import Tcgen05RegionMmaDagEmitter
 
         assert isinstance(emitter, Tcgen05RegionMmaDagEmitter)
@@ -2824,10 +2836,13 @@ def codegen_mma_dag_tcgen05(cg: GenerateAST, plan: MmaDagPlan) -> None:
                     "param": FIXUP_WORKSPACE_PARAM,
                     "tiles": plan.cluster,
                     "rounds": emitter.split_rounds,
-                    "slabs": emitter.fixup_slabs,
+                    # The launcher sizes a slab in fp32 words per row: a
+                    # partial's record is two of them.
+                    "slabs": emitter.fixup_slabs * (FIXUP_RECORD_BYTES // 4),
                     # Partials per tile and slab: its rows, twice under the
                     # split epilogue (the warp pairs' halves).
                     "rows": emitter.fixup_rows * emitter.exchange_halves,
+                    "counters": FIXUP_COUNTERS,
                 }
             )
             df.wrapper_only_params.append(FIXUP_WORKSPACE_PARAM)

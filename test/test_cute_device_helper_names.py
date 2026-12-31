@@ -52,6 +52,9 @@ CUTE_PACKAGE = cute_package.__name__
 PLACEHOLDER_DOMAINS: dict[tuple[str, str], tuple[str, ...]] = {
     # ``plan.load_hints`` values (``policy_var`` docstring).
     ("cute_mma_dag_codegen", "hint"): ("evict_last", "evict_first"),
+    # ``CuteWarpMmaGemmMatch.l2_policy_a`` / ``_b`` behind the ``none`` test
+    # (``TCGEN05_L2_POLICIES``).
+    ("cute_warp_mma_gemm", "policy"): ("evict_last", "evict_first"),
 }
 
 # Composed names the sweep must keep seeing: each was once reported dead by a
@@ -638,6 +641,9 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "cp_async_16",
         "cp_async_16_ca",
         "cp_async_4",
+        "cp_async_4_pred",
+        "ldg_bf16_as_f32_pred",
+        "ldg_f16_as_f32_pred",
         "ldmatrix_x2",
         "ldmatrix_x2_trans",
         "ldmatrix_x4",
@@ -740,12 +746,14 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "sts_v4_f32",
     ),
     "_mma_dag_tcgen05_runtime": (
-        "atom_add_release_gpu_u32",
+        "atom_add_relaxed_gpu_u32",
+        "clock_u32",
         "fence_acq_rel_gpu",
         "ld_acquire_gpu_u32",
-        "ldcg_f32",
+        "ld_relaxed_gpu_b64",
         "lds_v4_f32",
         "lds_volatile_s32",
+        "st_relaxed_gpu_b64",
         "sts_v4_f32",
     ),
     "_paged_attention_partition": (
@@ -850,8 +858,8 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "i32",
         "Uint32",
     ),
-    "atom_add_release_gpu_u32": (
-        "atom.add.release.gpu.global.u32 $0, [$1], $2;",
+    "atom_add_relaxed_gpu_u32": (
+        "atom.add.relaxed.gpu.global.u32 $0, [$1], $2;",
         "=r,l,r,~{memory}",
         True,
         ("i64", "i32"),
@@ -937,6 +945,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         _F32_PAIR,
         ("Float32", "Float32"),
     ),
+    "clock_u32": (
+        "mov.u32 $0, %clock;",
+        "=r",
+        True,
+        (),
+        "i32",
+        "Uint32",
+    ),
     "cp_async_16": (
         "cp.async.cg.shared.global [$0], [$1], 16;",
         "r,l,~{memory}",
@@ -990,6 +1006,17 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "r,l,~{memory}",
         True,
         ("i32", "i64"),
+        None,
+        None,
+    ),
+    "cp_async_4_pred": (
+        (
+            "{ .reg .pred p; setp.ne.s32 p, $2, 0; "
+            "@p cp.async.ca.shared.global [$0], [$1], 4; }"
+        ),
+        "r,l,r,~{memory}",
+        True,
+        ("i32", "i64", "i32"),
         None,
         None,
     ),
@@ -1102,6 +1129,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("i64",),
         "i32",
         "Uint32",
+    ),
+    "ld_relaxed_gpu_b64": (
+        "ld.relaxed.gpu.global.b64 $0, [$1];",
+        "=l,l,~{memory}",
+        True,
+        ("i64",),
+        "i64",
+        "Int64",
     ),
     "ld_relaxed_gpu_f32": (
         "ld.relaxed.gpu.global.f32 $0, [$1];",
@@ -1618,6 +1653,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("f32",),
         "i32",
         "Uint32",
+    ),
+    "st_relaxed_gpu_b64": (
+        "st.relaxed.gpu.global.b64 [$0], $1;",
+        "l,l,~{memory}",
+        True,
+        ("i64", "i64"),
+        None,
+        None,
     ),
     "stg_b32": (
         "st.global.b32 [$0], $1;",

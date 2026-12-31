@@ -274,6 +274,10 @@ class CuteTcgen05Config:
         # Product of the leading passthrough (batch) extents: the work-tile
         # multiplier of every (m, n) tile grid.
         self.matmul_leading_work_multiplier: int = 1
+        # Whether that product is known: False for a batched GEMM whose
+        # leading extent is not static (the multiplier is then 1, one
+        # batch's tiles).
+        self.matmul_leading_extent_static: bool = True
         self.matmul_explicit_epi_tile_compatible: bool | None = None
         self.aux_kernel_detected: bool = False
         self.exact_shape_aux_kernel_detected: bool = False
@@ -668,6 +672,26 @@ class CuteTcgen05Config:
         # search offers ``cute_matmul_family="warp_mma"`` alone and a
         # tcgen05-family request fails closed with the reason.
         self.tcgen05_family_admitted: bool = True
+        # True for a GEMM of one static row on which the search offers the
+        # register-MMA family beside the tcgen05 family's zero-filled tile
+        # (``CuteTcgen05SearchPlan.single_row``): one partial 16-row tile;
+        # no cast operand, so it streams K through the family's ring like
+        # any other GEMM of the family. A provided config that does not
+        # name the family runs the tcgen05 family
+        # (``repair._normalize_warp_mma_family``).
+        self.single_row_gemm: bool = False
+        # True for a short-M GEMM over K-contiguous weights that a bind-time
+        # swap would run transposed (``cute_mma.tcgen05_swap_ab_preferred``)
+        # and that stays plain for the register-MMA family's seeds, beyond
+        # that family's latency-bound regime: its autotune-off default is
+        # the swapped one-CTA tile as a config's ``tcgen05_swap_ab``
+        # (``CuteTcgen05DefaultTileHeuristic``).
+        self.swap_ab_default_preferred: bool = False
+        # True when the kernel's host code is proven to change no tensor in
+        # place (``CuteTcgen05SearchPlan.host_layouts_bound``); the
+        # register-MMA family runs whole M tiles alone where it is not
+        # (``facts._warp_mma_whole_m``).
+        self.host_layouts_bound: bool = False
         # True when the kernel is a materialized-fission bundle (several
         # launches with their own dependent-launch protocol): ``cute_pdl``
         # is not searched for it.

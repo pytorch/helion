@@ -58,10 +58,14 @@ from ..strategies import TCGEN05_BATCH_RASTER_SLOWEST
 from ..strategies import TCGEN05_L2_SWIZZLE_SIZE_DEFAULT
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_DEFAULT
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_DEFAULT
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_EVEN
 from ..strategies import batch_raster_from_config
 from ..strategies import l2_swizzle_size_from_config
 from ..strategies import persistent_grid_cap_from_config
+from ..strategies import persistent_grid_rounds_from_config
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
 from ..tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
@@ -979,6 +983,59 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             return TCGEN05_PERSISTENT_GRID_CAP_DEFAULT
         return persistent_grid_cap_from_config(config)
 
+    def _tcgen05_persistent_grid_rounds(self) -> str:
+        """``tcgen05_persistent_grid_rounds``; the default outside a device function."""
+        try:
+            config = DeviceFunction.current().config
+        except NoCurrentFunction:
+            return TCGEN05_PERSISTENT_GRID_ROUNDS_DEFAULT
+        return persistent_grid_rounds_from_config(config)
+
+    def tcgen05_launches_even_grid(self, *, cluster_n: int | None = None) -> bool:
+        """Whether a static-persistent launch of more tiles than its cap
+        takes the even grid (``tcgen05_persistent_grid_rounds="even"``,
+        ``TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY``) and not the cap's:
+        the one answer for the launch (``_tcgen05_grid_work_clusters_expr``)
+        and for what is derived from its grid (``cute_mma``'s count of the
+        SMs the last wave leaves idle, which passes ``cluster_n`` as
+        ``tcgen05_swizzle_pads_dim1`` takes it).
+
+        Two launches keep the cap grid whatever the knob. One with a
+        fallback cluster fills every SM with the clusters and pairs the
+        device forms. One whose L2 swizzle pads the schedule walks more
+        slots than tiles, the padding ones skipped, so the rounds of that
+        walk say nothing of the tiles a cluster runs: 100 clusters in 104
+        slots on 76 pairs run two tiles each at most, and on 50 pairs two of
+        them run three.
+
+        Three more keep it because the even grid was counted, and run, on
+        one root's output tiles against a cap of pairs or 2x2 clusters only:
+        a persistent K split, whose units on dim 2 are a tile's splits
+        (``_tcgen05_persistent_split_k``); a 4x1 cluster
+        (``tcgen05_cluster_m=4``), whose cap is the co-resident whole
+        clusters; and a root of a merged launch (``tcgen05_merge_roots``),
+        whose grid ``merged_roots`` rewrites over every root's tiles and
+        reads as the capped one.
+        """
+        if (
+            self._tcgen05_persistent_grid_rounds()
+            != TCGEN05_PERSISTENT_GRID_ROUNDS_EVEN
+        ):
+            return False
+        if cluster_n is None:
+            cluster_n = self._tcgen05_cluster_n()
+        return (
+            not self._tcgen05_fallback_cluster()
+            and self._tcgen05_persistent_split_k() == 1
+            and self._tcgen05_cluster_m() <= 2
+            # (a device function is current: the knob was read from its config)
+            and DeviceFunction.current().config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY)
+            is not True
+            and not self.tcgen05_swizzle_pads_dim1(
+                self._tcgen05_l2_swizzle_size(), cluster_n=cluster_n
+            )
+        )
+
     def _tcgen05_scheduler_axes(
         self, *, cluster_n: int | None = None
     ) -> tuple[int, ...]:
@@ -1390,6 +1447,14 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             # other capacity holds at least one CTA per SM pair.
             return total_clusters
         max_persistent_clusters = self._tcgen05_max_persistent_work_clusters_expr()
+        if self.tcgen05_launches_even_grid():
+            # ``tcgen05_persistent_grid_rounds="even"``: the fewest clusters
+            # whose walk needs no more rounds than the cap's (see
+            # ``TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY``;
+            # ``strategies.even_round_grid`` is this expression); with at
+            # most the cap's tiles, one cluster per tile as below.
+            rounds = f"-(-({total_clusters}) // ({max_persistent_clusters}))"
+            return f"-(-({total_clusters}) // max(1, {rounds}))"
         return f"min(({total_clusters}), ({max_persistent_clusters}))"
 
     def codegen_grid(self) -> ast.AST:
@@ -2359,9 +2424,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         device_function.codegen.host_statements.append(statement_from_string(guard))
 
     def _hoist_tcgen05_tma_role_block(
-        self, setup: list[ast.stmt], anchor: ast.stmt
+        self,
+        setup: list[ast.stmt],
+        anchor: ast.stmt,
+        side_block: ast.stmt | None = None,
+        side_anchor: ast.stmt | None = None,
     ) -> None:
-        """Move the TMA-load warp's role block right after ``anchor``.
+        """Move the TMA-load warp's role block right after ``anchor``, and
+        the epilogue warp's operand L2 prefetch (``side_block``) right after
+        ``side_anchor``.
 
         ``cute_mma`` decided ``tcgen05_hoist_tma_role`` (one tile per CTA),
         ``tcgen05_hoist_persistent_tma_role`` or the row-union hoist and
@@ -2398,6 +2469,24 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             )
         role_block = setup.pop(role_indices[0])
         setup.insert(anchor_index + 1, role_block)
+        if side_block is not None:
+            # The epilogue warp's operand L2 prefetch
+            # (``_tcgen05_side_l2_prefetch_block``) follows the tensor-memory
+            # allocation barrier (``cute_mma``'s
+            # ``tcgen05_side_l2_prefetch_warp``): no other warp waits for
+            # the prefetching warp there, and the TMA-load warp, whose role
+            # block sits ahead of it, has issued its first stage and arrived
+            # on the release barrier the block tests wherever the launch's
+            # dependency was not pending.
+            assert side_anchor is not None
+            setup.pop(
+                next(index for index, stmt in enumerate(setup) if stmt is side_block)
+            )
+            setup.insert(
+                next(index for index, stmt in enumerate(setup) if stmt is side_anchor)
+                + 1,
+                side_block,
+            )
 
     def _setup_tcgen05_persistent_kernel(
         self,
@@ -2567,7 +2656,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             setup.extend(role_local_whiles)
             hoist_anchor = device_function.cute_state.tcgen05.tma_role_hoist_anchor
             if hoist_anchor is not None:
-                self._hoist_tcgen05_tma_role_block(setup, hoist_anchor)
+                self._hoist_tcgen05_tma_role_block(
+                    setup,
+                    hoist_anchor,
+                    device_function.cute_state.tcgen05.side_operand_l2_prefetch_block,
+                    device_function.cute_state.tcgen05.side_operand_l2_prefetch_anchor,
+                )
             if not omit_shared_loop:
                 # Partial and multi-root role-local shapes still rejoin the
                 # shared loop. Validated fully role-local codegen skips this
@@ -3469,6 +3563,28 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             *role_block.stmts,
             *tile_counter.increment_stmts(),
         ]
+        side_prefetch = device_function.cute_state.tcgen05.side_operand_l2_prefetch
+        if (
+            side_prefetch is not None
+            and role_block.role_predicate == self._tcgen05_tma_load_role_predicate()
+        ):
+            prefetch_stmt, prefetch_warp, prefetch_pending = side_prefetch
+            device_function.cute_state.tcgen05.side_operand_l2_prefetch_block = (
+                self._tcgen05_side_l2_prefetch_block(
+                    device_function,
+                    prefetch_stmt,
+                    prefetch_warp,
+                    pending=prefetch_pending,
+                    sched_params_args=self._tcgen05_persistent_tile_sched_params_args(
+                        cluster_m=layout.cluster_m, cluster_n=layout.cluster_n
+                    ),
+                    scheduler_var_prefix=scheduler_var_prefix,
+                    dependency_stmts=dependency_stmts or [],
+                    linear_pid_expr_for=linear_pid_expr_for,
+                )
+            )
+            # Consumed: the one TMA-load role block renders it.
+            device_function.cute_state.tcgen05.side_operand_l2_prefetch = None
         lookahead_per_tile: list[ast.stmt] = []
         if row_prefetches:
             plan = self._tcgen05_plan()
@@ -3688,6 +3804,106 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             ],
             item_tail=sched.advance_stmts(),
         ).build()
+
+    def _tcgen05_side_l2_prefetch_block(
+        self,
+        device_function: DeviceFunction,
+        prefetch: ast.stmt,
+        warp: int,
+        *,
+        pending: str,
+        sched_params_args: str,
+        scheduler_var_prefix: str,
+        dependency_stmts: list[ast.stmt],
+        linear_pid_expr_for: Callable[[str], str],
+    ) -> ast.stmt:
+        """A one-tile CTA's operand L2 prefetch, issued by epilogue warp
+        ``warp`` under tile coordinates of its own while ``pending`` holds
+        (the launch's dependency has not released: ``cute_mma``'s
+        ``tcgen05_side_l2_prefetch_warp``).
+
+        ``prefetch`` reads the tile's offsets (``cute_mma``'s
+        ``_build_operand_l2_prefetch``), which the TMA-load role binds for
+        itself. The block gives the epilogue warp a scheduler of the role's
+        parameters, the CTA's one work tile and a renamed copy of the part
+        of the PID decomposition the prefetch reads. bf16 8x256x256x512
+        (``broadcast_matmul``) on 128x64 pairs, epilogue warp 3 (``pf``
+        abbreviates ``tcgen05_role_local_0_l2_pf``)::
+
+            if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == cutlass.Int32(3):
+                if not cute.arch.mbarrier_test_wait(
+                    tcgen05_l2_warm_release, cutlass.Int32(0)
+                ):
+                    pf_tile_sched_params = cutlass.utils.PersistentTileSchedulerParams(...)
+                    pf_tile_sched = cutlass.utils.StaticPersistentTileScheduler.create(
+                        pf_tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim())
+                    pf_work_tile = pf_tile_sched.initial_work_tile_info()
+                    virtual_pid_l2_pf = <pf_work_tile's linear pid>
+                    pid_0_l2_pf = virtual_pid_l2_pf & cutlass.Int32(15)
+                    pid_1_l2_pf = virtual_pid_l2_pf >> cutlass.Int32(4)
+                    tile_offset_0_l2_pf = pid_0_l2_pf * _BLOCK_SIZE_0
+                    tile_offset_1_l2_pf = pid_1_l2_pf * _BLOCK_SIZE_1
+                    if True:
+                        tcgen05_l2_pf_rank = ...
+                        ...  # the prefetch over tile_offset_0_l2_pf / tile_offset_1_l2_pf,
+                        ...  # each batch of lines behind the same test
+
+        The names are the block's own: the warp binds the tile's offsets
+        again in its epilogue role block, behind that role's
+        dependent-launch wait. Behind a kernel that released its dependents
+        before the block (the test fails) the warp binds nothing.
+        """
+        prefix = f"{scheduler_var_prefix}_l2_pf"
+        sched_params_var = device_function.new_var(f"{prefix}_tile_sched_params")
+        sched = StaticSchedulerHandle(
+            device_function.new_var(f"{prefix}_tile_sched"),
+            device_function.new_var(f"{prefix}_work_tile"),
+        )
+        selected = self._role_local_dependency_stmts(dependency_stmts, [prefetch])
+        mapping = {
+            self.virtual_pid_var: device_function.new_var(
+                f"{self.virtual_pid_var}_l2_pf"
+            )
+        }
+        for stmt in selected:
+            mapping.update(
+                {
+                    name: device_function.new_var(f"{name}_l2_pf")
+                    for name in _stmt_name_uses(stmt)[1]
+                }
+            )
+        plan = self._tcgen05_plan()
+        assert plan is not None
+        unbound = [
+            name
+            for name in plan.output_offsets or ()
+            if name in _stmt_name_uses(prefetch)[0] and name not in mapping
+        ]
+        assert not unbound, (
+            "the epilogue warp's operand L2 prefetch reads tile offsets the "
+            f"TMA-load role's dependencies do not bind: {unbound}"
+        )
+        return self._tcgen05_scheduler_if(
+            "cute.arch.make_warp_uniform(cute.arch.warp_idx()) "
+            f"== cutlass.Int32({warp})",
+            [
+                self._tcgen05_scheduler_if(
+                    pending,
+                    [
+                        persistent_tile_scheduler_params_stmt(
+                            sched_params_var, sched_params_args
+                        ),
+                        *sched.create_static_stmts(sched_params_var),
+                        statement_from_string(
+                            f"{mapping[self.virtual_pid_var]} = "
+                            f"{linear_pid_expr_for(sched.work_tile_var)}"
+                        ),
+                        *(ast_rename(_clone_stmt(stmt), mapping) for stmt in selected),
+                        ast_rename(_clone_stmt(prefetch), mapping),
+                    ],
+                )
+            ],
+        )
 
     def _tcgen05_row_lookahead_stmts(
         self,
@@ -7648,6 +7864,19 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                         store_aux_predicate=store_aux_predicate,
                     )
                 )
+                side_block = cute_state.tcgen05.side_operand_l2_prefetch_block
+                if side_block is not None and not any(
+                    block is side_block for block in role_local_whiles
+                ):
+                    role_local_whiles.append(side_block)
+        # The operand L2 prefetch an epilogue warp issues was rendered
+        # (``_tcgen05_side_l2_prefetch_block``): left behind, the kernel
+        # would run without the prefetch ``cute_mma`` took off its TMA-load
+        # warp.
+        assert cute_state.tcgen05.side_operand_l2_prefetch is None, (
+            "the epilogue warp's operand L2 prefetch was not rendered by the "
+            "TMA-load role loop"
+        )
         # Every staged-row lookahead the store lowering handed over was
         # rendered (``_tcgen05_row_lookahead_stmts``): its tiles only wait
         # for the copies, so one left behind would read stale rows.

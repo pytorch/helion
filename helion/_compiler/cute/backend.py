@@ -111,6 +111,11 @@ from .state import new_env_state
 from .target_facts import validate_grid_yz
 from .tcgen05.knobs import CLUSTER_M_KEY
 from .tcgen05.knobs import launch_epi_warp_groups_knob
+from .tcgen05_constants import TCGEN05_AB_RING_SHIFT_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_AB_RING_SHIFT_SEARCH_CHOICES
+from .tcgen05_constants import TCGEN05_L2_POLICY_CONFIG_KEYS
+from .tcgen05_constants import TCGEN05_L2_POLICY_EVICT_FIRST
+from .tcgen05_constants import TCGEN05_L2_POLICY_NONE
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
@@ -2607,6 +2612,24 @@ class CuteBackend(Backend):
                 }
             ),
             TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY: weighted_choice({True: 3.0, False: 1.0}),
+            # An operand's L2 policy pays where the launch reads it as a
+            # stream, which the seeds name; elsewhere most draws keep the
+            # plain loads the other knobs were measured with.
+            **dict.fromkeys(
+                TCGEN05_L2_POLICY_CONFIG_KEYS,
+                weighted_choice(
+                    {TCGEN05_L2_POLICY_NONE: 4.0, TCGEN05_L2_POLICY_EVICT_FIRST: 1.0}
+                ),
+            ),
+            # A ring per operand pays where one operand's whole tile then
+            # rides in flight, which the seeds name; most draws keep the one
+            # ring the other knobs were measured with.
+            TCGEN05_AB_RING_SHIFT_CONFIG_KEY: weighted_choice(
+                {
+                    shift: 6.0 if shift == 0 else 1.0
+                    for shift in TCGEN05_AB_RING_SHIFT_SEARCH_CHOICES
+                }
+            ),
         }
         if config_spec is not None and config_spec.cute_register_subblocks is not None:
             # The register sub-block family is admitted: keep the random
@@ -4827,6 +4850,7 @@ class CuteBackend(Backend):
             "_cute_try_paired_sum_cast": "from helion.runtime.cute.paired_sum import try_paired_sum_cast as _cute_try_paired_sum_cast",
             "_cute_try_single_sum_cast": "from helion.runtime.cute.single_sum import try_single_sum_cast as _cute_try_single_sum_cast",
             "_cute_try_full_sum": "from helion.runtime.cute.full_sum import try_full_sum as _cute_try_full_sum",
+            "_cute_padded_rows": "from helion.runtime.cute.staged_operand import padded_rows as _cute_padded_rows",
             "_cute_remainder_fill": "from helion._compiler.cute.remainder_fill_runtime import _cute_remainder_fill",
             "_cute_partial_sum_helper": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_helper",
             "_cute_partial_sum_last": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_last",
@@ -7822,6 +7846,7 @@ class CuteBackend(Backend):
         from .host_zero_fill_launches import zero_fill_launches_apply
         from .host_zero_fills import lower_host_zero_fills
         from .stage_aligned_operands import lower_host_staged_copies
+        from .stage_aligned_operands import lower_host_staging_copies
 
         env = CompileEnvironment.current()
         fn = codegen.device_function
@@ -7905,6 +7930,17 @@ class CuteBackend(Backend):
             use_pdl=dependent,
             compile_options=config_compile_options(fn.config),
         )
+        # The staged operands that the copy kernel does not take (a wider
+        # inner stride, fp32 off tcgen05, FP8, int8) go to the runtime's
+        # copy (``lower_host_staging_copies``). Behind the
+        # passes above, which read the host statements as the program and
+        # ``stage_aligned_operands`` wrote them. Not in a binding whose code
+        # an unversioned AOT bundle may hold
+        # (``ConfigSpec.unversioned_aot_code``): the copy is an import that
+        # a standalone export of such a bundle does not take, where it
+        # takes the host function with the constant pad.
+        if not env.config_spec.unversioned_aot_code:
+            statements = lower_host_staging_copies(host, statements)
         from .host_values import specialized_grouped_call_guard
 
         if (guard := specialized_grouped_call_guard(env, fn.config)) is not None:

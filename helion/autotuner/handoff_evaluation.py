@@ -36,6 +36,7 @@ from .benchmarking import do_bench_generic
 from .benchmarking import synchronize_device
 from .handoff_inputs import _clone_inputs
 from .handoff_inputs import _load_inputs
+from .kernel_args import _storage_bytes
 from .logger import capture_output
 from .logger import runtime_error_message
 from .precompile_future import SerializedCompiledFunction
@@ -271,13 +272,6 @@ class _EvaluateCase:
                 raise ValueError("Native kernel timing must be finite and positive")
             samples.append(value)
             check(output, args)
-
-
-def _storage_bytes(tensor: torch.Tensor) -> torch.Tensor:
-    storage = tensor.untyped_storage()
-    return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
-        storage, 0, (storage.nbytes(),), (1,)
-    )
 
 
 def _input_reset(

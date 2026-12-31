@@ -1020,6 +1020,67 @@ def without_signal_pads(
     )
 
 
+def _storage_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    """A byte view of the whole storage of ``tensor``."""
+    storage = tensor.untyped_storage()
+    return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+        storage, 0, (storage.nbytes(),), (1,)
+    )
+
+
+def _clone_restore_pairs(
+    clones: Sequence[object], originals: Sequence[object]
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """``(target, source)`` tensors whose ``target.copy_(source)`` puts the
+    values of ``originals`` back into ``clones`` (``_clone_args`` of them),
+    at the clones' addresses: one pair per cloned storage.
+
+    Where the clone kept the whole storage of its original (an alias group,
+    a lone view's layout), the pair is byte views of the two storages: a
+    view of the group may overlap itself (an expanded alias), which a copy
+    into it would refuse, and the bytes restore every view of the storage
+    at once. That takes storages that hold the same bytes for the same
+    values: as large as each other, with the tensor at the same offset and
+    strides in both, and read the same way. An original that PyTorch reads
+    negated or conjugated (its neg or conj bit; the storage holds the
+    untransformed bytes) is cloned into a storage of its own that holds the
+    values, without the bit. Such a clone, and a compact clone of one
+    contiguous tensor, is restored through detached views of the two
+    tensors, which copy values. No target is a leaf that requires grad, so
+    the copies run in any grad mode.
+    """
+    pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    seen: set[int] = set()
+    for clone, original in zip(
+        _input_tree_leaves(clones), _input_tree_leaves(originals), strict=True
+    ):
+        if (
+            not isinstance(clone, torch.Tensor)
+            or not isinstance(original, torch.Tensor)
+            or clone is original
+        ):
+            continue
+        if clone.layout is not torch.strided:
+            pairs.append((clone.detach(), original.detach()))
+            continue
+        key = clone.untyped_storage()._cdata
+        if key in seen:
+            continue
+        seen.add(key)
+        same_bytes = (
+            clone.is_neg() == original.is_neg()
+            and clone.is_conj() == original.is_conj()
+            and clone.untyped_storage().nbytes() == original.untyped_storage().nbytes()
+            and clone.storage_offset() == original.storage_offset()
+            and clone.stride() == original.stride()
+        )
+        if same_bytes:
+            pairs.append((_storage_bytes(clone), _storage_bytes(original)))
+        else:
+            pairs.append((clone.detach(), original.detach()))
+    return pairs
+
+
 def _clone_args(
     args: Sequence[object],
     process_group_name: str | None,

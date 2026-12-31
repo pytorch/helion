@@ -6,7 +6,8 @@ epilogue(acc)``) by the structure the Helion-Triton winner of the 256^3 fp8
 GEMM uses: a CTA of ``cute_warp_mma_warps`` warps owns one ``bm x bn`` output
 tile (16x8 .. 64x64), stages the whole K extent of its A and B tiles into
 XOR-swizzled shared memory with ``cp.async`` packets issued at kernel entry
-(one commit group per ``bk`` K chunk, all issued before the first wait), and
+(one commit group per ``bk`` K chunk, all issued before the first wait; a
+K ring instead under ``cute_warp_mma_stages``, below), and
 runs ``ldmatrix`` + ``mma.sync.m16n8k16`` (fp16/bf16) or ``m16n8k32`` (e4m3)
 with fp32 accumulators in a fixed K order; an M-contiguous A (the
 ``mat1.T @ grad_out`` GEMM of a matmul backward) and an N-contiguous B are
@@ -16,6 +17,59 @@ fp32 fragments in registers and the outputs are stored as 4- or 8-byte pairs.
 No TMEM, no TMA descriptors, no mbarrier pipeline: the per-CTA chain is one
 DRAM latency plus a few hundred nanoseconds.
 
+``cute_warp_mma_stages`` turns the whole-K staging into a ring of that many
+K chunks: the first ring's worth is issued at entry and each later chunk
+into the slot of the chunk consumed before it, so the shared memory no
+longer grows with K.  The ring is what a short GEMM needs (``M`` of one
+16- or 32-row tile against a long K and a wide N, a skinny MLP projection):
+the tcgen05 tile is at least 64 rows, so half or more of its A stage and
+of its MMA is padding there, and its ring ends at the few stages that
+padded tile leaves room for.  The Helion-Triton winners of those GEMMs are
+this structure (16x32 two-warp tiles, a ``cp.async`` ring of 4 to 6 chunks
+under ``evict_first``): linear 16x4096x4096 bf16 on GB300 reads 9.4 us on
+a 12-chunk ring against Triton's 9.45 and the tcgen05 search's 10.7, the
+plain GEMM at K=2048 6.48 against 6.50 and 8.60.  The operand packets take
+the L2 cache policies of ``tcgen05_l2_policy_a`` / ``_b`` (hinted
+``cp.async``, under the launcher's SASS check).
+
+M need not be whole tiles, nor one whole 16-row atom, where A is
+K-contiguous and read as loaded: the last M tile's rows past M issue no A
+packets, read the last row of M in their per-row aux loads and store
+nothing, so a decode GEMM of 8 rows runs one 16-row tile (the tcgen05 tile
+is 64 rows) and 65 rows run their last row on a tile of its own.  An
+M-contiguous A's packets hold eight rows of M each, so its M is whole
+16-row atoms; its last tile may still be partial (80 rows on 64-row
+tiles), with the packets past M left out whole.  A cast operand (register
+loads) and the grouped row union keep whole tiles.
+
+``cute_warp_mma_k_split`` puts that many warps on each warp's atoms: every
+K chunk's ``mma.sync`` steps are dealt round-robin to them, and the partial
+accumulators are summed through shared memory in front of the epilogue
+(another order of the same fp32 adds).  A warp runs its steps one after
+the other, so a long K on few atoms is bound by one warp's MMA rate where
+the SMs have tensor cores to spare: e4m3 16x4096x4096 on GB300 (16x16
+tiles on two warps, a 12-chunk ring) reads 8.0 us, of which its 128 e4m3
+steps a warp take 4.0 alone (the same kernel without its packets: 6.07 us;
+without its MMAs: 6.23; without either: 2.06; twice the CTAs without
+packets, 1024 warps: 6.56), and 7.0 with the steps dealt to two warps an
+atom (6.7 on a 16-chunk ring), against cuBLASLt's 7.3.  Four warps an atom
+are 2048 warps on that grid and read no better than one (7.98 by a hand
+edit), and independent accumulator chains in one warp do not help (8.19:
+the rate is the warp's, not a dependency chain's).
+
+``cute_warp_mma_aux_load="staged"`` moves the epilogue's aux operands (a
+bias row, a residual tile) like the operands: ``cp.async`` packets into a
+per-thread shared slot in the entry ring's last commit group, read back in
+front of the epilogue, where ``entry`` (the default) loads them with global
+loads at kernel entry.  A global load stalls its warp, and behind a stream
+of operand packets the row can arrive long after the first K chunk: linear
+16x4096x4096 bf16 on GB300 reads 9.46 us with the bias row loaded at entry
+and 9.20 staged (hand edits of that kernel in one process: 9.52 at entry,
+9.35 loaded in front of the epilogue, 9.23 staged, 9.22 with constants in
+place of the row), while a latency-bound whole-K tile does not always win
+the packets' few instructions back (256^3 + bias: 2.45 and 2.47 on 64x8
+four-warp tiles, 2.45 and 2.41 on 16x16 one-warp tiles).
+
 Measured in the campaign regime on B200 (device span, us; hand kernels of
 this exact structure): fp8 256^3 e4m3 -> fp16 16x8 one-warp tiles 2.24 vs
 cuBLAS 2.62 and the Helion-Triton winner 2.27 (tcgen05 64x16 one-CTA tile
@@ -23,9 +77,10 @@ cuBLAS 2.62 and the Helion-Triton winner 2.27 (tcgen05 64x16 one-CTA tile
 2.85); bmm (4, 64, 128, 128) fp16 64x8 four-warp tiles 2.19 vs cuBLAS 2.66
 (tcgen05 2.58).  The family loses once the problem stops being
 latency-bound (fp16 512^3: 3.81 vs cuBLAS 3.49; 1024^3: 3-5x slower), so it
-is admitted to the search only below ``WARP_MMA_MAX_MACS`` multiply-adds and
-below one 128x128 tile per SM; explicit configs outside that region fail
-closed with the reason.
+is admitted to the search only below ``WARP_MMA_MAX_MACS`` multiply-adds, or
+for a short M (``WARP_MMA_SHORT_M``), and below one 128x128 tile per SM and
+``WARP_MMA_MAX_K_STEPS`` mma steps along K; explicit configs outside that
+region fail closed with the reason.
 
 Fissioned kernels (``cute_materialize_transformed_operands``, e.g. the
 bf16 x int16 example at (128, 256, 128)) are admitted: the family replaces the
@@ -48,8 +103,12 @@ import torch
 from ... import exc
 from ..compile_environment import CompileEnvironment
 from ..emitter_protocols import statements_adapter
+from .cutedsl_compat import hinted_cp_async_available
 from .state import cute_codegen_state
 from .tcgen05.knobs import non_bool_int_knob
+from .tcgen05_constants import TCGEN05_L2_POLICY_A_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_L2_POLICY_B_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_L2_POLICY_NONE
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,6 +126,7 @@ if TYPE_CHECKING:
     from .cute_epilogue import _AuxiliaryTensorLoadExpr
     from .cute_epilogue import _LeafBindings
     from .cute_mma import _CuteMmaNode
+    from .cute_mma import _MmaOperandAnalysis
 
 WARP_MMA_FAMILY_KEY = "cute_matmul_family"
 MATMUL_FAMILY_TCGEN05 = "tcgen05"
@@ -80,6 +140,45 @@ MATMUL_FAMILIES: tuple[str, ...] = (
 WARP_MMA_WARPS_KEY = "cute_warp_mma_warps"
 WARP_MMA_WARP_CHOICES: tuple[int, ...] = (1, 2, 4, 8)
 WARP_MMA_DEFAULT_WARPS = 1
+# Ring depth in K chunks of ``block_k``; 0 stages the whole K at kernel entry.
+WARP_MMA_STAGES_KEY = "cute_warp_mma_stages"
+WARP_MMA_STAGE_CHOICES: tuple[int, ...] = (0, 2, 3, 4, 6, 8, 12, 16)
+WARP_MMA_DEFAULT_STAGES = 0
+# How a tile's epilogue aux operands (a bias row, a residual tile) reach the
+# fragments.  ``entry``: global loads at kernel entry.  ``staged``: each
+# thread copies the words it reads into a shared slot of its own with
+# ``cp.async`` packets in the entry ring's last commit group and reads them
+# back in front of the epilogue.  A global load stalls its warp until the
+# row arrives; under a stream of operand packets that can be long after the
+# first K chunk has landed, and the launch ends with its slowest CTA.  The
+# packets cost a few instructions more, which a latency-bound whole-K tile
+# does not always win back: bf16 on GB300 behind a flushed L2, us per call,
+# entry against staged: linear 16x4096x4096 (16x16 one-warp tiles, a
+# 12-chunk ring) 9.46 and 9.20; 256^3 + bias on 64x8 four-warp tiles 2.45
+# and 2.47, on 32x16 two-warp tiles 2.53 and 2.53, on 16x16 one-warp tiles
+# 2.45 and 2.41.  So it is a choice of the search.
+WARP_MMA_AUX_LOAD_KEY = "cute_warp_mma_aux_load"
+WARP_MMA_AUX_LOAD_ENTRY = "entry"
+WARP_MMA_AUX_LOAD_STAGED = "staged"
+WARP_MMA_AUX_LOADS: tuple[str, ...] = (
+    WARP_MMA_AUX_LOAD_ENTRY,
+    WARP_MMA_AUX_LOAD_STAGED,
+)
+WARP_MMA_DEFAULT_AUX_LOAD = WARP_MMA_AUX_LOAD_ENTRY
+# The warps that share the K steps of each warp's atoms (the module
+# docstring has the measurements): 1 runs every step on the atoms' one
+# warp; ``s`` deals the steps of every K chunk round-robin to ``s`` warps,
+# whose partial accumulators meet in shared memory in front of the
+# epilogue.  A CTA then runs ``cute_warp_mma_warps * s`` warps.
+WARP_MMA_K_SPLIT_KEY = "cute_warp_mma_k_split"
+WARP_MMA_K_SPLIT_CHOICES: tuple[int, ...] = (1, 2, 4)
+WARP_MMA_DEFAULT_K_SPLIT = 1
+# The warps of one CTA, K-split warps included.
+WARP_MMA_MAX_CTA_WARPS = 16
+# A seed gets a twin on two K-split warps where its K loop is at least this
+# many mma steps (K of 1024 16-bit elements, 2048 of e4m3): below it the
+# steps a warp runs are short of the launch latency they would save.
+WARP_MMA_K_SPLIT_SEED_MIN_STEPS = 64
 WARP_MMA_PLAN_KIND = "helion_warp_mma_gemm"
 WARP_MMA_MIN_BM = 16
 WARP_MMA_MAX_BM = 64
@@ -88,6 +187,10 @@ WARP_MMA_MAX_BN = 64
 # Static shared memory one CTA may stage (the DSL opt-in maximum is 227 KiB;
 # the margin covers the allocator's alignment padding).
 WARP_MMA_SMEM_BUDGET = 200 * 1024
+# The shared memory of one SM, which the CTAs resident on it divide.
+WARP_MMA_SM_SMEM = 227 * 1024
+# Shared bytes of one staged aux load (two 4-byte words of one thread).
+_AUX_SLOT_BYTES = 8
 # Registers a thread may hold in not-yet-converted integer cast packets (four
 # 32-bit words per packet) before the pending ones are converted to shared
 # memory; one more chunk of each operand is issued past it at most.
@@ -99,6 +202,18 @@ _CAST_PACKET_WORDS_IN_FLIGHT = 64
 # MACs) wins by 0.25-0.4 us, 512^3 (134M) loses by 0.3-0.6 us, 1024^3 loses
 # 3-5x; the cut sits between the two measured regimes.
 WARP_MMA_MAX_MACS = 1 << 25
+# Neither cost holds for a GEMM of one short M tile: B is read once (each
+# CTA owns its N columns over all of M), and the tcgen05 tile cannot be
+# shorter than 64 rows, so at 32 rows or fewer at least half of its A stage
+# and of every MMA is padding.  Such a GEMM is admitted whatever its
+# multiply-adds, and the K ring (``WARP_MMA_STAGES_KEY``) carries its K.
+WARP_MMA_SHORT_M = 32
+# The family's body is straight-line code: every K chunk's wait, refill and
+# ``mma.sync`` steps are emitted, so the kernel's size and its compile time
+# grow with K.  The whole-K staging bounded K by the shared memory (about
+# 300 steps of a 16-bit GEMM); the ring carries any K, so the admission
+# bounds the steps itself (K = 16384 at 16 bits, 32768 for e4m3).
+WARP_MMA_MAX_K_STEPS = 1024
 # Grouped row union: the body reads every offset and clamps every interval
 # per thread and tests each of the lane's output rows against every group, so
 # the prologue grows with the group count; one warp's worth of groups (the
@@ -161,9 +276,115 @@ def warp_mma_max_legal_warps(bm: int, bn: int) -> int:
     return max(legal) if legal else 1
 
 
+def warp_mma_m_tiles(m: int, bm: int) -> int:
+    """The M tiles of ``bm`` rows over ``m`` rows: the last may be partial
+    (its rows past ``m`` load and store nothing), so an M of one row is one
+    tile."""
+    return -(-m // bm)
+
+
 def warp_mma_smem_bytes(*, bm: int, bn: int, k: int, elem_bytes: int) -> int:
-    """Shared memory of the whole-K A and B stages of one ``bm x bn`` tile."""
+    """Shared memory of the A and B stages of one ``bm x bn`` tile over ``k``
+    (the whole K, or the K a ring holds: ``warp_mma_staged_chunks``)."""
     return (bm + bn) * k * elem_bytes
+
+
+def warp_mma_staged_chunks(k: int, bk: int, stages: int) -> int:
+    """K chunks of ``bk`` a tile holds in shared memory at once: every chunk
+    when ``stages`` is 0 or no shorter than the K loop, else the ring."""
+    chunks = k // bk
+    return chunks if stages == 0 or stages >= chunks else stages
+
+
+def warp_mma_k_split_slot_bytes(*, bm: int, bn: int, warps: int, k_split: int) -> int:
+    """Shared memory of the K-split warps' exchange: one 16-byte slot per
+    thread and atom of its warp (the four fp32 accumulators of a lane),
+    none without a split."""
+    if k_split == 1:
+        return 0
+    return 32 * warps * k_split * ((bm // 16) * (bn // 8) // warps) * 16
+
+
+def warp_mma_k_split_reason(
+    *,
+    k: int,
+    bm: int,
+    bn: int,
+    bk: int,
+    warps: int,
+    k_split: int,
+    dtype: torch.dtype,
+    stages: int = WARP_MMA_DEFAULT_STAGES,
+    whole_m: bool = False,
+) -> str | None:
+    """Why ``k_split`` warps cannot share the K steps of each atom of a
+    tile ``warp_mma_tile_reason`` accepts.
+
+    The steps of every K chunk are dealt round-robin, so the split divides
+    them; the exchange slots sit behind the ring in the CTA's shared-memory
+    budget.  ``whole_m`` (a cast operand, the grouped row union, a kernel
+    whose host code may change a tensor in place, a binding whose code an
+    unversioned AOT bundle may hold): those run one warp an atom."""
+    if k_split == WARP_MMA_DEFAULT_K_SPLIT:
+        return None
+    if k_split not in WARP_MMA_K_SPLIT_CHOICES:
+        return f"{WARP_MMA_K_SPLIT_KEY} {k_split} must be one of {WARP_MMA_K_SPLIT_CHOICES}"
+    if whole_m:
+        return (
+            f"{WARP_MMA_K_SPLIT_KEY} {k_split}: a cast operand, the grouped "
+            "row union, a kernel whose host code may change a tensor in "
+            "place and a binding whose code an unversioned AOT bundle may "
+            "hold run one warp an atom"
+        )
+    steps = bk // warp_mma_k_step(dtype)
+    if steps % k_split:
+        return (
+            f"{WARP_MMA_K_SPLIT_KEY} {k_split} must divide the {steps} mma "
+            f"steps of a K chunk of {bk}"
+        )
+    if warps * k_split > WARP_MMA_MAX_CTA_WARPS:
+        return (
+            f"{warps} warps with {WARP_MMA_K_SPLIT_KEY} {k_split} exceed "
+            f"{WARP_MMA_MAX_CTA_WARPS} warps a CTA"
+        )
+    staged = warp_mma_staged_chunks(k, bk, stages)
+    smem = warp_mma_smem_bytes(
+        bm=bm, bn=bn, k=staged * bk, elem_bytes=dtype.itemsize
+    ) + warp_mma_k_split_slot_bytes(bm=bm, bn=bn, warps=warps, k_split=k_split)
+    if smem > WARP_MMA_SMEM_BUDGET:
+        return (
+            f"{bm}x{bn} tiles stage {smem} B of shared memory with the exchange "
+            f"slots of {WARP_MMA_K_SPLIT_KEY} {k_split}"
+        )
+    return None
+
+
+def warp_mma_tiles_resident(*, tiles: int, smem_bytes: int, num_sms: int) -> bool:
+    """Whether the machine holds every tile's CTA at once by shared memory
+    (an SM divides ``WARP_MMA_SM_SMEM`` among its CTAs; threads and
+    registers are not what bounds these small CTAs).  A ring one stage too
+    deep halves the CTAs per SM and the grid runs in waves."""
+    return tiles <= num_sms * (WARP_MMA_SM_SMEM // max(smem_bytes, 1))
+
+
+def _config_block_m(
+    env: CompileEnvironment, m_block_id: int, config: Mapping[str, object], m: int
+) -> object:
+    """The M tile height under ``config``.
+
+    A one-row M axis tiles by 1 (``LoopSpecBlockSizeSource.from_config``: a
+    tile of this backend does not exceed a size-1 dimension) unless a
+    lowering pads it (``BlockSizeSpec.pads_unit_extent``, which the search
+    plan sets with the block's overshoot for a planned short M:
+    ``enable_cute_tcgen05_search``). The family runs the row as one partial
+    tile of the configured height whichever holds; its grid is one M tile
+    either way."""
+    specs = env.config_spec.block_sizes
+    if m == 1 and m_block_id in specs.valid_block_ids():
+        block_sizes = config["block_sizes"]
+        assert isinstance(block_sizes, list)
+        return block_sizes[specs.block_id_to_index(m_block_id)]
+    return env.block_sizes[m_block_id].from_config(config)  # pyrefly: ignore[bad-argument-type]
 
 
 def warp_mma_tile_reason(
@@ -176,8 +397,22 @@ def warp_mma_tile_reason(
     bk: int,
     warps: int,
     dtype: torch.dtype,
+    stages: int = WARP_MMA_DEFAULT_STAGES,
+    whole_k: bool = False,
+    whole_m: bool = False,
 ) -> str | None:
-    """Why ``(bm, bn, bk, warps)`` cannot run the family on ``m x n x k``."""
+    """Why ``(bm, bn, bk, warps, stages)`` cannot run the family on ``m x n x k``.
+
+    ``whole_k``: the GEMM has a cast operand, whose packets wait in registers
+    for their conversion and are staged over the whole K at entry
+    (``_ring_and_policies``): no ring shorter than the K loop.
+    ``whole_m``: the M tiles must divide M. Otherwise the last M tile may be
+    partial (its rows past M issue no A packets and store nothing,
+    ``emit_warp_mma_gemm_device_body``); a cast operand's register loads
+    and the grouped row union keep whole tiles, and so do a kernel whose
+    host code may change a tensor in place (``warp_mma_admission_reason``)
+    and a binding whose code an unversioned AOT bundle may hold
+    (``facts._warp_mma_whole_m``)."""
     kind = warp_mma_dtype_kind(dtype)
     for name, value in (("block_m", bm), ("block_n", bn), ("block_k", bk)):
         # The swizzle is a bijection and the warp layout splits evenly only
@@ -194,13 +429,26 @@ def warp_mma_tile_reason(
         return f"block_n {bn} must be a multiple of 8 in [{WARP_MMA_MIN_BN}, {WARP_MMA_MAX_BN}]"
     if bk % k_step or bk > k:
         return f"block_k {bk} must be a multiple of {k_step} no larger than K={k}"
-    if m % bm or n % bn or k % bk:
+    if n % bn or k % bk or (m % bm and (whole_m or whole_k)):
         return f"tile {bm}x{bn}x{bk} must divide the {m}x{n}x{k} problem"
     if warp_mma_warp_layout(bm, bn, warps) is None:
         return f"{warps} warps cannot tile a {bm}x{bn} block into 16x8 atoms"
-    smem = warp_mma_smem_bytes(bm=bm, bn=bn, k=k, elem_bytes=dtype.itemsize)
+    if stages not in WARP_MMA_STAGE_CHOICES:
+        return f"{WARP_MMA_STAGES_KEY} {stages} must be one of {WARP_MMA_STAGE_CHOICES}"
+    staged = warp_mma_staged_chunks(k, bk, stages)
+    if whole_k and staged * bk != k:
+        return (
+            f"a cast operand is staged over the whole K: {WARP_MMA_STAGES_KEY} "
+            f"{stages} is a ring of {staged} K chunks of {bk}"
+        )
+    smem = warp_mma_smem_bytes(bm=bm, bn=bn, k=staged * bk, elem_bytes=dtype.itemsize)
     if smem > WARP_MMA_SMEM_BUDGET:
-        return f"{bm}x{bn} tiles stage {smem} B of shared memory over K={k}"
+        if staged * bk == k:
+            return f"{bm}x{bn} tiles stage {smem} B of shared memory over K={k}"
+        return (
+            f"{bm}x{bn} tiles stage {smem} B of shared memory in a ring of "
+            f"{staged} K chunks of {bk}"
+        )
     return None
 
 
@@ -217,8 +465,37 @@ def warp_mma_admission_reason(
     lhs_strides: tuple[int, ...] | None = None,
     rhs_strides: tuple[int, ...] | None = None,
     operands_permuted: bool = False,
+    admit_short_m: bool = True,
+    whole_k: bool = False,
+    whole_m: bool = False,
 ) -> str | None:
     """Why the family is not admitted to a GEMM's search surface (None: it is).
+
+    ``whole_m`` says the GEMM runs whole M tiles alone: its M is whole
+    16-row atoms, as a cast operand's is. That is the grouped row union,
+    and a kernel whose host code is not proven to change no tensor in
+    place (``promote_output_axis.host_changes_no_tensor_in_place``). The
+    body addresses A and B by the strides of their binding, and its launch
+    refuses a tensor of other sizes or strides
+    (``launcher._validate_held_layouts``): host code that gives an operand
+    another layout through a second name of the tensor ends there (the
+    layouts of KNOWN_GAPS.md,
+    static-layout-outlives-an-in-place-change-under-another-name). Such a
+    kernel keeps the tiles the family ran before it took partial M tiles
+    and K splits, so that neither brings a kernel to that refusal which
+    some other lowering ran.
+
+    ``admit_short_m=False`` asks about the latency-bound regime alone, where
+    the family's whole-K tiles are seeds a search starts from
+    (``tcgen05_transposes_skinny_product`` rests on those measurements, and
+    beyond that regime a few-row GEMM that stays plain for the family takes
+    the swapped tile as its default:
+    ``CuteTcgen05SearchPlan.warp_mma_latency_bound``).
+    ``whole_k`` says the GEMM has a cast operand, which the family stages
+    over the whole K alone (``warp_mma_tile_reason``): the short-M rule
+    rests on the ring, so such a GEMM is admitted in that regime only, and
+    one whose K does not fit keeps the lowering it had (the operand
+    materialized into a launch of its own, the tcgen05 pipeline behind it).
 
     ``lhs_strides`` / ``rhs_strides`` are the static element strides of the
     operands' source tensors (None when unknown: not admitted) and
@@ -266,15 +543,37 @@ def warp_mma_admission_reason(
     for strides in (lhs_strides, rhs_strides):
         if len(strides) == 3 and (strides[0] * elem) % 16:
             return "batch strides must be 16-byte aligned"
-    if static_m % WARP_MMA_MIN_BM or static_n % WARP_MMA_MIN_BN:
-        return f"M must be a multiple of {WARP_MMA_MIN_BM} and N of {WARP_MMA_MIN_BN}"
+    if static_n % WARP_MMA_MIN_BN:
+        return f"N must be a multiple of {WARP_MMA_MIN_BN}"
+    if static_m % WARP_MMA_MIN_BM and (lhs_major != "row" or whole_k or whole_m):
+        # A K-contiguous A's packets are rows of M, which a partial last M
+        # tile issues or leaves out whole; an M-contiguous A's packets hold
+        # eight rows of M each, so its M is whole 16-row atoms (its last
+        # tile may then be partial too), and a cast operand's register
+        # loads, the grouped row union and a kernel whose host code may
+        # change a tensor in place keep whole tiles
+        # (``warp_mma_tile_reason``).
+        return (
+            f"M must be a multiple of {WARP_MMA_MIN_BM} (only a K-contiguous "
+            "A read as loaded, in a kernel whose host code is proven to "
+            "change no tensor in place, runs a partial 16-row atom)"
+        )
     if static_k % warp_mma_k_step(dtype):
         return f"K must be a multiple of {warp_mma_k_step(dtype)}"
+    if static_k // warp_mma_k_step(dtype) > WARP_MMA_MAX_K_STEPS:
+        return (
+            f"K={static_k} is more than {WARP_MMA_MAX_K_STEPS} mma steps of "
+            "straight-line code"
+        )
     if num_sms <= 0:
         return "the device SM count is unknown"
     tiles = leading * -(-static_m // 128) * -(-static_n // 128)
     if tiles >= num_sms:
         return "the 128x128 tiling fills the machine"
+    if admit_short_m and not whole_k and leading == 1 and static_m <= WARP_MMA_SHORT_M:
+        # One short M tile (``WARP_MMA_SHORT_M``): neither bound below
+        # applies, and a K the whole-K staging cannot hold runs on the ring.
+        return None
     if leading * static_m * static_n * static_k > WARP_MMA_MAX_MACS:
         return "the problem is beyond the latency-bound regime"
     smem = warp_mma_smem_bytes(
@@ -359,6 +658,22 @@ class CuteWarpMmaGemmMatch:
     # operand is read as loaded (``_MmaOperandInfo.cast_dtype``).
     lhs_cast: torch.dtype | None = None
     rhs_cast: torch.dtype | None = None
+    # ``WARP_MMA_STAGES_KEY``: the ring depth in K chunks (0: the whole K).
+    stages: int = WARP_MMA_DEFAULT_STAGES
+    # The L2 cache policy of each operand's packets
+    # (``TCGEN05_L2_POLICY_A_CONFIG_KEY`` / ``_B``; a cast operand's
+    # register loads take none).
+    l2_policy_a: str = TCGEN05_L2_POLICY_NONE
+    l2_policy_b: str = TCGEN05_L2_POLICY_NONE
+    # ``WARP_MMA_AUX_LOAD_KEY``: global aux loads at entry, or staged packets.
+    aux_load: str = WARP_MMA_DEFAULT_AUX_LOAD
+    # ``WARP_MMA_K_SPLIT_KEY``: the warps that share each atom's K steps.
+    k_split: int = WARP_MMA_DEFAULT_K_SPLIT
+
+    @property
+    def staged_chunks(self) -> int:
+        """K chunks in shared memory at once (``warp_mma_staged_chunks``)."""
+        return warp_mma_staged_chunks(self.k, self.bk, self.stages)
 
     @property
     def dtype(self) -> torch.dtype:
@@ -367,17 +682,50 @@ class CuteWarpMmaGemmMatch:
 
     @property
     def threads(self) -> int:
-        return 32 * self.warps
+        return 32 * self.warps * self.k_split
 
     @property
     def total_tiles(self) -> int:
-        return self.batch * (self.m // self.bm) * (self.n // self.bn)
+        return self.batch * warp_mma_m_tiles(self.m, self.bm) * (self.n // self.bn)
 
     @property
     def warp_layout(self) -> tuple[int, int]:
         layout = warp_mma_warp_layout(self.bm, self.bn, self.warps)
         assert layout is not None
         return layout
+
+
+def _ring_and_policies(
+    config: Mapping[str, object],
+    *,
+    k: int,
+    bk: int,
+    lhs_cast: torch.dtype | None,
+    rhs_cast: torch.dtype | None,
+) -> tuple[int, str, str]:
+    """``(stages, l2_policy_a, l2_policy_b)`` of ``config`` for the match.
+
+    A cast operand's packets wait in registers for their conversion
+    (``emit_warp_mma_gemm_device_body``), which the ring does not carry, and
+    take no cache policy.
+    """
+    stages = non_bool_int_knob(config, WARP_MMA_STAGES_KEY, WARP_MMA_DEFAULT_STAGES)
+    if warp_mma_staged_chunks(k, bk, stages) < k // bk and (
+        lhs_cast is not None or rhs_cast is not None
+    ):
+        raise _decline("a cast operand is staged over the whole K (no K ring)")
+    policies = []
+    for key, cast in (
+        (TCGEN05_L2_POLICY_A_CONFIG_KEY, lhs_cast),
+        (TCGEN05_L2_POLICY_B_CONFIG_KEY, rhs_cast),
+    ):
+        policy = config.get(key, TCGEN05_L2_POLICY_NONE)
+        policies.append(
+            policy
+            if isinstance(policy, str) and cast is None
+            else TCGEN05_L2_POLICY_NONE
+        )
+    return stages, policies[0], policies[1]
 
 
 def _decline(reason: str) -> exc.BackendUnsupported:
@@ -437,40 +785,11 @@ def _aux_kind(
     raise _decline(f"unsupported aux broadcast axis {axis}")
 
 
-def detect_warp_mma_gemm(
-    fn: DeviceFunction, block_ids: list[int], *, config: Mapping[str, object]
-) -> bool:
-    """Match the K device loop ``block_ids`` of a plain dense GEMM and record
-    the family's plan on ``fn.cute_state``.
-
-    Called for the K loop when the config selects the family; every mismatch
-    raises ``BackendUnsupported`` with the reason (the knob is never silently
-    traded for another lowering).
-    """
-    from ..host_function import HostFunction
-    from .cute_mma import _BATCH_OFF_ITS_BEGIN_REFUSAL
-    from .cute_mma import _tcgen05_tma_matrix_major
-
-    env = CompileEnvironment.current()
-    device_ir = HostFunction.current().device_ir
-    if len(device_ir.grid_block_ids) != 1:
-        raise _decline("the kernel must have one root tile grid")
-    root = _canonical_block_ids(env, tuple(device_ir.grid_block_ids[0]))
-    assert root is not None
-    if len(block_ids) != 1 or env.canonical_block_id(block_ids[0]) in root:
-        raise _decline("the K reduction must be one device loop")
-    k_block_id = env.canonical_block_id(block_ids[0])
-
-    graphs = fn.codegen.codegen_graphs
-    candidates = _k_loop_candidates(env, graphs, block_ids)
-    if not candidates and len(root) == 3:
-        # ``for g in hl.grid(G): for tile_m, tile_n in hl.tile([M_g, N]):``
-        # flattens to one (group, m, n) root grid whose matmul reads the
-        # group's rows through the offsets: the grouped row union.
-        return detect_warp_mma_grouped_gemm(fn, block_ids, root=root, config=config)
-    if len(candidates) != 1:
-        raise _decline("the K loop must hold exactly one dense matmul")
-    mma_node, candidate = candidates[0]
+def _require_dense_gemm_on_root(
+    env: CompileEnvironment, root: tuple[int, ...], candidate: _CuteMmaNode
+) -> None:
+    """Decline unless ``candidate`` is a dense GEMM from a zero accumulator
+    whose (batch,) M, N tiles are the root grid ``root``, in that order."""
     if candidate.requires_accumulator_seed:
         raise _decline("the accumulator must start at zero")
     operands = candidate.operands
@@ -492,6 +811,147 @@ def detect_warp_mma_gemm(
     )
     if root != expected_root:
         raise _decline("the root grid must tile (batch,) M, N in that order")
+
+
+def _require_tiles_left_to_the_config(
+    env: CompileEnvironment, operands: _MmaOperandAnalysis
+) -> None:
+    """Decline unless the M, N and K tiles are the config's to size, within
+    the bounds the planner gives them.
+
+    The family reads its tile from the config's block sizes, and the plan
+    bounds each of them for the family (``enable_cute_tcgen05_search``;
+    bf16 1 x 4096 x 4096: 8 to 64 rows, 8 to 256 columns, 16 to 128
+    elements of K, the 8 rows being the floor of the swapped tcgen05 tile
+    that shares the block), where a planned GEMM has a seed and a default.
+    A tile
+    the program fixes (``hl.tile(..., block_size=[None, 32])``) has no
+    entry in the config's block sizes, whatever its size. A range the
+    program registers
+    (``hl.register_block_size``) is kept by the search and by
+    normalization, and can leave the family without a tile that runs:
+    ``(128, 128)`` for N holds none of its widths, ``(32, 64)`` for M none
+    of its seeds for one row, and ``(8192, 8192)`` for K a chunk no tile
+    can stage. Which ranges still hold a seed depends on the planner's own
+    bounds and the tile's shared-memory budget, so no range is admitted.
+    """
+    spec = env.config_spec
+    sized = spec.block_sizes.valid_block_ids()
+    for block_id, axis in (
+        (operands.m_block_id, "M"),
+        (operands.n_block_id, "N"),
+        (operands.k_block_id, "K"),
+    ):
+        if block_id not in sized:
+            raise _decline(f"the {axis} tile must be sized by the config")
+        if spec.block_sizes.block_id_lookup(block_id).registered_bounds is not None:
+            raise _decline(f"the {axis} tile's range must be the planner's")
+
+
+def warp_mma_sole_family_reason(
+    device_ir: DeviceIR, mma_node: Node, candidate: _CuteMmaNode
+) -> str | None:
+    """Why the family is not sure of a config that runs this kernel's GEMM,
+    or None when it is.
+
+    The search planning asks before it offers the family for a GEMM of one
+    row (``CuteTcgen05SearchPlan.single_row``), which runs as one partial
+    tile; a one-row kernel that fails a condition keeps the plan it has
+    without this family (the tcgen05 family's zero-filled tile). The
+    conditions were written for a plan that held this family alone, where a
+    kernel the family declines would have had no config that compiles, and
+    they still bound what the family is offered for one row. They are the
+    body gates of the bind (``warp_mma_body_reason``: one root grid around
+    the one K loop of one dense matmul, the family's store contract, a root
+    that holds nothing but the GEMM) and the conditions of
+    ``detect_warp_mma_gemm`` and ``codegen_warp_mma_gemm`` beyond them that
+    no config changes and ``warp_mma_admission_reason`` does not read: a
+    root grid that tiles (batch,) M, N, a zero accumulator, M, N and K
+    tiles the config sizes within the planner's bounds
+    (``_require_tiles_left_to_the_config``), operand bases the packets
+    can assume 16-byte aligned, and host code that is proven to change no
+    tensor in place (the row runs as a partial tile, ``whole_m`` of
+    ``warp_mma_admission_reason``).
+    """
+    from ..device_ir import ForLoopGraphInfo
+    from .cute_mma import _host_function_tma_proof_scope
+    from .memory_ops import cute_tensor_base_is_aligned
+    from .promote_output_axis import host_changes_no_tensor_in_place
+
+    reason = warp_mma_body_reason(device_ir, mma_node, separate_launches=False)
+    if reason is not None:
+        return reason
+    env = CompileEnvironment.current()
+    try:
+        root = _canonical_block_ids(env, tuple(device_ir.grid_block_ids[0]))
+        assert root is not None
+        # (the device loop that holds ``mma_node``, of one block id:
+        # ``warp_mma_body_reason``)
+        k_loop = next(info for info in device_ir.graphs if info.graph is mma_node.graph)
+        assert isinstance(k_loop, ForLoopGraphInfo)
+        if env.canonical_block_id(k_loop.block_ids[0]) in root:
+            raise _decline("the K reduction must be one device loop")
+        _require_dense_gemm_on_root(env, root, candidate)
+        operands = candidate.operands
+        _require_tiles_left_to_the_config(env, operands)
+        # (the bound base residues, classified from the binding's argument
+        # values as the bind-time TMA proofs read them)
+        host_function = device_ir.host_function
+        if host_function is None:
+            raise _decline("the operand bases must be provably 16-byte aligned")
+        if not host_changes_no_tensor_in_place(host_function):
+            raise _decline("the host code may change a tensor in place")
+        with _host_function_tma_proof_scope(env, host_function):
+            for operand, what in ((operands.lhs, "A"), (operands.rhs, "B")):
+                if not cute_tensor_base_is_aligned(env, operand.source_fake, 16):
+                    raise _decline(f"the {what} base must be provably 16-byte aligned")
+    except exc.BackendUnsupported as error:
+        return str(error)
+    return None
+
+
+def detect_warp_mma_gemm(
+    fn: DeviceFunction, block_ids: list[int], *, config: Mapping[str, object]
+) -> bool:
+    """Match the K device loop ``block_ids`` of a plain dense GEMM and record
+    the family's plan on ``fn.cute_state``.
+
+    Called for the K loop when the config selects the family; every mismatch
+    raises ``BackendUnsupported`` with the reason (the knob is never silently
+    traded for another lowering).
+    """
+    from ..host_function import HostFunction
+    from .cute_mma import _BATCH_OFF_ITS_BEGIN_REFUSAL
+    from .cute_mma import _tcgen05_tma_matrix_major
+    from .promote_output_axis import host_changes_no_tensor_in_place
+
+    env = CompileEnvironment.current()
+    host_function = HostFunction.current()
+    device_ir = host_function.device_ir
+    if len(device_ir.grid_block_ids) != 1:
+        raise _decline("the kernel must have one root tile grid")
+    root = _canonical_block_ids(env, tuple(device_ir.grid_block_ids[0]))
+    assert root is not None
+    if len(block_ids) != 1 or env.canonical_block_id(block_ids[0]) in root:
+        raise _decline("the K reduction must be one device loop")
+    k_block_id = env.canonical_block_id(block_ids[0])
+
+    graphs = fn.codegen.codegen_graphs
+    candidates = _k_loop_candidates(env, graphs, block_ids)
+    if not candidates and len(root) == 3:
+        # ``for g in hl.grid(G): for tile_m, tile_n in hl.tile([M_g, N]):``
+        # flattens to one (group, m, n) root grid whose matmul reads the
+        # group's rows through the offsets: the grouped row union.
+        return detect_warp_mma_grouped_gemm(fn, block_ids, root=root, config=config)
+    if len(candidates) != 1:
+        raise _decline("the K loop must hold exactly one dense matmul")
+    mma_node, candidate = candidates[0]
+    _require_dense_gemm_on_root(env, root, candidate)
+    operands = candidate.operands
+    lhs, rhs = operands.lhs, operands.rhs
+    m_block_id = env.canonical_block_id(operands.m_block_id)
+    n_block_id = env.canonical_block_id(operands.n_block_id)
+    leading_block_id = operands.leading_passthrough_block_id
     lhs_fake, rhs_fake = lhs.source_fake, rhs.source_fake
     # A cast operand (``cast_dtype``) is multiplied as its cast target; the
     # family converts the loaded int16 words in registers on the way to
@@ -525,6 +985,10 @@ def detect_warp_mma_gemm(
             raise _decline("the batch tile must have block size 1")
     lhs_strides = _static_strides(env, lhs_fake)
     rhs_strides = _static_strides(env, rhs_fake)
+    whole_k = lhs.cast_dtype is not None or rhs.cast_dtype is not None
+    # (``warp_mma_admission_reason``: whole tiles and one warp an atom where
+    # host code may give an operand another layout than the bound one)
+    whole_m = whole_k or not host_changes_no_tensor_in_place(host_function)
     reason = warp_mma_admission_reason(
         static_m=m,
         static_n=n,
@@ -536,20 +1000,55 @@ def detect_warp_mma_gemm(
         num_sms=_device_sm_count(lhs_fake.device),
         lhs_strides=lhs_strides,
         rhs_strides=rhs_strides,
+        whole_k=whole_k,
+        whole_m=whole_m,
     )
     if reason is not None:
         raise _decline(reason)
-    bm = env.block_sizes[m_block_id].from_config(config)  # pyrefly: ignore[bad-argument-type]
+    bm = _config_block_m(env, m_block_id, config, m)
     bn = env.block_sizes[n_block_id].from_config(config)  # pyrefly: ignore[bad-argument-type]
     bk = env.block_sizes[k_block_id].from_config(config)  # pyrefly: ignore[bad-argument-type]
     if not isinstance(bm, int) or not isinstance(bn, int) or not isinstance(bk, int):
         raise _decline("the tile sizes must be static")
     warps = non_bool_int_knob(config, WARP_MMA_WARPS_KEY, WARP_MMA_DEFAULT_WARPS)
+    stages = non_bool_int_knob(config, WARP_MMA_STAGES_KEY, WARP_MMA_DEFAULT_STAGES)
     tile_reason = warp_mma_tile_reason(
-        m=m, n=n, k=k, bm=bm, bn=bn, bk=bk, warps=warps, dtype=mma_dtype
+        m=m,
+        n=n,
+        k=k,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        warps=warps,
+        dtype=mma_dtype,
+        stages=stages,
+        whole_k=whole_k,
+        whole_m=whole_m,
     )
     if tile_reason is not None:
         raise _decline(tile_reason)
+    k_split = non_bool_int_knob(config, WARP_MMA_K_SPLIT_KEY, WARP_MMA_DEFAULT_K_SPLIT)
+    split_reason = warp_mma_k_split_reason(
+        k=k,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        warps=warps,
+        k_split=k_split,
+        dtype=mma_dtype,
+        stages=stages,
+        whole_m=whole_m,
+    )
+    if split_reason is not None:
+        raise _decline(split_reason)
+    stages, l2_policy_a, l2_policy_b = _ring_and_policies(
+        config, k=k, bk=bk, lhs_cast=lhs.cast_dtype, rhs_cast=rhs.cast_dtype
+    )
+    aux_load = config.get(WARP_MMA_AUX_LOAD_KEY, WARP_MMA_DEFAULT_AUX_LOAD)
+    if aux_load not in WARP_MMA_AUX_LOADS:
+        raise _decline(
+            f"{WARP_MMA_AUX_LOAD_KEY} {aux_load!r} must be one of {WARP_MMA_AUX_LOADS}"
+        )
     # (The operand stride and batch-stride alignment gates are part of the
     # admission above.)
     rhs_k_major = rhs_major == "col"
@@ -586,6 +1085,11 @@ def detect_warp_mma_gemm(
         lhs_m_major=lhs_m_major,
         lhs_cast=lhs.cast_dtype,
         rhs_cast=rhs.cast_dtype,
+        stages=stages,
+        l2_policy_a=l2_policy_a,
+        l2_policy_b=l2_policy_b,
+        aux_load=aux_load,
+        k_split=k_split,
     )
     return True
 
@@ -667,6 +1171,13 @@ def detect_warp_mma_grouped_gemm(
     if not isinstance(bm, int) or not isinstance(bn, int) or not isinstance(bk, int):
         raise _decline("the tile sizes must be static")
     warps = non_bool_int_knob(config, WARP_MMA_WARPS_KEY, WARP_MMA_DEFAULT_WARPS)
+    stages = non_bool_int_knob(config, WARP_MMA_STAGES_KEY, WARP_MMA_DEFAULT_STAGES)
+    k_split = non_bool_int_knob(config, WARP_MMA_K_SPLIT_KEY, WARP_MMA_DEFAULT_K_SPLIT)
+    if k_split != WARP_MMA_DEFAULT_K_SPLIT:
+        raise _decline(
+            f"{WARP_MMA_K_SPLIT_KEY} {k_split}: the grouped row union runs one "
+            "warp an atom"
+        )
     lhs_fake, rhs_fake = proof.lhs.source_fake, proof.rhs.source_fake
     dtype = lhs_fake.dtype
     limit = (1 << 31) - 1
@@ -676,7 +1187,16 @@ def detect_warp_mma_grouped_gemm(
             0 < groups <= WARP_MMA_GROUPED_MAX_GROUPS
             and max(m * k, m * n, k * n) <= limit
             and warp_mma_tile_reason(
-                m=m, n=n, k=k, bm=bm, bn=bn, bk=bk, warps=warps, dtype=dtype
+                m=m,
+                n=n,
+                k=k,
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                warps=warps,
+                dtype=dtype,
+                stages=stages,
+                whole_m=True,
             )
             is None
         )
@@ -705,6 +1225,7 @@ def detect_warp_mma_grouped_gemm(
         num_sms=_device_sm_count(lhs_fake.device),
         lhs_strides=(k, 1),
         rhs_strides=rhs_strides,
+        whole_m=True,
     )
     if reason is not None:
         raise _decline(reason)
@@ -725,6 +1246,9 @@ def detect_warp_mma_grouped_gemm(
     offsets_stride = _static_int(env, offsets.stride(0))
     if offsets_stride is None:
         raise _decline("the group offsets must have a static stride")
+    stages, l2_policy_a, l2_policy_b = _ring_and_policies(
+        config, k=k, bk=bk, lhs_cast=None, rhs_cast=None
+    )
     # The row union reschedules the contraction, which is sound only while
     # the output is none of the kernel's reads. A kernel whose reach is not
     # proven is matched without the proof of that, and its proof holds what
@@ -762,6 +1286,9 @@ def detect_warp_mma_grouped_gemm(
             offsets_stride=offsets_stride,
             sink_guarded_at_launch=proof.sink_guarded_at_launch,
         ),
+        stages=stages,
+        l2_policy_a=l2_policy_a,
+        l2_policy_b=l2_policy_b,
     )
     return True
 
@@ -810,6 +1337,7 @@ def warp_mma_store_matches(
     operands: object,
     *,
     env: CompileEnvironment | None = None,
+    allow_unbound: bool = False,
 ) -> tuple[WarpMmaStoreMatch, ...]:
     """Every store of the matmul's accumulator as the family renders it, or
     ``BackendUnsupported`` with the reason.
@@ -819,11 +1347,50 @@ def warp_mma_store_matches(
     family's store contract; the search planning calls this on the
     ``DeviceIR`` graphs for a cast-operand candidate (which only this family
     can lower) so the search never offers a family that fails at codegen.
+
+    What the body cannot render is refused here. It predicates a store on
+    its rows inside M alone, so a store with ``extra_mask`` would write the
+    elements the mask leaves out. It reads every aux operand ahead of every
+    store: with global loads at entry, or under
+    ``cute_warp_mma_aux_load="staged"`` in packets issued at entry, which
+    every thread waits for in the K loop ahead of a barrier of the tile's
+    warps (one warp needs none), and with global loads at entry for the
+    elements at an operand's edge (``_emit_staged_aux_load``). So a store
+    that the program orders ahead of an
+    aux load must not write what that load reads: after
+    ``dst[tile] = acc``, ``out[tile] = acc + view[tile]`` with ``view`` a
+    view of ``dst`` adds the product, where a load at entry adds what
+    ``dst`` held before. (A store behind the load, the one that consumes it
+    included, is read ahead of in both orders: an in-place residual
+    ``out[tile] = acc + out[tile]`` stays the family's.) And it renders a
+    rank-0 device load (``scale[()]``) where its store consumes it, behind
+    the stores it emits ahead of that one, so such a load must read nothing
+    a store of the kernel may write: ``saved = scale[()]`` ahead of
+    ``dst[tile] = acc``, with ``scale`` an element of ``dst``, would add the
+    stored product. And its warps emit a tile's stores one after the other
+    with no barrier between two stores, each warp for its own columns: two
+    stores into tensors that may share storage meet in one element from
+    different warps (``first[tile] = acc`` then ``second[tile] = acc + 1``
+    with ``first`` and ``second`` views of one buffer two columns apart),
+    in no order. So two stores go into the same tensor, where each thread
+    rewrites its own elements in the program's order, or into tensors that
+    share nothing.
+
+    Two tensors may share what they read and write unless one is a fresh
+    allocation of the kernel or the binding proves the two disjoint
+    (``register_loads.host_storages_may_alias``). Its facts are about the
+    storages of the kernel's arguments: views of one storage count as
+    sharing, whatever elements they hold, and so does a tensor that is no
+    argument (a module global) beside an argument. ``allow_unbound`` is for
+    the search planning, which runs while the kernel is bound, ahead of the
+    bound facts (``runtime_tensor_sources_are_proven_disjoint``).
     """
     from ..indexing_strategy import exact_tile_block_ids
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
     from .cute_epilogue import _AuxiliaryTensorLoadExpr
     from .cute_mma import _MmaOperandAnalysis
+    from .register_loads import host_load_is_readonly
+    from .register_loads import host_storages_may_alias
 
     assert isinstance(operands, _MmaOperandAnalysis)
     if env is None:
@@ -862,6 +1429,8 @@ def warp_mma_store_matches(
     for store_node, chain in analyzed:
         if chain.uses_tensor_only_ops:
             raise _decline("epilogue uses TensorSSA-only operations")
+        if len(store_node.args) > 3 and store_node.args[3] is not None:
+            raise _decline("a store with extra_mask is not one the family renders")
         out_node = store_node.args[0]
         out_fake = (
             out_node.meta.get("val") if isinstance(out_node, torch.fx.Node) else None
@@ -957,6 +1526,51 @@ def warp_mma_store_matches(
                 aux=tuple(aux),
             )
         )
+    for index, store in enumerate(stores):
+        for earlier in stores[:index]:
+            if (
+                store.store_node.args[0] is not earlier.store_node.args[0]
+                and store.fake is not earlier.fake
+                and host_storages_may_alias(
+                    env, store.fake, earlier.fake, allow_unbound=allow_unbound
+                )
+            ):
+                raise _decline(
+                    "the destinations of two stores may share storage, and "
+                    "the family's warps store them in no order"
+                )
+    positions = {
+        node: position
+        for graph in {store.store_node.graph for store in stores}
+        for position, node in enumerate(graph.nodes)
+    }
+    for store in stores:
+        for aux_match in store.aux:
+            load = aux_match.leaf.load_node
+            for earlier in stores:
+                node = earlier.store_node
+                # (a store in another graph is taken to run ahead of the load)
+                if (
+                    node.graph is load.graph and positions[node] > positions[load]
+                ) or not host_storages_may_alias(
+                    env, aux_match.fake, earlier.fake, allow_unbound=allow_unbound
+                ):
+                    continue
+                raise _decline(
+                    "an aux operand may share storage with the destination of "
+                    "a store ahead of its load, and the family reads aux "
+                    "operands ahead of every store"
+                )
+        for scalar in store.chain.runtime_scalars:
+            source = scalar.source
+            if isinstance(source, torch.fx.Node) and not host_load_is_readonly(
+                source, env, graphs, allow_unbound=allow_unbound
+            ):
+                raise _decline(
+                    "a rank-0 load may share storage with the destination of "
+                    "a store, and the family loads it where its store "
+                    "consumes it"
+                )
     return tuple(stores)
 
 
@@ -1050,7 +1664,11 @@ def warp_mma_body_reason(
         if len(candidates) != 1:
             raise _decline("the K loop must hold exactly one dense matmul")
         node, candidate = candidates[0]
-        stores = warp_mma_store_matches(graphs, node, candidate.operands, env=env)
+        # (asked while the kernel is bound, ahead of the bound aliasing
+        # facts: ``warp_mma_store_matches``'s ``allow_unbound``)
+        stores = warp_mma_store_matches(
+            graphs, node, candidate.operands, env=env, allow_unbound=True
+        )
         _require_complete_root(
             graphs,
             k_block_ids=block_ids,
@@ -1365,6 +1983,12 @@ def emit_warp_mma_gemm_device_body(
     es = dtype.itemsize
     bm, bn, bk, warps = match.bm, match.bn, match.bk, match.warps
     m, n, k = match.m, match.n, match.k
+    # ``WARP_MMA_K_SPLIT_KEY``: ``k_split`` warps on the atoms of each of the
+    # tile's ``warps`` warps; warp ``w`` of the CTA is K-split warp
+    # ``w // warps`` of tile warp ``w % warps``.
+    k_split = match.k_split
+    assert k_split == 1 or (match.grouped is None and match.lhs_cast is None)
+    assert k_split == 1 or match.rhs_cast is None
     wm, wn = match.warp_layout
     wtm, wtn = bm // wm, bn // wn
     atoms_m, atoms_n = wtm // 16, wtn // 8
@@ -1372,7 +1996,14 @@ def emit_warp_mma_gemm_device_body(
     steps = bk // k_step
     nk = k // bk
     threads = match.threads
-    npn, npm = n // bn, m // bm
+    npn, npm = n // bn, warp_mma_m_tiles(m, bm)
+    # A partial last M tile (M is not whole tiles, or shorter than one):
+    # the rows past M issue no A packets (their shared rows stay as they
+    # are: an MMA row reads its own A row alone, so they reach no stored
+    # element), read the last row of M in their per-row aux loads, and
+    # store nothing.
+    partial_m = m % bm != 0
+    assert not partial_m or match.grouped is None
     mma = {"e4m3": f"{rt}.mma_e4m3", "f16": f"{rt}.mma_f16", "bf16": f"{rt}.mma_bf16"}[
         kind
     ]
@@ -1401,7 +2032,9 @@ def emit_warp_mma_gemm_device_body(
         rb, b_rows = bn * es, bk
     cpr_b = rb // 16
     b_chunk = b_rows * rb
-    smem_bytes = nk * (a_chunk + b_chunk)
+    # The K chunks in shared memory at once: all of them, or the ring.
+    ring = match.staged_chunks
+    smem_bytes = ring * (a_chunk + b_chunk)
     a_packets = a_chunk // 16
     b_packets = b_chunk // 16
     lines: list[str] = []
@@ -1417,13 +2050,44 @@ def emit_warp_mma_gemm_device_body(
     emit(f"wm_pn = wm_pid % {npn}")
     emit(f"wm_pm = (wm_pid // {npn}) % {npm}")
     emit(f"wm_pb = wm_pid // {npn * npm}")
-    emit(f"wm_wmi = wm_warp // {wn}")
-    emit(f"wm_wni = wm_warp % {wn}")
+    if k_split > 1:
+        emit(f"wm_ks = wm_warp // {warps}")
+        emit(f"wm_wmi = (wm_warp % {warps}) // {wn}")
+        emit(f"wm_wni = (wm_warp % {warps}) % {wn}")
+    else:
+        emit(f"wm_wmi = wm_warp // {wn}")
+        emit(f"wm_wni = wm_warp % {wn}")
     emit(f"wm_m0 = wm_pm * {bm}")
     emit(f"wm_n0 = wm_pn * {bn}")
-    emit(f"wm_smem = cute.arch.alloc_smem(cutlass.Uint8, {smem_bytes}, alignment=128)")
+    # ``cute_warp_mma_aux_load="staged"``: one 8-byte slot per thread and
+    # aux load behind the ring (see the aux loads below), where the CTA's
+    # budget and the SM's residency allow.
+    # The K-split warps' exchange slots, behind the ring and the aux slots.
+    split_slot_bytes = warp_mma_k_split_slot_bytes(
+        bm=bm, bn=bn, warps=warps, k_split=k_split
+    )
+    aux_slot_bytes = 0
+    if match.aux_load == WARP_MMA_AUX_LOAD_STAGED:
+        aux_slot_bytes = warp_mma_aux_slot_bytes(
+            loads=sum(
+                _aux_load_count(aux.kind, atoms_m, atoms_n)
+                for store in match.stores
+                for aux in store.aux
+            ),
+            threads=threads,
+            ring_smem_bytes=smem_bytes + split_slot_bytes,
+            tiles=match.total_tiles,
+            num_sms=_device_sm_count(match.lhs_fake.device),
+        )
+    emit(
+        f"wm_smem = cute.arch.alloc_smem(cutlass.Uint8, {smem_bytes + threads * aux_slot_bytes + split_slot_bytes}, alignment=128)"
+    )
     emit("wm_s_a = cutlass.Int32(wm_smem.toint())")
-    emit(f"wm_s_b = wm_s_a + {nk * a_chunk}")
+    emit(f"wm_s_b = wm_s_a + {ring * a_chunk}")
+    if aux_slot_bytes:
+        emit(f"wm_s_x = wm_s_a + {smem_bytes}")
+    if split_slot_bytes:
+        emit(f"wm_s_r = wm_s_a + {smem_bytes + threads * aux_slot_bytes}")
     emit(
         f"wm_a_g = {a_name}.iterator.toint() + cutlass.Int64(wm_pb) * {a_batch} "
         f"+ cutlass.Int64(wm_m0) * {es if match.lhs_m_major else a_row}"
@@ -1455,6 +2119,23 @@ def emit_warp_mma_gemm_device_body(
     # operand packets; they follow the dependent-launch wait above) and the
     # chains are warp-uniform per row.
     row_selected: dict[tuple[int, int], str] = {}
+    # (the lane's rows of a partial M tile, clamped to the last row of M:
+    # where a per-row aux operand is read for a row past it)
+    row_clamped: dict[tuple[int, int], str] = {}
+    if partial_m:
+        for am in range(atoms_m):
+            for half in range(2):
+                row_clamped[(am, half)] = f"wm_rc_{am}_{half}"
+                emit(
+                    f"wm_rc_{am}_{half} = min(wm_row + {am * 16 + 8 * half}, "
+                    f"cutlass.Int32({m - 1}))"
+                )
+    if partial_m:
+        for am in range(atoms_m):
+            for half in range(2):
+                name = f"wm_sel_{am}_{half}"
+                row_selected[(am, half)] = name
+                emit(f"{name} = wm_row + {am * 16 + 8 * half} < {m}")
     if match.grouped is not None:
         assert offsets_name is not None
         grouped = match.grouped
@@ -1487,13 +2168,38 @@ def emit_warp_mma_gemm_device_body(
                 for term in reversed(terms[:-1]):
                     selected = f"{term} or ({selected})"
                 emit(f"{name} = {selected}")
-    # ---- aux loads: issued at entry so their latency overlaps the operands.
+    # ---- aux loads (``WARP_MMA_AUX_LOAD_KEY``).  ``entry``: global loads
+    # here, so their latency overlaps the operands'.  ``staged``: each
+    # thread copies the 4-byte words it reads into a slot of its own with
+    # ``cp.async`` packets that join the entry ring's last commit group, and
+    # reads them back from shared memory in front of the epilogue, behind
+    # the K loop's last wait: no warp waits for an aux row, but for one
+    # with a thread at an operand's edge whose words reach past it, which
+    # loads its elements here (``_emit_staged_aux_load``).  The slots sit
+    # behind the ring; where they would not fit the CTA's budget, or would
+    # push a resident grid into waves, the loads stay global loads.
     aux_value: dict[tuple[int, int, int, int, int], str] = {}
+    # (value names, global address, dtype, pair-aligned, the operand's first
+    # byte and its bytes): one element, or two adjacent ones, at the address.
+    aux_loads: list[
+        tuple[tuple[str, ...], str, torch.dtype, bool, tuple[str, int]]
+    ] = []
     for si, store in enumerate(match.stores):
         for li, aux in enumerate(store.aux):
             name = aux_names[si][li]
             adt = aux.fake.dtype
             aes = adt.itemsize
+            # The operand's own bytes, first element to last (its strides
+            # are not negative): what a staged copy may read.
+            if aux.kind in ("rowvec", "row0"):
+                last = (n - 1) * aux.strides[-1]
+            elif aux.kind == "colvec":
+                last = (m - 1) * aux.strides[0]
+            else:
+                last = (m - 1) * aux.strides[-2] + (n - 1) * aux.strides[-1]
+                if aux.fake.ndim == 3:
+                    last += (match.batch - 1) * aux.strides[0]
+            span = (f"{name}.iterator.toint()", (last + 1) * aes)
             if aux.kind in ("rowvec", "row0"):
                 col_stride = aux.strides[-1] * aes
                 emit(
@@ -1502,33 +2208,40 @@ def emit_warp_mma_gemm_device_body(
                 for an in range(atoms_n):
                     off = an * 8 * col_stride
                     lo, hi = f"wm_v{si}_{li}_{an}_0", f"wm_v{si}_{li}_{an}_1"
-                    _emit_pair_load(
-                        emit,
-                        lo,
-                        hi,
-                        f"wm_x{si}_{li} + cutlass.Int64({off})",
-                        adt,
-                        rt,
-                        paired=aux_pairs[si][li],
+                    aux_loads.append(
+                        (
+                            (lo, hi),
+                            f"wm_x{si}_{li} + cutlass.Int64({off})",
+                            adt,
+                            aux_pairs[si][li],
+                            span,
+                        )
                     )
                     for am in range(atoms_m):
                         for j in range(4):
                             aux_value[(si, li, am, an, j)] = lo if j % 2 == 0 else hi
             elif aux.kind == "colvec":
                 row_stride = aux.strides[0] * aes
-                emit(
-                    f"wm_x{si}_{li} = {name}.iterator.toint() + cutlass.Int64(wm_row) * {row_stride}"
-                )
+                if partial_m:
+                    emit(f"wm_x{si}_{li} = {name}.iterator.toint()")
+                else:
+                    emit(
+                        f"wm_x{si}_{li} = {name}.iterator.toint() + cutlass.Int64(wm_row) * {row_stride}"
+                    )
                 for am in range(atoms_m):
                     for half in range(2):
                         off = (am * 16 + 8 * half) * row_stride
                         value = f"wm_v{si}_{li}_{am}_{half}"
-                        _emit_scalar_load(
-                            emit,
-                            value,
-                            f"wm_x{si}_{li} + cutlass.Int64({off})",
-                            adt,
-                            rt,
+                        aux_loads.append(
+                            (
+                                (value,),
+                                f"wm_x{si}_{li} + cutlass.Int64({row_clamped[(am, half)]}) * {row_stride}"
+                                if partial_m
+                                else f"wm_x{si}_{li} + cutlass.Int64({off})",
+                                adt,
+                                False,
+                                span,
+                            )
                         )
                         for an in range(atoms_n):
                             for j in (0, 1) if half == 0 else (2, 3):
@@ -1536,36 +2249,91 @@ def emit_warp_mma_gemm_device_body(
             else:
                 x_batch = aux.strides[0] * aes if aux.fake.ndim == 3 else 0
                 x_row = aux.strides[-2] * aes
-                emit(
-                    f"wm_x{si}_{li} = {name}.iterator.toint() + cutlass.Int64(wm_pb) * {x_batch} "
-                    f"+ cutlass.Int64(wm_row) * {x_row} + cutlass.Int64(wm_col) * {aes}"
-                )
+                if partial_m:
+                    emit(
+                        f"wm_x{si}_{li} = {name}.iterator.toint() + cutlass.Int64(wm_pb) * {x_batch} "
+                        f"+ cutlass.Int64(wm_col) * {aes}"
+                    )
+                else:
+                    emit(
+                        f"wm_x{si}_{li} = {name}.iterator.toint() + cutlass.Int64(wm_pb) * {x_batch} "
+                        f"+ cutlass.Int64(wm_row) * {x_row} + cutlass.Int64(wm_col) * {aes}"
+                    )
                 for am in range(atoms_m):
                     for an in range(atoms_n):
                         for half in range(2):
                             off = (am * 16 + 8 * half) * x_row + an * 8 * aes
                             lo = f"wm_v{si}_{li}_{am}_{an}_{half}_0"
                             hi = f"wm_v{si}_{li}_{am}_{an}_{half}_1"
-                            _emit_pair_load(
-                                emit,
-                                lo,
-                                hi,
-                                f"wm_x{si}_{li} + cutlass.Int64({off})",
-                                adt,
-                                rt,
-                                paired=aux_pairs[si][li],
+                            aux_loads.append(
+                                (
+                                    (lo, hi),
+                                    f"wm_x{si}_{li} + cutlass.Int64({row_clamped[(am, half)]}) * {x_row} "
+                                    f"+ cutlass.Int64({an * 8 * aes})"
+                                    if partial_m
+                                    else f"wm_x{si}_{li} + cutlass.Int64({off})",
+                                    adt,
+                                    aux_pairs[si][li],
+                                    span,
+                                )
                             )
                             aux_value[(si, li, am, an, 2 * half)] = lo
                             aux_value[(si, li, am, an, 2 * half + 1)] = hi
+    aux_packets: list[str] = []
+    aux_readback: list[str] = []
+    if aux_slot_bytes:
+        for index, (targets, address, adt, paired, span) in enumerate(aux_loads):
+            slot = f"wm_s_x + wm_tidx * {aux_slot_bytes} + {_AUX_SLOT_BYTES * index}"
+            _emit_staged_aux_load(
+                emit,
+                aux_packets.append,
+                aux_readback.append,
+                index,
+                targets,
+                address,
+                slot,
+                adt,
+                rt,
+                paired=paired,
+                span=span,
+            )
+    else:
+        for targets, address, adt, paired, _span in aux_loads:
+            if len(targets) == 2:
+                _emit_pair_load(
+                    emit, targets[0], targets[1], address, adt, rt, paired=paired
+                )
+            else:
+                _emit_scalar_load(emit, targets[0], address, adt, rt)
 
-    # ---- operand packets: one commit group per K chunk, all issued before
-    # the first wait.  An operand the matmul reads as loaded moves by
+    # ---- operand packets: one commit group per K chunk; the whole K (or
+    # the ring's first chunks) issued before the first wait.  An operand the
+    # matmul reads as loaded moves by
     # ``cp.async``; a cast operand (an int16 tile the program casts to the
     # half dtype) is loaded into registers here -- every packet of the
     # thread in flight at once -- and converted into its shared-memory slot
     # by ``convert_pending`` once all packets are issued, so the conversion
     # pays one DRAM latency, not one per packet.
     pending: list[tuple[str, str, int]] = []  # (words prefix, smem slot, packets)
+    # The L2 cache policy word of each operand's packets (one
+    # ``createpolicy`` per operand; a hinted ``cp.async`` runs under the
+    # launcher's SASS check, ``cute_mma_dag.MMA_DAG_HINTED_CP_ASYNC_CHECK``,
+    # and renders plain where no disassembler can verify it).
+    policy_words: dict[str, str] = {}
+    if hinted_cp_async_available():
+        for tag, policy, cast in (
+            ("a", match.l2_policy_a, match.lhs_cast),
+            ("b", match.l2_policy_b, match.rhs_cast),
+        ):
+            if policy != TCGEN05_L2_POLICY_NONE and cast is None:
+                emit(f"wm_pol_{tag} = {rt}.l2_policy_{policy}()")
+                policy_words[tag] = f"wm_pol_{tag}"
+    if policy_words:
+        from .cute_mma_dag import MMA_DAG_HINTED_CP_ASYNC_CHECK
+
+        lanes = df.cute_state.lanes
+        if MMA_DAG_HINTED_CP_ASYNC_CHECK not in lanes.sass_checks:
+            lanes.sass_checks = (*lanes.sass_checks, MMA_DAG_HINTED_CP_ASYNC_CHECK)
 
     def cast_helper(cast: torch.dtype, source: torch.dtype) -> str:
         from .cute_mma import _MMA_INTEGER_CAST_SOURCES
@@ -1588,6 +2356,40 @@ def emit_warp_mma_gemm_device_body(
         reps = max(1, packets // threads)
         for rep in range(reps):
             name = f"wm_{tag}{chunk}_{rep}"
+            if tag == "a" and partial_m:
+                # A partial last M tile issues the A packets of its rows
+                # inside M alone: a K-contiguous A's packet row is a row of
+                # M; an M-contiguous A's 16-byte chunk holds ``16 // es``
+                # rows of M, whole chunks inside M as M is whole 16-row
+                # atoms there (``warp_mma_admission_reason``). The shared
+                # rows past M stay unwritten. Copying the last row of M
+                # into them instead costs time: nine packet rows of one
+                # row's lines in flight at once ran bf16 8x4096x4096
+                # 9.58 us against 8.75 (GB300, CUDA graphs over cold
+                # inputs, [16, 32, 128] on two warps, a 12-chunk ring).
+                # One flag carries the lane guard too.
+                assert cast is None
+                idx = f"({rep * threads} + wm_tidx)" if rep else "wm_tidx"
+                emit(f"wm_prow = {idx} // {cpr}")
+                emit(f"wm_pch = {idx} % {cpr}")
+                inside = (
+                    f"wm_m0 + wm_pch * {16 // es} < {m}"
+                    if match.lhs_m_major
+                    else f"wm_m0 + wm_prow < {m}"
+                )
+                if packets < threads:
+                    inside = f"wm_tidx < {packets} and {inside}"
+                emit(f"wm_pin = {inside}")
+                emit("if wm_pin:")
+                swz = _swizzled_chunk("wm_prow", "wm_pch", cpr)
+                slot = f"{tile} + wm_prow * {row_bytes} + {swz} * 16"
+                if tag in policy_words:
+                    emit(
+                        f"    {rt}.cp_async_16_l2({slot}, {gsrc}, {policy_words[tag]})"
+                    )
+                else:
+                    emit(f"    {rt}.cp_async_16({slot}, {gsrc})")
+                continue
             if packets < threads:
                 if cast is not None:
                     # Values assigned under the lane guard must exist before
@@ -1604,7 +2406,11 @@ def emit_warp_mma_gemm_device_body(
             emit(f"{indent}wm_pch = {idx} % {cpr}")
             swz = _swizzled_chunk("wm_prow", "wm_pch", cpr)
             slot = f"{tile} + wm_prow * {row_bytes} + {swz} * 16"
-            if cast is None:
+            if cast is None and tag in policy_words:
+                emit(
+                    f"{indent}{rt}.cp_async_16_l2({slot}, {gsrc}, {policy_words[tag]})"
+                )
+            elif cast is None:
                 emit(f"{indent}{rt}.cp_async_16({slot}, {gsrc})")
             else:
                 emit(f"{indent}{name}_s = {slot}")
@@ -1640,7 +2446,9 @@ def emit_warp_mma_gemm_device_body(
         # each pending packet holds four 32-bit words per thread
         return 4 * len(pending)
 
-    for i in range(nk):
+    def issue_chunk(i: int, slot: int) -> None:
+        """K chunk ``i`` of both operands into ring slot ``slot``, as one
+        commit group."""
         # Cast packets wait in registers until they are converted; keep the
         # words in flight under a budget (a thread holding every chunk of a
         # K=256 int16 operand would carry 256 live words and spill) by
@@ -1656,7 +2464,7 @@ def emit_warp_mma_gemm_device_body(
         issue(
             tag="a",
             chunk=i,
-            tile=f"(wm_s_a + {i * a_chunk})",
+            tile=f"(wm_s_a + {slot * a_chunk})",
             packets=a_packets,
             cpr=cpr_a,
             row_bytes=ra,
@@ -1670,14 +2478,22 @@ def emit_warp_mma_gemm_device_body(
         issue(
             tag="b",
             chunk=i,
-            tile=f"(wm_s_b + {i * b_chunk})",
+            tile=f"(wm_s_b + {slot * b_chunk})",
             packets=b_packets,
             cpr=cpr_b,
             row_bytes=rb,
             gsrc=gsrc,
             cast=match.rhs_cast,
         )
+        if i == ring - 1:
+            # The aux packets: behind every operand packet of the entry
+            # ring, in the group the K loop waits for last of them.
+            for line in aux_packets:
+                emit(line)
         emit("cute.arch.cp_async_commit_group()")
+
+    for i in range(ring):
+        issue_chunk(i, i)
     # The converted packets land in shared memory before the first chunk's
     # wait + barrier below, which publishes them like the cp.async packets.
     convert_pending()
@@ -1712,24 +2528,49 @@ def emit_warp_mma_gemm_device_body(
         # (k rows 8-15, j) b1; 16-23 (k 0-7, j+1) b0; 24-31 (k 8-15, j+1) b1.
         emit("wm_brow = wm_l8 + 8 * (wm_lq % 2)")
         emit(f"wm_bchunk = (wm_wni * {wtn}) // 8 + wm_lq // 2")
-    sync = "cute.arch.barrier()" if warps > 1 else "cute.arch.sync_warp()"
+    sync = "cute.arch.barrier()" if warps * k_split > 1 else "cute.arch.sync_warp()"
+
+    def step_units(st: int, unit: int) -> str:
+        """``unit`` times the K step a warp runs as its step ``st`` of a
+        chunk: the step itself, or under a K split the step
+        ``k_split * st + wm_ks`` of the round-robin deal."""
+        if k_split == 1:
+            return f"{unit * st}"
+        return f"{unit * k_split * st} + {unit} * wm_ks"
+
     for i in range(nk):
-        emit(f"cute.arch.cp_async_wait_group({nk - 1 - i})")
+        # Chunk i has landed once at most the groups issued after it are
+        # pending: every later chunk on the whole-K path; on the ring the
+        # ``ring - 1`` chunks behind it at entry, and from then on one fewer,
+        # because the refill of iteration i (chunk ``i - 1 + ring``, into
+        # the slot chunk ``i - 1`` leaves) is issued behind this wait.  The
+        # barrier that publishes the packets also proves every warp is past
+        # its reads of that slot.
+        if ring == nk:
+            newer = nk - 1 - i
+        elif i == 0:
+            newer = ring - 1
+        else:
+            newer = min(ring - 2, nk - 1 - i)
+        emit(f"cute.arch.cp_async_wait_group({newer})")
         emit(sync)
-        for st in range(steps):
+        if ring < nk and i >= 1 and i - 1 + ring < nk:
+            issue_chunk(i - 1 + ring, (i - 1) % ring)
+        slot = i % ring
+        for st in range(steps // k_split):
             for am in range(atoms_m):
                 if match.lhs_m_major:
-                    row = f"({16 * st} + wm_arow)"
+                    row = f"({step_units(st, 16)} + wm_arow)"
                     chunk = f"(wm_achunk + {am * 16 * es // 16})"
                     a_op = "ldmatrix_x4_trans"
                 else:
                     row = f"(wm_arow + {am * 16})"
-                    chunk = f"({2 * st} + wm_achunk)"
+                    chunk = f"({step_units(st, 2)} + wm_achunk)"
                     a_op = "ldmatrix_x4"
                 swz = _swizzled_chunk(row, chunk, cpr_a)
                 emit(
                     f"wm_a_{am}_0, wm_a_{am}_1, wm_a_{am}_2, wm_a_{am}_3 = {rt}.{a_op}("
-                    f"wm_s_a + {i * a_chunk} + {row} * {ra} + {swz} * 16)"
+                    f"wm_s_a + {slot * a_chunk} + {row} * {ra} + {swz} * 16)"
                 )
             an = 0
             while an < atoms_n:
@@ -1741,11 +2582,13 @@ def emit_warp_mma_gemm_device_body(
                         else f"(wm_wni * {wtn} + {an * 8} + wm_l8)"
                     )
                     chunk = (
-                        f"({2 * st} + wm_bchunk)" if pair else f"({2 * st} + wm_lq % 2)"
+                        f"({step_units(st, 2)} + wm_bchunk)"
+                        if pair
+                        else f"({step_units(st, 2)} + wm_lq % 2)"
                     )
                     op = "ldmatrix_x4" if pair else "ldmatrix_x2"
                 else:
-                    row = f"({16 * st} + wm_brow)"
+                    row = f"({step_units(st, 16)} + wm_brow)"
                     chunk = (
                         f"(wm_bchunk + {an})"
                         if pair
@@ -1753,7 +2596,7 @@ def emit_warp_mma_gemm_device_body(
                     )
                     op = "ldmatrix_x4_trans" if pair else "ldmatrix_x2_trans"
                 swz = _swizzled_chunk(row, chunk, cpr_b)
-                address = f"wm_s_b + {i * b_chunk} + {row} * {rb} + {swz} * 16"
+                address = f"wm_s_b + {slot * b_chunk} + {row} * {rb} + {swz} * 16"
                 if pair:
                     emit(
                         f"wm_b_{an}_0, wm_b_{an}_1, wm_b_{an + 1}_0, wm_b_{an + 1}_1 = {rt}.{op}({address})"
@@ -1772,7 +2615,48 @@ def emit_warp_mma_gemm_device_body(
         # The last MMA is issued: let the next kernel launch while this
         # CTA runs its epilogue (its own wait orders it after our stores).
         emit("cute.arch.griddepcontrol_launch_dependents()")
-    # ---- epilogue: the chain of every store on the fp32 fragments, then pairs.
+    if k_split > 1:
+        # ---- the K-split warps' exchange: every thread publishes its
+        # accumulators and adds those of the lanes that share its outputs,
+        # the same lane of the atoms' other K-split warps. Each warp then
+        # holds the whole sum (its own partial first: the order of the adds
+        # differs by warp, and one warp's is stored), and the first K-split
+        # warp stores.
+        atoms = atoms_m * atoms_n
+        for am in range(atoms_m):
+            for an in range(atoms_n):
+                acc = ", ".join(f"wm_acc_{am}_{an}_{j}" for j in range(4))
+                emit(
+                    f"{rt}.sts_v4_f32(wm_s_r + (wm_tidx * {atoms} + "
+                    f"{am * atoms_n + an}) * 16, {acc})"
+                )
+        emit("cute.arch.barrier()")
+        for other in range(1, k_split):
+            emit(f"wm_peer_{other} = (wm_tidx + {other * 32 * warps}) % {threads}")
+            for am in range(atoms_m):
+                for an in range(atoms_n):
+                    part = ", ".join(f"wm_part_{other}_{am}_{an}_{j}" for j in range(4))
+                    emit(
+                        f"{part} = {rt}.lds_v4_f32(wm_s_r + (wm_peer_{other} * "
+                        f"{atoms} + {am * atoms_n + an}) * 16)"
+                    )
+        for am in range(atoms_m):
+            for an in range(atoms_n):
+                for j in range(4):
+                    terms = " + ".join(
+                        [f"wm_acc_{am}_{an}_{j}"]
+                        + [
+                            f"wm_part_{other}_{am}_{an}_{j}"
+                            for other in range(1, k_split)
+                        ]
+                    )
+                    emit(f"wm_acc_{am}_{an}_{j} = {terms}")
+        emit("wm_stores = wm_ks == 0")
+    # ---- epilogue: the staged aux words (their group is the entry ring's
+    # last, which the K loop has waited for), then the chain of every store
+    # on the fp32 fragments, then pairs.
+    for line in aux_readback:
+        emit(line)
     for si, store in enumerate(match.stores):
         odt = store.fake.dtype
         oes = odt.itemsize
@@ -1807,8 +2691,20 @@ def emit_warp_mma_gemm_device_body(
                     address = f"wm_o{si} + cutlass.Int64({off})"
                     indent = ""
                     if (am, half) in row_selected:
-                        # A grouped row union stores the rows some group owns.
-                        emit(f"if {row_selected[(am, half)]}:")
+                        # A grouped row union stores the rows some group owns
+                        # (and a partial M tile its rows inside M); under a
+                        # K split the first K-split warp stores them.
+                        if k_split > 1:
+                            emit(
+                                f"wm_stores_{si}_{am}_{an}_{half} = wm_stores and "
+                                f"{row_selected[(am, half)]}"
+                            )
+                            emit(f"if wm_stores_{si}_{am}_{an}_{half}:")
+                        else:
+                            emit(f"if {row_selected[(am, half)]}:")
+                        indent = "    "
+                    elif k_split > 1:
+                        emit("if wm_stores:")
                         indent = "    "
                     if not out_pairs[si]:
                         scalar = {
@@ -1864,3 +2760,126 @@ def _emit_scalar_load(
         emit(f"{value} = {rt}.ldg_f16_as_f32({address})")
     else:
         emit(f"{value} = {rt}.ldg_bf16_as_f32({address})")
+
+
+def _aux_load_count(kind: str, atoms_m: int, atoms_n: int) -> int:
+    """Loads one thread issues for an aux operand of ``kind``: a pair per
+    column atom of a row, a scalar per row half of a column, a pair per row
+    half and column atom of an exact-shape tile."""
+    if kind in ("rowvec", "row0"):
+        return atoms_n
+    if kind == "colvec":
+        return 2 * atoms_m
+    return 2 * atoms_m * atoms_n
+
+
+def warp_mma_aux_slot_bytes(
+    *, loads: int, threads: int, ring_smem_bytes: int, tiles: int, num_sms: int
+) -> int:
+    """Shared bytes one thread owns for its staged aux loads, or 0 where the
+    aux loads stay global loads at entry: the slots have to fit the CTA's
+    budget behind the ring, and a grid the ring alone keeps resident
+    (``warp_mma_tiles_resident``, by which the search plans its rings) has
+    to stay resident with them."""
+    if loads == 0:
+        return 0
+    per_thread = _AUX_SLOT_BYTES * loads
+    total = ring_smem_bytes + threads * per_thread
+    if total > WARP_MMA_SMEM_BUDGET:
+        return 0
+    if warp_mma_tiles_resident(
+        tiles=tiles, smem_bytes=ring_smem_bytes, num_sms=num_sms
+    ) and not warp_mma_tiles_resident(tiles=tiles, smem_bytes=total, num_sms=num_sms):
+        return 0
+    return per_thread
+
+
+def _emit_staged_aux_load(
+    emit: Callable[[str], object],
+    packet: Callable[[str], object],
+    readback: Callable[[str], object],
+    index: int,
+    values: tuple[str, ...],
+    address: str,
+    slot: str,
+    dtype: torch.dtype,
+    rt: str,
+    *,
+    paired: bool,
+    span: tuple[str, int],
+) -> None:
+    """One aux load (an element, or two adjacent ones, at ``address``) through
+    the thread's 8-byte shared ``slot``: ``emit`` takes its address terms,
+    ``packet`` the ``cp.async`` copies and ``readback`` the shared loads.
+
+    A packet copies an aligned 4-byte word.  An fp32 element is one; so is a
+    16-bit pair whose base is provably pair-aligned (``paired``).  Any other
+    16-bit address is a multiple of 2 (torch's element alignment): the copy
+    starts at the word that holds the first element, takes the next word
+    too where the pair straddles the two, and the readback picks the
+    elements at the address's offset in its word.
+
+    Such a word holds two bytes beside the element it is copied for: the
+    operand's neighbouring element, or, at the operand's first or last
+    element, bytes that are not the operand's and may lie past its
+    allocation.  ``span`` is the operand's first byte and its length: a load
+    whose words do not all lie inside copies nothing, and reads its
+    elements from global memory, one predicated load each (a thread at the
+    operand's edge under an odd pair offset; every other thread's predicate
+    is off).  Those loads stand here, at entry, where the packets are
+    issued, and the readback selects their registers: every read of an aux
+    operand is then ahead of every store of the tile, which the body's
+    order rests on where an aux operand shares storage with a store's
+    destination (an in-place residual ``out[tile] = acc + out[tile]``, a
+    value a row that is the output's first column).  A load at the
+    readback would stand behind the stores of the tile's other warps: no
+    barrier orders one warp's stores behind another warp's readback, while
+    the packets are waited for ahead of a barrier of the K loop.
+    """
+    if dtype == torch.float32:
+        packet(f"{rt}.cp_async_4({slot}, {address})")
+        readback(f"{values[0]} = {rt}.lds_f32({slot})")
+        if len(values) == 2:
+            packet(f"{rt}.cp_async_4({slot} + 4, {address} + 4)")
+            readback(f"{values[1]} = {rt}.lds_f32({slot} + 4)")
+        return
+    load = "lds_f16_as_f32" if dtype == torch.float16 else "lds_bf16_as_f32"
+    if paired and len(values) == 2:
+        packet(f"{rt}.cp_async_4({slot}, {address})")
+        readback(f"{values[0]} = {rt}.{load}({slot})")
+        readback(f"{values[1]} = {rt}.{load}({slot} + 2)")
+        return
+    first, nbytes = span
+    # the bytes copied: one word, or two where the pair straddles them
+    copied = "4 + 2 * wm_xr" + str(index) if len(values) == 2 else "4"
+    direct = "ldg_f16_as_f32_pred" if dtype == torch.float16 else "ldg_bf16_as_f32_pred"
+    emit(f"wm_xa{index} = {address}")
+    emit(f"wm_xr{index} = cutlass.Int32(wm_xa{index} & 2)")
+    emit(f"wm_xw{index} = wm_xa{index} - cutlass.Int64(wm_xr{index})")
+    emit(
+        f"wm_xi{index} = cutlass.Int32(1) if {first} <= wm_xw{index} and "
+        f"wm_xw{index} + cutlass.Int64({copied}) <= {first} + {nbytes} "
+        "else cutlass.Int32(0)"
+    )
+    packet(f"{rt}.cp_async_4_pred({slot}, wm_xw{index}, wm_xi{index})")
+    emit(
+        f"wm_xd{index}_0 = {rt}.{direct}(wm_xa{index}, cutlass.Int32(1) - wm_xi{index})"
+    )
+    readback(
+        f"{values[0]} = {rt}.sel_ne_f32(wm_xi{index}, cutlass.Int32(0), "
+        f"{rt}.{load}({slot} + wm_xr{index}), wm_xd{index}_0)"
+    )
+    if len(values) == 2:
+        # the second word, or the first again where the pair is in it
+        packet(
+            f"{rt}.cp_async_4_pred({slot} + 4, "
+            f"wm_xw{index} + cutlass.Int64(2 * wm_xr{index}), wm_xi{index})"
+        )
+        emit(
+            f"wm_xd{index}_1 = {rt}.{direct}(wm_xa{index} + 2, "
+            f"cutlass.Int32(1) - wm_xi{index})"
+        )
+        readback(
+            f"{values[1]} = {rt}.sel_ne_f32(wm_xi{index}, cutlass.Int32(0), "
+            f"{rt}.{load}({slot} + wm_xr{index} + 2), wm_xd{index}_1)"
+        )

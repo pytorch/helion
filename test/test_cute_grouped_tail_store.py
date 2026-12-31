@@ -58,6 +58,16 @@ def test_folded_grouped_tail_store_keeps_native_seed_and_codegen(
     assert len(raw) == len(normalized) == 1
     assert normalized[0]["block_sizes"] == [128, 64, block_k]
     assert normalized[0]["tcgen05_ab_stages"] == ab_stages
+    # A grouped mode takes no operand L2 policy: off the search, refused by
+    # strict normalization and reset by the fix pass.
+    fields = spec._flat_fields()
+    assert "tcgen05_l2_policy_a" not in fields
+    assert "tcgen05_l2_policy_b" not in fields
+    hinted = {**normalized[0], "tcgen05_l2_policy_b": "evict_first"}
+    with pytest.raises(helion.exc.InvalidConfig, match="requires a dense"):
+        spec.normalize(dict(hinted))
+    spec.normalize(hinted, _fix_invalid=True)
+    assert hinted["tcgen05_l2_policy_b"] == "none"
     code = grouped._code_for(kernel, args, helion.Config.from_dict(normalized[0]))
     plan = grouped._assert_group_scheduler(code)
     assert plan["m_tail_preserve"] is True

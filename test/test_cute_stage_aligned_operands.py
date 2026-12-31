@@ -12,12 +12,19 @@ from __future__ import annotations
 import ast
 import inspect
 import os
+from pathlib import Path
 import sys
+import tempfile
+import threading
+import types
 from typing import TYPE_CHECKING
+from typing import Any
+from typing import ClassVar
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from test._cute_kernels import _gemm
 from test.cute_population_contracts import tcgen05_mma_support
@@ -29,6 +36,8 @@ from helion._compiler.cute.stage_aligned_operands import _collect_tensor_leaves
 from helion._compiler.cute.stage_aligned_operands import _has_non_benign_global_tensor
 from helion._compiler.cute.stage_aligned_operands import _has_unchecked_host_call
 from helion._compiler.cute.stage_aligned_operands import _needs_staging
+from helion._compiler.cute.stage_aligned_operands import lower_host_staging_copies
+from helion._compiler.cute.standalone import _Helpers
 from helion._compiler.cute.state import cute_env_state
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
@@ -44,9 +53,15 @@ from helion._testing.cute_cp_async_a import keyword_addmm_gemm
 from helion._testing.cute_cp_async_a import residual_gemm
 from helion._testing.cute_cp_async_a import two_output_gemm
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
+from helion.runtime.cute import staged_operand
+from helion.runtime.cute.staged_operand import padded_rows
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterator
+
     from helion.runtime.kernel import BoundKernel
 
 # The B200 model with tcgen05 MMA support, CUDA hidden, the inputs traced
@@ -207,12 +222,26 @@ def _staging_statements(
     assert (
         tuple(copy.target for copy in bound.config_spec.tcgen05.precopies) == precopies
     )
-    return [
-        ast.unparse(statement)
-        for statement in bound.host_function.body
+    body = bound.host_function.body
+    staged = [
+        index
+        for index, statement in enumerate(body)
         if isinstance(statement, ast.Assign)
         and "constant_pad_nd" in ast.unparse(statement)
     ]
+    # The copies are the first statements of the host function.
+    assert staged == list(range(len(staged)))
+    return [ast.unparse(body[index]) for index in staged]
+
+
+class _RefusesConcatenation(torch.Tensor):
+    """A tensor that answers every function of torch but ``torch.cat``."""
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+        if func is torch.cat:
+            raise TypeError("this tensor cannot be concatenated")
+        return super().__torch_function__(func, types, args, kwargs)
 
 
 def test_needs_staging_rule() -> None:
@@ -408,6 +437,13 @@ def test_odd_gemm_operands_are_staged_and_tma_proven() -> None:
             f"device={name}.device)"
         ) in code
         assert f"{name} = {name}_staged[:, :1025]" in code
+    # The copy kernel takes both operands and leaves the runtime's copy
+    # (``lower_host_staging_copies``) none.
+    assert "_cute_padded_rows" not in code
+    # The kernel object names the two copies a call makes ahead of it, for
+    # the timers (``benchmarking.host_staging_copies``), whichever lowering
+    # makes them.
+    assert "_helion__ordinary_gemm._helion_cute_host_staging_copies = 2" in code
 
 
 # The persistent 128-row CTA pairs over 64-deep k-blocks.
@@ -476,11 +512,14 @@ def test_k_major_rows_stage_through_a_copy_kernel_into_the_k_wide_view() -> None
     assert f"_launcher({kernel}, (" in paired
     (plan,) = (p for p in wrapper_plans(paired) if p["kind"] == "tcgen05_ab_tma")
     assert plan["k_total_size"] == 197
-    # An M-major operand keeps ``constant_pad_nd``, which re-lays it out
-    # K-major (the copy kernel copies rows of the operand's unit-stride axis).
+    # An M-major operand that is copied by rows is not the copy kernel's
+    # (the elements of a row are over 16 bytes apart): the runtime's copy
+    # re-lays it out K-major, with the extents of the binding
+    # (``lower_host_staging_copies``).
     wide = _bind(residual_gemm, *_x_transposed_args(1018, 640))
     wide_code = wide.to_code(wide.config_spec.default_config())
-    assert "a = torch.constant_pad_nd(a, [0, 64])[:, :512]" in wide_code
+    assert "    a = _cute_padded_rows(a, 64, (1018, 512))[:, :512]\n" in wide_code
+    assert "constant_pad_nd" not in wide_code
     assert "_helion_stage_copy_" not in wide_code
 
 
@@ -681,9 +720,10 @@ def test_exact_fp32_operands_are_copied_for_a_small_grid() -> None:
             bound = _bind(_ordinary_gemm, a, b, dot_precision="ieee")
             assert [text[0] for text in _staging_statements(bound)] == copied
             code = bound.to_code(bound.config_spec.default_config())
-            assert ("a = torch.constant_pad_nd(a, [0, 6])[:, :1754]" in code) is bool(
-                copied
-            )
+            # (PyTorch's copy: the runtime's ``padded_rows`` makes the tensor
+            # of the constant pad)
+            padded = "a = _cute_padded_rows(a, 6, (302, 1754))[:, :1754]"
+            assert (padded in code) is bool(copied)
             assert "_helion_stage_copy_" not in code
 
 
@@ -715,7 +755,9 @@ def test_fp32_operands_off_tcgen05_are_copied_by_pytorch() -> None:
             bound = _bind(_ordinary_gemm, a, b, dot_precision="tf32")
             code = bound.to_code(bound.config_spec.default_config())
             assert ("_helion_stage_copy_" in code) is by_kernel
-            assert ("a = torch.constant_pad_nd(a, " in code) is not by_kernel
+            # (PyTorch's copy: the runtime's ``padded_rows``)
+            assert ("a = _cute_padded_rows(a, " in code) is not by_kernel
+            assert "constant_pad_nd" not in code
 
 
 def _batch_start_gemm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
@@ -769,6 +811,345 @@ def test_only_the_unaligned_operand_is_staged() -> None:
     default = bound.config_spec.default_config()
     assert default.get("block_sizes") == [128, 128, 64]
     assert default.get("tcgen05_cluster_m") == 2
+    code = bound.to_code(bound.config_spec.default_config())
+    # (16-bit rows on the unit-stride axis: the copy kernel's)
+    assert (
+        "x_staged = torch.empty((1024, 1088), dtype=x.dtype, device=x.device)" in code
+    )
+    assert "_cute_padded_rows" not in code
+    assert "_helion__dot_gemm._helion_cute_host_staging_copies = 1" in code
+
+
+def test_each_staged_operand_has_one_lowering() -> None:
+    # The copy kernel takes the staged operands it admits (16-bit rows on
+    # the unit-stride axis) and the runtime's copy the others, in one module
+    # too: ``a`` has 2050-byte K-major rows, ``b`` rows whose elements are
+    # 18 bytes apart, wider than the copy kernel's packets reach.
+    a = torch.empty((1024, 1025), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((1025, 9 * 1024), dtype=torch.bfloat16, device=CPU_DEVICE)[:, ::9]
+    bound = _bind(_ordinary_gemm, a, b)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 63])[:, :1025]",
+        "b = torch.constant_pad_nd(b, [0, 64])[:, :1024]",
+    ]
+    code = bound.to_code(bound.config_spec.default_config())
+    assert (
+        "a_staged = torch.empty((1024, 1088), dtype=a.dtype, device=a.device)" in code
+    )
+    assert "    a = a_staged[:, :1025]\n" in code
+    assert "    b = _cute_padded_rows(b, 64, (1025, 1024))[:, :1024]\n" in code
+    assert "constant_pad_nd" not in code
+    assert "_helion_stage_copy_1_" not in code
+    assert "_helion__ordinary_gemm._helion_cute_host_staging_copies = 2" in code
+    # The rule is the statement's, not the order of the two lowerings: the
+    # runtime copy's lowering leaves a statement of the copy kernel's alone
+    # when it runs first (here on the host statements as the pass wrote
+    # them).
+    host = bound.host_function
+    with bound.env:
+        lowered = lower_host_staging_copies(host, list(host.body))
+    assert [ast.unparse(statement) for statement in lowered[:2]] == [
+        "a = torch.constant_pad_nd(a, [0, 63])[:, :1025]",
+        "b = _cute_padded_rows(b, 64, (1025, 1024))[:, :1024]",
+    ]
+
+
+@patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=False))
+def test_an_fp32_operand_is_copied_with_its_bound_extents() -> None:
+    # fp32 rows of 4100 bytes off tcgen05 (no TF32 MMA here), which the copy
+    # kernel leaves to PyTorch: the generated host function hands the
+    # constant pad to the runtime's copy (``lower_host_staging_copies``),
+    # with the extents of the binding.
+    a = torch.empty((1025, 1025), dtype=torch.float32, device=CPU_DEVICE)
+    b = torch.empty((1025, 1024), dtype=torch.float32, device=CPU_DEVICE)
+    bound = _bind(_ordinary_gemm, a, b)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 31])[:, :1025]"
+    ]
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "    a = _cute_padded_rows(a, 31, (1025, 1025))[:, :1025]\n" in code
+    assert "constant_pad_nd" not in code
+    assert "_helion_stage_copy_" not in code
+    assert (
+        "from helion.runtime.cute.staged_operand import padded_rows as _cute_padded_rows"
+        in code
+    )
+    assert "_helion__ordinary_gemm._helion_cute_host_staging_copies = 1" in code
+
+
+@patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=False))
+def test_an_unversioned_aot_bundle_keeps_the_constant_pad() -> None:
+    # The runtime's copy is an import that the standalone export of an
+    # unversioned AOT bundle does not take, where it takes the host
+    # function with the constant pad. A binding whose code such a bundle
+    # may hold keeps the statement as the pass wrote it, and its code is
+    # exported.
+    a = torch.empty((1025, 1025), dtype=torch.float32, device=CPU_DEVICE)
+    b = torch.empty((1025, 1024), dtype=torch.float32, device=CPU_DEVICE)
+    copied = _bind(_ordinary_gemm, a, b)
+    with_the_copy = copied.to_code(copied.config_spec.default_config())
+    bound = _bind(_ordinary_gemm, a, b)
+    bound.config_spec.unversioned_aot_owner = True
+    assert bound.config_spec.unversioned_aot_code
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "    a = torch.constant_pad_nd(a, [0, 31])[:, :1025]\n" in code
+    assert "_cute_padded_rows" not in code
+    assert "helion.runtime.cute.staged_operand" not in code
+    assert "_helion__ordinary_gemm._helion_cute_host_staging_copies = 1" in code
+    with tempfile.TemporaryDirectory() as directory:
+        exported = generate_standalone_file(
+            "_ordinary_gemm", [code], "", Path(directory)
+        )
+        assert "constant_pad_nd(a, [0, 31])" in exported.read_text()
+        with pytest.raises(ValueError, match="unsupported Helion import"):
+            generate_standalone_file(
+                "_ordinary_gemm", [with_the_copy], "", Path(directory)
+            )
+
+
+def test_a_batched_operand_is_copied_with_its_bound_extents() -> None:
+    # (rank 3: the block of pad columns has the batch's leading extents; an
+    # M-major batch, which the copy kernel does not take)
+    args = _batched_m_major_args(8, 196, 64, 196, batch_stride=38420)
+    bound = _bind(bmm_into, *args)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 60])[:, :, :196]"
+    ]
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "    a = _cute_padded_rows(a, 60, (8, 196, 196))[:, :, :196]\n" in code
+    assert "_helion_stage_copy_" not in code
+
+
+@patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=False))
+def test_rows_narrower_than_their_pad_keep_the_constant_pad() -> None:
+    # fp32 rows of 5 elements are padded by 27 to a 128-byte stride: the
+    # block of zero columns that the runtime's copy keeps across calls would
+    # be larger than the operand, so the generated host function keeps the
+    # statement as the pass wrote it.
+    a = torch.empty((1 << 18, 5), dtype=torch.float32, device=CPU_DEVICE)
+    b = torch.empty((5, 64), dtype=torch.float32, device=CPU_DEVICE)
+    bound = _bind(_ordinary_gemm, a, b)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 27])[:, :5]"
+    ]
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "    a = torch.constant_pad_nd(a, [0, 27])[:, :5]\n" in code
+    assert "_cute_padded_rows" not in code
+    assert "_helion_stage_copy_" not in code
+    assert "_helion__ordinary_gemm._helion_cute_host_staging_copies = 1" in code
+    # The copy kernel keeps no block: it takes such rows of a 16-bit
+    # operand (bf16 rows of 17 elements, padded by 47).
+    a = torch.empty((1 << 18, 17), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((17, 64), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind(_ordinary_gemm, a, b)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 47])[:, :17]"
+    ]
+    code = bound.to_code(bound.config_spec.default_config())
+    assert (
+        "a_staged = torch.empty((262144, 64), dtype=a.dtype, device=a.device)" in code
+    )
+    assert "constant_pad_nd" not in code
+
+
+def test_a_users_own_constant_pad_is_not_handed_to_the_runtime_copy() -> None:
+    # Only the statements this pass inserted are lowered, by the copy kernel
+    # or by the runtime's copy: the same call written by the program (on a
+    # name the pass does not stage, since the program rebinds it) stays the
+    # program's.
+    def gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        a = torch.constant_pad_nd(a, [0, 63])[..., :1025]
+        m, k = a.size()
+        _, n = b.size()
+        out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+        for tile_m, tile_n in hl.tile([m, n]):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = acc
+        return out
+
+    a = torch.empty((1025, 1025), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((1025, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind(gemm, a, b)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 63])[:, :1025]"
+    ]
+    assert not bound.host_function.backend_rewrote_ast
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "    a = torch.constant_pad_nd(a, [0, 63])[:, :1025]\n" in code
+    assert "_cute_padded_rows" not in code
+    assert "_helion_stage_copy_" not in code
+    assert "_helion_cute_host_staging_copies" not in code
+
+
+@patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=False))
+def test_a_host_name_of_the_runtime_copy_keeps_the_constant_pad() -> None:
+    # The generated host function keeps the program's names, and the runtime
+    # copy is a name of the generated module: in a host function that binds
+    # that name itself (here a parameter; a local does as well) the call
+    # would read the program's value in the import's place. Such a host
+    # function keeps the constant pad for every operand.
+    def gemm(a: torch.Tensor, _cute_padded_rows: torch.Tensor) -> torch.Tensor:
+        m, k = a.size()
+        _, n = _cute_padded_rows.size()
+        out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+        for tile_m, tile_n in hl.tile([m, n]):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(
+                    acc, a[tile_m, tile_k], _cute_padded_rows[tile_k, tile_n]
+                )
+            out[tile_m, tile_n] = acc
+        return out
+
+    a = torch.empty((1025, 1025), dtype=torch.float32, device=CPU_DEVICE)
+    b = torch.empty((1025, 1024), dtype=torch.float32, device=CPU_DEVICE)
+    bound = _bind(gemm, a, b)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 31])[:, :1025]"
+    ]
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "    a = torch.constant_pad_nd(a, [0, 31])[:, :1025]\n" in code
+    assert "_cute_padded_rows(" not in code
+
+    # The kernel's own name is the generated host function's, defined
+    # behind the module's imports.
+    def _cute_padded_rows(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        m, k = a.size()
+        _, n = b.size()
+        out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+        for tile_m, tile_n in hl.tile([m, n]):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = acc
+        return out
+
+    bound = _bind(_cute_padded_rows, a, b)
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "def _cute_padded_rows(a" in code
+    assert "    a = torch.constant_pad_nd(a, [0, 31])[:, :1025]\n" in code
+    assert "_cute_padded_rows(a, 31" not in code
+    # (the same operands under other names take the runtime's copy:
+    # test_an_fp32_operand_is_copied_with_its_bound_extents)
+
+
+@pytest.fixture
+def no_zero_blocks() -> Iterator[None]:
+    """The runtime copy's rows of zeros, emptied for the test and put back."""
+    tables = (
+        staged_operand._ROWS,
+        staged_operand._FILLING,
+        staged_operand._BLOCKS,
+        staged_operand._NO_ROOM,
+    )
+    saved = [table.copy() for table in tables]
+    for table in tables:
+        table.clear()
+    try:
+        yield
+    finally:
+        for table, before in zip(tables, saved, strict=True):
+            table.clear()
+            table.update(before)  # pyrefly: ignore[no-matching-overload]
+
+
+def _assert_is_the_constant_pad(
+    staged: torch.Tensor, x: torch.Tensor, pad: int
+) -> None:
+    """``staged`` is the tensor ``torch.constant_pad_nd(x, [0, pad])``
+    returns: its type, shape, strides, dtype and device, storage of its own
+    at offset 0, the operand's elements and zeros in the pad columns."""
+    before = torch.constant_pad_nd(x, [0, pad])
+    assert type(staged) is type(before)
+    assert staged.shape == before.shape
+    assert staged.stride() == before.stride()
+    assert staged.dtype == before.dtype
+    assert staged.device == before.device
+    assert staged.storage_offset() == 0
+    assert staged.untyped_storage()._cdata != x.untyped_storage()._cdata
+    assert staged.requires_grad == before.requires_grad
+    plain, expected = (
+        tensor.detach().as_subclass(torch.Tensor).view(torch.uint8)
+        for tensor in (staged, before)
+    )
+    # (bit for bit: the operand's elements and positive zeros in the pad)
+    assert torch.equal(plain, expected)
+    width = x.element_size() * x.size(-1)
+    assert not plain[..., width:].any()
+
+
+def _kept_rows() -> list[torch.Tensor]:
+    return [row for rows in staged_operand._ROWS.values() for row in rows]
+
+
+def _kept_rows_are_zero() -> bool:
+    return not any(row.view(torch.uint8).any() for row in _kept_rows())
+
+
+def _no_zeros_were_made() -> bool:
+    return not (
+        staged_operand._ROWS
+        or staged_operand._FILLING
+        or staged_operand._BLOCKS
+        or staged_operand._NO_ROOM
+    )
+
+
+class _Records(torch.Tensor):
+    """A tensor that records the functions of torch it is asked to answer."""
+
+    seen: ClassVar[list[object]] = []
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+        cls.seen.append(func)
+        return super().__torch_function__(func, types, args, kwargs)
+
+
+class _RefusesItsAttributes(torch.Tensor):
+    """A tensor whose overridable methods and properties raise when they
+    are looked up."""
+
+    def _refuse(self, *args: object, **kwargs: object) -> None:
+        raise AssertionError("the staging copy read an attribute of its operand")
+
+    size = dim = new_zeros = _refuse  # pyrefly: ignore[bad-override]
+    shape = dtype = device = layout = property(_refuse)  # pyrefly: ignore[bad-override]
+    is_nested = is_quantized = is_cuda = property(_refuse)  # pyrefly: ignore[bad-override]
+
+
+def _outcome(call: Callable[[], torch.Tensor]) -> tuple[object, ...]:
+    try:
+        result = call()
+    except Exception as error:
+        return type(error), str(error)
+    return type(result), result.layout, result.dtype, tuple(result.shape)
+
+
+@pytest.mark.usefixtures("no_zero_blocks")
+def test_a_cpu_operand_takes_the_constant_pad() -> None:
+    # The runtime's copy concatenates on a CUDA device only (the tests of
+    # that are ``TestCuteStagedOperandCopyGpu``). Anywhere else it is the
+    # program's call as it was: a plain tensor of the bound extents, one
+    # under CPU autocast (which answers ``torch.cat`` and refuses an fp16
+    # input beside a bf16 autocast, where the constant pad runs), a tensor
+    # subclass, a fake tensor. No row of zeros is made.
+    values = torch.arange(35.0).reshape(5, 7)
+    for x in (values, values.T.contiguous().T, torch.nn.Parameter(values)):
+        _assert_is_the_constant_pad(padded_rows(x, 3, (5, 7)), x, 3)
+    half = values.to(torch.float16)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        _assert_is_the_constant_pad(padded_rows(half, 3, (5, 7)), half, 3)
+    _Records.seen = []
+    staged = padded_rows(values.as_subclass(_Records), 3, (5, 7))
+    assert _Records.seen == [torch.constant_pad_nd]
+    assert type(staged) is _Records
+    mode = torch._subclasses.fake_tensor.FakeTensorMode()
+    fake = mode.from_tensor(values)
+    assert type(padded_rows(fake, 3, (5, 7))) is type(fake)
+    assert _no_zeros_were_made()
 
 
 def test_aligned_gemm_is_left_alone() -> None:
@@ -776,6 +1157,9 @@ def test_aligned_gemm_is_left_alone() -> None:
     bound = _bind(_ordinary_gemm, a, a)
     assert _staging_statements(bound) == []
     assert not bound.host_function.backend_rewrote_ast
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "_helion_cute_host_staging_copies" not in code
+    assert "_cute_padded_rows" not in code
 
 
 def test_written_operand_is_not_staged() -> None:
@@ -924,7 +1308,9 @@ def test_misaligned_bound_base_is_staged_and_cache_separated() -> None:
 def test_small_inner_stride_copy_kernel_admitted_and_large_stride_rejected() -> None:
     # Inner strides up to 16 bytes (1..8 for bf16) emit the generated copy
     # kernel with ``sc_col * S`` / ``sc_j * S`` addressing; larger inner
-    # strides (e.g. stride 9 = 18 bytes) fall back to ``constant_pad_nd``.
+    # strides (e.g. stride 9 = 18 bytes) are the runtime copy's
+    # (``lower_host_staging_copies``), which stands where the pass wrote
+    # ``constant_pad_nd``.
     b = torch.empty((1024, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
     for inner_stride in (2, 3, 4, 8):
         storage = torch.empty(
@@ -943,7 +1329,8 @@ def test_small_inner_stride_copy_kernel_admitted_and_large_stride_rejected() -> 
     bound_big = _bind(_ordinary_gemm, a_big, b)
     code_big = bound_big.to_code(bound_big.config_spec.default_config())
     assert "_helion_stage_copy_0_" not in code_big
-    assert "constant_pad_nd" in code_big
+    assert "constant_pad_nd" not in code_big
+    assert "    a = _cute_padded_rows(a, 64, (512, 1024))[:, :1024]\n" in code_big
 
 
 def _gemm_with_mutable_arg(
@@ -2004,13 +2391,17 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
         padded: tuple[str, ...] = (),
     ) -> None:
         # ``copied``: staged through the module's copy kernel (rows of the
-        # unit-stride axis); ``padded``: re-laid out by ``constant_pad_nd``.
+        # unit-stride axis); ``padded``: re-laid out by the runtime's copy
+        # (``_cute_padded_rows``), which makes the constant pad's tensor.
         bound = _gemm.bind((a, b))
         config = bound.config_spec.default_config()
         code = bound.to_code(config)
         for name in ("a", "b"):
             self.assertEqual(f"{name}_staged = torch.empty(" in code, name in copied)
-            self.assertEqual(f"{name} = torch.constant_pad_nd(" in code, name in padded)
+            self.assertEqual(
+                f"{name} = _cute_padded_rows({name}, " in code, name in padded
+            )
+        self.assertNotIn("constant_pad_nd", code)
         if copied or padded:
             self.assertIn("tma_tensor_a", code)
             self.assertIn("tma_tensor_b", code)
@@ -2221,6 +2612,510 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(
             oout.float(), oa.float() @ ob.float(), rtol=2e-2, atol=0.5
         )
+
+    def test_an_operand_that_refuses_concatenation_is_padded(self) -> None:
+        # The runtime's copy of an operand of a tensor subclass is the
+        # program's call as it was, ``torch.constant_pad_nd``: a subclass
+        # sees no function of torch that it did not see before (here one
+        # that refuses ``torch.cat``, which the runtime's copy runs on plain
+        # tensors). ``b`` is the operand of
+        # ``test_each_staged_operand_has_one_lowering`` that the runtime's
+        # copy takes, its elements 18 bytes apart; the copy kernel, which
+        # takes the 16-bit rows on the unit-stride axis, concatenates nothing.
+        a = torch.randn(1024, 1025, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(1025, 9 * 1024, device=DEVICE, dtype=torch.bfloat16)[:, ::9]
+        bound = _gemm.bind((a, b))
+        config = bound.config_spec.default_config()
+        self.assertIn("b = _cute_padded_rows(b, ", bound.to_code(config))
+        bound.set_config(config)
+        plain = bound(a, b)
+        out = bound(a, b.as_subclass(_RefusesConcatenation))
+        self.assertEqual(
+            (out.as_subclass(torch.Tensor) != plain).sum().item(),
+            0,
+        )
+        # The reference sums in fp32, as ``_check``'s does for these operands.
+        expected = (a.float() @ b.float()).to(torch.bfloat16)
+        torch.testing.assert_close(plain, expected, rtol=1e-2, atol=1e-1)
+
+
+def _ready(x: torch.Tensor, pad: int) -> torch.Tensor:
+    """The copy of ``x`` once the row of zeros it reads has been filled: the
+    call that finds no row starts one and takes the constant pad."""
+    padded_rows(x, pad, tuple(x.shape))
+    torch.cuda.synchronize()
+    return padded_rows(x, pad, tuple(x.shape))
+
+
+@pytest.mark.cuda
+@onlyBackends(["cute"])
+@skipIfNotCUDA()
+@pytest.mark.usefixtures("no_zero_blocks")
+class TestCuteStagedOperandCopyGpu(RefEagerTestDisabled, TestCase):
+    """``helion.runtime.cute.staged_operand.padded_rows`` on the device: the
+    tensor ``torch.constant_pad_nd`` returns, concatenated with zero columns
+    that live across calls."""
+
+    def _values(self, *shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        count = 1
+        for extent in shape:
+            count *= extent
+        return (torch.arange(count, device=DEVICE) % 97 - 48).reshape(shape).to(dtype)
+
+    def test_the_copy_is_the_tensor_of_the_constant_pad(self) -> None:
+        # An operand of the bound extents is concatenated with a block of
+        # zero columns, whatever its strides: a row-major operand, a
+        # transposed one (the copy transposes), every other column of a wider
+        # tensor, an offset in a buffer, a batch, the other MMA dtypes and a
+        # parameter. Each is the constant pad's tensor, pad columns
+        # included, on the call that reads the block first and on the next.
+        operands = (
+            self._values(5, 7),
+            self._values(7, 5).T,
+            self._values(5, 14)[:, ::2],
+            self._values(42)[7:].reshape(5, 7),
+            self._values(2, 5, 7),
+            self._values(5, 7, dtype=torch.int8),
+            self._values(5, 7, dtype=torch.float16),
+            self._values(5, 7, dtype=torch.bfloat16),
+            self._values(5, 7, dtype=torch.float8_e4m3fn),
+            torch.nn.Parameter(self._values(5, 7)),
+        )
+        for x in operands:
+            for pad in (1, 7):
+                for staged in (_ready(x, pad), padded_rows(x, pad, tuple(x.shape))):
+                    _assert_is_the_constant_pad(staged, x, pad)
+                    block = staged_operand._BLOCKS[
+                        x.device.index, x.dtype, (*x.shape[:-1], pad)
+                    ]
+                    self.assertEqual(block.shape, (*x.shape[:-1], pad))
+                    self.assertNotEqual(
+                        staged.untyped_storage()._cdata,
+                        block.untyped_storage()._cdata,
+                    )
+        # One block per dtype, leading extents and pad, whichever operand
+        # asked, and nothing left to fill.
+        self.assertEqual(len(staged_operand._BLOCKS), 12)
+        self.assertFalse(staged_operand._FILLING)
+        self.assertTrue(_kept_rows_are_zero())
+
+    def test_no_call_waits_for_the_zero_columns(self) -> None:
+        # The call that finds no row allocates one, records an event behind
+        # its fill and takes the constant pad, as calls do until the fill
+        # has completed: none synchronizes its stream (here an error), which
+        # ``torch.constant_pad_nd`` never did.
+        x = self._values(512, 1025, dtype=torch.bfloat16)
+        mode = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            first = padded_rows(x, 63, (512, 1025))
+            self.assertFalse(staged_operand._BLOCKS)
+            self.assertEqual(len(staged_operand._FILLING) + len(_kept_rows()), 1)
+        finally:
+            torch.cuda.set_sync_debug_mode(mode)
+        _assert_is_the_constant_pad(first, x, 63)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            second = padded_rows(x, 63, (512, 1025))
+            third = padded_rows(x, 63, (512, 1025))
+        finally:
+            torch.cuda.set_sync_debug_mode(mode)
+        self.assertEqual(len(staged_operand._BLOCKS), 1)
+        self.assertFalse(staged_operand._FILLING)
+        for staged in (second, third):
+            _assert_is_the_constant_pad(staged, x, 63)
+        # Another stream reads the same block.
+        with torch.cuda.stream(torch.cuda.Stream(DEVICE)):
+            _assert_is_the_constant_pad(padded_rows(x, 63, (512, 1025)), x, 63)
+        self.assertEqual(len(staged_operand._BLOCKS), 1)
+
+    def test_the_zero_columns_live_across_calls_and_grow_by_doubling(self) -> None:
+        # One row of zeros per device and dtype serves every block as a view
+        # of its first elements. A longer block allocates a row of at least
+        # twice the length; the earlier row stays (a CUDA graph that
+        # captured a call reads it at every replay), so no block that a call
+        # was given is freed or written.
+        x = self._values(5, 7)
+        key = (x.device.index, torch.float32)
+        first = _ready(x, 3)
+        (row,) = _kept_rows()
+        self.assertEqual(row.numel(), 15)
+        block = staged_operand._BLOCKS[(*key, (5, 3))]
+        self.assertEqual(block.untyped_storage()._cdata, row.untyped_storage()._cdata)
+        # A result is a tensor of its own: writing its pad columns leaves the
+        # next call's zero.
+        first[...] = 1
+        _assert_is_the_constant_pad(padded_rows(x, 3, (5, 7)), x, 3)
+        # A shorter block is a view of the same row.
+        _assert_is_the_constant_pad(padded_rows(x, 2, (5, 7)), x, 2)
+        self.assertEqual(len(_kept_rows()), 1)
+        wide = self._values(16, 7)
+        _assert_is_the_constant_pad(_ready(wide, 1), wide, 1)
+        self.assertEqual([row.numel() for row in _kept_rows()], [15, 30])
+        wider = self._values(31, 7)
+        _assert_is_the_constant_pad(_ready(wider, 1), wider, 1)
+        self.assertEqual([row.numel() for row in _kept_rows()], [15, 30, 60])
+        # Another dtype has rows of its own.
+        _ready(x.to(torch.int8), 3)
+        self.assertEqual(len(staged_operand._ROWS), 2)
+        self.assertIs(staged_operand._BLOCKS[(*key, (5, 3))], block)
+        self.assertIs(staged_operand._ROWS[key][0], row)
+        self.assertTrue(_kept_rows_are_zero())
+        _assert_is_the_constant_pad(padded_rows(x, 3, (5, 7)), x, 3)
+        # The table of blocks starts over when it is full; the rows stay
+        # behind the views it drops, and a block is taken from them again.
+        with patch.object(staged_operand, "MAX_BLOCKS", len(staged_operand._BLOCKS)):
+            _assert_is_the_constant_pad(padded_rows(x, 1, (5, 7)), x, 1)
+        self.assertEqual(list(staged_operand._BLOCKS), [(*key, (5, 1))])
+        self.assertEqual(
+            [row.numel() for row in staged_operand._ROWS[key]], [15, 30, 60]
+        )
+        _assert_is_the_constant_pad(padded_rows(x, 3, (5, 7)), x, 3)
+        self.assertEqual(len(staged_operand._BLOCKS), 2)
+
+    def test_other_operands_take_the_constant_pad(self) -> None:
+        # Every operand that the concatenation would treat differently from
+        # ``torch.constant_pad_nd`` takes that call, the program's as it
+        # was, beside a row of zeros that a plain operand is concatenated
+        # with.
+        values = self._values(5, 7)
+        _assert_is_the_constant_pad(_ready(values, 3), values, 3)
+        self.assertEqual(len(staged_operand._BLOCKS), 1)
+        with patch.object(torch, "cat", side_effect=AssertionError("concatenated")):
+            # A bound kernel called with a tensor of other extents: the
+            # zero-filled columns of a narrower operand, the row stride of a
+            # wider one.
+            for x in (
+                self._values(5, 8),
+                self._values(5, 2),
+                self._values(6, 7),
+                self._values(2, 5, 7),
+            ):
+                _assert_is_the_constant_pad(padded_rows(x, 3, (5, 7)), x, 3)
+
+            # A tensor subclass sees the one function of torch it saw
+            # before, a subclass that refuses ``torch.cat`` included, and
+            # none of its attributes is read ahead of the copy.
+            _Records.seen = []
+            staged = padded_rows(values.as_subclass(_Records), 3, (5, 7))
+            self.assertEqual(_Records.seen, [torch.constant_pad_nd])
+            self.assertIs(type(staged), _Records)
+            for subclass in (_RefusesConcatenation, _RefusesItsAttributes):
+                staged = padded_rows(values.as_subclass(subclass), 3, (5, 7))
+                self.assertIs(type(staged), subclass)
+                self.assertTrue(
+                    torch.equal(
+                        staged.as_subclass(torch.Tensor),
+                        torch.constant_pad_nd(values, [0, 3]),
+                    )
+                )
+
+            # A Torch function mode and a dispatch mode see the program's call.
+            class Functions(torch.overrides.TorchFunctionMode):
+                def __torch_function__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                    functions.append(func)
+                    return func(*args, **(kwargs or {}))
+
+            class Operators(torch.utils._python_dispatch.TorchDispatchMode):
+                def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                    operators.append(func)
+                    return func(*args, **(kwargs or {}))
+
+            functions: list[object] = []
+            operators: list[object] = []
+            with Functions():
+                staged = padded_rows(values, 3, (5, 7))
+            self.assertIs(functions[0], torch.constant_pad_nd)
+            with Operators():
+                staged = padded_rows(values, 3, (5, 7))
+            self.assertEqual(operators, [torch.ops.aten.constant_pad_nd.default])
+            self.assertTrue(torch.equal(staged, torch.constant_pad_nd(values, [0, 3])))
+
+            # So does a functorch transform (its tensors are of one type
+            # with the plain ones) and a tracer on the pre-dispatch stack.
+            transformed = torch.func.functionalize(lambda x: padded_rows(x, 3, (5, 7)))(
+                values
+            )
+            self.assertTrue(
+                torch.equal(transformed, torch.constant_pad_nd(values, [0, 3]))
+            )
+            batch = self._values(2, 5, 7)
+            self.assertTrue(
+                torch.equal(
+                    torch.vmap(lambda x: padded_rows(x, 3, (5, 7)))(batch),
+                    torch.constant_pad_nd(batch, [0, 3]),
+                )
+            )
+            traced = make_fx(lambda x: padded_rows(x, 3, (5, 7)), pre_dispatch=True)(
+                values
+            )
+            self.assertEqual(
+                [
+                    node.target
+                    for node in traced.graph.nodes
+                    if node.op == "call_function"
+                ],
+                [torch.ops.aten.constant_pad_nd.default],
+            )
+
+            # A dtype that no MMA operand has, and tensors that are not
+            # ordinary dense ones, are answered as the constant pad answers
+            # them: with its result, or with its error.
+            others = (
+                values.to(torch.float64),
+                values.to(torch.int32),
+                values.to_sparse(),
+                torch.nested.nested_tensor(
+                    [torch.zeros(2, 7), torch.zeros(3, 7)], device=DEVICE
+                ),
+            )
+            for x in others:
+                self.assertEqual(
+                    _outcome(lambda x=x: padded_rows(x, 3, (5, 7))),
+                    _outcome(lambda x=x: torch.constant_pad_nd(x, [0, 3])),
+                )
+        self.assertEqual(len(staged_operand._BLOCKS), 1)
+        self.assertEqual(len(_kept_rows()), 1)
+
+    def test_a_call_under_a_transform_makes_no_row(self) -> None:
+        # Under functionalization a factory call returns a tensor of the
+        # transform's: a row made there would be read by every later call.
+        # The call takes the constant pad and makes nothing, under
+        # ``torch.func.functionalize`` and with the Functionalize key
+        # switched on for the thread; the plain calls behind it make a plain
+        # row and return plain tensors.
+        x = self._values(512, 1025, dtype=torch.bfloat16)
+        expected = torch.constant_pad_nd(x, [0, 63])
+
+        def copy(operand: torch.Tensor) -> torch.Tensor:
+            return padded_rows(operand, 63, (512, 1025))
+
+        def functionalized(operand: torch.Tensor) -> torch.Tensor:
+            torch._enable_functionalization(reapply_views=True)
+            try:
+                return copy(operand)
+            finally:
+                torch._disable_functionalization()
+
+        for transformed in (torch.func.functionalize(copy), functionalized) * 2:
+            self.assertTrue(torch.equal(transformed(x), expected))
+            torch.cuda.synchronize()
+            self.assertTrue(_no_zeros_were_made())
+        staged = _ready(x, 63)
+        self.assertFalse(torch._is_functional_tensor(staged))
+        self.assertFalse(any(map(torch._is_functional_tensor, _kept_rows())))
+        _assert_is_the_constant_pad(staged, x, 63)
+        for transformed in (torch.func.functionalize(copy), functionalized):
+            self.assertTrue(torch.equal(transformed(x), expected))
+        self.assertEqual(len(_kept_rows()), 1)
+
+    def test_a_row_that_does_not_fit_leaves_the_constant_pad(self) -> None:
+        # The call that starts a row is the constant pad first, so it
+        # allocates what it allocated before. Where the row of zeros does
+        # not fit, the call is the constant pad as before, and no further
+        # row of that dtype is asked of the device (a failed allocation
+        # walks PyTorch's out-of-memory path): the row it has keeps serving
+        # the blocks it holds, and every other call stays the constant pad's.
+        small = self._values(300, 1025, dtype=torch.bfloat16)
+        _assert_is_the_constant_pad(_ready(small, 63), small, 63)
+        key = (small.device.index, torch.bfloat16)
+        x = self._values(512, 1025, dtype=torch.bfloat16)
+        expected = torch.constant_pad_nd(x, [0, 63])
+        order: list[str] = []
+        pad_nd, zeros = torch.constant_pad_nd, torch.zeros
+
+        def padding(*args: Any, **kwargs: Any) -> torch.Tensor:
+            order.append("constant pad")
+            return pad_nd(*args, **kwargs)
+
+        def no_room(*args: Any, **kwargs: Any) -> torch.Tensor:
+            order.append("zeros")
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
+
+        with (
+            patch.object(torch, "constant_pad_nd", side_effect=padding),
+            patch.object(torch, "zeros", side_effect=no_room),
+        ):
+            self.assertTrue(torch.equal(padded_rows(x, 63, (512, 1025)), expected))
+            self.assertEqual(order, ["constant pad", "zeros"])
+            self.assertEqual(staged_operand._NO_ROOM, {key})
+            self.assertTrue(torch.equal(padded_rows(x, 63, (512, 1025)), expected))
+            self.assertEqual(order, ["constant pad", "zeros", "constant pad"])
+        self.assertEqual(zeros, torch.zeros)
+        # With memory again: no row is tried for a block the kept row does
+        # not hold, whatever its length ...
+        with patch.object(torch, "zeros", side_effect=AssertionError("asked again")):
+            for operand in (x, self._values(301, 1025, dtype=torch.bfloat16)):
+                staged = _ready(operand, 63)
+                _assert_is_the_constant_pad(staged, operand, 63)
+        self.assertFalse(staged_operand._FILLING)
+        self.assertEqual(list(staged_operand._BLOCKS), [(*key, (300, 63))])
+        # ... the kept row serves the blocks it holds ...
+        shorter = self._values(256, 1025, dtype=torch.bfloat16)
+        with patch.object(
+            torch, "constant_pad_nd", side_effect=AssertionError("padded")
+        ):
+            staged = padded_rows(shorter, 63, (256, 1025))
+        _assert_is_the_constant_pad(staged, shorter, 63)
+        self.assertEqual([row.numel() for row in _kept_rows()], [300 * 63])
+        # ... and another dtype has a row of its own.
+        half = self._values(512, 1025, dtype=torch.float16)
+        _assert_is_the_constant_pad(_ready(half, 63), half, 63)
+        self.assertEqual(len(_kept_rows()), 2)
+
+    def test_a_call_inside_another_call_leaves_the_tables_alone(self) -> None:
+        # One call at a time looks for a row. Python that PyTorch runs inside
+        # that call and that copies an operand itself (here from the fill
+        # event's query, as a finalizer could) takes the constant pad: the
+        # row is put where calls read it once, by the call that asked.
+        x = self._values(512, 1025, dtype=torch.bfloat16)
+        key = (x.device.index, torch.bfloat16)
+        padded_rows(x, 63, (512, 1025))
+        torch.cuda.synchronize()
+        row, event = staged_operand._FILLING[key]
+        inner: list[torch.Tensor] = []
+
+        class Reentering:
+            def query(self) -> bool:
+                inner.append(padded_rows(x, 63, (512, 1025)))
+                return event.query()
+
+        staged_operand._FILLING[key] = (row, Reentering())  # pyrefly: ignore[unsupported-operation]
+        with patch.object(torch, "cat", wraps=torch.cat) as concatenation:
+            outer = padded_rows(x, 63, (512, 1025))
+        self.assertEqual(concatenation.call_count, 1)
+        for staged in (outer, *inner):
+            _assert_is_the_constant_pad(staged, x, 63)
+        self.assertEqual(len(inner), 1)
+        self.assertEqual(staged_operand._ROWS, {key: [row]})
+        self.assertFalse(staged_operand._FILLING)
+        self.assertEqual(len(staged_operand._BLOCKS), 1)
+
+    def test_a_block_serves_calls_under_other_autograd_modes(self) -> None:
+        # The row is made once, under whatever mode its first call ran in:
+        # a row of an inference-mode call pads an operand that autograd
+        # tracks (the copy is then recorded as a concatenation, with the
+        # constant pad's gradient), and a row of an ordinary call pads an
+        # inference-mode operand.
+        values = self._values(5, 7)
+        with torch.inference_mode():
+            _assert_is_the_constant_pad(_ready(values, 3), values, 3)
+        tracked = values.clone().requires_grad_()
+        staged = padded_rows(tracked, 3, (5, 7))
+        _assert_is_the_constant_pad(staged, tracked, 3)
+        staged.sum().backward()
+        self.assertTrue(torch.equal(tracked.grad, torch.ones_like(values)))
+        half = values.to(torch.float16)
+        _assert_is_the_constant_pad(_ready(half, 2), half, 2)
+        with torch.inference_mode():
+            inference = half.clone()
+            _assert_is_the_constant_pad(padded_rows(inference, 2, (5, 7)), inference, 2)
+        self.assertEqual(len(staged_operand._BLOCKS), 2)
+
+    def test_calls_from_several_threads_read_one_row(self) -> None:
+        # Calls that find no block together: one of them at a time looks
+        # for a row and the others take the constant pad, as all do until the
+        # row's fill has completed, and no row that a call was given a block
+        # of is dropped.
+        x = self._values(512, 1025, dtype=torch.bfloat16)
+        expected = torch.constant_pad_nd(x, [0, 63])
+        start = threading.Barrier(8)
+        results: list[torch.Tensor] = []
+
+        def call() -> None:
+            start.wait()
+            for _ in range(20):
+                results.append(padded_rows(x, 63, (512, 1025)))
+
+        threads = [threading.Thread(target=call) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        torch.cuda.synchronize()
+        results.append(padded_rows(x, 63, (512, 1025)))
+        self.assertEqual(len(results), 161)
+        for staged in results:
+            self.assertTrue(torch.equal(staged, expected))
+        self.assertEqual(len(_kept_rows()), 1)
+        self.assertFalse(staged_operand._FILLING)
+        self.assertEqual(len(staged_operand._BLOCKS), 1)
+
+    def test_the_dependency_free_export_of_the_copy(self) -> None:
+        # What a dependency-free export of a staged kernel carries: the
+        # copy's source with tables of its own, which concatenates on the
+        # device as the runtime's does and leaves the runtime's tables alone.
+        helpers = _Helpers()
+        namespace = helpers.require(
+            "helion.runtime.cute.staged_operand", {"padded_rows"}
+        )
+        tree = ast.fix_missing_locations(
+            ast.Module(
+                body=[
+                    *ast.parse("from __future__ import annotations").body,
+                    *helpers.emit(),
+                ],
+                type_ignores=[],
+            )
+        )
+        scope: dict[str, Any] = {"types": types}
+        exec(compile(tree, "<standalone-helpers>", "exec"), scope)
+        exported = scope[namespace].padded_rows
+        x = self._values(512, 1025, dtype=torch.bfloat16)
+        _assert_is_the_constant_pad(exported(x, 63, (512, 1025)), x, 63)
+        torch.cuda.synchronize()
+        with patch.object(torch, "cat", wraps=torch.cat) as concatenation:
+            _assert_is_the_constant_pad(exported(x, 63, (512, 1025)), x, 63)
+        self.assertEqual(concatenation.call_count, 1)
+        self.assertTrue(_no_zeros_were_made())
+
+    def test_the_copy_under_cuda_graph_capture(self) -> None:
+        # A capture reads a row whose fill a call outside capture has found
+        # completed, a block of another shape included (a view of the row
+        # costs the graph no fill). Without such a row the capture is the
+        # constant pad and allocates nothing of its own: a row made inside a
+        # capture would hold nothing until the graph had run. That includes a
+        # capture right behind the eager call that allocated the row (a
+        # capture does not ask the fill's event).
+        x = self._values(512, 1025, dtype=torch.bfloat16)
+        expected = torch.constant_pad_nd(x, [0, 63])
+        with patch.object(torch, "cat", side_effect=AssertionError("concatenated")):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = padded_rows(x, 63, (512, 1025))
+            self.assertTrue(_no_zeros_were_made())
+            graph.replay()
+            self.assertTrue(torch.equal(captured, expected))
+            padded_rows(x, 63, (512, 1025))
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = padded_rows(x, 63, (512, 1025))
+            self.assertEqual(len(staged_operand._FILLING), 1)
+            self.assertFalse(staged_operand._BLOCKS)
+            graph.replay()
+            self.assertTrue(torch.equal(captured, expected))
+        _assert_is_the_constant_pad(padded_rows(x, 63, (512, 1025)), x, 63)
+        self.assertEqual(len(staged_operand._BLOCKS), 1)
+        narrow = self._values(256, 1025, dtype=torch.bfloat16)
+        with patch.object(
+            torch, "constant_pad_nd", side_effect=AssertionError("padded")
+        ):
+            graphs = []
+            for operand, pad in ((x, 63), (narrow, 31)):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = padded_rows(operand, pad, tuple(operand.shape))
+                graphs.append((graph, captured, operand, pad))
+        for graph, captured, operand, pad in graphs:
+            wanted = torch.constant_pad_nd(operand, [0, pad])
+            for _ in range(2):
+                captured.fill_(1)
+                graph.replay()
+                self.assertTrue(torch.equal(captured, wanted))
+        self.assertEqual(len(staged_operand._BLOCKS), 2)
+        self.assertEqual(len(_kept_rows()), 1)
 
 
 @pytest.mark.cuda

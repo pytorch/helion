@@ -666,9 +666,11 @@ def _no_cache_clear() -> None:
     """Cache clearer for the L2-resident regime (HELION_AUTOTUNE_L2_FLUSH=0)."""
 
 
+# The regimes that flush L2 before every timed call.
+PER_CALL_FLUSHED_REGIMES = ("call", "kernel")
 # The regimes a prelude can be timed in (``do_bench``'s ``prelude``): the
 # ones that flush before every timed call, which is where the prelude runs.
-PRELUDE_REGIMES = ("call", "kernel")
+PRELUDE_REGIMES = PER_CALL_FLUSHED_REGIMES
 
 
 def check_prelude_regime(regime: str) -> None:
@@ -1346,13 +1348,40 @@ def positive_central_mean(samples: Sequence[float]) -> float:
     return central_mean(positive) if positive else math.inf
 
 
+def host_staging_copies(fn: Callable[..., object]) -> int:
+    """How many operands one call of ``fn`` (a generated host function, a
+    partial of one, or a search's wrapper of one) copies before it launches
+    its kernel: the operands the CuTe backend re-lays out on the host for a
+    TensorMap (``stage_aligned_operands``: with PyTorch, or with a copy
+    kernel of the module). The generated module says so on the kernel object
+    the host function launches (``_helion_cute_host_staging_copies``), a
+    search's wrapper on itself (``PopulationBasedSearch``); 0 for every other
+    callable."""
+    target: object = fn
+    while isinstance(target, functools.partial):
+        target = target.func
+    copies = getattr(target, "_helion_cute_host_staging_copies", None)
+    if copies is None:
+        name = getattr(target, "__name__", None)
+        fn_globals = getattr(target, "__globals__", None)
+        if isinstance(name, str) and isinstance(fn_globals, dict):
+            copies = getattr(
+                fn_globals.get(f"_helion_{name}"),
+                "_helion_cute_host_staging_copies",
+                None,
+            )
+    return copies if type(copies) is int and copies > 0 else 0
+
+
 def launch_count(fn: Callable[..., object]) -> int:
     """How many kernels one call of ``fn`` (a generated host function, or a
     partial of one) launches: one, or what the host function of a multi-stage
     module says in ``_helion_cute_launches`` (the split-K workspace schedule,
     materialized fission). The kernels it declares in
     ``_helion_cute_kernels`` are not the count: a bounded cache declares two
-    and launches one of them."""
+    and launches one of them. A copy kernel that the host function launches
+    ahead of the kernel is among them; the operands a call copies, with that
+    kernel or with PyTorch, are counted apart (``host_staging_copies``)."""
     target: object = fn
     while isinstance(target, functools.partial):
         target = target.func
@@ -1362,11 +1391,13 @@ def launch_count(fn: Callable[..., object]) -> int:
 
 def _launches_several_kernels(fn: Callable[[], object]) -> bool:
     """Whether one call of ``fn`` launches more than one kernel
-    (``launch_count``). Timed eagerly, such a call's span counts the host's
-    gap between its launches whenever the host falls behind the per-call
-    flush; a CUDA graph replay, the form a deployed sequence runs, keeps
-    only the device-side gaps."""
-    return launch_count(fn) > 1
+    (``launch_count``), as one that copies an operand on the host ahead of
+    its kernel does too (``host_staging_copies``: a launch or more for each
+    copy). Timed eagerly, such a call's span counts the host's gap between
+    its launches whenever the host falls behind the per-call flush; a CUDA
+    graph replay, the form a deployed sequence runs, keeps only the
+    device-side gaps."""
+    return launch_count(fn) > 1 or host_staging_copies(fn) > 0
 
 
 def _replays_for_launches(fn: Callable[[], object], *, default_cudagraph: bool) -> bool:
@@ -3194,23 +3225,30 @@ def _release_l2_pins(cache: torch.Tensor) -> None:
     kernel's arguments, so once a candidate with an evict-last load policy
     has run, the candidates after it read those arguments warm, whatever
     they would read on cold ones -- the regime the final selection times
-    them in, each finalist on a private copy. On a B200, three configs of a
+    them in. On a B200, three configs of a
     13 us LayerNorm that read 11.9, 13.3 and 13.7 us on untouched arguments
     read 10.4, 10.9 and 11.1 us in every window after one such candidate
     ran on them, and 11.9, 13.3 and 13.8 us again after this release.
 
-    Reading the flush buffer (twice the L2) with evict-last loads displaces
-    every such line with the buffer's own. (A second sweep with evict-first
-    loads, meant to unpin the buffer's lines, changed no reading of a
-    pinning or a plain config, on shared or on private arguments; an
-    evict-first sweep alone displaces nothing.) A candidate's own evict-last
-    loads still take effect inside its window, as they do in the final
-    selection's.
+    Reading a buffer of the flush's size (twice the L2) with evict-last
+    loads displaces every such line with the buffer's own. (A second sweep
+    with evict-first loads, meant to unpin the buffer's lines, changed no
+    reading of a pinning or a plain config, on shared or on private
+    arguments; an evict-first sweep alone displaces nothing.) A candidate's
+    own evict-last loads still take effect inside its window, as they do in
+    the final selection's. The buffer's own lines stay in L2 for as long as
+    something touches them: ahead of a window the sweep therefore reads a
+    buffer that the window's flushes do not write
+    (``_release_window_l2_pins``).
 
     Behind a prelude (``do_bench``) every window of the search runs on the
     prelude's tensors, the final selection's too: its finalists get no
     private copies, so each of their windows starts with this release, on
-    either timer.
+    either timer. So does every window of a final selection that flushes
+    before every timed call (``do_bench``'s ``release_l2_pins``): its
+    finalists share one argument set, because a kernel's time depends on
+    where its operands sit
+    (``PopulationBasedSearch._final_selection_shares_arguments``).
     """
     assert cache.dtype == torch.int32 and cache.dim() == 1
     programs = cache.numel() // _L2_SWEEP_WIDTH
@@ -3221,6 +3259,70 @@ def _release_l2_pins(cache: torch.Tensor) -> None:
             programs, dtype=torch.int32, device=cache.device
         )
     _l2_sweep_kernel()[(programs,)](cache, sink, WIDTH=_L2_SWEEP_WIDTH)
+
+
+# The buffers ``_release_window_l2_pins`` reads, by the ``id`` of the flush
+# buffer each one stands beside, for as long as that flush buffer lives.
+_window_release_buffers: dict[int, torch.Tensor] = {}
+
+
+def _window_release_buffer(flush_buffer: torch.Tensor) -> torch.Tensor:
+    """A buffer of ``flush_buffer``'s size on its device that the window's
+    flushes do not write (``_release_window_l2_pins``).
+
+    The sweep reads the buffer's lines and keeps no value of them, so the
+    buffer is not filled. It lives as long as the flush buffer it stands
+    beside, the one window of a ``do_bench`` call: through the window
+    nothing else is put where its swept lines are, and behind the window it
+    goes back to the allocator with the flush's buffer, so a process holds
+    neither once its search is over. Where the device has no room for it
+    beside the flush's buffer the sweep reads that one, as it did before it
+    had a buffer of its own: the window then runs in an L2 that is partly
+    taken, and runs."""
+    key = id(flush_buffer)
+    buffer = _window_release_buffers.get(key)
+    if buffer is None:
+        try:
+            buffer = torch.empty_like(flush_buffer)
+        except torch.OutOfMemoryError:
+            return flush_buffer
+        _window_release_buffers[key] = buffer
+        weakref.finalize(flush_buffer, _window_release_buffers.pop, key, None)
+    return buffer
+
+
+def _release_window_l2_pins(flush_buffer: torch.Tensor) -> None:
+    """``_release_l2_pins`` ahead of a window whose flushes write
+    ``flush_buffer``: the sweep reads a buffer of its own
+    (``_window_release_buffer``), not the flush's.
+
+    The sweep leaves its buffer's lines in L2 with the evict-last hint. Where
+    that buffer is the one the window's flushes write, every flush touches
+    those lines again and they stay: the window's calls run in an L2 that is
+    partly taken. On a GB300, in one process, per call flushed from the
+    trace: cuBLAS's GEMM with a bias and ReLU epilogue on bf16 1024 x 1024 x
+    1024, and two configs of the same Helion kernel, one that loads its
+    operands plainly and one that loads them with evict-first hints (us):
+
+        ============================================  ======  =====  ===========
+        before the round of windows                   cuBLAS  plain  evict-first
+        ============================================  ======  =====  ===========
+        nothing, in a process that never swept        5.22    5.15   5.18
+        one sweep of the buffer the flushes write     5.50    5.34   5.25
+        nothing more: two rounds of windows later     5.41    5.28   5.18
+        one sweep of another buffer                   5.25    5.15   5.22
+        ============================================  ======  =====  ===========
+
+    The first sixteen calls behind either sweep read as the windows after
+    it, and a plain or an evict-first read of the flushes' buffer changed
+    nothing. That state is not a caller's, whose process never sweeps, and
+    it reorders configs: a search whose every candidate window began with
+    a sweep of the flushes' buffer ranked the evict-first config of the
+    table ahead of the plain one. Lines of a buffer that nothing touches
+    again go with the first flushes of the window, and the sweep displaces
+    a candidate's pinned operand lines as before (every call reads them,
+    which is what keeps them)."""
+    _release_l2_pins(_window_release_buffer(flush_buffer))
 
 
 def _traced_candidate_window(
@@ -3257,8 +3359,9 @@ def _traced_candidate_window(
     see a difference under about 14% of such a kernel.
     The window is traced instead (``_do_bench_kernel_durations``, the regime
     and the timer of a ``kernel`` final selection), on arguments no earlier
-    candidate left resident in L2 (``_release_l2_pins`` with the flush's
-    buffer; the final selection gives each finalist private copies for
+    candidate left resident in L2 (``_release_window_l2_pins``, as the
+    windows of a per-call flushed final selection start;
+    a selection in a warm regime gives each finalist private copies for
     that). A process that cannot trace keeps the event timer on the
     arguments as they are, for this and every later window alike. A window
     whose trace cannot be read (it does not split into its calls, or holds
@@ -3279,7 +3382,7 @@ def _traced_candidate_window(
         return None
     if prelude is None:
         # (behind a prelude ``do_bench`` has released them, for every timer)
-        _release_l2_pins(flush_buffer)
+        _release_window_l2_pins(flush_buffer)
     return _do_bench_kernel_durations(
         fn,
         clear_cache,
@@ -3317,6 +3420,7 @@ def do_bench(
     prelude: TimedPrelude | None = None,
     replay_batch_us: float | None = None,
     replay_batch_only: bool = False,
+    release_l2_pins: bool = False,
 ) -> float | tuple[float, ...]:
     """
     Benchmark the runtime of the provided function. By default, return the median runtime of :code:`fn` along with
@@ -3433,6 +3537,15 @@ def do_bench(
         thousandth of such a launch). In the resident regime a captured
         probe that exceeds the timing window and the batch target is its
         own sample.
+    :param release_l2_pins: Displace, before the window, the L2 lines that
+        earlier windows loaded or stored with an evict-last hint
+        (``_release_window_l2_pins``): the window runs on arguments it
+        shares with the windows of other candidates, as the finalists of a
+        final selection that flushes before every timed call do
+        (``PopulationBasedSearch._final_selection_shares_arguments``).
+        Only in the regimes that flush before every call
+        (``PER_CALL_FLUSHED_REGIMES``); behind a prelude, and in a search's
+        traced candidate window, the lines are released whatever this says.
     """
     from triton import runtime
     from triton.testing import _summarize_statistics
@@ -3490,6 +3603,10 @@ def do_bench(
     # The trace timers take a sequence's work apart from the flush: it runs
     # after their marker (``KernelSequenceWork``).
     trace_clear_cache = clear_cache
+    # Whether the caller's ``release_l2_pins`` has displaced the pinned lines
+    # ahead of this window: a window of batched replays then does not
+    # displace them a second time.
+    window_released = False
     if prelude is not None:
         check_prelude_regime(flush_mode)
         if grad_to_none is not None:
@@ -3507,10 +3624,16 @@ def do_bench(
         assert flush_buffer is not None
         # The windows of a search behind a prelude all run on the prelude's
         # tensors (no private copies, ``_release_l2_pins``).
-        _release_l2_pins(flush_buffer)
+        _release_window_l2_pins(flush_buffer)
         clear_cache = functools.partial(_flush_then_prelude, clear_cache, prelude)
         if not isinstance(prelude, KernelSequenceWork):
             trace_clear_cache = clear_cache
+    elif release_l2_pins and flush_mode in PER_CALL_FLUSHED_REGIMES:
+        # The window's arguments are other candidates' too: what their
+        # windows pinned must not read warm here.
+        assert flush_buffer is not None
+        _release_window_l2_pins(flush_buffer)
+        window_released = True
     calls = 1
     flush_replay: Callable[[], None] | None = None
     if benchmark_function is not fn:
@@ -3584,17 +3707,20 @@ def do_bench(
         and benchmark_function is not fn
         and flush_buffer is not None
         and not l2_flush_sweep_enabled()
+        and not window_released
     ):
         # A search's window of batched replays runs on the arguments its
         # earlier windows ran on, as a traced one does: the L2 lines those
         # windows pinned are displaced before its estimate and its timed
-        # replays (``_release_l2_pins``; inside a sweeping block every
-        # flush has displaced them). Other replay windows
+        # replays (``_release_window_l2_pins``, with a buffer that the
+        # batch's flushes do not write; inside a sweeping block every
+        # flush has displaced them, and a caller's ``release_l2_pins`` has
+        # ahead of the window). Other replay windows
         # (``HELION_BENCHMARK_CUDAGRAPH=1``, a call of several launches)
         # keep L2 as they find it, as before, and so does a pass of
         # ``interleaved_bench``, between its members: there every member
         # reads the lines that any member of the pass pinned.
-        _release_l2_pins(flush_buffer)
+        _release_window_l2_pins(flush_buffer)
 
     def flushed_launches_ms(count: int) -> float:
         batch_start = di.Event(enable_timing=True)

@@ -46,11 +46,13 @@ from helion._compiler.variable_origin import DeviceOrigin
 from helion._testing.cute_int8_kernels import nibble_linear
 from helion._testing.cute_int8_kernels import nibble_linear_folded
 from helion._testing.cute_mma_dag import CPU_DEVICE
+from helion._testing.cute_mma_dag import TF32_SE_BLOCK
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
+from helion._testing.cute_mma_dag import bind_se_block
 from helion._testing.cute_mma_dag import compiled_path_mark
+from helion._testing.cute_mma_dag import se_block_inputs
 from helion._testing.cute_mma_dag_stored import bmm_stored
 from helion._testing.cute_mma_dag_views import pair_load_offsets
-from helion._testing.cute_mma_dag_views import seeded_grad_x
 from helion._testing.cute_mma_dag_views import transposed_gram_wy
 from helion._testing.cute_mma_dag_views import transposed_seed_fwd
 from helion.exc import BackendUnsupported
@@ -8750,7 +8752,7 @@ def test_the_first_warp_seed_has_an_l2_evict_last_twin() -> None:
         cast("list[str]", spec.default_config().config["load_eviction_policies"])
     )
     # Behind the derived-route twin where the first warp seed has one.
-    dx = _bind_se_block("se_block_bwd_dx").config_spec
+    dx = bind_se_block("se_block_bwd_dx").config_spec
     seeds = [
         c.config
         for c in dx.compiler_seed_configs
@@ -8866,45 +8868,6 @@ def test_anchored_wy_seeds_the_neumann_chain_from_the_loaded_gram() -> None:
     assert f"{RT}.mma_" not in seed
 
 
-def _tf32_se_block_bwd_dw(
-    grad_out: torch.Tensor, x: torch.Tensor, s: torch.Tensor
-) -> torch.Tensor:
-    """``se_block_bwd_dw`` of the same tf32 form: the widened transposed half
-    tile of x as A, the derived chain as B."""
-    m, n = x.size()
-    grad_w = torch.zeros([n, n], dtype=torch.float32, device=x.device)
-    for tile_n1, tile_n2 in hl.tile([n, n]):
-        acc_w = hl.zeros([tile_n1, tile_n2], dtype=torch.float32)
-        for tile_m in hl.tile(m):
-            grad_to_w = (
-                2.0
-                * grad_out[tile_m, tile_n2].to(torch.float32)
-                * x[tile_m, tile_n2].to(torch.float32)
-                * s[tile_m, tile_n2].to(torch.float32)
-                * (1.0 - s[tile_m, tile_n2].to(torch.float32))
-            )
-            acc_w += x[tile_m, tile_n1].to(torch.float32).T @ grad_to_w
-        grad_w[tile_n1, tile_n2] = acc_w.to(x.dtype)
-    return grad_w
-
-
-TF32_SE_BLOCK: dict[str, Callable[..., torch.Tensor]] = {
-    "se_block_bwd_dx": seeded_grad_x,
-    "se_block_bwd_dw": _tf32_se_block_bwd_dw,
-}
-
-
-def _bind_se_block(name: str, *, precision: str | None = None) -> BoundKernel:
-    m, n = 256, 128
-    f16 = torch.float16
-    x = torch.empty((m, n), dtype=f16, device=CPU_DEVICE)
-    w = torch.empty((n, n), dtype=f16, device=CPU_DEVICE)
-    args: tuple[object, ...] = (x, x, w, x) if name == "se_block_bwd_dx" else (x, x, x)
-    settings = {} if precision is None else {"dot_precision": precision}
-    fn = TF32_SE_BLOCK[name]
-    return helion.kernel(fn, backend="cute", static_shapes=True, **settings).bind(args)  # type: ignore[arg-type]
-
-
 def test_fp32_matmuls_are_tf32_dots_under_the_default_precision() -> None:
     # ``acc += a @ b`` of fp32 tiles is traced as ``aten.addmm``: a tf32 dot
     # with the accumulator leading, like Triton's ``tl.dot`` runs the same
@@ -8912,7 +8875,7 @@ def test_fp32_matmuls_are_tf32_dots_under_the_default_precision() -> None:
     # widened transposed half tile, its B the derived ``2 * g * x * s *
     # (1 - s)`` fragment; dx's pre-seed ``acc += 2.0 * grad_out * s`` is a
     # half-typed derived value (torch promotion) seeding the carry.
-    dw = _bind_se_block("se_block_bwd_dw")
+    dw = bind_se_block("se_block_bwd_dw")
     assert dw.config_spec.cute_mma_dag is not None
     program = _program(dw)
     (dot,) = program.dots
@@ -8926,10 +8889,10 @@ def test_fp32_matmuls_are_tf32_dots_under_the_default_precision() -> None:
     assert (dot.a.kind, dot.a.pointwise, dot.a.trans) == ("load", True, True)
     assert dot.b.kind == "frag"
     assert (
-        _bind_se_block("se_block_bwd_dw", precision="ieee").config_spec.cute_mma_dag
+        bind_se_block("se_block_bwd_dw", precision="ieee").config_spec.cute_mma_dag
         is None
     )
-    dx = _bind_se_block("se_block_bwd_dx")
+    dx = bind_se_block("se_block_bwd_dx")
     assert dx.config_spec.cute_mma_dag is not None
     program = _program(dx)
     (dot,) = program.dots
@@ -9622,7 +9585,7 @@ def test_a_pointwise_operand_over_loaded_tiles_is_a_pass_chain() -> None:
     # dot reads: a pass chain, the subject of ``cute_mma_dag_derived``.  The
     # loaded B operand is not one; the knob's first choice (the default)
     # keeps the register-direct derived fragment and its exchange tile.
-    dx = _bind_se_block("se_block_bwd_dx")
+    dx = bind_se_block("se_block_bwd_dx")
     program = _program(dx)
     (dot,) = program.dots
     root = program.chain_root(dot.a)
@@ -9654,7 +9617,7 @@ def test_a_pointwise_operand_over_loaded_tiles_is_a_pass_chain() -> None:
     # dw's B operand (the same chain feeding B) and a bf16-typed chain
     # feeding a 16-bit dot are pass chains as well.
     for bound, role in (
-        (_bind_se_block("se_block_bwd_dw"), "b"),
+        (bind_se_block("se_block_bwd_dw"), "b"),
         (_bind_half_chain(), "a"),
     ):
         program = _program(bound)
@@ -9704,7 +9667,7 @@ def test_the_derived_route_has_no_subject_without_a_pass_chain() -> None:
             _config(64, 64, warps=4, stages=2, cute_mma_dag_derived="pass")
         )
     assert pinned.config["cute_mma_dag_derived"] == "exchange"
-    dx = _bind_se_block("se_block_bwd_dx")
+    dx = bind_se_block("se_block_bwd_dx")
     with dx.env:
         kept = dx.config_spec.normalized_config(
             _config(64, 64, 64, warps=4, stages=2, cute_mma_dag_derived="pass")
@@ -9743,7 +9706,7 @@ def test_the_derived_pass_writes_the_operand_tile_from_the_staged_sources() -> N
     # group into the single-copy A tile, then one barrier ahead of the
     # ``ldmatrix`` reads -- the exchange route's barrier count and shared
     # memory, a third of its shared-memory instructions.
-    dx = _bind_se_block("se_block_bwd_dx")
+    dx = bind_se_block("se_block_bwd_dx")
     program = _program(dx)
     (dot,) = program.dots
     root = program.chain_root(dot.a)
@@ -13740,20 +13703,6 @@ def test_the_hinted_decode_kernels_sass_has_no_collision_under_several_configs()
         assert torch.equal(out, plain), (block_n, warps)
 
 
-def _se_block(kernel: str) -> Callable[..., torch.Tensor]:
-    """The tf32 form of examples/se_block.py's backward (``TF32_SE_BLOCK`` in
-    test_cute_mma_dag): the example itself now runs half-operand matmuls."""
-    return TF32_SE_BLOCK[kernel]
-
-
-def _se_block_inputs(m: int = 512, n: int = 256) -> dict[str, torch.Tensor]:
-    g = torch.Generator(device=DEVICE).manual_seed(0)
-    x = _randn(g, m, n, dtype=torch.float16)
-    w = _randn(g, n, n, scale=0.05, dtype=torch.float16)
-    grad = _randn(g, m, n, dtype=torch.float16)
-    return {"x": x, "w": w, "s": torch.sigmoid(x @ w), "grad": grad}
-
-
 @_COMPILED_PATH
 @pytest.mark.cuda
 @pytest.mark.parametrize("derived", ("exchange", "pass"))
@@ -13777,8 +13726,8 @@ def test_se_block_backward_matches_the_triton_backend(
     # through the register-direct fragment (``exchange``) or is written by
     # the derived pass from the staged source tiles (``pass``).  Bit-equal
     # either way.
-    t = _se_block_inputs()
-    fn = _se_block(kernel)
+    t = se_block_inputs()
+    fn = TF32_SE_BLOCK[kernel]
     if kernel == "se_block_bwd_dw":
         args: tuple[object, ...] = (t["grad"], t["x"], t["s"])
     else:

@@ -27,6 +27,7 @@ from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_fragment import IntegerFragment
 from ....autotuner.config_fragment import PowerOfTwoFragment
 from ....exc import InvalidConfig
+from ..cache_hint_forms import STAGED_LOAD_L2_HINTS
 from ..cp_async_operand import TCGEN05_CP_ASYNC_A_BLOCK_KS
 from ..cp_async_operand import TCGEN05_CP_ASYNC_A_TILE_M
 from ..cute_epilogue import fanout_pre_wait_stages_rowvec_aux
@@ -37,18 +38,29 @@ from ..cute_warp_mma_gemm import MATMUL_FAMILIES
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_TCGEN05
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
+from ..cute_warp_mma_gemm import WARP_MMA_AUX_LOAD_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_DEFAULT_AUX_LOAD
+from ..cute_warp_mma_gemm import WARP_MMA_DEFAULT_K_SPLIT
+from ..cute_warp_mma_gemm import WARP_MMA_DEFAULT_STAGES
 from ..cute_warp_mma_gemm import WARP_MMA_DEFAULT_WARPS
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_K_SPLIT_CHOICES
+from ..cute_warp_mma_gemm import WARP_MMA_K_SPLIT_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_MAX_BM
 from ..cute_warp_mma_gemm import WARP_MMA_MAX_BN
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BM
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
+from ..cute_warp_mma_gemm import WARP_MMA_STAGE_CHOICES
+from ..cute_warp_mma_gemm import WARP_MMA_STAGES_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARP_CHOICES
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
+from ..cute_warp_mma_gemm import warp_mma_k_split_reason
 from ..cute_warp_mma_gemm import warp_mma_k_step
 from ..cute_warp_mma_gemm import warp_mma_max_legal_warps
+from ..cute_warp_mma_gemm import warp_mma_staged_chunks
 from ..cute_warp_mma_gemm import warp_mma_tile_reason
 from ..cute_warp_mma_gemm import warp_mma_warp_layout
+from ..cutedsl_compat import hinted_cp_async_available
 from ..dense_aligned_n import ALL_ALIGNED_N_CHOICES
 from ..dense_aligned_n import ALL_PAIR_ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
@@ -108,6 +120,9 @@ from ..strategies import TCGEN05_LEGAL_SMEM_SWIZZLE_BYTES
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_DEFAULT
+from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_DEFAULT
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEYS
 from ..strategies import TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY
@@ -119,6 +134,7 @@ from ..strategies import TCGEN05_WARP_SPEC_STORE_WARPS_KEY
 from ..strategies import Tcgen05LayoutStrategy
 from ..strategies import Tcgen05PersistenceModel
 from ..strategies import Tcgen05Strategy
+from ..strategies import even_round_grid
 from ..strategies import layout_overrides_from_config
 from ..strategies import tcgen05_epilogue_subtile_m
 from ..strategies import tcgen05_explicit_epilogue_tile_supported
@@ -140,6 +156,7 @@ from ..tcgen05_constants import TCGEN05_A_SOURCE_CHOICES
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_SMEM
 from ..tcgen05_constants import TCGEN05_A_SOURCE_TMEM
+from ..tcgen05_constants import TCGEN05_AB_RING_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_BEFORE_SUBTILE_LOOP
 from ..tcgen05_constants import TCGEN05_ACC_WAIT_PLACEMENT_CONFIG_KEY
@@ -240,6 +257,9 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_TWO_CTA_SOURCE_M_TILE_CHOICES
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
 from ..tcgen05_constants import TCGEN05_K_PARTS_FIXED_COORDS
+from ..tcgen05_constants import TCGEN05_L2_POLICY_A_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_CONFIG_KEYS
+from ..tcgen05_constants import TCGEN05_L2_POLICY_NONE
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_BLOCK_SIZES
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CLUSTER_M
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
@@ -311,6 +331,7 @@ from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_config_thread_ow
 from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
 from ..tcgen05_constants import tcgen05_role_launch_n_width
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
+from ..tcgen05_constants import tcgen05_split_ring_depths
 from ..tcgen05_constants import tcgen05_swap_ab_block_ks
 from ..tcgen05_constants import tcgen05_swap_ab_block_ms
 from ..tcgen05_constants import tcgen05_swapped_prologue_padded_n
@@ -1675,19 +1696,118 @@ def _roots_share_tile(state: CuteTcgen05Config, config: dict[str, object]) -> bo
     return len(sizes) == 1
 
 
+def _normalize_warp_mma_k_split(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    k: int,
+    tile: tuple[object, object],
+    bk: object,
+    dtype: torch.dtype,
+    fix_invalid: bool,
+) -> None:
+    """``cute_warp_mma_k_split`` on the register-MMA tile ``config`` names,
+    once the tile itself is one the family runs
+    (``warp_mma_k_split_reason``): refused, or under ``fix_invalid`` taken
+    down to the largest split below it that the tile runs (1 runs on every
+    tile)."""
+    requested = config.get(WARP_MMA_K_SPLIT_KEY, WARP_MMA_DEFAULT_K_SPLIT)
+    if requested == WARP_MMA_DEFAULT_K_SPLIT and type(requested) is int:
+        return
+    bm, bn = tile
+    warps = config.get(WARP_MMA_WARPS_KEY, WARP_MMA_DEFAULT_WARPS)
+    stages = config.get(WARP_MMA_STAGES_KEY, WARP_MMA_DEFAULT_STAGES)
+
+    def reason(k_split: object) -> str | None:
+        if any(
+            type(value) is not int for value in (bm, bn, bk, warps, stages, k_split)
+        ):
+            return f"{WARP_MMA_K_SPLIT_KEY} and the tile it splits must be integers"
+        return warp_mma_k_split_reason(
+            k=k,
+            bm=cast("int", bm),
+            bn=cast("int", bn),
+            bk=cast("int", bk),
+            warps=cast("int", warps),
+            k_split=cast("int", k_split),
+            dtype=dtype,
+            stages=cast("int", stages),
+            whole_m=facts._warp_mma_whole_m(state),
+        )
+
+    refusal = reason(requested)
+    if refusal is None:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(
+            f"{WARP_MMA_FAMILY_KEY}={MATMUL_FAMILY_WARP_MMA!r}: {refusal}"
+        )
+    config[WARP_MMA_K_SPLIT_KEY] = next(
+        (
+            choice
+            for choice in sorted(WARP_MMA_K_SPLIT_CHOICES, reverse=True)
+            if type(requested) is int and choice < requested and reason(choice) is None
+        ),
+        WARP_MMA_DEFAULT_K_SPLIT,
+    )
+
+
 def _pin_warp_mma_inert_knobs(
-    state: CuteTcgen05Config, config: dict[str, object]
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
     """Pin every knob the register-MMA body ignores to its default so equal
     kernels share one autotune identity: the tcgen05 pipeline knobs, the
     rasterization knobs of the (replaced) Helion grid, the per-block thread /
-    vector / lane-layout knobs, the indexing choice and the occupancy hint."""
-    for key, fragment in surface.optional_fragments(state, for_search=True).items():
-        if key in (WARP_MMA_FAMILY_KEY, WARP_MMA_WARPS_KEY, "cute_pdl"):
+    vector / lane-layout knobs, the indexing choice and the occupancy hint.
+
+    The operand L2 policies stay where the family's packets can carry them
+    (hinted ``cp.async``, which needs a disassembler for its SASS check:
+    ``cutedsl_compat.hinted_cp_async_available``)."""
+    search_fragments = surface.optional_fragments(state, for_search=True)
+    hinted_packets = hinted_cp_async_available()
+    for key, fragment in search_fragments.items():
+        if key in (
+            WARP_MMA_FAMILY_KEY,
+            WARP_MMA_WARPS_KEY,
+            WARP_MMA_STAGES_KEY,
+            WARP_MMA_AUX_LOAD_KEY,
+            WARP_MMA_K_SPLIT_KEY,
+            "cute_pdl",
+        ):
             # The family's own knobs, and the dependent launch it honors.
+            continue
+        if (
+            key in TCGEN05_L2_POLICY_CONFIG_KEYS
+            and hinted_packets
+            # (a GEMM of one row: the family's A packets are predicated per
+            # lane and take no hint, ``surface.operand_l2_policy_search_keys``)
+            and not (state.single_row_gemm and key == TCGEN05_L2_POLICY_A_CONFIG_KEY)
+        ):
             continue
         if key in config:
             config[key] = fragment.default()
+    # A policy that no config of this kernel may name (a grouped bind, an
+    # operand prologue: ``surface.operand_l2_policy_admitted``) is refused
+    # here as it is for the tcgen05 family, and reset by the fix pass, ahead
+    # of the drop below, which would hide it from the later check.
+    _normalize_operand_l2_policy(state, config, fix_invalid=fix_invalid)
+    for key in (
+        *TCGEN05_L2_POLICY_CONFIG_KEYS,
+        TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY,
+        WARP_MMA_AUX_LOAD_KEY,
+        WARP_MMA_K_SPLIT_KEY,
+    ):
+        # Where the family runs alone (a cast operand) the operand L2
+        # policies are admitted and are no coordinates of the search
+        # (``surface.operand_l2_policy_search_enabled``), and neither are
+        # the rounds of the tcgen05 pipeline's launch grid, so normalization
+        # fills no default for them: a carried value is dropped, and the
+        # config is its plain twin. The family's aux load is no coordinate
+        # of a kernel without an aux operand, and is dropped the same way;
+        # so is the K split of a body that runs one warp an atom, once
+        # normalization has refused or reset a split it carried.
+        if key not in search_fragments:
+            config.pop(key, None)
     for key in (
         # The grouped row-union carrier's coverage coordinates select the
         # tcgen05 lowering of the same dense union; the family lowers it
@@ -1741,6 +1861,10 @@ def _normalize_warp_mma_family(
                 f"got {family!r}"
             )
     if not state.tcgen05_family_admitted and family != MATMUL_FAMILY_WARP_MMA:
+        # (A GEMM of one row keeps the tcgen05 family, ``single_row_gemm``:
+        # a provided config that does not name the register-MMA family runs
+        # the tcgen05 family's zero-filled tile, ``tcgen05_shape_rejected``,
+        # or the SIMT GEMV family it names.)
         # An in-register integer cast operand: TMA packets cannot carry
         # the cast to the tensor core, so the tcgen05 family (explicit or
         # the implied default) cannot run this kernel.
@@ -1835,9 +1959,21 @@ def _normalize_warp_mma_family(
                             block_sizes[k_index] = canon_bk
                             config["block_sizes"] = block_sizes
                     config["pid_type"] = "flat"
-                    _pin_warp_mma_inert_knobs(state, config)
-                    if WARP_MMA_WARPS_KEY in config:
-                        config[WARP_MMA_WARPS_KEY] = WARP_MMA_DEFAULT_WARPS
+                    _pin_warp_mma_inert_knobs(state, config, fix_invalid=fix_invalid)
+                    # (the register-MMA family's own knobs, and the operand
+                    # policies its hinted packets carry, are inert here too)
+                    for key, default in (
+                        (WARP_MMA_WARPS_KEY, WARP_MMA_DEFAULT_WARPS),
+                        (WARP_MMA_STAGES_KEY, WARP_MMA_DEFAULT_STAGES),
+                        (WARP_MMA_AUX_LOAD_KEY, WARP_MMA_DEFAULT_AUX_LOAD),
+                        (WARP_MMA_K_SPLIT_KEY, WARP_MMA_DEFAULT_K_SPLIT),
+                        *(
+                            (policy_key, TCGEN05_L2_POLICY_NONE)
+                            for policy_key in TCGEN05_L2_POLICY_CONFIG_KEYS
+                        ),
+                    ):
+                        if key in config:
+                            config[key] = default
                     return
     if family == MATMUL_FAMILY_WARP_MMA:
         problem = facts._warp_mma_problem(state)
@@ -1861,7 +1997,10 @@ def _normalize_warp_mma_family(
                 block_sizes[k_index],
             )
             warps = config.get(WARP_MMA_WARPS_KEY, WARP_MMA_DEFAULT_WARPS)
-            values_are_ints = all(type(value) is int for value in (bm, bn, bk, warps))
+            stages = config.get(WARP_MMA_STAGES_KEY, WARP_MMA_DEFAULT_STAGES)
+            values_are_ints = all(
+                type(value) is int for value in (bm, bn, bk, warps, stages)
+            )
             reason = (
                 warp_mma_tile_reason(
                     m=m,
@@ -1872,28 +2011,41 @@ def _normalize_warp_mma_family(
                     bk=cast("int", bk),
                     warps=cast("int", warps),
                     dtype=dtype,
+                    stages=cast("int", stages),
+                    whole_k=facts._warp_mma_whole_k(state),
+                    whole_m=facts._warp_mma_whole_m(state),
                 )
                 if values_are_ints
-                else "tile sizes and the warp count must be integers"
+                else "tile sizes, the warp count and the ring depth must be integers"
             )
             if reason is not None:
                 if not fix_invalid:
                     raise InvalidConfig(f"{WARP_MMA_FAMILY_KEY}={family!r}: {reason}")
                 k_step = warp_mma_k_step(dtype)
-                new_bm = facts._warp_mma_largest_divisor(
-                    m,
-                    bm if type(bm) is int else WARP_MMA_MAX_BM,
-                    low=WARP_MMA_MIN_BM,
-                    high=WARP_MMA_MAX_BM,
+                # (A requested size below the family's floor is raised to
+                # it: the divisor search starts at the request.)
+                requested_bm = (
+                    max(bm, WARP_MMA_MIN_BM) if type(bm) is int else WARP_MMA_MAX_BM
                 )
+                new_bm: int | None
+                if facts._warp_mma_whole_m(state):
+                    # (a cast operand and the grouped row union run whole M
+                    # tiles)
+                    new_bm = facts._warp_mma_largest_divisor(
+                        m, requested_bm, low=WARP_MMA_MIN_BM, high=WARP_MMA_MAX_BM
+                    )
+                else:
+                    # Any tile height the family runs: the last M tile may be
+                    # partial (``warp_mma_tile_reason``).
+                    new_bm = 1 << (min(requested_bm, WARP_MMA_MAX_BM).bit_length() - 1)
                 new_bn = facts._warp_mma_largest_divisor(
                     n,
-                    bn if type(bn) is int else WARP_MMA_MAX_BN,
+                    max(bn, WARP_MMA_MIN_BN) if type(bn) is int else WARP_MMA_MAX_BN,
                     low=WARP_MMA_MIN_BN,
                     high=WARP_MMA_MAX_BN,
                 )
                 new_bk = facts._warp_mma_largest_divisor(
-                    k, bk if type(bk) is int else k, low=k_step, high=k
+                    k, max(bk, k_step) if type(bk) is int else k, low=k_step, high=k
                 )
                 if new_bk is not None and new_bk % k_step:
                     new_bk = None
@@ -1901,22 +2053,82 @@ def _normalize_warp_mma_family(
                     config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_TCGEN05
                     family = MATMUL_FAMILY_TCGEN05
                 else:
-                    block_sizes[m_index] = new_bm
-                    block_sizes[n_index] = new_bn
-                    block_sizes[k_index] = new_bk
                     requested = warps if type(warps) is int else WARP_MMA_DEFAULT_WARPS
-                    legal = [
-                        choice
-                        for choice in WARP_MMA_WARP_CHOICES
-                        if choice <= requested
-                        and warp_mma_warp_layout(new_bm, new_bn, choice) is not None
-                    ]
-                    config[WARP_MMA_WARPS_KEY] = (
-                        max(legal)
-                        if legal
-                        else warp_mma_max_legal_warps(new_bm, new_bn)
-                    )
+                    # The requested ring where the repaired tile runs it,
+                    # else the whole K, else the deepest ring that fits; a
+                    # tile that stages too much for every one of them (a
+                    # cast operand's whole K, say) is halved along its
+                    # longer side until one does.
+                    repaired = None
+                    while repaired is None:
+                        legal = [
+                            choice
+                            for choice in WARP_MMA_WARP_CHOICES
+                            if choice <= requested
+                            and warp_mma_warp_layout(new_bm, new_bn, choice) is not None
+                        ]
+                        new_warps = (
+                            max(legal)
+                            if legal
+                            else warp_mma_max_legal_warps(new_bm, new_bn)
+                        )
+                        repaired = next(
+                            (
+                                (new_bm, new_bn, new_warps, choice)
+                                for choice in (
+                                    stages,
+                                    WARP_MMA_DEFAULT_STAGES,
+                                    *sorted(WARP_MMA_STAGE_CHOICES, reverse=True),
+                                )
+                                if type(choice) is int
+                                and warp_mma_tile_reason(
+                                    m=m,
+                                    n=n,
+                                    k=k,
+                                    bm=new_bm,
+                                    bn=new_bn,
+                                    bk=new_bk,
+                                    warps=new_warps,
+                                    dtype=dtype,
+                                    stages=choice,
+                                    whole_k=facts._warp_mma_whole_k(state),
+                                    whole_m=facts._warp_mma_whole_m(state),
+                                )
+                                is None
+                            ),
+                            None,
+                        )
+                        if repaired is not None:
+                            break
+                        if new_bm > WARP_MMA_MIN_BM and (
+                            new_bm >= new_bn or new_bn == WARP_MMA_MIN_BN
+                        ):
+                            new_bm //= 2
+                        elif new_bn > WARP_MMA_MIN_BN:
+                            new_bn //= 2
+                        else:
+                            break
+                    if repaired is None:
+                        config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_TCGEN05
+                        family = MATMUL_FAMILY_TCGEN05
+                    else:
+                        (
+                            block_sizes[m_index],
+                            block_sizes[n_index],
+                            config[WARP_MMA_WARPS_KEY],
+                            config[WARP_MMA_STAGES_KEY],
+                        ) = repaired
+                        block_sizes[k_index] = new_bk
             if family == MATMUL_FAMILY_WARP_MMA:
+                _normalize_warp_mma_k_split(
+                    state,
+                    config,
+                    k=k,
+                    tile=(block_sizes[m_index], block_sizes[n_index]),
+                    bk=block_sizes[k_index],
+                    dtype=dtype,
+                    fix_invalid=fix_invalid,
+                )
                 leading_index = facts._config_block_index(
                     state, state.matmul_leading_block_id
                 )
@@ -1940,7 +2152,18 @@ def _normalize_warp_mma_family(
                     family = MATMUL_FAMILY_TCGEN05
                 else:
                     config["pid_type"] = "flat"
-                    _pin_warp_mma_inert_knobs(state, config)
+                    ring = config.get(WARP_MMA_STAGES_KEY, WARP_MMA_DEFAULT_STAGES)
+                    chunk = block_sizes[k_index]
+                    if (
+                        type(ring) is int
+                        and ring != WARP_MMA_DEFAULT_STAGES
+                        and type(chunk) is int
+                        and warp_mma_staged_chunks(k, chunk, ring) == k // chunk
+                    ):
+                        # A ring no shorter than the K loop is the whole-K
+                        # staging: one kernel, one identity.
+                        config[WARP_MMA_STAGES_KEY] = WARP_MMA_DEFAULT_STAGES
+                    _pin_warp_mma_inert_knobs(state, config, fix_invalid=fix_invalid)
                     return
     # tcgen05 family (explicit or implied): the admitted register-MMA
     # search widened the M / N floors; clamp them back the way the block
@@ -1965,6 +2188,12 @@ def _normalize_warp_mma_family(
             block_sizes[index] = floor
     if fix_invalid and WARP_MMA_WARPS_KEY in config:
         config[WARP_MMA_WARPS_KEY] = WARP_MMA_DEFAULT_WARPS
+    if fix_invalid and WARP_MMA_STAGES_KEY in config:
+        config[WARP_MMA_STAGES_KEY] = WARP_MMA_DEFAULT_STAGES
+    if fix_invalid and WARP_MMA_AUX_LOAD_KEY in config:
+        config[WARP_MMA_AUX_LOAD_KEY] = WARP_MMA_DEFAULT_AUX_LOAD
+    if fix_invalid and WARP_MMA_K_SPLIT_KEY in config:
+        config[WARP_MMA_K_SPLIT_KEY] = WARP_MMA_DEFAULT_K_SPLIT
     if demoted_simt_gemv and fix_invalid and state.prologue_active:
         _normalize_prologue_config(state, config, fix_invalid=True)
 
@@ -2017,6 +2246,33 @@ def _one_wave_cluster_n2_is_valid(state: CuteTcgen05Config, bn: object) -> bool:
         and n % bn == 0
         and (n // bn) % 2 == 0
     )
+
+
+def edge_pair128_cluster_n2_is_valid(state: CuteTcgen05Config, bn: object) -> bool:
+    """Whether the edge K-tail family's 128-row pair on ``bn``-wide tiles
+    may run 2x2 clusters (``tcgen05_cluster_n=2``: A multicast across the
+    two pairs that share an M tile).
+
+    The pair stores every tile through one clipped TMA store, so the two
+    pairs of a cluster walk one tile stream over a partial last N tile as
+    over whole ones; the cluster needs an even N tile count
+    (``_cluster_n2_n_tile_refusal``). GB300, CUDA graphs over cold inputs,
+    2x1 -> 2x2 clusters of the 128x128 pair (cuBLAS): bf16 1000^3 6.63 ->
+    6.02 us (6.1 to 6.2), with b stored [N, K] 6.12 -> 5.74 (6.0). Over
+    whole M and N tiles it brings nothing (bf16 1024x1024x1000: 5.44 on
+    either), so the search draws it and the seeds carry a twin; a single
+    ragged edge keeps one N cluster (``single_edge_k_tail_cluster_n2``).
+    """
+    extents = state.matmul_compile_time_static_extents
+    if (
+        state.matmul_has_leading_passthrough
+        or extents is None
+        or type(bn) is not int
+        or bn <= 0
+    ):
+        return False
+    n = extents[1]
+    return isinstance(n, int) and n > 0 and -(-n // bn) % 2 == 0
 
 
 def _pair_cluster_n2_is_valid(state: CuteTcgen05Config, bm: object, bn: object) -> bool:
@@ -2111,6 +2367,13 @@ def cluster_m2_bk_is_valid(
         )
     if constraints.static_k % bk == 0:
         return constraints.static_k // bk <= constraints.max_k_tiles
+    if constraints.k_tail:
+        # (the pair's producer zero-fills a partial last k-block past the
+        # first: ``Tcgen05ClusterM2SearchConstraints.k_tail``)
+        return (
+            constraints.static_k > bk
+            and -(-constraints.static_k // bk) <= constraints.max_k_tiles
+        )
     return False
 
 
@@ -2424,7 +2687,9 @@ def _project_one_cta_sample_onto_batched_pair128(
 
 
 def plain_pair128_admitted(state: CuteTcgen05Config) -> bool:
-    """Whether a 16-bit plain GEMM may run 128-row CTA pairs
+    """Whether a 16-bit plain GEMM, or on the edge K-tail family one whose
+    epilogue reads row vectors (``edge_pair128_rowvec_aux``), may run
+    128-row CTA pairs
     (``tcgen05_cta_group="two"`` on ``block_m=128``: each CTA owns 64 rows
     of the pair tile): one on the edge K-tail or the one-wave family whose
     256-row pairs cannot occupy every SM once (fewer pairs than half the
@@ -2440,6 +2705,48 @@ def plain_pair128_admitted(state: CuteTcgen05Config) -> bool:
     (cuBLAS 7.75; GB300, CUDA graphs over cold inputs, 13 AB stages).
     """
     return bool(plain_pair128_widths(state))
+
+
+def edge_pair128_rowvec_aux(state: CuteTcgen05Config) -> bool:
+    """Whether a kernel with auxiliary loads runs the edge K-tail family's
+    128-row pairs: its epilogue reads broadcast vectors only (``acc +
+    bias[n]``) and writes one row-major output. With row vectors alone every
+    tile, fringe tiles included, takes the pair's clipped TMA store when the
+    rows load behind the accumulator wait (``cute_mma``'s
+    ``tcgen05_partial_output_tma_store``; ``smem.simt_aux_partial_output_fits``).
+    A column vector beside the rows (``acc * scale[m, :] + bias[n]``) sends
+    the fringe pairs to the masked SIMT store and keeps the family all the
+    same: on the shape timed, a ragged M (1000^3), the kernel's other
+    default is the flat base tile. Over whole M tiles (1024x1024x1000,
+    1024x1000x1000) its other default is the flat 64x64x64 tile and the
+    family's is the pair with ``pre_acc_wait``, which was not timed with a
+    column vector.
+
+    bf16 1000^3 with b stored [N, K] and a bias row (GB300, CUDA graphs over
+    cold inputs; cuBLASLt 6.1 to 6.2 us): the flat one-CTA winner of the
+    search without these pairs 8.4, the 128x128 pair with ``post_acc_wait``
+    6.2 to 6.3 and 5.8 in 2x2 clusters, with ``pre_acc_wait`` (its fringe
+    pairs on the SIMT store) 14.1, the 256-row pair 10.1. The same shape
+    with ``acc * scale[m, :] + bias[n]`` at autotune-off: the 128x128 pair
+    7.4, the flat 128x16x16 base tile 35.6 (the bias kernel on its pair
+    6.8, on that base tile 35.6).
+    """
+    constraints = state.cluster_m2_search_constraints
+    pipeline_facts = state.pipeline_smem_facts
+    rowvec_facts = state.rowvec_aux_facts
+    return (
+        constraints is not None
+        and constraints.allow_edge_k_tail_family
+        and state.aux_kernel_detected
+        and not state.exact_shape_aux_kernel_detected
+        and rowvec_facts is not None
+        and bool(rowvec_facts.rows)
+        and rowvec_facts.output_count == 1
+        and not rowvec_facts.exact_aux_itemsizes
+        and not rowvec_facts.ring_aux_itemsizes
+        and pipeline_facts is not None
+        and not pipeline_facts.output_column_major
+    )
 
 
 def narrow_n_stream_pair128_width(state: CuteTcgen05Config) -> int | None:
@@ -2541,7 +2848,7 @@ def plain_pair128_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
         )
         or pipeline_facts is None
         or pipeline_facts.input_dtype_bytes != 2
-        or state.aux_kernel_detected
+        or (state.aux_kernel_detected and not edge_pair128_rowvec_aux(state))
         or TCGEN05_TWO_CTA_SEED_PID_TYPE not in state.allowed_pid_types
         or extents is None
         or fragments is None
@@ -2666,8 +2973,8 @@ def _project_pair128_search_config(
     on a ``bm <= 128`` tile of a family that admits 128-row pairs onto a
     validated 128-row pair tile: the sampled N tile where the family runs
     it (``plain_pair128_widths``), else its widest; one N tile per pair (no N
-    multicast) but for the 64-wide pair's sampled 2x2 cluster, a K tile the
-    family admits and an AB depth that fits the pair's SMEM. False when the
+    multicast) but for the edge K-tail family's sampled 2x2 cluster, a K tile
+    the family admits and an AB depth that fits the pair's SMEM. False when the
     pair is not admitted, no K tile qualifies, or the sample is a 256-row
     tile, which keeps the 256-row projections.
     """
@@ -2712,19 +3019,23 @@ def _project_pair128_search_config(
     block_sizes[n_index] = bn
     block_sizes[k_index] = bk
     config["tcgen05_cluster_m"] = 2
-    # The edge K-tail family's 64-wide pair keeps a sampled 2x2 cluster (A
-    # multicast across the two pairs of a cluster) where its N tiles pair; the
-    # paired pipeline admits it or the config's own repair drops it
+    # The edge K-tail family's pairs keep a sampled 2x2 cluster (A multicast
+    # across the two pairs of a cluster) where their N tiles pair; the paired
+    # pipeline admits it or the config's own repair drops it
     # (``seeds._paired_pipeline_parameters``). Each CTA streams half its A rows
     # per K step: bf16 128x4096x1000 with b stored [K, N] on 64 pairs of
     # 128x64, of cuBLAS (nvjet 64x64 2-CTA tiles in 2x2 clusters): 0.76 on 2x1
-    # clusters, 1.02 on 2x2. The 128-wide pair, and the whole-K one-wave
-    # family, keep one N tile per pair, as measured.
+    # clusters, 1.02 on 2x2. The 128-wide pair takes it over a partial last N
+    # tile too (``edge_pair128_cluster_n2_is_valid``). The whole-K one-wave
+    # family keeps one N tile per pair, as measured.
     if not (
         constraints.allow_edge_k_tail_family
-        and bn < 128
         and config.get("tcgen05_cluster_n", 1) == 2
-        and _one_wave_cluster_n2_is_valid(state, bn)
+        and (
+            _one_wave_cluster_n2_is_valid(state, bn)
+            if bn < 128
+            else edge_pair128_cluster_n2_is_valid(state, bn)
+        )
     ):
         config["tcgen05_cluster_n"] = 1
     config["tcgen05_acc_stages"] = 2
@@ -4088,6 +4399,12 @@ def _fix_cluster_m2_search_config(
             (
                 not state.aux_kernel_detected
                 or (aux_tma_pair and sampled_bk in _AUX_TMA_EDGE_PAIR_BLOCK_KS)
+                # (a row-vector epilogue's explicit 128-row pair:
+                # ``edge_pair128_rowvec_aux``, projected below)
+                or (
+                    config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
+                    and plain_pair128_admitted(state)
+                )
             )
             and isinstance(sampled_bk, int)
             and not isinstance(sampled_bk, bool)
@@ -4323,6 +4640,16 @@ def _fix_cluster_m2_search_config(
         # mutated placement variants.
         sampled_l2_groupings = config.get("l2_groupings")
         config.update(tcgen05_two_cta_edge_k_tail_seed_overrides())
+        if (
+            config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
+            == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        ):
+            # The family's accumulator wait sits before the subtile loop,
+            # which per-subtile loads cannot precede (strict normalization
+            # refuses the pair: ``normalize_pre_pid_type``).
+            config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+            )
         if state.aux_kernel_detected and facts._has_any_matmul_fact_edge_tile(
             state, config
         ):
@@ -5442,6 +5769,70 @@ def _normalize_batch_raster(
         )
 
 
+def _normalize_operand_l2_policy(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``tcgen05_l2_policy_a`` / ``_b`` name a policy on a dense GEMM only
+    (``surface.operand_l2_policy_admitted``, which also refuses a kernel
+    with an operand prologue; a config with a grouped mode
+    runs a grouped schedule on a kernel without the worklist facts). A
+    rank-3 operand tiled by a per-tile group coordinate without a grouped
+    mode runs the dense pipeline on one TensorMap and takes a policy. So
+    does a batched GEMM, whose TMA copies also take the hint that
+    ``load_eviction_policies`` names (``surface.batched_tma_hints``): one
+    copy takes one ``cache_policy``, so its config names a policy or such
+    a hint, not both (the register-MMA family issues no TMA copy, and its
+    packets take the policy alone).
+
+    A policy carried onto a grouped bind, beside a grouped mode or beside
+    a batch's hint (config reuse across kernels) is reset by the fix pass
+    and rejected by validation; the optional fragments validate the value
+    itself. Three
+    stagings issue no copy that carries the word, and the policy is inert
+    there (such configs render one source): an operand a scalar producer
+    stages, the epilogue warps' ``cp.async`` A, and the split-K workspace
+    schedule, which builds its producer's config itself.
+    """
+    if not state.search_enabled:
+        return
+    if not (
+        surface.operand_l2_policy_admitted(state)
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is None
+    ):
+        reason = "requires a dense (not grouped) GEMM without an operand prologue"
+    elif (
+        surface.batched_tma_hints(state)
+        and config.get(WARP_MMA_FAMILY_KEY) != MATMUL_FAMILY_WARP_MMA
+        and _names_staged_load_hint(config)
+    ):
+        reason = (
+            "stands beside a load_eviction_policies hint that the TMA copies "
+            "of a batched GEMM take: one copy takes one cache policy"
+        )
+    else:
+        return
+    for key in TCGEN05_L2_POLICY_CONFIG_KEYS:
+        if config.get(key, TCGEN05_L2_POLICY_NONE) == TCGEN05_L2_POLICY_NONE:
+            continue
+        if not fix_invalid:
+            raise InvalidConfig(f"{key}={config[key]!r} {reason}")
+        config[key] = TCGEN05_L2_POLICY_NONE
+
+
+def _names_staged_load_hint(config: dict[str, object]) -> bool:
+    """Whether ``load_eviction_policies`` names a hint that a TMA copy
+    takes (``STAGED_LOAD_L2_HINTS``), in any slot: the rule does not ask
+    which slots are a GEMM's operands (``MemoryOpFact.matmul_operand``
+    tags them), so a hint in another load's slot counts as well."""
+    policies = config.get("load_eviction_policies")
+    if isinstance(policies, str):
+        policies = (policies,)
+    return isinstance(policies, (list, tuple)) and any(
+        isinstance(policy, str) and policy in STAGED_LOAD_L2_HINTS
+        for policy in policies
+    )
+
+
 def _normalize_persistent_grid_cap(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -5480,6 +5871,227 @@ def _normalize_persistent_grid_cap(
             "plain (non-batched) static-persistent tcgen05 GEMM with "
             "tcgen05_cluster_n=2 whose two CTA pairs are not split over K "
             "(tcgen05_split_k=1)"
+        )
+
+
+def _persistent_grid_rounds_live(
+    state: CuteTcgen05Config, config: Mapping[str, object]
+) -> bool:
+    """Whether ``config`` launches a dense GEMM's static-persistent grid,
+    the one ``tcgen05_persistent_grid_rounds`` sizes
+    (``program_id``'s ``_tcgen05_grid_work_clusters_expr``). A CLC launch
+    takes a cluster per tile, a K-split cluster runs one tile, and a grouped
+    schedule sizes its grid from its own facts. A persistent K split's
+    units are a tile's splits, a 4x1 cluster's cap is the co-resident whole
+    clusters, and a merged launch's grid is rewritten over every root's
+    tiles: each keeps the cap grid
+    (``Tcgen05PersistentProgramIDs.tcgen05_launches_even_grid``). A kernel
+    with an operand prologue, a TMEM-A ring or a side K-reduction
+    (``prologue_active``) keeps the cap grid as well: its persistent launch
+    was never run on another. (A launch with a fallback cluster keeps the
+    cap grid too; the fallback is a knob of its own, which the callers judge
+    where it has been settled.)"""
+    return (
+        state.grouped_worklist_smem_facts is None
+        and not state.prologue_active
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is None
+        and config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+        == MATMUL_FAMILY_TCGEN05
+        and tcgen05_cluster_split_k(config) == 1
+        and config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1) in (None, 1)
+        and config.get("tcgen05_cluster_m", 1) in (1, 2)
+        and config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
+        and config.get("pid_type") in ("persistent_blocked", "persistent_interleaved")
+        and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+        != Tcgen05PersistenceModel.CLC_PERSISTENT.value
+    )
+
+
+def even_grid_differs(
+    state: CuteTcgen05Config, config: Mapping[str, object]
+) -> bool | None:
+    """Whether ``tcgen05_persistent_grid_rounds="even"`` launches another
+    grid than ``"cap"`` for ``config``
+    (``TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY``), as the config counts
+    it: True, False, or None where it cannot count.
+
+    False: the config launches no such grid
+    (``_persistent_grid_rounds_live``: a persistent K split, a 4x1 cluster
+    and a merged launch among them; a fallback cluster), its L2 swizzle
+    pads the schedule (the launch keeps the cap grid:
+    ``Tcgen05PersistentProgramIDs.tcgen05_launches_even_grid``), or both
+    grids hold the same clusters (a launch of one round, and one whose tiles
+    fill the cap's rounds: 152 pair tiles on 76 pairs). Counted from the
+    static extents, the tile, the cluster and the launch's cap.
+
+    The cap of a ``cluster_n=2`` launch on the device's co-resident clusters
+    (``tcgen05_persistent_grid_cap="resident_clusters"``, and every batched
+    grid) is the driver's count, which the config bounds by four SMs a
+    cluster (GB300: 37 of 38; B200: 33 of 37) and counts with that bound,
+    whatever ``num_sm_multiplier`` (the driver's count is not scaled by the
+    CTAs an SM holds; a cap of single CTAs or pairs is). So
+    the answer is the bound's there, and the device's can be another: 74
+    clusters are two rounds on 37 of the bound's 38 clusters (True) and on
+    GB300 two full rounds of its 37 (the same grid). And every count above
+    the device's and up to the bound is one round of the bound (False) and
+    two on the device, where the grids differ and a search is not offered
+    the even one: 38 clusters on GB300 (37 against 19), 34 to 37 on B200
+    (33 against 17 to 19). The other answer there, None for every launch of
+    at most the bound's clusters, would keep "even" as a second identity of
+    every one-round launch that is one kernel under both.
+
+    None where the count is not the config's to make:
+
+    - extents that are not static, a batched grid's leading extent among
+      them;
+    - a members loop or a second B (``member_count``, ``dual_b_count``),
+      whose launch units this model of one GEMM's (batch, M, N) tiles has
+      not been checked against;
+    - a swizzle that divides some and not all of the tile counts that the
+      walk can carry on its dim 1, where this model does not place that dim:
+      a batched grid (the batch, M or N, by its raster and loop order), a
+      plain grid under a reordered loop (M or N) and a swapped tile
+      (``tcgen05_swap_ab``, whose M and N tiles are counted on the kernel's
+      axes);
+    - tiles that fill the rounds of the co-resident bound: 76 clusters are
+      two full rounds of 38 and three rounds of GB300's 37, on 26 clusters
+      with ``"even"``.
+    """
+    if (
+        not _persistent_grid_rounds_live(state, config)
+        or config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is True
+    ):
+        return False
+    view = facts._matmul_config_view(state, dict(config))
+    extents = state.matmul_compile_time_static_extents
+    cluster_m = config.get("tcgen05_cluster_m", 1)
+    cluster_n = config.get("tcgen05_cluster_n", 1)
+    multiplier = config.get("num_sm_multiplier", 1)
+    swizzle = config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY) or 1
+    if (
+        not state.search_enabled
+        or view is None
+        or extents is None
+        or any(type(value) is not int or value <= 0 for value in extents)
+        # (a batch that is not static: its tiles are not counted)
+        or not state.matmul_leading_extent_static
+        or state.member_count > 1
+        or state.dual_b_count > 1
+        or state.device_sm_count <= 0
+        or any(
+            type(value) is not int or value <= 0
+            for value in (cluster_m, cluster_n, multiplier, swizzle)
+        )
+    ):
+        return None
+    block_sizes, m_index, n_index, _ = view
+    m, n, _ = cast("tuple[int, int, int]", extents)
+    swapped = config.get(SWAP_AB_KEY) is True
+    if swapped:
+        # (the launch's M and N are the kernel's, as
+        # ``one_tile_ab_stage_cap`` reads a swapped config: the aligned
+        # width tiles the program's M)
+        m_index, n_index = n_index, m_index
+        m, n = n, m
+    bm, bn = block_sizes[m_index], block_sizes[n_index]
+    width = config.get(TILE_N_KEY) or bn
+    if any(type(value) is not int or value <= 0 for value in (bm, width)):
+        return None
+    cluster_m, cluster_n = cast("int", cluster_m), cast("int", cluster_n)
+    swizzle = cast("int", swizzle)
+    m_tiles = -(-m // cast("int", bm))
+    n_tiles = -(-n // cast("int", width))
+    n_clusters = -(-n_tiles // cluster_n)
+    # A padding slot on the scheduler's dim 1
+    # (``Tcgen05PersistentProgramIDs.tcgen05_swizzle_pads_dim1``). A plain
+    # grid tiled (m, n) and walked in that order carries its N clusters
+    # there; any other walk carries one of its axes (the batch of a batched
+    # grid among them) by its raster and loop order.
+    default_loop_orders = [
+        spec._fill_missing() for spec in state.config_spec.loop_orders
+    ]
+    batched = state.matmul_has_leading_passthrough
+    n_on_dim1 = (
+        not batched
+        # (a swapped walk's dim 1 is not placed by this model)
+        and not swapped
+        and m_index < n_index
+        and config.get("loop_orders", default_loop_orders) == default_loop_orders
+    )
+    dim1_counts = (
+        (n_clusters,)
+        if n_on_dim1
+        else (
+            *((state.matmul_leading_work_multiplier,) if batched else ()),
+            m_tiles,
+            n_clusters,
+        )
+    )
+    pads = [count % swizzle != 0 for count in dim1_counts]
+    if all(pads):
+        return False
+    known = not any(pads)
+    clusters = state.matmul_leading_work_multiplier * m_tiles * n_clusters
+    sms = state.device_sm_count - state.persistent_reserved_sms
+    whole_clusters = cluster_n > 1 and (
+        state.matmul_has_leading_passthrough
+        or config.get(TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY)
+        == TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS
+    )
+    cluster_size = cluster_m * cluster_n if whole_clusters else cluster_m
+    if cluster_size <= 2:
+        # (``num_sm_multiplier`` CTAs an SM; the co-resident clusters of
+        # more than a pair are the driver's count, which the launch does
+        # not scale: ``_tcgen05_whole_cluster_capacity_expr``)
+        sms *= cast("int", multiplier)
+    cap = max(1, sms // cluster_size)
+    if clusters <= cap:
+        return False
+    if even_round_grid(clusters, cap) != cap:
+        return True if known else None
+    # the tiles fill the cap's rounds: the same grid under an exact cap
+    return None if whole_clusters else False
+
+
+def _normalize_persistent_grid_rounds(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``tcgen05_persistent_grid_rounds`` sizes a dense GEMM's
+    static-persistent launch (``TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY``).
+
+    An explicit default is dropped (fragment validation refills it). The
+    other value is inert where both grids are the same (a launch of one
+    round) and where the launch keeps the cap grid (an L2 swizzle that pads
+    the schedule), and is kept there; on a config that launches no such grid
+    (``_persistent_grid_rounds_live``) it is dropped by the fix pass and
+    rejected by validation. Beside a fallback cluster, whose launch keeps
+    the cap grid, validation rejects it; the fix pass leaves it for
+    ``_fix_persistent_grid_rounds_search_config``, which runs once the
+    fallback itself has been settled (a sample's fallback that its cluster
+    cannot take is dropped first, and its grid is then the config's to
+    choose).
+    """
+    if TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY not in config:
+        return
+    value = config[TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY]
+    if value == TCGEN05_PERSISTENT_GRID_ROUNDS_DEFAULT:
+        config.pop(TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY)
+        return
+    live = _persistent_grid_rounds_live(state, config)
+    if live and (
+        fix_invalid or config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is not True
+    ):
+        return
+    if fix_invalid:
+        config.pop(TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY, None)
+    else:
+        raise InvalidConfig(
+            f"{TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY}={value!r} requires a "
+            "dense (not grouped) static-persistent tcgen05 GEMM that is not "
+            "split over K (tcgen05_split_k=1), on one CTA or CTA pairs "
+            "(tcgen05_cluster_m of 1 or 2), in a launch of its own (no "
+            "tcgen05_merge_roots), without a fallback cluster or an operand "
+            "prologue"
         )
 
 
@@ -10715,8 +11327,24 @@ def _fix_target1_tvm_ffi_search_config(
         return
     placement = config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
     raster = config.get(TCGEN05_BATCH_RASTER_CONFIG_KEY)
+    l2_policies = {
+        key: config[key] for key in TCGEN05_L2_POLICY_CONFIG_KEYS if key in config
+    }
+    launch_choices = {
+        key: config[key]
+        for key in (TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY,)
+        if key in config
+    }
     surface._clear_target1_tvm_ffi_promotion_surface(config)
     config.update(seed.config)
+    # The direct entry issues its operand copies as every pipeline does: a
+    # sample keeps the L2 policies it drew for them.
+    config.update(l2_policies)
+    # It launches the static-persistent grid as every role-local kernel
+    # does: a sample keeps its grid's rounds
+    # (``_fix_persistent_grid_rounds_search_config`` judges them on the
+    # projected tile).
+    config.update(launch_choices)
     if (
         placement == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
         and direct_entry_row_stage_fits(state)
@@ -13563,10 +14191,17 @@ def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> No
     # (after the clamp and the edge fix: the mixed rows of a panel that a
     # projection dropped go with it)
     _normalize_grouped_mixed_rows(state, config, fix_invalid=True)
+    # (after the clamp: whether the schedule pads is the final swizzle's,
+    # and after the fallback above, which keeps the cap grid)
+    _fix_persistent_grid_rounds_search_config(state, config)
+    # (after the swap knob is settled)
+    _fix_single_row_policy_a_search_config(state, config)
     # (after the clamp: the one-tile test reads the final swizzle)
     _fix_one_tile_ab_stages_search_config(state, config)
     # (after the one-tile clamp: the load warps need the final ring)
     _fix_ab_load_warps_search_config(state, config)
+    # (after the load warps: a ring per operand needs a warp per ring)
+    _fix_ab_ring_shift_search_config(state, config)
 
 
 def _fix_dual_b_stage_width(
@@ -13637,6 +14272,126 @@ def _fix_ab_load_warps_search_config(
         and not _batched_pair128_short_k_loop(state, config)
     ):
         config[TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY] = 1
+
+
+def ab_ring_shift_admitted(state: CuteTcgen05Config) -> bool:
+    """Whether some config of this kernel may run a ring per operand
+    (``ab_ring_shift_split``): a GEMM whose stages hold one copy of each
+    operand over one K range. A members loop and a second B issue several
+    copies a stage, K parts walk several ranges, and an operand prologue, a
+    TMEM-A ring or a side K-reduction (``prologue_active``) stages its
+    operand through producers and barriers of its own (``cute_mma``'s
+    ``tcgen05_split_ring_needs`` refuses the shift beside them)."""
+    return (
+        state.member_count <= 1
+        and state.dual_b_count <= 1
+        and state.k_parts_count <= 1
+        and not state.prologue_active
+    )
+
+
+def ab_ring_shift_split(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> tuple[int, int] | None:
+    """The (A, B) ring depths ``config``'s ``tcgen05_ab_ring_shift`` names
+    (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``), or None where the config runs
+    one ring: no shift, or one the kernel cannot take.
+
+    A ring per operand needs a TMA-load warp per ring: the shared producer
+    of two A/B-load warps (``_fix_ab_load_warps_search_config`` has the
+    kernels that run it), on a tile of one MMA subtile in a launch of its
+    own (``ab_ring_shift_admitted``; no M- or N-paired tile, no
+    ``tcgen05_merge_roots``, no ``tcgen05_swap_ab``, no 4x1 cluster). The
+    depths are ``tcgen05_split_ring_depths``'s on
+    the config's tile, at least two stages each. The split ring holds no
+    more operand bytes than the one ring, and a second pipeline's barriers
+    (16 bytes a stage): admitted where the DEFAULT-layout model prices the
+    whole arena from the config (``smem._arena_prices_plain_config``) and
+    holds them beside it.
+    """
+    shift = config.get(TCGEN05_AB_RING_SHIFT_CONFIG_KEY, 0)
+    ab_stages = config.get("tcgen05_ab_stages")
+    c_stages = config.get("tcgen05_c_stages", 2)
+    view = facts._matmul_config_view(state, config)
+    if (
+        type(shift) is not int
+        or shift == 0
+        or type(ab_stages) is not int
+        or type(c_stages) is not int
+        or view is None
+        or config.get(TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY, 1) != 2
+        or not smem._arena_prices_plain_config(state, config)
+        # (``cute_mma``'s ``tcgen05_split_ring_needs``: each ring's barrier
+        # expects one copy of its operand a stage, of one K range, in a
+        # launch of its own)
+        or not ab_ring_shift_admitted(state)
+        or config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        or config.get(TILE_N_KEY, 0) in N_PAIRED_ALIGNED_N_CHOICES
+        # (the depths and the arena below are counted on the tile as the
+        # program names it, the pair's or one CTA's; the operands' roles
+        # under ``tcgen05_swap_ab`` and the 4x1 cluster's half stages are
+        # not theirs)
+        or config.get(SWAP_AB_KEY) is True
+        or config.get("tcgen05_cluster_m", 1) not in (1, 2)
+    ):
+        return None
+    block_sizes, m_index, n_index, k_index = view
+    bm = cast("int", block_sizes[m_index])
+    bn = cast("int", block_sizes[n_index])
+    if bm > TCGEN05_TWO_CTA_BLOCK_M or bn > TCGEN05_TWO_CTA_BLOCK_N:
+        # (M-paired or N-paired subtiles: two copies of an operand a stage)
+        return None
+    depths = tcgen05_split_ring_depths(ab_stages, shift, bm=bm, bn=bn)
+    if depths is None:
+        return None
+    if not smem._config_arena_fits(
+        state,
+        config,
+        bm=bm,
+        bn=bn,
+        bk=cast("int", block_sizes[k_index]),
+        cluster_m=cast("int", config.get("tcgen05_cluster_m", 1)),
+        ab_stages=ab_stages,
+        c_stages=c_stages,
+        epi_subtile_n=epi_subtile_n_knob(config),
+        extra_stage_bytes=16 * (sum(depths) - ab_stages),
+    ):
+        return None
+    return depths
+
+
+def normalize_ab_ring_shift(
+    state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """A ``tcgen05_ab_ring_shift`` the kernel cannot take
+    (``ab_ring_shift_split``) runs the one ring under the fix pass and is
+    refused by validation. Runs after every rule that settles the A/B-load
+    warps, the tile and the rings it reads."""
+    if (
+        not state.search_enabled
+        or config.get(TCGEN05_AB_RING_SHIFT_CONFIG_KEY, 0) == 0
+        or ab_ring_shift_split(state, config) is not None
+    ):
+        return
+    if not fix_invalid:
+        raise InvalidConfig(
+            f"{TCGEN05_AB_RING_SHIFT_CONFIG_KEY}="
+            f"{config[TCGEN05_AB_RING_SHIFT_CONFIG_KEY]!r} names no split of "
+            f"{config.get('tcgen05_ab_stages')!r} tcgen05_ab_stages that this "
+            f"kernel runs: a ring per operand takes "
+            f"{TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY}=2 on a plain dense GEMM, at "
+            "least two stages a ring, and shared memory for both"
+        )
+    config[TCGEN05_AB_RING_SHIFT_CONFIG_KEY] = 0
+
+
+def _fix_ab_ring_shift_search_config(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> None:
+    """A sampled ``tcgen05_ab_ring_shift`` the kernel cannot take runs the
+    one ring (``normalize_ab_ring_shift``, which the strategy's
+    normalization runs again once it has settled the load warps)."""
+    normalize_ab_ring_shift(state, config, fix_invalid=True)
 
 
 def _batched_pair128_short_k_loop(
@@ -14158,6 +14913,49 @@ def _fix_persistent_grid_cap_search_config(
         config.pop(TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY, None)
 
 
+def _fix_single_row_policy_a_search_config(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> None:
+    """Return ``tcgen05_l2_policy_a`` to ``none`` on a config of a one-row
+    GEMM (``single_row_gemm``) that is not the swapped tcgen05 tile. The
+    policy is a coordinate of such a search for that tile, whose A is the
+    weight it streams (``surface.operand_l2_policy_search_keys``); the
+    unswapped tile's A is the one row, where the policy has not been run,
+    and the register-MMA family takes none on A
+    (``_pin_warp_mma_inert_knobs``)."""
+    if (
+        state.single_row_gemm
+        and config.get(SWAP_AB_KEY) is not True
+        and config.get(TCGEN05_L2_POLICY_A_CONFIG_KEY, TCGEN05_L2_POLICY_NONE)
+        != TCGEN05_L2_POLICY_NONE
+    ):
+        config[TCGEN05_L2_POLICY_A_CONFIG_KEY] = TCGEN05_L2_POLICY_NONE
+
+
+def _fix_persistent_grid_rounds_search_config(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> None:
+    """Return ``tcgen05_persistent_grid_rounds`` to its default where the
+    projected tuple makes it inert (``even_grid_differs`` is False): a
+    launch that is not a dense GEMM's static-persistent grid, one with a
+    fallback cluster, one whose L2 swizzle pads the schedule, and one for
+    which both values launch the same clusters. Two samples differing only
+    in an inert value would be the same kernel twice. A launch whose grids
+    the config cannot count keeps its value."""
+    if TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY not in config:
+        return
+    if even_grid_differs(state, config) is not False:
+        return
+    if TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY in surface.optional_fragments(
+        state, for_search=True
+    ):
+        config[TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY] = (
+            TCGEN05_PERSISTENT_GRID_ROUNDS_DEFAULT
+        )
+    else:
+        config.pop(TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY, None)
+
+
 def normalize_strategy(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -14377,3 +15175,9 @@ def normalize_strategy(
     _normalize_k_parts(state, config, fix_invalid=fix_invalid)
     _normalize_swap_ab_clusters(state, config, fix_invalid=fix_invalid)
     _normalize_swap_ab_knob(state, config, fix_invalid=fix_invalid)
+    if fix_invalid:
+        # (last: whether the launch takes more than one round, and which
+        # grid it keeps, is the final tuple's, which the repairs above may
+        # still move; same fixed-point rule as the grid cap)
+        _fix_persistent_grid_rounds_search_config(state, config)
+        _fix_single_row_policy_a_search_config(state, config)

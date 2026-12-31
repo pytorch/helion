@@ -346,6 +346,9 @@ from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_STORE_SHAPE
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+from .tcgen05_constants import TCGEN05_L2_POLICY_EVICT_FIRST
+from .tcgen05_constants import TCGEN05_L2_POLICY_EVICT_LAST
+from .tcgen05_constants import TCGEN05_L2_POLICY_NONE
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_BLOCK_SIZES
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CLUSTER_M
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
@@ -371,6 +374,7 @@ from .tcgen05_constants import TCGEN05_RADIX_STORE_BOX_N
 from .tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
 from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
+from .tcgen05_constants import TCGEN05_SIDE_L2_PREFETCH_BATCHES
 from .tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from .tcgen05_constants import TCGEN05_SPLIT_K_BARRIER_ID
 from .tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
@@ -410,6 +414,7 @@ from .tcgen05_constants import tcgen05_pdl_l2_warmup_cta_rows
 from .tcgen05_constants import tcgen05_pdl_l2_warmup_kblocks
 from .tcgen05_constants import tcgen05_plain_narrow_subtile_covers_n
 from .tcgen05_constants import tcgen05_role_launch_n_width
+from .tcgen05_constants import tcgen05_split_ring_depths
 from .tcgen05_constants import tcgen05_swap_ab_block_ks
 from .tcgen05_constants import tcgen05_swap_ab_block_ms
 from .tcgen05_constants import tcgen05_swapped_prologue_padded_n
@@ -5971,6 +5976,21 @@ def _tcgen05_pid_initializes_epi_role_tile_counter(pid: object) -> bool:
             _tcgen05_pid_initializes_epi_role_tile_counter(case) for case in pid.cases
         )
     return False
+
+
+def _tcgen05_launches_even_grid(pid: object, *, cluster_n: int) -> bool:
+    """Whether the launch of PID strategy ``pid`` takes the even grid of
+    ``tcgen05_persistent_grid_rounds``
+    (``Tcgen05PersistentProgramIDs.tcgen05_launches_even_grid``, which
+    sizes the launch by the same answer); False under any other strategy."""
+    from ..program_id import L2GroupingProgramIDs
+    from .tcgen05.scheduler_pids import Tcgen05PersistentProgramIDs
+
+    if isinstance(pid, L2GroupingProgramIDs):
+        pid = pid.parent_strategy
+    return isinstance(
+        pid, Tcgen05PersistentProgramIDs
+    ) and pid.tcgen05_launches_even_grid(cluster_n=cluster_n)
 
 
 def _tcgen05_swizzle_pads_schedule(
@@ -14767,6 +14787,18 @@ class _InitialPrefetchTmaArgs:
     tmem_a_mcast_mask: str | None = None
     tmem_a_evict_first: bool = False
     a_kvec_copies: tuple[tuple[str, str, str], ...] = ()
+    # The L2 cache policy word of each operand's TMA copies
+    # (``_tcgen05_l2_policy_expr``); None issues them without one.
+    tma_a_cache_policy: str | None = None
+    tma_b_cache_policy: str | None = None
+    # A staged in a ring of its own (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``):
+    # its pipeline, producer state, barrier variable and depth. None while
+    # one barrier per stage covers both operands; ``tma_pipeline`` and
+    # ``tma_producer_state`` are then B's alone.
+    split_a_pipeline: str | None = None
+    split_a_producer_state: str | None = None
+    split_a_barrier_ptr: str | None = None
+    split_a_stage_count: int = 0
 
 
 def _hier_k_tma_coord(args: _InitialPrefetchTmaArgs, k_offset: str) -> str:
@@ -14791,6 +14823,9 @@ def _tma_copy_prologue_src(
     """Emit CTA-local TMA load(s) + ``raw_full_mbar`` arrive for an operand-A,
     operand-B, or simultaneous dual A+B unified prologue."""
     assert args.prologue_raw_full_mbar is not None
+    # (``tcgen05_l2_policy_a`` / ``_b`` name no policy on a kernel with an
+    # operand prologue: ``surface.operand_l2_policy_admitted``)
+    assert args.tma_a_cache_policy is None and args.tma_b_cache_policy is None
     stage_idx = f"{args.tma_producer_state}.index"
     bar = f"{args.prologue_raw_full_mbar} + {stage_idx}"
     if args.prologue_row_gather and not args.prologue_side_copies:
@@ -14940,6 +14975,21 @@ def _tma_cache_keywords(
     return (rhs, lhs, second) if plan.tcgen05_nm_orientation else (lhs, rhs, second)
 
 
+def _tcgen05_l2_policy_expr(df: DeviceFunction, policy: object) -> str | None:
+    """The cache-policy word a TMA copy passes for the
+    ``tcgen05_l2_policy_a`` / ``_b`` value ``policy``
+    (``TCGEN05_L2_POLICY_A_CONFIG_KEY``), None for no policy. Each copy makes
+    its word where it is issued (``createpolicy`` is one instruction beside
+    a TMA issue's two hundred cycles), so the role bodies the partitioner
+    cuts the producer into need no shared definition."""
+    if policy == TCGEN05_L2_POLICY_EVICT_FIRST:
+        return f"{prologue_runtime(df)}.l2_policy_evict_first()"
+    if policy == TCGEN05_L2_POLICY_EVICT_LAST:
+        return f"{prologue_runtime(df)}.l2_policy_evict_last()"
+    assert policy == TCGEN05_L2_POLICY_NONE, policy
+    return None
+
+
 def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
     """TMA copy source for A; ``""`` when A is not TMA-loaded.
 
@@ -14955,6 +15005,9 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
         return ""
     if args.tmem_a_pipe is not None:
         assert args.tmem_a_producer_state is not None
+        # (the TMEM-A ring's copies take ``tmem_a_evict_first`` alone:
+        # ``surface.operand_l2_policy_admitted``)
+        assert args.tma_a_cache_policy is None
         a_st = args.tmem_a_producer_state
         a_mcast = (
             f", mcast_mask={args.tmem_a_mcast_mask}"
@@ -14999,6 +15052,14 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
         )
     mcast = f", mcast_mask={args.tma_a_mcast_mask}" if args.is_two_cta else ""
     desc = f", tma_desc_ptr={args.tma_desc_ptr_a}" if args.tma_desc_ptr_a else ""
+    # Every TMA copy of the operand carries its policy word, whichever of
+    # the forms below issues it. Never beside the ``load_eviction_policies``
+    # hint of a grouped schedule or a batch (``tma_cache_keywords``): one
+    # copy takes one ``cache_policy``.
+    policy = (
+        f", cache_policy={args.tma_a_cache_policy}" if args.tma_a_cache_policy else ""
+    )
+    assert not policy or not any(args.tma_cache_keywords)
     if args.member_a:
         if not args.member_select:
             # Swapped 1-CTA dual-B: load every A member into its own A ring.
@@ -15006,7 +15067,7 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
                 f"    cute.copy({atom}, "
                 f"{gmem}[None, {k_offset}], "
                 f"{smem}[None, {args.tma_producer_state}.index], "
-                f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+                f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc}{policy})\n"
                 for atom, gmem, smem in args.member_a
             )
         # member-major tiles over the members' own A: the tile's member loads
@@ -15015,7 +15076,7 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
             f"        cute.copy({atom}, "
             f"{gmem}[None, {k_offset}], "
             f"{smem}[None, {args.tma_producer_state}.index], "
-            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc}{policy})\n"
             for g, (atom, gmem, smem) in enumerate(args.member_a)
         )
     k_sel = _hier_k_tma_coord(args, k_offset)
@@ -15024,14 +15085,14 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
         f"    cute.copy({args.tma_atom_a}, "
         f"{args.tma_gA}[None, {k_sel}], "
         f"{args.tma_sA}[None, {args.tma_producer_state}.index], "
-        f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+        f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc}{policy})\n"
     )
     if args.tma_gA2:
         src += (
             f"    cute.copy({args.tma_atom_a}, "
             f"{args.tma_gA2}[None, {k_sel}], "
             f"{args.tma_sA2}[None, {args.tma_producer_state}.index], "
-            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc}{policy})\n"
         )
     if args.a_producer_predicate is not None:
         src = f"    if {args.a_producer_predicate}:\n" + textwrap.indent(src, "    ")
@@ -15071,6 +15132,13 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
             gmem=args.tma_gB,
             smem=args.tma_sB,
         )
+    # Every TMA copy of the operand carries its policy word, whichever of
+    # the forms below issues it (never beside ``tma_cache_keywords``, as
+    # for A).
+    policy = (
+        f", cache_policy={args.tma_b_cache_policy}" if args.tma_b_cache_policy else ""
+    )
+    assert not policy or not any(args.tma_cache_keywords)
     if args.dual_b:
         assert args.is_two_cta and args.dual_b_cta_v
         assert args.tma_atom_b2 and args.tma_gB2 and args.tma_sB2
@@ -15078,13 +15146,13 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
             f"cute.copy({args.tma_atom_b}, "
             f"{args.tma_gB}[None, {k_offset}], "
             f"{args.tma_sB}[None, {args.tma_producer_state}.index], "
-            f"tma_bar_ptr={args.tma_barrier_ptr})"
+            f"tma_bar_ptr={args.tma_barrier_ptr}{policy})"
         )
         copy1 = (
             f"cute.copy({args.tma_atom_b2}, "
             f"{args.tma_gB2}[None, {k_offset}], "
             f"{args.tma_sB2}[None, {args.tma_producer_state}.index], "
-            f"tma_bar_ptr={args.tma_barrier_ptr})"
+            f"tma_bar_ptr={args.tma_barrier_ptr}{policy})"
         )
         return (
             f"    if {args.dual_b_cta_v} == cutlass.Int32(0):\n"
@@ -15102,11 +15170,11 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
             f"    cute.copy({args.tma_atom_b}, "
             f"{args.tma_gB}[None, {k_offset}], "
             f"{args.tma_sB}[None, {args.tma_producer_state}.index], "
-            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc}{policy})\n"
             f"    cute.copy({args.tma_atom_b}, "
             f"{args.tma_gB2}[None, {k_offset}], "
             f"{args.tma_sB2}[None, {args.tma_producer_state}.index], "
-            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc2})\n"
+            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc2}{policy})\n"
         )
     if not args.member_b:
         desc += args.tma_cache_keywords[1]
@@ -15123,7 +15191,7 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
         f"    cute.copy({atom}, "
         f"{gmem}[None, {k_sel}], "
         f"{smem}[None, {args.tma_producer_state}.index], "
-        f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+        f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc}{policy})\n"
         for atom, gmem, smem in copies
     ]
     if args.member_select and args.member_b:
@@ -15161,6 +15229,8 @@ class _PerKiterTmaArgs(_InitialPrefetchTmaArgs):
     exec_active: str
     scalar_load_a: ast.stmt
     scalar_load_b: ast.stmt
+    # The MMA warp's consumer state of A's own ring (``split_a_pipeline``).
+    split_a_consumer_state: str | None = None
     # ``cluster_m`` and ``cluster_n`` are only consulted when ``is_two_cta=True``
     # to pick the V-leader vs cluster-leader form for the AB consumer-release
     # predicate (cute_plan.md §6.12.7). Default (1, 1) preserves byte-identity
@@ -15335,6 +15405,11 @@ def _build_kloop_pipeline_consumer_if(
             f"{args.tma_pipeline}.consumer_wait("
             f"{args.tma_consumer_state}, {args.tma_consumer_try_token})"
         )
+    if args.split_a_consumer_state is not None:
+        # (B's wait first: it carries the try token of the lookahead)
+        consumer_src += (
+            f"\n{args.split_a_pipeline}.consumer_wait({args.split_a_consumer_state})"
+        )
     if args.cp_async_a_wait is not None:
         consumer_src = f"{args.cp_async_a_wait}\n{consumer_src}"
     if args.prologue_ready_wait is not None:
@@ -15425,6 +15500,10 @@ def _build_kloop_pipeline_release_if(
             f"{args.tmem_t_pipe}.consumer_release({args.tmem_t_consumer_state})\n"
             + release_src
         )
+    if args.split_a_consumer_state is not None:
+        release_src += (
+            f"\n{args.split_a_pipeline}.consumer_release({args.split_a_consumer_state})"
+        )
     release_gate = _tcgen05_two_cta_owner_predicate(
         args.exec_active,
         is_two_cta=args.is_two_cta,
@@ -15438,6 +15517,8 @@ def _build_kloop_pipeline_release_if(
         advance_src = (
             emit_pipeline_advance(args.tmem_t_consumer_state) + "\n" + advance_src
         )
+    if args.split_a_consumer_state is not None:
+        advance_src += "\n" + emit_pipeline_advance(args.split_a_consumer_state)
     indent = "" if args.static_full_tiles else "    "
     if args.is_two_cta:
         # With gate_exec_warp=False the caller is already inside the
@@ -15583,6 +15664,8 @@ def _build_tcgen05_mma_issue_stmt(
     tcgen05_frag_a: str,
     tcgen05_frag_b: str,
     mma_stage: str,
+    # A's stage where it rides a ring of its own: the TMEM-A ring's, or the
+    # split A ring's (``split_a_pipeline``).
     mma_stage_a: str | None = None,
     input_dtype_str: str,
     acc_dtype_str: str,
@@ -15669,7 +15752,7 @@ def _build_tcgen05_mma_issue_stmt(
         tail_issue_src = (
             f"for _tcgen05_kblk_idx in range(cute.size({tcgen05_frag_a}, mode=[2])):\n"
             f"    _tcgen05_frag_a_slice = "
-            f"{tcgen05_frag_a}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]\n"
+            f"{tcgen05_frag_a}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {a_stage}]\n"
             f"    _tcgen05_frag_b_slice = "
             f"{tcgen05_frag_b}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]\n"
             "    _tcgen05_smem_desc_a = "
@@ -15967,6 +16050,17 @@ def _build_shared_ring_producer(
         if fresh_ring
         else ""
     )
+    if args.split_a_pipeline is not None:
+        return _build_split_ring_producer(
+            args,
+            tile_gate=tile_gate,
+            k_tiles=k_tiles,
+            load_warps=load_warps,
+            load_rank=load_rank,
+            k_tile_var=k_tile_var,
+            b_acquire_token=acquire_token,
+            fresh_ring=fresh_ring,
+        )
     copy_src = _tma_copy_ab_src(args, k_offset=k_tile_var)
     issue_src = (
         f"    {args.tma_pipeline}.producer_acquire({args.tma_producer_state}{acquire_token})\n"
@@ -15993,6 +16087,99 @@ def _build_shared_ring_producer(
         f"== {load_rank}:\n"
         + textwrap.indent(issue_src, "        ")
         + emit_pipeline_advance(args.tma_producer_state, indent="        ")
+    )
+    return statement_from_string(src)
+
+
+def _build_split_ring_producer(
+    args: _InitialPrefetchTmaArgs,
+    *,
+    tile_gate: str,
+    k_tiles: int,
+    load_warps: int,
+    load_rank: str,
+    k_tile_var: str,
+    b_acquire_token: str,
+    fresh_ring: bool,
+) -> ast.stmt:
+    """The shared producer with A and B on a ring each
+    (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``): the first A/B-load warp issues
+    every stage of B, the second every stage of A, each behind its own
+    ring's empty barriers, so neither waits for a slot of the other's ring.
+    bf16 512x65536x512 on persistent 256x256x64 pairs, A at four stages and B
+    at eight::
+
+        if tcgen05_tma_initial_full_tile:
+            for tcgen05_ab_load_k_tile in cutlass.range(
+                cutlass.Int32(0), cutlass.Int32(8), cutlass.Int32(1), unroll=1
+            ):
+                if tcgen05_ab_load_rank == cutlass.Int32(0):
+                    tcgen05_ab_pipeline.producer_acquire(tcgen05_ab_producer_state)
+                    tcgen05_tma_barrier = tcgen05_ab_pipeline.producer_get_barrier(
+                        tcgen05_ab_producer_state
+                    )
+                    cute.copy(tma_atom_b, ..., tma_bar_ptr=tcgen05_tma_barrier, ...)
+                    tcgen05_ab_pipeline.producer_commit(tcgen05_ab_producer_state)
+                tcgen05_ab_producer_state.advance()
+                if tcgen05_ab_load_rank == cutlass.Int32(1):
+                    tcgen05_a_pipeline.producer_acquire(tcgen05_a_producer_state)
+                    tcgen05_a_tma_barrier = tcgen05_a_pipeline.producer_get_barrier(
+                        tcgen05_a_producer_state
+                    )
+                    cute.copy(tma_atom_a, ..., tma_bar_ptr=tcgen05_a_tma_barrier, ...)
+                    tcgen05_a_pipeline.producer_commit(tcgen05_a_producer_state)
+                tcgen05_a_producer_state.advance()
+
+    Both warps walk both ring states, so the states agree and the first
+    tile's init rendezvous, which reads B's count, is one test for both. A
+    warp issues every slot of its ring in order: its waits are one slot
+    apart whatever the ring's depth.
+    """
+    assert load_warps == 2, load_warps
+    assert args.split_a_producer_state is not None
+    assert args.split_a_barrier_ptr is not None
+    assert not args.tma_gA2 and not args.cp_async_a
+    assert args.use_tma_a and args.use_tma_b
+    # (one plain TMA copy of each operand a stage: the emitter refuses the
+    # split beside the other copy forms, ``tcgen05_split_ring_needs``)
+    assert not (args.tma_gB2 or args.cp_async_b or args.dual_b)
+    assert not (args.member_a or args.member_b)
+    assert args.gather4_a_src_fn is None and args.gather4_b_src_fn is None
+    assert args.prologue_side is None and args.tmem_a_pipe is None
+    a_args = replace(
+        args,
+        tma_producer_state=args.split_a_producer_state,
+        tma_barrier_ptr=args.split_a_barrier_ptr,
+    )
+    a_acquire_token = (
+        f", cutlass.Boolean({k_tile_var} < cutlass.Int32({args.split_a_stage_count}))"
+        if fresh_ring
+        else ""
+    )
+    b_issue_src = (
+        f"    {args.tma_pipeline}.producer_acquire({args.tma_producer_state}{b_acquire_token})\n"
+        f"    {args.tma_barrier_ptr} = "
+        f"{args.tma_pipeline}.producer_get_barrier({args.tma_producer_state})\n"
+        + _tma_copy_b_src(args, k_offset=k_tile_var)
+        + f"    {args.tma_pipeline}.producer_commit({args.tma_producer_state})\n"
+    )
+    a_issue_src = (
+        f"    {args.split_a_pipeline}.producer_acquire({args.split_a_producer_state}{a_acquire_token})\n"
+        f"    {args.split_a_barrier_ptr} = "
+        f"{args.split_a_pipeline}.producer_get_barrier({args.split_a_producer_state})\n"
+        + _tma_copy_a_src(a_args, k_offset=k_tile_var)
+        + f"    {args.split_a_pipeline}.producer_commit({args.split_a_producer_state})\n"
+    )
+    src = (
+        f"if {tile_gate}:\n"
+        f"    for {k_tile_var} in cutlass.range(cutlass.Int32(0), "
+        f"cutlass.Int32({k_tiles}), cutlass.Int32(1), unroll=1):\n"
+        f"        if {load_rank} == cutlass.Int32(0):\n"
+        + textwrap.indent(b_issue_src, "        ")
+        + emit_pipeline_advance(args.tma_producer_state, indent="        ")
+        + f"\n        if {load_rank} == cutlass.Int32(1):\n"
+        + textwrap.indent(a_issue_src, "        ")
+        + emit_pipeline_advance(args.split_a_producer_state, indent="        ")
     )
     return statement_from_string(src)
 
@@ -16583,7 +16770,12 @@ def _build_operand_l2_prefetch(
 
 
 def _tcgen05_pdl_l2_warmup_kblocks(
-    plan: Tcgen05PipelinePlan, *, work_ctas: int, num_sm: int, one_tile_per_cta: bool
+    plan: Tcgen05PipelinePlan,
+    *,
+    work_ctas: int,
+    num_sm: int,
+    one_tile_per_cta: bool,
+    even_rounds: bool = False,
 ) -> int:
     """The k-blocks of every A and B row the grid's first
     ``TCGEN05_PDL_L2_WARMUP_CTAS`` CTAs warm into L2 while the previous
@@ -16598,7 +16790,9 @@ def _tcgen05_pdl_l2_warmup_kblocks(
     DRAM for its first stages. The warm depth is what the TMA warps issue
     right after the release (the ring), at most what K holds, and at most
     ``TCGEN05_PDL_L2_WARMUP_MAX_LINES_PER_CTA`` lines for the busiest
-    warming CTA (each takes ``ceil(rows / CTAS)`` rows). A 128-row pair whose
+    warming CTA (each takes ``ceil(rows / CTAS)`` rows). ``even_rounds``:
+    the launch takes the even grid (``_tcgen05_launches_even_grid``), whose
+    last wave leaves other SMs idle. A 128-row pair whose
     grid leaves ``TCGEN05_PDL_L2_WARMUP_WIDE_IDLE_SMS`` SMs idle or more
     warms only rows of at most ``TCGEN05_PDL_L2_WARMUP_WIDE_MAX_LINES``
     lines over all of K (the measured boundary between the short-K gains
@@ -16624,6 +16818,7 @@ def _tcgen05_pdl_l2_warmup_kblocks(
         num_sm=num_sm,
         one_tile_per_cta=one_tile_per_cta,
         ab_stages=plan.tcgen05_ab_stage_count_value,
+        even_rounds=even_rounds,
     )
 
 
@@ -16767,7 +16962,7 @@ def _build_pdl_l2_warmup(
 
 
 def _pdl_release_arrive(
-    release: str, *, producer_state: str, tma_warp: str
+    release: str, *, producer_state: str | None, tma_warp: str
 ) -> ast.stmt:
     """The TMA-load warp arrives on the warm-up's release barrier once, right
     after its first tile's dependent-launch wait (``_build_pdl_l2_warmup``)::
@@ -16776,12 +16971,92 @@ def _pdl_release_arrive(
         if tcgen05_ab_producer_state.count == cutlass.Int32(0) and tcgen05_tma_warp:
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(tcgen05_l2_warm_release)
+
+    Without ``producer_state`` the arrive carries no count: the one-shot
+    role of a CTA that runs one tile issues it behind its first stage's
+    loads, where the count has advanced
+    (``tcgen05_side_l2_prefetch_warp``).
     """
+    first_tile = (
+        ""
+        if producer_state is None
+        else f"{producer_state}.count == cutlass.Int32(0) and "
+    )
     return statement_from_string(
-        f"if {producer_state}.count == cutlass.Int32(0) and {tma_warp}:\n"
+        f"if {first_tile}{tma_warp}:\n"
         "    with cute.arch.elect_one():\n"
         f"        cute.arch.mbarrier_arrive({release})"
     )
+
+
+def _l2_release_pending(release: str) -> str:
+    """The test of the release barrier (``_pdl_release_arrive``): true while
+    the TMA-load warp has not arrived on it."""
+    return f"not cute.arch.mbarrier_test_wait({release}, cutlass.Int32(0))"
+
+
+def _gate_l2_prefetch_batches(
+    prefetch: ast.stmt, *, release: str, names: Callable[[str], str]
+) -> ast.stmt:
+    """``prefetch`` (``_build_operand_l2_prefetch``) with a test of the
+    release barrier in front of each batch of lines: every outermost loop
+    issues its iterations in at most ``TCGEN05_SIDE_L2_PREFETCH_BATCHES``
+    batches, each only while the dependency is pending
+    (``_l2_release_pending``). A loop of 16 iterations::
+
+        for tcgen05_l2_pf_i in cutlass.range_constexpr(16):
+            ...
+
+    becomes::
+
+        for tcgen05_l2_pf_batch in cutlass.range_constexpr(4):
+            if not cute.arch.mbarrier_test_wait(
+                tcgen05_l2_warm_release, cutlass.Int32(0)
+            ):
+                for tcgen05_l2_pf_i in cutlass.range_constexpr(
+                    tcgen05_l2_pf_batch * 4, min(16, tcgen05_l2_pf_batch * 4 + 4)
+                ):
+                    ...
+
+    and a loop of at most that many iterations tests in front of each. The
+    epilogue warp that prefetches (``tcgen05_side_l2_prefetch_warp``) is
+    idle, so the tests cost the kernel nothing; where the dependency
+    releases while the warp prefetches, the lines behind the next test stay
+    out of the way of the loads the TMA-load warp then issues."""
+    pending = _l2_release_pending(release)
+
+    class _Gate(ast.NodeTransformer):
+        def visit_For(self, node: ast.For) -> ast.stmt:
+            # (the outermost loops only: their iterations are the batches)
+            call = node.iter
+            assert (
+                isinstance(call, ast.Call)
+                and ast.unparse(call.func) == "cutlass.range_constexpr"
+                and len(call.args) == 1
+                and isinstance(call.args[0], ast.Constant)
+                and type(call.args[0].value) is int
+            ), ast.unparse(node.iter)
+            count = call.args[0].value
+            index = ast.unparse(node.target)
+            body = "\n".join(ast.unparse(stmt) for stmt in node.body)
+            per = -(-count // TCGEN05_SIDE_L2_PREFETCH_BATCHES)
+            if per == 1:
+                return statement_from_string(
+                    f"for {index} in cutlass.range_constexpr({count}):\n"
+                    f"    if {pending}:\n" + textwrap.indent(body, " " * 8)
+                )
+            batch = names("tcgen05_l2_pf_batch")
+            return statement_from_string(
+                f"for {batch} in cutlass.range_constexpr({-(-count // per)}):\n"
+                f"    if {pending}:\n"
+                f"        for {index} in cutlass.range_constexpr("
+                f"{batch} * {per}, min({count}, {batch} * {per} + {per})):\n"
+                + textwrap.indent(body, " " * 12)
+            )
+
+    gated = _Gate().visit(prefetch)
+    assert isinstance(gated, ast.stmt)
+    return ast.fix_missing_locations(gated)
 
 
 def _mn_major_operand_segments(
@@ -17610,6 +17885,22 @@ def batched_ab_tma_provable(
     does."""
     with _host_function_tma_proof_scope(env, HostFunction.current()):
         return _tcgen05_batched_ab_tma(env, analysis)
+
+
+def operands_tma_provable(
+    env: CompileEnvironment, analysis: _MmaOperandAnalysis
+) -> bool:
+    """``_tcgen05_tma_operand_is_aligned`` of both operands at bind time, for
+    the search surface's choice of a short-M GEMM's bind orientation: what
+    ``host_function_matmul_operands_tma_provable(outputs=False)`` proves of
+    this GEMM once the surface is registered (``matmul_inputs_tma_provable``),
+    over the active runtime arguments as ``batched_ab_tma_provable`` reads
+    them."""
+    with _host_function_tma_proof_scope(env, HostFunction.current()):
+        return all(
+            _tcgen05_tma_operand_is_aligned(env, operand)
+            for operand in (analysis.lhs, analysis.rhs)
+        )
 
 
 def _tcgen05_cp_async_a_config_ok(env: CompileEnvironment, config: Config) -> bool:
@@ -30399,9 +30690,13 @@ def _emit_mma_pipeline(
                         f"{tcgen05_l2_warm_release} = cute.arch.alloc_smem(cutlass.Int64, 1)"
                     )
                 )
+                # (the epilogue warp that prefetches initializes the barrier
+                # it tests: warp 0, with the longest init chain, is the last
+                # warp to arrive at the rendezvous the TMA-load warp's first
+                # loads wait for, ``tcgen05_side_l2_prefetch_warp``)
                 prefix.append(
                     statement_from_string(
-                        f"if {warp_idx} == cutlass.Int32(0):\n"
+                        f"if {warp_idx} == cutlass.Int32({tcgen05_side_l2_prefetch_warp or 0}):\n"
                         "    with cute.arch.elect_one():\n"
                         f"        cute.arch.mbarrier_init({tcgen05_l2_warm_release}, 1)"
                     )
@@ -30620,6 +30915,13 @@ def _emit_mma_pipeline(
         if tcgen05_tmem_publication is None:
             tcgen05_tmem_publication = tcgen05_wait_for_alloc
         prefix.append(tcgen05_wait_for_alloc)
+        if tcgen05_side_l2_prefetch_warp is not None:
+            # After the allocation barrier, as the warm-up below: the MMA
+            # warp's ``wait_for_alloc`` must not wait for the prefetching
+            # warp (``program_id`` places that warp's block here).
+            df.cute_state.tcgen05.side_operand_l2_prefetch_anchor = (
+                tcgen05_wait_for_alloc
+            )
         if tcgen05_pdl_l2_warmup:
             # After the allocation barrier: the MMA warp's ``wait_for_alloc``
             # above must not wait for the warming warps.
@@ -31031,6 +31333,7 @@ def _emit_mma_pipeline(
     tcgen05_tma_clipped_edges = False
     tcgen05_tma_wait_after_first_acquire = False
     tcgen05_operand_l2_prefetch = 0
+    tcgen05_side_l2_prefetch_warp: int | None = None
     tcgen05_tma_l2_prefetch = 0
     tcgen05_pdl_l2_warmup = 0
     tcgen05_flat_l2_prefetch: tuple[_FlatOperandL2Prefetch, ...] | None = None
@@ -31043,6 +31346,18 @@ def _emit_mma_pipeline(
     tcgen05_ab_load_warp = ""
     tcgen05_shared_ring_k_tiles = 0
     tcgen05_shared_ring_emitted = False
+    # A staged in a ring of its own (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``):
+    # the (A, B) depths and the generated names of A's pipeline.
+    tcgen05_split_ring: tuple[int, int] | None = None
+    tcgen05_split_ring_consumed = False
+    tcgen05_b_ring_stages = 0
+    tcgen05_mma_stage_a = ""
+    tcgen05_a_pipeline = ""
+    tcgen05_a_pipeline_mbars = ""
+    tcgen05_a_pipeline_tx_count = ""
+    tcgen05_a_producer_state = ""
+    tcgen05_a_consumer_state = ""
+    tcgen05_a_tma_barrier = ""
     # Every CTA of the persistent grid runs at most one output tile.
     tcgen05_one_tile_per_cta = False
     tcgen05_effective_scheduler_warps = 0
@@ -32762,6 +33077,10 @@ def _emit_mma_pipeline(
                 # the warm-up from a grid whose one-tile prefetch covers its
                 # CTAs' footprints)
                 one_tile_per_cta=tcgen05_one_tile_per_cta,
+                # (the grid whose last wave leaves SMs idle)
+                even_rounds=_tcgen05_launches_even_grid(
+                    df.pid, cluster_n=plan.tcgen05_cluster_n
+                ),
             )
             if tcgen05_prefetch_shape
             and tcgen05_2d_operand_prefetch
@@ -32859,10 +33178,84 @@ def _emit_mma_pipeline(
         if tcgen05_tma_l2_prefetch:
             tcgen05_operand_l2_prefetch = 0
             tcgen05_pdl_l2_warmup = 0
+        # The epilogue warp that issues the line prefetch
+        # (``tcgen05_operand_l2_prefetch``) in place of the TMA-load warp,
+        # ``None`` where the TMA-load warp keeps it; decided here, once the
+        # bulk TMA prefetch above has taken the grids it replaces the line
+        # prefetch on, so no warp is set up for a prefetch nobody issues. The
+        # prefetch is for the launch whose CTAs are resident while the
+        # kernel in front still runs: its lines are requested during the
+        # dependent-launch wait. Issued by the TMA-load warp it stands in
+        # front of that warp's first loads wherever the wait returns at
+        # once (behind a kernel that releases its dependents only at its
+        # end, as an L2 flush does), and every cycle there is a cycle of
+        # the kernel. An epilogue warp has nothing to do until its tile's
+        # accumulator is ready, so the last one takes the prefetch, behind
+        # the tensor-memory allocation barrier (where the idle-SM warm-up
+        # sits: no other warp waits for it there), under tile coordinates
+        # of its own (``program_id``'s ``_tcgen05_side_l2_prefetch_block``),
+        # and only while the dependency is pending: it reads that from the
+        # warm-up's release barrier, which the TMA-load warp arrives on
+        # once its first stage's loads are out (``_pdl_release_arrive``),
+        # in front of the block and of each batch of lines
+        # (``_gate_l2_prefetch_batches``). The TMA-load warp goes from its
+        # first acquire straight to the wait and its loads.
+        #
+        # bf16 8x256x256x512 (``broadcast_matmul``) on 128x64 pairs with
+        # four stages of 128 (1024 lines a CTA) on GB300, by a per-warp
+        # cycle counter and by edits of the generated source. Behind a
+        # flush (CUDA graphs of [L2 flush; call]) the wait takes 2 cycles:
+        # the first loads go out 940 cycles after the CTA's entry with the
+        # prefetch on the TMA-load warp and 533 without it, and here; the
+        # epilogue warp reaches its first test 900 cycles after entry, 450
+        # behind the TMA-load warp's wait, and issues nothing. Against
+        # cuBLAS by the matmul sweep's steady timer, four processes: 0.972
+        # to 0.984 -> 0.991 to 0.994 (no prefetch at all: 0.976 to 0.995).
+        # In a graph of 48 back-to-back calls over cold inputs a CTA is
+        # resident 3400 cycles ahead of its release: the epilogue warp
+        # issues every batch between 1100 and 1850 cycles after entry and
+        # the first stage is in shared memory 1050 cycles behind its loads
+        # (2150 without a prefetch): 2.73 us a call with the prefetch on
+        # the TMA-load warp, 2.56 here, 2.95 without one, cuBLAS 2.99.
+        # An earlier test (right behind the cluster rendezvous) reads the
+        # barrier within 20 cycles of the TMA-load warp's wait and holds
+        # that warp's first loads back 60 cycles (the barrier's init on
+        # warp 0, the arrive in front of the loads): no gain behind a
+        # flush, 2.65 us in the chain.
+        #
+        # Taken where the TMA-load role is the hoisted one-shot role (one
+        # tile per CTA, no edge) of one A/B-load warp on the clustered path
+        # (whose prologue initializes the release barrier), beside two
+        # epilogue warps or more (the prefetching warp initializes the
+        # barrier; warp 0 allocates tensor memory). Elsewhere the A/B-load
+        # warps keep the prefetch ahead of their wait. A K-parts kernel's
+        # producer loop issues no initial prefetch for an epilogue warp to
+        # take, so it names no such warp and no barrier for one. A kernel
+        # with an operand prologue or a side K-reduction keeps it on the
+        # A/B-load warp too: its warps hold other roles beside the epilogue's
+        # and it was not run with the prefetch moved.
+        tcgen05_side_l2_prefetch_warp = (
+            tcgen05_epi_warp_count_value - 1
+            if tcgen05_operand_l2_prefetch
+            and tcgen05_hoist_tma_role
+            and plan.tcgen05_use_cluster_deferred_pipelines
+            and plan.tcgen05_k_parts is None
+            and plan.tcgen05_prologue is None
+            and plan.tcgen05_side_k_reduction is None
+            and tcgen05_ab_load_warps == 1
+            and tcgen05_epi_warp_count_value >= 2
+            else None
+        )
         if tcgen05_pdl_l2_warmup:
             # The TMA-load warp arrives on it once its dependent-launch wait
             # returns; the warm-up stops at the first k-block after that
             # (``_build_pdl_l2_warmup``).
+            tcgen05_l2_warm_release = df.new_var("tcgen05_l2_warm_release")
+        if tcgen05_side_l2_prefetch_warp is not None:
+            # (the epilogue warp's operand prefetch reads it too:
+            # ``tcgen05_side_l2_prefetch_warp``; a CTA that prefetches its
+            # footprint takes no warm-up)
+            assert tcgen05_l2_warm_release is None
             tcgen05_l2_warm_release = df.new_var("tcgen05_l2_warm_release")
         # A CTA that L2-prefetches its operands keeps the prefix join: the
         # prefetch already fills the window before the release, and the hoist
@@ -32941,6 +33334,70 @@ def _emit_mma_pipeline(
             tcgen05_shared_ring_k_tiles = -(-k_size // plan.bk)
             tcgen05_ab_load_rank = df.new_var("tcgen05_ab_load_rank")
             tcgen05_ab_load_warp = df.new_var("tcgen05_ab_load_warp")
+        tcgen05_ab_ring_shift = plan.knobs.int_or(plan.knobs.ab_ring_shift, 0)
+        # B's ring: the AB ring, or what the shift leaves or adds.
+        tcgen05_b_ring_stages = plan.tcgen05_ab_stage_count_value
+        if tcgen05_ab_ring_shift:
+            # The operands on a ring each: the two-warp shared producer's
+            # kernels (one warp per ring), whose MMA warp runs its own loop
+            # on the pipeline's consumer state.
+            tcgen05_split_ring = tcgen05_split_ring_depths(
+                plan.tcgen05_ab_stage_count_value,
+                tcgen05_ab_ring_shift,
+                bm=plan.tcgen05_mma_bm,
+                bn=plan.tcgen05_mma_bn,
+            )
+            if tcgen05_split_ring is None:
+                raise exc.InvalidConfig(
+                    f"tcgen05_ab_ring_shift={tcgen05_ab_ring_shift} names no "
+                    f"split of {plan.tcgen05_ab_stage_count_value} tcgen05_ab_stages "
+                    f"on a {plan.tcgen05_mma_bm}x{plan.tcgen05_mma_bn} tile"
+                )
+            tcgen05_split_ring_needs = {
+                "tcgen05_warp_spec_ab_load_warps=2": tcgen05_ab_load_warps == 2,
+                "a role-local MMA warp": plan.tcgen05_use_tma
+                and plan.tcgen05_use_separate_mma_exec,
+                "TMA loads of both operands": plan.tcgen05_use_tma_a
+                and plan.tcgen05_use_tma_b,
+                "no cluster K split": plan.tcgen05_cluster_split_k == 1,
+                # Each ring's barrier expects one copy of its operand a
+                # stage, of one K range: paired subtiles, a members loop and
+                # a second B issue several, and K parts walk several ranges.
+                "one copy of each operand a stage": plan.tcgen05_subtile_count == 1
+                and plan.tcgen05_member_count <= 1
+                and not plan.tcgen05_dual_b,
+                "one K range": plan.tcgen05_k_parts is None,
+                # (their raw stages, the TMEM-A ring and the side statistics
+                # have producers and barriers of their own)
+                "no operand prologue, TMEM-A ring or side K-reduction": (
+                    plan.tcgen05_prologue is None
+                    and plan.tcgen05_side_k_reduction is None
+                    and not plan.tcgen05_a_source_tmem
+                ),
+                # (``merged_roots`` merges the roots' role blocks and their
+                # one A/B ring's states)
+                "a launch of its own (no tcgen05_merge_roots)": df.config.get(
+                    TCGEN05_MERGE_ROOTS_CONFIG_KEY
+                )
+                is not True,
+            }
+            if not all(tcgen05_split_ring_needs.values()):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_ab_ring_shift requires "
+                    + ", ".join(
+                        need
+                        for need, met in tcgen05_split_ring_needs.items()
+                        if not met
+                    ),
+                )
+            tcgen05_b_ring_stages = tcgen05_split_ring[1]
+            tcgen05_a_pipeline = df.new_var("tcgen05_a_pipeline")
+            tcgen05_a_pipeline_mbars = df.new_var("tcgen05_a_pipeline_mbars")
+            tcgen05_a_pipeline_tx_count = df.new_var("tcgen05_a_pipeline_tx_count")
+            tcgen05_a_producer_state = df.new_var("tcgen05_a_producer_state")
+            tcgen05_a_consumer_state = df.new_var("tcgen05_a_consumer_state")
+            tcgen05_a_tma_barrier = df.new_var("tcgen05_a_tma_barrier")
         # The clustered row-union kernel with the static persistent scheduler
         # (the transposed profile) hoists its TMA-load role the same way; the
         # role's scheduler setup then overlaps the cluster rendezvous and the
@@ -33658,7 +34115,10 @@ def _emit_mma_pipeline(
             bn=plan.tcgen05_mma_bn,
             epi_bn=(plan.tcgen05_source_bn if plan.tcgen05_grouped_dual_b else None),
             bk=plan.bk,
-            ab_stage_count=plan.tcgen05_ab_stage_count_value,
+            ab_stage_count=tcgen05_b_ring_stages,
+            a_stage_count=(
+                tcgen05_split_ring[0] if tcgen05_split_ring is not None else None
+            ),
             is_two_cta=plan.tcgen05_is_two_cta,
             input_dtype_str=plan.input_dtype_str,
             smem_a_dtype_str=smem_a_dtype_str_layout,
@@ -35664,6 +36124,11 @@ def _emit_mma_pipeline(
     tcgen05_last_tile_staging = (
         (tcgen05_last_tile_staging_shape or tcgen05_one_shot_single_c_staging)
         and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
+        # (the staging is sized below by the depth of the one A/B ring and
+        # waits for that ring's drain: with a ring per operand,
+        # ``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``, A's ring has another depth
+        # and barriers of its own, and the tile keeps the C ring)
+        and tcgen05_split_ring is None
         and bool(tma_store_role_tile_counter)
         and plan.tcgen05_use_role_local_epi
         and tcgen05_matmul_plan is not None
@@ -35712,6 +36177,19 @@ def _emit_mma_pipeline(
     gcoop_a_full_mbar = ""
     gcoop_a_empty_mbar = ""
     tma_cache_keywords = _tma_cache_keywords(df, plan)
+    if any(tma_cache_keywords) and (
+        plan.knobs.l2_policy_a != TCGEN05_L2_POLICY_NONE
+        or plan.knobs.l2_policy_b != TCGEN05_L2_POLICY_NONE
+    ):
+        # One copy takes one ``cache_policy``. Normalization refuses the pair
+        # where the kernel's facts show a batch whose copies take the hint
+        # (``repair._normalize_operand_l2_policy``); the copies' own
+        # condition is known here.
+        raise exc.InvalidConfig(
+            "tcgen05_l2_policy_a / tcgen05_l2_policy_b cannot stand beside a "
+            "load_eviction_policies hint on the TMA copies of this GEMM: one "
+            "copy takes one cache policy"
+        )
     if plan.mma_impl == "tcgen05":
         assert plan.tcgen05_plan is not None
         # ``tcgen05_matmul_plan`` is initialized in the same
@@ -38504,9 +38982,16 @@ def _emit_mma_pipeline(
             prefix.append(
                 statement_from_string(
                     f"{tma_pipeline_mbars} = cute.arch.alloc_smem("
-                    f"cutlass.Int64, cutlass.Int32({plan.tcgen05_ab_stage_count_value * 2}))"
+                    f"cutlass.Int64, cutlass.Int32({tcgen05_b_ring_stages * 2}))"
                 )
             )
+            if tcgen05_split_ring is not None:
+                prefix.append(
+                    statement_from_string(
+                        f"{tcgen05_a_pipeline_mbars} = cute.arch.alloc_smem("
+                        f"cutlass.Int64, cutlass.Int32({tcgen05_split_ring[0] * 2}))"
+                    )
+                )
             if grouped_cpasync_a_decoupled:
                 prefix.extend(
                     [
@@ -38589,18 +39074,47 @@ def _emit_mma_pipeline(
             tcgen05_a_stage_copies = (
                 2 if dual_b_swapped else plan.tcgen05_m_subtile_count
             )
-            prefix.append(
-                statement_from_string(
-                    f"{tma_pipeline_tx_count} = "
-                    f"({'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_a_layout + ')' + (' * ' + str(tcgen05_a_stage_copies) if tcgen05_a_stage_copies > 1 else '') if plan.tcgen05_use_tma_a and not plan.tcgen05_cp_async_a and not grouped_cpasync_a and prologue_side not in ('A', 'AB') else '0'} + "
-                    f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' + (' * ' + str(plan.tcgen05_n_subtile_count) if plan.tcgen05_n_subtile_count > 1 else '') if plan.tcgen05_use_tma_b and not grouped_cpasync_b and not grouped_gather4_b and prologue_side not in ('B', 'AB') else '0'})"
-                    + (
-                        f" * cute.size({plan.tiled_mma}.thr_id.shape)"
-                        if plan.tcgen05_is_two_cta
-                        else ""
+            if tcgen05_split_ring is None:
+                prefix.append(
+                    statement_from_string(
+                        f"{tma_pipeline_tx_count} = "
+                        f"({'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_a_layout + ')' + (' * ' + str(tcgen05_a_stage_copies) if tcgen05_a_stage_copies > 1 else '') if plan.tcgen05_use_tma_a and not plan.tcgen05_cp_async_a and not grouped_cpasync_a and prologue_side not in ('A', 'AB') else '0'} + "
+                        f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' + (' * ' + str(plan.tcgen05_n_subtile_count) if plan.tcgen05_n_subtile_count > 1 else '') if plan.tcgen05_use_tma_b and not grouped_cpasync_b and not grouped_gather4_b and prologue_side not in ('B', 'AB') else '0'})"
+                        + (
+                            f" * cute.size({plan.tiled_mma}.thr_id.shape)"
+                            if plan.tcgen05_is_two_cta
+                            else ""
+                        )
                     )
                 )
-            )
+            else:
+                # a ring each: every barrier expects its own operand's bytes
+                # (one copy of each operand a stage: the split is refused
+                # beside the forms that issue several or none,
+                # ``tcgen05_split_ring_needs``)
+                assert tcgen05_a_stage_copies == 1
+                assert plan.tcgen05_n_subtile_count == 1
+                assert not (grouped_cpasync_a or grouped_cpasync_b or grouped_gather4_b)
+                assert prologue_side is None
+                tcgen05_ring_tx_scale = (
+                    f" * cute.size({plan.tiled_mma}.thr_id.shape)"
+                    if plan.tcgen05_is_two_cta
+                    else ""
+                )
+                prefix.append(
+                    statement_from_string(
+                        f"{tma_pipeline_tx_count} = cute.size_in_bytes("
+                        f"{plan.input_dtype_str}, {tma_smem_b_layout})"
+                        f"{tcgen05_ring_tx_scale}"
+                    )
+                )
+                prefix.append(
+                    statement_from_string(
+                        f"{tcgen05_a_pipeline_tx_count} = cute.size_in_bytes("
+                        f"{plan.input_dtype_str}, {tma_smem_a_layout})"
+                        f"{tcgen05_ring_tx_scale}"
+                    )
+                )
             if plan.grouped_a_producer_plan is not None:
                 assert grouped_plan is not None
                 assert warp_idx is not None and lane_idx is not None
@@ -39212,7 +39726,7 @@ def _emit_mma_pipeline(
                 prefix.append(
                     statement_from_string(
                         f"{tma_pipeline} = {prologue_runtime(df)}.make_tma_umma_pipeline("
-                        f"num_stages={plan.tcgen05_ab_stage_count_value}, "
+                        f"num_stages={tcgen05_b_ring_stages}, "
                         f"producer_group={tma_pipeline_producer_group}, "
                         f"consumer_group={tma_pipeline_consumer_group}, "
                         f"tx_count={tma_pipeline_tx_count}, "
@@ -39236,11 +39750,36 @@ def _emit_mma_pipeline(
                         f"{warp_idx}, (0,), {tma_pipeline})"
                     )
                     tcgen05_deferred_init_warps.add(0)
+                if tcgen05_split_ring is not None:
+                    # A's pipeline: the constructor of B's with A's depth and
+                    # bytes; its barriers are initialized by the warps that
+                    # initialize B's.
+                    prefix.append(
+                        statement_from_string(
+                            f"{tcgen05_a_pipeline} = {prologue_runtime(df)}.make_tma_umma_pipeline("
+                            f"num_stages={tcgen05_split_ring[0]}, "
+                            f"producer_group={tma_pipeline_producer_group}, "
+                            f"consumer_group={tma_pipeline_consumer_group}, "
+                            f"tx_count={tcgen05_a_pipeline_tx_count}, "
+                            f"barrier_storage={tcgen05_a_pipeline_mbars}, "
+                            f"cta_layout_vmnk={plan.tcgen05_cluster_layout_vmnk})"
+                        )
+                    )
+                    if tcgen05_epi_warps_per_group_value >= 3:
+                        tcgen05_deferred_barrier_inits.append(
+                            f"{prologue_runtime(df)}.init_pipeline_barriers_pair("
+                            f"{warp_idx}, 1, {tcgen05_a_pipeline})"
+                        )
+                    else:
+                        tcgen05_deferred_barrier_inits.append(
+                            f"{prologue_runtime(df)}.init_pipeline_barriers("
+                            f"{warp_idx}, (0,), {tcgen05_a_pipeline})"
+                        )
             else:
                 prefix.append(
                     statement_from_string(
                         f"{tma_pipeline} = cutlass.pipeline.PipelineTmaUmma.create("
-                        f"num_stages={plan.tcgen05_ab_stage_count_value}, "
+                        f"num_stages={tcgen05_b_ring_stages}, "
                         f"producer_group={tma_pipeline_producer_group}, "
                         f"consumer_group={tma_pipeline_consumer_group}, "
                         f"tx_count={tma_pipeline_tx_count}, "
@@ -39249,22 +39788,48 @@ def _emit_mma_pipeline(
                         f"{tcgen05_ab_mcast_mode_arg}{tcgen05_defer_pipeline_sync_arg})"
                     )
                 )
+                if tcgen05_split_ring is not None:
+                    # (the DSL's own constructor, as for B's pipeline here)
+                    prefix.append(
+                        statement_from_string(
+                            f"{tcgen05_a_pipeline} = cutlass.pipeline.PipelineTmaUmma.create("
+                            f"num_stages={tcgen05_split_ring[0]}, "
+                            f"producer_group={tma_pipeline_producer_group}, "
+                            f"consumer_group={tma_pipeline_consumer_group}, "
+                            f"tx_count={tcgen05_a_pipeline_tx_count}, "
+                            f"barrier_storage={tcgen05_a_pipeline_mbars}, "
+                            f"cta_layout_vmnk={plan.tcgen05_cluster_layout_vmnk}"
+                            f"{tcgen05_defer_pipeline_sync_arg})"
+                        )
+                    )
             prefix.append(
                 statement_from_string(
                     f"{tma_producer_state} = cutlass.pipeline.make_pipeline_state("
-                    f"cutlass.pipeline.PipelineUserType.Producer, {plan.tcgen05_ab_stage_count_value})"
+                    f"cutlass.pipeline.PipelineUserType.Producer, {tcgen05_b_ring_stages})"
                 )
             )
             tma_consumer_state_init = (
                 f"cutlass.pipeline.make_pipeline_state("
                 "cutlass.pipeline.PipelineUserType.Consumer, "
-                f"{plan.tcgen05_ab_stage_count_value})"
+                f"{tcgen05_b_ring_stages})"
             )
             prefix.append(
                 statement_from_string(
                     f"{tma_consumer_state} = {tma_consumer_state_init}"
                 )
             )
+            if tcgen05_split_ring is not None:
+                for state, user in (
+                    (tcgen05_a_producer_state, "Producer"),
+                    (tcgen05_a_consumer_state, "Consumer"),
+                ):
+                    prefix.append(
+                        statement_from_string(
+                            f"{state} = cutlass.pipeline.make_pipeline_state("
+                            f"cutlass.pipeline.PipelineUserType.{user}, "
+                            f"{tcgen05_split_ring[0]})"
+                        )
+                    )
             if plan.tcgen05_cp_async_a:
                 assert plan.tcgen05_cp_async_a_layout is not None
                 assert epi_tidx is not None and warp_idx is not None
@@ -39353,6 +39918,14 @@ def _emit_mma_pipeline(
                         tma_pipeline=tma_pipeline,
                         tma_producer_state=tma_producer_state,
                         tma_barrier_ptr=tma_barrier_ptr,
+                        split_a_pipeline=tcgen05_a_pipeline or None,
+                        split_a_producer_state=tcgen05_a_producer_state or None,
+                        split_a_barrier_ptr=tcgen05_a_tma_barrier or None,
+                        split_a_stage_count=(
+                            tcgen05_split_ring[0]
+                            if tcgen05_split_ring is not None
+                            else 0
+                        ),
                         tma_warp=tma_warp,
                         tma_atom_a=tma_atom_a,
                         tma_atom_b=tma_atom_b,
@@ -39468,6 +40041,12 @@ def _emit_mma_pipeline(
                                 a_kvec_tma_s,
                                 strict=True,
                             )
+                        ),
+                        tma_a_cache_policy=_tcgen05_l2_policy_expr(
+                            df, plan.knobs.l2_policy_a
+                        ),
+                        tma_b_cache_policy=_tcgen05_l2_policy_expr(
+                            df, plan.knobs.l2_policy_b
                         ),
                     )
                     # The throttled CLC scheduler's per-tile credit leads the
@@ -39842,7 +40421,7 @@ def _emit_mma_pipeline(
                                     load_warps=tcgen05_ab_load_warps,
                                     load_rank=tcgen05_ab_load_rank,
                                     k_tile_var=df.new_var("tcgen05_ab_load_k_tile"),
-                                    ab_stage_count=plan.tcgen05_ab_stage_count_value,
+                                    ab_stage_count=tcgen05_b_ring_stages,
                                     fresh_ring=tcgen05_one_shot_role_scheduler,
                                 )
                             )
@@ -39921,7 +40500,7 @@ def _emit_mma_pipeline(
                                             )
                                         )
                                     if tcgen05_operand_l2_prefetch:
-                                        initial_prefetch.append(
+                                        operand_l2_prefetch = (
                                             _build_operand_l2_prefetch(
                                                 plan,
                                                 lines=tcgen05_operand_l2_prefetch,
@@ -39931,6 +40510,24 @@ def _emit_mma_pipeline(
                                                 fn=df,
                                             )
                                         )
+                                        if tcgen05_side_l2_prefetch_warp is None:
+                                            initial_prefetch.append(operand_l2_prefetch)
+                                        else:
+                                            # (an epilogue warp issues it,
+                                            # while the dependency is pending:
+                                            # ``tcgen05_side_l2_prefetch_warp``)
+                                            assert tcgen05_l2_warm_release is not None
+                                            df.cute_state.tcgen05.side_operand_l2_prefetch = (
+                                                _gate_l2_prefetch_batches(
+                                                    operand_l2_prefetch,
+                                                    release=tcgen05_l2_warm_release,
+                                                    names=df.new_var,
+                                                ),
+                                                tcgen05_side_l2_prefetch_warp,
+                                                _l2_release_pending(
+                                                    tcgen05_l2_warm_release
+                                                ),
+                                            )
                                     if tcgen05_tma_l2_prefetch:
                                         tcgen05_tma_l2_prefetch_stmt = (
                                             _build_tma_l2_prefetch(
@@ -39950,7 +40547,10 @@ def _emit_mma_pipeline(
                                     initial_prefetch.append(
                                         "cute.arch.griddepcontrol_wait()"
                                     )
-                                    if tcgen05_l2_warm_release is not None:
+                                    if (
+                                        tcgen05_l2_warm_release is not None
+                                        and tcgen05_side_l2_prefetch_warp is None
+                                    ):
                                         initial_prefetch.append(
                                             _pdl_release_arrive(
                                                 tcgen05_l2_warm_release,
@@ -39969,6 +40569,27 @@ def _emit_mma_pipeline(
                                         fresh_ring=tcgen05_one_shot_role_scheduler,
                                     )
                                 )
+                                if (
+                                    tcgen05_side_l2_prefetch_warp is not None
+                                    and stage_index == 0
+                                ):
+                                    # The epilogue warp's prefetch reads the
+                                    # release here, behind the first stage's
+                                    # loads: the arrive stays out of their
+                                    # way, and that warp tests it hundreds
+                                    # of cycles later
+                                    # (``tcgen05_side_l2_prefetch_warp``).
+                                    assert (
+                                        tcgen05_l2_warm_release is not None
+                                        and tma_warp is not None
+                                    )
+                                    initial_prefetch.append(
+                                        _pdl_release_arrive(
+                                            tcgen05_l2_warm_release,
+                                            producer_state=None,
+                                            tma_warp=tma_warp,
+                                        )
+                                    )
                             assert not (
                                 tcgen05_tma_wait_after_first_acquire
                                 and not initial_stages
@@ -40128,10 +40749,17 @@ def _emit_mma_pipeline(
                     f"(({plan.k_offset_var}{split_k_rel}) // cutlass.Int32({plan.bk})) "
                     f"% cutlass.Int32({plan.tcgen05_ab_stage_count_value})"
                 )
+            # A's stage: its own ring's consumer state where the rings are
+            # split (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``), else the AB stage.
+            tcgen05_mma_stage_a = (
+                f"{tcgen05_a_consumer_state}.index"
+                if tcgen05_split_ring is not None
+                else mma_stage
+            )
             smem_a_mma_stmt = statement_from_string(
                 f"{smem_a_mma} = {smem_a}[(None, None, {mma_stage})]"
                 if (tmem_a_mn8_raw or tmem_a_i4_raw)
-                else f"{smem_a_mma} = {smem_a}[(None, None, None, {mma_stage})]"
+                else f"{smem_a_mma} = {smem_a}[(None, None, None, {tcgen05_mma_stage_a})]"
             )
             smem_b_mma_stmt = statement_from_string(
                 f"{smem_b_mma} = {smem_b}[(None, None, None, {mma_stage})]"
@@ -40265,6 +40893,12 @@ def _emit_mma_pipeline(
             )
             tma_kloop_args = _PerKiterTmaArgs(
                 tma_cache_keywords=tma_cache_keywords,
+                split_a_pipeline=tcgen05_a_pipeline or None,
+                split_a_producer_state=tcgen05_a_producer_state or None,
+                split_a_barrier_ptr=tcgen05_a_tma_barrier or None,
+                split_a_consumer_state=tcgen05_a_consumer_state or None,
+                tma_a_cache_policy=_tcgen05_l2_policy_expr(df, plan.knobs.l2_policy_a),
+                tma_b_cache_policy=_tcgen05_l2_policy_expr(df, plan.knobs.l2_policy_b),
                 member_b=_tcgen05_member_copies(
                     None if member_varies_a else tcgen05_members
                 ),
@@ -40567,6 +41201,15 @@ def _emit_mma_pipeline(
                                     tma_warp=tma_warp,
                                 )
                             )
+                    # (each part's copies carry the operand L2 policies, as
+                    # ``_tma_copy_a_src`` / ``_tma_copy_b_src`` write them)
+                    kp_a_policy, kp_b_policy = (
+                        f", cache_policy={policy}" if policy else ""
+                        for policy in (
+                            _tcgen05_l2_policy_expr(df, plan.knobs.l2_policy_a),
+                            _tcgen05_l2_policy_expr(df, plan.knobs.l2_policy_b),
+                        )
+                    )
                     for p, kp_part in enumerate(k_parts_match.parts):
                         if merged_sync_plan is not None:
                             wait_lines = emit_tma_wait_lines(
@@ -40582,7 +41225,7 @@ def _emit_mma_pipeline(
                         kp_a2_copy = (
                             f"    cute.copy({k_parts_a_atoms[p]}, {k_parts_tma_gA2[p]}[None, {kp_idx}], "
                             f"{k_parts_tma_sA2[p]}[None, {tma_producer_state}.index], "
-                            f"tma_bar_ptr={tma_barrier_ptr}{kp_a_mcast})\n"
+                            f"tma_bar_ptr={tma_barrier_ptr}{kp_a_mcast}{kp_a_policy})\n"
                             if plan.tcgen05_m_subtile_count > 1
                             else ""
                         )
@@ -40593,11 +41236,11 @@ def _emit_mma_pipeline(
                             f"    {tma_barrier_ptr} = {tma_pipeline}.producer_get_barrier({tma_producer_state})\n"
                             f"    cute.copy({k_parts_a_atoms[p]}, {k_parts_tma_gA[p]}[None, {kp_idx}], "
                             f"{k_parts_tma_sA[p]}[None, {tma_producer_state}.index], "
-                            f"tma_bar_ptr={tma_barrier_ptr}{kp_a_mcast})\n"
+                            f"tma_bar_ptr={tma_barrier_ptr}{kp_a_mcast}{kp_a_policy})\n"
                             f"{kp_a2_copy}"
                             f"    cute.copy({k_parts_b_atoms[p]}, {k_parts_tma_gB[p]}[None, {kp_idx}], "
                             f"{k_parts_tma_sB[p]}[None, {tma_producer_state}.index], "
-                            f"tma_bar_ptr={tma_barrier_ptr}{kp_b_mcast})\n"
+                            f"tma_bar_ptr={tma_barrier_ptr}{kp_b_mcast}{kp_b_policy})\n"
                             f"    {tma_pipeline}.producer_commit({tma_producer_state})\n"
                             f"    {tma_producer_state}.advance()"
                         )
@@ -40754,6 +41397,9 @@ def _emit_mma_pipeline(
                     # so an extra ``fence_view_async_shared()`` is
                     # redundant on this pipelined path. See cute_plan.md
                     # §6.9.2 for the cycle's bench/NCU write-up.
+                    # (the one consumer that waits for and releases a ring
+                    # per operand: ``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``)
+                    tcgen05_split_ring_consumed = tcgen05_split_ring is not None
                     if grouped_a_coop:
                         from .tcgen05.grouped_a_producer import (
                             GROUPED_A_PRODUCER_RUNTIME,
@@ -40825,7 +41471,7 @@ def _emit_mma_pipeline(
                                 mma_stage_a=(
                                     f"{tmem_t_cons_state}.index"
                                     if tmem_t_cons_state is not None
-                                    else None
+                                    else tcgen05_mma_stage_a
                                 ),
                                 input_dtype_str=plan.input_dtype_str,
                                 acc_dtype_str=plan.acc_dtype_str,
@@ -41686,12 +42332,28 @@ def _emit_mma_pipeline(
         assert epi_active is not None
         assert tma_warp is not None
         assert warp_idx is not None
+        if tcgen05_split_ring is not None and not (
+            tcgen05_shared_ring_emitted and tcgen05_split_ring_consumed
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "tcgen05_ab_ring_shift requires the shared TMA producer and the "
+                "role-local MMA loop of a plain dense GEMM",
+            )
         tcgen05_lifecycle_context = Tcgen05LifecycleContext(
             exec_active=plan.tcgen05_plan.exec_active,
             epi_active=epi_active,
             tma_warp=tma_warp,
             tma_pipeline=tma_pipeline,
             tma_producer_state=tma_producer_state,
+            split_a_warp=(
+                f"{warp_idx} == cutlass.Int32("
+                f"{tcgen05_matmul_plan.ab_load_warp_begin + 1})"
+                if tcgen05_split_ring is not None and tcgen05_matmul_plan is not None
+                else ""
+            ),
+            split_a_pipeline=tcgen05_a_pipeline,
+            split_a_producer_state=tcgen05_a_producer_state,
             acc_pipeline=plan.tcgen05_plan.acc_pipeline,
             acc_producer_state=plan.tcgen05_plan.acc_producer_state,
             acc_consumer_state=plan.tcgen05_plan.acc_consumer_state,
@@ -42968,6 +43630,9 @@ def _make_tcgen05_layout_plan_setup(
     acc_dtype_str: str,
     epi_bn: int | None = None,
     smem_a_dtype_str: str | None = None,
+    # A's ring depth where it differs from B's ``ab_stage_count``
+    # (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``).
+    a_stage_count: int | None = None,
     epi_elem_dtype_str: str | None = None,
     smem_swizzle_a: int | None = None,
     smem_swizzle_b: int | None = None,
@@ -43034,7 +43699,7 @@ def _make_tcgen05_layout_plan_setup(
     return [
         statement_from_string(
             f"{plan.smem_a_layout} = "
-            f"{tcgen05_smem_layout_expr(tiled_mma=tiled_mma, bm=bm, bn=bn, bk=bk, dtype_str=smem_a_dtype_str or input_dtype_str, num_stages=ab_stage_count, operand='a', swizzle_override=smem_swizzle_a, k_major=a_k_major)}"
+            f"{tcgen05_smem_layout_expr(tiled_mma=tiled_mma, bm=bm, bn=bn, bk=bk, dtype_str=smem_a_dtype_str or input_dtype_str, num_stages=ab_stage_count if a_stage_count is None else a_stage_count, operand='a', swizzle_override=smem_swizzle_a, k_major=a_k_major)}"
         ),
         statement_from_string(
             f"{plan.smem_b_layout} = "

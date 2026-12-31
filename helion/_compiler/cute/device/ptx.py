@@ -870,6 +870,16 @@ cp_async_4 = ptx_op(
     ),
 )
 
+cp_async_4_pred = ptx_op(
+    "cp_async_4_pred",
+    "{ .reg .pred p; setp.ne.s32 p, $2, 0; "
+    "@p cp.async.ca.shared.global [$0], [$1], 4; }",
+    (cutlass.Int32, cutlass.Int64, cutlass.Int32),
+    side_effects=True,
+    memory=True,
+    doc="``cp_async_4`` under ``pred`` (no copy when it is 0).",
+)
+
 cp_async_4_zfill = ptx_op(
     "cp_async_4_zfill",
     "cp.async.ca.shared.global [$0], [$1], 4, $2;",
@@ -1573,19 +1583,6 @@ fence_acq_rel_gpu = ptx_op(
     ),
 )
 
-atom_add_release_gpu_u32 = ptx_op(
-    "atom_add_release_gpu_u32",
-    "atom.add.release.gpu.global.u32 $0, [$1], $2;",
-    (cutlass.Int64, cutlass.Uint32),
-    (cutlass.Uint32,),
-    side_effects=True,
-    memory=True,
-    doc=(
-        "``atom.add.release.gpu`` on the u32 at the address: the value before "
-        "the add (this CTA's arrival ticket), unsigned."
-    ),
-)
-
 ld_acquire_gpu_u32 = ptx_op(
     "ld_acquire_gpu_u32",
     "ld.acquire.gpu.global.u32 $0, [$1];",
@@ -1672,6 +1669,58 @@ st_relaxed_gpu_f32 = ptx_op(
     doc=(
         "``st.relaxed.gpu`` of one fp32 to the address (writes a workspace "
         "value published by a subsequent ``st.release.gpu``)."
+    ),
+)
+
+atom_add_relaxed_gpu_u32 = ptx_op(
+    "atom_add_relaxed_gpu_u32",
+    "atom.add.relaxed.gpu.global.u32 $0, [$1], $2;",
+    (cutlass.Int64, cutlass.Uint32),
+    (cutlass.Uint32,),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``atom.add.relaxed.gpu`` on the u32 at the address: the value before "
+        "the add.  It orders nothing but the adds themselves, so the thread "
+        "does not wait for it until it reads the value."
+    ),
+)
+
+st_relaxed_gpu_b64 = ptx_op(
+    "st_relaxed_gpu_b64",
+    "st.relaxed.gpu.global.b64 [$0], $1;",
+    (cutlass.Int64, cutlass.Int64),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.relaxed.gpu`` of one 64-bit word: an atomic store other CTAs "
+        "read with ``ld_relaxed_gpu_b64`` (a record that carries its own tag)."
+    ),
+)
+
+ld_relaxed_gpu_b64 = ptx_op(
+    "ld_relaxed_gpu_b64",
+    "ld.relaxed.gpu.global.b64 $0, [$1];",
+    (cutlass.Int64,),
+    (cutlass.Int64,),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``ld.relaxed.gpu`` of one 64-bit word: an atomic read of a record "
+        "another CTA stored whole, never served from a stale L1 line."
+    ),
+)
+
+clock_u32 = ptx_op(
+    "clock_u32",
+    "mov.u32 $0, %clock;",
+    (),
+    (cutlass.Uint32,),
+    side_effects=True,
+    memory=False,
+    doc=(
+        "``%clock``: the SM's 32-bit cycle counter (it wraps silently).  A "
+        "side effect, so that two reads are never folded into one."
     ),
 )
 

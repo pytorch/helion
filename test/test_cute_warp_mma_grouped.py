@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import re
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ from test.test_cute_grouped_coverage_search import _bound
 import helion
 from helion._compiler.cute import cute_warp_mma_gemm as family
 from helion._compiler.cute.grouped_row_union import CONFIG_KEY as ROW_UNION_KEY
+from helion._compiler.cute.target_facts import GB300
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.device_ir import ForLoopGraphInfo
 from helion._testing import cpu_render_target
@@ -160,6 +162,91 @@ def test_grouped_row_union_renders_predicated_register_mma_tiles(
     assert "StaticPersistentTileScheduler" not in source
     assert "_launcher(_helion_grouped_gemm_jagged, (" in source
     assert "A_packed, B, out, group_offsets, block=(128, 1, 1))" in source
+
+
+def test_grouped_family_is_admitted_where_the_row_union_carrier_is_not() -> None:
+    # The tcgen05 row-union carrier is admitted on capability 10.0 alone; the
+    # register-MMA family rests on the row-union proof and uses none of the
+    # carrier's schedules, so a GB300 (10.3) binding still admits, seeds and
+    # renders it.
+    with cpu_render_target(GB300, mma_support=tcgen05_mma_support()):
+        bound, _args = _bound(0)
+        with bound.env:
+            state = bound.config_spec._cute_tcgen05_config
+            assert not state.grouped_row_union_supported
+            assert not state.grouped_full_coverage_supported
+            assert state.warp_mma_admitted
+            assert state.warp_mma_grouped_extents == (640, 128, 128)
+            seed_configs = seeds._warp_mma_seed_configs(state)
+            assert {
+                (tuple(seed.config["block_sizes"]), seed.config[WARPS])
+                for seed in seed_configs
+            } >= {((32, 32, 128), 4), ((64, 16, 128), 4), ((16, 32, 128), 2)}
+            flat = bound.config_spec.flat_config(lambda x: x.default()).config
+            assert flat[FAMILY] == family.MATMUL_FAMILY_TCGEN05
+            assert ROW_UNION_KEY not in flat
+        body = _body(bound, _config([32, 32, 64], 4))
+    assert body.count(f"{RT}.mma_bf16(") == 16
+    assert body.count("group_offsets.iterator + cutlass.Int64(") == 5
+    assert "tcgen05" not in body
+
+
+def test_a_grouped_family_config_refuses_an_operand_l2_policy(s0: BoundKernel) -> None:
+    # A grouped bind takes no operand L2 policy
+    # (``surface.operand_l2_policy_admitted``): a register-MMA config that
+    # names one is refused as a tcgen05 config is, and the fix pass drops it
+    # with the family's other inert knobs.  (The pin of the inert knobs
+    # dropped it ahead of the check, so strict normalization passed the
+    # config without its policy.)
+    for key in ("tcgen05_l2_policy_a", "tcgen05_l2_policy_b"):
+        hinted = _config([32, 32, 64], 4, **{key: "evict_first"})
+        with s0.env, pytest.raises(InvalidConfig, match="requires a dense"):
+            s0.config_spec.normalized_config(hinted)
+        repaired = _repaired(s0, hinted)
+        assert repaired[FAMILY] == family.MATMUL_FAMILY_WARP_MMA
+        assert "tcgen05_l2_policy_a" not in repaired
+        assert "tcgen05_l2_policy_b" not in repaired
+    with s0.env:
+        plain = s0.config_spec.normalized_config(_config([32, 32, 64], 4)).config
+    assert plain == repaired
+
+
+def test_the_seed_rings_count_one_grid_for_the_grouped_row_union() -> None:
+    # The grouped row union launches one grid over its packed rows
+    # (``detect_warp_mma_grouped_gemm``: no batch), and what the search plan
+    # calls the leading extent of such a kernel is no batch either: bound
+    # with static shapes it is the K of the shared B. The seed planner does
+    # not multiply the grid by it: 80 tiles of 32 KiB stay resident and keep
+    # their whole K, where 256 times as many are given a ring.
+    args = (
+        torch.empty((640, 256), dtype=torch.bfloat16),
+        torch.empty((256, 128), dtype=torch.bfloat16),
+        torch.arange(5, dtype=torch.int32) * 160,
+    )
+    tile = {"m": 640, "n": 128, "k": 256, "bm": 32, "bn": 32, "warps": 4}
+    with cpu_render_target(GB300, mma_support=tcgen05_mma_support()):
+        bound = helion.kernel(
+            grouped_gemm_jagged.fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="full",
+            cute_segmented_matmul_tiling=True,
+        ).bind(args)
+        with bound.env:
+            state = bound.config_spec._cute_tcgen05_config
+            assert state.warp_mma_admitted
+            assert state.warp_mma_grouped_extents == (640, 128, 256)
+            with patch.object(state, "matmul_leading_work_multiplier", 256):
+                rings = seeds._warp_mma_seed_rings(
+                    state, **tile, bk=128, dtype=torch.bfloat16
+                )
+                # (the same state as a batch of 256 such grids)
+                with patch.object(state, "warp_mma_grouped_extents", None):
+                    batched = seeds._warp_mma_seed_rings(
+                        state, **tile, bk=128, dtype=torch.bfloat16
+                    )
+    assert rings == [(128, 0)]
+    assert batched and all(stages > 0 for _chunk, stages in batched), batched
 
 
 def _assert_membership_chains_are_binary(source: str, *, groups: int) -> None:

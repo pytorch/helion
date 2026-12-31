@@ -9,6 +9,7 @@ import helion
 from helion._compiler.cute.tcgen05_constants import TCGEN05_SWAP_AB_CONFIG_KEY
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_dense_tcgen05 import tcgen05_overlay_base
 import helion.language as hl
 
 pytestmark = [
@@ -101,7 +102,7 @@ def _run_swap_ab(
     cluster_m: int = 1,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     bound = kernel._bind_isolated(args)
-    cfg = dict(bound.config_spec.default_config().config) | {
+    cfg = tcgen05_overlay_base(bound.config_spec) | {
         "block_sizes": block_sizes,
         "pid_type": pid_type,
         "tcgen05_persistence_model": (

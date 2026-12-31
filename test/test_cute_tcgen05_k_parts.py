@@ -449,6 +449,54 @@ def test_k_parts_codegen_and_epilogues() -> None:
         assert "_tcgen05_kp0" in src_m1000_2cta and "_tcgen05_kp1" in src_m1000_2cta
 
 
+def test_k_parts_copies_carry_the_operand_l2_policies() -> None:
+    """``tcgen05_l2_policy_a`` / ``_b`` ride every part's TMA copies of the
+    K-parts producer loop, as they ride the copies of a single K loop: a
+    config that names a policy is no twin of the plain kernel, and a side
+    warp is named for no prefetch that this producer does not issue."""
+    first = "_helion_tc_pro.l2_policy_evict_first()"
+    last = "_helion_tc_pro.l2_policy_evict_last()"
+
+    def copies(source: str, operand: str) -> list[str]:
+        return [
+            line.strip()
+            for line in source.splitlines()
+            if line.strip().startswith(f"cute.copy(tma_atom_{operand}_p")
+        ]
+
+    with gb300_target(), forbid_cuda_work():
+        bound = _ksum2_nk._bind_isolated(
+            (
+                torch.empty(768, 192, dtype=torch.bfloat16),
+                torch.empty(768, 192, dtype=torch.bfloat16),
+                torch.empty(768, 192, dtype=torch.bfloat16),
+                torch.empty(768, 192, dtype=torch.bfloat16),
+            )
+        )
+        config = dict(bound.config_spec.default_config().config)
+        plain = bound.to_code(helion.Config(**config))
+        hinted = bound.to_code(
+            helion.Config(
+                **{
+                    **config,
+                    "tcgen05_l2_policy_a": "evict_last",
+                    "tcgen05_l2_policy_b": "evict_first",
+                }
+            )
+        )
+    assert "_tcgen05_kp0" in plain and "cache_policy" not in plain
+    assert "tcgen05_l2_warm_release" not in plain
+    assert len(copies(plain, "a")) == 2 and len(copies(plain, "b")) == 2
+    assert copies(hinted, "a") == [
+        copy[:-1] + f", cache_policy={last})" for copy in copies(plain, "a")
+    ]
+    assert copies(hinted, "b") == [
+        copy[:-1] + f", cache_policy={first})" for copy in copies(plain, "b")
+    ]
+    stripped = hinted.replace(f", cache_policy={last}", "")
+    assert stripped.replace(f", cache_policy={first}", "") == plain
+
+
 def test_k_parts_decline_and_fallback_safety(monkeypatch: pytest.MonkeyPatch) -> None:
     """Decline invariants, strict config compatibility, and fallback safety
     when sequential K-parts cannot fuse."""

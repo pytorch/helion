@@ -354,6 +354,18 @@ def post_kernel_metadata_statements(
                 f"{fn.name}._helion_cute_cluster_shape = {fn.cute_state.tcgen05.cluster_shape!r}"
             )
         )
+    staging_copies = cute_env_state(env).host_staging_copies
+    if staging_copies:
+        # ``stage_aligned_operands``: the host function copies that many
+        # operands before it launches the kernel, each through the module's
+        # copy kernel or with PyTorch (the runtime's copy, the constant
+        # pad). The timers read the count off the kernel object the host
+        # function launches (``benchmarking.host_staging_copies``).
+        statements.append(
+            statement_from_string(
+                f"{fn.name}._helion_cute_host_staging_copies = {staging_copies}"
+            )
+        )
     if fn.cute_state.tcgen05.fallback_cluster_shape is not None:
         # ``tcgen05_fallback_cluster``: the launcher passes the fallback
         # cluster beside the preferred one and lets the two bodies share

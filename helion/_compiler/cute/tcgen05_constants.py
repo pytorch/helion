@@ -325,6 +325,12 @@ TCGEN05_N_MAJOR_B_ONE_WAVE_MAX_K_BLOCKS = 32
 # in the ~400 ns its CTA waits for the release (a CTA whose K-major rows other
 # tiles share pulls only its turns of them: ``cute_mma._build_operand_l2_prefetch``).
 TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES = 768
+# The batches of lines per operand loop of that prefetch where an epilogue
+# warp issues it (``cute_mma``'s ``tcgen05_side_l2_prefetch_warp``): the warp
+# tests the release barrier in front of each batch
+# (``cute_mma._gate_l2_prefetch_batches``), and a test takes it about 57
+# cycles on GB300 (six tests of bf16 8x256x256x512's footprint: 340 cycles).
+TCGEN05_SIDE_L2_PREFETCH_BATCHES = 4
 # The warps of a flat one-CTA kernel that prefetch its CTA's operand footprint
 # ahead of the dependent-launch wait (``cute_mma._build_flat_operand_l2_prefetch``):
 # the epilogue warps, idle until the accumulator is ready.
@@ -563,16 +569,27 @@ TCGEN05_PDL_L2_WARMUP_WIDE_IDLE_SMS = 16
 TCGEN05_PDL_L2_WARMUP_WIDE_MAX_LINES = 24
 
 
-def tcgen05_last_wave_idle_sms(work_ctas: int, *, num_sm: int) -> int:
+def tcgen05_last_wave_idle_sms(
+    work_ctas: int, *, num_sm: int, even_rounds: bool = False
+) -> int:
     """The SMs a persistent CTA-pair grid of ``work_ctas`` tile CTAs leaves
     idle in its last wave, where the next call's first CTAs start while it
     still runs: one wave leaves ``num_sm - work_ctas``; with more tiles than
     pairs (``num_sm // 2`` pairs, one tile each per wave) the pairs short of
     a tile in the last wave exit a tile early. bf16 1000x9216x2304 on the
     256x256 pair: 144 tiles over 76 pairs, 68 in the second wave, 16 idle
-    SMs."""
+    SMs. Zero on a device without an SM pair. ``even_rounds``: the grid of
+    ``tcgen05_persistent_grid_rounds="even"``, the fewest pairs that walk
+    the tiles in as many waves (that GEMM: 72 pairs in both waves, 8 idle
+    SMs)."""
     grid_ctas = min(work_ctas, num_sm // 2 * 2)
+    if grid_ctas <= 0:
+        # no SM pair to launch on (a device whose SM count could not be
+        # read reports one): no wave, and no idle SM to count on
+        return 0
     waves = -(-work_ctas // grid_ctas)
+    if even_rounds:
+        grid_ctas = 2 * -(-(work_ctas // 2) // waves)
     return num_sm - (work_ctas - grid_ctas * (waves - 1))
 
 
@@ -615,6 +632,7 @@ def tcgen05_pdl_l2_warmup_kblocks(
     num_sm: int,
     one_tile_per_cta: bool,
     ab_stages: int | None = None,
+    even_rounds: bool = False,
 ) -> int:
     """The k-blocks of every A and B row the first
     ``TCGEN05_PDL_L2_WARMUP_CTAS`` CTAs of a CTA pair's persistent grid of
@@ -630,7 +648,8 @@ def tcgen05_pdl_l2_warmup_kblocks(
     - a one-tile CTA whose operand footprint the one-tile prefetch covers
       (``tcgen05_operand_l2_prefetch_lines``);
     - fewer idle SMs than warming CTAs in the previous call's last wave
-      (``tcgen05_last_wave_idle_sms``), or a ``block_m`` under 256 (the
+      (``tcgen05_last_wave_idle_sms``, on the grid of ``even_rounds``:
+      ``tcgen05_persistent_grid_rounds``), or a ``block_m`` under 256 (the
       128-row pair) with ``TCGEN05_PDL_L2_WARMUP_WIDE_IDLE_SMS`` idle SMs and
       rows of more than ``TCGEN05_PDL_L2_WARMUP_WIDE_MAX_LINES`` lines;
     - a depth under ``TCGEN05_PDL_L2_WARMUP_MIN_LINES`` lines (the bytes
@@ -646,7 +665,9 @@ def tcgen05_pdl_l2_warmup_kblocks(
         k=k, itemsize=itemsize, cta_rows=block_m // 2 + block_n // 2
     ):
         return 0
-    idle_sms = tcgen05_last_wave_idle_sms(work_ctas, num_sm=num_sm)
+    idle_sms = tcgen05_last_wave_idle_sms(
+        work_ctas, num_sm=num_sm, even_rounds=even_rounds
+    )
     if idle_sms < TCGEN05_PDL_L2_WARMUP_CTAS:
         return 0
     line_elems = 128 // itemsize
@@ -1876,6 +1897,139 @@ TCGEN05_EPI_SUBTILE_LOOP_SEARCH_CHOICES = (
     TCGEN05_EPI_SUBTILE_LOOP_UNROLLED,
     TCGEN05_EPI_SUBTILE_LOOP_ROLLED,
 )
+# The fraction of the SMs from which a small grid's default runs the
+# persistent one-CTA tile over the split-K tile
+# (``CuteTcgen05DefaultTileHeuristic._small_grid_one_cta_default``, which
+# has the measurements), and the K tile and the shortest K loop (in
+# k-blocks) of that split-K default (``_split_k_default``).  A short-M GEMM
+# over K-contiguous weights whose bind-time swap's default splits K, a K
+# loop that long on a grid below the fraction, keeps that swap and default
+# (``search_surface._config_swap_default_serves``): the plain bind's
+# default is the one-CTA tile as a config's ``tcgen05_swap_ab``, which
+# cannot split K.
+TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION = 0.5
+TCGEN05_SPLIT_K_DEFAULT_TILE = 64
+TCGEN05_SPLIT_K_DEFAULT_MIN_K_TILES = 32
+# The L2 cache policy of an operand's TMA loads in the AB pipeline
+# (``tcgen05_l2_policy_a`` / ``tcgen05_l2_policy_b``): the word of
+# ``createpolicy.fractional.L2::evict_first`` / ``evict_last`` passed to
+# every ``cp.async.bulk.tensor`` of that operand, or none. A GEMM whose
+# output is one tile tall reads every panel of B once, and one whose output
+# is one tile wide every panel of A: the lines of that operand are of no
+# further use to the launch, and without a policy each of them displaces a
+# line the L2 holds for someone else (behind another kernel's output those
+# are dirty lines, written back before they can be replaced), where under
+# ``evict_first`` the stream replaces its own earlier lines. GB300, bf16,
+# one pinned config with and without ``evict_first`` on the streamed
+# operand, us per call on the matmul sweep's steady timer (a flushed L2
+# before every call), each kernel in a process of its own:
+#
+#     16x14336x4096   B  (64x128x128 tiles, 4 stages)           27.3 -> 22.6
+#     64x8192x8192    B  (64x64x64 static persistent, 12)       30.7 -> 24.6
+#     256x32768x4096  B  (256x256x64 2x2 pair clusters, 6)      58.4 -> 51.2
+#     16384x256x4096  A  (256x256x64 pairs, 6)                  33.8 -> 28.0
+#
+# Helion's Triton backend reads 21.2, 25.9 and 51.2 on the first three with
+# its ``load_eviction_policies`` at ``first`` for B, and 25.9, 32.7 and 66.1
+# without. The policy costs on the operand whose panels other tiles read
+# again (the last row with it on B instead: 34.5; bf16 bmm 16x512x768x1024
+# on 128x128 pairs with it on B: 16.4 -> 17.4), so it is a choice of the
+# search, per operand. ``evict_last`` is a legal value that no search
+# draws: lines loaded under it survive the L2 flush of the autotuner's
+# timers (``autotune_l2_flush_sweep``), so a search would rank it by
+# operands that its second timed call reads warm. The policies name the
+# copies of a dense GEMM's own pipeline: a grouped schedule refuses them
+# (its copies take ``load_eviction_policies``, as a batched GEMM's may: a
+# batch's config names a policy or such a hint, and a search that draws
+# the hint draws the policies for the register-MMA family's packets
+# alone), so does a kernel with an
+# operand prologue, a TMEM-A ring or a side K-reduction (copies of their
+# own; the TMEM-A ring's take ``tmem_a_evict_first``),
+# and they are inert where an operand is staged without such a copy (a
+# scalar producer, the ``cp.async`` A, the split-K workspace schedule's
+# producer). The register-MMA family's packets carry them where a hinted
+# ``cp.async`` can be assembled and checked
+# (``cutedsl_compat.hinted_cp_async_available``); elsewhere it pins them.
+TCGEN05_L2_POLICY_A_CONFIG_KEY = "tcgen05_l2_policy_a"
+TCGEN05_L2_POLICY_B_CONFIG_KEY = "tcgen05_l2_policy_b"
+TCGEN05_L2_POLICY_NONE = "none"
+TCGEN05_L2_POLICY_EVICT_FIRST = "evict_first"
+TCGEN05_L2_POLICY_EVICT_LAST = "evict_last"
+TCGEN05_L2_POLICIES = (
+    TCGEN05_L2_POLICY_NONE,
+    TCGEN05_L2_POLICY_EVICT_FIRST,
+    TCGEN05_L2_POLICY_EVICT_LAST,
+)
+TCGEN05_L2_POLICY_SEARCH_CHOICES = (
+    TCGEN05_L2_POLICY_NONE,
+    TCGEN05_L2_POLICY_EVICT_FIRST,
+)
+TCGEN05_L2_POLICY_CONFIG_KEYS = (
+    TCGEN05_L2_POLICY_A_CONFIG_KEY,
+    TCGEN05_L2_POLICY_B_CONFIG_KEY,
+)
+
+# Stages moved between the two operands' rings of the AB pipeline
+# (``tcgen05_ab_ring_shift``). At 0 the pipeline stages A and B of a k-block
+# behind one barrier in a ring of ``tcgen05_ab_stages`` stages, so both
+# operands get the same depth. A positive value takes that many stages from
+# A and gives their bytes to B (a negative one the reverse): the operands
+# then ride a pipeline each, one TMA-load warp issuing every stage of A and
+# the other every stage of B, and the MMA warp waits for and releases both.
+# Shared memory holds no more operand bytes than the ring it was cut from
+# (``tcgen05_split_ring_depths``).
+#
+# The depth of a ring is how much of its operand a CTA holds in flight, and
+# an operand read from DRAM needs more of it than one the L2 holds: on a
+# stream-bound GEMM whose other operand is small, half of the ring's bytes
+# stage the operand that is never late. GB300, bf16 512x65536x512 (A 0.5 MB,
+# B 67 MB) on persistent 256x256x64 pairs, six stages (192 KiB of 16 KiB
+# operand stages), kernel time behind an L2 flush, one process: 28.70 us as
+# one ring; A 5 / B 7 27.65; A 4 / B 8 (B's whole tile in flight) 27.30; 3 /
+# 9 28.45; the reverse shift, A 8 / B 4, 33.09; cuBLAS (the same tile, ring
+# and cluster) 27.74. Over a long K the operand the L2 holds needs its depth
+# too: 256x32768x4096 on the same tile reads 50.9 as one ring, 51.6 at 5 / 7
+# and 53.8 at 4 / 8. So the shift is a choice of the search; the seeds name
+# it where it puts the larger operand's whole tile in flight.
+TCGEN05_AB_RING_SHIFT_CONFIG_KEY = "tcgen05_ab_ring_shift"
+TCGEN05_AB_RING_SHIFT_MAX = 6
+# (0, the one ring, first: a fragment's default is its first choice)
+TCGEN05_AB_RING_SHIFTS = (
+    0,
+    *range(1, TCGEN05_AB_RING_SHIFT_MAX + 1),
+    *range(-1, -TCGEN05_AB_RING_SHIFT_MAX - 1, -1),
+)
+# What a search draws: a shift past three stages leaves the giving ring too
+# shallow on every ring a 16-bit tile fits (twelve stages at most).
+TCGEN05_AB_RING_SHIFT_SEARCH_CHOICES = (0, 1, 2, 3, -1, -2, -3)
+# The shallower ring keeps two stages: one in the MMA, one in flight.
+TCGEN05_SPLIT_RING_MIN_STAGES = 2
+
+
+def tcgen05_split_ring_depths(
+    ab_stages: int, shift: int, *, bm: int, bn: int
+) -> tuple[int, int] | None:
+    """The (A, B) ring depths of ``tcgen05_ab_ring_shift=shift`` on a ring of
+    ``ab_stages`` stages of a ``bm`` x ``bn`` tile, or None where the shift
+    names no split: zero, a giving ring below
+    ``TCGEN05_SPLIT_RING_MIN_STAGES`` stages, or a gain of no whole stage.
+
+    A stage of A holds ``bm`` rows of a k-block and a stage of B ``bn``
+    columns (per CTA of a pair, half of each), so ``n`` stages of A are the
+    bytes of ``n * bm // bn`` stages of B: the split ring never holds more
+    operand bytes than the one it was cut from.
+    """
+    if shift == 0 or ab_stages <= 0 or bm <= 0 or bn <= 0:
+        return None
+    moved = abs(shift)
+    giving = ab_stages - moved
+    if giving < TCGEN05_SPLIT_RING_MIN_STAGES:
+        return None
+    gain = moved * bm // bn if shift > 0 else moved * bn // bm
+    if gain <= 0:
+        return None
+    taking = ab_stages + gain
+    return (giving, taking) if shift > 0 else (taking, giving)
 
 
 class Tcgen05RowvecAuxRow(NamedTuple):

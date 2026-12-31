@@ -93,6 +93,8 @@ from .cute_mma_dag import MMA_DAG_LOOKAHEAD_ON
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_MMA
 from .cute_mma_dag import MMA_DAG_PERSISTENT_KEY
+from .cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
+from .cute_mma_dag import MMA_DAG_SPLIT_FIXUP
 from .cute_mma_dag import MMA_DAG_SPLIT_GRID
 from .cute_mma_dag import MMA_DAG_SPLIT_KEY
 from .cute_mma_dag import MMA_DAG_SPLIT_PAIR
@@ -217,6 +219,19 @@ SPREAD_REFILL_BOXES = 4
 # is published into the other buffer; by round ``k + 2`` every peer has
 # passed round ``k + 1``, which it does after reading round ``k``).
 CLUSTER_EXCHANGE_COPIES = 2 * MMA_DAG_CLUSTER_MAX
+# Bytes of a partial's record in the fixup workspace (``emit_fixup_exchange``:
+# the launch's tag above the fp32 bits) and the u32 counters per row tile
+# behind the records (its tickets).
+FIXUP_RECORD_BYTES = 8
+FIXUP_COUNTERS = 1
+# A fixup round inside a loop runs once per iteration.  Its records alternate
+# between two slabs by the iteration's parity, so a CTA that is a round ahead
+# of a peer writes beside the record that peer still reads, and the tag
+# carries the round's count modulo ``1 << FIXUP_ITERATION_BITS`` in the
+# record's top bits, so the record a slab holds from two iterations back is
+# not taken for this one's (``emit_fixup_exchange``).
+FIXUP_LOOP_SLABS = 2
+FIXUP_ITERATION_BITS = 2
 # 16-bit operands take the F16 MMA kind, fp32 operands the TF32 kind (the
 # tensor core truncates to tf32 as Triton's dot does on this target).
 OPERAND_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -574,6 +589,19 @@ def region_split_exchange(program: MmaDagProgram) -> bool:
     if any(loop.vec_carries for loop in program.loops):
         return False
     return all(slot.axis in row_axes for slot in program.vec_slots)
+
+
+def region_split_rounds(program: MmaDagProgram) -> bool:
+    """Whether a split of this program exchanges in rounds: some fragment's
+    rows are reduced along the axis a split may take (``cluster_split_axis``;
+    the emitter's ``split_reduces`` under a split of that axis)."""
+    axis = cluster_split_axis(program)
+    return axis is not None and any(
+        step.frag is not None
+        and step.orient == "rows"
+        and program.slots[program.frag_slots[step.frag]][1] is axis
+        for step in program.reduces
+    )
 
 
 def region_pair(program: MmaDagProgram) -> tuple[Dot, Operand] | None:
@@ -1948,10 +1976,16 @@ def side_stage_candidates(
     root guard, a runtime-range loop or a row-mapped tile
     (``MmaDagProgram.region_forms``), whose first loop may run no trip
     and whose columns are no thread index of a contiguous vector."""
+    return tuple((node, sizes[axis]) for node, axis in _side_vector_loads(program))
+
+
+def _side_vector_loads(program: MmaDagProgram) -> list[tuple[Node, int]]:
+    """The loads ``side_stage_candidates`` describes, with the index of the
+    tile axis each runs along."""
     from ...language import memory_ops
 
     if program.region_forms:
-        return ()
+        return []
     columns = {cols.index for _rows, cols in program.slots}
     result = []
     for access in program.accesses:
@@ -1969,8 +2003,14 @@ def side_stage_candidates(
             continue
         axis = access.tile_dims[0]
         if axis.index in columns:
-            result.append((node, sizes[axis.index]))
-    return tuple(result)
+            result.append((node, axis.index))
+    return result
+
+
+def region_side_vectors(program: MmaDagProgram) -> bool:
+    """Whether the program loads a side vector that a CTA can stage
+    (``side_stage_candidates``): ``cute_mma_dag_side`` has a subject."""
+    return bool(_side_vector_loads(program))
 
 
 # What a region kernel allocates beside its layout and the barriers that
@@ -2630,6 +2670,8 @@ def region_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         derived_frags=derived_frag_axes(program),
         split_epilogue=region_split_reason(program) is None,
         split_exchange=region_split_exchange(program),
+        split_rounds=region_split_rounds(program),
+        side_vectors=region_side_vectors(program),
         lookahead_loop=lookahead_loop,
         lookahead_slot=lookahead_slot,
         ahead_loops=region_ahead_loops(program),
@@ -2959,6 +3001,7 @@ def plan_tcgen05_regions(
     persistent: bool = False,
     mma_warp: bool = False,
     pair: bool = False,
+    stage_side: bool = True,
 ) -> Tcgen05Plan:
     env = CompileEnvironment.current()
     tc = facts.tcgen05
@@ -3577,8 +3620,9 @@ def plan_tcgen05_regions(
         raise _decline(f"{column} TMEM columns exceed {TCGEN05_MAX_TMEM_COLS}")
     # The side vectors go to shared memory where that is free: within the
     # capacity and without costing the SM a resident CTA (the layout and
-    # the occupancy the config was admitted and ranked with stand).
-    side_stage = side_stage_candidates(program, sizes)
+    # the occupancy the config was admitted and ranked with stand).  Not
+    # under ``cute_mma_dag_side = "global"``.
+    side_stage = side_stage_candidates(program, sizes) if stage_side else ()
     if side_stage and facts.smem_capacity:
         # ``smem`` leaves out the MMA warp's ``md_ready`` barriers and what
         # ``SIDE_STAGE_SLACK_BYTES`` lists: the staged vectors have to fit
@@ -3846,6 +3890,26 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # the fused-pair memo (None: not looked up; (): none).
         self.fixup_round = 0
         self.fixup_slab = 0
+        # Whether a CTA barrier carried thread 0's ticket to the threads.
+        self.fixup_ticket_shared = False
+        # The split reduce whose round is being emitted (``emit_reduce``,
+        # the streamed epilogue): one inside a loop takes the looped round.
+        self.fixup_step: Reduce | None = None
+        # The slabs of the rounds inside loops that the launch clears
+        # (``emit_fixup_loop_slab_clear``; None: not emitted).
+        self.fixup_cleared_slabs: frozenset[int] | None = None
+        # The last fixup round's CTA barrier: its line, indent and text
+        # (``hoist_tensor_memory_release``).
+        self.fixup_release: tuple[int, str, str] | None = None
+        # The lines of the first top-level K loop's ring prologue when the
+        # kernel issues it ahead of its tensor-memory setup
+        # (``early_prologue_loop``), and the loops whose prologue fills
+        # every slot (their first iteration issues no refill).
+        self.early_prologue: tuple[int, int] | None = None
+        self.full_prologue: set[int] = set()
+        # The lines of the root's tensor-map prefetch block (``emit_root``),
+        # which moves to the entry with that prologue.
+        self.root_prefetch: tuple[int, int] = (0, 0)
         self.cluster_round = 0
         self.fused_m2 = ""
         self._fused_variance: tuple[Reduce, Reduce, int] | tuple[()] | None = None
@@ -4377,6 +4441,29 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         return bool(self.split_reduces) and not self.fixup
 
     @property
+    def cluster_exchange_rows(self) -> int:
+        """Rows of one half of the cluster exchange buffers: the tallest
+        fragment a split reduce reduces.  The halves of every round start
+        that far apart, so a round of a shorter fragment in the second half
+        does not write into the rows a taller one's round holds in the
+        first while a peer still reads them."""
+        program = self.program
+        return max(
+            self.slot(program.frag_slots[cast("Node", step.frag)]).rows
+            for step in self.split_reduces
+        )
+
+    @property
+    def cluster_rounds_counted(self) -> bool:
+        """Whether the cluster exchange's rounds are numbered when they run
+        (``emit_cluster_exchange``): some row reduction along the split axis
+        sits inside a loop, so how many rounds a CTA has run ahead of a
+        round is not known when the round is rendered."""
+        return self.cluster_reduces and any(
+            step.loop >= 0 for step in self.split_reduces
+        )
+
+    @property
     def fixup_rows(self) -> int:
         """Rows of the fragments the fixup rounds reduce (one partial per
         row and round; the root tile's rows)."""
@@ -4427,6 +4514,10 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         if len(reduces) != 2:
             return None
         first, second = reduces
+        if self.cluster_rounds_counted:
+            # The pair's round takes both halves of the cluster exchange,
+            # which a round that repeats has to alternate.
+            return None
         program = self.program
         # The values through their ``_mask_to`` wrappers (whole tiles).
         if (
@@ -4478,15 +4569,77 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
 
     @property
     def split_rounds(self) -> int:
-        """Exchange rounds of the split (counter arrivals per launch and row
-        tile of the fixup grid): one per split reduce, the fused pair one."""
+        """Exchange rounds of the split: one per split reduce, the fused
+        pair one."""
         return len(self.split_reduces) - (1 if self.fused_variance is not None else 0)
 
     @property
     def fixup_slabs(self) -> int:
-        """Partial vectors the fixup workspace holds per row tile (one per
-        split reduce: the fused pair's round carries two)."""
-        return len(self.split_reduces)
+        """Partial vectors the fixup workspace holds per row tile: one per
+        split reduce (the fused pair's round carries two), and
+        ``FIXUP_LOOP_SLABS`` for a reduce inside a loop."""
+        return sum(
+            FIXUP_LOOP_SLABS if step.loop >= 0 else 1 for step in self.split_reduces
+        )
+
+    def emit_fixup_loop_slab_clear(self) -> None:
+        """Ahead of the first top-level loop: every CTA overwrites its own
+        records in the slabs of the rounds inside loops with a word no tag
+        equals (a tag's high word is odd).
+
+        A round inside a loop writes the slab of its count's parity, and
+        the trip count of a loop with loaded bounds is the launch's own: a
+        launch that runs the round once leaves the other slab as an earlier
+        launch wrote it, and a later launch of more trips whose generation
+        the ticket counter has come round to would take those records for
+        its peers' (a loop of ``bounds[1] - bounds[0]`` trips on GB300,
+        the counter moved by hand: 9 of 20 such launches put another
+        launch's partials into their rows).  With every record cleared
+        here, a slab holds at a launch's end that launch's records or this
+        word, so the next launch finds in it another generation or no tag
+        at all, whatever the trip counts of the launches before.  A thread
+        clears the records it later stores, ahead of its first store."""
+        if self.fixup_cleared_slabs is not None or not self.fixup:
+            return
+        program = self.program
+        parts = self.plan.cluster * self.exchange_halves
+        # The rounds take their slabs in the reduces' order
+        # (``emit_fixup_exchange`` checks its own against these).
+        looped: list[tuple[int, int]] = []
+        first = 0
+        for step in self.split_reduces:
+            if step.loop >= 0:
+                assert step.frag is not None
+                looped.append((first, program.frag_slots[step.frag]))
+            first += FIXUP_LOOP_SLABS if step.loop >= 0 else 1
+        if not looped:
+            return
+        self.fixup_cleared_slabs = frozenset(
+            slab
+            for first, _slot in looped
+            for slab in range(first, first + FIXUP_LOOP_SLABS)
+        )
+        with self.block("if md_epi:"):
+            for first, frag_slot in looped:
+                rows = self.slot(frag_slot).rows
+                row = self.row_var(frag_slot)
+                guard = "if md_lane < 16:" if self.half_rows(frag_slot) else None
+                with self.block(guard):
+                    for slab in range(first, first + FIXUP_LOOP_SLABS):
+                        self.emit(
+                            f"{_RT}.st_relaxed_gpu_b64({FIXUP_WORKSPACE_PARAM} + "
+                            f"cutlass.Int64({slab} * md_rows + md_mtile) * "
+                            f"{parts * rows * FIXUP_RECORD_BYTES} + cutlass.Int64("
+                            f"{self.fixup_sender} * {rows} + {row}) * "
+                            f"{FIXUP_RECORD_BYTES}, cutlass.Int64(0))"
+                        )
+
+    def fixup_round_counter(self, step: Reduce) -> str:
+        """The thread's count of the rounds a split reduce inside a loop has
+        run in this launch (every CTA of a row tile runs the same loops, so
+        the peers' counts agree)."""
+        assert step.loop >= 0
+        return f"md_fxi{self.split_reduces.index(step)}"
 
     def emit_split_exchange(
         self, partials: Sequence[str], frag_slot: int
@@ -4585,19 +4738,155 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             ]
         return level[0]
 
+    @property
+    def fixup_record_bytes(self) -> int:
+        """Bytes of the fixup workspace's partial records per row tile (every
+        slab: ``tiles x halves x rows`` records of ``FIXUP_RECORD_BYTES``,
+        the halves the split epilogue's, ``exchange_halves``)."""
+        return (
+            self.fixup_slabs
+            * self.plan.cluster
+            * self.exchange_halves
+            * self.fixup_rows
+            * FIXUP_RECORD_BYTES
+        )
+
+    @property
+    def fixup_sender(self) -> str:
+        """This thread's place among a row's records of a fixup round: the
+        tile's, or under the split epilogue the tile's warp-pair half's (a
+        tile's first half ahead of its second)."""
+        if self.exchange_halves == 1:
+            return "md_crank"
+        return "(md_crank * 2 + md_warp // 4)"
+
+    @property
+    def fixup_sync(self) -> str:
+        """The barrier of a fixup round.  The round runs in the epilogue
+        warps' branch (``if md_epi:``), so it is theirs: the CTA barrier
+        where every warp of the CTA is an epilogue warp, their counted one
+        (``epilogue_sync``) beside warps that skip the branch (an eight-warp
+        CTA under the row or the streamed epilogue, the MMA warp of
+        ``cute_mma_dag_pass_warps="mma"``), where a CTA barrier would be
+        joined by whichever barrier those warps reach next."""
+        if self.plan.launch_threads == 32 * self.epilogue_warps:
+            return self.sync
+        return self.epilogue_sync
+
+    def fixup_ticket_counter(self) -> str:
+        """Address of the row tile's ticket counter: one u32 per row tile
+        behind the records."""
+        return (
+            f"{FIXUP_WORKSPACE_PARAM} + cutlass.Int64(md_rows) * {self.fixup_record_bytes} "
+            f"+ cutlass.Int64(md_mtile) * {4 * FIXUP_COUNTERS}"
+        )
+
+    def emit_fixup_ticket(self) -> None:
+        """Thread 0 draws this CTA's ticket of the launch from the row tile's
+        ticket counter: every CTA of a row tile draws one per launch, so the
+        ``tiles`` (a power of two) tickets of a launch share their high bits,
+        the launch's generation.  The add is relaxed and its value is first
+        read where the ticket is shared (``emit_fixup_ticket_store``): at
+        the CTA barrier behind the kernel's first top-level loop (the first
+        round's own where no loop stands ahead of it), when the add has
+        long returned and no thread waits for it, or, for a round inside a
+        loop, at a barrier ahead of that loop, where thread 0 waits for the
+        add (the loop's rounds read the ticket).  It sits behind the
+        dependent-launch wait, when the previous kernel in the stream (an
+        earlier launch of this one) drew all of its own.
+
+        A launch that draws its tickets writes its records: under a root
+        guard (``MmaDagProgram.guard``) the draw stands in the guard's
+        branch with the rounds (``render``).  A launch whose guard is false
+        would otherwise move the generation on and leave the records of the
+        last launch that ran, which a later launch finds under its own tag
+        once the counter has come round (``1 << 32`` tickets on)."""
+        with self.nest("if md_tidx == 0:"):
+            self.emit(
+                f"md_fxk = {_RT}.atom_add_relaxed_gpu_u32({self.fixup_ticket_counter()}, 1)"
+            )
+
+    def emit_fixup_ticket_store(self) -> None:
+        """Ahead of a CTA barrier at the kernel's top level: thread 0 leaves
+        its ticket (``emit_fixup_ticket``) in the shared word.  The first
+        such barrier carries it: the one behind the first top-level loop,
+        which costs the round no barrier of its own (the add returned long
+        ago), the first round's own where no loop stands ahead of it, or
+        one ahead of the loop where a round runs inside it."""
+        if not (self.fixup and self.split_reduces) or self.fixup_ticket_shared:
+            return
+        with self.nest("if md_tidx == 0:"):
+            self.emit("md_fxs[0] = md_fxk")
+
+    def emit_fixup_ticket_load(self) -> None:
+        """Behind that barrier: every thread's copy of the ticket, and the
+        launch's tag in the records' high word.  The copy is converted to
+        the Uint32 the ticket is ahead of the barrier: an element of the
+        shared word reads as an Int32, and under a root guard the barrier
+        stands in the guard's branch, at whose end the DSL joins the two
+        types of the name (it refuses two that differ)."""
+        if not (self.fixup and self.split_reduces) or self.fixup_ticket_shared:
+            return
+        shift = self.plan.cluster.bit_length() - 1
+        self.emit("md_fxk = cutlass.Uint32(md_fxs[0])")
+        self.emit(f"md_fxw = cutlass.Int64((md_fxk >> {shift}) * 2 + 1) << 32")
+        self.fixup_ticket_shared = True
+
     def emit_fixup_exchange(
         self, partials: Sequence[str], frag_slot: int
     ) -> list[list[str]]:
-        """A round through the fixup workspace: the owner lanes store the
-        rows' partials (one slab each), thread 0 arrives on the row tile's
-        counter behind a CTA barrier (release; the first arrival's ticket
-        fixes this launch's base) and spins until the T tiles of this round
-        arrived (acquire), then every thread reads the partials of its row
-        from L2 (``ld.global.cg``, never a stale L1 line): T of them, or
-        under the split epilogue the 2 T of the tiles' warp pairs (a
-        tile's first half, then its second: column order)."""
+        """A round through the fixup workspace.  A partial travels as one
+        64-bit record, the launch's tag above the fp32 bits, stored and read
+        whole with relaxed atomics: a record says itself whether it is this
+        launch's, so no store has to be ordered before a read and no thread
+        waits for a release or an arrival.  The owner lanes store the rows'
+        records (one slab per partial); behind a CTA barrier and a pause
+        (``MMA_DAG_FIXUP_SETTLE_KEY``: the peers of the row tile store
+        within a few hundred cycles) every thread reads the records of its row -- T
+        of them, or under the split epilogue the 2 T of the tiles' warp
+        pairs (a tile's first half, then its second: column order) -- and
+        reads them again while one of them carries another tag.  The
+        barrier is the round's threads' (``fixup_sync``).
+
+        The first read is speculative: it goes out once, straight-line, and
+        in the common case every record is there.  Nothing but the tags
+        says so.  A CTA whose peers are not resident yet (a grid of more
+        CTAs than the device runs at once) reads its rows again and again
+        until they launched and stored.
+
+        The barrier is also where the kernel may give its tensor memory
+        back (``fixup_release``, ``hoist_tensor_memory_release``): the
+        partials were read from it, so when nothing behind the round reads
+        it again warp 0 releases under the pause instead of at the kernel's
+        end.
+
+        The tag is the launch's generation (``emit_fixup_ticket``) made odd:
+        the workspace starts zeroed, the generation grows by one per launch
+        that draws its tickets, and every such launch rewrites every record
+        of the row tile (a launch whose root guard is false draws none and
+        writes none), so a record of another launch never carries it.  The
+        counter is never reset, and the tags compare whole.
+
+        A round inside a loop (the reduce's ``loop``) runs once per
+        iteration, in every CTA of the row tile alike, and a record of the
+        launch is then not yet a record of the iteration.  Such a round
+        counts itself (``fixup_round_counter``), writes the slab of its
+        count's parity (``FIXUP_LOOP_SLABS``) and tags with the count as
+        well (``FIXUP_ITERATION_BITS``, in the top bits of the tag).  A CTA
+        writes a slab again two rounds on, which it reaches only behind the
+        round between, for which every peer stored a record, which each
+        peer does only once it has read this round: no record is replaced
+        while a peer needs it.  What a slab holds ahead of this round's
+        records is the round's two back (another count), the word its CTA
+        cleared it with ahead of the loops, or a record of the launch
+        before (another generation: with the clear,
+        ``emit_fixup_loop_slab_clear``, a launch leaves no record of an
+        earlier one behind, whatever its trip count), so none is taken.
+        The ticket is shared ahead of the loop (``emit_region_loop``)."""
         tiles = self.plan.cluster
-        halves = self.exchange_halves
+        # Records a slab holds per row tile and row: the tiles', twice under
+        # the split epilogue.
+        parts = tiles * self.exchange_halves
         rounds = self.split_rounds
         index = self.fixup_round
         self.fixup_round += 1
@@ -4605,78 +4894,95 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         rows = self.slot(frag_slot).rows
         assert rows == self.fixup_rows
         row = self.row_var(frag_slot)
-        # The round runs in the epilogue warps' branch, so its two barriers
-        # span those warps: the CTA's own where they are the whole launch,
-        # the epilogue's where they are not (the row layout on eight warps,
-        # an MMA warp), whose other warps would meet a CTA-wide barrier at
-        # whatever barrier they reach next.
-        sync = (
-            self.sync
-            if 32 * self.epilogue_warps == self.plan.launch_threads
-            else self.epilogue_sync
-        )
-        # This thread's partial of the round: the tile's, or the tile's
-        # warp-pair half's.
-        sender = "md_crank" if halves == 1 else "(md_crank * 2 + md_warp // 4)"
+        shift = tiles.bit_length() - 1
+        assert tiles == 1 << shift, tiles
+        sync = self.fixup_sync
+        sender = self.fixup_sender
+        step = self.fixup_step
+        looped = step is not None and step.loop >= 0
+        assert looped == bool(self.values), (looped, self.values)
+        if not self.fixup_ticket_shared:
+            # (No top-level loop's barrier carried the ticket: this one.)
+            assert not looped
+            self.emit_fixup_ticket_store()
+            self.emit(sync)
+            self.emit_fixup_ticket_load()
+        tag, parity, count = "md_fxw", "", ""
+        if looped:
+            assert step is not None
+            count = self.fixup_round_counter(step)
+            tag = self.bind(
+                "md_fxt",
+                f"md_fxw ^ (cutlass.Int64({count} & {(1 << FIXUP_ITERATION_BITS) - 1}) "
+                f"<< {64 - FIXUP_ITERATION_BITS})",
+            )
+            parity = f" + ({count} & {FIXUP_LOOP_SLABS - 1})"
         bases = []
         for partial in partials:
             slab = self.fixup_slab
-            self.fixup_slab += 1
-            assert slab < self.fixup_slabs
-            # The slab's partials of this row tile: [n tile][half][row] fp32.
+            self.fixup_slab += FIXUP_LOOP_SLABS if looped else 1
+            assert self.fixup_slab <= self.fixup_slabs
+            if looped:
+                # (the slabs ``emit_fixup_loop_slab_clear`` cleared)
+                cleared = self.fixup_cleared_slabs
+                assert cleared is not None
+                assert cleared.issuperset(range(slab, slab + FIXUP_LOOP_SLABS))
+            # The slab's records of this row tile: [n tile][half][row].
             base = self.bind(
                 "md_fx",
-                f"{FIXUP_WORKSPACE_PARAM} + cutlass.Int64({slab} * md_rows + md_mtile) "
-                f"* {tiles * halves * rows * 4}",
+                f"{FIXUP_WORKSPACE_PARAM} + cutlass.Int64(({slab}{parity}) * md_rows "
+                f"+ md_mtile) * {parts * rows * FIXUP_RECORD_BYTES}"
+                if looped
+                else f"{FIXUP_WORKSPACE_PARAM} + cutlass.Int64({slab} * md_rows + md_mtile) "
+                f"* {parts * rows * FIXUP_RECORD_BYTES}",
             )
             with self.block("if md_lane < 16:" if self.half_rows(frag_slot) else None):
                 self.emit(
-                    f"{_RUNTIME}.stg_f32({base} + cutlass.Int64({sender} * {rows} + {row}) * 4, {partial})"
+                    f"{_RT}.st_relaxed_gpu_b64({base} + cutlass.Int64({sender} * {rows} "
+                    f"+ {row}) * {FIXUP_RECORD_BYTES}, {tag} | cutlass.Int64("
+                    f"{_RUNTIME}.f32_bits({partial})))"
                 )
             bases.append(base)
+        # The round's barrier (``fixup_sync``): every warp starts its pause
+        # when the last one's records went out (behind warp 0's release and
+        # a second barrier where the release is hoisted here).
+        self.fixup_release = (len(self.lines), self.indent, sync)
         self.emit(sync)
-        counter = self.bind(
-            "md_fc",
-            f"{FIXUP_WORKSPACE_PARAM} + cutlass.Int64(md_rows) "
-            f"* {self.fixup_slabs * tiles * halves * rows * 4} + cutlass.Int64(md_mtile) * 4",
+        self.emit(f"{_RT}.spin_cycles_u32(cutlass.Uint32({self.plan.fixup_settle}))")
+        words = [
+            [self.df.new_var("md_fw") for _part in range(parts)] for _base in bases
+        ]
+        stale = self.df.new_var("md_fb")
+        mismatch = " | ".join(
+            f"({name} ^ {tag})" for slab_words in words for name in slab_words
         )
-        # The CTA barrier orders every thread's partial store before thread
-        # 0's release arrival (release cumulativity: CUTLASS's barrier
-        # arrives the same way, without a fence).  The counter is unsigned
-        # and never reset: every launch advances it by ``period`` (the
-        # arrivals rounded up to a power of two, the last arrival padding
-        # the rest), so the launch's base is the ticket with the period's
-        # low bits cleared however often the counter wrapped, and a round
-        # is reached when ``counter - target`` (mod 2^32) is below 2^31.
-        arrivals = rounds * tiles
-        period = 1 << (arrivals - 1).bit_length()
-        with self.nest("if md_tidx == 0:"):
-            ticket = self.bind("md_ft", f"{_RT}.atom_add_release_gpu_u32({counter}, 1)")
-            if index == 0:
-                self.emit(
-                    f"md_gen = {ticket} & cutlass.Uint32({(~(period - 1)) & 0xFFFFFFFF})"
-                )
-            if index == rounds - 1 and period > arrivals:
-                with self.nest(
-                    f"if {ticket} == md_gen + cutlass.Uint32({arrivals - 1}):"
-                ):
+
+        def read() -> None:
+            for base, slab_words in zip(bases, words, strict=True):
+                for part, name in enumerate(slab_words):
                     self.emit(
-                        f"{_RT}.atom_add_release_gpu_u32({counter}, {period - arrivals})"
+                        f"{name} = {_RT}.ld_relaxed_gpu_b64({base} + cutlass.Int64("
+                        f"{part * rows} + {row}) * {FIXUP_RECORD_BYTES})"
                     )
-            self.emit(
-                f"{_RT}.spin_until_reached_acquire_gpu_u32({counter}, "
-                f"md_gen + cutlass.Uint32({(index + 1) * tiles}))"
-            )
-        self.emit(sync)
+            self.emit(f"{stale} = ({mismatch}) >> 32")
+
+        # (Two copies of the read on purpose: one loop that also holds the
+        # first read costs the kernel 0.2 us, 6.40 to 6.48 against 6.14 to
+        # 6.27 on the matmul + layer norm above.)
+        read()
+        with self.nest(f"while {stale} != 0:"):
+            read()
+        if looped:
+            self.emit(f"{count} = {count} + 1")
         return [
             [
                 self.bind(
                     "md_s",
-                    f"{_RT}.ldcg_f32({base} + cutlass.Int64({part * rows} + {row}) * 4)",
+                    f"{_RUNTIME}.bits_f32(cutlass.Uint32({name} & 4294967295))",
                 )
-                for part in range(tiles * halves)
+                for name in slab_words
             ]
-            for base in bases
+            for slab_words in words
         ]
 
     def emit_cluster_exchange(
@@ -4704,20 +5010,48 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # parity (the wait for round r+1 proves every peer read round r);
         # the fused pair's round (the only one) takes both halves.
         first = (index % 2) if copies == 1 else 0
+        # The round's number is its place in the program where no round
+        # repeats.  With a round inside a loop (``cluster_rounds_counted``)
+        # every round takes its half, its barrier and the barrier's phase
+        # from ``md_cxi``, the rounds this CTA has run: a round that
+        # repeated under its place's number would wait for a phase its
+        # barrier completed an iteration ago and read the half before the
+        # peers' partials of this iteration landed.  Every CTA of the
+        # cluster runs the same rounds, so the counts agree.
+        counted = self.cluster_rounds_counted
         region = CLUSTER_EXCHANGE_COPIES * SCRATCH_ENTRIES * 4
-        if (first + copies) * cluster * rows * 4 > region:
+        # (One half: every round's, whatever its fragment's height.)
+        half_bytes = cluster * self.cluster_exchange_rows * 4
+        assert rows * cluster * 4 <= half_bytes
+        if ((1 if counted else first) + copies) * half_bytes > region:
             raise _decline(
                 f"{copies} partials of {rows} rows over {cluster} CTAs exceed the "
                 "cluster exchange buffers"
             )
-        buffers = [
-            self.bind(
-                "md_cx",
-                f"{self.cluster_exchange_base()} + {(first + copy) * cluster * rows * 4}",
-            )
-            for copy in range(copies)
-        ]
-        barrier = self.bind("md_cxb", f"md_clb + {index % 2}")
+        if counted:
+            # (``fused_variance`` leaves the pair to two rounds here.)
+            assert copies == 1
+            half = self.bind("md_cxh", "md_cxi & 1")
+            buffers = [
+                self.bind(
+                    "md_cx",
+                    f"{self.cluster_exchange_base()} + {half} * {half_bytes}",
+                )
+            ]
+            barrier = self.bind("md_cxb", f"md_clb + {half}")
+            remote = self.bind("md_cxr", f"md_clb_addr + {half} * 8")
+            phase = "(md_cxi >> 1) & 1"
+        else:
+            buffers = [
+                self.bind(
+                    "md_cx",
+                    f"{self.cluster_exchange_base()} + {(first + copy) * half_bytes}",
+                )
+                for copy in range(copies)
+            ]
+            barrier = self.bind("md_cxb", f"md_clb + {index % 2}")
+            remote = f"md_clb_addr + {(index % 2) * 8}"
+            phase = str((index // 2) & 1)
         with self.nest("if md_tidx == 0:"):
             self.emit(
                 f"{_PRIMS}.mbarrier_arrive_expect_tx({barrier}, {copies * cluster * rows * 4})"
@@ -4726,19 +5060,24 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # rows of lanes 0-15 (the same total, or idle copies), and every
         # pushed word counts against the peers' expected bytes.  Those lanes
         # read the buffers of every round but push against none: the warp
-        # barrier orders their reads of the previous round that used this
-        # half ahead of this warp's pushes (a peer pushes into the half
-        # again only after waiting for the round these pushes complete).
-        if self.half_rows(frag_slot) and index >= 2:
+        # barrier orders their reads of the round before ahead of this
+        # warp's pushes.  A peer pushes the next round into that round's
+        # half once its wait for this round passes, which takes these
+        # pushes and nothing of the lanes that only read.  So every round
+        # but a program's first takes the barrier (a further round may
+        # follow it), and a counted round always does.
+        if self.half_rows(frag_slot) and (counted or index >= 1):
             self.emit("cute.arch.sync_warp()")
         with self.block("if md_lane < 16:" if self.half_rows(frag_slot) else None):
             for buffer, partial in zip(buffers, partials, strict=True):
                 for rank in range(cluster):
                     self.emit(
                         f"{_RT}.st_async_remote_f32({buffer} + (md_crank * {rows} + {row}) * 4, "
-                        f"md_clb_addr + {(index % 2) * 8}, {rank}, {partial})"
+                        f"{remote}, {rank}, {partial})"
                     )
-        self.emit(f"{_RT}.mbar_wait_cluster({barrier}, {(index // 2) & 1})")
+        self.emit(f"{_RT}.mbar_wait_cluster({barrier}, {phase})")
+        if counted:
+            self.emit("md_cxi = md_cxi + 1")
         return [
             [
                 self.bind(
@@ -5634,6 +5973,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.drains.append((store, parity, dict(self.values)))
         if reduce is None:
             return
+        self.fixup_step = reduce
         if stats:
             assert moments is not None and fused is not None
             total = self.emit_moment_exchange(
@@ -6030,6 +6370,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     ),
                 )
             if self.is_split_axis(program.slots[frag_slot][1]):
+                self.fixup_step = step
                 if fused is not None and step is fused[0]:
                     total = self.emit_fused_variance(
                         total, values, frag_slot, fused[2] // self.exchange_halves
@@ -6477,9 +6818,86 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 return True
         return False
 
+    def early_prologue_loop(self) -> int | None:
+        """The loop whose ring prologue the kernel issues at its entry, in
+        front of the tensor-memory allocation, the CTA barriers and the
+        accumulator seeds (None: none).  A launch-bound kernel's time is its
+        first tiles' way from DRAM, and nothing ahead of the K loop depends
+        on them, so everything else of the prologue runs under that latency
+        instead of in front of it (matmul_layernorm at (512, 1024, 1024),
+        fp16, GB300: the first tile is in shared memory 380 clock cycles
+        earlier).
+
+        It is the program's first step when that is a plain streamed K loop
+        (no pass, no aux tile, static bounds) whose tiles' coordinates the
+        launch alone fixes and whose carries start from zero, with nothing
+        else to stage at the root and no tile loop around it: a root step
+        ahead of the loop, a raw or aux tile of the root, or a carry seeded
+        from a tile may hold the frames the ring lands in until the loop
+        starts (the one-tile layout overlays what is dead while a loop
+        runs).  The split modes this was built for are named: a mode whose
+        CTAs share barriers has to set them up first.  A program with a
+        root guard, a runtime-range loop or a row-mapped tile
+        (``MmaDagProgram.region_forms``) keeps its prologue where it is: the
+        guard's block holds the CTA's loads, and the tiles' coordinates are
+        loaded.  So does a loop whose leading dot goes out an iteration
+        ahead (``ahead_loops``), whose prologue is that schedule's own."""
+        tc, program, plan = self.tc, self.program, self.plan
+        if self.persistent or tc.lookahead or not tc.tma:
+            return None
+        if program.region_forms or self.lead_warp != 0:
+            # (Thread 0 issues the moved blocks: the issuing warp is warp 0.)
+            return None
+        if plan.cluster > 1 and plan.split_mode not in (
+            MMA_DAG_SPLIT_CLUSTER,
+            MMA_DAG_SPLIT_FIXUP,
+        ):
+            return None
+        if tc.staged_tiles.get(-1) or tc.aux_tiles.get(-1):
+            return None
+        if (
+            program.scalar_loads
+            or program.index_loads
+            or any(spec.access.windows for spec in tc.tma)
+        ):
+            return None
+        loop = program.body[0] if program.body else None
+        if not isinstance(loop, Loop):
+            return None
+        if any(
+            carry.init is not None or carry.init_frag is not None
+            for carry in loop.carries
+        ) or any(carry.init_vec is not None for carry in loop.vec_carries):
+            return None
+        index = loop.index
+        if (
+            index not in self.streamed
+            or index in self.ahead_loops
+            or not tc.ring_tx.get(index)
+            or index in self.ws_loops
+            or tc.aux_tiles.get(index)
+            or self.has_passes(tc.ring_tiles.get(index, ()))
+            or plan.warps < 2
+        ):
+            return None
+        begin, _end, trip = self.loop_bounds(loop)
+        if begin != "0" or trip is None:
+            return None
+        return index
+
     def emit_region_loop(self, loop: Loop, region: int) -> None:
         tc = self.tc
         index = loop.index
+        if region < 0 and any(step.loop >= 0 for step in self.split_reduces):
+            # A fixup round inside a loop reads the launch's ticket in every
+            # iteration: a barrier ahead of the first top-level loop carries
+            # it to the threads (no barrier of a loop body may: it would
+            # assign the ticket on one path of the body).
+            self.emit_fixup_ticket_store()
+            if self.fixup and not self.fixup_ticket_shared:
+                self.emit(self.sync)
+            self.emit_fixup_ticket_load()
+            self.emit_fixup_loop_slab_clear()
         # Whether some carry of the loop is seeded in tensor memory.
         seeded = self.emit_loop_carry_init(loop)
         self.emit_vec_init(loop)
@@ -6507,6 +6925,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # first tile issues its own prologue (the previous tile issued this
         # one's at its exit, ``emit_next_tile_prologue``).
         ahead_issued = self.cross_tile and region < 0
+        early = False
         # A plain streamed loop has no CTA barrier ahead of its batches
         # (``emit_streamed_iteration``): nothing in the loop orders another
         # warp's seed of the accumulator before warp 0's first MMA.
@@ -6535,14 +6954,24 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         if ring and tc.ring_tx.get(index):
             # The ring prologue: the first ``stages - 1`` iterations' tiles
             # (the first iteration's with a single slot), in flight while
-            # the enclosing regions' tiles settle.
+            # the enclosing regions' tiles settle.  The kernel's first plain
+            # K loop fills every slot instead and ``render`` moves the block
+            # to the kernel's entry (``early_prologue_loop``).
+            early = region < 0 and index == self.early_prologue_loop()
+            waits = len(self.lines)
             self.wait_latest()
+            early = early and waits == len(self.lines)
+            slots = max(tc.stages - 1, 1)
+            if early and tc.stages > 1:
+                slots = tc.stages
+                self.full_prologue.add(index)
+            start = len(self.lines)
             with (
                 self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest("if md_tn == 0:") if ahead_issued else _NoNest(),
             ):
-                for ahead in range(max(tc.stages - 1, 1)):
+                for ahead in range(slots):
                     if index in self.ahead_loops:
                         if ahead == 0:
                             self.emit_ahead_prologue(index, begin, end, trip)
@@ -6578,6 +7007,8 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                         tc.staged_tx[-1],
                         "0",
                     )
+            if early:
+                self.early_prologue = (start, len(self.lines))
         # The side vectors' staging, with the prologue's tiles in flight.
         side_barrier = region < 0 and self.emit_side_stage()
         self.settle_tiles(self.loop_consumers(loop), region)
@@ -6591,10 +7022,12 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         if plain_streamed and seeded and not self.pair and not side_barrier:
             # The carries' seeds are every epilogue warp's tensor-memory
             # stores: the first batch waits for them here, not for its tile.
-            # The tile says nothing of them: it may have been requested by
-            # the tile before (a cross-tile persistent launch), and a seed
-            # that is loaded is as far from its store as the tile is from
-            # its MMA, one load each.  A zero seed behind which this loop
+            # The tile says nothing of them: it may have been requested at
+            # the kernel's entry or by the tile before (a cross-tile
+            # persistent launch), and a seed that is loaded is as far from
+            # its store as the tile is from its MMA, one load each (a GEMM
+            # onto a loaded tile, split over 8 CTAs, lost rows in up to 3 of
+            # 300 launches on GB300).  A zero seed behind which this loop
             # requests its own tiles is a prologue ahead of the first MMA
             # and no more ordered than that.  (The side vectors' CTA barrier
             # above stands behind the seeds as well, wherever this loop
@@ -6655,7 +7088,12 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # root segment's exchange tiles and staging overlay the frames.
         self.written = {key for key in self.written if key in self.root_written}
         self.emit_tma_store_wait(read=True, loop_stores=True)
+        if region < 0:
+            # (This barrier carries the fixup grid's ticket to the threads.)
+            self.emit_fixup_ticket_store()
         self.emit(self.sync)
+        if region < 0:
+            self.emit_fixup_ticket_load()
         if ahead_issued and ring and tc.ring_tx.get(index):
             self.emit_next_tile_prologue(loop, begin, trip)
         if self.pdl and region < 0 and self.last_root_loop(loop):
@@ -7304,20 +7742,28 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             and self.plan.ring_prefetch > 0
             and streamed_loop_contiguous(self.program, loop)
         )
+        # (A prologue that filled every slot issued the first iteration's.)
+        first = f"0 < {offset} and " if index in self.full_prologue else ""
+        # The prefetch warps' pace: this iteration's refill is next (the
+        # previous one is out; the slot's previous reader may still be
+        # running).
+        pace = f"{_RUNTIME}.sts_b32(md_rpa, cutlass.Uint32({count}))"
         with (
             self.nest(f"if md_warp == {producer}:"),
             self.nest(f"if {_PRIMS}.elect_sync():"),
-            self.nest(f"if {offset} + {ahead} < {end} - {begin}:"),
         ):
-            if prefetch:
-                # The prefetch warps' pace: this iteration's refill is next
-                # (the previous one is out; the slot's previous reader may
-                # still be running).
-                self.emit(f"{_RUNTIME}.sts_b32(md_rpa, cutlass.Uint32({count}))")
-            self.emit_slot_free_wait(index, issue)
-            self.emit_ring_issue(
-                index, {**self.values, index: f"({var} + {ahead})"}, issue
-            )
+            if prefetch and first:
+                # The prefetch warps wait for the pace of the first
+                # iteration too, whose refill the prologue issued.
+                with self.nest(f"if {offset} + {ahead} < {end} - {begin}:"):
+                    self.emit(pace)
+            with self.nest(f"if {first}{offset} + {ahead} < {end} - {begin}:"):
+                if prefetch and not first:
+                    self.emit(pace)
+                self.emit_slot_free_wait(index, issue)
+                self.emit_ring_issue(
+                    index, {**self.values, index: f"({var} + {ahead})"}, issue
+                )
         if prefetch:
             self.emit_ring_prefetch(index, begin, end, ahead, producer)
 
@@ -7798,8 +8244,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.emit("md_row128 = (md_warp % 4) * 32 + md_lane")
         if self.fixup:
             # The fixup grid's coordinates: the N tile and the row tile of
-            # this CTA, the row tile count (the workspace's extent), and
-            # this launch's arrival base (set by the first exchange round).
+            # this CTA and the row tile count (the workspace's extent).
             tiles = self.plan.cluster
             if self.pair:
                 # The pair split: the launch dim holds (row tile pair, N
@@ -7821,7 +8266,17 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     f"md_mtile = cutlass.Int32(cute.arch.block_idx()[0]) // {tiles}"
                 )
             self.emit(f"md_rows = cutlass.Int32(cute.arch.grid_dim()[0]) // {tiles}")
-            self.emit("md_gen = cutlass.Uint32(0)")
+            if self.split_reduces:
+                # The launch's ticket (thread 0 draws it behind the
+                # dependent-launch wait; every thread reads it at the first
+                # round) and the records' tag word.
+                self.emit("md_fxk = cutlass.Uint32(0)")
+                self.emit("md_fxw = cutlass.Int64(0)")
+                for step in self.split_reduces:
+                    if step.loop >= 0:
+                        self.emit(
+                            f"{self.fixup_round_counter(step)} = cutlass.Int32(0)"
+                        )
         if self.split:
             # This thread's first fragment column: the warp pair's half,
             # plus the lane half's of a 64-row tile.
@@ -7880,6 +8335,14 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # (``region_barrier_bytes``).
             self.emit("md_rpw = cute.arch.alloc_smem(cutlass.Int32, 1, alignment=4)")
             self.emit("md_rpa = cutlass.Int32(md_rpw.toint())")
+        if self.fixup and self.split_reduces:
+            # The word that carries thread 0's ticket to the CTA's threads
+            # (with the progress word above in the slack of the TMEM
+            # slot's allowance, ``region_barrier_bytes``).
+            self.emit(
+                "md_fxs = cute.make_tensor(cute.arch.alloc_smem(cutlass.Uint32, 1, "
+                "alignment=4), cute.make_layout((1,)))"
+            )
         if self.pair:
             # The pair's tensor memory is freed once both CTAs are done:
             # warp 0 of each arrives on the other's barrier at its exit.
@@ -7894,12 +8357,15 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         cluster_reduces = self.cluster_reduces
         if cluster_reduces:
             # The cluster barriers of the row-sum exchanges, one per round
-            # parity (the rounds are static, ``cluster_round``): the one
-            # arrival is the local expect-tx, the transactions the peers'
-            # pushed partials.
+            # parity (``cluster_round``, or the run-time count of a program
+            # with a round inside a loop): the one arrival is the local
+            # expect-tx, the transactions the peers' pushed partials.
             self.emit("md_clb = cute.arch.alloc_smem(cutlass.Int64, 2, alignment=8)")
             self.emit("md_clb_addr = cutlass.Int32(md_clb.toint())")
             self.emit("md_crank = cutlass.Int32(cute.arch.block_idx()[1])")
+            if self.cluster_rounds_counted:
+                # The rounds this CTA has run (``emit_cluster_exchange``).
+                self.emit("md_cxi = cutlass.Int32(0)")
         with self.nest("if md_tidx == 0:"):
             for name in barriers:
                 self.emit(f"{_PRIMS}.mbarrier_init({name}, 1)")
@@ -7937,6 +8403,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     for stage in range(tc.stages):
                         self.emit(f"{_PRIMS}.mbarrier_arrive(md_empty{loop} + {stage})")
             self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
+        entry = len(self.lines)
         with self.nest(self.lead()):
             self.emit(
                 f"{_PRIMS}.tcgen05_alloc(md_tslot, {tc.tmem_cols}, group={self.cta_group})"
@@ -8001,6 +8468,8 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # Every global memory access follows this wait; the prologue
             # above overlapped the previous kernel in the stream.
             self.emit("cute.arch.griddepcontrol_wait()")
+        if self.fixup and self.split_reduces and program.guard is None:
+            self.emit_fixup_ticket()
         self.define_bases()
         for access in program.accesses:
             self.tensor_names[access.node] = self.df.tensor_arg(
@@ -8027,6 +8496,10 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 "md_guard", self.warp_flag(self.evaluator.evaluate(program.guard, ()))
             )
         with self.nest(f"if {guard}:") if guard else _NoNest():
+            if guard and self.fixup and self.split_reduces:
+                # (the launch that draws its tickets is the one that stores
+                # its records: ``emit_fixup_ticket``)
+                self.emit_fixup_ticket()
             self.emit_root(tc, program)
         if persistent:
             # The tile's end: every commit is waited and every thread's
@@ -8060,19 +8533,24 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # No CTA exits while a peer may still read its exchange buffer.
             self.emit("cute.arch.cluster_arrive()")
             self.emit("cute.arch.cluster_wait()")
-        with self.nest(self.lead()):
-            self.emit(
-                f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
-            )
-            if self.pair:
-                # The pair's tensor memory goes once the peer is done with
-                # it too (its warp's 32 arrivals on this CTA's barrier).
-                self.emit("cute.arch.mbarrier_arrive(md_dlb, md_half ^ 1)")
-                self.emit(f"{_RT}.mbar_wait(md_dlb, 0)")
-            self.emit(
-                f"{_PRIMS}.tcgen05_dealloc(md_acc0, {tc.tmem_cols}, group={self.cta_group})"
-            )
+        release = [f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"]
+        if self.pair:
+            # The pair's tensor memory goes once the peer is done with it
+            # too (its warp's 32 arrivals on this CTA's barrier).
+            release += [
+                "cute.arch.mbarrier_arrive(md_dlb, md_half ^ 1)",
+                f"{_RT}.mbar_wait(md_dlb, 0)",
+            ]
+        release.append(
+            f"{_PRIMS}.tcgen05_dealloc(md_acc0, {tc.tmem_cols}, group={self.cta_group})"
+        )
+        if not self.hoist_tensor_memory_release(release):
+            with self.nest(self.lead()):
+                for line in release:
+                    self.emit(line)
         assert plan.threads == 32 * tc.warps
+        if self.early_prologue is not None:
+            self.hoist_ring_prologue(entry, self.root_prefetch)
         return "\n".join(self.lines) + "\n"
 
     @staticmethod
@@ -8181,6 +8659,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
     def emit_root(self, tc: Tcgen05Plan, program: MmaDagProgram) -> None:
         """The CTA's work: the root TMA group, the program's body and its
         staged stores' drain."""
+        prefetch = len(self.lines)
         if tc.tma:
             # Under a cross-tile prefetch only the CTA's first tile issues
             # its own root group: its predecessor issued every later tile's
@@ -8207,6 +8686,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                         tc.staged_tx[-1],
                         "0",
                     )
+        self.root_prefetch = (prefetch, len(self.lines))
         if not any(isinstance(step, Loop) for step in program.body):
             # No loop to hide the staging under: ahead of the root block.
             self.emit_side_stage()
@@ -8225,6 +8705,108 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             f"a_dtype={dtype}, b_dtype={dtype}, n_dim={self.plan.size(dot.cols)}, "
             f"m_dim={rows}, a_major={int(not self.k_major(dot.a))}, "
             f"b_major={int(not self.k_major(dot.b))})"
+        )
+
+    def hoist_tensor_memory_release(self, release: Sequence[str]) -> bool:
+        """Move warp 0's release of the tensor memory (``release``: its
+        lines) from the kernel's end to the last fixup round's barrier
+        (``fixup_release``), where every warp is about to pause for its
+        peers' records: 260 cycles of warp 0 that the round hides.  Returns
+        whether it moved.  (The issuing warp, ``lead()``, is warp 0 in every
+        program with a round: ``region_live_rows``, which moves the issue to
+        the last warp, admits no program with a split axis.)
+
+        It moves when the round runs once per launch (no loop around it; a
+        persistent launch has no split today) and nothing behind its barrier
+        touches tensor memory -- a row epilogue that keeps the tile's
+        fragment in registers; a streamed one reads the columns again for
+        its stores.  The threads fence their tensor-memory reads ahead of
+        the barrier, warp 0 releases behind it, and a second barrier starts
+        every warp's pause together.  The pair split keeps the release at
+        the kernel's end: its two CTAs, of two row tiles, free their shared
+        allocation behind each other's arrival (``md_dlb``), and a wait for
+        the other row tile's CTA does not belong in front of this round's
+        reads.  So does a program with a root guard, a runtime-range loop or
+        a row-mapped tile (``MmaDagProgram.region_forms``): the round stands
+        inside the guard's block, which a CTA whose predicate is false
+        skips, and every CTA releases."""
+        if self.fixup_release is None or self.persistent or self.pair:
+            return False
+        if self.program.region_forms:
+            return False
+        index, indent, sync = self.fixup_release
+        lines = self.lines
+        assert lines[index] == f"{indent}{sync}"
+        # The blocks around the barrier: plain guards down to the top level.
+        depth = len(indent)
+        for line in reversed(lines[:index]):
+            body = line.lstrip()
+            if len(line) - len(body) < depth:
+                depth = len(line) - len(body)
+                if body.startswith(("for ", "while ")):
+                    return False
+        fence = f"{_PRIMS}.tcgen05_fence("
+        if any(
+            ("tcgen05_" in line and fence not in line) or "TMEM_SPACE" in line
+            for line in lines[index:]
+        ):
+            return False
+        self.lines = [
+            *lines[:index],
+            f"{indent}{fence}{_PRIMS}.Tcgen05Fence.BEFORE_THREAD_SYNC)",
+            lines[index],
+            f"{indent}{self.lead()}",
+            *(f"{indent}    {line}" for line in release),
+            f"{indent}{sync}",
+            *lines[index + 1 :],
+        ]
+        return True
+
+    def hoist_ring_prologue(self, entry: int, prefetch: tuple[int, int]) -> None:
+        """Move the tensor-map prefetch and the first K loop's ring prologue
+        (``early_prologue_loop``) to line ``entry``, behind the barrier
+        setup: warp 0 waits for the previous kernel there itself (every
+        thread still does where the wait stood), names the loop's ring
+        count, and thread 0 issues.  Both blocks read the launch's
+        coordinates and the barriers alone, and thread 0 is the thread that
+        initialized those barriers."""
+        assert self.early_prologue is not None
+        index = self.early_prologue_loop()
+        assert index is not None
+        (first, last), (start, end) = prefetch, self.early_prologue
+        lines = self.lines
+        assert self.lead_warp == 0
+        header = f"{self.indent}{self.lead()}"
+        elect = f"{self.indent}    if {_PRIMS}.elect_sync():"
+        body = f"{self.indent}        "
+        # (No line was inserted ahead of the blocks since they were emitted:
+        # the loops' hoist points all lie behind the prologue.)
+        assert entry <= first < last <= start < end
+        moved = []
+        for block in (lines[first:last], lines[start:end]):
+            # Each block is warp 0's elected thread's where it was emitted,
+            # behind a CTA barrier. Here it stands right behind thread 0's
+            # barrier inits, whose writes another thread sees only behind a
+            # CTA-wide sync (the init fence is a per-thread no-op), and which
+            # lane an election takes is not specified: thread 0 issues.
+            assert block[0] == header and block[1] == elect, block[:2]
+            assert all(line.startswith(body) for line in block[2:])
+            moved.append(f"{self.indent}if md_tidx == 0:")
+            moved += [f"{self.indent}    {line[len(body) :]}" for line in block[2:]]
+        head = [f"{self.indent}{self.counter(index)} = cutlass.Int32(0)"]
+        if self.pdl:
+            # Thread 0's blocks stand in the block of warp 0's wait: the check
+            # that a kernel's waits cover its global reads follows the paths
+            # of the statements (``pdl_coverage.waits_cover_global_reads``).
+            head += [header, f"{self.indent}    cute.arch.griddepcontrol_wait()"]
+            moved = [f"    {line}" for line in moved]
+        self.lines = (
+            lines[:entry]
+            + head
+            + moved
+            + lines[entry:first]
+            + lines[last:start]
+            + lines[end:]
         )
 
     def emit_instr_descs(self) -> None:

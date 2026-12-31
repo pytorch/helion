@@ -198,6 +198,14 @@ class BenchmarkJob(PhasedJob):
     # another L2 regime, rotating banks, a prelude's cycles) is read as
     # without it.
     central_mean: bool = False
+    # Displace the L2 lines that earlier windows pinned before this one
+    # (``do_bench``'s ``release_l2_pins``): the window of a finalist that
+    # shares the cached arguments with its rivals
+    # (``PopulationBasedSearch._final_selection_shares_arguments``). A
+    # wall-clock window and a bank cycle are timed as without it, and so are
+    # a prelude's cycles, which start with a release of their own
+    # (``benchmark_prelude.time_sequence_cycles``).
+    release_l2_pins: bool = False
 
     def _check_prelude_mode(self) -> None:
         """A prelude needs a timer that flushes before every call and can
@@ -507,6 +515,12 @@ class BenchmarkJob(PhasedJob):
                             **({} if prelude is None else {"prelude": prelude}),
                             # (likewise named only for graph replays)
                             **self._replay_kwargs(),
+                            # (the wall-clock timer does not know the pins)
+                            **(
+                                {"release_l2_pins": True}
+                                if self.release_l2_pins and not self.use_wall_clock
+                                else {}
+                            ),
                         )
                         if central:
                             result = positive_central_mean(cast("list[float]", result))

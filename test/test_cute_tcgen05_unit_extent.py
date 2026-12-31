@@ -82,6 +82,14 @@ def test_a_unit_extent_takes_the_zero_filled_tcgen05_tile(
     assert unit_block.pads_unit_extent
     assert unit_block.max_size >= tile
     config = spec.default_config()
+    if form == "gemv":
+        # The register-MMA family is offered for this one row, and its tile
+        # (one partial 16-row tile) is the promoted default
+        # (``CuteTcgen05DefaultTileHeuristic._single_row_default``); the
+        # zero-filled tile is the spec's own default.
+        assert config.config["cute_matmul_family"] == "warp_mma"
+        assert config.config["block_sizes"][axis] == 16
+        config = spec.flat_config(lambda fragment: fragment.default())
     assert config.config["block_sizes"][axis] == tile
     code = bound.to_code(config)
     # The tcgen05 MMA, both operands through TMA.

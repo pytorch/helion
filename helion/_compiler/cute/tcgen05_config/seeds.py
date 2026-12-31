@@ -23,12 +23,25 @@ from ....exc import InvalidConfig
 from ....runtime.config import Config
 from ..cute_simt_gemv import simt_gemv_bm_for_m
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
+from ..cute_warp_mma_gemm import MATMUL_FAMILY_TCGEN05
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
+from ..cute_warp_mma_gemm import WARP_MMA_AUX_LOAD_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_AUX_LOAD_STAGED
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_K_SPLIT_KEY
+from ..cute_warp_mma_gemm import WARP_MMA_K_SPLIT_SEED_MIN_STEPS
+from ..cute_warp_mma_gemm import WARP_MMA_MIN_BM
 from ..cute_warp_mma_gemm import WARP_MMA_SEED_TILES
+from ..cute_warp_mma_gemm import WARP_MMA_STAGE_CHOICES
+from ..cute_warp_mma_gemm import WARP_MMA_STAGES_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
+from ..cute_warp_mma_gemm import warp_mma_k_split_reason
 from ..cute_warp_mma_gemm import warp_mma_k_step
+from ..cute_warp_mma_gemm import warp_mma_m_tiles
+from ..cute_warp_mma_gemm import warp_mma_smem_bytes
 from ..cute_warp_mma_gemm import warp_mma_tile_reason
+from ..cute_warp_mma_gemm import warp_mma_tiles_resident
+from ..cutedsl_compat import hinted_cp_async_available
 from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
@@ -53,6 +66,8 @@ from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY
+from ..strategies import TCGEN05_PERSISTENT_GRID_ROUNDS_EVEN
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY
@@ -69,6 +84,8 @@ from ..tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_SMEM
 from ..tcgen05_constants import TCGEN05_A_SOURCE_TMEM
+from ..tcgen05_constants import TCGEN05_AB_RING_SHIFT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_AB_RING_SHIFT_SEARCH_CHOICES
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_TALL_L2_GROUPINGS
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_TALL_PAIR_ROWS
@@ -101,6 +118,10 @@ from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_A_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_B_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_L2_POLICY_EVICT_FIRST
+from ..tcgen05_constants import TCGEN05_L2_POLICY_NONE
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGED_CLC_LONG_MIN_GAIN
@@ -172,6 +193,7 @@ from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
 from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_thread_owned
 from ..tcgen05_constants import tcgen05_rows_straddle_l2_lines
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
+from ..tcgen05_constants import tcgen05_split_ring_depths
 from ..tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
 from ..tcgen05_schedule_facts import n_edge_cluster_schedule_defaults
 from . import facts
@@ -181,6 +203,7 @@ from . import surface
 from .knobs import long_n_sweep_l2_grouping
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from ....autotuner.config_fragment import BlockSizeFragment
@@ -2889,14 +2912,101 @@ def _warp_mma_seed_bk(
     return bk
 
 
+def _warp_mma_seed_rings(
+    state: CuteTcgen05Config,
+    *,
+    m: int,
+    n: int,
+    k: int,
+    bm: int,
+    bn: int,
+    bk: int,
+    warps: int,
+    dtype: torch.dtype,
+) -> list[tuple[int, int]]:
+    """``(block_k, cute_warp_mma_stages)`` of one seed tile's seeds.
+
+    The whole K at entry where the tile holds it with every tile's CTA
+    resident at once (every latency-bound problem the family was admitted
+    for before it had a ring).  Past that, the K chunk of the whole-K seed
+    and half of it, each on the deepest ring that keeps the grid resident
+    (``warp_mma_tiles_resident``): the stream a tile has in flight is what
+    such a GEMM is bound by, and one stage past residency runs the grid in
+    waves (linear 16x4096x4096 bf16 on GB300, 16x16 one-warp tiles, 256
+    CTAs: 9.4 us on 12 chunks of 128, two CTAs per SM, and 13.3 on 16).
+    """
+
+    def reason(chunk: int, stages: int) -> str | None:
+        return warp_mma_tile_reason(
+            m=m,
+            n=n,
+            k=k,
+            bm=bm,
+            bn=bn,
+            bk=chunk,
+            warps=warps,
+            dtype=dtype,
+            stages=stages,
+            whole_k=facts._warp_mma_whole_k(state),
+            whole_m=facts._warp_mma_whole_m(state),
+        )
+
+    # (every tile of the grid, as codegen counts them,
+    # ``CuteWarpMmaGemmMatch.total_tiles``: a batch's too.  The grouped row
+    # union launches one grid over its packed rows, and what the search
+    # plan calls its leading extent is no batch: with static shapes it is
+    # the K of the shared B.)
+    batch = (
+        1
+        if state.warp_mma_grouped_extents is not None
+        else state.matmul_leading_work_multiplier
+    )
+    tiles = batch * warp_mma_m_tiles(m, bm) * (n // bn)
+
+    def resident(staged_k: int) -> bool:
+        return warp_mma_tiles_resident(
+            tiles=tiles,
+            smem_bytes=warp_mma_smem_bytes(
+                bm=bm, bn=bn, k=staged_k, elem_bytes=dtype.itemsize
+            ),
+            num_sms=state.device_sm_count,
+        )
+
+    whole = reason(bk, 0) is None
+    if whole and resident(k):
+        return [(bk, 0)]
+    fragments = facts._matmul_block_fragments(state)
+    assert fragments is not None
+    k_step = warp_mma_k_step(dtype)
+    rings: list[tuple[int, int]] = []
+    for chunk in (bk, bk // 2):
+        if chunk < max(k_step, fragments[2].low) or chunk % k_step or k % chunk:
+            continue
+        fitting = [
+            stages
+            for stages in WARP_MMA_STAGE_CHOICES
+            if stages and stages < k // chunk and reason(chunk, stages) is None
+        ]
+        co_resident = [stages for stages in fitting if resident(stages * chunk)]
+        if co_resident or fitting:
+            rings.append((chunk, max(co_resident or fitting)))
+    return rings or ([(bk, 0)] if whole else [])
+
+
 def _warp_mma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
-    """Register-MMA tiles for the admitted latency-bound GEMMs.
+    """Register-MMA tiles for the admitted GEMMs.
 
     One-warp 16x8 tiles (the Helion-Triton fp8 256^3 winner's structure:
     2.24 us vs cuBLAS 2.62) and the four-warp 64x8 / 32x32 and two-warp
     32x16 tiles that won the fp16 256^3 + bias and (4, 64, 128, 128)
     probes (2.64 vs 2.88, 2.19 vs 2.66); the timer decides against the
-    tcgen05 small-grid seeds.
+    tcgen05 small-grid seeds.  A K the tile cannot stage whole (the short-M
+    GEMMs of ``WARP_MMA_SHORT_M``) takes the same tiles on a K ring
+    (``_warp_mma_seed_rings``).  Over a long K
+    (``WARP_MMA_K_SPLIT_SEED_MIN_STEPS``) each seed gets a twin whose atoms'
+    K steps two warps share (``WARP_MMA_K_SPLIT_KEY``, where the tile runs
+    it): a warp's ``mma.sync`` steps can bound such a tile (e4m3
+    16x4096x4096 on GB300: 8.0 us on one warp an atom, 7.0 on two).
     """
     problem = facts._warp_mma_problem(state)
     fragments = facts._matmul_block_fragments(state)
@@ -2908,6 +3018,7 @@ def _warp_mma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         return []
     bm_fragment, bn_fragment, _bk_fragment = fragments
     leading_index = facts._config_block_index(state, state.matmul_leading_block_id)
+    whole_m = facts._warp_mma_whole_m(state)
     seeds: list[Config] = []
     for bm, bn, warps in WARP_MMA_SEED_TILES:
         if not (
@@ -2915,23 +3026,46 @@ def _warp_mma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             and bn_fragment.low <= bn <= bn_fragment.high
         ):
             continue
-        if (
-            warp_mma_tile_reason(
-                m=m, n=n, k=k, bm=bm, bn=bn, bk=bk, warps=warps, dtype=dtype
-            )
-            is not None
-        ):
+        # (a partial last M tile is the family's to run; a seed tile is
+        # less than a 16-row atom taller than M: M = 8 seeds the 16-row
+        # tiles, and an M of several tiles every seed height)
+        if n % bn or bm - WARP_MMA_MIN_BM >= m or (m % bm and whole_m):
             continue
-        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
-        assert block_sizes is not None
-        if leading_index is not None:
-            block_sizes[leading_index] = 1
-        seed_config: dict[str, Any] = {
-            "block_sizes": block_sizes,
-            WARP_MMA_FAMILY_KEY: MATMUL_FAMILY_WARP_MMA,
-            WARP_MMA_WARPS_KEY: warps,
-        }
-        seeds.append(Config(**seed_config))
+        for chunk, stages in _warp_mma_seed_rings(
+            state, m=m, n=n, k=k, bm=bm, bn=bn, bk=bk, warps=warps, dtype=dtype
+        ):
+            block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=chunk)
+            assert block_sizes is not None
+            if leading_index is not None:
+                block_sizes[leading_index] = 1
+            seed_config: dict[str, Any] = {
+                "block_sizes": block_sizes,
+                WARP_MMA_FAMILY_KEY: MATMUL_FAMILY_WARP_MMA,
+                WARP_MMA_WARPS_KEY: warps,
+            }
+            if stages:
+                seed_config[WARP_MMA_STAGES_KEY] = stages
+                if state.aux_kernel_detected:
+                    # A ring streams its operands: a warp stalled on an aux
+                    # row's global load holds its refills back.
+                    seed_config[WARP_MMA_AUX_LOAD_KEY] = WARP_MMA_AUX_LOAD_STAGED
+            seeds.append(Config(**seed_config))
+            if (
+                k // warp_mma_k_step(dtype) >= WARP_MMA_K_SPLIT_SEED_MIN_STEPS
+                and warp_mma_k_split_reason(
+                    k=k,
+                    bm=bm,
+                    bn=bn,
+                    bk=chunk,
+                    warps=warps,
+                    k_split=2,
+                    dtype=dtype,
+                    stages=stages,
+                    whole_m=whole_m,
+                )
+                is None
+            ):
+                seeds.append(Config.from_dict({**seed_config, WARP_MMA_K_SPLIT_KEY: 2}))
     return seeds
 
 
@@ -3055,8 +3189,10 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     quantum at this shape, so the recipe arrives as a seed, next to the
     same ring on the 2x1 pair.
 
-    Covers 256x256 2x2 and 2x1 pair tiles (whole or ``batched_pair_matrix``
-    ragged matrices), narrow-N (``N == 128``) 256x128 2x1 pair tiles (up to
+    Covers 256x256 2x2 and 2x1 pair tiles (whole, or ``batched_pair_matrix``
+    ragged matrices, which take the 2x1 pair's seed alone and may end in a K
+    tail: ``Tcgen05ClusterM2SearchConstraints.k_tail``), narrow-N
+    (``N == 128``) 256x128 2x1 pair tiles (up to
     7 AB stages, plus ``batch_fastest`` ``l2_groupings=[8]`` / ``[4]`` twins
     at up to 8 AB stages when ``batch >= 8`` and ``m // bm >= 8`` so
     shared-A batched grids keep A resident in L2 past the ``l2=[2]`` local
@@ -3112,7 +3248,9 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if (
         (not ragged and not narrow_n and (m % bm or n % bn or (n // bn) % 2))
         or (narrow_n and (m % bm or n % bn))
-        or k % bk
+        # (K in whole 64-deep steps, or the ragged pairs' K tail:
+        # ``Tcgen05ClusterM2SearchConstraints.k_tail``)
+        or (k % bk and not (ragged and constraints.k_tail))
         or not (bm_fragment.low <= bm <= bm_fragment.high)
         or not (bn_fragment.low <= bn <= bn_fragment.high)
         or not (bk_fragment.low <= bk <= bk_fragment.high)
@@ -5468,11 +5606,32 @@ def _plain_edge_seed_config(state: CuteTcgen05Config) -> Config | None:
     return Config(**seed_config)
 
 
+def _rowvec_edge_pair128_seed_base(state: CuteTcgen05Config) -> Config:
+    """The knobs the 128-row pair seeds of a row-vector epilogue on the edge
+    K-tail family start from (``repair.edge_pair128_rowvec_aux``): the plain
+    edge seed's walk, and the rows loaded behind the accumulator wait, the
+    placement under which every tile takes the pair's clipped TMA store
+    (``pre_acc_wait`` keeps the split store, whose fringe pairs write
+    through the SIMT store; the search still draws it)."""
+    seed_config: dict[str, Any] = {
+        "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
+        "l2_groupings": [TCGEN05_TWO_CTA_SEED_L2_GROUPING],
+        "tcgen05_cluster_m": 2,
+        "tcgen05_num_epi_warps": 4,
+        TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY: (
+            TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+        ),
+        "indexing": ["tensor_descriptor"] * state.config_spec.indexing.length,
+    }
+    return Config(**seed_config)
+
+
 def _plain_edge_pair128_seed_configs(
     state: CuteTcgen05Config, edge_seed: Config
 ) -> list[Config]:
-    """128-row CTA-pair twins of the plain edge seed
-    (``plain_pair128_admitted``), at each width the family runs
+    """128-row CTA-pair twins of the plain edge seed, or of a row-vector
+    epilogue's base (``_rowvec_edge_pair128_seed_base``), where the family
+    runs them (``plain_pair128_admitted``), at each of its widths
     (``repair.plain_pair128_widths``). bf16 1000^3 runs the 128x128 pair at
     7.5 us against the 256-row edge seed's 11.3 and the flat one-CTA
     winner's 8.4 (burst timer; cuBLAS, a 2x1-cluster 64x112 kernel, 6.5 us
@@ -5538,6 +5697,21 @@ def _plain_edge_pair128_seed_configs(
                 seed_config.pop(key, None)
             seeds.append(Config(**seed_config))
             if bn == 128:
+                # The 128-wide pair's 2x2 twin (A multicast over the two
+                # pairs of an M tile), where its N tiles pair and the search
+                # repair keeps it (``repair.edge_pair128_cluster_n2_is_valid``:
+                # the edge K-tail family, whose single ragged edge runs one
+                # N cluster).
+                wide_cn2: dict[str, Any] = seed_config | {"tcgen05_cluster_n": 2}
+                projected = cast(
+                    "dict[str, object]", repair._container_snapshot(wide_cn2)
+                )
+                repair.fix_search_config(state, projected)
+                if (
+                    projected.get("tcgen05_cluster_n") == 2
+                    and projected.get("block_sizes") == wide_cn2["block_sizes"]
+                ):
+                    seeds.append(Config.from_dict(wide_cn2))
                 continue
             two_warps = surface.shared_ring_producer_search_enabled(state)
             if two_warps:
@@ -6793,6 +6967,41 @@ def _simt_gemv_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return out
 
 
+def dense_swap_ab_one_cta_tiles(
+    m: int, n: int, k: int, *, is_fp8: bool
+) -> list[tuple[int, int, int]]:
+    """The ``(bm, bn, bk)`` of the swapped one-CTA seeds of a GEMM with
+    ``1 <= M < 64`` (``_dense_swap_ab_seed_configs``), in seed order: the
+    tiles whose N and K blocks divide the extents, before the bounds of the
+    kernel's block sizes and the shared-memory fit.  The first is the tile
+    a plain bind's autotune-off default takes
+    (``search_surface._config_swap_default_serves``)."""
+    if is_fp8:
+        if m <= 16:
+            bm_choices: tuple[int, ...] = (16,)
+        elif m <= 32:
+            bm_choices = (16, 32)
+        else:
+            bm_choices = (32,)
+        bn_bk_pairs: tuple[tuple[int, int], ...] = ((128, 128), (64, 128))
+    else:
+        if m <= 8:
+            bm_choices = (8,)
+        elif m <= 16:
+            bm_choices = (8, 16)
+        elif m <= 32:
+            bm_choices = (16, 32)
+        else:
+            bm_choices = (32,)
+        bn_bk_pairs = ((64, 128), (128, 64), (128, 128), (64, 64))
+    return [
+        (bm, bn, bk)
+        for bm in bm_choices
+        for bn, bk in bn_bk_pairs
+        if n % bn == 0 and k % bk == 0
+    ]
+
+
 def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Swapped N,M one-CTA seeds for skinny-M (1 <= M < 64) 16-bit and FP8
     e4m3 dense GEMMs.
@@ -6855,61 +7064,40 @@ def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 )
             )
         return seeds_64
-    if is_fp8:
-        if m <= 16:
-            bm_choices: tuple[int, ...] = (16,)
-        elif m <= 32:
-            bm_choices = (16, 32)
-        else:
-            bm_choices = (32,)
-        bn_bk_pairs: tuple[tuple[int, int], ...] = ((128, 128), (64, 128))
-    else:
-        if m <= 8:
-            bm_choices = (8,)
-        elif m <= 16:
-            bm_choices = (8, 16)
-        elif m <= 32:
-            bm_choices = (16, 32)
-        else:
-            bm_choices = (32,)
-        bn_bk_pairs = ((64, 128), (128, 64), (128, 128), (64, 64))
     seeds: list[Config] = []
-    for bm in bm_choices:
-        if not (bm_frag.low <= bm <= bm_frag.high):
+    for bm, bn, bk in dense_swap_ab_one_cta_tiles(m, n, k, is_fp8=is_fp8):
+        if not (
+            bm_frag.low <= bm <= bm_frag.high
+            and bn_frag.low <= bn <= bn_frag.high
+            and bk_frag.low <= bk <= bk_frag.high
+        ):
             continue
-        for bn, bk in bn_bk_pairs:
-            if not (
-                bn_frag.low <= bn <= bn_frag.high and bk_frag.low <= bk <= bk_frag.high
-            ):
-                continue
-            if n % bn != 0 or k % bk != 0:
-                continue
-            fit = smem.max_ab_stages_that_fit(state, bm=bn, bn=bm, bk=bk, cluster_m=1)
-            if fit <= 0:
-                continue
-            block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
-            if block_sizes is None:
-                continue
-            seeds.append(
-                Config.from_dict(
-                    {
-                        "block_sizes": block_sizes,
-                        "pid_type": "persistent_interleaved",
-                        "tcgen05_persistence_model": "static_persistent",
-                        "tcgen05_cluster_m": 1,
-                        "tcgen05_cluster_n": 1,
-                        "tcgen05_ab_stages": fit,
-                        "tcgen05_acc_stages": 2,
-                        "tcgen05_c_stages": 2,
-                        **(
-                            {"tcgen05_split_k": 1}
-                            if surface.split_k_search_choices(state)
-                            else {}
-                        ),
-                        TCGEN05_SWAP_AB_CONFIG_KEY: True,
-                    }
-                )
+        fit = smem.max_ab_stages_that_fit(state, bm=bn, bn=bm, bk=bk, cluster_m=1)
+        if fit <= 0:
+            continue
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        if block_sizes is None:
+            continue
+        seeds.append(
+            Config.from_dict(
+                {
+                    "block_sizes": block_sizes,
+                    "pid_type": "persistent_interleaved",
+                    "tcgen05_persistence_model": "static_persistent",
+                    "tcgen05_cluster_m": 1,
+                    "tcgen05_cluster_n": 1,
+                    "tcgen05_ab_stages": fit,
+                    "tcgen05_acc_stages": 2,
+                    "tcgen05_c_stages": 2,
+                    **(
+                        {"tcgen05_split_k": 1}
+                        if surface.split_k_search_choices(state)
+                        else {}
+                    ),
+                    TCGEN05_SWAP_AB_CONFIG_KEY: True,
+                }
             )
+        )
     return seeds
 
 
@@ -9512,6 +9700,12 @@ def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     plain_edge_seed = _plain_edge_seed_config(state)
     if plain_edge_seed is not None:
         seeds.extend(_plain_edge_pair128_seed_configs(state, plain_edge_seed))
+    elif repair.edge_pair128_rowvec_aux(state):
+        seeds.extend(
+            _plain_edge_pair128_seed_configs(
+                state, _rowvec_edge_pair128_seed_base(state)
+            )
+        )
     if plain_edge_seed is not None and repair.plain_pair128_widths(state) != (
         min(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS),
     ):
@@ -9799,6 +9993,245 @@ def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 else seed
                 for seed in seeds
             ]
+    return seeds
+
+
+def streamed_operand_l2_policies(
+    state: CuteTcgen05Config, config: Mapping[str, object]
+) -> dict[str, str]:
+    """The operands of ``config`` that its launch reads as a stream, each
+    with the policy a seed gives it (``evict_first``).
+
+    A tile reads the A rows of its M tile and the B columns of its N tile
+    over the whole K. Where the output is one tile tall, each panel of B
+    has one reader, and where it is one tile wide, each panel of A: that
+    operand passes through the L2 once, and its lines are of no further
+    use to the launch (``TCGEN05_L2_POLICY_A_CONFIG_KEY`` has the
+    measurements). With more tiles along the other axis a panel is read
+    again and the policy can evict it before it is; those configs keep
+    their seeds and the search decides. A batched GEMM is left to the
+    search as well (a shared operand is read again by every matrix), and so
+    are a members loop and a dual-B pair (a shared operand is read once per
+    member). So are the configs whose copies carry no policy: the
+    register-MMA family where its hinted packets cannot be verified
+    (``cutedsl_compat.hinted_cp_async_available``), the SIMT GEMV family, a
+    grouped mode and the split-K workspace schedule
+    (``repair._normalize_operand_l2_policy``).
+
+    The rule is the kernel's: a swapped config (``tcgen05_swap_ab``) loads
+    the GEMM's B as its A, walked by the N tiles, and the GEMM's A as its
+    B, so the tile counts and the policies change places with them (bf16
+    16x14336x4096 on the swapped 16-row tile: one tile along M, so every
+    panel of the GEMM's B has one reader, and the copies of the kernel's A
+    carry the policy).
+    """
+    view = facts._matmul_config_view(state, dict(config))
+    extents = state.matmul_compile_time_static_extents
+    family = config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+    if (
+        not surface.operand_l2_policy_search_enabled(state)
+        or view is None
+        or extents is None
+        or any(type(value) is not int or value <= 0 for value in extents)
+        or state.matmul_has_leading_passthrough
+        or state.matmul_leading_work_multiplier != 1
+        or state.member_count > 1
+        or state.dual_b_count > 1
+        or family == MATMUL_FAMILY_SIMT_GEMV
+        or (family == MATMUL_FAMILY_WARP_MMA and not hinted_cp_async_available())
+        or config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is not None
+        or config.get("cute_split_k_workspace")
+    ):
+        return {}
+    block_sizes, m_index, n_index, _ = view
+    m, n, _ = cast("tuple[int, int, int]", extents)
+    if config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is True:
+        # (the kernel's M and N, as ``repair.one_tile_ab_stage_cap`` reads
+        # a swapped config)
+        m_index, n_index = n_index, m_index
+        m, n = n, m
+    bm, bn = block_sizes[m_index], block_sizes[n_index]
+    width = config.get(TILE_N_KEY) or bn
+    if any(type(value) is not int or value <= 0 for value in (bm, width)):
+        return {}
+    searched = surface.operand_l2_policy_search_keys(state)
+    policies: dict[str, str] = {}
+    if m <= cast("int", bm) and TCGEN05_L2_POLICY_B_CONFIG_KEY in searched:
+        policies[TCGEN05_L2_POLICY_B_CONFIG_KEY] = TCGEN05_L2_POLICY_EVICT_FIRST
+    if (
+        n <= cast("int", width)
+        and TCGEN05_L2_POLICY_A_CONFIG_KEY in searched
+        # (a GEMM of one row takes A's policy on its swapped tile alone:
+        # ``repair._fix_single_row_policy_a_search_config``)
+        and not (
+            state.single_row_gemm and config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is not True
+        )
+    ):
+        policies[TCGEN05_L2_POLICY_A_CONFIG_KEY] = TCGEN05_L2_POLICY_EVICT_FIRST
+    return policies
+
+
+def streamed_operand_seed_configs(
+    state: CuteTcgen05Config, configs: list[Config], *, default: Config | None = None
+) -> list[Config]:
+    """``configs``, the seeds of a search, each with ``evict_first`` on the
+    operands its launch reads as a stream (``streamed_operand_l2_policies``),
+    where the search has the policies as coordinates.
+
+    Every such seed carries the policy, as every seed carries ``cute_pdl``:
+    one left without it is ranked by that handicap (12 to 20% on the GEMMs
+    of ``TCGEN05_L2_POLICY_A_CONFIG_KEY``) and not by its schedule. The
+    search flips the policy back where the plain loads win. A seed that
+    names a policy other than ``none`` keeps it.
+
+    ``default`` is the seed the kernel runs as when it is not autotuned
+    (``ConfigSpec.compiler_default_config``). It stays in the list as it is,
+    ahead of its twin with the policy: the final selection times the
+    default's own kernel and has it defend its title
+    (``PopulationBasedSearch._resolve_defending_default``), and that
+    kernel loads plainly. It is the one seed the pass adds to a list.
+    """
+    if not surface.operand_l2_policy_search_enabled(state):
+        return configs
+    seeds: list[Config] = []
+    for seed in configs:
+        policies = {
+            key: policy
+            for key, policy in streamed_operand_l2_policies(state, seed.config).items()
+            if seed.config.get(key, TCGEN05_L2_POLICY_NONE) == TCGEN05_L2_POLICY_NONE
+        }
+        if not policies or (default is not None and seed == default):
+            seeds.append(seed)
+        if policies:
+            seeds.append(Config.from_dict({**seed.config, **policies}))
+    return seeds
+
+
+def whole_tile_ring_shift(
+    state: CuteTcgen05Config, config: Mapping[str, object]
+) -> int:
+    """The ``tcgen05_ab_ring_shift`` that puts the larger operand's whole
+    tile in flight on ``config``'s tile, 0 for none
+    (``TCGEN05_AB_RING_SHIFT_CONFIG_KEY``).
+
+    The larger operand of a GEMM over static extents is B where N exceeds M
+    and A where M exceeds N. Where the one ring is shallower than a tile's
+    k-blocks, the smallest shift a search draws that gives that operand's
+    ring a stage per k-block names the split: the producer then issues the
+    next tile's loads of it while the MMA warp works through this one's
+    (bf16 512x65536x512 on 256x256x64 pairs: six stages for both operands
+    28.8 us, four for A and eight for B 27.3). No shift where the ring
+    already holds a tile's K, where no drawn shift reaches it (a long K,
+    whose smaller operand then needs its depth too), on a square output, on
+    a batched GEMM and on a swapped one (``tcgen05_swap_ab``: the kernel's A
+    is then the GEMM's B).
+    """
+    view = facts._matmul_config_view(state, dict(config))
+    extents = state.matmul_compile_time_static_extents
+    ab_stages = config.get("tcgen05_ab_stages")
+    if (
+        not surface.ab_ring_shift_search_enabled(state)
+        or view is None
+        or extents is None
+        or any(type(value) is not int or value <= 0 for value in extents)
+        or type(ab_stages) is not int
+        or state.matmul_has_leading_passthrough
+        or state.matmul_leading_work_multiplier != 1
+        or config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+        != MATMUL_FAMILY_TCGEN05
+        or config.get(TCGEN05_AB_RING_SHIFT_CONFIG_KEY, 0) != 0
+        or config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is True
+    ):
+        return 0
+    block_sizes, m_index, n_index, k_index = view
+    bm, bn, bk = block_sizes[m_index], block_sizes[n_index], block_sizes[k_index]
+    if any(type(value) is not int or value <= 0 for value in (bm, bn, bk)):
+        return 0
+    m, n, k = cast("tuple[int, int, int]", extents)
+    k_blocks = -(-k // cast("int", bk))
+    if m == n or k_blocks <= ab_stages:
+        return 0
+    sign = 1 if n > m else -1
+    for shift in sorted(
+        (c for c in TCGEN05_AB_RING_SHIFT_SEARCH_CHOICES if c * sign > 0), key=abs
+    ):
+        depths = tcgen05_split_ring_depths(
+            ab_stages, shift, bm=cast("int", bm), bn=cast("int", bn)
+        )
+        if depths is not None and depths[sign > 0] >= k_blocks:
+            return shift
+    return 0
+
+
+def ring_shift_seed_configs(
+    state: CuteTcgen05Config, configs: list[Config]
+) -> list[Config]:
+    """``configs``, the seeds of a search, each followed by its twin with a
+    ring per operand where that puts the larger operand's whole tile in
+    flight (``whole_tile_ring_shift``) and the kernel can take it
+    (``repair.ab_ring_shift_split``, on the twin's two A/B-load warps).
+
+    A heuristic for the seeds only: the search draws the shift everywhere
+    the two-warp producer is sampled, and flips a seeded one back where the
+    one ring wins.
+    """
+    seeds: list[Config] = []
+    for seed in configs:
+        seeds.append(seed)
+        shift = whole_tile_ring_shift(state, seed.config)
+        if shift == 0:
+            continue
+        twin = {
+            **seed.config,
+            TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY: 2,
+            TCGEN05_AB_RING_SHIFT_CONFIG_KEY: shift,
+        }
+        repair._fix_ab_load_warps_search_config(state, twin)
+        if repair.ab_ring_shift_split(state, twin) is not None:
+            seeds.append(Config.from_dict(twin))
+    return seeds
+
+
+def even_round_seed_configs(
+    state: CuteTcgen05Config, configs: list[Config], *, default: Config | None = None
+) -> list[Config]:
+    """``configs``, the seeds of a search, each with
+    ``tcgen05_persistent_grid_rounds="even"`` where the config counts
+    another grid for it than the cap's (``repair.even_grid_differs`` is
+    True: a static-persistent launch that walks its tiles in several
+    rounds; no seed where the config cannot count the grids) and the search
+    has the knob as a coordinate.
+
+    Every such seed carries the even grid, as every seed carries
+    ``cute_pdl`` and the stream policy: it needs no more rounds than the cap
+    grid, and the seeds were not measured against each other on a round
+    that runs on a part of the grid
+    (``TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY``). The search flips it
+    back where the cap grid wins. A seed that names the knob keeps its
+    value, and so does ``default``, the seed the kernel runs as when it is
+    not autotuned (``ConfigSpec.compiler_default_config``): the final
+    selection times the default's own kernel and has it defend its title
+    (``PopulationBasedSearch._resolve_defending_default``), and that kernel
+    launches the cap grid.
+    """
+    if not surface.persistent_grid_rounds_search_enabled(state):
+        return configs
+    seeds: list[Config] = []
+    for seed in configs:
+        if (
+            repair.even_grid_differs(state, seed.config) is True
+            and TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY not in seed.config
+            and not (default is not None and seed == default)
+        ):
+            seed = Config.from_dict(
+                {
+                    **seed.config,
+                    TCGEN05_PERSISTENT_GRID_ROUNDS_CONFIG_KEY: (
+                        TCGEN05_PERSISTENT_GRID_ROUNDS_EVEN
+                    ),
+                }
+            )
+        seeds.append(seed)
     return seeds
 
 

@@ -60,6 +60,10 @@ _VIEWS = frozenset(
         "detach",
     }
 )
+# ``torch.t(x)`` and ``torch.transpose(x, d0, d1)``: the views ``x.t()`` and
+# ``x.transpose(d0, d1)`` of their first argument (any two dims: a transpose
+# keeps the data pointer, which ``_same_data_pointer`` checks).
+_VIEW_FUNCTIONS = (torch.t, torch.transpose)
 _METADATA = frozenset(
     {"size", "stride", "dim", "ndimension", "numel", "element_size", "is_contiguous"}
 )
@@ -1728,6 +1732,16 @@ def record_view_placements() -> None:
         env.record_host_tensor_placements(views, moved | selected)
 
 
+def _same_data_pointer(value: torch.Tensor, base: torch.Tensor) -> bool:
+    return bool(
+        value.dtype == base.dtype
+        and value.untyped_storage()._cdata == base.untyped_storage()._cdata
+        and type(value.storage_offset()) is int
+        and type(base.storage_offset()) is int
+        and value.storage_offset() == base.storage_offset()
+    )
+
+
 def pointer_preserving_views(
     *, require_keyed_geometry: bool = False
 ) -> dict[torch.Tensor, torch.Tensor] | None:
@@ -1745,6 +1759,12 @@ def pointer_preserving_views(
     earlier host loop, or the absence of a top-level grid leaves the prefix
     unproved. A shape-specialized grid also needs the prefix to read only
     keyed tensor metadata.
+    ``x.T`` is followed as ``x.t()`` is, where its placement is known.
+    Reading it has no effect, so one that cannot be followed declines
+    nothing. ``torch.t(x)`` and
+    ``torch.transpose(x, d0, d1)`` are followed as the methods they spell.
+    That is the default mode: under ``require_keyed_geometry`` a prefix
+    with one of these three spellings is declined (``_keyed_geometry``).
     """
     result: dict[torch.Tensor, torch.Tensor] = {}
     host = HostFunction.current()
@@ -1830,6 +1850,22 @@ def pointer_preserving_views(
                 if value is not base:
                     result[value] = base
                 continue
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "T"
+                and isinstance(node, ExtendedAST)
+                and isinstance(node._type_info, TensorType)
+                and isinstance(node.value, ExtendedAST)
+                and isinstance(node.value._type_info, TensorType)
+            ):
+                value, base = node._type_info.proxy(), node.value._type_info.proxy()
+                if (
+                    value is not base
+                    and CompileEnvironment.current().tensor_placement_is_known(value)
+                    and _same_data_pointer(value, base)
+                ):
+                    result[value] = base
+                continue
             if not isinstance(node, ast.Call):
                 continue
             if (
@@ -1843,23 +1879,30 @@ def pointer_preserving_views(
                 callee.value is fn for fn in _PURE_HOST_CALLS
             ):
                 continue
-            if not isinstance(callee, TensorAttributeType):
+            if isinstance(callee, CallableType):
+                operand = node.args[0] if node.args else None
+                if (
+                    not any(callee.value is view for view in _VIEW_FUNCTIONS)
+                    or not isinstance(operand, ExtendedAST)
+                    or not isinstance(operand._type_info, TensorType)
+                ):
+                    return None
+                base = operand._type_info.proxy()
+            elif isinstance(callee, TensorAttributeType):
+                method = callee.attr()
+                if method in _METADATA:
+                    continue
+                if method not in _VIEWS:
+                    return None
+                base = callee.tensor.proxy()
+            else:
                 return None
-            method = callee.attr()
-            if method in _METADATA:
-                continue
-            if method not in _VIEWS or not isinstance(node._type_info, TensorType):
+            if not isinstance(node._type_info, TensorType):
                 return None
-            value, base = node._type_info.proxy(), callee.tensor.proxy()
+            value = node._type_info.proxy()
             if not CompileEnvironment.current().tensor_placement_is_known(value):
                 continue
-            if (
-                value.dtype != base.dtype
-                or value.untyped_storage()._cdata != base.untyped_storage()._cdata
-                or type(value.storage_offset()) is not int
-                or type(base.storage_offset()) is not int
-                or value.storage_offset() != base.storage_offset()
-            ):
+            if not _same_data_pointer(value, base):
                 return None
             if value is not base:
                 result[value] = base

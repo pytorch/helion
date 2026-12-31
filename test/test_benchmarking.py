@@ -11206,6 +11206,34 @@ def _one_launch_host(a: object) -> object:
 _one_launch_host._helion_cute_kernels = (object(),)  # pyrefly: ignore [missing-attribute]
 
 
+def test_host_staged_calls_count_as_several_launches() -> None:
+    # A generated host function that copies operands with PyTorch ahead of
+    # its kernel (the CuTe operand staging) says so on the kernel object it
+    # launches, ``_helion_<name>`` in its globals; a search's wrapper carries
+    # the count itself. Such a call launches several kernels.
+    kernel = SimpleNamespace(_helion_cute_host_staging_copies=2)
+    module_globals = {"_helion_staged_host": kernel, "__builtins__": __builtins__}
+    exec("def staged_host(a):\n    return a\n", module_globals)
+    staged = module_globals["staged_host"]
+    assert benchmarking.host_staging_copies(staged) == 2
+    assert benchmarking.host_staging_copies(functools.partial(staged, 1)) == 2
+    assert benchmarking._launches_several_kernels(functools.partial(staged, 1))
+
+    def wrapper() -> None:
+        pass
+
+    assert benchmarking.host_staging_copies(wrapper) == 0
+    wrapper._helion_cute_host_staging_copies = 1  # pyrefly: ignore [missing-attribute]
+    assert benchmarking.host_staging_copies(wrapper) == 1
+    assert benchmarking._launches_several_kernels(wrapper)
+    # no count, a count of zero and a callable without globals: no copies
+    assert benchmarking.host_staging_copies(_one_launch_host) == 0
+    kernel._helion_cute_host_staging_copies = 0
+    assert benchmarking.host_staging_copies(staged) == 0
+    assert not benchmarking._launches_several_kernels(staged)
+    assert benchmarking.host_staging_copies(len) == 0
+
+
 def test_multi_launch_calls_are_timed_as_graph_replays(monkeypatch) -> None:
     # A generated host function that launches two kernels on every call (the
     # split-K workspace schedule's producer and reducer) is timed as a CUDA

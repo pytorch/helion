@@ -47,6 +47,9 @@ from ...ragged_k_gemm_config import RAGGED_K_SM100_MODE_KEY
 from ...ragged_k_gemm_config import ragged_k_facts_of
 from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ...split_k_cluster_config import FINALIZER_KEY
+from ...tcgen05_config.seeds import even_round_seed_configs
+from ...tcgen05_config.seeds import ring_shift_seed_configs
+from ...tcgen05_config.seeds import streamed_operand_seed_configs
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
@@ -592,8 +595,11 @@ def postprocess_seed_configs(
 
     Each step derives carriers and seeds from the preceding choices. Once
     every seed is sized, lower the search floors for staged stores, drop
-    unsupported schedules, and move eligible companion worklists up in
-    the initial population while keeping the first seed in place.
+    unsupported schedules, run the tcgen05 twin passes over the whole list
+    (``streamed_operand_seed_configs``, ``ring_shift_seed_configs``,
+    ``even_round_seed_configs``: they size no seed), and move eligible
+    companion worklists up in the initial population while keeping the first
+    seed in place.
     """
     from ...blocked_scan import add_blocked_scan_seeds
     from ..indexed_row_epilogue import pointwise_epilogue_carrier
@@ -1114,6 +1120,31 @@ def postprocess_seed_configs(
             for seed in configs
             if seed.config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off"
         ]
+    # Last, over every seed that is left: the L2 policy of an operand a
+    # tcgen05 seed's launch reads as a stream. The promoted default was taken
+    # before this hook and keeps its plain loads; it stays a seed beside its
+    # twin. (A twin keeps its seed's grouped and ragged-K modes, so the two
+    # filters above would keep or drop it with its seed.)
+    state = env.config_spec._cute_tcgen05_config
+    default = env.config_spec.compiler_default_config
+    configs = streamed_operand_seed_configs(state, configs, default=default)
+    # A lead seed is named by value (``ConfigSpec.autotuner_lead_seeds``):
+    # one the pass replaced leads as its twin, which took its place.
+    leads = env.config_spec.autotuner_lead_seeds
+    leads[:] = dict.fromkeys(
+        streamed_operand_seed_configs(state, [lead], default=default)[0]
+        for lead in leads
+    )
+    # And behind each seed its twin with a ring per operand, where that puts
+    # the larger operand's whole tile in flight.
+    configs = ring_shift_seed_configs(state, configs)
+    # Last, the even grid on every seed whose static-persistent launch walks
+    # its tiles in several rounds; the promoted default keeps its grid. (A
+    # lead seed the pass replaced leads as its twin, as above.)
+    configs = even_round_seed_configs(state, configs, default=default)
+    leads[:] = dict.fromkeys(
+        even_round_seed_configs(state, [lead], default=default)[0] for lead in leads
+    )
     # A collective matmul can fill the initial population with barrier
     # schedules. Some epilogues (a split of a reshaped tile, for example)
     # lower only in the joined worklist. Keep the first seed and put the

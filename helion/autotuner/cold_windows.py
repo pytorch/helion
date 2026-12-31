@@ -19,9 +19,10 @@ lets a difference of a percent show:
   function loads with an L2 evict-last hint stay in L2 through the flush and
   serve, or crowd, whatever runs next, so two functions are not interleaved
   sample by sample: a window starts with the release of those lines
-  (``benchmarking._release_l2_pins``), runs its function untimed for
-  ``warm_ms``, then takes its samples, each beside a replay of the flush-only
-  graph.
+  (``benchmarking._release_l2_pins``, on a buffer that the window's flushes
+  do not write: ``benchmarking._release_window_l2_pins`` says why), runs its
+  function untimed for ``warm_ms``, then takes its samples, each beside a
+  replay of the flush-only graph.
 - A *reading* is ``windows`` windows of each of two captures in mirrored
   order (a b b a a b b a), behind ``settle_ms`` of untimed replays. A
   power-capped GPU that idled while a function was built reads its first
@@ -57,6 +58,7 @@ import torch
 from .benchmarking import _BATCHED_REPLAY_MAX_CALLS
 from .benchmarking import _make_batched_cudagraph_replay
 from .benchmarking import _release_l2_pins
+from .benchmarking import _window_release_buffer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -197,9 +199,13 @@ class ColdWindows:
             # (launched once here: a capture cannot compile the release)
             _release_l2_pins(self._cache)
             torch.cuda.synchronize()
+            # (the buffer, not ``self``: windows that their own flush holds
+            # would keep the buffer, and a window's release buffer beside
+            # it, until a collection)
+            cache = self._cache
 
             def clear() -> None:
-                _release_l2_pins(self._cache)
+                _release_l2_pins(cache)
                 flush()
 
             self._clear: Callable[[], None] = clear
@@ -219,7 +225,9 @@ class ColdWindows:
 
     def window(self, replay: Callable[[], None]) -> Window:
         """One window of a capture's ``replay``."""
-        _release_l2_pins(self._cache)
+        # (a buffer beside the flush's: the lines of the one that the
+        # window's flushes write would stay in L2 through the window)
+        _release_l2_pins(_window_release_buffer(self._cache))
         period_ms = _replay_for(replay, self.warm_ms)
         # (a sample replays the capture and the flush-only graph: about one
         # and a half periods)

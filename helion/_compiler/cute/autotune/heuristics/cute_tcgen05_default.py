@@ -87,7 +87,10 @@ from ...tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
 from ...tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
 from ...tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ...tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
+from ...tcgen05_constants import TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION
 from ...tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_SPLIT_K_DEFAULT_MIN_K_TILES
+from ...tcgen05_constants import TCGEN05_SPLIT_K_DEFAULT_TILE
 from ...tcgen05_constants import TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
 from ...tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
@@ -190,18 +193,18 @@ _SHORT_K_EPI_WARP_GROUPS = 3
 _REGISTER_OPERAND_MAX_K_TILES = 16
 # The split-K default's tile edge, the AB stages it keeps at most and the
 # CTAs per SM it launches at most (see ``_split_k_default``).
-_SPLIT_K_TILE = 64
+_SPLIT_K_TILE = TCGEN05_SPLIT_K_DEFAULT_TILE
 _SPLIT_K_AB_STAGES = 4
 _SPLIT_K_MAX_CTAS_PER_SM = 3
 # The shortest K loop (in k-blocks) the split-K default splits; see
 # ``_split_k_default``.
-_SPLIT_K_MIN_K_TILES = 32
+_SPLIT_K_MIN_K_TILES = TCGEN05_SPLIT_K_DEFAULT_MIN_K_TILES
 # The fraction of the SMs from which the small-grid default runs the one-CTA
 # persistent tile over the split-K tile, the lower fraction from which it runs
 # a small N's zero-filled tile on the narrowest one-CTA tile (which no tile
 # outgrows), and the N tile from which that tile stores through SMEM and TMA
 # (``_small_grid_one_cta_default``).
-_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION = 0.5
+_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION = TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION
 _SMALL_GRID_ONE_CTA_NARROWEST_MIN_SM_FRACTION = 0.4
 _SMALL_GRID_ONE_CTA_TMA_STORE_MIN_BN = 32
 # The L2 grouping of that tile where several of its N tiles share rows.
@@ -595,6 +598,29 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         if seed is None:
             return None
         return Config(**_promoted_values(seed))
+
+    @staticmethod
+    def _single_row_default(state: CuteTcgen05Config) -> Config | None:
+        """A GEMM of one row that the register-MMA family is offered
+        (``CuteTcgen05SearchPlan.single_row``): the family's seed with the
+        largest tile, the first of them (its deepest K chunk), where the
+        spec's own default is the tcgen05 family's zero-filled 64-row tile.
+        (Every seed of one row is one 16-row tile tall, so the largest tile
+        is the widest, with the fewest CTAs.)
+        bf16 1x4096x4096 on GB300 at autotune-off: the two-warp 16x32 tile
+        on its K ring 9.5 us, the zero-filled tile 17.2 (cuBLAS 11.2; a
+        cold full-effort search ends on the family at 8.9)."""
+        family = seeds._warp_mma_seed_configs(state)
+        view = facts._matmul_config_view(state, family[0].config) if family else None
+        if view is None:
+            return None
+        _block_sizes, m_index, n_index, _k_index = view
+
+        def tile_area(seed: Config) -> int:
+            block_sizes = cast("list[int]", seed.config["block_sizes"])
+            return block_sizes[m_index] * block_sizes[n_index]
+
+        return Config(**_promoted_values(max(family, key=tile_area)))
 
     @staticmethod
     def _cp_async_a_default(env: CompileEnvironment) -> Config | None:
@@ -1476,6 +1502,21 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             #     block_sizes=[16, 64, 16], pid_type="flat"
             swapped = seeds.autotune_seed_configs(state)
             return Config(**_promoted_values(swapped[0])) if swapped else None
+        if state.single_row_gemm:
+            single_row = cls._single_row_default(state)
+            if single_row is not None:
+                return single_row
+        if state.swap_ab_default_preferred:
+            # A short-M GEMM over K-contiguous weights that stays plain for
+            # the register-MMA family's seeds: the swapped one-CTA tile a
+            # bind-time swap would give it, as a config's ``tcgen05_swap_ab``
+            # (the first of ``seeds._dense_swap_ab_seed_configs``), where
+            # the plain default is the zero-filled 64-row tile. bf16
+            # 16x4096x4096 on GB300 at autotune-off: 10.4 us against 13.7
+            # (cuBLAS 11.9).
+            swapped = seeds._dense_swap_ab_seed_configs(state)
+            if swapped:
+                return Config(**_promoted_values(swapped[0]))
         if not spec.tcgen05.matmul_operands_tma_provable:
             if state.prologue_active and state.swap_ab and not state.kernel_has_atomics:
                 decode_pro = seeds.swapped_decode_prologue_seed_configs(state)

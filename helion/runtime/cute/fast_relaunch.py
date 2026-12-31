@@ -114,7 +114,7 @@ class ExchangeWorkspaces:
     A kernel whose CTAs meet in a global workspace (the ``cute_mma_dag`` fixup
     split, tcgen05 split-K) takes the workspace's address as a host scalar.
     A workspace belongs to one (stream, capture): launches on two streams can
-    run at the same time and must not share its arrival counters, and a
+    run at the same time and must not share its counters, and a
     captured graph owns the workspace whose address it embeds
     (``launcher._mma_dag_fixup_workspace``).  The relaunch therefore serves
     eager launches only: on a capturing stream it misses, and the marshalled
