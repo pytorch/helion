@@ -296,6 +296,9 @@ class CuteEnvState:
     turned_lane_loops: frozenset[tuple[int, int]] = frozenset()
     # Views whose live layout was not proved while emitting this kernel.
     physical_view_sites: frozenset[SourceLocation] = frozenset()
+    # Roots whose scans could only be ordered against some of the
+    # writes through other arguments. Keep their original accesses.
+    unplaced_scan_views: frozenset[int] = frozenset()
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -949,6 +952,12 @@ class CuteLaneState:
     # scans over them, by their result (``cute/packet_scans.py``).
     packet_scan_rows: dict[str, PacketScanRow] = dataclasses.field(default_factory=dict)
     packet_scans: dict[str, PacketScan] = dataclasses.field(default_factory=dict)
+    # For each leading store, the scanned axes its pass must cover
+    # and the root graph id for ScanViewsUnplaced. The pass also
+    # finishes any outer lanes around the store.
+    stores_before_scan: dict[ast.stmt, tuple[set[str], int]] = dataclasses.field(
+        default_factory=dict
+    )
     # The lane loops of persistent rows of packets that pad nothing
     # (``cute_vector_widths`` above 1, no row mask) and load along the row
     # under an ``extra_mask`` (the parts of a cat), by lane variable: the

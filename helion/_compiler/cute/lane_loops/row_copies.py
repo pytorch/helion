@@ -20,15 +20,21 @@ ahead of the split (``lift_row_copies``).  Behind a store of the loop it cannot,
 split may set it between its two passes: the first one stores the row, the second one
 ranks the copy.  A loop that still repeats a copy is refused when the passes are through
 (``check_row_copies``).
+
+If the store comes first through a different argument, even the first
+load needs the stores of all lanes to have run. ``separate_scan_stores``
+can give that store a loop of its own.
 """
 
 from __future__ import annotations
 
 import ast
 from typing import TYPE_CHECKING
+from typing import cast
 
 from .... import exc
 from ...ast_extension import iter_statements
+from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from ...ast_read_writes import ReadWrites
@@ -36,6 +42,7 @@ from ...compile_environment import CompileEnvironment
 from ...device_function import TensorArg
 from ...runtime_tensor_guards import storage_query
 from ...runtime_tensor_guards import tensors_have_proven_disjoint_storage
+from .._ast_pass_utils import HELION_ROW_COPY_ALIASES_ATTR
 from .._ast_pass_utils import HELION_ROW_COPY_ATTR
 from .._ast_pass_utils import _backward_slice
 from .._ast_pass_utils import _is_proven_relocatable_assignment
@@ -47,6 +54,9 @@ from .markers import HELION_REDUCTION_VLOOP_ATTR
 from .owner_guards import _bound_names
 from .placement import _prepare
 from .placement import unplaceable_nest_error
+from .statements import _address_base
+from .statements import _addressed_tensors
+from .statements import _plain_accesses
 from .statements import _tensor_accesses
 from .statements import _tensor_names
 
@@ -57,6 +67,127 @@ if TYPE_CHECKING:
     from typing_extensions import TypeGuard
 
     from ...device_function import DeviceFunction
+
+
+class ScanViewsUnplaced(exc.Base):
+    """Keep a root's original accesses if only some streams can be ordered.
+
+    Two views of the same elements can give identical suffixes even
+    when each reads back the output. Ordering only one changes their
+    difference. A store can also feed scans along different axes
+    of the same tile. Regenerate all of them with the same layout.
+    """
+
+    def __init__(self, root_id: int) -> None:
+        super().__init__(root_id)
+        self.root_id = root_id
+
+
+def separate_scan_stores(
+    fn: DeviceFunction,
+    renames: Mapping[str, str],
+    disjoint: Collection[frozenset[str]],
+) -> None:
+    """Finish a leading store through another argument before reading the row.
+
+    A barrier inside the lane loop still leaves later lanes unwritten. Give
+    an independent store its own pass with the loop's actual coordinates
+    and masks, including those of a vector inside the loop. Nothing from
+    either pass needs to be saved across the two.
+    """
+    from .nest_check import thread_axis_sizes
+
+    stores = fn.cute_state.lanes.stores_before_scan
+    sync = any(size != 1 for size in thread_axis_sizes(fn).values())
+    disjoint = with_copies_apart(fn.body, renames, disjoint)
+
+    def independent(node: ast.stmt, written: frozenset[str]) -> bool:
+        # A packet load can already stand in front of a vector. Cross
+        # or repeat only reads through known, disjoint arguments.
+        return (
+            _is_proven_relocatable_assignment(node, allow_load=True)
+            and all(
+                _addressed_tensors(_address_base(address))
+                for _, address in _plain_accesses(node)
+            )
+            and not tensor_roots_may_alias(
+                written, frozenset(_tensor_names(node)), disjoint
+            )
+        )
+
+    def sweep(loop: ast.For, store: ast.stmt) -> tuple[ast.For, ast.For] | None:
+        """The pass that issues the store and the loop it leaves."""
+        for i, stmt in enumerate(loop.body):
+            if stmt is store:
+                part, owner = stmt, loop
+            elif _runs_lanes(stmt) and store in iter_statements(stmt.body):
+                inner = sweep(stmt, store)
+                if inner is None:
+                    return None
+                part, owner = inner
+            else:
+                continue
+            prefix = loop.body[:i]
+            reads, written = _tensor_accesses(store)
+            if (
+                reads
+                or not written
+                or not all(independent(node, frozenset(written)) for node in prefix)
+            ):
+                return None
+            needed = set(ReadWrites.from_ast(part).reads)
+            taken, _ = _backward_slice([*prefix], needed, renames)
+            before = deep_clone(loop)
+            before.body = [*(before.body[j] for j in taken), part]
+            # A value carried across iterations would be stale in the first pass.
+            if exposed_reads([before], renames=renames) & _canonical(
+                _bound_names(loop), renames
+            ):
+                return None
+            return before, owner
+        return None
+
+    class Split(ast.NodeTransformer):
+        def visit_For(self, node: ast.For) -> ast.For | list[ast.stmt]:
+            if not _runs_lanes(node):
+                self.generic_visit(node)
+                return node
+            # Start at the outermost lane around the store. Even a scan
+            # along columns alone can read the next row through a view.
+            # The emitted nest omits dead lanes from shape-only loads.
+            passes: list[ast.stmt] = []
+            for store in list(iter_statements(node.body)):
+                if store not in stores:
+                    continue
+                required, root_id = stores.pop(store)
+                pair = sweep(node, store)
+                if pair is None:
+                    raise ScanViewsUnplaced(root_id)
+                before, owner = pair
+                covered = {
+                    loop.target.id
+                    for loop in iter_statements([before])
+                    if _runs_lanes(loop) and isinstance(loop.target, ast.Name)
+                }
+                if not required <= covered:
+                    raise ScanViewsUnplaced(root_id)
+                owner.body.remove(store)
+                passes.append(before)
+                if sync:
+                    passes.append(statement_from_string("cute.arch.sync_threads()"))
+            self.generic_visit(node)
+            if not passes:
+                return node
+            passes.append(node)
+            if sync:
+                # No thread may write the next tile before all have read this one.
+                passes.append(statement_from_string("cute.arch.sync_threads()"))
+            return passes
+
+    Split().visit(ast.Module(body=cast("list[ast.stmt]", fn.body), type_ignores=[]))
+    if stores:
+        # A pass replaced or cloned one of the recorded statements.
+        raise ScanViewsUnplaced(next(iter(stores.values()))[1])
 
 
 def _is_row_copy(node: ast.AST) -> bool:
@@ -258,6 +389,8 @@ def check_row_copies(body: list[ast.AST], renames: Mapping[str, str]) -> None:
             )
             stored = row & _canonical(written, renames)
             if stored and not _reads_the_lane(copy, loop, renames):
+                if aliases := getattr(copy, HELION_ROW_COPY_ALIASES_ATTR, None):
+                    raise ScanViewsUnplaced(aliases[0])
                 raise unplaceable_nest_error(
                     f"a lane-invariant load of {', '.join(sorted(stored))} would "
                     "repeat after a per-lane store to it once per "

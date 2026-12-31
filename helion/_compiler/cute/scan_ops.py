@@ -85,11 +85,13 @@ from ...language._tracing_ops import _if
 from ...language.matmul_ops import MATMUL_FACT_ID_META
 from ...language.memory_ops import store
 from ...language.scan_ops import _associative_scan
+from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import ReadWrites
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _to_sympy
 from ..inductor_lowering import ReductionLowering
+from ._ast_pass_utils import HELION_ROW_COPY_ALIASES_ATTR
 from ._ast_pass_utils import HELION_ROW_COPY_ATTR
 from .cute_reshape import _resolve_dim_block_id
 from .dtypes import CUTLASS_DTYPE_NAME
@@ -99,6 +101,8 @@ from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_buffer_read
 from .dtypes import cute_unsigned_read
 from .lane_loops.row_copies import LanesTurned
+from .lane_loops.row_copies import ScanViewsUnplaced
+from .lane_loops.statements import _is_movable
 from .packet_scans import emit_packet_scan
 from .register_tile_admission import RegisterTileUnsupported
 from .state import cute_codegen_state
@@ -690,6 +694,72 @@ def _lie_apart(evaluator: _Evaluator, load: Node, store: Node) -> bool:
     return shift != 0 or any(map(misses, first, second, moves))
 
 
+def _storage(access: Node) -> object:
+    tensor = access.args[0]
+    value = tensor.meta.get("val") if isinstance(tensor, torch.fx.Node) else None
+    return value.untyped_storage() if isinstance(value, torch.Tensor) else access
+
+
+def _scan_through_views(
+    state: CodegenState, load: Node, axis: CuteSerialAxis, writes: set[Node]
+) -> set[Node]:
+    """Order a serial scan with stores through other arguments of the same loop.
+
+    A later store has to wait for the copy. A store ahead of the load
+    instead needs a complete pass over the lanes before even the first
+    element is read, including uses of the load outside the scan.
+    """
+    from .lane_loops.nest_check import waits_for_threads
+    from .lane_loops.split import _is_isolated_plain_store
+
+    cg = state.codegen
+    root = cg.current_root_graph_info
+    assert root is not None
+    unplaced = cute_env_state(CompileEnvironment.current()).unplaced_scan_views
+    if root.graph_id in unplaced:
+        return set()
+    owned = _cute_scan_lanes(state, axis.block_id)
+    if owned is None:
+        return set()
+    lanes, owner = owned
+    if lanes.lane_var is None or lanes.extent != axis.extent:
+        return set()
+    _, ahead, behind = _around_in_the_lanes(state, load, axis.block_id)
+    writes = writes & (ahead | behind)
+    if not any(_storage(w) is not _storage(load) for w in writes):
+        return set()
+    if (
+        cg.divergent_control_flow_depth
+        or waits_for_threads()
+        or _cute_scan_lane_hosts_reduction(state, enclosing=True)
+        or any(
+            w.target is not store
+            or not isinstance(cast("Node", w.args[0]).meta.get("val"), torch.Tensor)
+            for w in writes
+        )
+    ):
+        raise ScanViewsUnplaced(root.graph_id)
+    if writes <= behind and writes.isdisjoint(ahead):
+        # A copy that needs a lane of another axis may have no place
+        # outside this one.
+        if len(owner.lane_loops) == 1:
+            return writes
+    if len(writes) == 1 and writes <= ahead and writes.isdisjoint(behind):
+        (write,) = writes
+        entries = cg.statements_owned_by_node(write)
+        if (
+            len(entries) == 1
+            and entries[0][0] is cg.statements_stack[-1]
+            and isinstance(stmt := entries[0][1], ast.stmt)
+            and _is_isolated_plain_store(stmt)
+        ):
+            pending = state.device_function.cute_state.lanes.stores_before_scan
+            required, _ = pending.setdefault(stmt, (set(), root.graph_id))
+            required.add(lanes.lane_var)
+            return set()
+    raise ScanViewsUnplaced(root.graph_id)
+
+
 def _stores_before_reread(
     state: CodegenState,
     load: Node,
@@ -704,46 +774,52 @@ def _stores_before_reread(
     thread has along the axis, which run one after the other: the store of one lane comes
     ahead of the re-read of the next (``_lanes_find_the_loaded_row`` has the exceptions).
 
-    A call may pass the memory of ``x`` for another argument ``y``.  To the passes over
-    lanes and threads these are two memories: nothing would order a copy of ``x[row, :]``
-    and a ``y[row, :] = 0``.  So a store to ``y`` asks for no copy, and a row that needs
-    one is refused beside it.  Memory that is stored through a stack tensor is none that
-    the kernel loads (``hl.store``)."""
+    A call may pass the memory of ``x`` for another argument ``y``. Their
+    fake storages say nothing about their relative offsets. A serial scan
+    can order these accesses in one lane nest (``_scan_through_views``).
+    A copy already needed for another write is still refused beside them.
+    Memory that is stored through a stack tensor is none that the kernel
+    loads (``hl.store``)."""
     reader, root = state.fx_node, state.codegen.current_root_graph_info
     assert reader is not None and root is not None
     env = CompileEnvironment.current()
     proof = None if calls_are_checked(env) else _no_call_is_asked
     run = _run_by(state, root.graph.nodes)
-    stores = {
+    writes = {
         node
         for node in run
         if _may_write_loaded_tensor(node, load, proof)
         and isinstance(node.args[0], torch.fx.Node)
     }
-    if not stores:
-        return stores
-
-    def storage(access: Node) -> object:
-        tensor = access.args[0]
-        value = tensor.meta.get("val") if isinstance(tensor, torch.fx.Node) else None
-        return value.untyped_storage() if isinstance(value, torch.Tensor) else access
+    if not writes:
+        return set()
 
     evaluator = state.device_function._config_evaluator()
-    others = {store for store in stores if storage(store) is not storage(load)}
+    others = {store for store in writes if _storage(store) is not _storage(load)}
     stores = {
-        store for store in stores - others if not _lie_apart(evaluator, load, store)
+        store for store in writes - others if not _lie_apart(evaluator, load, store)
     }
+
+    def check_views() -> set[Node]:
+        # A lane can find its element despite a store at its own
+        # subscript and still lose it to a store through a shifted view.
+        # Placement orders the copy by tensor name, even against a
+        # write to other columns that _lie_apart proved harmless here.
+        if others and onward is not None and calls_are_checked(env):
+            return _scan_through_views(state, load, axis, writes)
+        return set()
+
     if not stores:
-        return stores
+        return check_views()
     nodes = list(reader.graph.nodes)
     here = nodes.index(reader)
     between = _run_by(state, nodes[nodes.index(load) + 1 : here])
     if stores.isdisjoint(between):
         block_id = env.canonical_block_id(axis.block_id)
         if block_id not in _cute_lane_blocks(state.codegen):
-            return set()
+            return check_views()
         if _lanes_find_the_loaded_row(state, load, axis, k, onward, stores):
-            return set()
+            return check_views()
     if others:
         # A scan behind this one may turn the lanes, and then it needs no copy.
         cute_codegen_state(state.codegen).unordered_row_copies.append(
@@ -1037,6 +1113,37 @@ def _ahead_of_branches(
     return lists[level], at
 
 
+def _can_lift_scan_copy(
+    state: CodegenState, axis: CuteSerialAxis, body: list[ast.AST], at: int
+) -> bool:
+    """Can the copy precede this lane loop without crossing another effect?
+
+    Computing the index or mask in a branch can keep the copy in the
+    branch. A fence before the load also pins it inside the loop. Keep
+    the existing walk in those cases, where adding a copy would make
+    the lane placement refuse even two disjoint slices of one buffer.
+    """
+    from ..tile_strategy import DeviceLoopState
+
+    cg = state.codegen
+    owner = cg.active_device_loops[axis.block_id][-1]
+    if isinstance(owner, DeviceLoopState):
+        if body is not owner.inner_statements:
+            return False
+    else:
+        grid = cg.current_grid_state
+        assert grid is not None
+        if not any(
+            parent is grid.hoist_parent_statements and child is body
+            for parent, child in itertools.pairwise(cg.statements_stack)
+        ):
+            return False
+    # Use placement's rule for effects. A previous scan or another
+    # stream's copy can precede this one. The store check already
+    # established that no earlier write reaches this load.
+    return all(map(_is_movable, body[:at]))
+
+
 def cute_reread(
     state: CodegenState,
     load: CuteSortableLoad,
@@ -1106,23 +1213,57 @@ def cute_reread(
         # sort gives values and indices, in which the slice's dim counts twice, and a
         # scan takes no such loop at all (``ReductionRoller.should_go_in_inner_graph``).
         raise RegisterTileUnsupported("a row that the loop stores to is copied")
-    row = state.device_function.new_var("reread_row", dce=False)
-    step = state.device_function.new_var("reread_i")
     # Behind what stood ahead of the load and still does: a packet of a later load takes
     # the definitions that it needs out of a loop's body.
     ahead = set(map(id, load.ahead))
     at = max(
         (i for i, node in enumerate(load.statements, 1) if id(node) in ahead), default=0
     )
-    names = set(ReadWrites.from_ast(ast.parse(in_memory(step))).reads)
+    names = set(ReadWrites.from_ast(ast.parse(in_memory("0"))).reads)
     body, at = _ahead_of_branches(state, load, stores, at, names)
+    aliases = {w for w in stores if _storage(w) is not _storage(load.node)}
+    row = state.device_function.new_var("reread_row", dce=False)
+    step = state.device_function.new_var("reread_i")
     value = in_memory(step, guarded=body is load.statements)
     copy = statement_from_string(
         f"for {step} in range(cutlass.Int32(0), cutlass.Int32({axis.extent}), cutlass.Int32(1)):\n"
         f"    {row}[{step}] = {value}"
     )
     setattr(copy, HELION_ROW_COPY_ATTR, True)
+    if aliases:
+        # Calls to tensor_arg register arguments in graph order, even
+        # though the barrier pass needs only the set of names.
+        root = state.codegen.current_root_graph_info
+        assert root is not None
+        if not _can_lift_scan_copy(state, axis, body, at):
+            raise ScanViewsUnplaced(root.graph_id)
+        written = {
+            state.device_function.tensor_arg(cast("Node", w.args[0]).meta["val"]).name
+            for w in _run_by(state, root.graph.nodes)
+            if w in aliases
+        }
+        setattr(copy, HELION_ROW_COPY_ALIASES_ATTR, (root.graph_id, written))
     body.insert(at, copy)
+    if onward is not None and any(
+        not _same_elements(load.node, write) for write in stores
+    ):
+        # A scalar read left in the lane loop can itself cross the
+        # shifted store, even if only the scan ever used the read.
+        for statements, stmt in state.codegen.statements_owned_by_node(load.node):
+            if isinstance(stmt, ast.Assign) and stmt.value is load.expr:
+                if set(load.node.users) == {state.fx_node} and stmt in statements:
+                    statements.remove(stmt)
+                elif aliases:
+                    element = expr_from_string(f"{row}[{axis.position}]")
+                    assert isinstance(element, ast.expr)
+                    # A sibling loop can widen the launch. Surplus threads
+                    # have no such position in the copy. Keep the original
+                    # mask and its typed zero from _cute_masked_value_expr.
+                    if load.mask_expr is not None:
+                        assert isinstance(stmt.value, ast.IfExp)
+                        stmt.value.body = element
+                    else:
+                        stmt.value = element
     declaration = statement_from_string(
         f"{row} = cute.make_rmem_tensor({axis.extent}, {dtype})"
     )
@@ -1165,7 +1306,6 @@ def _cute_inline_combine_graph(
     of the kernel are, so they compute in PyTorch's dtypes, with their keywords,
     and keep a NaN where it does.
     """
-    from ..ast_extension import expr_from_string
     from ..device_ir import HelperFunctionGraphInfo
     from ..inductor_lowering import GraphInterpreter
 
@@ -1292,9 +1432,12 @@ def _cute_codegen_serial_scan(
         ``idxs.float()``.  Each load is guarded so an out-of-range position
         (partial final tile) reads 0 instead of faulting."""
         lines: list[str] = []
+        rows: dict[Node, Callable[[str], str]] = {}
         for variable, (load, conversions) in zip(variables, loads, strict=True):
             source = load.dtype
-            text = cute_reread(state, load, axis, onward=reverse)(position)
+            if load.node not in rows:
+                rows[load.node] = cute_reread(state, load, axis, onward=reverse)
+            text = rows[load.node](position)
             names = [new_var("scan_converted") for _ in conversions[1:]]
             for name, dtype in zip(
                 [*names, variable], conversions or [source], strict=True
@@ -1328,8 +1471,6 @@ def _cute_serial_fold(
     ``read`` gives the statements, indented for the loop, that assign the
     elements at a position to the variables it is given.  Returns the
     accumulators."""
-    from ..ast_extension import expr_from_string
-    from ..ast_extension import statement_from_string
     from ..compile_environment import CompileEnvironment
 
     env = CompileEnvironment.current()
@@ -1901,7 +2042,9 @@ def _cute_lane_blocks(cg: GenerateAST) -> set[int]:
     }
 
 
-def _cute_scan_lane_hosts_reduction(state: CodegenState) -> bool:
+def _cute_scan_lane_hosts_reduction(
+    state: CodegenState, *, enclosing: bool = False
+) -> bool:
     """Whether a lane loop enclosing the scan will also host a lane reduction.
 
     A reduction over a lane-looped block leaves a ``_helion_lane_reduce``
@@ -1913,7 +2056,9 @@ def _cute_scan_lane_hosts_reduction(state: CodegenState) -> bool:
     reductions of the current graph are known before codegen reaches them
     through their :class:`ReductionLowering` (and the matmul facts of scalar
     contractions), so the scan can decline up front and keep the serial
-    fallback, which carries nothing across lanes.
+    fallback, which carries nothing across lanes. When placing a copy
+    against a store through another argument, check enclosing graphs.
+    A reduction outside the scan's graph can split an enclosing loop.
     """
     from ..compile_environment import CompileEnvironment
 
@@ -1930,7 +2075,12 @@ def _cute_scan_lane_hosts_reduction(state: CodegenState) -> bool:
 
     fx_node = state.fx_node
     assert fx_node is not None
-    for node in fx_node.graph.nodes:
+    graphs = [fx_node.graph]
+    if enclosing:
+        callers = _callers(state)
+        while (caller := callers.get(graphs[-1])) is not None:
+            graphs.append(caller.graph)
+    for node in itertools.chain.from_iterable(graph.nodes for graph in graphs):
         lowering = node.meta.get("lowering")
         if isinstance(lowering, ReductionLowering) and reduces_lane_block(
             lowering.block_index
@@ -2730,7 +2880,6 @@ def _cute_try_parallel_scan(
     """
     from torch.fx.node import Node
 
-    from ..ast_extension import expr_from_string
     from .iota_utils import cute_padded_range_length
 
     if not input_nodes or not all(isinstance(node, Node) for node in input_nodes):
