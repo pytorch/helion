@@ -9002,6 +9002,13 @@ def cute_flat_fields(
             unroll_seeded = any(
                 cast("int", seed.config.get("cute_lane_unroll", 1)) > 1
                 and not (integers and seed.config.get("cute_vloop_sink"))
+                # A seed of ``cute_loads_first_seeds`` opens nothing, and neither
+                # does a copy of one with a further setting
+                # (``add_signed_bitfield_seeds``).
+                and not any(
+                    first.config.items() <= seed.config.items()
+                    for first in config_spec.cute_loads_first_seeds
+                )
                 for seed in config_spec.compiler_seed_configs
             )
             # A reduction over a strided full slice opens both knobs at every

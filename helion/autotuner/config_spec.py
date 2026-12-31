@@ -1324,6 +1324,12 @@ class CompilerSeeds:
     cute_tile_packet_seeds: list[helion.Config] = dataclasses.field(
         default_factory=list
     )
+    # The compiler seeds in which CuTe's ``cute_transposed_store_seeds`` heuristic
+    # issues all loads of a thread first (``cute_lane_unroll``). A kernel has them only
+    # at extents where a packet fits, so this setting of theirs opens no knob either.
+    cute_loads_first_seeds: list[helion.Config] = dataclasses.field(
+        default_factory=list
+    )
 
 
 class _CompilerSeedField(Generic[_SeedFieldT]):
@@ -1368,6 +1374,9 @@ class ConfigSpec:
     autotuner_lead_seeds: _CompilerSeedField[list[helion.Config]] = _CompilerSeedField()
     cute_gathered_mma_seeded: _CompilerSeedField[bool] = _CompilerSeedField()
     cute_tile_packet_seeds: _CompilerSeedField[list[helion.Config]] = (
+        _CompilerSeedField()
+    )
+    cute_loads_first_seeds: _CompilerSeedField[list[helion.Config]] = (
         _CompilerSeedField()
     )
 

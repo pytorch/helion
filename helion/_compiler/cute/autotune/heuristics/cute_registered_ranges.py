@@ -75,6 +75,7 @@ def keep_registered_ranges(spec: ConfigSpec, configs: Sequence[Config]) -> list[
 
     seeds = spec.seeds
     seeds.autotuner_lead_seeds = [kept(seed) for seed in seeds.autotuner_lead_seeds]
+    seeds.cute_loads_first_seeds = [kept(seed) for seed in seeds.cute_loads_first_seeds]
     if seeds.compiler_default_config is not None:
         seeds.compiler_default_config = kept(seeds.compiler_default_config)
     return [kept(config) for config in configs]

@@ -8,6 +8,7 @@ import ast
 import math
 from typing import TYPE_CHECKING
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -1228,17 +1229,18 @@ def _seeds(bound: BoundKernel, packet: int) -> list[dict[str, object]]:
 
 def _load_packet_seeds(bound: BoundKernel) -> list[dict[str, object]]:
     """The seeds with the packets on the load's tile: the only ones that
-    name a loop order and lane layouts without a lane unroll (the
-    store-packet seeds), a store policy (the batched ones) or a CTAs-per-SM
-    minimum (the wide-row seeds of the pointwise heuristic).  The pointwise
-    heuristic's row tiles name a loop order and no lane layouts."""
+    name a loop order and strided lanes on that tile alone (the store-packet
+    seeds stride both) without a store policy (the batched ones) or a
+    CTAs-per-SM minimum (the wide-row seeds of the pointwise heuristic),
+    and no tile through shared memory (``_is_tile_through_smem``).
+    The pointwise heuristic's row tiles name a loop order and no lane
+    layouts."""
     return [
         dict(seed.config)
         for seed in bound.config_spec.compiler_seed_configs
         if "loop_orders" in seed.config
-        and "cute_lane_layouts" in seed.config
-        and not {"cute_lane_unroll", "cute_store_policy", "cute_min_blocks_per_mp"}
-        & set(seed.config)
+        and sorted(seed.config.get("cute_lane_layouts", ())) == ["blocked", "strided"]
+        and not {"cute_store_policy", "cute_min_blocks_per_mp"} & set(seed.config)
         and not _is_tile_through_smem(seed)
     ]
 
@@ -5814,6 +5816,269 @@ def test_new_seeds_stand_behind_the_fallback_seed() -> None:
         assert spec.autotuner_heuristics == [fallback]
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_of_two(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_n, tile_y, tile_x in hl.tile(out.shape):
+        total = a[tile_n, tile_y, tile_x].to(torch.float32)
+        total = total + b[tile_n, tile_y, tile_x].to(torch.float32)
+        out[tile_n, tile_y, tile_x] = total.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_of_three(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_n, tile_y, tile_x in hl.tile(out.shape):
+        total = a[tile_n, tile_y, tile_x].to(torch.float32)
+        total = total + b[tile_n, tile_y, tile_x].to(torch.float32)
+        total = total + c[tile_n, tile_y, tile_x].to(torch.float32)
+        out[tile_n, tile_y, tile_x] = total
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _rows_and_a_bias(x: torch.Tensor, bias: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_n, tile_y, tile_x in hl.tile(out.shape):
+        out[tile_n, tile_y, tile_x] = x[tile_n, tile_y, tile_x] + bias[tile_y, None]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_and_gathered_rows(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for tile_n, tile_y, tile_x in hl.tile(out.shape):
+        total = a[tile_n, tile_y, tile_x] + b[tile_n, tile_y, tile_x]
+        out[tile_n, tile_y, tile_x] = total + c[tile_n, ids[tile_y], tile_x]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_over_batches(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """``_sum_of_two`` with 4 elements or more of the first axis in a tile"""
+    sizes = [hl.register_block_size(4, 64), None, None]
+    for tile_n, tile_y, tile_x in hl.tile(out.shape, block_size=sizes):
+        total = a[tile_n, tile_y, tile_x].to(torch.float32)
+        out[tile_n, tile_y, tile_x] = total + b[tile_n, tile_y, tile_x]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_over_two_batches(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    sizes = [hl.register_block_size(2, 64), hl.register_block_size(2, 64), None, None]
+    for tile_m, tile_n, tile_y, tile_x in hl.tile(out.shape, block_size=sizes):
+        total = a[tile_m, tile_n, tile_y, tile_x].to(torch.float32)
+        out[tile_m, tile_n, tile_y, tile_x] = total + b[tile_m, tile_n, tile_y, tile_x]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_and_high_bits(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, high: torch.Tensor
+) -> None:
+    for tile_n, tile_y, tile_x in hl.tile(out.shape):
+        bits = b[tile_n, tile_y, tile_x]
+        out[tile_n, tile_y, tile_x] = a[tile_n, tile_y, tile_x] + bits.float()
+        high[tile_n, tile_y, tile_x] = (bits >> 4).to(torch.bfloat16)
+
+
+def _packets_of_the_load(bound: BoundKernel) -> list[dict[str, object]]:
+    """The seeds whose threads take packets of another tile than the stores', and pass
+    nothing through shared memory."""
+    return [
+        dict(seed.config)
+        for seed in bound.config_spec.compiler_seed_configs
+        if max(seed.config["cute_vector_widths"][:-1]) > 1
+        and seed.config["cute_vector_widths"][-1] == 1
+        and not seed.config.get("cute_staged_load")
+        and not seed.config.get("cute_staged_store")
+    ]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_a_thread_with_a_packet_loads_the_other_tensors_first(
+    dtype: torch.dtype,
+) -> None:
+    """Rows of 75 values take no packets, so a thread that has one of ``a`` along the
+    columns loads ``b`` one value at a time."""
+    a = _transposed(64, 128, 75, dtype)
+    b, out = torch.empty(64, 128, 75, dtype=dtype), torch.empty(64, 128, 75)
+    with cpu_render_target():
+        bound = cpu_bind(_sum_of_two, (a, b, out))
+        seeds = _packets_of_the_load(bound)
+        assert seeds
+        assert {seed["cute_lane_unroll"] for seed in seeds} == {2}
+        for unroll in (1, 2):
+            config = helion.Config(**{**seeds[0], "cute_lane_unroll": unroll})
+            code = bound.to_code(bound.config_spec.normalized_config(config))
+            # The lane that stores a value loads it, or takes it from a list.
+            lane = code[code.rindex("for vec_lane_1 in") : code.rindex(").store(")]
+            assert ("b.iterator" in lane) is (unroll == 1)
+            assert ("= _lane_unroll_loads_" in lane) is (unroll == 2)
+
+
+def test_a_thread_with_four_packets_loads_the_other_tensors_first() -> None:
+    # Two of its packets of 8 values at a time, and 16 values of the other tensor
+    x, out_t = torch.empty(1001, 256), _padded_rows(256, 1001, torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(_sum_of_both_layouts, (x, torch.empty(256, 1001), out_t))
+        (seed,) = _load_packet_seeds(bound)
+        assert seed["cute_lane_unroll"] == 2
+        config = bound.config_spec.normalized_config(helion.Config(**seed))
+        assert "_lane_unroll_loads_" in bound.to_code(config)
+        # Nothing beside the packets
+        (seed,) = _load_packet_seeds(cpu_bind(_sum_both_ways, (x, x, out_t)))
+        assert "cute_lane_unroll" not in seed
+
+
+def test_a_thread_holds_no_more_values_than_its_registers_take() -> None:
+    # Packets of 16 and of 8 values, with as many of ``b`` beside each
+    a = _transposed(64, 128, 75, torch.bfloat16)
+    b, out = torch.empty(64, 128, 75, dtype=torch.bfloat16), torch.empty(64, 128, 75)
+    limit = patch.object(CuteTransposedStoreSeedsHeuristic, "MAX_LOADS_FIRST", 15)
+    with cpu_render_target(), limit:
+        seeds = _packets_of_the_load(cpu_bind(_sum_of_two, (a, b, out)))
+    first = {
+        (max(seed["cute_vector_widths"]), "cute_lane_unroll" in seed) for seed in seeds
+    }
+    assert first == {(16, False), (8, True)}
+
+
+def test_a_tensor_that_may_take_no_packets_counts_as_single_values() -> None:
+    # Packets of 16 bf16 values. ``b`` starts one element into its storage, and a packet
+    # of 16 fp32 values is too wide, so a thread loads 16 values of either and 16 of ``c``.
+    a, c = _transposed(64, 128, 75, torch.bfloat16), torch.empty(64, 128, 75)
+    storage = torch.empty(64 * 75 * 128 + 1, dtype=torch.bfloat16)
+    limit = patch.object(CuteTransposedStoreSeedsHeuristic, "MAX_LOADS_FIRST", 31)
+    with cpu_render_target():
+        for b in (
+            storage[1:].view(64, 75, 128).transpose(1, 2),
+            _transposed(64, 128, 75, torch.float32),
+        ):
+            args = (a, b, c, torch.empty(64, 128, 75))
+            bound = cpu_bind(_sum_of_three, args)
+            seeds = _packets_of_the_load(bound)
+            (seed, *_) = (s for s in seeds if max(s["cute_vector_widths"]) == 16)
+            assert seed["cute_lane_unroll"] == 2
+            config = bound.config_spec.normalized_config(helion.Config(**seed))
+            code = bound.to_code(config)
+            assert "cute.arch.load(a.iterator" in code
+            assert "cute.arch.load(b.iterator" not in code
+            with limit:
+                seeds = _packets_of_the_load(cpu_bind(_sum_of_three, args))
+            assert not any(
+                "cute_lane_unroll" in seed
+                for seed in seeds
+                if max(seed["cute_vector_widths"]) == 16
+            )
+
+
+def test_a_load_at_a_loaded_index_counts() -> None:
+    # Beside a packet of 16 a thread loads 16 values each of ``b``, ``ids`` and ``c``.
+    a = _transposed(64, 128, 75, torch.bfloat16)
+    b, c = (torch.empty(64, 128, 75, dtype=torch.bfloat16) for _ in range(2))
+    args = (a, b, c, torch.empty(128, dtype=torch.int64), torch.empty_like(b))
+    for most, first in ((48, True), (47, False)):
+        limit = patch.object(CuteTransposedStoreSeedsHeuristic, "MAX_LOADS_FIRST", most)
+        with cpu_render_target(), limit:
+            seeds = _packets_of_the_load(cpu_bind(_sum_and_gathered_rows, args))
+        found = {
+            "cute_lane_unroll" in seed
+            for seed in seeds
+            if max(seed["cute_vector_widths"]) == 16
+        }
+        assert found == {first}
+
+
+def test_a_thread_with_several_elements_of_another_tile_keeps_its_seed() -> None:
+    # Beside 64 threads along the rows, 2 are left for the 4 rows of the batch. And a
+    # launch has no fourth axis for the threads of a fourth tile.
+    a = _transposed(64, 128, 75, torch.bfloat16)
+    b, out = torch.empty(64, 128, 75, dtype=torch.bfloat16), torch.empty(64, 128, 75)
+    wide = _transposed(8 * 64, 128, 75, torch.bfloat16).view(8, 64, 128, 75)
+    wide_b = torch.empty(8, 64, 128, 75, dtype=torch.bfloat16)
+    with cpu_render_target():
+        for kernel, args, axes in (
+            (_sum_over_batches, (a, b, out), 3),
+            (_sum_over_two_batches, (wide, wide_b, torch.empty(8, 64, 128, 75)), 4),
+        ):
+            seeds = _packets_of_the_load(cpu_bind(kernel, args))
+            first = [seed for seed in seeds if "cute_lane_unroll" in seed]
+            assert first and len(first) < len(seeds)
+            threaded = [sum(t > 1 for t in seed["num_threads"]) for seed in seeds]
+            assert max(threaded) == axes
+            for seed in seeds:
+                sizes, threads = seed["block_sizes"], seed["num_threads"]
+                whole = all(s <= t for s, t in zip(sizes[:-2], threads, strict=False))
+                fits = whole and sum(t > 1 for t in threads) <= 3
+                assert (seed in first) is fits
+
+
+def test_threads_with_nothing_beside_their_packets_keep_their_seeds() -> None:
+    a = _transposed(64, 128, 75, torch.bfloat16)
+    out = torch.empty(64, 128, 75)
+    with cpu_render_target():
+        for kernel, args in (
+            (_batched_transpose_scale, (a,)),
+            (_sum_of_two, (a, a.clone(), out)),
+            (_rows_and_a_bias, (a, torch.empty(128, dtype=torch.bfloat16), out)),
+        ):
+            bound = cpu_bind(kernel, args)
+            seeds = _packets_of_the_load(bound)
+            assert seeds
+            assert not any("cute_lane_unroll" in seed for seed in seeds)
+            assert _search(bound)["cute_lane_unroll"] == _NO_UNROLL
+
+
+def test_the_search_space_stays_the_same_at_every_shape_and_layout() -> None:
+    # Only some of these shapes get such a seed, and ``autotune_multi`` takes them all.
+    def sums(*shape: int, turned: bool = True) -> tuple[torch.Tensor, ...]:
+        plain = torch.empty(shape, dtype=torch.bfloat16)
+        first = _transposed(*shape, torch.bfloat16) if turned else plain.clone()
+        return first, plain, torch.empty(shape)
+
+    with cpu_render_target():
+        bounds = [
+            cpu_bind(_sum_of_two, args)
+            for args in (
+                sums(64, 128, 75),
+                sums(64, 125, 75),
+                sums(64, 1, 75),
+                sums(64, 128, 75, turned=False),
+            )
+        ]
+        found = [bool(b.config_spec.cute_loads_first_seeds) for b in bounds]
+        assert found == [True, False, False, False]
+        assert {_search(b)["cute_lane_unroll"] for b in bounds} == {_NO_UNROLL}
+        assert len(set(map(multi_shape_fingerprint, bounds))) == 1
+        # The search starts from them all the same.
+        generation = bounds[0].config_spec.create_config_generation()
+        seeds = [dict(seed.config) for _, seed in generation.seed_flat_config_pairs()]
+        assert any(seed.get("cute_lane_unroll") == 2 for seed in seeds)
+
+
+def test_a_copy_of_such_a_seed_leaves_the_search_space_the_same() -> None:
+    # On this target the copy with packed bit fields is one of an eight-wide seed.
+    bounds = []
+    for columns in (128, 125):
+        a, out = (
+            _transposed(64, columns, 75, torch.float32),
+            torch.empty(64, columns, 75),
+        )
+        bits, high = (
+            torch.empty_like(out, dtype=d) for d in (torch.int8, torch.bfloat16)
+        )
+        args = (a, bits, out, high)
+        with cpu_render_target(capability=(10, 7)):
+            bounds.append(cpu_bind(_sum_and_high_bits, args, capability=(10, 7)))
+    copies = [
+        seed.config
+        for seed in bounds[0].config_spec.compiler_seed_configs
+        if seed.config.get("cute_signed_bitfield_bf16")
+    ]
+    assert any(copy.get("cute_lane_unroll") == 2 for copy in copies)
+    assert len(set(map(multi_shape_fingerprint, bounds))) == 1
+
+
 @pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
 def test_integers_get_register_transposes(dtype: torch.dtype) -> None:
     """The packets carry bytes, so integers get the tiles of floats.  They get none
@@ -5953,6 +6218,21 @@ class TestCuteTransposedStoreSeeds(TestCase):
             code, out = code_and_output(_from_channels_last, (x,), **seed)
             assert "cute.arch.load(" in code
             torch.testing.assert_close(out, x.permute(0, 2, 1), rtol=0, atol=0)
+
+    @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
+    def test_a_sum_of_two_layouts_is_bitwise_torch(self) -> None:
+        for dtype in (torch.bfloat16, torch.float32):
+            a = torch.randn(6, 75, 80, device=DEVICE).to(dtype).transpose(1, 2)
+            b = torch.randn(6, 80, 75, device=DEVICE).to(dtype)
+            out = torch.empty(6, 80, 75, device=DEVICE)
+            seeds = _packets_of_the_load(_sum_of_two.bind((a, b, out)))
+            assert seeds
+            for seed in seeds:
+                assert seed["cute_lane_unroll"] == 2
+                out.fill_(math.nan)
+                code, _ = code_and_output(_sum_of_two, (a, b, out), **seed)
+                assert "_lane_unroll_loads_" in code
+                torch.testing.assert_close(out, a.float() + b.float(), rtol=0, atol=0)
 
     @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
     def test_store_seeds_beside_a_masked_load_are_bitwise_torch(self) -> None:
