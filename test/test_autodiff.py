@@ -607,6 +607,25 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         _, dw = helion.experimental.backward(kernel, g, x, w)
         torch.testing.assert_close(dw, 2 * g.flip([1]).cumsum(1).sum())
 
+    def test_broadcast_gradient_stays_in_its_reduction_tile(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def chunks(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for m, n in hl.tile(x.shape, block_size=[4, 32]):
+                out[m, n] = x[m, n].sum(1, keepdim=True)
+            return out
+
+        def reference(x):
+            return torch.cat(
+                [
+                    part.sum(1, keepdim=True).expand_as(part)
+                    for part in x.split(32, dim=1)
+                ],
+                dim=1,
+            )
+
+        self._check_backward(chunks, reference, 1, shape=(8, 75))
+
     def test_broadcast_weight_gradient_without_scan(self):
         @helion.kernel(autotune_effort="none")
         def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
