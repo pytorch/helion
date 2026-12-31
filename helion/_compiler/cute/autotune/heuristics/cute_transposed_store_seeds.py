@@ -44,6 +44,7 @@ from ...transposed_stores import rolled_transposed_stores
 from ...transposed_stores import root_tile_begins_at_multiple
 from ...transposed_stores import transposed_accesses
 from ...transposed_stores import transposed_stores
+from ..search_surface import _reads_packets
 from ..search_surface import explicit_reduction_chunk
 from ..search_surface import guarded_lanes_offered
 from ..search_surface import predicated_element_loads_offered
@@ -139,6 +140,10 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     graphs in which the lowering takes packets (``transposed_accesses``): a
     root loop's, and a branch's that codegen folds away, not a branch on a
     tensor's value or a nested loop.
+
+    A thread with packets of the load's tile may load other tensors one value
+    at a time beside them: ``b`` in ``a[z, y, x] + b[z, y, x]``.  Then all of
+    these loads go ahead of its first store, too (``_loads_first``).
 
     A batched layout change (``batched_layout_stores``: a store of rank 3 or
     more whose contiguous tile is not the one a load of the same tiles has
@@ -340,6 +345,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     ) -> list[Config]:
         seeds: list[Config] = []
         later: list[Config] = []
+        env.config_spec.cute_loads_first_seeds = []
         layout_stores: list[BatchedLayoutStore] = []
         stores = cls._stores(env, device_ir)
         host_function = device_ir.host_function
@@ -2317,7 +2323,61 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         }
         if spec.supports_config_key("cute_store_policy"):
             values["cute_store_policy"] = "default"
-        return Config.from_dict(values)
+        seed = Config.from_dict(values)
+        return seed if stored else cls._loads_first(spec, seed, packet_tile, packet)
+
+    # The most values that a thread holds, beside one packet, for ``_loads_first``. On a
+    # B200 the fastest seed of a sum of up to 8 bf16 tensors gained (7 * 16 values), and
+    # that of 9 lost. (Of 6 and of 8 tensors one of two tiles was slower.)
+    MAX_LOADS_FIRST = 112
+
+    @classmethod
+    def _loads_first(
+        cls, spec: ConfigSpec, seed: Config, tile: int, packet: int, lanes: int = 1
+    ) -> Config:
+        """``seed``, whose threads take ``lanes`` packets of ``packet`` elements along
+        ``tile``, with all loads of a thread ahead of its first store.  In
+
+            out[z, y, x] = a[z, y, x] + b[z, y, x]  # a is stored as [z, x, y]
+
+        a thread with the packet ``a[z, y : y + 16, x]`` loads 16 values of ``b``, each
+        behind the store of the y before it.  ``cute_lane_unroll`` issues all 17 loads
+        first.  (Of several packets it takes two at a time.  For one packet any factor
+        above 1 does the same.)
+
+        Beside a load like ``b`` every load counts but the packet: a tensor that is
+        stored like ``a`` may not start at a multiple of it, and ``c[z, ids[y], x]`` is
+        another value for each y.
+
+        The seed opens no knob (``cute_loads_first_seeds``): a kernel has it at the
+        extents that a packet fits, and ``autotune_multi`` needs one search space for all
+        of them.  A search keeps the setting where it changes other ones, and can go back
+        to 1."""
+        reads = [
+            _reads_packets(fact, tile)
+            for fact in spec.memory_op_facts
+            if fact.kind == "load"
+        ]
+        unroll = _CUTE_LANE_UNROLL_CHOICES[1]
+        held = (len(reads) - 1) * packet * min(lanes, unroll)
+        if None not in reads or held > cls.MAX_LOADS_FIRST:
+            return seed
+        # Not for a thread that has several elements of another tile, too, as it would
+        # hold the values for all of them. It has them under a smallest block above its
+        # threads, and in a fourth tile with threads: a launch has three axes for them.
+        axes = 0
+        for block_id in spec.num_threads.valid_block_ids():
+            size = spec.block_sizes.config_get(seed.block_sizes, block_id)
+            threads = spec.num_threads.config_get(seed.num_threads, block_id)
+            assert size is not None and threads is not None
+            axes += threads > 1
+            if block_id != tile and 0 < threads < size:
+                return seed
+        if axes > len(MAX_THREAD_BLOCK_DIMS):
+            return seed
+        seed = Config.from_dict({**seed.config, "cute_lane_unroll": unroll})
+        spec.cute_loads_first_seeds.append(seed)
+        return seed
 
     # Register-transpose packet budget (bytes per thread across the hoisted
     # V_store x V_load micro-tile) and target CTA thread counts for 2D vector
@@ -2424,7 +2484,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             cfg = cls._wide_store_load_packet_seed(
                 spec, store, load_packet, budget_batch=True
             )
-            return [cfg] if cfg is not None else []
+            if cfg is None:
+                return []
+            return [cls._loads_first(spec, cfg, store.other, load_packet)]
         if load_packet * store_packet * store.load_tensor.dtype.itemsize > (
             cls.REGISTER_TRANSPOSE_MAX_BYTES
         ):
@@ -2980,7 +3042,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
           seed's tile or less) gets no seed.
 
         The seed names tiles, threads, vector widths, lane layouts and the
-        loop order, and opens no knob of the search."""
+        loop order, and beside other loads the lane unroll (``_loads_first``).
+        It opens no knob of the search."""
         spec = env.config_spec
         if not cls._layout_holds(spec, {store.other, store.contiguous}):
             return None
@@ -3036,7 +3099,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         # A size for every block, as in ``_batched_seed``.
         sizes = cls._default_block_sizes(spec)
         sizes.update({store.other: columns, store.contiguous: rows})
-        return Config.from_dict(
+        seed = Config.from_dict(
             {
                 "block_sizes": _seq_config_list(spec.block_sizes, sizes),
                 "num_threads": _seq_config_list(
@@ -3056,6 +3119,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 "loop_orders": cls._other_tile_first(spec, store),
             }
         )
+        return cls._loads_first(spec, seed, store.other, packet, lanes)
 
     @classmethod
     def _seed(
