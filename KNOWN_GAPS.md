@@ -1640,6 +1640,113 @@ inputs with two seeds, six element layouts and three loop layouts.
   CuTe by
   `test/test_cute_integer_extrema.py::test_a_uint8_clamp_by_an_integer_taken_at_a_hint_keeps_its_constant`.
 
+## size-hint-of-a-computed-constant-is-8192
+
+- Area: every backend: an expression of a constant of the module, such as
+  `TWO - 1`, or of an integer argument `k`, such as `k // 2` or
+  `hl.specialize(k // 2)`, as a bound of `hl.register_block_size` or as the
+  length of a loop.
+- What is wrong: the size hint of the expression is 8,192 whatever its value.
+
+  ```python
+  TWO = 2
+
+  @helion.kernel(static_shapes=True)
+  def one_row(x, out):  # [256, 64] and [256]
+      n = TWO - 1
+      for tile in hl.tile(x.size(0), block_size=hl.register_block_size(n, n)):
+          row = tile.begin
+          out[row] = x[row, :].sum()
+  ```
+
+  The block is registered as (8192, 8192) in place of (1, 1). Untuned on
+  Triton the kernel stores 1 of 256 rows, without an error (run on a B200 at
+  `main` b3660b91a). CuTe refuses it with "no thread budget left" (bound on a
+  CPU). `hl.specialize(k) // 2` and `int(TWO) - 1` have their own value. With
+  `n = k // 2`, `block = hl.register_block_size(n)` in a device loop and
+  `hl.specialize(k)` below it, both backends refuse the kernel with "bounds
+  changed during static unrolling" (bound on a CPU), as the trace knows the
+  value by then. In a sum over a loop of `TWELVE + 4` columns, with
+  `TWELVE = 12`, inside a loop over rows, the column block of the untuned
+  config is 8,192 on Triton (bound on a CPU for a B200).
+- Since: on `main` when this entry was added.
+- Why deferred: `CompileEnvironment.size_hint` could evaluate the expression
+  at the hints of its symbols. On a copy of `main` that does so, the kernel
+  above registers (1, 1), the refused one is accepted with the bounds (1, 8)
+  for `k = 17`, and the column block is 16 (bound on a CPU). But it changes
+  the default config and the search space of every loop over such an
+  expression, on every backend, and takes lanes and times of its own.
+- Pinned by: none.
+
+## block-registered-again-after-its-loop-is-refused
+
+- Area: every backend: `hl.register_block_size` with a block as a bound.
+- What is wrong: the bound is the size hint of the block's symbol, and not a
+  size of the block. The hint is 64. The first loop over the block replaces it
+  with the size hint of its own length, which is 8,192 for a loop over an outer
+  tile. An empty loop, or one whose bounds are tensors, leaves it at 64.
+
+  ```python
+  @helion.kernel(static_shapes=True)
+  def two_loops(x, y):  # [96] and [96]
+      block = hl.register_block_size(16, 16)
+      for tile in hl.tile(x.size(0), block_size=block):
+          x[tile] += 1
+      for tile in hl.tile(
+          y.size(0), block_size=hl.register_block_size(block, block)
+      ):
+          y[tile] += 1
+  ```
+
+  This is refused with "Expected integer power of two, got 96". With loops
+  over 128 elements the block gets the bounds (128, 128) in place of (16, 16)
+  (bound on a CPU at `main` e073a804c, Triton and CuTe).
+- Since: on `main` when this entry was added.
+- Why deferred: the bounds that the block is registered with, in place of the
+  hint, were tried for calls that name one block twice. They break kernels
+  that are right today. A block registered as `(n, n)` with `n = BASE - 1` and
+  `BASE = 65` gets 8,192 (size-hint-of-a-computed-constant-is-8192), where the
+  symbol's 64 is right by chance. In an unrolled loop whose steps register
+  `(a, a)` and `(b, a)`, for two blocks of 16, the second step is refused. A
+  repair for every such call needs right hints first. One only for calls that
+  write one name twice, for a block that asked for one size, needs no hint.
+  Both need the same answer from the type pass and from the replay of a loop.
+- Pinned by: none.
+
+## nested-function-registers-one-block-for-all-calls
+
+- Area: every backend: a function in the kernel that calls
+  `hl.register_block_size`, and is called more than once.
+- What is wrong: a call gets the block of the first one, with its bounds, or is
+  refused if its own bounds differ.
+
+  ```python
+  @helion.kernel(static_shapes=True)
+  def two_blocks(x, y):  # [256] and [256]
+      def register(size):
+          return hl.register_block_size(size, size)
+
+      for tile in hl.tile(x.size(0), block_size=register(32)):
+          x[tile] += 1
+      for tile in hl.tile(y.size(0), block_size=register(64)):
+          y[tile] += 1
+  ```
+
+  Both loops share one block with the bounds (32, 32), without an error
+  (bound on a CPU at `main` e073a804c, Triton and CuTe). With
+  `hl.register_block_size(size)`, the search of the second loop ends at the
+  size of the first. The two loops share the block inside `hl.grid(1)` as
+  well. There the calls can also be statements, `a = register(32)` and
+  `b = register(64)`, and then the second is refused with "bounds changed
+  during static unrolling".
+- Since: on `main` when this entry was added.
+- Why deferred: the type pass keeps one type for each call in the source, and
+  code generation reads the block from it. A block for each call takes a copy
+  of the function's body for each call, in the type pass, the device IR and
+  code generation. An error for the second call would be a small change, but
+  it would refuse kernels that are right with the block of the first.
+- Pinned by: none.
+
 ## python-conversion-taken-at-the-binding-call
 
 - Area: tracing of scalars, every backend: `int()` or `bool()` of an

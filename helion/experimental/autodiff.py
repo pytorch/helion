@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import contextlib
 from dataclasses import dataclass
 import functools
 import hashlib
@@ -6522,15 +6521,24 @@ def _size_reverse_scan_default(bound: BoundKernel, graph: torch.fx.Graph) -> Non
         remaining = max(1, remaining // block._fragment(spec).default())
 
 
-def _analysis_config(bound: BoundKernel, analysis_bound: BoundKernel) -> Config:
-    """The config to trace ``analysis_bound``, ``bound`` without its AST rewrites.
+def _tile_sizes(bound: BoundKernel, config: Config) -> dict[int, int]:
+    """The size of each configurable tile in the code of ``bound`` for ``config``, by
+    block id.  ``config`` can name another one: a block registered with one size has
+    that, and a block whose loops all have one element is 1."""
+    env, sizes = bound.env, {}
+    config = bound._normalized_config_copy(config)
+    assert bound.host_function is not None
+    with env, bound.host_function:
+        for block_id in env.config_spec.block_sizes.valid_block_ids():
+            size = env.block_sizes[block_id].from_config(config)
+            assert isinstance(size, int)
+            sizes[block_id] = size
+    return sizes
 
-    The backward bakes the forward's block sizes in, and ``backward`` caches it
-    per forward block sizes, so reuse them while the rewrites left the
-    block-size structure alone; a default config would compile one identical
-    backward per forward config.  A changed structure takes the default.
-    """
-    from ..runtime.config import Config
+
+def _same_blocks(bound: BoundKernel, analysis_bound: BoundKernel) -> bool:
+    """Whether the AST rewrites of ``bound`` left the blocks of ``analysis_bound``,
+    the kernel without them, alone."""
 
     def structure(kernel_bound: BoundKernel) -> list[tuple[object, ...]]:
         return [
@@ -6538,12 +6546,7 @@ def _analysis_config(bound: BoundKernel, analysis_bound: BoundKernel) -> Config:
             for spec in kernel_bound.env.config_spec.block_sizes
         ]
 
-    default = analysis_bound.env.config_spec.default_config()
-    if bound._config is None or structure(bound) != structure(analysis_bound):
-        return default
-    return Config.from_dict(
-        {**default.config, "block_sizes": list(bound._config.block_sizes)}
-    )
+    return structure(bound) == structure(analysis_bound)
 
 
 def backward(
@@ -6684,10 +6687,17 @@ def backward(
     # kernels the backward source has forward block sizes BAKED IN (e.g.
     # reshape shapes), so a different block-size config on the same `bound`
     # object would silently reuse a stale backward kernel.
-    _fwd_block_sizes: tuple[tuple[int, int], ...] = ()
-    if bound._config is not None and bound._config.block_sizes is not None:
-        with contextlib.suppress(Exception):
-            _fwd_block_sizes = tuple(sorted(enumerate(bound._config.block_sizes)))
+    assert bound._config is not None
+    # A call that finds its backward in the cache does not normalize the config again,
+    # which takes longer than the rest of it.
+    # The lock, since two threads cannot be in one environment (``_tile_sizes``).
+    with _backward_cache_lock:
+        tile_sizes = bound._backward_tile_sizes.get(bound._config)
+        if tile_sizes is None:
+            tile_sizes = _tile_sizes(bound, bound._config)
+            bound._backward_tile_sizes[bound._config] = tile_sizes
+        config_block_sizes = dict(tile_sizes)
+    _fwd_block_sizes = tuple(sorted(config_block_sizes.items()))
 
     # Include device index in cache key: the forward BoundKernel specialisation
     # key uses only device.type (e.g. "cuda"), so cuda:0 and cuda:1 share the
@@ -6779,11 +6789,14 @@ def backward(
             # Use this call's size hints for the scan boundary check, even
             # when the dynamic binding was first traced at another size.
             analysis_bound = kernel._bind_isolated(inputs, rewrite_ast=False)
-            analysis_bound._config = (
-                _analysis_config(bound, analysis_bound)
-                if bound.host_function.backend_rewrote_ast
-                else bound._config
-            )
+            # The backward has the forward's block sizes in it.  Where the rewrites
+            # changed the blocks, it takes those of the default config.
+            if bound.host_function.backend_rewrote_ast and not _same_blocks(
+                bound, analysis_bound
+            ):
+                config_block_sizes = _tile_sizes(
+                    analysis_bound, analysis_bound.env.config_spec.default_config()
+                )
         host_function = analysis_bound.host_function
         assert host_function is not None
         graphs = host_function.device_ir.graphs
@@ -6825,16 +6838,7 @@ def backward(
             )
             if isinstance(t, torch.Tensor)
         ]
-        # Build config_block_sizes from both auto-tuned block_ids and
-        # fixed/static block sizes (e.g. user-specified chunk_size).
-        analysis_config = analysis_bound._config
-        assert analysis_config is not None
-        config_block_sizes: dict[int, int] = {
-            bid: analysis_config.block_sizes[
-                analysis_bound.env.config_spec.block_sizes.block_id_to_index(bid)
-            ]
-            for bid in analysis_bound.env.config_spec.block_sizes.valid_block_ids()
-        }
+        # Add the fixed/static block sizes (e.g. user-specified chunk_size).
         from .._compiler.compile_environment import FixedBlockSizeSource
 
         for bs_info in analysis_bound.env.block_sizes:

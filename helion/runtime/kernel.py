@@ -7295,6 +7295,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         self._backward_compiled: (
             tuple[Kernel[object], str, BoundKernel[object]] | None
         ) = None
+        # The tiles that this kernel runs for a config, which its gradient has in it
+        # (``helion.experimental.backward``).
+        self._backward_tile_sizes: ConfigCache[dict[int, int]] = ConfigCache()
         # Distributed detection lives on Kernel so the same value feeds both the
         # specialization cache key and CompileEnvironment gating; that keeps a
         # symmetric-memory call from ever aliasing a non-distributed compiled
@@ -8035,6 +8038,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         self._cache_path_map.clear()
         self._primed_renders.clear()
         self._render_only_configs.clear()
+        self._backward_tile_sizes.clear()
 
     def compile_config(
         self, config: ConfigLike | None = None, *, allow_print: bool = True

@@ -262,15 +262,17 @@ def enforce_dot_requirements(
     ):
         block_idx = env.get_block_id(shape)
         if block_idx is not None:
-            if env.backend_name == "pallas":
-                try:
-                    bspec = env.config_spec.block_sizes.block_id_lookup(block_idx)
-                    # update_min requires a power of two. min(128, 20) is 20,
-                    # so use the same cap as adjust_block_size_constraints:
-                    # round the extent up to one covering tile (32 for 20).
-                    min_size = min(min_size, next_power_of_2(bspec.size_hint))
-                except KeyError:
-                    pass
+            specs = env.config_spec.block_sizes
+            spec = None  # for a block that no config sets
+            if block_idx in specs.valid_block_ids():
+                spec = specs.block_id_lookup(block_idx)
+                # The search takes its own tiles, in spite of one registered size.
+                spec.only_size = None
+            if env.backend_name == "pallas" and spec is not None:
+                # update_min requires a power of two. min(128, 20) is 20,
+                # so use the same cap as adjust_block_size_constraints:
+                # round the extent up to one covering tile (32 for 20).
+                min_size = min(min_size, next_power_of_2(spec.size_hint))
             block = env.block_sizes[block_idx]
             block.update_min_block(min(search_min, min_size), allow_flattened=True)
             if search_min < min_size:
@@ -279,13 +281,12 @@ def enforce_dot_requirements(
             # Let the autotuner try output block sizes larger than a small matmul
             # dimension: masked rows/cols can map to a more efficient MMA tile
             # (on the backends whose lowerings pad such tiles).
-            if is_output_dim and env.backend.pads_small_matmul_dims:
-                try:
-                    spec = env.config_spec.block_sizes.block_id_lookup(block_idx)
-                except KeyError:
-                    pass
-                else:
-                    spec.allow_overshoot(SMALL_DIM_BLOCK_SIZE_OVERSHOOT)
+            if (
+                is_output_dim
+                and env.backend.pads_small_matmul_dims
+                and spec is not None
+            ):
+                spec.allow_overshoot(SMALL_DIM_BLOCK_SIZE_OVERSHOOT)
 
     fact_id = len(env.config_spec.matmul_facts)
     env.config_spec.matmul_facts.append(

@@ -3114,6 +3114,46 @@ class ConfigSpec:
                 "or 16, or an N tile of at least 16"
             )
 
+    def _hold_registered_sizes(self, config: dict[str, Any]) -> bool:
+        """Give each block the one size that the kernel registered for it
+        (``BlockSizeSpec.only_size``), and fit the thread count of a shorter block.
+        Then no tile keeps a warp of its own for its loads (``range_warp_specializes``).
+        Whether a block got another size than the config named.  The backend checks the
+        config after this, as its other options can depend on both."""
+        block_sizes = config.get("block_sizes")
+        if not isinstance(block_sizes, list):
+            return False
+        config["block_sizes"] = block_sizes = list(block_sizes)
+        # The size that the config named and the one that it gets, by block id
+        held: dict[int, tuple[int, int]] = {}
+        for i, (spec, named) in enumerate(
+            zip(self.block_sizes, block_sizes, strict=False)
+        ):
+            if spec.only_size is None or spec.structural_pin is not None:
+                continue
+            size = max(spec.only_size, spec.min_size)
+            if named is not None and named != size:
+                block_sizes[i] = size
+                held[spec.block_id] = named, size
+        specialized = config.get("range_warp_specializes")
+        if held and isinstance(specialized, list):
+            # Whether a tile can have a warp of its own for the loads through tensor
+            # descriptors, only Triton's compiler knows ("PassManager::run failed").
+            config["range_warp_specializes"] = [None] * len(specialized)
+        threads = config.get("num_threads")
+        if not held or not isinstance(threads, list):
+            return bool(held)
+        config["num_threads"] = threads = list(threads)
+        for i, (spec, count) in enumerate(zip(self.num_threads, threads, strict=False)):
+            if spec.block_id not in held or type(count) is not int or count <= 0:
+                continue
+            named, size = held[spec.block_id]
+            # 64 elements on 32 threads become 32 elements on 16 threads: a thread that
+            # had several keeps two, as a reduction in stages needs a loop over them.
+            most = size if count >= named else max(size // 2, 2)
+            threads[i] = fit_thread_count(min(count, most), size)
+        return True
+
     def clamp_bounded_block_sizes(self, config: dict[str, Any]) -> None:
         """Clamp inner block sizes that are bounded by an outer block (e.g.
         ``hl.tile(outer.begin, outer.end)``) to the outer's block size in
@@ -3570,6 +3610,53 @@ class ConfigSpec:
                 name, config.get(name, ()), flatten=flatten
             )
 
+        def normalize_rest(config: dict[str, object], fix_invalid: bool) -> None:
+            self._normalize_with_sequences(
+                config,
+                provided_keys,
+                _fix_invalid=fix_invalid,
+                _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=_override_persistence,
+                _wide_persistent_rows=_wide_persistent_rows,
+            )
+
+        def strict(config: dict[str, object]) -> dict[str, object] | None:
+            values = {k: _copy_config_structure(v) for k, v in config.items()}
+            try:
+                normalize_rest(values, False)
+            except InvalidConfig:
+                return None
+            return values
+
+        named = dict(config)
+        if self._hold_registered_sizes(config) and not _fix_invalid:
+            if (values := strict(config)) is not None:
+                config.clear()
+                config.update(values)
+                return
+            # A config that is valid with the size that it named is repaired, as a
+            # search repairs its candidates.  It drops the options that this size does
+            # not allow::
+            #
+            #     rows = hl.register_block_size(32, 32)
+            #     Config(block_sizes=[64], cute_fragment_compact_rows=True)
+            #
+            # Compact rows need 64 rows, so this runs 32 rows without them.
+            _fix_invalid = strict(named) is not None
+        normalize_rest(config, _fix_invalid)
+
+    def _normalize_with_sequences(
+        self,
+        config: dict[str, object],
+        provided_keys: set[str],
+        *,
+        _fix_invalid: bool,
+        _cute_register_tiles: bool,
+        _override_persistence: bool,
+        _wide_persistent_rows: bool,
+    ) -> None:
+        """The rest of ``_normalize_values``, with the sequences normalized."""
+        surface = self.search_surface
         surface.normalize_after_sequences(self, config, fix_invalid=_fix_invalid)
 
         # The sequences are normalized, so each outer block's size for this
@@ -5674,6 +5761,10 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         # or None: a search repair that may leave the compiler's own ceilings
         # (an auxiliary kernel's validated tile) still keeps a user's range.
         self.registered_bounds: tuple[int, int] | None = None
+        # The one size that the kernel registered, ``hl.register_block_size(32, 32)``
+        # (``ConfigSpec._hold_registered_sizes``). ``None`` for a range, and for a block
+        # of a matmul, whose search takes larger tiles (``enforce_dot_requirements``).
+        self.only_size: int | None = None
         # Outer block_id whose tile extent caps this block's size in normalize().
         self.bounded_by_block_id: int | None = bounded_by_block_id
         # The one block size a fused lowering's envelope admits
@@ -5766,12 +5857,12 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
 
     @property
     def shrink_minimum(self) -> int | None:
-        """The smallest size shrinking may give this block, or ``None`` when
-        it is structurally pinned: normalization restores the pinned size, so
-        shrinking makes no progress."""
+        """The smallest size shrinking may give this block, the one that the kernel
+        registered for it if it has one, or ``None`` when it is structurally pinned:
+        normalization restores the pinned size, so shrinking makes no progress."""
         if self.structural_pin is not None:
             return None
-        return max(self.min_size, 1)
+        return max(self.min_size, self.only_size or 1)
 
     def update_min(self, value: int) -> None:
         self.min_size = assert_integer_power_of_two(max(value, self.min_size))
