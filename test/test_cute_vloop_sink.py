@@ -3836,6 +3836,26 @@ def test_strided_reduction_heuristic_keeps_the_seeds_beside_a_gather(
     assert "cute_strided_reduction" in bound.config_spec.autotuner_heuristics
 
 
+def test_a_gather_that_cannot_pack_leaves_the_loads_beside_it_their_packets(
+    cpu_only: None,
+) -> None:
+    """The rows of the gather are loaded, so that nothing shows that the lanes of a
+    packet agree on whether they lie within ``flat``, and each asks for its own::
+
+        v_1 = rows[r] * 768
+        x_packet = load(x + r * 768 + lane_base_0)
+        for v in range_constexpr(4):
+            gathered = flat[v_1 + i] if v_1 + i < 1572864 else 0
+    """
+    args = (torch.empty(2048, 768), torch.empty(2048 * 768), torch.arange(2048))
+    code = _cpu_code(
+        _column_sum_with_a_gather, args, **_ONE_TILE_COLUMN_SUM, cute_vloop_sink=True
+    )
+    assert "_vsink_ptr = x.iterator" in code and "_vsink_vec" in code
+    assert "(x.iterator" not in code
+    assert "(flat.iterator" in code
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _column_sum_into(x: torch.Tensor, out: torch.Tensor) -> None:
     for tile_c in hl.tile(x.size(1)):

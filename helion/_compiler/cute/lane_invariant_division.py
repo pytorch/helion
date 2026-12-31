@@ -33,10 +33,10 @@ one is an integer expression all the same: ``k * (a % d)`` has the factor
 divides its base either way (an integer identity, like every rewrite here).
 
 Facts are proved syntactically on the generated kernel body.  A name's known
-factor follows integer constants, constexpr values, sums (gcd), products and
-integer casts of integer expressions (``scalar_integer``), and a staged
-``range`` loop's counter has the gcd of its start and step; anything else
-has factor 1.  V is a power of two, so a factor of V survives wrapping
+factor follows integer constants, constexpr values, negations, sums (gcd),
+products and integer casts of integer expressions (``scalar_integer``), and a
+staged ``range`` loop's counter has the gcd of its start and step; anything
+else has factor 1.  V is a power of two, so a factor of V survives wrapping
 arithmetic and narrowing casts, and ``lane_base + vec_lane`` cannot wrap.
 Only literal ``range_constexpr`` vector loops that leave their lane alone
 are recognized, with lane offsets spelled ``base + lane`` or ``base +
@@ -66,10 +66,13 @@ default.
 that is one value per vector and runs before this pass.  It rewrites a copy
 of the body, and less of it: the quotients, and the comparisons in the
 predicate of a load the sink may widen (``t = load if predicate else 0``),
-whose select guards the load and no arithmetic.  There it also follows the
-loops a vector loop encloses (the lane loops the sink interchanges the
-vector loop into): a lane offset recorded before such a loop holds inside
-it unless the loop assigns its name or a name its base reads.
+whose select guards the load and no arithmetic.  For the sink the proof also
+follows the loops a vector loop encloses (the lane loops the sink interchanges
+the vector loop into): a lane offset recorded before such a loop holds inside
+it unless the loop assigns its name or a name its base reads.  With
+``named_masks`` a predicate may read a mask by its name (``inside = i < 5120``
+for one part of a ``torch.cat``, ``middle = behind & ahead`` for the second of
+three): it takes the mask of the bases, and the name keeps the mask of each lane.
 """
 
 from __future__ import annotations
@@ -80,6 +83,7 @@ from functools import partial
 import math
 from typing import TYPE_CHECKING
 
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import call_path
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
@@ -133,6 +137,11 @@ class LaunchExtents:
             return dims[axis], dims[axis]
         return 0, dims[axis] - 1
 
+
+# The most syntax nodes of a mask that a name stands for (16 comparisons of a
+# cast index, 36 of a plain one).  A mask that reads the one before it twice
+# doubles with every step, and a load reads it in full.
+_MAX_MASK_NODES = 256
 
 # The operand of a comparison, operator or call, that a lane offset may hold
 # for the comparison to keep its answer once the offset becomes its base:
@@ -218,6 +227,10 @@ class _Facts:
     # name already in this set): CuTe promotes the arithmetic around them to
     # unsigned, so they and every expression reading them take no bound.
     unsigned: set[str] = dataclasses.field(default_factory=set)
+    # Whether a negated number has the factor of the number, as the start of the
+    # second part in ``-5120 + i``.  Off in ``uniform_load_predicates`` without
+    # ``named_masks``, where it would open packets.
+    negated: bool = True
 
     def copy(self) -> _Facts:
         return _Facts(
@@ -230,13 +243,21 @@ class _Facts:
             self.launch,
             dict(self.bounds),
             set(self.unsigned),
+            self.negated,
         )
 
     def empty_like(self) -> _Facts:
         """No facts about any name, under this one's merged names, comparison
         mode and launch extents."""
         return _Facts(
-            set(), set(), {}, {}, self.merged, self.uniform_compares, self.launch
+            set(),
+            set(),
+            {},
+            {},
+            self.merged,
+            self.uniform_compares,
+            self.launch,
+            negated=self.negated,
         )
 
     def with_merged(self, names: Iterable[str]) -> set[str]:
@@ -367,6 +388,12 @@ class _Facts:
         node = _strip_casts(node)
         if isinstance(node, ast.Name):
             return self.factor.get(node.id, 1)
+        if (
+            self.negated
+            and isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, ast.USub)
+        ):
+            return self._factor(node.operand)
         if self.uniform_compares and _is_python_mod(node):
             assert isinstance(node, ast.Call)
             # ``a - d * floor(a / d)`` for a positive divisor ``d``.
@@ -424,6 +451,7 @@ class _Facts:
             self.launch,
             {name: bound for name, bound in self.bounds.items() if name in names},
             self.unsigned & names,
+            self.negated,
         )
 
     def meet(self, other: _Facts) -> _Facts:
@@ -455,6 +483,7 @@ class _Facts:
             },
             # Unsigned on either side is unsigned after the join.
             self.unsigned | other.unsigned,
+            self.negated,
         )
 
     def update(self, other: _Facts) -> None:
@@ -536,6 +565,7 @@ class _Rewriter:
         in_trial: bool = False,
         carried_cache: dict[tuple[object, ...], _Facts] | None = None,
         load_predicate: Callable[[ast.IfExp], bool] | None = None,
+        named_masks: bool = False,
         chunks: bool = False,
     ) -> None:
         self.facts = facts
@@ -547,6 +577,12 @@ class _Rewriter:
         # compares bases in those tests only, leaves remainders alone and
         # follows the loops nested in a vector loop.
         self.load_predicate = load_predicate
+        # With ``named_masks``: the names that hold a mask of lane offsets, each
+        # with the mask of the offsets' bases, which a predicate that reads the
+        # name takes in its place, and the names that this one reads.  They hold
+        # to the end of the loop body that binds them.
+        self.named_masks = named_masks
+        self.masks: dict[str, tuple[ast.expr, frozenset[str]]] = {}
         # The vector loops (``id``) with a statement this rewriter changed.
         self.rewritten_loops: set[int] = set()
         self._rewrites = 0
@@ -702,7 +738,9 @@ class _Rewriter:
         width = _vector_width(loop)
         if width is not None and target not in self.facts.with_merged(body_assigned):
             rewrites = self._rewrites
+            masks = dict(self.masks)
             self.vector_body(loop.body, target, width, {})
+            self.masks = masks
             if self._rewrites != rewrites:
                 self.rewritten_loops.add(id(loop))
         else:
@@ -817,9 +855,13 @@ class _Rewriter:
                 statement.targets[0], ast.Name
             ):
                 target = statement.targets[0].id
+                mask = self.uniform_mask(statement.value, lane, bases, width)
                 statement.value = self.divide_bases(statement.value, lane, bases, width)
                 # A recorded base reading the rebound name no longer holds.
                 rebound = self.facts.with_merged((target,))
+                self.forget_masks(rebound)
+                if mask is not None and not rebound & (reads := names_read(mask)):
+                    self.masks[target] = mask, frozenset(reads)
                 for name, offset in list(bases.items()):
                     if rebound & names_read(offset.base) or (
                         name != target and name in rebound
@@ -845,6 +887,7 @@ class _Rewriter:
             for name, offset in list(bases.items()):
                 if name in stored or stored & names_read(offset.base):
                     del bases[name]
+            self.forget_masks(stored)
             nested = self.nested_lane_loop(statement)
             if nested is not None:
                 self.loop(
@@ -876,9 +919,64 @@ class _Rewriter:
         """``iteration`` for ``loop`` inside a vector loop, each of whose
         iterations runs for one lane: ``bases`` holds the lane offsets the
         loop leaves alone, which hold at every statement of its body, and
-        the offsets the body binds hold to its end."""
+        the offsets the body binds hold to its end.  So do the ``masks``."""
         self.facts.update(counter)
+        masks = dict(self.masks)
         self.vector_body(loop.body, lane, width, dict(bases))
+        self.masks = masks
+
+    def forget_masks(self, names: AbstractSet[str]) -> None:
+        """Drop the ``masks`` of ``names`` and those that read them."""
+        for name, (_mask, reads) in list(self.masks.items()):
+            if name in names or names & reads:
+                del self.masks[name]
+
+    def is_mask(self, node: ast.expr) -> bool:
+        """Whether ``node`` is a name or a comparison, or made of such by ``&``,
+        ``|`` and the boolean operators, so that a copy of it further on in
+        the body has the same value.  A comparison is one of names, constants
+        and integers: another one may read an element that changes, or round
+        a float in another way there (FMA contraction)."""
+        match node:
+            case ast.Name():
+                return True
+            case ast.Compare():
+                operands = [node.left, *node.comparators]
+            case ast.Call() if call_path_str(node.func) in COMPARISON_CALLS:
+                operands = node.args
+            case ast.BinOp(op=ast.BitAnd() | ast.BitOr()):
+                return self.is_mask(node.left) and self.is_mask(node.right)
+            case ast.BoolOp():
+                return all(map(self.is_mask, node.values))
+            case _:
+                return False
+        return all(
+            isinstance(operand, (ast.Name, ast.Constant))
+            or self.facts.is_integer(operand)
+            for operand in operands
+        )
+
+    def uniform_mask(
+        self, value: ast.expr, lane: str, bases: dict[str, _LaneOffset], width: int
+    ) -> ast.expr | None:
+        """The mask ``value`` with the base of each lane offset it compares in
+        the offset's place, where ``uniform_load_predicates`` asks and that
+        keeps the answer (``divide_bases``); None for any other value."""
+        if not self.named_masks or not self.is_mask(value):
+            return None
+        rewrites = self._rewrites
+        uniform = self.divide_bases(
+            reparse_expr(value), lane, bases, width, predicate=True
+        )
+        changed = self._rewrites != rewrites
+        self._rewrites = rewrites
+        if (
+            not changed
+            or names_read(uniform) & {lane, *bases}
+            or sum(1 for _ in ast.walk(uniform)) > _MAX_MASK_NODES
+        ):
+            return None
+        return uniform
 
     def offset_base(
         self, node: ast.expr, lane: str, bases: dict[str, _LaneOffset], width: int
@@ -933,7 +1031,13 @@ class _Rewriter:
         return None
 
     def divide_bases(
-        self, value: ast.expr, lane: str, bases: dict[str, _LaneOffset], width: int
+        self,
+        value: ast.expr,
+        lane: str,
+        bases: dict[str, _LaneOffset],
+        width: int,
+        *,
+        predicate: bool = False,
     ) -> ast.expr:
         """``value`` with each ``offset // d`` (``offset`` a lane-offset
         expression, ``d`` a positive multiple of the width) dividing the
@@ -944,8 +1048,9 @@ class _Rewriter:
         facts = self.facts
         rewriter = self
         load_predicate = self.load_predicate
-        # Inside the predicate of a load the sink may widen.
-        predicate_depth = 0
+        # Inside the predicate of a load the sink may widen, or in all of a
+        # ``predicate``.
+        predicate_depth = int(predicate)
 
         def base_of(node: ast.expr) -> _LaneOffset | None:
             return self.offset_base(node, lane, bases, width)
@@ -977,6 +1082,13 @@ class _Rewriter:
                     rewriter._rewrites += 1
 
         class BaseTerms(ast.NodeTransformer):
+            def visit_Name(self, node: ast.Name) -> ast.AST:
+                held = rewriter.masks.get(node.id) if predicate_depth else None
+                if held is None:
+                    return node
+                rewriter._rewrites += 1
+                return reparse_expr(held[0])
+
             def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
                 nonlocal predicate_depth
                 if load_predicate is None or not load_predicate(node):
@@ -1152,6 +1264,7 @@ def uniform_load_predicates(
     constexpr_values: Mapping[str, int],
     rename_groups: Mapping[str, str] | None = None,
     load_predicate: Callable[[ast.IfExp], bool] | None = None,
+    named_masks: bool = False,
     launch: LaunchExtents | None = None,
 ) -> dict[int, ast.For]:
     """Copies of ``body``'s vector loops in which the proof rewrote a
@@ -1165,7 +1278,8 @@ def uniform_load_predicates(
     conditional expression ``load_predicate`` accepts compares the base (a
     window or padding mask ``(i // d) % s + k`` of a gather at ``i + d * k``
     and the gather's own bound are then one value per aligned chunk of
-    ``i``).
+    ``i``).  With ``named_masks`` such a test may read a mask by its name, and
+    a negated number has the factor of the number (``-5120 + i``).
 
     For the affine vectorizer (``affine_vector_io``, no ``load_predicate``),
     which runs before ``divide_vector_bases`` too and needs each pointer's
@@ -1183,7 +1297,8 @@ def uniform_load_predicates(
     copies = [deep_clone(statement) for statement in body]
     pairs = list(_paired_loops(body, copies))
     facts = _starting_facts(constexpr_values, rename_groups, False, launch)
-    rewriter = _Rewriter(facts, load_predicate=load_predicate)
+    facts.negated = named_masks
+    rewriter = _Rewriter(facts, load_predicate=load_predicate, named_masks=named_masks)
     rewriter.body(copies)
     return {
         id(loop): copy for loop, copy in pairs if id(copy) in rewriter.rewritten_loops

@@ -324,6 +324,16 @@ def test_a_multiple_of_the_vector_plus_an_offset_shifts_its_base(
     ) is divided, result
 
 
+@pytest.mark.parametrize(("start", "divided"), [(784, True), (788, False)])
+def test_a_negated_start_has_the_factor_of_the_number(
+    start: int, divided: bool
+) -> None:
+    """``(-784 + i) // 784``, a group of columns in the second part of a
+    ``torch.cat`` whose first part has 784; 788 is no multiple of 8."""
+    result = _rewrite(f"        channel = (-{start} + indices_0) // hw\n")
+    assert (f"channel = (-{start} + lane_base_0) // hw" in result) is divided, result
+
+
 @pytest.mark.parametrize(
     ("comparison", "rewritten"),
     [

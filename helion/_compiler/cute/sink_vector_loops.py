@@ -76,6 +76,13 @@ is proved the same value for every lane.  A mask that is one value per
 vector only by that proof then sinks like any other: a gather under a window
 mask, ``(i // d) % s + k`` in range, and as well a plain tile load under
 ``(i // d) % 2 == 0``, with ``d`` a multiple of V.
+
+A V-loop that still does not sink is tried without the gathers in its way that
+were found through the graphs around their loop only
+(``CuteVloopLoadFact.through_graphs``).  In
+``x[:, c] + flat[rows[:, None] * n + c.index]`` nothing shows that the gather's
+bound has one answer for a packet, as the row is loaded: the gather keeps one
+load for each lane, and ``x`` has its packets.
 """
 
 from __future__ import annotations
@@ -102,11 +109,13 @@ from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import expand_lane
 from ._ast_pass_utils import exposed_reads
 from ._ast_pass_utils import loop_extent
+from ._ast_pass_utils import loop_target_names
 from ._ast_pass_utils import rename_names
 from ._ast_pass_utils import replace_call
 from ._ast_pass_utils import replace_node
 from ._ast_pass_utils import same_expr
 from ._ast_pass_utils import statement_lists
+from ._ast_pass_utils import substitute_names
 from .cache_policy_loads import hint_wide_packets
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
@@ -114,6 +123,7 @@ from .emitters.lane_packets import _cute_is_byte_packed
 from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import _cute_unroll_vec_load_expr
 from .emitters.lane_packets import masked_packet_load_expr
+from .guarded_lanes import _reads_memory
 from .lane_invariant_division import uniform_load_predicates
 from .packet_access import match_packet_access
 from .persistent_branch_vec import _LOAD_MARKER
@@ -124,6 +134,7 @@ from .vector_reduction_packets import _clone
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -242,7 +253,13 @@ def _constexpr_loop(var: str, width: int, body: list[ast.stmt]) -> ast.For:
 
 
 class _Unsupported(Exception):
-    """The body is outside the proven forms; leave it untouched."""
+    """The body is outside the proven forms; leave it untouched.  ``loads`` are the
+    recorded loads in the way (their pointers): each lane has an address or a guard of
+    its own there."""
+
+    def __init__(self, loads: Iterable[str] = ()) -> None:
+        super().__init__()
+        self.loads = frozenset(loads)
 
 
 @dataclasses.dataclass
@@ -1626,6 +1643,13 @@ class _Sinker:
                 sinker._sinkable_load(child) is not None for child in ast.walk(node)
             )
 
+        def refusal(node: ast.AST) -> _Unsupported:
+            return _Unsupported(
+                ast.unparse(cast("ast.expr", _scalar_load_pointer(child)))
+                for child in ast.walk(node)
+                if isinstance(child, ast.Call) and sinker._sinkable_load(child)
+            )
+
         def repeats_zero_fill(body: ast.expr, guard: str) -> bool:
             name = _ctor_operand_name(body)
             return name is not None and name in zero_filled.get(guard, set())
@@ -1640,19 +1664,19 @@ class _Sinker:
 
             def visit_If(self, node: ast.If) -> ast.AST:
                 if contains_load(node):
-                    raise _Unsupported
+                    raise refusal(node)
                 return node
 
             def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
                 # Operands after the first are evaluated conditionally.
                 if any(contains_load(value) for value in node.values[1:]):
-                    raise _Unsupported
+                    raise refusal(node)
                 node.values[0] = self.visit(node.values[0])
                 return node
 
             def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
                 if contains_load(node.test) or contains_load(node.orelse):
-                    raise _Unsupported
+                    raise refusal(node)
                 if not invariant(node.test):
                     if contains_load(node.body):
                         guard = sinker._chunk_guard(node.test)
@@ -1668,7 +1692,7 @@ class _Sinker:
                                 if fact is not None
                             )
                         ):
-                            raise _Unsupported
+                            raise refusal(node.body)
                         # The chunk straddles the tile's extent: load it
                         # when its first lane is in bounds and keep the
                         # per-lane select for the lanes past the extent.
@@ -1850,7 +1874,7 @@ class _Sinker:
         ):
             # The address or guard differs per lane, or needs a value this
             # segment defines inside its V-loop (before or after the load).
-            raise _Unsupported
+            raise _Unsupported([ast.unparse(pointer)])
         byte_packet = _cute_is_byte_packed(load_fact.dtype)
         if byte_packet and mask is not None:
             # A bool packet loads as one packed integer, which has no
@@ -2271,10 +2295,24 @@ def _reuse_sibling_packets(
     neither written nor possibly aliasing a written tensor), the earlier loop
     keeps its packets in a register fragment and the later loop reads the
     fragment instead of re-issuing the loads.  Loops are matched by their
-    lane variable and trip count, loads by position and text.
+    lane variable and trip count, loads by position and text, with the values of
+    their row in place of the names (``_packet_loads``).
+
+    One text is one address and one guard only if the names left in it keep their
+    values.  Here one does not, and the second loop loads nothing::
+
+        limit = 128
+        for row in range(4):
+            first = load_if(x + ..., lane < limit)
+        limit = 0
+        for row in range(4):
+            second = load_if(x + ..., lane < limit)
+
+    The packets of one element type share a fragment: ``Uint32`` lanes do not go
+    into one of ``Uint16``.
     """
     for container in statement_lists(stmts, outer_first=True):
-        lanes: dict[tuple[str, str], tuple[ast.For, list[ast.Assign]]] = {}
+        lanes: dict[tuple[str, str], ast.For] = {}
         for stmt in list(container):
             if not isinstance(stmt, ast.For) or not isinstance(stmt.target, ast.Name):
                 continue
@@ -2282,44 +2320,45 @@ def _reuse_sibling_packets(
             trips = _lane_loop_extent(stmt)
             if lane_var is None or trips is None:
                 continue
-            loads = [
-                cast("ast.Assign", inner)
-                for inner in stmt.body
-                if _packet_load_parts(inner) is not None
-            ]
             key = (lane_var, ast.unparse(stmt.iter))
-            earlier = lanes.get(key)
-            if earlier is None:
-                if loads:
-                    lanes[key] = (stmt, loads)
+            first_loop = lanes.get(key)
+            if first_loop is None:
+                if any(_packet_load_parts(inner) is not None for inner in stmt.body):
+                    lanes[key] = stmt
                 continue
-            first_loop, first_loads = earlier
-            first_definitions = _pure_loop_definitions(first_loop)
-            first_texts = {
-                _canonical_text(load.value, first_definitions): (position, load)
-                for position, load in enumerate(first_loads)
+            first_loads = _packet_loads(first_loop)
+            earlier = {
+                ast.unparse(source): (position, load)
+                for position, (load, source) in enumerate(first_loads)
             }
-            definitions = _pure_loop_definitions(stmt)
+            # The names that may have another value in the second loop.  (Each of the
+            # two binds its lane itself.)
+            between = container[container.index(first_loop) + 1 : container.index(stmt)]
+            changed = _names_bound(between) - {stmt.target.id}
+            changed |= _names_bound([*first_loop.body, *stmt.body])
             renames: dict[str, str] = {}
-            for load in loads:
-                match = first_texts.get(_canonical_text(load.value, definitions))
-                parts = _packet_load_parts(load)
-                if match is None or parts is None:
+            for load, source in _packet_loads(stmt):
+                match = earlier.get(ast.unparse(source))
+                if (
+                    match is None
+                    or _names_read(source) & changed
+                    or not _reads_only(source, cacheable)
+                ):
                     continue
                 position, first_load = match
-                target, root, width, carrier = parts
-                if root not in cacheable:
-                    continue
+                parts = _packet_load_parts(load)
                 first_parts = _packet_load_parts(first_load)
-                assert first_parts is not None
+                assert parts is not None and first_parts is not None
+                target, _root, width, carrier = parts
                 if first_parts[2:] != (width, carrier):
                     continue
-                # One fragment per loop pair holds every packet of every
-                # trip: slot ``(lane * loads + position) * V + v``.
-                cache = getattr(first_loop, _VSINK_PACKET_CACHE_ATTR, None)
+                # One fragment per loop pair and element type holds every packet
+                # of every trip: slot ``(lane * loads + position) * V + v``.
+                caches = getattr(first_loop, _VSINK_PACKET_CACHE_ATTR, {})
+                setattr(first_loop, _VSINK_PACKET_CACHE_ATTR, caches)
+                cache = caches.get((width, carrier))
                 if cache is None:
-                    cache = new_var("_vsink_cache", dce=False)
-                    setattr(first_loop, _VSINK_PACKET_CACHE_ATTR, cache)
+                    cache = caches[width, carrier] = new_var("_vsink_cache", dce=False)
                     container.insert(
                         container.index(first_loop),
                         statement_from_string(
@@ -2347,38 +2386,93 @@ def _reuse_sibling_packets(
                 _RewritePacketReads(renames).visit(stmt)
 
 
-def _pure_loop_definitions(loop: ast.For) -> dict[str, ast.expr]:
-    """Single pure definitions of the loop body (per-row index arithmetic),
-    by name: the unrolled copies of sibling loops rename them differently,
-    so loads are compared with these inlined."""
-    counts: dict[str, int] = {}
+# The most syntax nodes of a value that stands in place of its name
+# (``_packet_loads``), as one that reads the value before it twice doubles with every
+# step, and the most levels, as a visitor recurses into each.
+_MAX_VALUE_NODES = 1024
+_MAX_VALUE_LEVELS = 64
+
+
+def _packet_loads(loop: ast.For) -> list[tuple[ast.Assign, ast.expr]]:
+    """The packet loads of the loop body in their order, each with what it loads: the
+    load with the values of its row in place of their names, such as the row's index
+    ``start = (rows.iterator + row).load()``.  (The unrolled copies of sibling loops
+    choose these names differently.)  A name that is left holds what it held ahead of
+    the loop, unless the body binds it."""
+    needed: set[str] = set()
+    for statement in reversed(loop.body):
+        is_load = _packet_load_parts(statement) is not None
+        if is_load or needed & _names_bound([statement]):
+            needed |= _names_read(statement)
+    result = []
     values: dict[str, ast.expr] = {}
-    for inner in loop.body:
-        if isinstance(inner, ast.Assign) and (name := _plain_target(inner)) is not None:
-            counts[name] = counts.get(name, 0) + 1
-            if _is_relocatable_statement(inner, allow_load=False, tensor_names={}):
-                values[name] = inner.value
-    return {name: value for name, value in values.items() if counts[name] == 1}
+    for statement in loop.body:
+        if _packet_load_parts(statement) is not None:
+            load = cast("ast.Assign", statement)
+            result.append((load, _with_values(load.value, values)))
+        bound = needed & _names_bound([statement])
+        value = None
+        if (
+            bound
+            and isinstance(statement, ast.Assign)
+            and _is_relocatable_statement(statement, allow_load=True, tensor_names=())
+        ):
+            value = _with_values(statement.value, values)
+        for name in bound:
+            values.pop(name, None)
+        if value is not None and _is_small(value):
+            values[cast("str", _plain_target(statement))] = value
+    return result
 
 
-def _canonical_text(expr: ast.expr, definitions: dict[str, ast.expr]) -> str:
-    """``expr`` with the loop-local definitions inlined (bounded depth)."""
+def _is_small(value: ast.expr) -> bool:
+    """Whether ``value`` may stand in place of its name."""
+    nodes, levels, level = 0, 0, cast("list[ast.AST]", [value])
+    while level and nodes <= _MAX_VALUE_NODES and levels <= _MAX_VALUE_LEVELS:
+        nodes += len(level)
+        levels += 1
+        level = [child for node in level for child in ast.iter_child_nodes(node)]
+    return nodes <= _MAX_VALUE_NODES and levels <= _MAX_VALUE_LEVELS
 
-    class Inline(ast.NodeTransformer):
-        def __init__(self) -> None:
-            self.depth = 0
 
-        def visit_Name(self, node: ast.Name) -> ast.AST:
-            value = definitions.get(node.id)
-            if value is None or self.depth > 24 or not isinstance(node.ctx, ast.Load):
+def _with_values(expr: ast.expr, values: Mapping[str, ast.expr]) -> ast.expr:
+    """``expr`` with the ``values`` in place of their names."""
+    return substitute_names(_clone(expr), values, clone=_clone)
+
+
+def _reads_only(expr: ast.expr, tensors: Collection[str]) -> bool:
+    """Whether all that ``expr`` reads from memory is elements of ``tensors``."""
+
+    class Addresses(ast.NodeTransformer):
+        """Puts its address, and a packet's predicate, in place of each load of them."""
+
+        def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+            self.generic_visit(node)
+            is_load = isinstance(node.value, ast.Name) and node.value.id in tensors
+            return node.slice if is_load else node
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            self.generic_visit(node)
+            access = match_packet_access(node)
+            if (
+                access is None
+                or not access.is_load
+                or _pointer_root(access.pointer) not in tensors
+            ):
                 return node
-            self.depth += 1
-            try:
-                return self.visit(_clone(value))
-            finally:
-                self.depth -= 1
+            parts = [access.pointer, access.predicate]
+            return ast.Tuple([part for part in parts if part is not None], ast.Load())
 
-    return ast.unparse(Inline().visit(_clone(expr)))
+    return not _reads_memory(Addresses().visit(_clone(expr)))
+
+
+def _names_bound(statements: Iterable[ast.AST]) -> set[str]:
+    """The names that ``statements`` write, or bind as the target of a loop."""
+    found: set[str] = set()
+    for statement in statements:
+        found |= _names_written(statement)
+        found |= {name.id for name in loop_target_names(statement)}
+    return found
 
 
 class _RewritePacketReads(ast.NodeTransformer):
@@ -2662,7 +2756,7 @@ def sink_grid_vector_loops(
     """Sink every recorded grid V-loop that encloses a vectorizable serial
     reduction nest; bodies outside the proven forms are left untouched.
 
-    A V-loop the pass declines is tried once more on its copy from
+    A V-loop the pass declines is tried again on its copy from
     ``uniform_load_predicates`` (over ``constexpr_values``, the static values
     of the body's constexpr names), when that proof changed a statement of
     it: a lane quotient that divides the chunk base, wherever it stands, or
@@ -2678,8 +2772,16 @@ def sink_grid_vector_loops(
     element; a vector load may move above a segment's stores into
     such a tensor.  ``wide_packet_hints`` is the ``cute_wide_packet_hints``
     config knob: hinted 32-byte packets take their ``_32b`` helpers
-    (``cache_policy_loads.hint_wide_packets``).  An update in place packs only
-    with ``traced_tensors`` (``_packable_store_statements``).
+    (``cache_policy_loads.hint_wide_packets``).
+
+    ``traced_tensors`` says that every launch has the tensors where the trace has
+    them.  Only then an update in place packs (``_packable_store_statements``),
+    and the copy's predicates follow the masks that names hold
+    (``named_masks``).  Elsewhere such a load takes one element at a time, at any
+    address, as the proof of a packet's base is wrong for some tensors that the
+    wrapper places (KNOWN_GAPS.md,
+    cute-packet-base-proof-places-views-on-the-stand-in and
+    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace).
 
     Returns the body, whether any V-loop was sunk and whether this pass
     unrolled a lane loop itself (``lane_unroll``; a sunk nest whose loads are
@@ -2717,12 +2819,13 @@ def sink_grid_vector_loops(
         )
     )
 
-    # The V-loops (by ``id``) the first walk declined.  They stay in the body
-    # as they were, so the second walk finds them by identity.
-    declined: set[int] = set()
+    # The V-loops (by ``id``) that no walk sank so far, and the loads that were in the
+    # way at the last try.  They stay in the body as they were, so the next walk finds
+    # them by identity.
+    declined: dict[int, tuple[ast.For, frozenset[str]]] = {}
 
     def visit(
-        stmts: list[ast.AST], uniform: Mapping[int, ast.For] | None
+        stmts: list[ast.AST], candidates: Mapping[int, ast.For] | None
     ) -> list[ast.AST]:
         nonlocal fired, unrolled
         result: list[ast.AST] = []
@@ -2735,9 +2838,9 @@ def sink_grid_vector_loops(
                 and constexpr[1] == fact.vec_width
                 and isinstance(stmt, ast.For)
             ):
-                # The second walk tries the V-loops the first declined, on
-                # the copies the lane-invariance proof rewrote.
-                vloop = stmt if uniform is None else uniform.get(id(stmt))
+                # The first walk tries every V-loop, the next ones those of
+                # ``candidates``: a declined one, or its copy.
+                vloop = stmt if candidates is None else candidates.get(id(stmt))
                 if vloop is not None:
                     sinker = _Sinker(
                         vloop,
@@ -2753,26 +2856,35 @@ def sink_grid_vector_loops(
                         trace_lists,
                         traced_tensors,
                     )
+                    in_the_way: frozenset[str] = frozenset()
                     try:
                         replacement = sinker.run()
-                    except _Unsupported:
+                    except _Unsupported as refusal:
                         replacement = None
+                        in_the_way = refusal.loads
                     if replacement is not None:
                         _reuse_sibling_packets(replacement, cacheable, new_var)
                         result.extend(replacement)
                         fired = True
                         unrolled = unrolled or sinker.lane_loops_unrolled > 0
+                        declined.pop(id(stmt), None)
                         continue
-                    declined.add(id(stmt))
+                    declined[id(stmt)] = stmt, in_the_way
             for field in ("body", "orelse"):
                 inner = getattr(stmt, field, None)
                 if isinstance(inner, list) and inner:
-                    setattr(stmt, field, visit(inner, uniform))
+                    setattr(stmt, field, visit(inner, candidates))
             result.append(stmt)
         return result
 
-    result = visit(body, None)
-    if declined and loads:
+    def sink(
+        stmts: list[ast.AST], candidates: Mapping[int, ast.For] | None
+    ) -> list[ast.AST]:
+        """The V-loops as they are, then the copies that the lane-invariance proof
+        rewrote."""
+        result = visit(stmts, candidates)
+        if not declined or not loads:
+            return result
         # Only the loops the first walk declined: a loop it sank left its
         # per-lane loops behind, and those keep the code it gave them.
         uniform = {
@@ -2784,11 +2896,22 @@ def sink_grid_vector_loops(
                 load_predicate=partial(
                     _guards_recorded_load, loads=loads, rename_groups=rename_groups
                 ),
+                named_masks=traced_tensors,
             ).items()
             if loop in declined
         }
-        if uniform:
-            result = visit(result, uniform)
+        return visit(result, uniform) if uniform else result
+
+    result = sink(body, None)
+    while apart := {
+        key
+        for _, in_the_way in declined.values()
+        for key in in_the_way & loads.keys()
+        if loads[key].through_graphs
+    }:
+        # (These keep a load for each lane.)
+        loads = {key: fact for key, fact in loads.items() if key not in apart}
+        result = sink(result, {loop: stmt for loop, (stmt, _) in declined.items()})
     return result, fired, unrolled
 
 
