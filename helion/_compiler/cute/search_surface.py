@@ -2767,6 +2767,7 @@ def record_tile_loop_facts(
     from .loop_nesting import boundary_only_grid_blocks
     from .loop_nesting import innermost_loop_reduction_blocks
     from .loop_nesting import tile_loop_facts
+    from .nested_reductions import nested_reductions
 
     path_reductions, strategy_paths = tile_loop_facts(
         env, device_ir, device_ir.graphs, config_spec.reduction_block_ids
@@ -2776,6 +2777,7 @@ def record_tile_loop_facts(
         device_ir, device_ir.graphs
     )
     config_spec.cute_tile_strategy_paths = strategy_paths
+    config_spec.cute_nested_reductions = nested_reductions(env, device_ir.graphs)
     fixed = {
         block_id: source.value
         for path in config_spec.cute_tile_loop_paths

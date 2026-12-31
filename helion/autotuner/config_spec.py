@@ -1486,6 +1486,9 @@ class ConfigSpec:
         # blocks: every root's grid and every tile loop, so a path repeats
         # when loops share their blocks.
         self.cute_tile_strategy_paths: tuple[TileLoopPath, ...] = ()
+        # The blocks of the persistent reductions of which the first reduces the
+        # results of the second (``cute.nested_reductions``).
+        self.cute_nested_reductions: tuple[tuple[int, int], ...] = ()
         self.cute_inactive_tile_block_ids: set[int] = set()
         # The loops of the ``cute_tile_loop_paths`` (block-id tuples) the
         # per-thread planner lays out N-D whatever their ``flatten_loops`` entry
@@ -2292,6 +2295,8 @@ class ConfigSpec:
         self.cute_fragment_producer_cache_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_producer_cache_search_enabled = False
         self.cute_fragment_register_lanes_root_ids: frozenset[int] = frozenset()
+        # What these roots reduce (``fragment_registers.reduced_values``).
+        self.cute_fragment_register_values: tuple[tuple[int, tuple[int, ...]], ...] = ()
         self.cute_fragment_register_lanes_search_enabled = False
         self.cute_fragment_register_warp_sums_search_enabled = False
         self.cute_fragment_register_load_root_ids: frozenset[int] = frozenset()

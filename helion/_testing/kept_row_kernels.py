@@ -103,7 +103,7 @@ def kept_row_sums_less_maxima(y: torch.Tensor, out: torch.Tensor) -> torch.Tenso
     return out
 
 
-# ``kept_row_sums_summed`` on ``y`` of [3, 32, 4]: the row that the first
+# ``kept_row_maxima_summed`` on ``y`` of [3, 32, 4]: the row that the first
 # reduction keeps and the second reduces, walked by the looped strategy on
 # two threads in packets of two lanes.
 SUMMED_ROW_LOOPED: dict[str, object] = {
@@ -115,11 +115,11 @@ SUMMED_ROW_LOOPED: dict[str, object] = {
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def kept_row_sums_summed(y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    """``out[r] = y[r, :, :].sum(-1).sum(-1)``: the first reduction keeps the
-    row and the second reduces it."""
+def kept_row_maxima_summed(y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``out[r] = y[r, :, :].amax(-1).sum(-1)``: the first reduction keeps the
+    row and the second reduces it.  (Two sums would be one over both axes.)"""
     for tile in hl.tile(y.size(0)):
-        out[tile] = y[tile, :, :].sum(-1).sum(-1)
+        out[tile] = y[tile, :, :].amax(-1).sum(-1)
     return out
 
 

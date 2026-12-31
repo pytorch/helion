@@ -7,13 +7,25 @@ requires static_shapes so a later input cannot change the view's strides.
 ``merge_reduction_dims`` then rewrites the producers of each tagged chain's
 input to read ``x.flatten(1, 2)`` instead of ``x`` and replaces the chain
 with a single reduction. Chains it cannot rewrite stay chains of single-dim
-reductions, except on a backend whose ``requires_merged_reduction_dims`` is
-set (CuTe). Such a backend must either select a required complete-coordinate
-owner for that chain or refuse it with ``BackendUnsupported``.
+reductions.
+
+A backend whose ``requires_merged_reduction_dims`` is set (CuTe) lowers one
+reduction with every layout it has, and two with few. For it
+
+* the values that a chain reduces may have other readers, as in a group norm,
+  ``out[a, b, :, :] = (v - v.mean((-1, -2), True)) * scale``: where all that is
+  computed along the dims is a reduction over both of them, a pointwise op or a
+  store, all of it takes the flattened dim (``_Merger.region``);
+* a reduction that the kernel writes as such a chain, ``x.sum(-1).sum(-1)``, is
+  one too (``_tag_written_chains``);
+* a chain of uint8 extrema, the votes of ``any`` and ``all``, needs an owner of the
+  complete tensors where it cannot be rewritten, and is refused without one
+  (``Backend.defer_unmerged_reduction_chain``).
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import itertools
 from typing import TYPE_CHECKING
@@ -30,6 +42,7 @@ from .. import exc
 from ..language._decorators import args_to_proxies
 from ..language._tracing_ops import _host_tensor
 from ..language.memory_ops import load
+from ..language.memory_ops import store
 from .compile_environment import CompileEnvironment
 from .host_function import HostFunction
 from .indexing_strategy import is_block_size_index
@@ -43,6 +56,7 @@ from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from .variable_origin import FlattenOrigin
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from collections.abc import Sequence
     from typing import Any
 
@@ -72,6 +86,25 @@ class _ReductionChain:
     keepdim: bool
     kwargs: dict[str, Any]
     nodes: frozenset[str]
+    #: Whether the kernel wrote the single-dim reductions itself.
+    written: bool = False
+
+    def source(self, result: Node) -> Node:
+        """What the chain with the result ``result`` reduces."""
+        source = result
+        # Reduction and cast nodes have one tensor input.
+        while source is result or source.name in self.nodes:
+            source = cast("Node", source.args[0])
+        return source
+
+    def votes(self, source: Node) -> bool:
+        """Whether it finds if any or all of the truth values ``source`` holds are set."""
+        return (
+            not self.written
+            and source.meta["val"].dtype == torch.uint8
+            and self.op
+            in (torch.ops.aten.amax.default.name(), torch.ops.aten.amin.default.name())
+        )
 
 
 def _tensor_proxy_node(
@@ -184,6 +217,76 @@ def chain_reduction_dims(
     return decomp
 
 
+def _single_dim_reduction(node: Node) -> tuple[int, bool, dict[str, Any]] | None:
+    """The dim, the ``keepdim`` and the other keywords of a reduction over one dim that
+    can be merged with another."""
+    if node.target not in _MERGE_OPS.values():
+        return None
+    kwargs = {**node.kwargs}
+    source, dims, *rest = [*node.args, kwargs.pop("dim", None)][:3]
+    keepdim = kwargs.pop("keepdim", rest[0] if rest and rest[0] is not None else False)
+    if (
+        not isinstance(source, Node)
+        or not isinstance(dims, (list, tuple))
+        or len(dims) != 1
+        or not isinstance(dims[0], int)
+        or not (rank := source.meta["val"].ndim)
+    ):
+        return None
+    return dims[0] % rank, bool(keepdim), kwargs
+
+
+def _tag_written_chains(graph: Graph) -> None:
+    """Tag the last of several reductions of one kind that stand one behind the other,
+    as ``chain_reduction_dims`` tags its own.
+
+    (Not of means: the sum of all elements can overflow where a mean of means does
+    not.)"""
+    chains: dict[Node, _ReductionChain] = {}
+    tags = [node.meta[_META_KEY] for node in graph.nodes if _META_KEY in node.meta]
+    # (The result of such a chain can be a cast behind its reductions.)
+    tagged = {name for tag in tags for name in tag.nodes}
+    for node in graph.nodes:
+        if (
+            node.name in tagged
+            or node.target is torch.ops.aten.mean.dim
+            or (own := _single_dim_reduction(node)) is None
+        ):
+            continue
+        dim, keepdim, kwargs = own
+        source = cast("Node", node.args[0])
+        inner = chains.get(source)
+        dims = [dim]
+        nodes = {node.name}
+        if (
+            inner is not None
+            and len(source.users) == 1
+            and inner.op == node.target.name()
+            and inner.keepdim == keepdim
+            # (A sum in a type of its own rounds the inner one differently.)
+            and source.meta["val"].dtype == node.meta["val"].dtype
+        ):
+            if not keepdim:
+                rank = source.meta["val"].ndim + len(inner.dims)
+                dim = [d for d in range(rank) if d not in inner.dims][dim]
+            if dim not in inner.dims:
+                del chains[source]
+                dims = [*inner.dims, dim]
+                nodes |= inner.nodes
+                kwargs = inner.kwargs
+        chains[node] = _ReductionChain(
+            op=node.target.name(),
+            dims=sorted(dims),
+            keepdim=keepdim,
+            kwargs=kwargs,
+            nodes=frozenset(nodes),
+            written=True,
+        )
+    for node, chain in chains.items():
+        if len(chain.dims) > 1:
+            node.meta[_META_KEY] = chain
+
+
 def merge_reduction_dims(graphs: Sequence[GraphInfo]) -> set[int]:
     """Merge the dims of each tagged reduction chain in ``graphs`` that allows
     it; returns the block ids of the rdims the merged dims had."""
@@ -198,12 +301,16 @@ def merge_reduction_dims(graphs: Sequence[GraphInfo]) -> set[int]:
 
     replaced: set[int] = set()
     excluded: dict[int, torch.Tensor | None] | None = None
+    # How many nodes read or write each storage.
+    accesses: Counter[int] = Counter()
     # Shared across graphs, so each flattened view is one kernel argument
     flat_views: dict[tuple[int, int, int], torch.Tensor] = {}
     # a replaced chain's result -> its replacement, which later chains reduce
     replacements: dict[Node, Node] = {}
     for graph_info in graphs:
         graph = graph_info.graph
+        if enabled and env.backend.requires_merged_reduction_dims:
+            _tag_written_chains(graph)
         tagged_nodes = [node for node in graph.nodes if _META_KEY in node.meta]
         if not tagged_nodes:
             continue
@@ -216,17 +323,21 @@ def merge_reduction_dims(graphs: Sequence[GraphInfo]) -> set[int]:
                 node.meta.pop(_META_KEY)
             continue
         flat_nodes: dict[tuple[Node, int, int], Node] = {}
+        chains = {
+            node: cast("_ReductionChain", node.meta.pop(_META_KEY))
+            for node in tagged_nodes
+        }
         for node in tagged_nodes:
-            tag = cast("_ReductionChain", node.meta.pop(_META_KEY))
-            source = node
-            # Reduction and cast nodes have one tensor input.
-            while source is node or source.name in tag.nodes:
-                source = cast("Node", source.args[0])
+            if node not in chains:
+                continue  # merged with an earlier one
+            tag = chains[node]
+            source = tag.source(node)
             dims = tag.dims
             if any(b != a + 1 for a, b in itertools.pairwise(dims)):
-                require_chain_support(
-                    "multi-dimensional reductions over non-adjacent dimensions"
-                )
+                if tag.votes(source):
+                    require_chain_support(
+                        "multi-dimensional reductions over non-adjacent dimensions"
+                    )
                 continue
             if excluded is None:
                 # Leave store and atomic targets unmerged: a merged load reads
@@ -239,10 +350,10 @@ def merge_reduction_dims(graphs: Sequence[GraphInfo]) -> set[int]:
                         # A raw snippet or a distributed op may write any
                         # tensor it is given (``memory_effects``).
                         for target, kind, _reach in memory_effects(n):
+                            storages = _storage_ids(graphs, info.graph_id, target)
+                            accesses.update(storages)
                             if kind != "read":
-                                excluded_ids.update(
-                                    _storage_ids(graphs, info.graph_id, target)
-                                )
+                                excluded_ids.update(storages)
                 excluded = dict.fromkeys(excluded_ids)
                 if excluded:
                     remaining = len(excluded)
@@ -261,52 +372,33 @@ def merge_reduction_dims(graphs: Sequence[GraphInfo]) -> set[int]:
                                 break
             merger = _Merger(source, dims, flat_views, flat_nodes, excluded)
             if (chain := merger.chain(source, node, tag.nodes)) is None:
-                if env.backend.defer_unmerged_reduction_chain(
-                    node, source, tuple(dims)
+                if (
+                    env.backend.requires_merged_reduction_dims
+                    and (region := merger.region(source, chains, accesses))
+                    # (Votes alone have a lowering of their own, or are refused.)
+                    and not region.votes_alone()
                 ):
-                    continue
-                require_chain_support(
-                    "multi-dimensional reduction cannot be flattened without "
-                    "changing its layout or merging a writable tensor; "
-                    "use the Triton backend for chained reductions"
-                )
-                continue
-            if merger.needs_alias_guard:
-                register_tensor_alias_specializations(env)
-            merged = merger.clone(source)
-            with graph.inserting_before(node.next):
-                result = _new_node(
-                    # Emit the single-axis ATen op directly: decomposing it
-                    # again would recreate the chain being replaced.
-                    graph,
-                    _MERGE_OPS[tag.op],
-                    (merged, [dims[0]], tag.keepdim),
-                    tag.kwargs,
-                    node.meta,
-                )
-                for d in dims[1:] if tag.keepdim else ():
-                    result = _new_node(
-                        graph,
-                        torch.ops.aten.unsqueeze.default,
-                        (result, d),
-                        {},
-                        node.meta,
+                    replacements.update(region.flatten())
+                    replaced.update(merger.block_ids())
+                    for result in region.chains:
+                        del chains[result]
+                elif (
+                    not tag.written
+                    and not env.backend.defer_unmerged_reduction_chain(
+                        node, source, tuple(dims)
                     )
-            node.replace_all_uses_with(result)
-            replacements[node] = result
-            replaced.update(
-                b for s in merger.sizes if (b := env.get_block_id(s)) is not None
-            )
-            # Erase the replaced chain and the producers only it used
-            dead = (
-                chain
-                | {n for n, k in merger.kinds.items() if k == "merge"}
-                | {cast("Node", n.args[0]) for n in merger.flat_loads}
-            )
-            # FX nodes compare by their topological position in the graph.
-            for dead_node in sorted(dead, reverse=True):
-                if not dead_node.users:
-                    graph.erase_node(dead_node)
+                    and tag.votes(source)
+                ):
+                    require_chain_support(
+                        "multi-dimensional reduction cannot be flattened without "
+                        "changing its layout or merging a writable tensor; "
+                        "use the Triton backend for chained reductions"
+                    )
+                continue
+            replacements[node] = merger.reduce(node, tag)
+            replaced.update(merger.block_ids())
+            merger.erase(chain)
+            del chains[node]
     if replacements:
         from .device_ir import NodeArgsGraphInfo
 
@@ -341,6 +433,31 @@ def _source_meta(meta: dict[str, object]) -> dict[str, object]:
     return {k: meta[k] for k in ("location", "stack_trace", "seq_nr") if k in meta}
 
 
+@dataclass
+class _Region:
+    """Values along the merged dims that all take the flattened one: the ``chains`` that
+    reduce them (by their results, in the order of the graph), the nodes of each, and the
+    stores of ``merger``."""
+
+    merger: _Merger
+    chains: dict[Node, _ReductionChain]
+    nodes: dict[Node, set[Node]]
+
+    def votes_alone(self) -> bool:
+        return all(tag.votes(tag.source(result)) for result, tag in self.chains.items())
+
+    def flatten(self) -> dict[Node, Node]:
+        """Rewrite the region; returns the replacement of each chain's result."""
+        merger = self.merger
+        replacements = {
+            result: merger.reduce(result, tag) for result, tag in self.chains.items()
+        }
+        for node in sorted(merger.flat_stores):
+            merger.store(node)
+        merger.erase(set().union(*self.nodes.values()))
+        return replacements
+
+
 class _Merger:
     """Rewrites the producers of a reduction's input over the merged dims.
 
@@ -364,6 +481,9 @@ class _Merger:
         self.sizes = [val.size(d) for d in dims]
         self.kinds: dict[Node, str | None] = {}
         self.flat_loads: dict[Node, tuple[int, int]] = {}
+        self.flat_stores: dict[Node, tuple[int, int]] = {}
+        #: The host tensors of the stores that were replaced.
+        self.stored_hosts: set[Node] = set()
         self.flat_views = flat_views
         # (host tensor node, merged dims) -> its flattened view's node
         self.flat_nodes = flat_nodes
@@ -406,23 +526,23 @@ class _Merger:
             return "merge"
         return None
 
+    def _chain_nodes(self, result: Node, chain_nodes: frozenset[str]) -> set[Node]:
+        chain: set[Node] = set()
+        stack = [result]
+        while stack:
+            n = stack.pop()
+            if (n is result or n.name in chain_nodes) and n not in chain:
+                chain.add(n)
+                stack.extend(n.all_input_nodes)
+        return chain
+
     def chain(
         self, source: Node, result: Node, chain_nodes: frozenset[str]
     ) -> set[Node] | None:
         """Prove the mergeable producers and terminal chain have no outside users."""
         if self.kind(source) != "merge":
             return None
-        chain: set[Node] = set()
-        stack = [result]
-        while stack:
-            n = stack.pop()
-            if (
-                (n is result or n.name in chain_nodes)
-                and n not in chain
-                and n not in self.kinds
-            ):
-                chain.add(n)
-                stack.extend(n.all_input_nodes)
+        chain = self._chain_nodes(result, chain_nodes)
         if all(
             user in chain or self.kinds.get(user) == "merge"
             for node, kind in self.kinds.items()
@@ -462,8 +582,18 @@ class _Merger:
                 self.env, tensor, written, runtime_proof=disjoint_inputs
             ):
                 return None
-        index = cast("list[Argument]", node.args[1])
-        first = node.meta["val"].ndim + self.offsets[0]
+        return self._flat_slices(
+            tensor,
+            cast("list[Argument]", node.args[1]),
+            node.meta["val"].ndim + self.offsets[0],
+        )
+
+    def _flat_slices(
+        self, tensor: torch.Tensor, index: list[Argument], first: int
+    ) -> tuple[int, int] | None:
+        """The positions in ``index`` and in ``tensor`` of the ``:`` slices that are
+        the merged dims, of which ``first`` is the first among those of the indexed
+        shape."""
         merged = range(first, first + len(self.offsets))
         out_dim = tensor_dim = 0
         slices: list[tuple[int, int]] = []
@@ -509,6 +639,141 @@ class _Merger:
             return None
         return slices[0]
 
+    def _flat_store(self, node: Node, accesses: Mapping[int, int]) -> int | None:
+        """The place in the index of the merged dims of ``store(out, [..., :, :,
+        ...], value)``, where nothing else reads or writes ``out``."""
+        if node.target is not store or any(a is not None for a in node.args[3:]):
+            return None
+        host = node.args[0]
+        index = cast("list[Argument]", node.args[1])
+        if not (isinstance(host, torch.fx.Node) and host.target is _host_tensor):
+            return None
+        tensor = host.meta["val"]
+        if accesses.get(cast("int", _storage_id(tensor))) != 1:
+            return None
+        rank = 0
+        for k in index:
+            value = k.meta["val"] if isinstance(k, torch.fx.Node) else k
+            rank += not isinstance(value, (int, torch.SymInt)) or is_block_size_index(
+                value
+            )
+        flat = self._flat_slices(tensor, [*index], rank + self.offsets[0])
+        # (A value with a size of 1 along a slice is stored in each of its places.)
+        if flat is None or not all(
+            self.env.known_equal(tensor.size(flat[1] + i), self._extent(size))
+            for i, size in enumerate(self.sizes)
+        ):
+            return None
+        self.flat_stores[node] = flat
+        return flat[0]
+
+    def region(
+        self,
+        source: Node,
+        chains: Mapping[Node, _ReductionChain],
+        accesses: Mapping[int, int],
+    ) -> _Region | None:
+        """Prove that everything along the merged dims can use the flattened one, where
+        other nodes than ``source``'s chain read them too: ``chains`` (by their
+        results) over the same dims, pointwise ops, and stores.
+        ``accesses`` counts the nodes that read or write each storage."""
+        if self.kind(source) != "merge":
+            return None
+        inside: dict[Node, set[Node]] = {}
+        seen: set[Node] = set()
+        while left := [
+            n for n, k in self.kinds.items() if k == "merge" and n not in seen
+        ]:
+            for node in left:
+                seen.add(node)
+                reductions = {
+                    result: tag
+                    for result, tag in chains.items()
+                    if tag.source(result) is node
+                    and [d - node.meta["val"].ndim for d in tag.dims] == self.offsets
+                }
+                for user in node.users:
+                    result = next(
+                        (
+                            r
+                            for r, t in reductions.items()
+                            if user is r or user.name in t.nodes
+                        ),
+                        None,
+                    )
+                    if result is not None:
+                        inside[result] = self._chain_nodes(
+                            result, reductions[result].nodes
+                        )
+                    elif (
+                        self._flat_store(user, accesses) is None
+                        and self.kind(user) != "merge"
+                    ):
+                        return None
+        return _Region(
+            self, {result: chains[result] for result in sorted(inside)}, inside
+        )
+
+    def reduce(self, node: Node, tag: _ReductionChain) -> Node:
+        """Replace the chain with the result ``node`` by one reduction of the merged
+        dims of its source."""
+        if self.needs_alias_guard:
+            register_tensor_alias_specializations(self.env)
+        graph = node.graph
+        merged = self.clone(tag.source(node))
+        first, *others = tag.dims
+        with graph.inserting_before(node.next):
+            result = _new_node(
+                # Emit the single-axis ATen op directly: decomposing it
+                # again would recreate the chain being replaced.
+                graph,
+                _MERGE_OPS[tag.op],
+                (merged, [first], tag.keepdim),
+                tag.kwargs,
+                node.meta,
+            )
+            for d in others if tag.keepdim else ():
+                result = _new_node(
+                    graph,
+                    torch.ops.aten.unsqueeze.default,
+                    (result, d),
+                    {},
+                    node.meta,
+                )
+        node.replace_all_uses_with(result)
+        if node in self.kinds:
+            # (Other values along the merged dims read it with a size of 1 in each.)
+            self.kinds[result] = self.kinds[node]
+        return result
+
+    def store(self, node: Node) -> None:
+        """Replace the store ``node`` of merged dims by one of the flattened dim."""
+        host, index, value, *rest = cast("tuple[Node, ...]", node.args)
+        index_pos, tensor_dim = self.flat_stores[node]
+        self.stored_hosts.add(host)
+        flat = self._flat_host(host, tensor_dim)
+        entries = [*cast("list[Argument]", index)]
+        entries[index_pos : index_pos + len(self.offsets)] = [slice(None)]
+        merged = self.clone(value)
+        with node.graph.inserting_before(node):
+            stored = node.graph.call_function(store, (flat, entries, merged, *rest))
+            stored.meta = {**node.meta}
+        node.graph.erase_node(node)
+
+    def erase(self, chain: set[Node]) -> None:
+        """Erase a replaced ``chain``, and the producers and the host tensors that
+        nothing else uses."""
+        hosts = {cast("Node", n.args[0]) for n in self.flat_loads} | self.stored_hosts
+        dead = chain | {n for n, k in self.kinds.items() if k == "merge"} | hosts
+        # FX nodes compare by their topological position in the graph.
+        for dead_node in sorted(dead, reverse=True):
+            if not dead_node.users:
+                dead_node.graph.erase_node(dead_node)
+
+    def block_ids(self) -> set[int]:
+        """The rdims that the merged dims had."""
+        return {b for s in self.sizes if (b := self.env.get_block_id(s)) is not None}
+
     def _extent(self, size: int | torch.SymInt) -> int | torch.SymInt:
         """``size``, or the extent of the rdim it is the block size of."""
         block_id = self.env.get_block_id(size)
@@ -548,9 +813,9 @@ class _Merger:
         self.cloned[node] = result
         return result
 
-    def _clone_load(self, node: Node, index_pos: int, tensor_dim: int) -> Node:
-        """``load(x.flatten(...), [..., :, ...])``, inserted after ``node``."""
-        host = cast("Node", node.args[0])
+    def _flat_host(self, host: Node, tensor_dim: int) -> Node:
+        """The node of ``host``'s view whose merged dims, from ``tensor_dim`` on, are
+        one."""
         end = tensor_dim + len(self.offsets) - 1
         key = (id(host.meta["val"]), tensor_dim, end)
         if (tensor := self.flat_views.get(key)) is None:
@@ -563,14 +828,20 @@ class _Merger:
         if (flat := self.flat_nodes.get((host, tensor_dim, end))) is None:
             origin = HostFunction.current().tensor_to_origin[tensor]
             # right after the host tensor, so before every load of it
-            with node.graph.inserting_before(host.next):
-                flat = node.graph.call_function(
+            with host.graph.inserting_before(host.next):
+                flat = host.graph.call_function(
                     _host_tensor,
                     (origin.host_str(),),
                     name=origin.suggest_var_name(),
                 )
                 flat.meta = {**_source_meta(host.meta), "val": tensor}
             self.flat_nodes[host, tensor_dim, end] = flat
+        return flat
+
+    def _clone_load(self, node: Node, index_pos: int, tensor_dim: int) -> Node:
+        """``load(x.flatten(...), [..., :, ...])``, inserted after ``node``."""
+        flat = self._flat_host(cast("Node", node.args[0]), tensor_dim)
+        tensor = flat.meta["val"]
         index = [*cast("list[Argument]", node.args[1])]
         # Each accepted slice spans its whole original axis, including 0:n.
         index[index_pos] = slice(None)

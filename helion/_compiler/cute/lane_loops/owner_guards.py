@@ -43,6 +43,8 @@ from .._ast_pass_utils import names_stored_or_deleted
 from ..persistent_branch_vec import PACKET_STORE_BYTES
 from ..reduce_call import ReduceCall
 from ..reduce_call import ReduceScope
+from ..reduce_call import int_keyword
+from ..reduce_call import runtime_lane_type
 from ..thread_budget import MAX_THREADS_PER_BLOCK
 from .markers import _CUTE_THREAD_VARYING_INTRINSICS
 from .markers import _int_literal
@@ -395,6 +397,90 @@ def _grouped_shared_reduce(
     return call.args[0], reduced
 
 
+def block_dim_definitions(threads: Mapping[int, int]) -> dict[str, ast.AST]:
+    """The launch's ``threads`` along each axis as scalar definitions, which the thread
+    provenance of a body reads (``_grouped_reduce``)."""
+    return {
+        _BLOCK_DIM.format(axis): ast.Constant(value=threads.get(axis, 1))
+        for axis in range(3)
+    }
+
+
+_BLOCK_DIM = "cute.arch.block_dim()[{}]"
+
+
+def _grouped_reduce(
+    stmt: ast.AST,
+    scalar_definitions: Mapping[str, ast.AST] | None,
+) -> tuple[ast.expr, frozenset[int]] | None:
+    """The input of a reduce over groups of consecutive threads assigned by
+    ``stmt``, and the thread axes it reduces over: those that move a thread
+    within its group (``cute.arch.warp_reduction_*``, the grouped reduces of
+    ``reduce_helpers``) among the threads of one residue modulo ``pre``.
+
+    The threads along each axis are ``block_dim_definitions``; without them,
+    :func:`_grouped_shared_reduce` still reads a reduce of one group.
+    """
+    shared = _grouped_shared_reduce(stmt, scalar_definitions)
+    if shared is not None or not is_name_assign(stmt):
+        return shared
+    definitions = dict(scalar_definitions or {})
+    counts = [definitions.get(_BLOCK_DIM.format(axis)) for axis in range(3)]
+    if not all(
+        isinstance(count, ast.Constant) and type(count.value) is int for count in counts
+    ):
+        return None
+    x, y, z = (cast("int", cast("ast.Constant", count).value) for count in counts)
+    extents = {0: x, 1: y, 2: z}
+    flattened: dict[int, int] | None = {0: 1, 1: x, 2: x * y}
+    call: ast.expr = stmt.value
+    while (
+        isinstance(call, ast.Call)
+        and call_path_str(call.func) in _SCALAR_CASTS
+        and len(call.args) == 1
+        and not call.keywords
+    ):
+        (call,) = call.args
+    if not isinstance(call, ast.Call) or not call.args:
+        return None
+    if (call_path_str(call.func) or "").startswith("cute.arch.warp_reduction"):
+        pre, span, whole = 1, int_keyword(call, "threads_in_group"), True
+    else:
+        reduce = ReduceCall.parse(call)
+        if reduce is None or reduce.scope not in (
+            ReduceScope.WARP,
+            ReduceScope.SHARED_TWO_STAGE,
+        ):
+            return None
+        pre, span, whole = reduce.pre, reduce.group_span, False
+        lane = _resolve_scalar_definition(call.args[3], definitions)
+        if runtime_lane_type(lane) is None:
+            if not isinstance(lane, ast.expr) or isinstance(lane, ast.Name):
+                return None
+            flattened = _linear_thread_axis_strides(lane)
+    if flattened is None or not pre or not span or pre < 0 or span % pre:
+        return None
+    reduced = set()
+    for axis, stride in flattened.items():
+        reach = stride * extents[axis]
+        if extents[axis] == 1 or stride % span == 0:
+            continue
+        # The reduced axis may be longer than the group, where another reduction has
+        # more threads on it: a group of a grouped reduce has all of the data that is
+        # reduced, past its threads the axis holds no result, and the writer that a
+        # guard leaves is the axis's first thread.  (The first stage of a cluster's
+        # online reduction is such a call over a part, whose results the second stage
+        # overwrites ahead of every store.)  ``cute.arch.warp_reduction_*`` may be the
+        # first stage of a longer one, whose groups each hold a part.
+        if stride % pre == 0 and (
+            span % reach == 0 or (not whole and stride == pre and reach % span == 0)
+        ):
+            reduced.add(axis)
+        elif stride < 0 or pre % reach:
+            return None
+    return call.args[0], frozenset(reduced)
+
+
 def _update_thread_axis_names(
     stmt: ast.AST,
     thread_axis_names: dict[str, frozenset[int]],
@@ -405,10 +491,9 @@ def _update_thread_axis_names(
     The lane-reduction post-pass runs after code generation, when logical block
     provenance has otherwise been erased.  Keeping this small dataflow map lets
     the pass distinguish a real sibling output coordinate from a redundant
-    launch coordinate before it emits a memory write. A one-group
-    shared-memory reduce drops the axes it reduces over
-    (_grouped_shared_reduce()), its lane written inline or, through
-    ``scalar_definitions``, as a name.
+    launch coordinate before it emits a memory write. A reduce over groups
+    of threads drops the axes it reduces over (_grouped_reduce()), its lane
+    written inline or, through ``scalar_definitions``, as a name.
     """
     rw = ReadWrites.from_ast(stmt)
     writes = set(rw.writes)
@@ -420,7 +505,7 @@ def _update_thread_axis_names(
         reduce_axis = _lane_reduce_axis(marker)
         if reduce_axis is not None:
             axes.discard(reduce_axis)
-    grouped = _grouped_shared_reduce(stmt, scalar_definitions)
+    grouped = _grouped_reduce(stmt, scalar_definitions)
     if grouped is not None:
         value, reduced = grouped
         axes = thread_axes_read_by(value, thread_axis_names) - reduced

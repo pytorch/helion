@@ -972,10 +972,9 @@ def _row_tile_groups(
       beside the whole row, the rows of a second tensor of another width).
       A graph rolls one reduction dim
       (``DeviceIR.register_rollable_reductions``), so the second block has no
-      loop and stays persistent beside the row, where the lowering refuses
-      the row layouts: it finds no single owner for the stores that follow
-      the second reduction and no schedule for a reduction nested in the
-      row's lanes.
+      loop and stays persistent beside the row, where the lowering takes only
+      a part of the row layouts: it has no schedule for some reductions nested
+      in the row's lanes.  None was timed there.
     * A kernel with a block size that is no tile axis of the rows: an
       ``hl.tile`` device loop nested in the row loop, the tile of a root
       loop that neither reduces nor sweeps the rows, a registered block size

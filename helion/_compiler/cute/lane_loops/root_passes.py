@@ -42,6 +42,7 @@ from .markers import validate_lane_reduce_owners
 from .nest_check import thread_axis_sizes
 from .nest_check import waits_for_threads
 from .owner_guards import _scalar_uniform_names
+from .owner_guards import block_dim_definitions
 from .placement import place_kept_lane_loops
 from .placement import place_register_tile_accesses
 from .row_copies import check_row_copies
@@ -147,6 +148,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     # ``_helion_lane_reduce`` markers and leave a body without
     # any unchanged: scan for them once instead of in each.
     lane_markers = has_lane_reduce_markers(codegen.device_function.body)
+    block_dims = block_dim_definitions(codegen.launch_thread_axis_sizes())
     if lane_markers:
         codegen.device_function.body = lift_row_copies(
             codegen.device_function,
@@ -172,6 +174,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             proven_disjoint_tensor_pairs=proven_disjoint_pairs,
             proven_tensor_stride_values=codegen.device_function.proven_tensor_stride_values(),
             rename_groups=lane_rename_groups,
+            scalar_definitions=block_dims,
         )
         # A one-thread tile's lane loop holding a vector row's reductions
         # becomes a serial loop of rows: the validation refuses the lane loop.
@@ -244,6 +247,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 ),
                 store_first=knobs.get("cute_register_tile_store_first") is True,
             ),
+            scalar_definitions=block_dims,
             # The barrier proof does not follow the persistent grid loops
             # (``_every_thread_scope``): it starts from the arguments alone.
             every_thread_names=lane_argument_names,

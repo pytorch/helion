@@ -315,6 +315,7 @@
  "test/test_cute_native_warp_reductions.py": 5.5,
  "test/test_cute_nchw_flat_vectors.py": 26.2,
  "test/test_cute_nested_reduction_scopes.py": 4.0,
+ "test/test_cute_nested_reductions.py": 37.2,
  "test/test_cute_nested_row_seeds.py": 66.5,
  "test/test_cute_numeric_extrema.py": 0.9,
  "test/test_cute_nvfp4_attention_sm120.py": 253.5,
