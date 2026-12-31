@@ -577,8 +577,19 @@ def _interpret_bfloat16() -> Iterator[None]:
         return original_binary(lhs, rhs, op)
 
     # Triton implements both products directly on the arrays, bypassing binary_op.
-    def create_fma(x: TensorHandle, y: TensorHandle, z: TensorHandle) -> TensorHandle:
-        if not (x.dtype.scalar == y.dtype.scalar == z.dtype.scalar == tl.bfloat16):
+    def create_fma(
+        x: TensorHandle,
+        y: TensorHandle,
+        z: TensorHandle,
+        rounding_mode: str | None = None,
+    ) -> TensorHandle:
+        if rounding_mode not in (None, "rn") or not (
+            x.dtype.scalar == y.dtype.scalar == z.dtype.scalar == tl.bfloat16
+        ):
+            # Newer Triton passes the mode, "rn" by default. Older builders
+            # accept only the three operands.
+            if rounding_mode is not None:
+                return original_fma(x, y, z, rounding_mode)
             return original_fma(x, y, z)
         with np.errstate(invalid="ignore"):
             product = numeric(x.data) * numeric(y.data)
@@ -610,7 +621,7 @@ def _interpret_bfloat16() -> Iterator[None]:
         original_cast: Callable[..., TensorHandle] = builder.cast_impl
         original_binary: Callable[..., TensorHandle] = builder.binary_op
         original_unary = builder.unary_op
-        original_fma = builder.create_fma
+        original_fma: Callable[..., TensorHandle] = builder.create_fma
         original_dot = builder.create_dot
         stack.enter_context(patch.object(builder, "cast_impl", cast_impl))
         stack.enter_context(patch.object(builder, "binary_op", binary_op))

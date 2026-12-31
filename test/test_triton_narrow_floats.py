@@ -1280,9 +1280,10 @@ def test_interpreted_bfloat16_builder_arguments(
 
     from helion.runtime.triton.launcher import _interpret_bfloat16
 
-    binary, cast = Mock(), Mock()
+    binary, cast, fma = Mock(), Mock(), Mock()
     monkeypatch.setattr(builder, "binary_op", binary)
     monkeypatch.setattr(builder, "cast_impl", cast)
+    monkeypatch.setattr(builder, "create_fma", fma)
     x = TensorHandle(np.array([-1.0, 1 + 3 * 2**-8], dtype=np.float32), tl.float32)
     with _interpret_bfloat16():
         a = builder.cast_impl(x, tl.bfloat16, _ir.ROUNDING_MODE.RTNE)
@@ -1315,6 +1316,19 @@ def test_interpreted_bfloat16_builder_arguments(
             is cast.return_value
         )
         cast.assert_called_with(a, tl.float8e4nv, _ir.ROUNDING_MODE.RTNE)
+
+        # Newer Triton passes the mode to create_fma even by default.
+        one, zero = builder.get_bf16(1), builder.get_bf16(0)
+        assert builder.create_fma(a, one, zero, "rn").data.tolist() == a.data.tolist()
+        fma.assert_not_called()
+        assert builder.create_fma(x, x, x) is fma.return_value
+        fma.assert_called_once_with(x, x, x)
+        # Our bf16 product rounds to nearest: another mode is Triton's.
+        for operand, mode in ((x, "rn"), (a, "rz")):
+            assert builder.create_fma(operand, operand, operand, mode) is (
+                fma.return_value
+            )
+            fma.assert_called_with(operand, operand, operand, mode)
 
 
 def test_interpreted_bfloat16_arithmetic() -> None:
