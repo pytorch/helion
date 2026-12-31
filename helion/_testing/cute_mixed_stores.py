@@ -149,6 +149,35 @@ def mm_add_in_a_loop(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> Non
             out[tile_m, tile_n] = out[tile_m, tile_n] + acc
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_and_products_in_a_loop(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    total: torch.Tensor,
+    store_first: hl.constexpr,
+) -> None:
+    """Store a product ahead of a loop that adds another one, or behind it."""
+    m, k = a.shape
+    n = b.shape[1]
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        if store_first:
+            out[tile_m, tile_n] = acc
+        for _pass in hl.tile(3, block_size=1):
+            again = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                again = torch.addmm(again, a[tile_m, tile_k], b[tile_k, tile_n])
+            total[tile_m, tile_n] += again
+        if not store_first:
+            out[tile_m, tile_n] = acc
+
+
 def bmm_three_stores_args(
     batch: int, m: int, n: int, k: int, *, device: str, random: bool
 ) -> tuple[torch.Tensor, ...]:

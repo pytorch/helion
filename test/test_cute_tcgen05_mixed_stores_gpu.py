@@ -7,6 +7,7 @@ The CPU side, which pins the rendered subtiles, is
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,12 +16,14 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_mixed_stores import bmm_three_stores
 from helion._testing.cute_mixed_stores import bmm_three_stores_args
 from helion._testing.cute_mixed_stores import mm_add_in_a_loop
 from helion._testing.cute_mixed_stores import mm_and_copy
 from helion._testing.cute_mixed_stores import mm_and_copy_args
 from helion._testing.cute_mixed_stores import mm_and_decay
+from helion._testing.cute_mixed_stores import mm_and_products_in_a_loop
 from helion._testing.cute_mixed_stores import mm_exchange
 from helion._testing.cute_mixed_stores import mm_mixed_stores
 from helion._testing.cute_mixed_stores import mm_mixed_stores_args
@@ -37,6 +40,8 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from helion.runtime.kernel import CompiledConfig
 
 pytestmark = [
     skipUnlessBackends(["cute"]),
@@ -175,6 +180,60 @@ def test_a_pass_of_a_loop_reads_what_the_last_one_stored() -> None:
     mm_add_in_a_loop(a, b, out)
     expected = 1 + 3 * (a.float() @ b.float())
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+def _early(kernel: helion.Kernel, *args: object, **config: object) -> CompiledConfig:
+    """``kernel`` under a config that lets the next one start before it ends."""
+    early = {"pid_type": "flat", "cute_pdl": True, "tcgen05_acc_stages": 2}
+    config = helion.Config(**early, **config)
+    return kernel.bind(args).compile_config(config, allow_print=False)
+
+
+# Two CTAs of this tile fit into the shared memory of an SM, and each product takes all of
+# its TMEM.
+_ALL_COLUMNS = {"block_sizes": [128, 256, 8], "tcgen05_ab_stages": 4}
+
+
+@functools.cache
+def _tmem_operands() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    a = torch.randint(-1, 2, (2048, 512), device=DEVICE).bfloat16()
+    b = torch.randint(-1, 2, (512, 1024), device=DEVICE).bfloat16()
+    return a, b, a.float() @ b.float()
+
+
+@functools.cache
+def _plain_with_all_columns() -> CompiledConfig:
+    a, b, product = _tmem_operands()
+    return _early(plain_mm_into, a, b, product.bfloat16(), **_ALL_COLUMNS)
+
+
+def test_launches_in_a_row_leave_each_other_the_tmem() -> None:
+    a, b, product = _tmem_operands()
+    total = torch.zeros_like(product)
+    add = _early(mm_add_in_a_loop, a, b, total, **_ALL_COLUMNS)
+    for _ in range(20):
+        add(a, b, total)
+    torch.testing.assert_close(total, 60 * product, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("store_first", (True, False))
+def test_ctas_with_two_products_leave_each_other_the_tmem(store_first: bool) -> None:
+    a, b, product = _tmem_operands()
+    out, total = torch.zeros((2, *product.shape), device=DEVICE).unbind()
+    plain_out = torch.empty_like(product, dtype=torch.bfloat16)
+    args = (a, b, out, total, store_first)
+    # Each product takes half of the TMEM of an SM.
+    half = {"block_sizes": [128, 128, 16], "tcgen05_ab_stages": 2}
+    both = _early(mm_and_products_in_a_loop, *args, **half)
+    plain = _plain_with_all_columns()
+    for _ in range(20):
+        both(*args)
+    for _ in range(20):
+        both(*args)
+        plain(a, b, plain_out)
+    torch.testing.assert_close(out, product, atol=0, rtol=0)
+    torch.testing.assert_close(total, 120 * product, atol=0, rtol=0)
+    torch.testing.assert_close(plain_out, product.bfloat16(), atol=0, rtol=0)
 
 
 # TMA stores on whole tiles, direct stores on partial ones.

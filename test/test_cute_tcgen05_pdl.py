@@ -8,7 +8,9 @@ prologue, the root body and the pipelines, on every kernel shape), releases
 the dependents right after each of those waits (``cute_pdl_release``
 ``entry``, the ``auto`` resolution of a one-wave launch) and again once the
 MMA warp has issued its last MMA (the family's own release, the only one
-under ``exit`` / ``none``).
+under ``exit`` / ``none``). A kernel that allocates TMEM more than once has
+the releases behind its last allocation only
+(``test_cute_role_local_renders.py``).
 """
 
 from __future__ import annotations

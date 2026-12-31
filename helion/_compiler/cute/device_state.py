@@ -1374,9 +1374,13 @@ class CuteDeviceFunctionState:
         """Whether a store ends the matmul's pipelines and frees its TMEM.
 
         The last one does, in whatever block they are: the others load the
-        accumulator before that. A role-local epilogue does it all behind the
-        tile loop. There it is the first one, so that the free does not wait for
-        what the others stored through TMA."""
+        accumulator before that. It does so where it stores, ahead of the next
+        matmul of the CTA. If a CTA held the TMEM of the first one meanwhile, two
+        CTAs on an SM could each wait for what the other one holds.
+
+        A role-local epilogue does it all behind the tile loop. There it is the
+        first one, so that the free does not wait for what the others stored
+        through TMA."""
         return not is_secondary if value.use_role_local_epi else is_final
 
     def register_tcgen05_matmul_plan(
@@ -1473,28 +1477,6 @@ class CuteDeviceFunctionState:
 
     def is_tcgen05_post_loop(self, stmt: ast.stmt) -> bool:
         return id(stmt) in self.tcgen05.post_loop_stmt_ids
-
-    def move_tcgen05_post_loop_stmts_to_end(self, body: list[ast.AST]) -> list[ast.AST]:
-        """Reorder ``body`` so post-loop-tagged statements run last.
-
-        The persistent codegen path pulls post-loop cleanup out of the work-tile
-        loop. The non-persistent (flat-grid) path leaves those statements where
-        the last store of each accumulator emitted them
-        (``owns_tcgen05_teardown``). Moving them to the end (preserving relative
-        order) is a no-op with one matmul. With several, each teardown runs
-        behind the stores of all of them.
-        """
-        post_loop_stmt_ids = self.tcgen05.post_loop_stmt_ids
-        if not post_loop_stmt_ids:
-            return body
-        remaining: list[ast.AST] = []
-        post_loop: list[ast.AST] = []
-        for stmt in body:
-            if id(stmt) in post_loop_stmt_ids:
-                post_loop.append(stmt)
-            else:
-                remaining.append(stmt)
-        return [*remaining, *post_loop]
 
     @property
     def has_tcgen05_post_loop_marks(self) -> bool:

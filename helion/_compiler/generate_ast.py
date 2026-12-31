@@ -1445,17 +1445,6 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     if persistent_body is not None:
                         # pyrefly: ignore [bad-assignment]
                         self.device_function.body = persistent_body
-                    else:
-                        # The persistent path pulls the backend's post-loop
-                        # cleanup out of the work-tile loop; the flat-grid path
-                        # must order it last the same way (a tcgen05 multi-store
-                        # fan-out's one-shot teardown runs after every store
-                        # reads the accumulator).
-                        self.device_function.body = (
-                            self.backend.reorder_post_loop_statements(
-                                self.device_function, list(self.device_function.body)
-                            )
-                        )
                 # Mark extra params as placeholder args — they appear only in
                 # placeholder strings, not in the AST body, so DCE would
                 # otherwise remove them.

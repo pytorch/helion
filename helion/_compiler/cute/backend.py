@@ -7900,11 +7900,6 @@ class CuteBackend(Backend):
     def consume_root_lane_loop_suppression(self, fn: DeviceFunction) -> bool:
         return fn.cute_state.consume_root_lane_loop_suppression()
 
-    def reorder_post_loop_statements(
-        self, fn: DeviceFunction, body: list[ast.AST]
-    ) -> list[ast.AST]:
-        return fn.cute_state.move_tcgen05_post_loop_stmts_to_end(body)
-
     def roots_fissioned(self, env: CompileEnvironment) -> bool:
         return cute_env_state(env).fission_plan is not None
 
