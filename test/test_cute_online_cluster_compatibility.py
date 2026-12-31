@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import ctypes
 from functools import cache
 import itertools
 import math
@@ -38,7 +37,6 @@ from helion.language.tile_ops import tile_begin
 pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from collections.abc import Iterator
 
     from helion._compiler.inductor_lowering import CodegenState
@@ -477,8 +475,7 @@ def test_duplicate_proof_preserves_backend_loop_metadata() -> None:
 def _cluster_source(
     dtype: torch.dtype, columns: int, cluster: int, *, fast_math: bool = True
 ) -> str:
-    # The packed pair matches the distributed scale (``_helion_scaled_*``),
-    # which, like the pair's rescaled exponentials, needs fast_math.
+    # The packed pair caches and rescales exponentials under fast_math.
     kernel = helion.kernel(
         softmax_two_pass_kernel.fn,
         backend="cute",
@@ -915,8 +912,8 @@ def _emitted_frame_expressions() -> tuple[dict[str, CodeType], CodeType, str]:
     source = ast.parse(_cluster_source(torch.bfloat16, 32768, 2))
     names = {
         "_pair_negative_inf_0",
-        "_helion_scaled_0",
-        "_helion_scaled_1",
+        "_helion_frame_0",
+        "_helion_frame_1",
         "_pair_rescale_0",
     }
     assignments = {
@@ -935,37 +932,22 @@ def _emitted_frame_expressions() -> tuple[dict[str, CodeType], CodeType, str]:
         and isinstance(node.value, ast.Call)
         and ast.unparse(node.value.func) == "cute.math.exp2"
     ]
-    assert len(exponentials) == 1
+    # One local exponential and one rescale. The latter now restores
+    # the true local maximum inside its exponent, even for an empty CTA.
+    assert len(exponentials) == 2
+    exponentials.remove(assignments["_pair_rescale_0"])
+    (exponential,) = exponentials
     inputs = {
-        node.id for node in ast.walk(exponentials[0]) if isinstance(node, ast.Name)
-    } - {"cute", "_helion_scaled_0"}
+        node.id for node in ast.walk(exponential) if isinstance(node, ast.Name)
+    } - {"cute", "cutlass", "_helion_frame_0"}
     assert len(inputs) == 1
     return (
         {
             name: compile(ast.Expression(expr), "<emitted frame>", "eval")
             for name, expr in assignments.items()
         },
-        compile(ast.Expression(exponentials[0]), "<emitted exponential>", "eval"),
+        compile(ast.Expression(exponential), "<emitted exponential>", "eval"),
         next(iter(inputs)),
-    )
-
-
-@cache
-def _host_fmaf() -> Callable[[float, float, float], float]:
-    library = ctypes.CDLL("libm.so.6")
-    function = library.fmaf
-    function.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float]
-    function.restype = ctypes.c_float
-    return cast("Callable[[float, float, float], float]", function)
-
-
-def _fp32_array_fma(left: np.ndarray, right: float, addend: float) -> np.ndarray:
-    # Execute the actual emitted operation with one FP32 rounding. A Python
-    # multiply followed by add would model the old, uncontracted expression.
-    fma = _host_fmaf()
-    return np.array(
-        [fma(float(value), float(right), float(addend)) for value in left],
-        dtype=np.float32,
     )
 
 
@@ -986,19 +968,18 @@ def _cluster_softmax_oracle(values: torch.Tensor, *, repaired: bool) -> torch.Te
                 "cute": SimpleNamespace(
                     math=SimpleNamespace(
                         exp2=lambda value, fastmath=False: np.exp2(value),
-                        fma=_fp32_array_fma,
                     )
                 ),
                 "mi": np.float32(local_max[index].item()),
                 input_name: values[index].numpy(),
             }
             with np.errstate(invalid="ignore", over="ignore", under="ignore"):
-                for name in ("_pair_negative_inf_0", "_helion_scaled_0"):
+                for name in ("_pair_negative_inf_0", "_helion_frame_0"):
                     namespace[name] = eval(expressions[name], namespace)
                 rows.append(torch.from_numpy(eval(exponential, namespace)))
                 namespace["mi"] = np.float32(group_max.item())
-                namespace["_helion_scaled_1"] = eval(
-                    expressions["_helion_scaled_1"], namespace
+                namespace["_helion_frame_1"] = eval(
+                    expressions["_helion_frame_1"], namespace
                 )
                 rescale = eval(expressions["_pair_rescale_0"], namespace)
                 rescales.append(float(rescale))
@@ -1013,6 +994,8 @@ def _cluster_softmax_oracle(values: torch.Tensor, *, repaired: bool) -> torch.Te
     return exponentials * (scale_back / group_sum)[:, None]
 
 
+# Each cluster size changes how many empty slices are combined. Exercise
+# underflow and both signs of the finite frame at every supported size.
 @pytest.mark.parametrize("finite", [-1000.0, -1.0, 0.0, 1.0])
 @pytest.mark.parametrize("cluster", [2, 4, 8, 16])
 def test_cluster_empty_slice_uses_zero_frame_without_changing_true_maximum(
@@ -1026,6 +1009,8 @@ def test_cluster_empty_slice_uses_zero_frame_without_changing_true_maximum(
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+# Each non-finite value reaches the sum differently. Check poisoning
+# across all supported cluster sizes using the same cached CPU render.
 @pytest.mark.parametrize("special", [-math.inf, math.inf, math.nan])
 @pytest.mark.parametrize("cluster", [2, 4, 8, 16])
 def test_cluster_frame_keeps_nonfinite_rows_poisoned(
@@ -1035,3 +1020,17 @@ def test_cluster_frame_keeps_nonfinite_rows_poisoned(
     values[-1] = special
     actual = _cluster_softmax_oracle(values, repaired=True)
     assert torch.isnan(actual).all()
+
+
+@pytest.mark.parametrize(
+    "maximum", [torch.finfo(torch.float32).min, -1e10, torch.finfo(torch.float32).max]
+)
+def test_cluster_pair_centers_before_scaling(maximum: float) -> None:
+    # Execute the generated local exponent and the cached sweep's rescale,
+    # including a slice far below a finite maximum in the other CTA.
+    values = torch.full((2, 8), maximum)
+    for other in (maximum, 0.0):
+        values[-1] = other
+        expected = torch.softmax(values.flatten(), dim=0).view_as(values)
+        actual = _cluster_softmax_oracle(values, repaired=True)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

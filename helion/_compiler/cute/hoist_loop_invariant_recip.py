@@ -1265,10 +1265,13 @@ def _inline_invariant_aliases(
 _SCALE_COUNTER: list[int] = [0]
 
 
-def _new_scaled_name() -> str:
-    name = f"_helion_scaled_{_SCALE_COUNTER[0]}"
-    _SCALE_COUNTER[0] += 1
-    return name
+def _new_scaled_name(reserved: set[str], *, frame: bool) -> str:
+    prefix = "frame" if frame else "scaled"
+    while True:
+        name = f"_helion_{prefix}_{_SCALE_COUNTER[0]}"
+        _SCALE_COUNTER[0] += 1
+        if name not in reserved:
+            return name
 
 
 def _is_numeric_const(node: ast.AST) -> bool:
@@ -1449,10 +1452,69 @@ def _read_moves_to_the_product(
     return not placement.binds_between(stmts, sub_idx, mult_idx + 1, read)
 
 
+def _exponential_inputs(body: list[ast.stmt]) -> set[ast.AST]:
+    """Expressions that can feed an exponential, including named products.
+
+    Follow all definitions of each variable once, across loop boundaries
+    and through the names that ast_rename will merge. An extra definition
+    only keeps a subtraction centered instead of distributing its scale.
+    """
+    pending: list[ast.AST] = []
+    mutations: list[ast.AST] = []
+    assignments = []
+    for stmt in body:
+        for node in _outside_lambdas(stmt):
+            if isinstance(node, (ast.Assign, ast.AugAssign)):
+                assignments.append(node)
+                # A store to slots[i] can reach a read through another
+                # name for the same container, just like slots.append().
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                if any(
+                    # Generated targets can retain an expression's Load context.
+                    isinstance(t, (ast.Subscript, ast.Attribute))
+                    for target in targets
+                    for t in ast.walk(target)
+                ):
+                    mutations.append(node.value)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in _REDO_LIST_MUTATORS:
+                    mutations.append(node)
+                elif (
+                    len(node.args) == 1
+                    and node.func.attr in ("exp", "exp2")
+                    and ast.unparse(node.func)
+                    in ("cute.math.exp", "cute.math.exp2", "cute.arch.exp2")
+                ):
+                    pending.append(node.args[0])
+    if not pending:
+        return set()
+    # A trace-time list can carry a product out of its loop, possibly
+    # through another name for the list. Keep values passed to its mutators
+    # centered without having to prove which reads see each element.
+    pending.extend(mutations)
+    definitions: dict[str, list[ast.expr]] = {}
+    for assignment in assignments:
+        for name in _names_bound_by(assignment, through=True):
+            definitions.setdefault(_canonical(name), []).append(assignment.value)
+    inputs: set[ast.AST] = set()
+    while pending:
+        node = pending.pop()
+        if node in inputs:
+            continue
+        inputs.add(node)
+        if isinstance(node, ast.Name):
+            pending.extend(definitions.pop(_canonical(node.id), ()))
+        pending.extend(ast.iter_child_nodes(node))
+    return inputs
+
+
 def _find_invariant_scale_subs(
     loop_body: list[ast.stmt],
     loop_target: str | None,
-) -> dict[tuple[str, float], list[tuple[ast.BinOp, ast.BinOp, str]]]:
+    exponents: set[ast.AST] | None = None,
+) -> dict[tuple[str, float | None], list[tuple[ast.BinOp, ast.BinOp, str]]]:
     """Walk loop_body and find one of two patterns equivalent to
     ``(A - B) * CONST`` where one of A/B is loop-invariant:
 
@@ -1474,11 +1536,14 @@ def _find_invariant_scale_subs(
 
     Maps ``(root_name_of_INVARIANT, const_value)`` -> list of those
     tuples so the caller can rewrite each to use a single hoisted
-    ``INVARIANT * CONST`` scaled name.
+    ``INVARIANT * CONST`` scaled name. For an exponential centered on an
+    invariant, ``None`` requests a snapshot of the unscaled frame instead.
     """
     assigns_by_target, all_written = _collect_assigns_in_body(loop_body)
     invariant_cache: dict[str, bool] = {}
-    found: dict[tuple[str, float], list[tuple[ast.BinOp, ast.BinOp, str]]] = {}
+    found: dict[tuple[str, float | None], list[tuple[ast.BinOp, ast.BinOp, str]]] = {}
+    if exponents is None:
+        exponents = _exponential_inputs(loop_body)
     # Where each node sits, for Pattern B; built at its first match.
     placement: _Placement | None = None
 
@@ -1565,7 +1630,13 @@ def _find_invariant_scale_subs(
             # its scale into a float can round indices and add conversions.
             if not isinstance(const_val, float):
                 continue
-            key = (root, const_val)
+            # Scaling either operand first can overflow even for exp(x - x).
+            # Keep both softmax (x - max) and softmin (min - x) centered.
+            # An inline difference needs no further rewrite.
+            centered = sub in exponents
+            if centered and sub_node is inner:
+                continue
+            key = (root, None if centered else const_val)
             found.setdefault(key, []).append((sub, sub_node, inv_side))
     return found
 
@@ -1643,6 +1714,8 @@ def _hoist_invariant_scaled_subs_in_for(
     for_node: ast.For,
     parent_body: list[ast.stmt],
     for_idx: int,
+    reserved: set[str],
+    exponents: set[ast.AST],
 ) -> int:
     """Hoist ``INV * CONST`` out of ``(A - INV) * CONST`` patterns where
     INV is loop-invariant.
@@ -1652,7 +1725,7 @@ def _hoist_invariant_scaled_subs_in_for(
     if not _reads_its_body_once_at_least(for_node):
         return 0
     loop_target = for_node.target.id if isinstance(for_node.target, ast.Name) else None
-    scale_map = _find_invariant_scale_subs(for_node.body, loop_target)
+    scale_map = _find_invariant_scale_subs(for_node.body, loop_target, exponents)
     if not scale_map:
         return 0
 
@@ -1661,36 +1734,68 @@ def _hoist_invariant_scaled_subs_in_for(
 
     inserted = 0
     for (root_name, const_value), match_list in scale_map.items():
-        scaled_name = _new_scaled_name()
-        const_text = repr(const_value)
-        decl = statement_from_string(f"{scaled_name} = {root_name} * {const_text}")
+        scaled_name = _new_scaled_name(reserved, frame=const_value is None)
+        rhs = root_name if const_value is None else f"{root_name} * {const_value!r}"
+        decl = statement_from_string(f"{scaled_name} = {rhs}")
         parent_body.insert(for_idx + inserted, decl)
         inserted += 1
         for mult_node, sub_node, inv_side in match_list:
+            if const_value is None:
+                # The cluster pair needs a distinct snapshot per sweep.
+                # Keep the conversion on the difference, as written.
+                frame = ast.Name(id=scaled_name, ctx=ast.Load())
+                shift = ast.BinOp(
+                    left=frame if inv_side == "left" else sub_node.left,
+                    op=ast.Sub(),
+                    right=frame if inv_side == "right" else sub_node.right,
+                )
+                left = _is_numeric_const(mult_node.right)
+                cast_call = _scale_cast(mult_node.left if left else mult_node.right)
+                if cast_call is not None:
+                    cast_call.args[0] = shift
+                elif left:
+                    mult_node.left = shift
+                else:
+                    mult_node.right = shift
+                ast.fix_missing_locations(mult_node)
+                continue
             _rewrite_scale_sub_to_fma(
                 mult_node, sub_node, scaled_name, inv_side, assigns_by_target
             )
     return inserted
 
 
-def _hoist_scaled_subs_in_body(body: list[ast.stmt]) -> list[ast.stmt]:
+def _hoist_scaled_subs_in_body(
+    body: list[ast.stmt], exponents: set[ast.AST], reserved: set[str] | None = None
+) -> list[ast.stmt]:
     """Outer-in walk to hoist ``(A - INV) * CONST`` patterns."""
     if _is_placeholder_body(body):
         return body
+    if reserved is None:
+        reserved = {
+            node.id
+            for stmt in body
+            for node in ast.walk(stmt)
+            if isinstance(node, ast.Name)
+        }
+        reserved.update(_RENAME_GROUPS)
+        reserved.update(_RENAME_GROUPS.values())
     i = 0
     while i < len(body):
         stmt = body[i]
         if isinstance(stmt, ast.For) and not stmt.orelse:
-            inserted = _hoist_invariant_scaled_subs_in_for(stmt, body, i)
+            inserted = _hoist_invariant_scaled_subs_in_for(
+                stmt, body, i, reserved, exponents
+            )
             i += inserted + 1
         else:
             i += 1
 
     for stmt in body:
         if isinstance(stmt, (ast.For, ast.While, ast.If, ast.With, ast.FunctionDef)):
-            stmt.body = _hoist_scaled_subs_in_body(stmt.body)
+            stmt.body = _hoist_scaled_subs_in_body(stmt.body, exponents, reserved)
         if isinstance(stmt, (ast.For, ast.While, ast.If)):
-            stmt.orelse = _hoist_scaled_subs_in_body(stmt.orelse)
+            stmt.orelse = _hoist_scaled_subs_in_body(stmt.orelse, exponents, reserved)
     return body
 
 
@@ -3396,10 +3501,9 @@ def hoist_loop_invariant_recips(
       4. Hoist ``(A - INV) * CONST`` patterns where INV is
          loop-invariant — emits ``INV_scaled = INV * CONST`` outside
          and rewrites the inner expression to ``A * CONST - INV_scaled``
-         (an FMA-friendly form).  Distributing the product rounds
-         differently, and loses precision when ``A`` is close to a large
-         ``INV`` (softmax's ``x - max``); like the reciprocals it fires
-         only in the loops a config creates.
+         (an FMA-friendly form). For a centered exponential, capture the
+         unscaled invariant instead. Scaling a large maximum before the
+         subtraction can overflow even for equal inputs.
 
     ``rename_groups`` (if provided) maps pre-rename name -> canonical
     post-rename name.  This lets the invariance analysis treat aliases
@@ -3461,7 +3565,7 @@ def hoist_loop_invariant_recips(
             body = _share_repeated_recips_in_body(body)
             # 4. Hoist scaled-sub patterns — same canonical-aware mode.
             if distribute_scale:
-                body = _hoist_scaled_subs_in_body(body)
+                body = _hoist_scaled_subs_in_body(body, _exponential_inputs(body))
         # 5. DCE dead pure assigns left behind by the rewrites
         #    (e.g. ``v_10 = v_9 - mi`` now unused because the Mult was
         #    rewritten to read ``v_9`` directly).

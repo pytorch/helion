@@ -15,14 +15,14 @@ typed constexpr branches) that is ``name = torch.sum(x)`` / ``torch.mean(x)``
 value is such a call or a tuple of bound names and one such call; ``x`` a
 1-D contiguous FP32 tensor typed as such and the result a 0-d FP32 tensor.
 A sum may also be divided by a host scalar (``torch.sum(loss) / BT``, the
-``batchmean`` of a loss; ``/ (BT * V)`` for a mean): the divisor is pure
-arithmetic over names, constants and tensor metadata typed as a number, and
+``batchmean`` of a loss; ``/ (BT * V)`` for a mean): the divisor is
+arithmetic over numbers and built-in tensor metadata, and
 the helper applies ATen's own form of that division (``div_true_kernel_cuda``
 with a CPU scalar multiplies by the FP32 reciprocal), so the result stays
 bit-identical while the separate elementwise launch disappears. The site
-hands the divisor over as a function (``divisor_fn=lambda: BT``), which the
-helper does not call on a build whose sums it declines: the original
-statement is then the one evaluation of the divisor. Shapes,
+hands the divisor over as a function with the names it reads, so the
+helper can check that evaluating it cannot run caller code. Otherwise the
+original statement evaluates the divisor once, after the sum. Shapes,
 alignment, gradients, dispatch modes and the ATen build are runtime guards
 in the helper. The rewrite is enabled by the ``cute_host_paired_sum`` knob
 (any layout), together with the paired and single sum tails
@@ -126,14 +126,8 @@ _METADATA_CALLS = frozenset({"size", "numel", "dim", "stride", "ndimension"})
 
 
 def _host_scalar(node: ast.AST) -> bool:
-    """Whether ``node`` is pure arithmetic over names, constants and tensor
-    metadata whose value is a (non-bool) host number: a scalar ATen would wrap
-    as a CPU number. The site passes it as a function: a function mode of
-    the caller, or a tensor subclass, sees a metadata call, so the helper
-    leaves the evaluation to the original statement on a build that it
-    declines. On the audited build it evaluates the divisor ahead of the sum,
-    and the statement of a declined call evaluates it again (KNOWN_GAPS.md,
-    cute-full-sum-evaluates-its-divisor-early)."""
+    """Candidate host numbers for the full sum knob. Before fusing a
+    division, ``_divisor_inputs`` must also prove the expression safe."""
     info = node_type(node)
     if isinstance(info, LiteralType):
         if type(info.value) not in (int, float):
@@ -167,6 +161,53 @@ def _host_scalar(node: ast.AST) -> bool:
             continue
         return False
     return True
+
+
+def _divisor_inputs(expression: str) -> str | None:
+    """The names to type-check before evaluating the divisor ahead of the sum.
+
+    Each is a number or the receiver of a built-in tensor metadata read.
+    A property or subscript can run arbitrary code even to get the receiver.
+    Leave such sites alone while keeping their existing configs valid.
+    """
+    inputs: dict[tuple[str, str | None], None] = {}
+
+    def visit(node: ast.expr) -> bool:
+        if isinstance(node, ast.Constant):
+            return type(node.value) in (int, float)
+        if isinstance(node, ast.Name):
+            inputs[node.id, None] = None
+            return True
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            return visit(node.operand)
+        if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult)
+        ):
+            return visit(node.left) and visit(node.right)
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and isinstance(node.value.value, ast.Name)
+            and node.value.attr == "shape"
+            and visit(node.slice)
+        ):
+            inputs[node.value.value.id, "shape"] = None
+            return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.attr in _METADATA_CALLS
+            and not node.keywords
+            and all(visit(arg) for arg in node.args)
+        ):
+            inputs[node.func.value.id, node.func.attr] = None
+            return True
+        return False
+
+    if not visit(ast.parse(expression, mode="eval").body):
+        return None
+    return "(" + "".join(f"({name}, {method!r})," for name, method in inputs) + ")"
 
 
 def _scaled_reduction_call(value: ast.AST) -> tuple[str, bool, str | None] | None:
@@ -332,12 +373,13 @@ def lower_host_full_sum(
                 elements.insert(position, value)
                 value = ast.Tuple(elements, ast.Load())
             tail = (ast.Return(value),)
-        # A function, which the helper does not call on a build it declines:
-        # as an argument the divisor would be evaluated here and again by
-        # the fallback, twice where the statement evaluates it once.
-        divisor = (
-            f"divisor_fn=lambda: {site.divisor}, " if site.divisor is not None else ""
-        )
+        divisor = ""
+        if site.divisor is not None:
+            inputs = _divisor_inputs(site.divisor)
+            if inputs is None:
+                result.append(statement)
+                continue
+            divisor = f"divisor_fn=lambda: {site.divisor}, divisor_inputs={inputs}, "
         result.extend(
             HostSumSite(
                 temporary,

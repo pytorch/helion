@@ -40,6 +40,7 @@ from helion._testing import HALF_DTYPE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
 import helion.language as hl
 
 cutlass = pytest.importorskip("cutlass")
@@ -82,9 +83,11 @@ def softmax_two_pass_kernel(x: torch.Tensor) -> torch.Tensor:
 # ``HELION_DISABLE_ONLINE_TO_3PASS=1`` for every class that uses this
 # cache), so paying the full CuTe compile once per distinct artifact
 # instead of once per test keeps the assertions while cutting most of the
-# file's wall time.  Keyed by (N, block_n, vector_width); M is fixed at
+# file's wall time. Keyed by (N, block_n, vector_width, fast_math). M is fixed at
 # 4096 (it is never the property under test).
-_ARTIFACT_CACHE: dict[tuple[int, int, int], tuple[str, torch.Tensor, torch.Tensor]] = {}
+_ARTIFACT_CACHE: dict[
+    tuple[int, int, int, bool], tuple[str, torch.Tensor, torch.Tensor]
+] = {}
 
 
 def _pipe_shadow_var_count(code: str, kind: str) -> int:
@@ -425,10 +428,8 @@ class TestCuteCanonicalSoftmaxArtifact(TestCase):
         # both were SSA snapshots; with the snapshot removed the inner
         # use reads the root directly.
         self.assertEqual(code.count("_copy"), 0)
-        # P17 FMA scale hoist: fast_math only (see the next test); here both
-        # sweeps keep the exact natural ``exp(x - max)``, which has no scale
-        # to distribute (the gate itself is checked end to end in
-        # ``test_cute_gdn_recurrence.py``).
+        # Both sweeps keep the exact natural ``exp(x - max)``. The next
+        # test checks the exp2 lowering under fast_math.
         self.assertNotIn("_helion_scaled_", code)
         self.assertIn("v_10 = v_9 - mi\n", code)
         self.assertIn("v_11 = cute.math.exp(cutlass.Float32(v_10))\n", code)
@@ -437,43 +438,27 @@ class TestCuteCanonicalSoftmaxArtifact(TestCase):
         # (``di = di*exp(mi-mi_next) + sum`` — same fusion quack applies).
         self.assertIn("di = cute.math.fma(di, v_3, sum_1)", code)
 
-    def test_fma_scale_hoists_under_fast_math(self) -> None:
-        """P17 FMA scale hoists, which distribute ``(x - max) * log2(e)``
-        and so need fast_math."""
+    @skipIfRefEager("checks generated exponential frames")
+    def test_fast_math_keeps_the_maximum_in_the_original_units(self) -> None:
+        """Both sweeps scale the difference, preserving exp(x - x)."""
         code, out, ref = _softmax_artifact(12672, fast_math=True)
         torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
-        # P17 FMA scale hoist above the consume loop: ``mi * log2(e)``
-        # hoisted, inner expression rewritten to the FMA-friendly form
-        # (the outer redundant ``cutlass.Float32(v_9)`` cast is
-        # stripped because ``v_9`` is already fp32).
-        self.assertIn("_helion_scaled_", code)
-        self.assertIn("= mi * 1.4426950408889634", code)
-        self.assertIn("cute.math.exp2(v_9 * 1.4426950408889634 - _helion_scaled_", code)
-        # P17 FMA scale hoist in the reduce V-loop: ``v_1`` (the
-        # new-max from the warp_reduce before the V-loop) is
-        # V-loop-invariant, so the hoist fires there too (fast_math also
-        # pairs the V-loop's lanes, renaming ``v_5`` per lane).
-        self.assertIn("= v_1 * 1.4426950408889634", code)
+        self.assertNotIn("_helion_scaled_", code)
+        self.assertIn(
+            "cute.math.exp2(cutlass.Float32(v_9 - _helion_frame_0) * 1.4426950408889634",
+            code,
+        )
+        self.assertIn("_helion_frame_1 = v_1", code)
         self.assertRegex(
             code,
-            r"cute\.math\.exp2\(cute\.math\.fma\(\w*v_5\w*, "
-            r"1\.4426950408889634, -_helion_scaled_",
+            r"cute\.math\.exp2\(cutlass\.Float32\(\w*v_5\w* - _helion_frame_1\) \* 1\.4426950408889634",
         )
-        # P17 DCE: the consume-loop ``v_10 = v_9 - mi`` and the reduce
-        # V-loop ``v_6 = v_5 - v_1`` are dead after the FMA hoists and
-        # must be removed; statements that ARE read (``v_4`` feeds
-        # ``di``) must survive.
+        # The original subtracts are dead once inlined in the exponentials.
         self.assertNotIn("v_10 = v_9 - mi", code)
         self.assertNotIn("v_6 = v_5 - v_1", code)
-        # P17 invariance canonicalization: the ``mi`` scale hoist for
-        # the consume sweep lives BETWEEN the two outer for-loops
-        # (after the reduce loop finishes mutating ``mi`` via the
-        # rename ``v_1_0 -> mi``), not before the reduce loop — else
-        # it would capture the stale initial ``-inf`` value of ``mi``.
         reduce_end = code.find("mi = v_1\n")
         self.assertGreaterEqual(reduce_end, 0)
-        scaled_consume = code.find("= mi * 1.4426950408889634")
-        self.assertGreater(scaled_consume, reduce_end)
+        self.assertGreater(code.find("_helion_frame_0 = mi"), reduce_end)
 
     def test_load_pipeline_fires_on_both_sweeps(self) -> None:
         """P18: both the reduce and consume sweeps match the (single

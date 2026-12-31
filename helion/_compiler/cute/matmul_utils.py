@@ -19,7 +19,6 @@ import ast
 from dataclasses import dataclass
 import enum
 from itertools import starmap
-import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
@@ -51,7 +50,6 @@ from .dtypes import e5m2_with_infinity_text
 from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .indexing import match_cute_stack_reshape_rhs
-from .math_templates import float_literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1751,10 +1749,9 @@ class CuteFoldLoad:
     index or K variable the fold re-reads that dimension with.
     ``scalar_positions`` are the subscript positions a uniform scalar index
     (an ``hl.grid`` index, ``tile.begin``, a host integer) drops from the
-    value; the fold re-reads them with the scalar's own expression. ``scale``
-    folds in the scalar multipliers of the finished sum
-    (``_cute_fold_factor``), and ``operations`` are those of the kernel ahead of
-    them, which each element goes through (``_cute_fold_element``). Any
+    value; the fold re-reads them with the scalar's own expression.
+    ``operations`` are the operations each element goes through before
+    entering the dot product (``_cute_fold_element``). Any
     ``permute`` chain is accepted: the fold re-reads each dimension through
     its own block index variable (K through the fold's loop variable) at the
     tensor's own stride, so neither the order the operand presents its
@@ -1770,7 +1767,6 @@ class CuteFoldLoad:
     positions: tuple[int, ...]
     index_offsets: tuple[int, ...]
     scalar_positions: tuple[int, ...]
-    scale: float
     operations: tuple[torch.fx.Node, ...]
 
 
@@ -1810,21 +1806,14 @@ def _cute_fold_scalar_index(index: object) -> bool:
     return False
 
 
-def _cute_fold_factor(node: torch.fx.Node) -> float | None:
-    """The factor by which the sum of a folded matmul makes up for ``node``, a
-    conversion or a multiplication by a number between the load of an operand and the
-    matmul: 1.0 for a conversion that keeps every value.
-
-    None where only the element itself can take the operation: it may wrap, truncate
-    or saturate, a conversion may round, or the factor is not finite.  A product of a
-    float and a number rounds too, but the sum takes its factor without that, as the
-    attention plans do with the scale of a query: one multiplication in the dtype of the
-    sum, which has to hold the sum without the factor (KNOWN_GAPS.md,
-    cute-fold-scales-a-sum-that-overflows)."""
+def _cute_fold_lossless_cast(node: torch.fx.Node) -> bool:
+    """A final widening cast can be left to the fold's accumulator cast."""
+    if node.target is not torch.ops.prims.convert_element_type.default:
+        return False
     dtype = node.meta["val"].dtype
     (source_node,) = node.all_input_nodes
     source = source_node.meta["val"].dtype
-    keeps = _dtype_holds(dtype, source) or (
+    return _dtype_holds(dtype, source) or (
         dtype.is_floating_point
         and not source.is_floating_point
         # The integers up to 2 / eps are values of the float.
@@ -1832,13 +1821,6 @@ def _cute_fold_factor(node: torch.fx.Node) -> float | None:
             source is torch.bool or torch.iinfo(source).max < 2 / torch.finfo(dtype).eps
         )
     )
-    if not keeps:
-        return None
-    if node.target is torch.ops.prims.convert_element_type.default:
-        return 1.0
-    (factor,) = (arg for arg in node.args if not isinstance(arg, torch.fx.Node))
-    assert isinstance(factor, (int, float))
-    return float(factor) if dtype.is_floating_point and math.isfinite(factor) else None
 
 
 def _cute_fold_element(
@@ -1930,10 +1912,8 @@ def _cute_trace_matmul_operand_load(
         return None
     # Source dim of the operand's contraction axis, updated through permutes.
     k_dim = contraction_dim % operand_val.ndim
-    # What the kernel does to an element between the load and the matmul, the last
-    # operation first: the finished sum takes the factors behind the last one that
-    # only the element can take.
-    scale = 1.0
+    # Follow operations in reverse. Even a finite scale belongs on the
+    # operand: the unscaled product or partial sum may overflow.
     operations: list[torch.fx.Node] = []
     current: object = node
     seen: set[int] = set()
@@ -1993,7 +1973,6 @@ def _cute_trace_matmul_operand_load(
                 positions=tuple(positions),
                 index_offsets=tuple(index_offsets),
                 scalar_positions=tuple(scalar_positions),
-                scale=scale,
                 operations=tuple(reversed(operations)),
             )
         if target is torch.ops.prims.convert_element_type.default or (
@@ -2002,13 +1981,10 @@ def _cute_trace_matmul_operand_load(
             and any(isinstance(arg, (int, float)) for arg in current.args)
         ):
             (source_node,) = current.all_input_nodes
-            factor = None if operations else _cute_fold_factor(current)
-            if factor is not None:
-                scale *= factor
-            elif isinstance(current.meta.get("lowering"), PointwiseLowering):
+            if operations or not _cute_fold_lossless_cast(current):
+                if not isinstance(current.meta.get("lowering"), PointwiseLowering):
+                    return None
                 operations.append(current)
-            else:
-                return None
             current = source_node
             continue
         if target is torch.ops.aten.permute.default and len(current.args) == 2:
@@ -2237,7 +2213,6 @@ def emit_cute_synthetic_lane_fold_mm(
 
     lhs_base, lhs_step = operand_exprs(lhs_fold, lhs_indices)
     rhs_base, rhs_step = operand_exprs(rhs_fold, rhs_indices)
-    fold_scale = lhs_fold.scale * rhs_fold.scale
     reduction_str = backend.dtype_str(reduction_dtype)
     mask_vars = list(dict.fromkeys([*lhs_masks, *rhs_masks]))
     valid = " and ".join(mask_vars) if mask_vars else "True"
@@ -2260,12 +2235,6 @@ def emit_cute_synthetic_lane_fold_mm(
     )
 
     result: ast.AST = expr_from_string(acc_var)
-    if fold_scale != 1.0:
-        result = expr_from_string(
-            "{acc} * {scale}",
-            acc=result,
-            scale=expr_from_string(f"{reduction_str}({float_literal(fold_scale)})"),
-        )
     if acc is not None:
         return cute_accumulate_product(
             acc,

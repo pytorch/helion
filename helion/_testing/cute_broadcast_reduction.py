@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Annotated
 from typing import cast
 
 import torch
@@ -10,6 +11,29 @@ import helion
 import helion.language as hl
 
 BROADCAST_PHYSICAL_CONFIGS = ((8, 4, 1), (16, 4, 4), (64, 32, 1))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def broadcast_rdim(
+    x: torch.Tensor,
+    use_sum: hl.constexpr,
+    permuted: Annotated[bool, hl.constexpr] = False,
+) -> torch.Tensor:
+    output = torch.empty_like(x)
+    for rows in hl.tile(x.size(0)):
+        rdim = hl.zeros([rows, 8]).size(1)
+        repeated = x[rows].reshape(rows.block_size, 1).expand(rows.block_size, rdim)
+        if permuted:
+            columns = repeated.permute(1, 0)
+            if use_sum:
+                output[rows] = columns.sum(0)
+            else:
+                output[rows] = columns.amax(0)
+        elif use_sum:
+            output[rows] = repeated.sum(-1)
+        else:
+            output[rows] = repeated.amax(-1)
+    return output
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

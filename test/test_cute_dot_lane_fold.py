@@ -3,6 +3,7 @@ thread (``emit_cute_synthetic_lane_fold_mm``) instead of refusing the config."""
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 import unittest
 
@@ -16,11 +17,15 @@ from helion._testing import EXAMPLES_DIR
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+pytestmark = pytest.mark.cpu_only
 
 # K (head_dim) on the third ``num_threads`` slot: 32 threads x 2 lanes.
 _LANE_K_CONFIG = {"block_sizes": [256, 32], "num_threads": [0, 1, 32]}
@@ -41,7 +46,8 @@ def _fp8_attention_inputs(
     return mod, (q_fp8, k_fp8, v_fp8, batch, heads), (q, k, v)
 
 
-def _fp8_attention_cpu_render(config: dict[str, object], **settings: object) -> str:
+@cache
+def _fp8_attention_cpu_render(**settings: object) -> str:
     mod, args, _ = _fp8_attention_inputs("cpu")
     kernel = helion.kernel(
         mod.fp8_attention_kernel.fn,
@@ -50,7 +56,7 @@ def _fp8_attention_cpu_render(config: dict[str, object], **settings: object) -> 
         autotune_effort="none",
         **settings,
     )
-    return cpu_bind(kernel, args).to_code(helion.Config(**config))
+    return cpu_bind(kernel, args).to_code(helion.Config(**_LANE_K_CONFIG))
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -175,9 +181,7 @@ def _scaled_scores(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
 
 @onlyBackends(["cute"])
 class TestCuteDotLaneFold(unittest.TestCase):
-    @pytest.mark.cpu_only
-    def test_the_sum_takes_the_scale_of_a_half_precision_operand(self) -> None:
-        """Once, where each product would round to bf16."""
+    def test_the_fold_scales_the_operand_before_accumulation(self) -> None:
         args = (
             torch.empty(32, 64, dtype=torch.bfloat16),
             torch.empty(64, 48, dtype=torch.bfloat16),
@@ -185,17 +189,32 @@ class TestCuteDotLaneFold(unittest.TestCase):
         config = helion.Config(block_sizes=[8], num_threads=[4, 8, 0])
         code = cpu_bind(_scaled_scores, args).to_code(config)
         self.assertRegex(code, r"= _cute_fold_dot\(")
-        self.assertRegex(code, r"mm_fold_acc\w* \* cutlass\.Float32\(0\.7\)")
-        self.assertNotIn("_element=", code)
+        self.assertIn(
+            "lhs_element=lambda fold_element: cutlass.BFloat16(fold_element * 0.7)",
+            code,
+        )
+        self.assertNotRegex(code, r"mm_fold_acc\w* \*")
 
-    @pytest.mark.cpu_only
+    @pytest.mark.cuda
+    @skipIfRefEager("runs the compiled lane fold")
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_fold_does_not_overflow_before_applying_the_scale(self) -> None:
+        q = torch.full((32, 64), 2.0**122, dtype=torch.bfloat16, device=DEVICE)
+        k = torch.ones((64, 48), dtype=q.dtype, device=DEVICE)
+        config = helion.Config(block_sizes=[8], num_threads=[4, 8, 0])
+        result = _scaled_scores.bind((q, k)).compile_config(config)(q, k)
+        # The unscaled sum 2**128 overflows FP32. Scaling and rounding in
+        # BF16 gives an exactly representable result at every partial sum.
+        expected = (q * 0.7).float().sum(1, keepdim=True).expand(-1, 48)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
     def test_fp8_attention_renders_with_k_on_lanes(self) -> None:
         """The example's QK ``hl.dot`` contracts head_dim; with head_dim split
         32 threads x 2 lanes the dot folds K through ``_cute_fold_dot`` (raw
         e4m3 bytes decoded in the helper, the outer-graph ``q`` load re-read
         through the grid index) and the lane splitter stashes it once per lane.
         """
-        code = _fp8_attention_cpu_render(_LANE_K_CONFIG)
+        code = _fp8_attention_cpu_render()
         self.assertIn("synthetic_lane_2 in range(2)", code)
         self.assertIn("_cute_fold_dot(q.iterator", code)
         self.assertIn("lhs_e4m3=True, rhs_e4m3=True", code)
@@ -207,19 +226,17 @@ class TestCuteDotLaneFold(unittest.TestCase):
         # The PV dot keeps its in-thread running sum over the KV lanes.
         self.assertIn("dot_sum_0", code)
 
-    @pytest.mark.cpu_only
     def test_fold_step_uses_the_kernel_index_type(self) -> None:
         """The K step is spelled in the kernel's index type like the base
         pointer offsets, so an Int64 kernel (an input past 2**31 elements, or
         ``index_dtype=torch.int64``) cannot wrap a large K stride."""
-        code = _fp8_attention_cpu_render(_LANE_K_CONFIG)
+        code = _fp8_attention_cpu_render()
         self.assertRegex(code, r"cutlass\.Int32\(q\.layout\.stride\[\d\]\)")
         self.assertNotIn("Int64", code)
-        code = _fp8_attention_cpu_render(_LANE_K_CONFIG, index_dtype=torch.int64)
+        code = _fp8_attention_cpu_render(index_dtype=torch.int64)
         self.assertRegex(code, r"cutlass\.Int64\(q\.layout\.stride\[\d\]\)")
         self.assertNotRegex(code, r"cutlass\.Int32\(\w+\.layout\.stride")
 
-    @pytest.mark.cpu_only
     def test_fold_refuses_undecodable_storage(self) -> None:
         """Only e4m3 has a scalar decode: e5m2 operands keep the refusal."""
         q = torch.empty(2, 64, 64, dtype=torch.float8_e5m2)
@@ -258,10 +275,14 @@ class TestCuteDotLaneFold(unittest.TestCase):
         for output in (folded, reference):
             torch.testing.assert_close(output.float(), expected, atol=0.2, rtol=0.1)
 
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
     @skipIfCudaCapabilityLessThan((9, 0), reason="FP8 requires CUDA capability >= 9.0")
     def test_fp8_attention_k_on_lanes_matches_thread_k(self) -> None:
         self._check_k_on_lanes_against_thread_k()
 
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
     @skipIfCudaCapabilityLessThan((9, 0), reason="FP8 requires CUDA capability >= 9.0")
     def test_fp8_attention_k_on_lanes_with_an_int64_index_type(self) -> None:
         """The fold's Int64 K step (``cutlass.Integer`` in the helper) compiles

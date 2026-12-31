@@ -81,12 +81,7 @@ def _max_read_under_select(
     exponentiates against a frame of its own max and is rescaled to the
     tile's frame afterwards.  The seed was measured where the two folds stay
     apart, and behind a select they do: the pair takes an exponential whose
-    argument is the difference itself (``_exp_term``).  Each tile's sum is
-    then the program's own, which the fused pair's is not always: a tile of
-    ``-inf`` sums to 0 there where the program's ``exp(-inf - -inf)`` is a
-    NaN, and a frame below a lane's max (``m + m`` for a negative ``m``)
-    overflows a lane's sum that the program keeps finite (``KNOWN_GAPS.md``,
-    cute-online-pair-sums-lanes-in-their-own-frames)."""
+    argument is the difference itself (``_exp_term``)."""
     lanes: set[torch.fx.Node] = set()
     frames: set[torch.fx.Node] = {folds[0]}
     for node in nodes:

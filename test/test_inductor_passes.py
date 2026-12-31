@@ -1729,10 +1729,9 @@ class TestRdimParts(TestCase):
 
     def test_parts_without_a_live_load(self):
         # Each where drops t on its half of r. The segments would reduce
-        # x[tile_x] and x[tile_x] + 1 expanded over the rdim, which CuTe
-        # launches without threads for it (KNOWN_GAPS.md,
-        # reduction-over-a-broadcast-rdim); with an x of one rdim, x[:] would
-        # span r, but not tile_x.
+        # x[tile_x] and x[tile_x] + 1 expanded over the rdim. Keep the
+        # whole reduction when neither segment reads along its reduction
+        # dimension. With an x of one rdim, x[:] would span r alone.
         def fn(x, a, b):
             r = torch.arange(32, device=x.device)
             t = torch.cat((a, b), -1)

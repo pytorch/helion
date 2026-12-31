@@ -13,14 +13,13 @@ trip.
 from __future__ import annotations
 
 import ast
+from functools import cache
 import os
 import re
 from unittest.mock import patch
 
 import pytest
 import torch
-
-from test.cute_population_contracts import tcgen05_mma_support
 
 import helion
 from helion import exc
@@ -32,6 +31,7 @@ from helion._testing import code_and_output
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing.cluster_split_kernels import copy_then_tile_sums
 from helion._testing.cluster_split_kernels import squared_tile_sums
@@ -40,7 +40,10 @@ from helion._testing.cute_batch_norm import batch_norm_inputs
 from helion._testing.cute_batch_norm import batch_norm_reference
 from helion._testing.cute_batch_norm import batch_norm_training
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import tcgen05_mma_support
 import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
 
 REDUCE = "_cute_grouped_reduce_shared_two_stage("
 
@@ -218,7 +221,6 @@ def _cpu_only():
     with cpu_render_target(
         mma_support=tcgen05_mma_support(),
         reduction_smem_budget_bytes=232448,
-        forbid_cuda_init=None,
     ):
         yield
 
@@ -258,13 +260,8 @@ def test_two_lanes_fold_into_one_reduction_per_trip(_cpu_only, unroll: int) -> N
     )
 
 
-@skipIfRefEager("generates code")
-@pytest.mark.parametrize("fast_math", [False, True])
-def test_online_softmax_lanes_fuse_into_one_pass(_cpu_only, fast_math: bool) -> None:
-    """max then sum of exp(x - max): one lane loop over the packets (per-lane
-    max, per-lane sum against the lane's frame), the lane sums rescaled to the
-    global frame after the cross-thread max.  Both exponential spellings: the
-    natural ``exp(x - m)`` and fast-math ``exp2(fma(x, c, -m * c))``."""
+@cache
+def _online_softmax_loop(fast_math: bool) -> str:
     kernel = helion.kernel(
         online_softmax_rows,
         backend="cute",
@@ -273,7 +270,15 @@ def test_online_softmax_lanes_fuse_into_one_pass(_cpu_only, fast_math: bool) -> 
         fast_math=fast_math,
     )
     bound = cpu_bind(kernel, (torch.empty((8, 16384), dtype=torch.bfloat16),))
-    loop = _device_loop_body(bound.to_code(_config(16384, 128, 16)))
+    return _device_loop_body(bound.to_code(_config(16384, 128, 16)))
+
+
+@skipIfRefEager("generates code")
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_online_softmax_lanes_fuse_into_one_pass(_cpu_only, fast_math: bool) -> None:
+    """A single pass computes each lane's maximum and exponential sum.
+    Rescale after the cross-thread max in the exponential's own base."""
+    loop = _online_softmax_loop(fast_math)
     compute_loops = [
         line
         for line in loop.splitlines()
@@ -291,10 +296,10 @@ def test_online_softmax_lanes_fuse_into_one_pass(_cpu_only, fast_math: bool) -> 
     assert loop.count(rescale) == 8
     if fast_math:
         assert "fastmath=True)" in loop.split("_pair_frame")[2]
-    # the per-lane frame feeds the lane's exponentials, the global one the online update
-    assert re.search(
-        r"v_\d+_lane = cute\.math\.max\(cutlass\.Float32\(running_max\)", loop
-    )
+    # Each lane subtracts its own guarded maximum. Apply the floor only once,
+    # to the result of the cross-thread max.
+    assert " - _pair_root" in loop
+    assert loop.count("cute.math.max(cutlass.Float32(running_max)") == 1
 
 
 @skipIfRefEager("generates code")
@@ -495,25 +500,19 @@ def test_register_cache_fill_runs_once_per_lane_after_the_folds(
 
 
 @skipIfRefEager("generates code")
-def test_online_pair_zeroes_the_rescaled_term_of_an_empty_lane(_cpu_only) -> None:
-    """A lane whose max is -inf has an exact zero sum but a guarded frame
-    F(0); its rescale factor exp(F(0) - F(m)) overflows for rows far below
-    zero, so the term is selected to zero rather than multiplied."""
-    loop = _device_loop_body(
-        _bind(online_softmax_rows).to_code(_config(16384, 128, 16))
-    )
-    guarded = re.findall(
-        r"cutlass\.Float32\(0\) if (_fold_parts_\w*)\[(\d+)\] == "
-        r"cutlass\.Float32\(float\('-inf'\)\) else (_fold_parts_\w*)\[(\d+)\] \* "
-        r"cute\.math\.exp\(",
+def test_online_pair_rescales_from_the_true_maximum(_cpu_only) -> None:
+    """The frame guard belongs to the local exponentials only. The
+    rescale of an empty lane needs the true -inf, even under a -inf frame."""
+    loop = _online_softmax_loop(False)
+    rescales = re.findall(
+        r"(_fold_parts_\w*)\[(\d+)\] \* cute\.math\.exp\((_fold_parts_\w*)\[(\d+)\] - _pair_frame\)",
         loop,
     )
-    assert len(guarded) == 8
-    assert [int(index) for _, index, _, _ in guarded] == list(range(8))
-    assert all(lane == other for _, lane, _, other in guarded)
-    maxima = {name for name, _, _, _ in guarded}
-    sums = {name for _, _, name, _ in guarded}
-    assert len(maxima) == 1 and len(sums) == 1 and maxima != sums
+    assert [int(index) for _, index, _, _ in rescales] == list(range(8))
+    for sums, lane, maxima, other in rescales:
+        assert lane == other and sums != maxima
+        assert f"{maxima}.append(_helion_vfold_acc_0)" in loop
+        assert f"{sums}.append(_helion_vfold_acc_1)" in loop
 
 
 @skipIfRefEager("generates code")
@@ -877,12 +876,11 @@ def test_pair_plan_hoists_invariants_with_their_definitions() -> None:
         # ``w`` depends on the max through ``q``: hoisting it above the
         # fused loop would read ``q`` before its definition.
         ("        q = v_1 * 2.0\n        w = q + 1.0", "v_1"),
-        # The frame decreases in the max: a lane's frame could exceed the
-        # global one and its rescale factor overflow.
+        # This frame lies below the maximum when v_1 exceeds 5.
         ("        w = 1.0\n        neg = 10.0 - v_1", "neg"),
     ],
 )
-def test_pair_plan_declines_transitive_max_dependence_and_non_monotone_frames(
+def test_pair_plan_declines_transitive_max_dependence_and_unbounded_frames(
     between: str, frame: str
 ) -> None:
     body = _pair_body(between, frame)
@@ -918,6 +916,63 @@ def test_fold_site_key_ignores_the_input() -> None:
 # GPU
 
 
+def _sum_against_frame(
+    x: torch.Tensor, floor: torch.Tensor, doubled: hl.constexpr
+) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty_like(floor)
+    for rows in hl.tile(m):
+        lowest = floor[rows]
+        total = hl.zeros([rows], dtype=torch.float32)
+        for cols in hl.tile(n):
+            values = x[rows, cols]
+            top = values.amax(-1)
+            if doubled:
+                frame = top + top
+            else:
+                frame = torch.maximum(lowest, top)
+            total = total + torch.exp(values - frame[:, None]).sum(-1)
+        out[rows] = total
+    return out
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfRefEager("checks the generated lane fold")
+@pytest.mark.parametrize(
+    "fast_math,doubled", [(False, False), (True, False), (False, True)]
+)
+def test_online_pair_extreme_frames(fast_math: bool, doubled: bool) -> None:
+    x = torch.ones(8, 512, device=DEVICE)
+    floor = torch.full((8,), -torch.inf, device=DEVICE)
+    x[0] = -torch.inf
+    floor[1] = torch.inf
+    x[2] = -1e10
+    x[3] = -3e38
+    x[4] = -100
+    x[2:5, ::256] = 0
+    x[5] = torch.finfo(x.dtype).min
+    x[6, 256:] = -torch.inf
+    floor[7] = 2.0
+    if doubled:
+        x.fill_(-100)
+        x[:, ::256] = 0
+    tiles = x.view(8, 2, 256)
+    top = tiles.amax(-1)
+    frames = top + top if doubled else torch.maximum(floor[:, None], top)
+    expected = torch.exp(tiles - frames[:, :, None]).sum(-1).sum(-1)
+    kernel = helion.kernel(
+        _sum_against_frame, backend="cute", static_shapes=True, fast_math=fast_math
+    )
+    code, out = code_and_output(
+        kernel, (x, floor, doubled), **_config(256, 32, 4).config
+    )
+    assert ("_pair_root" in code) is not doubled
+    torch.testing.assert_close(out, expected, equal_nan=True)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestCuteLaneFoldReductionsCuda(TestCase):
     @skipIfRefEager("per-config lane counts and generated code")
@@ -951,9 +1006,8 @@ class TestCuteLaneFoldReductionsCuda(TestCase):
         x[3] = -torch.inf
         x[4, 100] = torch.inf
         x[5, 2048:] = -torch.inf
-        # A log-domain row far below zero with whole lanes of -inf: the
-        # empty lanes' rescale factor exp(F(0) - F(m)) overflows and must
-        # not reach their zero sums.
+        # For a row far below zero, using the zero substitute in the
+        # rescale would overflow. The true -inf gives an exact zero.
         x[6, :] = -1e4
         x[6, 2048:4096] = -torch.inf
         x[7, :] = -1e4
@@ -1112,6 +1166,7 @@ class TestCuteLaneFoldReductionsCuda(TestCase):
             out, torch.logsumexp(x.float(), dim=-1), rtol=1e-4, atol=1e-3
         )
 
+    @skipIfRefEager("per-config lane counts and generated code")
     def test_online_softmax_rows_match(self) -> None:
         x = torch.randn(16, 16384, device=DEVICE, dtype=torch.bfloat16)
         expected = torch.logsumexp(x.float(), dim=-1)
@@ -1127,6 +1182,8 @@ class TestCuteLaneFoldReductionsCuda(TestCase):
             self.assertEqual("_fold_parts_" in loop, block_n > 2048)
 
 
+@pytest.mark.cuda
+@skipIfNotCUDA()
 @onlyBackends(["cute"])
 @skipIfRefEager("runs the kernel")
 @pytest.mark.parametrize("threads", [64, 128, 256])

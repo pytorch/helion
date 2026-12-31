@@ -98,6 +98,43 @@ def _reciprocal_factor(divisor: object) -> float | None:
     return float(reciprocal.to(torch.float32).item())
 
 
+# TensorBase supplies the metadata read by _ordinary_tensor and try_full_sum.
+# An override can replace a checked divisor method before divisor_fn runs.
+_OPERAND_METADATA = (
+    "__getattribute__",
+    "layout",
+    "is_neg",
+    "is_conj",
+    "device",
+    "ndim",
+    "dtype",
+    "requires_grad",
+    "stride",
+    "data_ptr",
+    "size",
+)
+
+
+def _plain_tensor(value: object) -> bool:
+    if type(value) is not torch.Tensor:
+        return False
+    attributes = vars(value)
+    return type(attributes) is dict and not attributes
+
+
+def _plain_divisor_inputs(inputs: tuple[tuple[object, str | None], ...]) -> bool:
+    """Only exact numbers and unmodified metadata methods can run early."""
+    for value, method in inputs:
+        if method is None:
+            if type(value) is not int and type(value) is not float:
+                return False
+        elif method in vars(torch.Tensor) or not _plain_tensor(value):
+            # A subclass, property or instance override can mutate the sum's
+            # operand, install a mode, or observe an extra metadata read.
+            return False
+    return True
+
+
 def try_full_sum(
     tensor: torch.Tensor,
     *,
@@ -105,6 +142,7 @@ def try_full_sum(
     _launcher: Callable[..., object],
     divisor: object = None,
     divisor_fn: Callable[[], object] | None = None,
+    divisor_inputs: tuple[tuple[object, str | None], ...] | None = None,
 ) -> torch.Tensor | None:
     """Return the sum/mean as a fresh 0-d tensor, or ``None`` to run the original.
 
@@ -115,27 +153,20 @@ def try_full_sum(
     library build is asked first, as in ``try_paired_sum_cast``: on an
     unaudited build the proofs below would only cost host time on every call.
 
-    Generated code passes the divisor as ``divisor_fn``, which is not called
-    on an unaudited build or under a mode of the caller: the statement then
-    evaluates its divisor once, in its own order. Otherwise it is called
-    before the proofs below, which is where ``divisor``, the value that a
-    file generated before this form passes, was evaluated: ahead of the sum,
-    and once more by the statement of a call that the proofs decline
-    (KNOWN_GAPS.md, cute-full-sum-evaluates-its-divisor-early).
+    Generated divisors are arithmetic over the numbers and metadata reads
+    in ``divisor_inputs``. Older files with an unchecked ``divisor_fn`` take
+    the original statement, which evaluates the divisor once after the sum.
     """
     if not _compatible_aten_sum():
         return None
     scaled = divisor is not None or divisor_fn is not None
-    if divisor_fn is not None:
-        # A mode that is active now would see the divisor's metadata calls
-        # here and again in the statement. This check can only decline; the
-        # one below also sees a mode that the divisor's own code installs.
-        if (
-            torch._C._is_torch_function_mode_enabled()
-            or _get_current_dispatch_mode_stack()
-        ):
-            return None
-        divisor = divisor_fn()
+    if divisor_fn is not None and (
+        divisor_inputs is None
+        or not vars(torch.Tensor).keys().isdisjoint(_OPERAND_METADATA)
+        or not _plain_tensor(tensor)
+        or not _plain_divisor_inputs(divisor_inputs)
+    ):
+        return None
     if (
         torch._C._is_torch_function_mode_enabled()
         or _get_current_dispatch_mode_stack()
@@ -146,13 +177,6 @@ def try_full_sum(
         or torch.Tensor.new_empty is not torch._C.TensorBase.new_empty
     ):
         return None
-    # After the dispatch state: the reciprocal is computed with tensors, which
-    # a mode of the caller would see (and a device mode would move or refuse).
-    factor: float | None = None
-    if scaled:
-        factor = _reciprocal_factor(divisor)
-        if mean or factor is None:
-            return None
     if (
         not _ordinary_tensor(tensor)
         or tensor.device.type != "cuda"
@@ -166,6 +190,15 @@ def try_full_sum(
     plan = full_sum_plan(tensor.size(0))
     if plan is None:
         return None
+    if divisor_fn is not None:
+        divisor = divisor_fn()
+    # After the dispatch state: the reciprocal is computed with tensors, which
+    # a mode of the caller would see (and a device mode would move or refuse).
+    factor: float | None = None
+    if scaled:
+        factor = _reciprocal_factor(divisor)
+        if mean or factor is None:
+            return None
     from ..._compiler.cute.full_sum_runtime import full_sum_kernel
 
     output = tensor.new_empty((1,))

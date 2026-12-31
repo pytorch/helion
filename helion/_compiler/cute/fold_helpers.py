@@ -47,8 +47,8 @@ def fold_dot(
     (zero).  e4m3 storage is read as raw bytes and decoded bit-exactly; other
     element types widen with the ordinary numeric cast.  Before it an element, the
     byte of an e4m3 one, goes through ``lhs_element`` or ``rhs_element``: what the
-    kernel does to it between the load and the matmul, up to the last operation that
-    the sum cannot make up for (``matmul_utils._cute_fold_element``).
+    kernel does to it between the load and the matmul, including any scaling
+    (``matmul_utils._cute_fold_element``).
     """
     dtype = type(identity)
     acc = identity

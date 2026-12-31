@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import ast
 from functools import partial
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 import helion
 from helion._compiler.cute.cluster_online_pair import fuse_cluster_online_pair
+from helion._compiler.cute.rolled_cluster_online_pair import (
+    fuse_rolled_cluster_online_pair,
+)
 from helion._testing import import_example
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_cluster_pair_kernels import softmax_two_pass_kernel
 from helion.autotuner.benchmarking import _make_cudagraph_replay
@@ -38,7 +44,7 @@ for tile in range(0, 8, 8):
         max_acc = cute.arch.fmax(max_acc, ELEMENT_A, nan=True)
     local_max = _cute_grouped_reduce_cluster(max_acc, 'max', cutlass.Float32(float('-inf')), lane_id, max_buffer, max_barrier, group_span=32, cluster_n=2)
     mi = cutlass.Float32(local_max)
-scaled0 = mi * 1.25
+scaled0 = mi * 1.0
 for tile in range(0, 8, 8):
     sum_acc = cutlass.Float32(0)
     for lane in cutlass.range_constexpr(8):
@@ -46,7 +52,7 @@ for tile in range(0, 8, 8):
         exponential = EXPRESSION_B
         sum_acc = sum_acc + cutlass.Float32(EXPRESSION_B)
     total = _cute_grouped_reduce_cluster(sum_acc, 'sum', cutlass.Float32(0), lane_id, sum_buffer, sum_barrier, group_span=32, cluster_n=2)
-scaled1 = mi * 1.25
+scaled1 = mi * 1.0
 inverse = 1.0 / total
 for tile in range(0, 8, 8):
     for lane in cutlass.range_constexpr(8):
@@ -56,8 +62,11 @@ for tile in range(0, 8, 8):
         out[lane] = result
 """
 
-_FUSED = "cute.math.exp2(cute.math.fma(value, 1.25, -SCALED))"
-_UNFUSED = "cute.math.exp2(value * 1.25 - SCALED)"
+# Distributed products and FMAs are safe for an arbitrary FP32 row
+# with the identity scale. The centered form can use a nontrivial scale.
+_FUSED = "cute.math.exp2(cute.math.fma(value, 1.0, -SCALED))"
+_UNFUSED = "cute.math.exp2(value * 1.0 - SCALED)"
+_CENTERED = "cute.math.exp2(cutlass.Float32(value - SCALED) * 1.25)"
 
 
 def _body(
@@ -83,6 +92,414 @@ def _body(
 
 def _source(body: list[ast.stmt]) -> str:
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
+
+
+def _centered_source() -> str:
+    # Keep the output sweep's exponential distinct so a declined cache
+    # rewrite also exercises the exact pair's checks.
+    return (
+        _source(_body(_CENTERED))
+        .replace("mi * 1.0", "mi")
+        .replace("exponential = ", "sum_exp = ", 1)
+    )
+
+
+@pytest.mark.parametrize("fast_math", [False, True])
+@pytest.mark.parametrize("alias", [False, True])
+def test_pair_needs_the_reaching_exponential(fast_math: bool, alias: bool) -> None:
+    source = _centered_source()
+    if not fast_math:
+        # The exact pair moves an existing named term into the local frame.
+        # The cache rewrite introduces a read in place of the duplicate exp2.
+        call = _CENTERED.replace("SCALED", "scaled0")
+        source = source.replace(f"cutlass.Float32({call})", "cutlass.Float32(sum_exp)")
+    matched = _source(
+        fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=fast_math)
+    )
+    assert "_cute_grouped_reduce_cluster_online_pair(" in matched
+    assert ("_pair_exp_cache_0" in matched) == fast_math
+    name = "sum_exp_1" if alias else "sum_exp"
+    changed = source.replace(
+        "        sum_acc = sum_acc +",
+        f"        {name} = cutlass.Float32(0)\n        sum_acc = sum_acc +",
+    )
+    assert changed != source
+    body = fuse_cluster_online_pair(
+        ast.parse(changed).body,
+        {},
+        rename_groups={name: "sum_exp"},
+        fast_math=fast_math,
+    )
+    assert _source(body) == changed
+
+
+def test_exact_pair_cannot_rescale_an_earlier_exponential() -> None:
+    # A single binding in sweep B does not reach a read that precedes it.
+    # The first term here comes from before either sweep.
+    call = _CENTERED.replace("SCALED", "scaled0")
+    source = "sum_exp = cutlass.Float32(1)\n" + _centered_source().replace(
+        f"        sum_exp = {call}\n        sum_acc = sum_acc + cutlass.Float32({call})",
+        f"        sum_acc = sum_acc + cutlass.Float32(sum_exp)\n        sum_exp = {call}",
+    )
+    assert "cutlass.Float32(sum_exp)" in source
+    body = fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=False)
+    assert _source(body) == source
+
+
+def test_loop_target_cannot_restart_the_paired_sum() -> None:
+    source = (
+        _centered_source()
+        .replace("range(0, 8, 8)", "range(1, 2)")
+        .replace(
+            "for tile in range(1, 2):\n    sum_acc = cutlass.Float32(0)",
+            "sum_acc = cutlass.Float32(0)\nfor sum_acc in range(1, 2):",
+        )
+    )
+    call = _CENTERED.replace("SCALED", "scaled0")
+    source = source.replace(f"cutlass.Float32({call})", "cutlass.Float32(sum_exp)")
+    assert "for sum_acc in" in source
+    control = source.replace("for sum_acc in", "for tile in")
+    assert "_cute_grouped_reduce_cluster_online_pair(" in _source(
+        fuse_cluster_online_pair(ast.parse(control).body, {}, fast_math=False)
+    )
+    body = fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=False)
+    assert _source(body) == source
+
+
+@pytest.mark.parametrize(
+    "name", ["_pair_gmax_0", "_pair_rescale_0", "_pair_exp_cache_0"]
+)
+def test_cluster_pair_preserves_existing_temporary_names(name: str) -> None:
+    source = _centered_source().replace("inverse", name)
+    body = fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=True)
+    code = _source(body)
+    assert "_cute_grouped_reduce_cluster_online_pair(" in code
+    assert f"{name}_" in code
+    assert f"result = exponential * {name}" in code
+
+    # A name absent from the body can become the existing reciprocal
+    # after the final rename.
+    renamed = fuse_cluster_online_pair(
+        ast.parse(_centered_source()).body,
+        {},
+        rename_groups={name: "inverse"},
+        fast_math=True,
+    )
+    assert f"{name}_" in _source(renamed)
+
+
+def test_cached_pair_cannot_reuse_an_exponential_of_an_earlier_value() -> None:
+    # The standalone exp2 reads x from the cache. The identical text in
+    # the sum reads y, the element that the maximum actually reduced.
+    source = (
+        _centered_source()
+        .replace("x[lane]", "y[lane]")
+        .replace(
+            "        sum_acc = sum_acc +",
+            "        value = cutlass.Float32(y[lane])\n        sum_acc = sum_acc +",
+        )
+    )
+    assert source.count("y[lane]") == 2
+    body = fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=True)
+    assert _source(body) == source
+
+
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_pair_needs_the_frame_copy_before_its_use(fast_math: bool) -> None:
+    # With a row of ones the original sum adds exp2(1.25) per lane.
+    # A copy of mi made after the loop cannot justify adding one instead.
+    source = "scaled0 = cutlass.Float32(0)\n" + _centered_source().replace(
+        "scaled0 = mi\n", ""
+    ).replace("    total = ", "    scaled0 = mi\n    total = ")
+    assert source.index("sum_acc = sum_acc +") < source.index("scaled0 = mi")
+    body = fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=fast_math)
+    assert _source(body) == source
+
+
+@pytest.mark.parametrize("fast_math", [False, True])
+@pytest.mark.parametrize("target", ["mi", "mi_1"])
+def test_sum_loop_target_cannot_overwrite_the_maximum(
+    fast_math: bool, target: str
+) -> None:
+    # The snapshot still holds the maximum, but the packed exchange
+    # would receive the loop index as its local maximum.
+    source = _centered_source().replace(
+        "scaled0 = mi\nfor tile in", f"scaled0 = mi\nfor {target} in"
+    )
+    assert f"for {target} in" in source
+    body = fuse_cluster_online_pair(
+        ast.parse(source).body, {}, rename_groups={"mi_1": "mi"}, fast_math=fast_math
+    )
+    assert _source(body) == source
+
+
+@pytest.mark.parametrize("fast_math", [False, True])
+@pytest.mark.parametrize("alias", [False, True])
+def test_pair_cannot_restore_the_maximum_over_the_sum(
+    fast_math: bool, alias: bool
+) -> None:
+    source = _centered_source().replace("total", "mi_1" if alias else "mi")
+    body = fuse_cluster_online_pair(
+        ast.parse(source).body, {}, rename_groups={"mi_1": "mi"}, fast_math=fast_math
+    )
+    assert _source(body) == source
+
+
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_pair_needs_unchanged_max_and_sum_ranges(fast_math: bool) -> None:
+    source = "count = 1\n" + _centered_source()
+    if not fast_math:
+        # The second packet can be much larger than the first packet's max.
+        source = source.replace("x[lane]", "x[p * 8 + lane]").replace(
+            "cache[lane]", "x[p * 8 + lane]"
+        )
+    module = ast.parse(source)
+    for tile in module.body:
+        if not isinstance(tile, ast.For):
+            continue
+        for index, child in enumerate(tile.body):
+            if isinstance(child, ast.For):
+                outer = ast.parse("for p in range(count): pass").body[0]
+                assert isinstance(outer, ast.For)
+                outer.body = [child]
+                tile.body[index] = outer
+    source = ast.unparse(module).replace("scaled0 = mi", "count_1 = 2\nscaled0 = mi")
+    matched = _source(
+        fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=fast_math)
+    )
+    assert "_cute_grouped_reduce_cluster_online_pair(" in matched
+    assert ("_pair_exp_cache_0" in matched) == fast_math
+    body = fuse_cluster_online_pair(
+        ast.parse(source).body,
+        {},
+        rename_groups={"count_1": "count"},
+        fast_math=fast_math,
+    )
+    assert _source(body) == source
+    # A bound stored in a list can change without rebinding its name.
+    # The maximum sees one packet and the sum sees two.
+    changed = (
+        ast.unparse(module)
+        .replace("count = 1", "count = [1]")
+        .replace("range(count)", "range(count[0])")
+        .replace("    local_max = ", "    count[0] = 2\n    local_max = ")
+    )
+    assert changed.count("range(count[0])") == 3 and "count[0] = 2" in changed
+    body = fuse_cluster_online_pair(ast.parse(changed).body, {}, fast_math=fast_math)
+    assert _source(body) == changed
+
+
+def test_rolled_pair_needs_unchanged_ranges_and_distinct_results() -> None:
+    # The rolled warp exchange shares the range proof and restores mi,
+    # but reaches the rewrite through its own matcher.
+    source = """
+count = 1
+max_acc = cutlass.Float32(float('-inf'))
+for p in range(count):
+    for v in cutlass.range_constexpr(4):
+        max_acc = cute.arch.fmax(max_acc, cutlass.Float32(x[p, v]), nan=True)
+local = _cute_grouped_reduce_cluster(max_acc, 'max', cutlass.Float32(float('-inf')), lane, buf_a, bar_a, group_span=64, cluster_n=2)
+mi = cutlass.Float32(local)
+count_1 = 2
+acc = cutlass.Float32(0)
+for p in range(count):
+    for v in cutlass.range_constexpr(4):
+        acc = acc + cute.math.exp(cutlass.Float32(x[p, v]) - mi)
+total = _cute_grouped_reduce_cluster(acc, 'sum', cutlass.Float32(0), lane, buf_b, bar_b, group_span=64, cluster_n=2)
+result = cutlass.Float32(total)
+"""
+    matched = _source(fuse_rolled_cluster_online_pair(ast.parse(source).body))
+    assert "_cute_grouped_reduce_cluster_warp_online_pair(" in matched
+    for renames in ({"count_1": "count"}, {"total": "mi"}):
+        body = ast.parse(source).body
+        before = _source(body)
+        assert (
+            _source(fuse_rolled_cluster_online_pair(body, rename_groups=renames))
+            == before
+        )
+
+
+@pytest.mark.parametrize("expression", [_UNFUSED, _FUSED])
+@pytest.mark.parametrize("scale", [1.25, 0.75])
+def test_distributed_scale_keeps_the_global_frame(
+    expression: str, scale: float
+) -> None:
+    # On a CTA of -3e38 next to one of zeros, scaling the local maximum
+    # by 1.25 gives -inf. Even a smaller scale can lose the difference:
+    # 3221225984 and 3221226240 times 0.75 round to the same FP32 value,
+    # while the packed exchange would scale a difference of -256.
+    expression = expression.replace("1.0", str(scale))
+    before = _source(_body(expression)).replace("mi * 1.0", f"mi * {scale}")
+    assert before.count(f"mi * {scale}") == 2
+    body = ast.parse(before).body
+    assert _source(fuse_cluster_online_pair(body, {}, fast_math=True)) == before
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "cutlass.Float32(ROW[lane])",
+        "cutlass.Uint32(ROW[lane]).bitcast(cutlass.Float32)",
+    ],
+)
+def test_centered_pair_caches_only_matching_exponentials(value: str) -> None:
+    source = _source(_body(_CENTERED, value=value)).replace("mi * 1.0", "mi")
+    after = _source(
+        fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=True)
+    )
+    assert "_pair_exp_cache_0" in after
+    assert (
+        "cute.math.exp2(((cutlass.Float32(float('-inf')) if _pair_negative_inf_0 "
+        "else scaled0) - scaled1) * 1.25)" in after
+    )
+    for mismatch in (
+        # The maximum would see only the first four elements.
+        source.replace(
+            "        max_acc = cute.arch.fmax",
+            "        lane = lane % 4\n        max_acc = cute.arch.fmax",
+        ),
+        source.replace("value - scaled1) * 1.25", "value - scaled1) * 1.5"),
+        source.replace("cache[3] = x[3]", "cache[3] = x[2]"),
+        source.replace("scaled1 = mi", "scaled1 = mi * 1.0"),
+        # The output sweep reads eight slots, but the other sweeps
+        # only visit the first four.
+        source.replace("range_constexpr(8)", "range_constexpr(4)", 2),
+        # The same vector loop under a different outer range.
+        source.replace(
+            "for tile in range(0, 8, 8):\n    for lane",
+            "for tile in range(0, 16, 8):\n    for lane",
+        ),
+        source.replace(
+            "        value = ",
+            "        if lane == 3:\n            continue\n        value = ",
+            1,
+        ),
+    ):
+        assert mismatch != source
+        changed = _source(
+            fuse_cluster_online_pair(ast.parse(mismatch).body, {}, fast_math=True)
+        )
+        assert "_pair_exp_cache" not in changed
+
+
+@pytest.mark.parametrize("fast_math", [False, True])
+@pytest.mark.parametrize(
+    "carrier",
+    [
+        "cutlass.Float32(local_max + local_max)",
+        "cutlass.Float32(0)",
+        "cutlass.Float32(cutlass.Float16(local_max))",
+    ],
+)
+def test_cluster_frame_must_carry_the_reduced_maximum(
+    fast_math: bool, carrier: str
+) -> None:
+    # A negative local maximum doubled, or rounded down, can make the
+    # local exponential overflow before the packed exchange rescales it.
+    source = _centered_source()
+    matched = _source(
+        fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=fast_math)
+    )
+    assert matched.count("_cute_grouped_reduce_cluster_online_pair(") == 1
+    source = source.replace("mi = cutlass.Float32(local_max)", f"mi = {carrier}")
+    body = ast.parse(source).body
+    assert _source(fuse_cluster_online_pair(body, {}, fast_math=fast_math)) == source
+
+
+def test_cluster_frame_needs_the_identity_and_the_reaching_maximum() -> None:
+    source = _source(_body(_FUSED)).replace(
+        "mi = cutlass.Float32(local_max)",
+        "mi = cute.arch.fmax(mi, local_max, nan=True)",
+    )
+    positive = _source(
+        fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=True)
+    )
+    assert "_pair_exp_cache_0" in positive
+    for changed in (
+        # Contains the text '-inf' but starts from +inf.
+        source.replace("float('-inf')", "-float('-inf')", 1),
+        source.replace(
+            "    local_max =",
+            "    max_acc = cutlass.Float32(float('-inf'))\n    local_max =",
+        ),
+        source.replace("scaled0 = ", "mi = cutlass.Float32(0)\nscaled0 = "),
+        source.replace("scaled1 = ", "mi = cutlass.Float32(0)\nscaled1 = "),
+        source.replace("scaled0 = mi * 1.0\n", "").replace(
+            "    total = ", "    scaled0 = mi * 1.0\n    total = "
+        ),
+    ):
+        assert changed != source
+        body = ast.parse(changed).body
+        assert _source(fuse_cluster_online_pair(body, {}, fast_math=True)) == changed
+
+
+def test_cached_output_cannot_rebind_the_slot_index() -> None:
+    # The input cache holds eight elements, but the sum visits only
+    # slots 0..3. The output sweep reads slots 4..7 with the same range.
+    source = _source(_body(_UNFUSED)).replace(
+        "range_constexpr(8)", "range_constexpr(4)"
+    )
+    before, header, output = source.rpartition(
+        "for lane in cutlass.range_constexpr(4):"
+    )
+    assert header
+    changed = before + header + "\n        lane = lane + 4" + output
+    matched = _source(
+        fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=True)
+    )
+    assert "_pair_exp_cache_0[lane]" in matched
+    assert (
+        _source(fuse_cluster_online_pair(ast.parse(changed).body, {}, fast_math=True))
+        == changed
+    )
+
+
+@pytest.mark.parametrize("expression", [_CENTERED, _UNFUSED])
+def test_cached_exponential_preserves_an_all_negative_infinity_row(
+    expression: str,
+) -> None:
+    # Read the numerator as well as the quotient. A NaN denominator
+    # cannot hide a zero numerator here.
+    source = _source(_body(expression)).replace(
+        "out[lane] = result", "out[lane] = result\n        aux[lane] = exponential"
+    )
+    if expression == _CENTERED:
+        source = source.replace("mi * 1.0", "mi")
+    body = fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=True)
+    assert "_pair_exp_cache_0[lane] * _pair_rescale_0" in _source(body)
+    code = compile(
+        ast.fix_missing_locations(ast.Module(body, [])), "<cached pair>", "exec"
+    )
+    for global_max in (-np.inf, -1000.0, 0.0):
+        aux = np.full(8, 42, dtype=np.float32)
+        namespace = {
+            "cutlass": SimpleNamespace(
+                Float32=np.float32, Int64=np.int64, range_constexpr=range
+            ),
+            "cute": SimpleNamespace(
+                make_rmem_tensor=np.empty,
+                arch=SimpleNamespace(
+                    alloc_smem=lambda *args: None,
+                    fmax=lambda x, y, **kw: np.maximum(x, y),
+                ),
+                math=SimpleNamespace(exp2=np.exp2),
+            ),
+            "lane_id": 0,
+            "x": np.full(8, -np.inf, dtype=np.float32),
+            "out": np.empty_like(aux),
+            "aux": aux,
+            "_cute_grouped_reduce_block": lambda value, *args, **kw: value,
+            "_cute_grouped_reduce_cluster_online_pair": lambda *args, top=global_max, **kw: (
+                np.float32(top),
+                1.0,
+            ),
+        }
+        with np.errstate(invalid="ignore"):
+            exec(code, namespace)
+        if global_max == -np.inf:
+            assert np.isnan(aux).all()
+        else:
+            np.testing.assert_array_equal(aux, np.zeros_like(aux))
 
 
 @pytest.mark.parametrize("expression", [_FUSED, _UNFUSED], ids=["fma", "subtraction"])
@@ -132,22 +549,24 @@ def test_different_rounding_between_sweeps_keeps_two_exchanges(reverse: bool) ->
     assert _source(fuse_cluster_online_pair(body, {}, fast_math=True)) == before
 
 
+# Each form violates a different part of the FMA contract, including
+# argument position, scale, type, call signature and namespace.
 @pytest.mark.parametrize(
     "fma",
     [
-        "cute.math.fma(value, 1.25, SCALED)",
-        "cute.math.fma(value, 1.25, -cutlass.Float32(SCALED))",
-        "cute.math.fma(value, 1.25, -(SCALED + 1.0))",
+        "cute.math.fma(value, 1.0, SCALED)",
+        "cute.math.fma(value, 1.0, -cutlass.Float32(SCALED))",
+        "cute.math.fma(value, 1.0, -(SCALED + 1.0))",
         "cute.math.fma(value, 1.5, -SCALED)",
         "cute.math.fma(value, 1, -SCALED)",
         "cute.math.fma(value, factor, -SCALED)",
         "cute.math.fma(value, -1.25, -SCALED)",
         "cute.math.fma(value, 0.0, -SCALED)",
         "cute.math.fma(value, 1e999, -SCALED)",
-        "cute.math.fma(value, 1.25, -SCALED, fastmath=True)",
-        "cute.math.fma(value, 1.25, -SCALED, rounding=mode)",
-        "cute.math.fma(value, 1.25, -SCALED, True)",
-        "other.math.fma(value, 1.25, -SCALED)",
+        "cute.math.fma(value, 1.0, -SCALED, fastmath=True)",
+        "cute.math.fma(value, 1.0, -SCALED, rounding=mode)",
+        "cute.math.fma(value, 1.0, -SCALED, True)",
+        "other.math.fma(value, 1.0, -SCALED)",
     ],
 )
 def test_unmodelled_fma_keeps_original_exchanges(fma: str) -> None:
@@ -364,10 +783,10 @@ def test_scaled_maximum_bound_in_the_sum_sweep_pairs() -> None:
     """``scaled = mi * C`` at the head of the sum sweep is the frame as well
     as one between the sweeps."""
     source = _source(_body(_FUSED)).replace(
-        "scaled0 = mi * 1.25\nfor tile in range(0, 8, 8):\n    sum_acc = cutlass.Float32(0)\n",
-        "for tile in range(0, 8, 8):\n    sum_acc = cutlass.Float32(0)\n    scaled0 = mi * 1.25\n",
+        "scaled0 = mi * 1.0\nfor tile in range(0, 8, 8):\n    sum_acc = cutlass.Float32(0)\n",
+        "for tile in range(0, 8, 8):\n    sum_acc = cutlass.Float32(0)\n    scaled0 = mi * 1.0\n",
     )
-    assert "    scaled0 = mi * 1.25" in source
+    assert "    scaled0 = mi * 1.0" in source
     after = _source(
         fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=True)
     )
@@ -434,20 +853,20 @@ _WEIGHTED = "cutlass.Float32(ROW[lane]) * weight"
         # The exponents of sweep B and sweep C have the same text; they are
         # the same value only if nothing binds ``weight`` from B to C.
         (
-            "scaled1 = mi * 1.25",
+            "scaled1 = mi * 1.0",
             "weight_1 = weight * 2.0",
             {"weight_1": "weight"},
             False,
         ),
-        ("scaled1 = mi * 1.25", "weight = weight * 2.0", None, False),
+        ("scaled1 = mi * 1.0", "weight = weight * 2.0", None, False),
         (
-            "scaled1 = mi * 1.25",
+            "scaled1 = mi * 1.0",
             "if flag:\n    weight_1 = weight * 2.0",
             {"weight_1": "weight"},
             False,
         ),
         (
-            "scaled1 = mi * 1.25",
+            "scaled1 = mi * 1.0",
             "for step in range(3):\n    weight_1 = weight * 2.0",
             {"weight_1": "weight"},
             False,
@@ -455,13 +874,13 @@ _WEIGHTED = "cutlass.Float32(ROW[lane]) * weight"
         # Bound between the max sweep and the sum sweep, the sum's minuend is
         # not the element the max reduced.
         (
-            "scaled0 = mi * 1.25",
+            "scaled0 = mi * 1.0",
             "weight_1 = weight * 2.0",
             {"weight_1": "weight"},
             False,
         ),
         (
-            "scaled0 = mi * 1.25",
+            "scaled0 = mi * 1.0",
             "while flag:\n    weight_1 = weight * 2.0",
             {"weight_1": "weight"},
             False,
@@ -474,7 +893,7 @@ _WEIGHTED = "cutlass.Float32(ROW[lane]) * weight"
             {"weight_1": "weight"},
             True,
         ),
-        ("scaled1 = mi * 1.25", "weight_1 = weight * 2.0", {"weight_1": "other"}, True),
+        ("scaled1 = mi * 1.0", "weight_1 = weight * 2.0", {"weight_1": "other"}, True),
     ],
 )
 def test_cached_exponential_needs_its_names_unbound_between_the_sweeps(
@@ -496,11 +915,11 @@ def test_cached_exponential_needs_its_names_unbound_between_the_sweeps(
     "scaled,anchor,behind",
     [
         # Bound again ahead of sweep B's exponent, which reads it.
-        ("scaled0", "scaled0 = mi * 1.25", True),
+        ("scaled0", "scaled0 = mi * 1.0", True),
         # Bound again behind sweep B, ahead of the rescale, which reads it.
-        ("scaled0", "scaled1 = mi * 1.25", False),
+        ("scaled0", "scaled1 = mi * 1.0", False),
         # Bound again ahead of sweep C's exponent.
-        ("scaled1", "scaled1 = mi * 1.25", True),
+        ("scaled1", "scaled1 = mi * 1.0", True),
     ],
 )
 def test_scaled_maximum_is_its_variable_s_one_binding(
@@ -530,9 +949,9 @@ def test_exponent_operand_bound_again_is_not_the_cache_read() -> None:
     exponent, under another name of the variable: the exponent does not read
     the cache slot the first binding names."""
     source = _source(_body(_FUSED)).replace(
-        "        exponential = cute.math.exp2(cute.math.fma(value, 1.25, -scaled0))",
+        "        exponential = cute.math.exp2(cute.math.fma(value, 1.0, -scaled0))",
         "        value_1 = cutlass.Float32(other[lane])\n"
-        "        exponential = cute.math.exp2(cute.math.fma(value, 1.25, -scaled0))",
+        "        exponential = cute.math.exp2(cute.math.fma(value, 1.0, -scaled0))",
         1,
     )
     assert "value_1" in source
@@ -573,8 +992,8 @@ def test_rescale_is_folded_only_into_a_scalar_with_one_read(
     multiplied by only if nothing else reads that variable: another reader
     would see it rescaled."""
     source = _source(_body(_FUSED)).replace(
-        "scaled1 = mi * 1.25\ninverse = 1.0 / total",
-        "inverse = 1.0 / total\nscaled1 = mi * 1.25",
+        "scaled1 = mi * 1.0\ninverse = 1.0 / total",
+        "inverse = 1.0 / total\nscaled1 = mi * 1.0",
     )
     folded = _source(
         fuse_cluster_online_pair(ast.parse(source).body, {}, fast_math=True)
@@ -596,7 +1015,7 @@ def test_rescale_is_folded_only_into_a_scalar_with_one_read(
     assert "exponential = _pair_exp_cache_0[lane] * _pair_rescale_0" in after
 
 
-# Runtime composition of scaled FP32 FMA and the packed cluster exchange.
+# Centered FP32 exponentials and the packed cluster exchange.
 
 
 CUDA_DEVICE = "cuda"
@@ -615,6 +1034,10 @@ def _fill_cluster_rows(x: torch.Tensor, cluster: int, generation: int) -> None:
     x[6, columns - 1 - generation % columns] = torch.nan
     x[7].zero_()
     x[7, ::2] = -0.0
+    if generation:
+        x[7, :segment] = torch.finfo(x.dtype).min
+        if generation % 2 == 0:
+            x[7].fill_(torch.finfo(x.dtype).min)
 
 
 def _check_cluster_rows(actual: torch.Tensor, x: torch.Tensor) -> None:
@@ -624,6 +1047,22 @@ def _check_cluster_rows(actual: torch.Tensor, x: torch.Tensor) -> None:
     # Empty CTA slices of otherwise finite rows must contribute exact zeros.
     empty = torch.isneginf(x[1:3])
     assert torch.equal(actual[1:3][empty], torch.zeros_like(actual[1:3][empty]))
+
+
+@pytest.mark.cuda
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fast_softmax_does_not_scale_the_extreme_maximum_first() -> None:
+    x = torch.full((8, 64), torch.finfo(torch.float32).min, device=CUDA_DEVICE)
+    x[1].fill_(torch.finfo(x.dtype).max)
+    x[2].fill_(-1e10)
+    kernel = helion.kernel(
+        softmax_two_pass_kernel.fn,
+        backend="cute",
+        fast_math=True,
+        config=helion.Config(block_sizes=[4, 32]),
+    )
+    torch.testing.assert_close(kernel(x), x.softmax(dim=1), rtol=1e-6, atol=0)
 
 
 @pytest.mark.cuda
@@ -651,6 +1090,7 @@ def test_guarded_softmax_centers_on_the_global_maximum() -> None:
 
 
 @pytest.mark.cuda
+@skipIfRefEager("checks the compiled cluster exchange and graph replay")
 @skipUnlessCuteAvailable("requires the supported CuTe DSL")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("fast_math", [False, True])
@@ -689,7 +1129,13 @@ def test_cluster_fma_frames_fresh_pointers_and_mutated_graphs(
         assert f"fastmath={fast_math}" in source
         assert source.index("operator.eq(mi,") > source.index("mi = _pair_gmax_0")
         if fast_math:
-            assert "cute.math.exp2(cute.math.fma(" in source
+            assert " - _helion_frame_0) * 1.4426950408889634" in source
+            assert (
+                "((cutlass.Float32(float('-inf')) if _pair_negative_inf_0 "
+                "else _helion_frame_0) - _helion_frame_1) * 1.4426950408889634"
+                in source
+            )
+            assert "_helion_scaled_" not in source
             assert "_pair_negative_inf_0" in source and "_pair_rescale_0" in source
         else:
             # Exact exponentials: no distributed scale, no cached and

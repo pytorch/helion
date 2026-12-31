@@ -59,6 +59,7 @@ from typing import TypeGuard
 from typing import cast
 
 from ...ast_read_writes import ReadWrites
+from ...ast_read_writes import target_names
 from .._ast_pass_utils import _is_proven_relocatable_assignment
 from .._ast_pass_utils import is_name_assign
 from .._ast_pass_utils import loop_target_names
@@ -167,6 +168,58 @@ def _float32(expr: ast.expr) -> TypeGuard[ast.Call]:
         and len(expr.args) == 1
         and not expr.keywords
     )
+
+
+def _strip_maximum_casts(expr: ast.expr, elements: Collection[str]) -> ast.expr:
+    """Peel casts that preserve an FP32 maximum of these elements.
+
+    The emitter converts a maximum of half values back to their dtype,
+    even though the fold accumulated in FP32. That conversion is exact
+    only when the elements already have the requested precision.
+    """
+
+    def has_dtype(value: str, dtype: str) -> bool:
+        node = ast.parse(value, mode="eval").body
+        while _float32(node):
+            node = node.args[0]
+        return (
+            isinstance(node, ast.Call)
+            and len(node.args) == 1
+            and not node.keywords
+            and (
+                ast.unparse(node.func) == dtype
+                or (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "bitcast"
+                    and ast.unparse(node.args[0]) == dtype
+                )
+            )
+        )
+
+    while isinstance(expr, ast.Call) and len(expr.args) == 1 and not expr.keywords:
+        dtype = ast.unparse(expr.func)
+        if dtype != "cutlass.Float32" and not (
+            dtype in ("cutlass.Float16", "cutlass.BFloat16")
+            and elements
+            and all(has_dtype(value, dtype) for value in elements)
+        ):
+            break
+        expr = expr.args[0]
+    return expr
+
+
+def _is_nan_max(expr: ast.expr) -> TypeGuard[ast.Call]:
+    """The NaN-propagating maxima that the packed exchange folds."""
+    if not isinstance(expr, ast.Call) or len(expr.args) != 2:
+        return False
+    return (
+        ast.unparse(expr.func),
+        tuple((kw.arg, ast.unparse(kw.value)) for kw in expr.keywords),
+    ) in {
+        ("cute.arch.fmax", (("nan", "True"),)),
+        ("cute.math.max", (("propagate_nan", "True"),)),
+        ("_cute_nan_max", ()),
+    }
 
 
 def _literal(expr: ast.expr) -> float | None:
@@ -395,11 +448,57 @@ def _loop_chain(
     return chain
 
 
+def _is_pure_index(node: ast.expr) -> bool:
+    """A generated range bound or cache slot. Rolled sweeps include the
+    launch coordinates in both their bounds and their slot arithmetic."""
+    if isinstance(node, ast.Name):
+        return True
+    if isinstance(node, ast.Constant):
+        return type(node.value) is int
+    if isinstance(node, ast.BinOp):
+        return isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
+        ) and (_is_pure_index(node.left) and _is_pure_index(node.right))
+    if isinstance(node, ast.UnaryOp):
+        return isinstance(node.op, (ast.USub, ast.UAdd)) and _is_pure_index(
+            node.operand
+        )
+    if isinstance(node, ast.Call):
+        return (
+            ast.unparse(node.func) in ("cutlass.Int32", "cutlass.Int64")
+            and len(node.args) == 1
+            and not node.keywords
+            and _is_pure_index(node.args[0])
+        )
+    if isinstance(node, ast.Subscript):
+        return (
+            isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func)
+            in ("cute.arch.block_idx", "cute.arch.thread_idx")
+            and not node.value.args
+            and not node.value.keywords
+            and isinstance(node.slice, ast.Constant)
+            and type(node.slice.value) is int
+        )
+    return False
+
+
 def _same_loop_ranges(
-    first: list[tuple[ast.For, ast.stmt]], second: list[tuple[ast.For, ast.stmt]]
+    first: list[tuple[ast.For, ast.stmt]],
+    second: list[tuple[ast.For, ast.stmt]],
+    variables: _Variables,
+    changing: Collection[str],
 ) -> bool:
+    """Compare only generated ranges over stable scalar indices. A load
+    such as count[0] can change without any binding of count."""
     return len(first) == len(second) and all(
-        ast.unparse(a.iter) == ast.unparse(b.iter)
+        isinstance(a.iter, ast.Call)
+        and ast.unparse(a.iter.func) in ("range", "cutlass.range_constexpr")
+        and not a.iter.keywords
+        and 1 <= len(a.iter.args) <= 3
+        and all(_is_pure_index(arg) for arg in a.iter.args)
+        and ast.unparse(a.iter) == ast.unparse(b.iter)
+        and variables.read(a.iter).isdisjoint(changing)
         for (a, _), (b, _) in zip(first, second, strict=True)
     )
 
@@ -559,6 +658,16 @@ class _ElementValues:
         """``node``'s canonical value at each innermost-loop position."""
         if not chain:
             return None
+        # Renaming an index to its position is valid only while it
+        # still has the value the loop assigned. A self-referential
+        # update can have no reaching definition to inline.
+        # Sibling loops may reuse the same induction variable.
+        if any(
+            not isinstance(loop.target, ast.Name)
+            or self.variables.of(loop.target.id) in self.variables.bound(loop.body)
+            for loop, _ in chain
+        ):
+            return None
         inner = chain[-1][0]
         iterator = inner.iter
         if not (
@@ -643,18 +752,7 @@ def _reduced_values(
                 return None
             if ast.unparse(value) == "cutlass.Float32(float('-inf'))":
                 continue
-            if not (isinstance(value, ast.Call) and len(value.args) == 2):
-                return None
-            # NaN-propagating maxima only, as the packed exchange folds.
-            call = (
-                ast.unparse(value.func),
-                tuple((kw.arg, ast.unparse(kw.value)) for kw in value.keywords),
-            )
-            if call not in {
-                ("cute.arch.fmax", (("nan", "True"),)),
-                ("cute.math.max", (("propagate_nan", "True"),)),
-                ("_cute_nan_max", ()),
-            }:
+            if not _is_nan_max(value):
                 return None
             first, second = value.args
             if isinstance(first, ast.Name) and canon(first.id) == acc_name:
@@ -679,6 +777,7 @@ def _reduced_values(
             *site_b.for_node.body[: site_b.stmt_idx],
         ]
     )
+    changing.update(map(canon, target_names(site_b.for_node.target)))
     elements = _ElementValues(
         variables,
         changing.keys(),
@@ -856,7 +955,10 @@ def _prove(
     acc_variable = variables.of(acc.id)
     # Sweep B reads site A's result under the maximum's names only while
     # nothing else binds that variable: not sweep A, and nothing up to site B.
-    if variables.bound([site_a.for_node, *region])[max_variable] != 1:
+    if (
+        variables.bound([site_a.for_node, *region])[max_variable] != 1
+        or variables.of(site_b.target) == max_variable
+    ):
         return None
     folds = []
     for node in assignments:
@@ -893,7 +995,9 @@ def _prove(
         for child in ast.iter_child_nodes(parent)
     }
     sum_chain = _loop_chain(fold, parents, site_b.for_node)
-    if sum_chain is None or not _same_loop_ranges(max_chain, sum_chain):
+    if sum_chain is None or not _same_loop_ranges(
+        max_chain, sum_chain, variables, elements.changing
+    ):
         return None
     # The terms name the maximum, which sweep A binds: checked above.
     terms = elements.values(term, sum_chain, caches, given={max_variable})

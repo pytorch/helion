@@ -5,8 +5,8 @@ into ONE packed ``(max, sum)`` exchange.
 After the lane-reduce collapse, a cluster-split online-softmax row does:
 
     sweep A:  acc0 = fold(max, x)      ; m  = _cute_grouped_reduce_cluster(acc0, 'max', ...)
-    sweep B:  acc1 = fold(+, exp2(f(x) - m*C)) ; s = _cute_grouped_reduce_cluster(acc1, 'sum', ...)
-    sweep C:  out  = exp2(f(x) - m*C) * g(s)
+    sweep B:  acc1 = fold(+, exp2((x - m)*C)) ; s = _cute_grouped_reduce_cluster(acc1, 'sum', ...)
+    sweep C:  out  = exp2((x - m)*C) * g(s)
 
 i.e. TWO cluster-wide mbarrier round-trips per row, and sweep B stalls on
 the cross-cluster max before it can start.  Quack's hand kernel does the
@@ -23,8 +23,8 @@ pattern:
     so ``m`` holds the CTA-slice max and sweep B starts without waiting on
     the cluster,
   * sweep B's ``exp2`` values are cached in a new register fragment (they
-    are exact partial results of sweep C: ``out_i = e_i * exp2(m_local*C -
-    m_global*C) * g(s)``, softmax being shift-invariant),
+    give sweep C's ``out_i = e_i * exp2((m_local - m_global)*C) * g(s)``,
+    softmax being shift-invariant),
   * site B becomes ``_cute_grouped_reduce_cluster_online_pair`` which
     block-reduces the local sum, exchanges the packed pair once, folds
     with the rescale, and returns the GLOBAL ``(max, sum)``; the max
@@ -41,6 +41,10 @@ every exponential exact: only sweep B moves into the frame of the CTA's own
 maximum (``_try_rewrite_pair_exact``, which also takes the natural ``exp``
 that ``torch.exp`` lowers to without ``fast_math``), and sweep C recomputes
 its exponentials from the global maximum.
+
+The scale hoist keeps exponentials centered. The cached path also
+recognizes an already distributed product or FMA only for the identity
+scale, where scaling cannot overflow or round the maximum.
 
 Every rewrite condition fails closed: if any structural check does not
 match, the kernel keeps the two-exchange form.
@@ -62,14 +66,18 @@ import math
 from typing import TYPE_CHECKING
 from typing import Callable
 
+from ..ast_read_writes import target_names
 from ._ast_pass_utils import is_name_assign
 from ._ast_pass_utils import reparse_expr
 from .analysis.online_pair import _BLOCK_REDUCE
 from .analysis.online_pair import _PAIR_REDUCE
 from .analysis.online_pair import OnlinePairMatcher
 from .analysis.online_pair import _exponent
+from .analysis.online_pair import _float32
 from .analysis.online_pair import _Inliner
 from .analysis.online_pair import _is_exp2
+from .analysis.online_pair import _is_nan_max
+from .analysis.online_pair import _is_pure_index
 from .analysis.online_pair import _literal
 from .analysis.online_pair import _loads
 from .analysis.online_pair import _loop_chain
@@ -78,11 +86,17 @@ from .analysis.online_pair import _reduced_values
 from .analysis.online_pair import _same_loop_ranges
 from .analysis.online_pair import _Site
 from .analysis.online_pair import _stmt
+from .analysis.online_pair import _strip_maximum_casts
 from .analysis.online_pair import _terms_follow_the_maximum
 from .analysis.online_pair import _Variables
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterator
+
+    from .analysis.online_pair import _ElementValues
+
+    _ReducedValues = tuple[_ElementValues, list[tuple[ast.For, ast.stmt]], list[str]]
 
 # Module aliases / builtins that appear as Name loads in emitted code but
 # are not kernel-local values.
@@ -225,7 +239,7 @@ class _VecExpMatch:
 
 
 def _scaled_exp_subtrahend(
-    argument: ast.expr, scaled_values: dict[str, float], variables: _Variables
+    argument: ast.expr, scaled_values: dict[str, float | None], variables: _Variables
 ) -> str | None:
     """The scaled maximum (a variable of ``scaled_values``) that an
     exponent subtracts."""
@@ -254,24 +268,45 @@ def _scaled_exp_subtrahend(
             return None
     else:
         return None
-    if isinstance(subtrahend, ast.Name) and variables.of(subtrahend.id) in (
-        scaled_values
+    if (
+        isinstance(subtrahend, ast.Name)
+        and scaled_values.get(variables.of(subtrahend.id)) is not None
     ):
         return variables.of(subtrahend.id)
     return None
 
 
+def _centered_exponent(call: ast.Call) -> tuple[ast.BinOp, float] | None:
+    """The difference and scale of ``exp2(Float32(x - frame) * C)``."""
+    exponent = _exponent(call)
+    if exponent is None:
+        return None
+    shift, scale = exponent
+    if _float32(shift):
+        shift = shift.args[0]
+    if (
+        scale is not None
+        and isinstance(shift, ast.BinOp)
+        and isinstance(shift.op, ast.Sub)
+        and isinstance(shift.right, ast.Name)
+    ):
+        return shift, scale
+    return None
+
+
 def _is_fp32_cache_read(value: ast.expr, cache_names: set[str]) -> bool:
-    if not (
+    if _float32(value):
+        value = value.args[0]
+    elif not (
         isinstance(value, ast.Call)
-        and ast.unparse(value.func) == "cutlass.Float32"
-        and len(value.args) == 1
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "bitcast"
+        and [ast.unparse(arg) for arg in value.args] == ["cutlass.Float32"]
         and not value.keywords
     ):
         return False
-    value = value.args[0]
     # Register caches can contain FP32 values, half values, or their raw
-    # Uint16 bits. Admit only those reads and typed conversions, not a
+    # Uint32 or Uint16 bits. Admit only those reads and typed conversions, not a
     # second scaled-max dependency or an opaque/effectful value recipe.
     while isinstance(value, ast.Call) and len(value.args) == 1 and not value.keywords:
         if ast.unparse(value.func) in {
@@ -279,6 +314,7 @@ def _is_fp32_cache_read(value: ast.expr, cache_names: set[str]) -> bool:
             "cutlass.Float16",
             "cutlass.BFloat16",
             "cutlass.Uint16",
+            "cutlass.Uint32",
         }:
             value = value.args[0]
         elif (
@@ -296,39 +332,6 @@ def _is_fp32_cache_read(value: ast.expr, cache_names: set[str]) -> bool:
         and value.value.id in cache_names
         and _is_pure_index(value.slice)
     )
-
-
-def _is_pure_index(node: ast.expr) -> bool:
-    """A register-cache slot index built only from names, integer literals,
-    integer arithmetic, ``cutlass.Int32`` casts and the launch coordinates
-    (``cute.arch.block_idx()[k]`` / ``thread_idx()[k]``): the shape of both
-    the explicit two-pass slot and the rolled ``reduction_loops`` slot
-    (``((roffset - base) // chunk * lanes + lane) * vec + k``)."""
-    if isinstance(node, ast.Name):
-        return True
-    if isinstance(node, ast.Constant):
-        return type(node.value) is int
-    if isinstance(node, ast.BinOp):
-        return isinstance(
-            node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
-        ) and (_is_pure_index(node.left) and _is_pure_index(node.right))
-    if isinstance(node, ast.UnaryOp):
-        return isinstance(node.op, (ast.USub, ast.UAdd)) and _is_pure_index(
-            node.operand
-        )
-    if isinstance(node, ast.Call) and not node.keywords:
-        func = ast.unparse(node.func)
-        if func == "cutlass.Int32" and len(node.args) == 1:
-            return _is_pure_index(node.args[0])
-        return func in ("cute.arch.block_idx", "cute.arch.thread_idx") and not node.args
-    if isinstance(node, ast.Subscript):
-        return (
-            isinstance(node.value, ast.Call)
-            and _is_pure_index(node.value)
-            and isinstance(node.slice, ast.Constant)
-            and type(node.slice.value) is int
-        )
-    return False
 
 
 def _loops_under(
@@ -350,18 +353,18 @@ def _loops_under(
 def _find_vec_exp(
     root: ast.stmt,
     stop_at: ast.stmt | None,
-    scaled_values: dict[str, float],
+    scaled_values: dict[str, float | None],
     cache_names: set[str],
     variables: _Variables,
 ) -> _VecExpMatch | None:
     """Find the (unique) constexpr vec loop under ``root`` (searching
     statements before ``stop_at`` only) whose body computes
-    ``cute.math.exp2(<expr> - <scaled>)`` or its explicit FP32 FMA form,
+    ``exp2(Float32(x - frame) * C)``, ``exp2(x * C - scaled)`` or its FMA form,
     reading exactly one fuse-cache slot; return its canonical form. The
     canonical form retains the operation and rounding choice, so a fused
     sum expression never matches an unfused output expression.
     ``scaled_values`` maps the variables of the scaled maxima to their
-    scales."""
+    scales, or an unscaled frame to None."""
     matches: list[_VecExpMatch] = []
     for node, indices in _loops_under(root):
         if node is stop_at:
@@ -381,15 +384,31 @@ def _find_vec_exp(
                 if not _is_exp2(sub):
                     continue
                 arg = sub.args[0]
-                scaled = _scaled_exp_subtrahend(arg, scaled_values, variables)
+                centered = _centered_exponent(sub)
+                if centered is not None:
+                    scaled = variables.of(centered[0].right.id)
+                    if scaled not in scaled_values or scaled_values[scaled] is not None:
+                        continue
+                else:
+                    scaled = _scaled_exp_subtrahend(arg, scaled_values, variables)
                 if scaled is None:
                     continue
                 inlined = _inline_locals(arg, node.body, stmt, variables)
-                if isinstance(inlined, ast.Call):
-                    # Keep the new admission limited to the emitter's
-                    # FP32 contraction, independently of the raw cache dtype.
+                if centered is not None or isinstance(inlined, ast.Call):
+                    # The centered and contracted forms both need a single
+                    # FP32 cache read. The frame cannot enter its index.
+                    if centered is not None:
+                        assert isinstance(inlined, ast.BinOp)
+                        shift = inlined.left
+                        if _float32(shift):
+                            shift = shift.args[0]
+                        if not isinstance(shift, ast.BinOp):
+                            continue
+                        element = shift.left
+                    else:
+                        element = inlined.args[0]
                     if not (
-                        _is_fp32_cache_read(inlined.args[0], cache_names)
+                        _is_fp32_cache_read(element, cache_names)
                         and sum(
                             variables.of(name) == scaled for name in _loads(inlined)
                         )
@@ -448,6 +467,59 @@ def _find_vec_exp(
     return first
 
 
+def _cache_loops_match(
+    sum_chain: list[tuple[ast.For, ast.stmt]],
+    sweep_c: ast.For,
+    match_c: _VecExpMatch,
+    variables: _Variables,
+    changing: Collection[str],
+) -> bool:
+    """Prove that sweep B fills every slot that sweep C reads.
+
+    The exponent and slot expressions have matched, up to the vector
+    index. The loop ranges must also match, and the indices must keep
+    their values within each sweep.
+    """
+    parents = {
+        id(child): node
+        for node in ast.walk(sweep_c)
+        for child in ast.iter_child_nodes(node)
+    }
+    output_chain = _loop_chain(match_c.exp_stmt, parents, sweep_c)
+    if output_chain is None:
+        return False
+    # Rolled reductions wrap B alone in a one-trip owner. Its target
+    # cannot participate in the slot address.
+    if len(sum_chain) == len(output_chain) + 1:
+        owner = sum_chain[0][0]
+        if not isinstance(owner.target, ast.Name) or any(
+            variables.of(owner.target.id) in variables.read(stmt) for stmt in owner.body
+        ):
+            return False
+        sum_chain = sum_chain[1:]
+    if not _same_loop_ranges(sum_chain, output_chain, variables, changing):
+        return False
+    # Only the innermost index was normalized in the matched expression.
+    # Any outer index in the slot must still name the same loop level.
+    slot_names = variables.read(match_c.slot)
+    for (left, _), (right, _) in zip(sum_chain[:-1], output_chain[:-1], strict=True):
+        if (
+            isinstance(right.target, ast.Name)
+            and variables.of(right.target.id) in slot_names
+            and ast.unparse(left.target) != right.target.id
+        ):
+            return False
+    for chain in (sum_chain, output_chain):
+        bindings = variables.bound([chain[0][0]])
+        for loop, _ in chain:
+            if (
+                not isinstance(loop.target, ast.Name)
+                or bindings[variables.of(loop.target.id)] != 1
+            ):
+                return False
+    return True
+
+
 def fuse_cluster_online_pair(
     body: list[ast.stmt],
     constexpr_values: dict[str, int] | None,
@@ -478,17 +550,26 @@ def fuse_cluster_online_pair(
 
     for candidate in matcher.candidates():
         pair_idx, site_a, site_b = candidate.index, candidate.site_a, candidate.site_b
+        reduced = _reduced_values(body, site_a, site_b, variables, set(caches))
+        if reduced is None:
+            continue
+        mi_name = _max_variable(
+            body, site_a, site_b, constexpr_values, variables, reduced
+        )
+        if mi_name is None:
+            continue
         if (
             fast_math
             and _try_rewrite_pair(
-                body, site_a, site_b, caches, constexpr_values, variables, pair_idx
+                body, site_a, site_b, caches, mi_name, reduced, variables, pair_idx
             )
         ) or _try_rewrite_pair_exact(
             body,
             site_a,
             site_b,
             set(caches),
-            constexpr_values,
+            mi_name,
+            reduced,
             variables,
             pair_idx,
             fast_math,
@@ -504,7 +585,8 @@ def _try_rewrite_pair_exact(
     site_a: _Site,
     site_b: _Site,
     caches: set[str],
-    constexpr_values: dict[str, int] | None,
+    mi_name: str,
+    reduced: _ReducedValues,
     variables: _Variables,
     k: int,
     fast_math: bool,
@@ -528,17 +610,12 @@ def _try_rewrite_pair_exact(
     nothing.
     """
     canon = variables.of
-    mi_name = _max_variable(body, site_a, site_b, constexpr_values, canon)
-    if mi_name is None:
-        return False
     acc = site_b.call.args[0]
     if not isinstance(acc, ast.Name):
         return False
     acc_name = canon(acc.id)
-    region = [
-        *body[site_a.top_idx + 1 : site_b.top_idx],
-        *site_b.for_node.body[: site_b.stmt_idx],
-    ]
+    between = body[site_a.top_idx + 1 : site_b.top_idx]
+    region = [*between, *site_b.for_node.body[: site_b.stmt_idx]]
     if any(
         isinstance(node, (ast.AugAssign, ast.AnnAssign))
         for statement in region
@@ -557,26 +634,14 @@ def _try_rewrite_pair_exact(
     def target(node: ast.Assign) -> str:
         return canon(node.targets[0].id)  # type: ignore[attr-defined]
 
-    # Names holding ``mi``'s value: ``mi`` and its copies.
-    frames = {mi_name}
-    changed = True
-    while changed:
-        changed = False
-        for node in assigns:
-            value = node.value
-            if (
-                isinstance(value, ast.Name)
-                and canon(value.id) in frames
-                and target(node) not in frames
-            ):
-                frames.add(target(node))
-                changed = True
-    for node in assigns:
-        value = node.value
-        if target(node) in frames and not (
-            isinstance(value, ast.Name) and canon(value.id) in frames
-        ):
-            return False
+    # The emitter takes direct snapshots of mi between the sweeps or
+    # inside the lane loop before the vector loop.
+    copies = {
+        target(node): node
+        for node in assigns
+        if isinstance(node.value, ast.Name) and canon(node.value.id) == mi_name
+    }
+    frames = {mi_name, *copies}
 
     def frame_subtraction(node: ast.AST) -> ast.BinOp | None:
         """``a - frame`` with no frame value in ``a``."""
@@ -593,9 +658,11 @@ def _try_rewrite_pair_exact(
     shifted = {
         target(node): node.value for node in assigns if frame_subtraction(node.value)
     }
+    bindings = variables.bound(region)
+    bindings.update(map(canon, target_names(site_b.for_node.target)))
     if any(
-        sum(target(node) == name for node in assigns) != 1 or name == acc_name
-        for name in shifted
+        bindings[name] != 1 or name == acc_name
+        for name in shifted.keys() | copies.keys()
     ):
         return False
 
@@ -639,9 +706,7 @@ def _try_rewrite_pair_exact(
         if isinstance(value, ast.BinOp) and isinstance(value.right, ast.Name)
     ]
     allowed.update(id(node) for node in subtrahends)
-    for node in assigns:
-        if isinstance(node.value, ast.Name) and target(node) in frames:
-            allowed.add(id(node.value))
+    allowed.update(id(node.value) for node in copies.values())
 
     # Each exponential is named only to be accumulated (or not at all).
     named = {
@@ -649,6 +714,10 @@ def _try_rewrite_pair_exact(
         for node in assigns
         if id(node.value) in exponents and target(node) != acc_name
     }
+    # A second binding could feed a different term to the update. It
+    # would be rescaled as though it were the matched exponential.
+    if any(bindings[name] != 1 for name in named):
+        return False
     consumed = {
         id(node.value)
         for node in assigns
@@ -693,46 +762,57 @@ def _try_rewrite_pair_exact(
     # A start ahead of these statements is not among the assignments above.
     if (
         updates == 0
+        or bindings[acc_name] != sum(target(stmt) == acc_name for stmt in assigns)
         or set(exponents) - consumed
         or variables.bound(body[: site_a.top_idx + 1])[acc_name]
     ):
         return False
-    # Every read of a frame value, shift, exponential name or the
-    # accumulator is one of the uses above.
-    tracked = frames | set(shifted) | named | {acc_name}
-    for statement in region:
-        for node in ast.walk(statement):
-            if (
-                isinstance(node, ast.Name)
-                and isinstance(node.ctx, ast.Load)
-                and canon(node.id) in tracked
-                and id(node) not in allowed
-            ):
-                return False
-
-    # Each minuend is the element site A max-reduced, at the same loop
-    # positions.
-    reduced = _reduced_values(body, site_a, site_b, variables, caches)
-    if reduced is None:
-        return False
-    elements, reduced_chain, reduced_values = reduced
     parents = {
         id(child): node
         for node in ast.walk(site_b.for_node)
         for child in ast.iter_child_nodes(node)
     }
+    # A top-level snapshot between the sweeps precedes every subtraction
+    # in B. A snapshot inside B, like a shift or a named exponential,
+    # must precede its use on every iteration of the enclosing loops.
+    locals_b = {
+        target(node): node
+        for node in assigns
+        if target(node) in shifted
+        or target(node) in named
+        or (target(node) in copies and node not in between)
+    }
+    tracked = frames | locals_b.keys() | {acc_name}
+    for statement in region:
+        for node in ast.walk(statement):
+            if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
+                continue
+            name = canon(node.id)
+            if name in tracked and id(node) not in allowed:
+                return False
+            if name in locals_b:
+                chain = _loop_chain(node, parents, site_b.for_node)
+                if not chain or not any(
+                    locals_b[name] in loop.body[: loop.body.index(holder)]
+                    for loop, holder in chain
+                ):
+                    return False
+
+    # Each minuend is the element site A max-reduced, at the same loop
+    # positions.
+    elements, reduced_chain, reduced_values = reduced
     for subtraction in subtractions:
         chain = _loop_chain(subtraction, parents, site_b.for_node)
         if (
             chain is None
-            or not _same_loop_ranges(chain, reduced_chain)
+            or not _same_loop_ranges(chain, reduced_chain, variables, elements.changing)
             or elements.values(subtraction.left, chain, caches) != reduced_values
         ):
             return False
 
     # The region's frame-dependent values stay in it: after site B only the
     # global ``mi`` (and site B's own reduce input) is read.
-    local_values = (frames - {mi_name}) | set(shifted) | named
+    local_values = (frames - {mi_name}) | locals_b.keys()
     for statement in [
         *site_b.for_node.body[site_b.stmt_idx :],
         *body[site_b.top_idx + 1 :],
@@ -765,7 +845,9 @@ def _try_rewrite_pair_exact(
                 and frame_subtraction(node) is not None
             ):
                 node.right = ast.Name(id=frame, ctx=ast.Load())
-    _pair_site_b(site_b, mi_name, scale, fast_math, k)
+    _pair_site_b(
+        site_b, mi_name, scale, fast_math, _unique_name(body, canon, f"_pair_gmax_{k}")
+    )
     _rebuffer_pair(body, site_a, site_b)
     for statement in body:
         ast.fix_missing_locations(statement)
@@ -777,7 +859,8 @@ def _max_variable(
     site_a: _Site,
     site_b: _Site,
     constexpr_values: dict[str, int] | None,
-    canon: Callable[[str], str],
+    variables: _Variables,
+    reduced: _ReducedValues,
 ) -> str | None:
     """The (canonical) max variable ``mi`` that site A's result feeds, when
     both sites run once and site A's result reaches only ``mi``."""
@@ -787,44 +870,93 @@ def _max_variable(
         return None
     if _static_trip_count(site_b.for_node, constexpr_values) != 1:
         return None
+    # Matching ranges do not prove coverage if a sweep can skip a max
+    # update or leave a cache slot unwritten.
+    if any(
+        isinstance(node, (ast.Break, ast.Continue))
+        for site in (site_a, site_b)
+        for node in ast.walk(site.for_node)
+    ):
+        return None
 
-    # --- max carrier chain: everything after site A in sweep A must be a
-    # linear cast/accumulate chain ending at the max variable ``mi``.
+    canon = variables.of
+    # The fold must reach the reduction intact. Its one identity start
+    # precedes the fold, outside the one-trip wrapper for rolled sweeps.
+    _, max_chain, max_values = reduced
+    acc = site_a.call.args[0]
+    assert isinstance(acc, ast.Name)
+    acc_name = canon(acc.id)
+    before = body[: site_a.top_idx]
+    prefix = site_a.for_node.body[: site_a.stmt_idx]
+    outer_fold = prefix.index(max_chain[0][1])
+    if variables.bound([*before, *prefix])[acc_name] != 2 or not any(
+        is_name_assign(stmt)
+        and canon(stmt.targets[0].id) == acc_name
+        and _literal(stmt.value) == -math.inf
+        for stmt in [*before, *prefix[:outer_fold]]
+    ):
+        return None
     tail = site_a.for_node.body[site_a.stmt_idx + 1 :]
     if not tail or not all(is_name_assign(s) for s in tail):
         return None
     chain_targets = [s.targets[0].id for s in tail]  # type: ignore[attr-defined]
     mi_name = canon(chain_targets[-1])
-    allowed = {canon(a) for a in {site_a.target, mi_name} | set(chain_targets)}
-    for stmt in tail:
-        if any(canon(n) not in allowed for n in _local_loads(stmt.value)):
-            return None
-    intermediates = {site_a.target} | {t for t in chain_targets if canon(t) != mi_name}
-
-    # ``mi`` must start at -inf (single trip => mi ends as a cast of the
-    # site-A result), or have no definition at all before sweep A: the
-    # rolled ``reduction_loops`` form first defines the maximum as the cast
-    # of the finalized reduce, so the chain above is its only pre-exchange
-    # value.
-    init_found: bool | None = None
-    for top in body[: site_a.top_idx]:
-        if is_name_assign(top) and canon(top.targets[0].id) == mi_name:  # type: ignore[attr-defined]
-            init_found = "-inf" in ast.unparse(top.value)
-    if init_found is None and any(
-        isinstance(node, ast.Name)
-        and isinstance(node.ctx, ast.Store)
-        and canon(node.id) == mi_name
-        for top in body[: site_a.top_idx]
-        for node in ast.walk(top)
+    # Neither loop index may overwrite the carried maximum. The packed
+    # exchange also restores it after writing the sum.
+    if canon(site_b.target) == mi_name or any(
+        canon(name) == mi_name
+        for site in (site_a, site_b)
+        for name in target_names(site.for_node.target)
     ):
         return None
-    if init_found is False:
+    # Sweep B must see the actual maximum. For example, local_max +
+    # local_max reads only the expected name but can lie far below it.
+    # Track copies of the max (True) and its -inf identity (False) in
+    # statement order, including aliases of a carried variable.
+    carriers = {canon(site_a.target): True}
+    if initializers := variables.bound(before)[mi_name]:
+        if initializers != 1 or not any(
+            is_name_assign(top)
+            and canon(top.targets[0].id) == mi_name
+            and _literal(top.value) == -math.inf
+            for top in before
+        ):
+            return None
+        carriers[mi_name] = False
+    if variables.bound(
+        [
+            *prefix,
+            *body[site_a.top_idx + 1 : site_b.top_idx],
+            *site_b.for_node.body[: site_b.stmt_idx],
+        ]
+    )[mi_name]:
+        return None
+
+    def carries_maximum(expr: ast.expr) -> bool | None:
+        expr = _strip_maximum_casts(expr, max_values)
+        if isinstance(expr, ast.Name):
+            return carriers.get(canon(expr.id))
+        if _literal(expr) == -math.inf:
+            return False
+        if _is_nan_max(expr):
+            left, right = map(carries_maximum, expr.args)
+            if left is not None and right is not None:
+                return left or right
+        return None
+
+    for stmt, name in zip(tail, chain_targets, strict=True):
+        value = carries_maximum(stmt.value)
+        if value is None:
+            return None
+        carriers[canon(name)] = value
+    if not carriers[mi_name]:
         return None
 
     # No escape of the local-valued intermediates past sweep A.
+    intermediates = carriers.keys() - {mi_name}
     for top in body[site_a.top_idx + 1 :]:
         for name in _loads(top):
-            if canon(name) in {canon(x) for x in intermediates}:
+            if canon(name) in intermediates:
                 return None
     return mi_name
 
@@ -837,7 +969,7 @@ def _unique_name(body: list[ast.stmt], canon: Callable[[str], str], name: str) -
         if isinstance(node, ast.Name)
     }
     used_names.update(canon(used) for used in tuple(used_names))
-    while name in used_names:
+    while name in used_names or canon(name) != name:
         name += "_"
     return name
 
@@ -852,11 +984,10 @@ def _localize_site_a(site_a: _Site) -> None:
 
 
 def _pair_site_b(
-    site_b: _Site, mi_name: str, scale: float | None, fast_math: bool, k: int
+    site_b: _Site, mi_name: str, scale: float | None, fast_math: bool, gmax: str
 ) -> None:
     """Site B exchanges the ``(local_max, local_sum)`` pair once and every
     later read of ``mi`` sees the global maximum."""
-    gmax = f"_pair_gmax_{k}"
     pair_call_src = (
         f"{gmax}, {site_b.target} = {_PAIR_REDUCE}("
         f"{ast.unparse(site_b.call.args[0])}, {mi_name}, "
@@ -875,21 +1006,47 @@ def _try_rewrite_pair(
     body: list[ast.stmt],
     site_a: _Site,
     site_b: _Site,
-    caches: dict[str, tuple[int, int]],
-    constexpr_values: dict[str, int] | None,
+    caches: dict[str, tuple[int, int, str]],
+    mi_name: str,
+    reduced: _ReducedValues,
     variables: _Variables,
     k: int,
 ) -> bool:
     canon = variables.of
-    mi_name = _max_variable(body, site_a, site_b, constexpr_values, canon)
-    if mi_name is None:
-        return False
     bindings = variables.bound(body)
 
-    # --- reads of ``mi`` between the sweeps: only ``scaled = mi * C``
-    # assigns (or dead assigns).  Collect the scaled candidates: variables
-    # with that one binding, so every read of one reads ``mi * C``.
-    scaled_before: dict[str, float] = {}
+    def frame_binding(stmt: ast.stmt) -> tuple[str, float | None] | None:
+        """A single binding of a frame to the unscaled maximum.
+
+        The scale hoist snapshots an exponential's unscaled maximum in
+        each sweep. The scale then belongs to the difference. For a
+        distributed product or FMA only the identity scale is guaranteed
+        to preserve every FP32 maximum. Even with a finite global frame,
+        a local maximum times the scale can overflow or round below the
+        exact product that the FMA subtracts it from.
+        """
+        if not is_name_assign(stmt):
+            return None
+        name = canon(stmt.targets[0].id)
+        if bindings[name] != 1:
+            return None
+        value = stmt.value
+        if isinstance(value, ast.Name) and canon(value.id) == mi_name:
+            return name, None
+        if (
+            isinstance(value, ast.BinOp)
+            and isinstance(value.op, ast.Mult)
+            and isinstance(value.left, ast.Name)
+            and canon(value.left.id) == mi_name
+            and isinstance(value.right, ast.Constant)
+            and type(value.right.value) is float
+            and value.right.value == 1.0
+        ):
+            return name, value.right.value
+        return None
+
+    # Every live read of mi between the sweeps binds a candidate frame.
+    scaled_before: dict[str, float | None] = {}
     region: list[tuple[ast.stmt, bool]] = [
         (stmt, False) for stmt in body[site_a.top_idx + 1 : site_b.top_idx]
     ]
@@ -913,18 +1070,9 @@ def _try_rewrite_pair(
                 continue
             if not any(canon(n) == mi_name for n in _loads(sub_stmt.value)):
                 continue
-            value = sub_stmt.value
-            if (
-                is_name_assign(sub_stmt)
-                and isinstance(value, ast.BinOp)
-                and isinstance(value.op, ast.Mult)
-                and isinstance(value.left, ast.Name)
-                and canon(value.left.id) == mi_name
-                and isinstance(value.right, ast.Constant)
-                and isinstance(value.right.value, float)
-                and bindings[canon(sub_stmt.targets[0].id)] == 1  # type: ignore[attr-defined]
-            ):
-                scaled_before[canon(sub_stmt.targets[0].id)] = value.right.value  # type: ignore[attr-defined]
+            if (binding := frame_binding(sub_stmt)) is not None:
+                name, scale = binding
+                scaled_before[name] = scale
                 continue
             # Dead alias copies (e.g. ``mi_copy = mi``) are harmless.
             if is_name_assign(sub_stmt) and not _read_anywhere(
@@ -958,77 +1106,60 @@ def _try_rewrite_pair(
         return False
     scaled0 = match_b.scaled
     scale_const = scaled_before[scaled0]
+    centered = scale_const is None
+    if centered:
+        shift = _centered_exponent(match_b.exp_call)
+        assert shift is not None
+        scale_const = shift[1]
     # No OTHER scaled candidate may feed anything (they'd keep local-max
     # values alive with unknown consumers).
     for name in scaled_before:
         if name != scaled0 and _read_anywhere(name):
             return False
 
-    # The accumulator update in the same vec body must add exactly this
-    # exp2 to the site-B input: the exp2 call itself (the explicit two-pass
-    # emitter duplicates it into the update) or the name it was assigned
-    # to (the rolled ``reduction_loops`` emitter adds ``Float32(name)``).
-    exp_src = ast.unparse(match_b.exp_call)
-    acc_name = None
-    if isinstance(site_b.call.args[0], ast.Name):
-        acc_name = site_b.call.args[0].id
-    if acc_name is None:
+    # The explicit emitter duplicates the exp2 in the next statement.
+    # The rolled emitter adds its name there. Require adjacency so no
+    # intervening statement can change an operand of the duplicate.
+    acc = site_b.call.args[0]
+    if not isinstance(acc, ast.Name) or not is_name_assign(match_b.exp_stmt):
         return False
-    exp_names: set[str] = set()
-    if is_name_assign(match_b.exp_stmt) and match_b.exp_stmt.value is match_b.exp_call:
-        exp_names.add(canon(match_b.exp_stmt.targets[0].id))  # type: ignore[attr-defined]
-
-    def adds_exp_name(value: ast.expr) -> bool:
-        if not (
-            isinstance(value, ast.BinOp)
-            and isinstance(value.op, ast.Add)
-            and isinstance(value.left, ast.Name)
-            and canon(value.left.id) == canon(acc_name)
-        ):
+    acc_variable = canon(acc.id)
+    vec_body = match_b.vec_for.body
+    acc_stmt = match_b.exp_stmt
+    exp_assign = None
+    exp_variable = None
+    if acc_stmt.value is match_b.exp_call:
+        exp_assign = acc_stmt
+        exp_variable = canon(exp_assign.targets[0].id)
+        index = vec_body.index(exp_assign) + 1
+        if index == len(vec_body):
             return False
-        term = value.right
-        if (
-            isinstance(term, ast.Call)
-            and ast.unparse(term.func) == "cutlass.Float32"
-            and len(term.args) == 1
-            and not term.keywords
-        ):
-            term = term.args[0]
-        return isinstance(term, ast.Name) and canon(term.id) in exp_names
-
-    acc_stmt = None
-    for stmt in match_b.vec_for.body:
-        if (
-            is_name_assign(stmt)
-            and canon(stmt.targets[0].id) == canon(acc_name)  # type: ignore[attr-defined]
-            and (
-                any(
-                    _is_exp2(node) and ast.unparse(node) == exp_src
-                    for node in ast.walk(stmt.value)
-                )
-                or adds_exp_name(stmt.value)
-            )
-        ):
-            acc_stmt = stmt
-            break
-    if acc_stmt is None:
+        acc_stmt = vec_body[index]
+    if not is_name_assign(acc_stmt) or canon(acc_stmt.targets[0].id) != acc_variable:
+        return False
+    update = acc_stmt.value
+    if not (
+        isinstance(update, ast.BinOp)
+        and isinstance(update.op, ast.Add)
+        and isinstance(update.left, ast.Name)
+        and canon(update.left.id) == acc_variable
+    ):
+        return False
+    term = update.right.args[0] if _float32(update.right) else update.right
+    if exp_assign is None:
+        # The only exponential is already the term of the update.
+        if term is not match_b.exp_call:
+            return False
+    elif isinstance(term, ast.Name):
+        if canon(term.id) != exp_variable:
+            return False
+    elif not _is_exp2(term) or ast.unparse(term) != ast.unparse(match_b.exp_call):
         return False
 
     # --- the frame: sweep B's sum moves into the frame of the CTA's own
     # maximum, which bounds its exponents only if every term the update adds
     # is the exponential of the very element site A max-reduced (at the same
     # loop positions, with no mask on either), less the scaled maximum.
-    update = acc_stmt.value  # type: ignore[attr-defined]
-    if not (
-        isinstance(update, ast.BinOp)
-        and isinstance(update.op, ast.Add)
-        and isinstance(update.left, ast.Name)
-        and canon(update.left.id) == canon(acc_name)
-    ):
-        return False
-    reduced = _reduced_values(body, site_a, site_b, variables, set(caches))
-    if reduced is None:
-        return False
     elements, max_chain, max_values = reduced
     parents = {
         id(child): node
@@ -1036,13 +1167,41 @@ def _try_rewrite_pair(
         for child in ast.iter_child_nodes(node)
     }
     sum_chain = _loop_chain(acc_stmt, parents, site_b.for_node)
-    if sum_chain is None or not _same_loop_ranges(max_chain, sum_chain):
+    if sum_chain is None or not _same_loop_ranges(
+        max_chain, sum_chain, variables, elements.changing
+    ):
+        return False
+    # Only an unconditional snapshot before the sum loop can stand for
+    # its frame, both inside the loop and in the later rescale.
+    sweep_b = site_b.for_node
+    frame_setup = [
+        *body[site_a.top_idx + 1 : site_b.top_idx],
+        *sweep_b.body[: sweep_b.body.index(sum_chain[0][1])],
+    ]
+    scale_assignment = next(
+        (
+            stmt
+            for stmt in frame_setup
+            if is_name_assign(stmt) and canon(stmt.targets[0].id) == scaled0
+        ),
+        None,
+    )
+    if scale_assignment is None:
         return False
 
     def minuend(exponential: ast.Call) -> ast.expr | None:
-        """``v`` of ``exp2(fma(v, C, -scaled))`` or ``exp2(v * C - scaled)``."""
+        """The value the exponential centers on the matched maximum."""
         if not _is_exp2(exponential):
             return None
+        if centered:
+            shift = _centered_exponent(exponential)
+            if (
+                shift is None
+                or shift[1] != scale_const
+                or canon(shift[0].right.id) != scaled0
+            ):
+                return None
+            return shift[0].left
         argument = exponential.args[0]
         if _scaled_exp_subtrahend(argument, {scaled0: scale_const}, variables) is None:
             return None
@@ -1069,20 +1228,12 @@ def _try_rewrite_pair(
 
     # --- sweep C: a later top-level loop recomputing the same exp2 with a
     # different (post-exchange) scaled variable, again bound only there.
-    scaled_after: dict[str, tuple[float, int]] = {}
+    scaled_after: dict[str, tuple[float | None, int]] = {}
     for i in range(site_b.top_idx + 1, len(body)):
-        top = body[i]
-        if (
-            is_name_assign(top)
-            and isinstance(top.value, ast.BinOp)
-            and isinstance(top.value.op, ast.Mult)
-            and isinstance(top.value.left, ast.Name)
-            and canon(top.value.left.id) == mi_name
-            and isinstance(top.value.right, ast.Constant)
-            and top.value.right.value == scale_const
-            and bindings[canon(top.targets[0].id)] == 1  # type: ignore[attr-defined]
-        ):
-            scaled_after[canon(top.targets[0].id)] = (top.value.right.value, i)  # type: ignore[attr-defined]
+        binding = frame_binding(body[i])
+        if binding is not None and binding[1] == scaled_before[scaled0]:
+            name, scale = binding
+            scaled_after[name] = (scale, i)
     if not scaled_after:
         return False
     match_c = None
@@ -1108,11 +1259,25 @@ def _try_rewrite_pair(
     scaled1 = match_c.scaled
     if scaled1 == scaled0:
         return False
-    # The two exponents have the same text.  They are the same value only if
-    # nothing binds a name of that text from sweep B to sweep C.
     assert sweep_c_top_idx is not None
+    scaled1_idx = scaled_after[scaled1][1]
+    if (
+        scaled1_idx >= sweep_c_top_idx
+        or variables.bound(
+            [
+                *site_b.for_node.body[site_b.stmt_idx + 1 :],
+                *body[site_b.top_idx + 1 : scaled1_idx],
+            ]
+        )[mi_name]
+    ):
+        return False
+
+    sweep_c = body[sweep_c_top_idx]
+    assert isinstance(sweep_c, ast.For)
     between = variables.bound(body[site_b.top_idx : sweep_c_top_idx + 1])
-    if any(variable in between for variable in match_b.free | match_c.free):
+    if between.keys() & (match_b.free | match_c.free):
+        return False
+    if not _cache_loops_match(sum_chain, sweep_c, match_c, variables, between.keys()):
         return False
     # The sweep-C exp2 must be the whole RHS of a Name assignment so the
     # cached value can substitute for it.
@@ -1128,8 +1293,9 @@ def _try_rewrite_pair(
     # update and site B.  The scaled maximum is read only by the update's
     # exponential and by the statements that name that exponential; those
     # names are read only by the update, until sweep C binds them anew.
-    acc_variable = canon(acc_name)
     frame_region = [stmt for stmt, _in_sweep_b in region]
+    frame_bindings = variables.bound(frame_region)
+    frame_bindings.update(map(canon, target_names(site_b.for_node.target)))
     acc_bindings = [
         node
         for stmt in frame_region
@@ -1138,30 +1304,24 @@ def _try_rewrite_pair(
     ]
     if (
         variables.bound(body[: site_a.top_idx + 1])[acc_variable]
-        or variables.bound(frame_region)[acc_variable] != len(acc_bindings)
+        or frame_bindings[acc_variable] != len(acc_bindings)
         or any(
             node is not acc_stmt and _literal(node.value) != 0.0  # type: ignore[attr-defined]
             for node in acc_bindings
         )
     ):
         return False
-    named = [
-        stmt
-        for stmt in match_b.vec_for.body
-        if is_name_assign(stmt)
-        and _is_exp2(stmt.value)
-        and ast.unparse(stmt.value) == exp_src
-    ]
-    exponential_names = exp_names | {canon(stmt.targets[0].id) for stmt in named}  # type: ignore[attr-defined]
-    read_as_matched = {id(update.left), id(site_b.call.args[0])}
-    for holder in [acc_stmt.value, *(stmt.value for stmt in named)]:  # type: ignore[attr-defined]
-        for node in ast.walk(holder):
-            if _is_exp2(node) and ast.unparse(node) == exp_src:
-                read_as_matched.update(id(name) for name in ast.walk(node))
+    # Reusing the standalone exponential in the update is safe only
+    # while its name still holds that value. Sweep C may bind it anew.
+    if exp_variable is not None and frame_bindings[exp_variable] != 1:
+        return False
+    read_as_matched = {id(update.left), id(acc)}
+    for expression in (match_b.exp_call, term):
+        read_as_matched.update(id(node) for node in ast.walk(expression))
     # Where a read of a name of the exponential is the update's, or of sweep
     # C's binding of the same name.
-    exponential_read = {id(name) for name in ast.walk(acc_stmt)}
-    if canon(match_c.exp_stmt.targets[0].id) in exponential_names:  # type: ignore[attr-defined]
+    exponential_read = {id(term)}
+    if canon(match_c.exp_stmt.targets[0].id) == exp_variable:  # type: ignore[attr-defined]
         vec_c = match_c.vec_for.body
         rebound = next(i for i, stmt in enumerate(vec_c) if stmt is match_c.exp_stmt)
         for stmt in [*vec_c[rebound + 1 :], *body[sweep_c_top_idx + 1 :]]:
@@ -1174,7 +1334,7 @@ def _try_rewrite_pair(
             if variable in (acc_variable, scaled0) and id(node) not in read_as_matched:
                 return False
             if (
-                variable in exponential_names
+                variable == exp_variable
                 and position >= site_b.top_idx
                 and id(node) not in exponential_read
             ):
@@ -1183,18 +1343,9 @@ def _try_rewrite_pair(
     # --- everything matched; apply the rewrite. -------------------------
     cache_size, cache_alloc_idx = caches[match_b.cache][:2]
 
-    exp_cache = f"_pair_exp_cache_{k}"
-    rescale = f"_pair_rescale_{k}"
+    exp_cache = _unique_name(body, canon, f"_pair_exp_cache_{k}")
+    rescale = _unique_name(body, canon, f"_pair_rescale_{k}")
     negative_inf = _unique_name(body, canon, f"_pair_negative_inf_{k}")
-    scale_assignments = [
-        node
-        for statement, _in_sweep_b in region
-        for node in ast.walk(statement)
-        if is_name_assign(node) and canon(node.targets[0].id) == scaled0
-    ]
-    if len(scale_assignments) != 1:
-        return False
-
     # 1) site A -> CTA-local block reduce (drop buf/mbar args).
     _localize_site_a(site_a)
 
@@ -1203,45 +1354,38 @@ def _try_rewrite_pair(
     # does not poison the local sum. Keep the true local maximum in the
     # packed exchange: a globally all--inf row must still produce NaN, and
     # NaN input elements continue to poison their local exponential/sum.
-    scale_assignments[0].value = _stmt(
-        f"_x = (cutlass.Float32(0) if {negative_inf} else {mi_name}) * {scale_const!r}"
-    ).value
+    local_frame = f"(cutlass.Float32(0) if {negative_inf} else {mi_name})"
+    if not centered:
+        local_frame += f" * {scale_const!r}"
+    scale_assignment.value = _stmt(f"_x = {local_frame}").value
 
     # 2) sweep B: name the exp2 (reuse an existing ``v = exp2(...)`` if the
     # emitter already produced one), cache it, and reference it in the
     # accumulator update.
-    vec_body = match_b.vec_for.body
-    exp_assign: ast.stmt | None = None
-    for stmt in vec_body:
-        if stmt is acc_stmt:
-            break
-        if (
-            is_name_assign(stmt)
-            and _is_exp2(stmt.value)
-            and ast.unparse(stmt.value) == exp_src
-        ):
-            exp_assign = stmt
     if exp_assign is not None:
-        exp_name = exp_assign.targets[0].id  # type: ignore[attr-defined]
+        exp_name = exp_assign.targets[0].id
     else:
-        exp_name = f"_pair_e_{k}"
-        exp_assign = _stmt(f"{exp_name} = {exp_src}")
+        exp_name = _unique_name(body, canon, f"_pair_e_{k}")
+        exp_assign = _stmt(f"{exp_name} = {ast.unparse(match_b.exp_call)}")
         vec_body.insert(vec_body.index(acc_stmt), exp_assign)
     store = _stmt(f"{exp_cache}[{ast.unparse(match_b.slot)}] = {exp_name}")
     vec_body.insert(vec_body.index(exp_assign) + 1, store)
 
-    class _SwapExp(ast.NodeTransformer):
-        def visit_Call(self, node: ast.Call) -> ast.AST:
-            self.generic_visit(node)
-            if _is_exp2(node) and ast.unparse(node) == exp_src:
-                return ast.Name(id=exp_name, ctx=ast.Load())
-            return node
-
-    acc_stmt.value = _SwapExp().visit(acc_stmt.value)
+    replacement = ast.Name(id=exp_name, ctx=ast.Load())
+    if _float32(update.right):
+        update.right.args[0] = replacement
+    else:
+        update.right = replacement
     ast.fix_missing_locations(acc_stmt)
 
     # 3) site B -> single packed pair exchange + global-max reassignment.
-    _pair_site_b(site_b, mi_name, scale_const, fast_math=True, k=k)
+    _pair_site_b(
+        site_b,
+        mi_name,
+        scale_const,
+        fast_math=True,
+        gmax=_unique_name(body, canon, f"_pair_gmax_{k}"),
+    )
 
     # 4) sweep C: the cached exp replaces the recompute.  When the exp
     # feeds exactly one multiply by a scalar that is only read inside this
@@ -1252,7 +1396,6 @@ def _try_rewrite_pair(
     # rescale and that multiply as its one read, under any of its names
     # (another reader, in the sweep or elsewhere, would see it rescaled).
     exp_target = canon(match_c.exp_stmt.targets[0].id)  # type: ignore[attr-defined]
-    scaled1_idx = scaled_after[scaled1][1]
     fold_scalar = None
     exp_reads = sum(
         canon(n) == exp_target for top in body[sweep_c_top_idx:] for n in _loads(top)
@@ -1298,16 +1441,14 @@ def _try_rewrite_pair(
 
     # 5) top-level declarations: the f32 exp cache next to the load cache,
     # and the rescale factor after the post-exchange scaled var.
-    # The empty slice's cached exponentials are zero. Select a zero rescale
-    # directly; evaluating exp(0 - a very negative global maximum) could
-    # overflow and turn a valid 0*scale into NaN. A globally invalid row
-    # still has a NaN denominator from the packed combine.
-    rescale_stmts = [
-        _stmt(
-            f"{rescale} = cutlass.Float32(0) if {negative_inf} "
-            f"else cute.math.exp2({scaled0} - {scaled1})"
-        )
-    ]
+    # Restore the true -inf for the rescale. Subtracting a finite global
+    # maximum gives a zero factor, even far below zero. Subtracting -inf
+    # gives NaN for *every* reader, including an unnormalized numerator.
+    local = f"(cutlass.Float32(float('-inf')) if {negative_inf} else {scaled0})"
+    difference = f"{local} - {scaled1}"
+    if centered:
+        difference = f"({difference}) * {scale_const!r}"
+    rescale_stmts = [_stmt(f"{rescale} = cute.math.exp2({difference})")]
     if fold_scalar is not None:
         rescale_stmts.append(_stmt(f"{fold_scalar} = {fold_scalar} * {rescale}"))
     body[scaled1_idx + 1 : scaled1_idx + 1] = rescale_stmts

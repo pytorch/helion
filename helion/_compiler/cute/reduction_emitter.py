@@ -3003,6 +3003,19 @@ class CutePersistentReductionEmitter(
             cross_warp = strategy.call_reduction_function(
                 input_name, reduction_type, dim, fake_input, fake_output
             )
+            if (
+                strategy._thread_count > 1
+                and strategy._synthetic_cute_lane_var is None
+                and state.fx_node is not None
+                and isinstance(state.fx_node.args[0], torch.fx.Node)
+                and explicitly_replicated_axis(state.fx_node.args[0], dim)
+            ):
+                # Only a broadcast needs its dead axis kept. A reshape
+                # can use a live tile axis for the shuffle instead of
+                # the logical reduction axis (e.g. MXFP8 windows).
+                strategy.fn.cute_state.lanes.warp_reduction_axes.add(
+                    strategy._get_thread_axis()
+                )
         return expr_from_string(
             strategy.maybe_reshape(cross_warp, dim, fake_input, fake_output)
         )

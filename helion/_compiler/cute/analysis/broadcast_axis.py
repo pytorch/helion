@@ -8,16 +8,17 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.experimental.symbolic_shapes import sym_eq
 
 from ....language._tracing_ops import _mask_to
+from ....language.creation_ops import full
 from ....language.view_ops import subscript
 from ...utils import is_full_slice
 
 
 def explicitly_replicated_axis(node: Node, dim: int) -> bool:
-    """Whether ``dim`` comes from an explicit singleton expansion.
+    """Whether every position of ``dim`` computes the same element.
 
-    Only coordinate-preserving pointwise operations and singleton-only views
-    are transparent. In particular, a reshape of distributed source axes is
-    not a replication proof, nor is an unrelated reduction with the same size.
+    Follow pointwise operations, permutations and singleton-only views.
+    A reshape that redistributes elements across axes cannot prove
+    replication, nor can an unrelated reduction with the same size.
     """
 
     # Postorder over the FX DAG keeps both work and Python stack depth bounded.
@@ -53,6 +54,33 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
     ):
         return False
     dim %= value.ndim
+    if node.target in (
+        full,
+        torch.ops.aten.full.default,
+        torch.ops.aten.zeros.default,
+        torch.ops.aten.ones.default,
+    ):
+        return True
+    if (
+        isinstance(node.target, torch._ops.OpOverload)
+        and torch.Tag.pointwise in node.target.tags
+    ):
+        # A singleton or missing leading axis broadcasts implicitly. Every
+        # other input must itself replicate along this result dimension.
+        deps = []
+        tensor_input = False
+        for arg in node.all_input_nodes:
+            operand = arg.meta.get("val")
+            if not isinstance(operand, torch.Tensor):
+                continue
+            tensor_input = True
+            axis = dim + operand.ndim - value.ndim
+            if axis < 0 or statically_known_true(operand.size(axis) == 1):
+                continue
+            if not statically_known_true(operand.size(axis) == value.size(dim)):
+                return False
+            deps.append((arg, axis))
+        return tuple(deps) if tensor_input else False
     if not node.args or not isinstance(node.args[0], Node):
         return False
     source = node.args[0]
@@ -61,6 +89,14 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
         return False
     if node.target is _mask_to:
         return ((source, dim),)
+    if node.target is torch.ops.aten.permute.default:
+        # A permute relabels the thread's element. Follow the axis back
+        # even when several source dimensions happen to have equal sizes.
+        order = node.args[1]
+        if not isinstance(order, (list, tuple)):
+            return False
+        axis = order[dim]
+        return ((source, axis),) if type(axis) is int else False
     if node.target is subscript:
         indices = node.args[1]
         if not isinstance(indices, (list, tuple)) or not all(
@@ -110,18 +146,4 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
         ):
             return False
         return ((source, source_axes[output_axes.index(dim)]),)
-    if not isinstance(node.target, torch._ops.OpOverload) or (
-        torch.Tag.pointwise not in node.target.tags
-    ):
-        return False
-    inputs = [
-        arg
-        for arg in node.all_input_nodes
-        if isinstance(arg.meta.get("val"), torch.Tensor)
-    ]
-    if any(
-        not statically_known_true(sym_eq(arg.meta["val"].shape, value.shape))
-        for arg in inputs
-    ):
-        return False
-    return tuple((arg, dim) for arg in inputs)
+    return False
