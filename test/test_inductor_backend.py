@@ -631,13 +631,15 @@ class InductorBackendTestCase(TestCase):
     def check_split_partials(self, backend):
         """A mix-order kernel of so many splits of few columns that a graph of its
         own sums them (define_partials_graph()), called on two slices of the
-        workspace, beside float64 sums. Every kernel runs at its default config."""
+        workspace, beside float64 sums. The second slice begins at byte 1114180, no
+        multiple of 16. Every kernel runs at its default config."""
 
         def fn(x, w):
             y = x * w
             return y.sum(1), y.sum(0), (y * x).sum(0)
 
-        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        options = {"triton.mix_order_reduction": True, "alignment_asserts_inputs": True}
+        self.enterContext(config.patch(options))
         self.enterContext(helion_config.patch(autotune_effort="quick"))
         header = kernel_codegen._kernel_header
 
@@ -645,8 +647,8 @@ class InductorBackendTestCase(TestCase):
             return header(*args, **{**kwargs, "searches": False})
 
         self.enterContext(patch.object(kernel_codegen, "_kernel_header", unsearched))
-        x = torch.rand(2**21 + 128, 16, device=DEVICE)
-        w = torch.rand(16, device=DEVICE)
+        x = torch.rand(2**21 + 128, 17, device=DEVICE)
+        w = torch.rand(17, device=DEVICE)
         exact = fn(x.double(), w.double())
         self.compile(
             fn,
@@ -657,7 +659,7 @@ class InductorBackendTestCase(TestCase):
             rtol=2e-6,
             backend=backend,
         )
-        calls = re.findall(r" = partials_sum_16385_16_cuda\d+\(", self.code)
+        calls = re.findall(r" = partials_sum_16385_17_cuda\d+\(", self.code)
         self.assertEqual(len(calls), 2)
 
     def check_implicit_values(self, backend):

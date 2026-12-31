@@ -522,6 +522,10 @@ def define_partials_graph(splits: int, r: int) -> str:
     graph = V.graph.make_subgraph(module, [example], name)
     with V.set_graph_handler(graph):
         graph.run(example)
+        # The partials of a kernel's second sum begin anywhere in its workspace: behind
+        # 16,385 splits of 17 columns they are at byte 1,114,180. Under
+        # config.alignment_asserts_inputs the wrapper would assert multiples of 16.
+        graph.unaligned_buffers.update(graph.graph_inputs)
     V.graph.wrapper_code.codegen_subgraph_common(
         Subgraph(name=name, graph_module=module, graph=graph)
     )
