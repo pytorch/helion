@@ -53,6 +53,7 @@ from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from .source_location import SyntheticLocation
 from .variable_origin import BlockSizeOrigin
+from .variable_origin import BlockSizeValueOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import Origin
 from .variable_origin import TensorSizeOrigin
@@ -1433,10 +1434,11 @@ class DeviceFunction:
             and origin.fake_value is not None
         ):
             return self.tensor_stride(origin.fake_value, origin.origin.key).name
-        if isinstance(origin.origin, BlockSizeOrigin):
-            result = self.block_size_var(env.canonical_block_id(origin.origin.block_id))
-            assert result is not None
-            return result
+        if isinstance(origin.origin, BlockSizeValueOrigin):
+            return (
+                self.block_size_var(env.canonical_block_id(origin.origin.block_id))
+                or "1"
+            )
         if isinstance(origin.origin, GridOrigin):
             # Only the tile's begin is the loop offset.  The other tile edges
             # render as compound expressions (``tile.end`` clamps to the loop
@@ -2706,10 +2708,41 @@ class DeviceFunction:
                 "runtime root grid argument does not fit signed Int64",
             )
 
+    def _check_block_size_indices(self) -> None:
+        env = CompileEnvironment.current()
+        for block, extent, reached in env.block_size_indices:
+            width = self.resolved_block_size(env.canonical_block_id(block))
+            if width is None:
+                width = 1
+            fixed = type(width) is int and extent.is_number
+            if fixed and int(width) < int(extent):
+                continue
+            # Substitute the configured widths in the loop sizes. Keep
+            # live extents as traced so the check reads each call's sizes.
+            widths = {
+                symbol: sympy.Integer(value)
+                for size in reached
+                for symbol in size.free_symbols
+                if (value := env.config_value(symbol, self.config)) is not None
+            }
+            reached = tuple(size.xreplace(widths) for size in reached)
+            if any(size.is_number and int(size) <= 0 for size in reached):
+                continue
+            if fixed and all(size.is_number for size in reached):
+                raise exc.InvalidConfig(
+                    f"tile.block_size index {width} is outside dimension of size {extent}"
+                )
+            self.host_scalar_check(
+                extent,
+                f"({self._format_constexpr_value(width)}) >= ({{scalar}})",
+                "tile.block_size index out of bounds",
+                reached,
+            )
+
     def codegen_function_call(self) -> ast.AST:
         self._check_marshaled_grid_bounds()
-        env = CompileEnvironment.current()
-        backend = env.backend
+        self._check_block_size_indices()
+        backend = CompileEnvironment.current().backend
 
         args: list[str] = []
         tensor_host_args: list[str] = []

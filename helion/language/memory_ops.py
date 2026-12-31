@@ -11,7 +11,6 @@ from .._compiler.ast_extension import expr_from_string
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.compile_environment import FixedBlockSizeSource
 from .._compiler.indexing_strategy import SubscriptIndexing
-from .._compiler.indexing_strategy import is_block_size_index
 from .._compiler.utils import normalize_index_slices
 from . import _decorators
 from .stack_tensor import StackTensor
@@ -83,7 +82,7 @@ def _(
 
     if isinstance(value, torch.Tensor) and value.dtype != tensor.dtype:
         value = value.to(tensor.dtype)
-    index = Tile._tiles_to_sizes_for_index(index)
+    index = Tile._tiles_to_sizes_for_index(index, tensor)
 
     if isinstance(tensor, StackTensor):
         index = normalize_index_slices(tensor.tensor_like.shape, index)
@@ -141,39 +140,14 @@ def _check_store_call_on_stack_tensor(
 ) -> None:
     """What ``hl.store`` takes on a stack tensor, for a backend that takes
     the call."""
-    from .._compiler.type_info import LiteralType
-    from .._compiler.type_info import SequenceType
     from .._compiler.type_info import StackTensorType
-    from .._compiler.type_info import SymIntType
 
     if not isinstance(tensor, StackTensorType):
         return
     # Of its value the call takes what ``tensors[index] = value`` takes, by
     # that form's own rule: a tensor of the stack's rank, as the rule counts
     # it, or a number.  The call adds the ``extra_mask`` and nothing else.
-    # (The fake sees both spellings again when the device IR is traced, with
-    # every tile of the subscript as its block size: there an index the
-    # kernel writes as ``tile.block_size``, which the rule counts as a
-    # number, cannot be told from the tile.)
     tensor.propagate_setitem(index, value, origin)
-    masked = extra_mask is not None and not (
-        isinstance(extra_mask, LiteralType) and extra_mask.value is None
-    )
-    if masked and any(
-        isinstance(key, SymIntType) and is_block_size_index(key.value)
-        for key in (index.unpack() if isinstance(index, SequenceType) else [index])
-    ):
-        # ``tensors[tile.block_size] = value`` binds, and its store is the
-        # tile's.  A store under a mask has no such form to keep: it is not
-        # let into the two readings of one index.  Only a tile's block size
-        # has two: a grid index, ``tile.begin`` and ``tile.id`` are
-        # coordinates to both.
-        raise exc.TypeInferenceError(
-            "hl.store through a stack tensor under an extra_mask takes no "
-            "tile's block size as an index: the store's rule counts "
-            "tile.block_size as a number, and the device IR reads it as the "
-            "tile. Index by the tile"
-        )
 
 
 def _gated_store_types(by_fake: Callable[..., TypeInfo]) -> Callable[..., TypeInfo]:
@@ -462,7 +436,7 @@ def _(
 ) -> tuple[torch.Tensor | tuple, list[object], torch.Tensor | None, str | None]:
     from .tile_proxy import Tile
 
-    index = Tile._tiles_to_sizes_for_index(index)
+    index = Tile._tiles_to_sizes_for_index(index, tensor)
     if isinstance(tensor, StackTensor):
         index = normalize_index_slices(tensor.tensor_like.shape, index)
         return (tuple(tensor), index, extra_mask, eviction_policy)
@@ -929,7 +903,7 @@ def _(
 
     if not isinstance(tensor, torch.Tensor):
         raise NotImplementedError(f"Cannot prefetch from type: {type(tensor)}")
-    index = Tile._tiles_to_sizes_for_index(index)
+    index = Tile._tiles_to_sizes_for_index(index, tensor)
     return (tensor, normalize_index_slices(tensor.shape, index), extra_mask)
 
 

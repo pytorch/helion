@@ -420,6 +420,9 @@ class CompilerState:
         default_factory=dict
     )
     global_imports: dict[str, GlobalImport] = dataclasses.field(default_factory=dict)
+    rank_check: str | None = None
+    selected_results: set[str] = dataclasses.field(default_factory=set)
+    nested_reads: set[str] = dataclasses.field(default_factory=set)
     rng_seed_slot_count: int = 0
     # SSA copies (_phi, _new_var) -> the tensors they copy.
     ssa_inputs: dict[torch.UntypedStorage, tuple[torch.Tensor, ...]] = (
@@ -1312,6 +1315,34 @@ class HostFunction:
             kwarg=self.args.kwarg,
             defaults=new_defaults,
         )
+
+        if self.compiler_state.nested_reads and any(
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in self.compiler_state.nested_reads
+            for statement in statements
+            for node in ast.walk(statement)
+        ):
+            raise exc.TypeInferenceError(
+                "A computed host value needed by the kernel cannot be "
+                "captured in a nested function or comprehension. "
+                "Assign the indexed value in the outer function first."
+            )
+        if (check := self.compiler_state.rank_check) is not None:
+            # Keep the check in the wrapper. Standalone exports cannot
+            # import host helpers from the compiler, and Inductor may
+            # embed several wrappers in one module.
+            helper = ast.parse(
+                f"def {check}(tensor, rank, source='subscript'):\n"
+                "    if source == 'selection' and not torch.is_tensor(tensor):\n"
+                "        return tensor\n"
+                "    actual = tensor.__len__() if source == 'grid shape' else tensor.ndim\n"
+                "    if actual != rank:\n"
+                "        from builtins import RuntimeError\n"
+                "        raise RuntimeError(f'Host tensor {source} changed rank from {rank} to {actual}')\n"
+                "    return tensor"
+            ).body[0]
+            statements = [helper, *statements]
 
         return ast_extension.create(
             ast.FunctionDef,

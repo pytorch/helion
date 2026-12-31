@@ -31,10 +31,12 @@ from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import FlexibleLayout
 from torch._inductor.ir import IRNode
 from torch._inductor.ir import Layout
+from torch._inductor.ir import MultiOutput
 from torch._inductor.ir import MultiOutputLayout
 from torch._inductor.ir import MutationOutput
 from torch._inductor.ir import NoneLayout
 from torch._inductor.ir import ReinterpretView
+from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TemplateBuffer
 from torch._inductor.ir import TensorBox
 from torch._inductor.ir import is_unaligned
@@ -50,6 +52,7 @@ from torch._inductor.utils import IndentedBuffer
 from torch._inductor.utils import Placeholder
 from torch._inductor.utils import convert_shape_to_symint
 from torch._inductor.virtualized import V
+from torch._library.effects import EffectType
 from torch.utils._ordered_set import OrderedSet
 import torch.utils._pytree as pytree
 from torch.utils._sympy.symbol import SymT
@@ -57,26 +60,38 @@ from torch.utils._sympy.symbol import free_symbol_is_type
 
 from ... import exc
 from ...autotuner.base_cache import without_a_search
+from ...language import _MEMORY_OPS
 from ...language import memory_ops
 from ...language.loops import static_range
 from .._dynamo.config_digest import is_for_one_compile
 from .._dynamo.higher_order_ops import _rebuild_container_args
 from .._dynamo.higher_order_ops import get_helion_kernel
+from .._dynamo.higher_order_ops import helion_kernel_side_table
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_checking
+from .._dynamo.higher_order_ops import helion_kernel_wrapper_effectful_
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_functional
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
+from .._dynamo.higher_order_ops import helion_storage_copy
 from .._dynamo.higher_order_ops import plain_constant_args
 from .._dynamo.variables import _CAPTURED_INPUT_LAYOUT
 from .._dynamo.variables import _CONTAINER_WRITES
 from .._dynamo.variables import _DEVICE_HOST_ALIAS_FULL_STORAGE
+from .._dynamo.variables import _EFFECTFUL
+from .._dynamo.variables import _GUARD_ALIGNMENT
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from .._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
 from .._dynamo.variables import _KEYWORD_SAME_INPUTS
+from .._dynamo.variables import _MUTATION_PEER
+from .._dynamo.variables import _PRESERVE_VIEW_LAYOUT
 from .._dynamo.variables import _REQUIRES_ISOLATED_LOWERING
+from .._dynamo.variables import _RESULT_OFFSET_GUARDS
+from .._dynamo.variables import _SHARED_STORAGE
 from .._dynamo.variables import _bind_param_tensors
 from .._dynamo.variables import _get_flat_output
+from .._dynamo.variables import _tensor_inputs
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
+from ..ast_extension import statement_from_string
 from ..ast_extension import unparse
 from ..ast_read_writes import HELION_PRIVATE_GLOBALS_ATTR
 from ..ast_read_writes import ReadWrites
@@ -88,6 +103,7 @@ from ..compile_environment import tensor_input_sources
 from ..generate_ast import generate_ast
 from ..host_tensor_placeholders import namespace_inductor_record
 from ..indexing_strategy import SubscriptIndexing
+from ..loop_dependency_checker import reaches_through_pointers
 from ..output_code_utils import needs_kernel_scope
 from ..output_code_utils import scope_kernel_globals
 from ..output_header import _active_library_imports
@@ -109,7 +125,6 @@ if TYPE_CHECKING:
 
     from torch._guards import Source
     from torch._inductor.codegen.wrapper import PythonWrapperCodegen
-    from torch._inductor.ir import MultiOutput
     from torch._inductor.scheduler import BaseSchedulerNode
 
     from ..inductor_lowering import CodegenState
@@ -198,6 +213,22 @@ class _CodeExpr(str):
 
     def __repr__(self) -> str:
         return str(self)
+
+
+def _constant_repr(value: object, imports: list[str]) -> str:
+    """Resolve the original constructors once, rebuilding mutable fields per call."""
+    packed = helion_kernel_side_table.pack_record(value)
+    if packed is None:
+        return repr(value)
+    leaves, key = packed
+    name = f"_helion_record_{key}"
+    imports.extend(
+        (
+            "from helion._compiler._dynamo.higher_order_ops import helion_kernel_side_table",
+            f"{name} = helion_kernel_side_table.constant_specs[{key!r}].unflatten",
+        )
+    )
+    return f"{name}({leaves!r})"
 
 
 def _input_expr(node: IRNode, base: str | None = None) -> str:
@@ -413,10 +444,14 @@ class HelionTemplateBuffer(TemplateBuffer):
         allowed_prologue_inps: OrderedSet[str] | None = None,
         named_inputs: dict[str, IRNode] | None = None,
         stand_in_fields: dict[str, frozenset[str]] | None = None,
+        flatten_result: bool = False,
+        shared_views: bool = False,
     ) -> None:
         self._helion_kernel = kernel
         self._bound_kernel = bound_kernel
         self._constant_args_dict = constant_args
+        self._flatten_result = flatten_result
+        self._shared_views = shared_views
         self._autotune_args = autotune_args
         # The graph passes inputs of dynamic sizes or strides, which
         # ``lower_helion_kernel`` bound to placeholders: the code serves every
@@ -601,13 +636,12 @@ class HelionTemplateBuffer(TemplateBuffer):
         return host_function is not None and host_function.device_ir.has_assertions
 
     def _config_without_a_search(self) -> Config:
-        """The config of a kernel that checks a value on the device: the one that an eager
+        """For a kernel that cannot run on synthetic inputs use the config an eager
         call has selected, else the given one, or the first of several given ones that
         renders.  If none are given, the one that an eager call left in the autotune
         cache, else the default.  ``force_autotune`` sets given ones and the cache aside.
-        A search would launch the kernel on the example inputs, zeros or random numbers,
-        for which the check may fail where it holds for those of the call: that ends the
-        CUDA context."""
+        A search would launch the kernel on example inputs which may fail
+        device checks, contain invalid pointers or lack aliased storage."""
         bound = self._bound_kernel
         if (config := self._taken(bound._config_in_place)) is not None:
             return config
@@ -617,15 +651,21 @@ class HelionTemplateBuffer(TemplateBuffer):
             return config
         if bound.kernel._selects_given_config():
             config = self._first_given_config()
-        elif (cached := self._cached_config()) is not None:
+        elif (
+            self._autotune_args is not None
+            and (cached := self._cached_config()) is not None
+        ):
             return cached
         else:
-            tuner = self._tuning_kernel()
+            tuner = (
+                self._tuning_kernel()
+                if self._autotune_args is not None and self._tunes_on_own_binding()
+                else bound
+            )
             with self._call_facts(tuner):
                 config = tuner._unsearched_default_config()
         log.info(
-            "%s checks a value on the device: no search, which would launch it on "
-            "example inputs. Runs %s",
+            "%s skips search, which would launch it on example inputs. Runs %s",
             bound.kernel.name,
             config,
         )
@@ -672,7 +712,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         if self._renders(config):
             return config
         log.warning(
-            "%s checks a value on the device, and this compiled function cannot have the "
+            "%s skips search and this compiled function cannot have the "
             "config that the autotune cache holds, %s: it runs the default config",
             bound.kernel.name,
             config,
@@ -743,7 +783,21 @@ class HelionTemplateBuffer(TemplateBuffer):
             if bk.reads_inductor_call_facts
             else ()
         )
-        if self._checks_on_the_device() and self._autotune_args is not None:
+        # Check the binding we would actually benchmark, including loads,
+        # inlined calls and rolled graphs. Random lowering examples contain
+        # no valid device addresses. Neither tuning path may dereference
+        # them, even for an otherwise pure kernel. Independently allocated
+        # examples also cannot model the interaction of overlapping views.
+        assert bk.host_function is not None
+        if (
+            (self._checks_on_the_device() and self._autotune_args is not None)
+            or self._shared_views
+            or any(
+                node.target in _MEMORY_OPS and reaches_through_pointers(node.args[0])
+                for info in bk.host_function.device_ir.graphs
+                for node in info.graph.nodes
+            )
+        ):
             cfg = self._config_without_a_search()
         elif use_fusion_autotune:
             fusion_key = (tuple(sorted(hook_outputs.items())), facts)
@@ -808,8 +862,9 @@ class HelionTemplateBuffer(TemplateBuffer):
         root, source = self._build_and_unparse(cfg, rename_with_placeholders=True)
 
         host_def = _function_def(root, str(Placeholder.KERNEL_NAME))
+        imports: list[str] = []
         call_order, constant_repr = self._call_order_and_constant_repr(
-            ReadWrites.from_list(host_def.body).reads
+            ReadWrites.from_list(host_def.body).reads, imports
         )
         call_preamble, call_args = self._build_call_args(
             call_order,
@@ -819,6 +874,11 @@ class HelionTemplateBuffer(TemplateBuffer):
             host_params=_param_names(host_def),
         )
 
+        if imports:
+            # The scheduler deduplicates by source, before emitting imports.
+            # Include the definitions in the key even for identical kernels
+            # called with different record types.
+            source += "\n" + "\n".join(dict.fromkeys(imports)) + "\n"
         return FinalizeCodegenResult(
             source=source,
             # generate_ast already put the backend's imports at the top of
@@ -1030,6 +1090,8 @@ class HelionTemplateBuffer(TemplateBuffer):
         bound_kernel: BoundKernel,
         on_tensor_leaf: Callable[[str, Any, list[tuple[type, int]], int], None]
         | None = None,
+        effectful: bool = False,
+        mutation_peers: Sequence[IRNode] = (),
         fusion_enabled: bool = False,
         pre_realize_bitcast_names: frozenset[str] = frozenset(),
         **buffer_kwargs: Any,  # noqa: ANN401
@@ -1044,6 +1106,15 @@ class HelionTemplateBuffer(TemplateBuffer):
         mutated_nodes = [
             realized_inputs[n] for n in mutated_input_names if n in realized_inputs
         ]
+        if effectful:
+            mutated_nodes = _KernelEffect.mutation_targets(
+                [*mutated_nodes, *mutation_peers]
+            )
+            # TemplateBuffer registers itself before it builds MutationOutputs.
+            # Flush pending readers first: registration order determines which
+            # version of the buffer Inductor schedules a read against.
+            for node in mutated_nodes:
+                V.graph.mark_buffer_mutated(node.get_name())
         mutated_inp_names = {n.get_name() for n in mutated_nodes}
         # Exclude container-flattened inputs (names with dots like "tensors.0")
         # from prologue fusion — the parameter remapping doesn't handle them.
@@ -1132,15 +1203,23 @@ class HelionTemplateBuffer(TemplateBuffer):
             if structured_outputs is not None
             else ([], None)
         )
-        if not any(isinstance(leaf, torch.Tensor) for leaf in flat):
-            return buf, ()
-
-        result = TemplateBuffer.build_multi_outputs(  # pyrefly: ignore[missing-attribute]
-            buf,
-            structured_outputs,
-            direct_alias_at_leaf=direct_aliases,
-            on_tensor_leaf=on_tensor_leaf,
-        )
+        result = ()
+        if any(isinstance(leaf, torch.Tensor) for leaf in flat):
+            result = TemplateBuffer.build_multi_outputs(  # pyrefly: ignore[missing-attribute]
+                buf,
+                structured_outputs,
+                direct_alias_at_leaf=direct_aliases,
+                on_tensor_leaf=on_tensor_leaf,
+            )
+            # PyTorch 2.14 builds TensorBox(mo) without the StorageBox that
+            # graph lowering expects. Without it, realizing a graph output
+            # copies the tensor and loses aliases. Repeated leaves share a
+            # TensorBox, so add the missing layer in place.
+            for output in result:
+                if isinstance(output.data, MultiOutput):
+                    output.data = StorageBox(output.data)
+        if effectful:
+            _KernelEffect(buf, [*inputs, *mutation_peers])
         return buf, result
 
     # ------------------------------------------------------------------ #
@@ -1148,7 +1227,7 @@ class HelionTemplateBuffer(TemplateBuffer):
     # ------------------------------------------------------------------ #
 
     def _call_order_and_constant_repr(
-        self, host_reads: Collection[str]
+        self, host_reads: Collection[str], imports: list[str]
     ) -> tuple[list[str], dict[str, str]]:
         """Compute the kernel call order and pre-repr'd non-tensor args.
 
@@ -1184,7 +1263,7 @@ class HelionTemplateBuffer(TemplateBuffer):
                     )
                 all_args[n] = _CodeExpr("None")
             else:
-                all_args[n] = _CodeExpr(repr(v))
+                all_args[n] = _CodeExpr(_constant_repr(v, imports))
         _rebuild_container_args(all_args)
 
         tensor_flat_params = frozenset(named_inputs.keys())
@@ -1195,10 +1274,10 @@ class HelionTemplateBuffer(TemplateBuffer):
             if n in all_args:
                 order.append(n)
                 if n not in tensor_flat_params:
-                    const_repr[n] = repr(all_args[n])
+                    const_repr[n] = _constant_repr(all_args[n], imports)
             elif p.default is not p.empty:
                 order.append(n)
-                const_repr[n] = repr(p.default)
+                const_repr[n] = _constant_repr(p.default, imports)
         return order, const_repr
 
     # ------------------------------------------------------------------ #
@@ -1301,6 +1380,14 @@ class HelionTemplateBuffer(TemplateBuffer):
             extra_params=[p for p, _ in self._extra_params],
         )
         _strip_host_annotations(root, self._helion_kernel.name)
+        if self._flatten_result:
+            host = _function_def(root, self._helion_kernel.name)
+            for i, stmt in enumerate(host.body):
+                if isinstance(stmt, ast.Return) and stmt.value is not None:
+                    host.body[i] = statement_from_string(
+                        "return torch.utils._pytree.tree_leaves({value})",
+                        value=stmt.value,
+                    )
         if rename_with_placeholders:
             self._rename_with_placeholders(root)
         source = unparse(
@@ -1610,11 +1697,6 @@ def _flatten_return_ast(
     result: list[ast.expr | None] = []
 
     def walk(node: ast.expr | None, out: object) -> None:
-        if isinstance(out, dict):
-            raise AssertionError(
-                "Dict outputs are not yet supported by build_multi_outputs — "
-                "traversal order must be validated before enabling dict fusion"
-            )
         if isinstance(out, (list, tuple)):
             elts = node.elts if isinstance(node, (ast.Tuple, ast.List)) else None
             if elts is not None and len(elts) != len(out):
@@ -2078,7 +2160,106 @@ def _example_storage_offset(node: IRNode) -> int:
     return 1
 
 
-@register_lowering(helion_kernel_wrapper_mutation, type_promotion_kind=None)
+def _record_view_aliases(bound: BoundKernel, groups: Sequence[Sequence[str]]) -> None:
+    """The eager overlap check is disabled inside Dynamo. Give the barrier
+    walk the captured storage groups directly on a private lowering bind.
+    Distinct views must retain their own shapes, strides and identities."""
+    from ..loop_dependency_checker import intra_loop_raw_reread_block_ids
+
+    assert not bound._cache_managed
+    host = bound.host_function
+    assert host is not None
+    params = _tensor_inputs(dict(host.params.arguments))
+    aliases = bound.env.input_storage_aliases
+    for names in groups:
+        storages = {id(params[n].untyped_storage()) for n in names}
+        # Fold in any repeated argument identities the binder already knew.
+        canonical = {aliases.get(s, s) for s in storages}
+        storage = id(params[names[0]].untyped_storage())
+        first = aliases.get(storage, storage)
+        for storage in storages | set(aliases):
+            if aliases.get(storage, storage) in canonical and storage != first:
+                aliases[storage] = first
+
+    # A loop needing a new CTA barrier cannot be warp-specialized.
+    specs = bound.config_spec.range_warp_specialize
+    if specs:
+        ir = host.device_ir
+        with bound.env, host:
+            reread = intra_loop_raw_reread_block_ids(
+                ir.graphs, ir.root_ids, ir.grid_block_ids, bound.env.backend
+            )
+        for spec in specs:
+            if reread.intersection(spec.block_ids):
+                spec.pinned = True
+
+
+class _KernelEffect(ExternKernel):
+    """Keep a template with externally visible writes live in the scheduler.
+
+    FX preserves ordered HOPs. Inductor runs DCE again on its own IR, where
+    template nodes are pure even when the kernel writes a caller's buffer.
+    A dependency from a side-effecting node keeps the launch without adding
+    a buffer allocation or emitting another call.
+    """
+
+    def __init__(self, buf: HelionTemplateBuffer, inputs: list[IRNode]) -> None:
+        super().__init__(None, NoneLayout(device=buf.get_device()), [buf])
+        # A host choice can return any of its operands. Neither the result
+        # nor its possible backing buffers may be recycled for a later op.
+        self.results = buf._multi_output_children
+        self.operands = {node.get_name(): node for node in inputs}
+        if self.results:
+            V.graph.never_reuse_buffers.update(self.results)
+            V.graph.never_reuse_buffers.update(self.operands)
+            # The fake result is allocated at offset zero. A returned
+            # slice or an unaligned input need not have that alignment.
+            V.graph.unaligned_buffers.update(self.results)
+        self.name = V.graph.register_buffer(self)
+        V.graph.register_operation(self)
+        previous = V.graph.effectful_ops.get(EffectType.ORDERED)
+        if previous is not None:
+            V.graph.additional_buffer_deps[buf.get_operation_name()].add(
+                previous.get_name()
+            )
+        V.graph.effectful_ops[EffectType.ORDERED] = buf
+
+    @staticmethod
+    def mutation_targets(written: list[IRNode]) -> list[IRNode]:
+        """Also order accesses through earlier runtime-selected returns.
+
+        Walk back from a written result to its possible sources, then forward
+        to results that may refer to those sources. Two separate inputs to a
+        call do not become aliases just because either could be returned.
+        """
+        targets = {node.get_name(): node for node in written}
+        prior = [
+            op
+            for op in V.graph.operations
+            if isinstance(op, _KernelEffect) and op.results
+        ]
+        for op in reversed(prior):
+            if targets.keys() & op.results.keys():
+                targets.update(op.operands)
+        for op in prior:
+            if targets.keys() & op.operands.keys():
+                targets.update(op.results)
+        return list(targets.values())
+
+    def should_allocate(self) -> bool:
+        return False
+
+    def has_side_effects(self) -> bool:
+        return True
+
+    def codegen(self, wrapper: PythonWrapperCodegen) -> None:
+        pass
+
+
+@register_lowering(
+    (helion_kernel_wrapper_mutation, helion_kernel_wrapper_effectful_),
+    type_promotion_kind=None,
+)
 def lower_helion_kernel(
     *,
     kernel_idx: int,
@@ -2095,6 +2276,21 @@ def lower_helion_kernel(
     """
     kernel = get_helion_kernel(kernel_idx)
     constant_args = plain_constant_args(constant_args)
+    # Inductor decides which inputs to check from the offset and the
+    # effective compile options. It copies by address, breaking identity
+    # and hiding any write from the caller's other views until copy-back.
+    alignments = cast(
+        "dict[str, tuple[bool, bool]]", output_spec.get(_GUARD_ALIGNMENT, {})
+    )
+    if any(
+        (offset_aligned or inductor_config.assume_aligned_inputs)
+        and not address_aligned
+        for offset_aligned, address_aligned in alignments.values()
+    ):
+        raise RuntimeError(
+            "Inductor would copy a misaligned input to a Helion kernel with visible writes. "
+            "Use an aligned allocation or call the kernel outside torch.compile."
+        )
     mutated_inputs_list = cast("list[str]", output_spec.get("mutated_inputs", []))
 
     # Realize inputs: convert TensorBox to buffer / ReinterpretView
@@ -2131,8 +2327,12 @@ def lower_helion_kernel(
     # as one prologue with its source's producer, such a copy left the
     # producer's input out of the kernel (NameError), so name them all.
     pre_realize_bitcast_names: set[str] = set()
+    mutation_peers = []
     for n, tb in tensor_args.items():
         if isinstance(tb, TensorBox):
+            if n.startswith(_MUTATION_PEER):
+                mutation_peers.append(realize(tb))
+                continue
             realized[n] = realize(tb)
             if through_bitcast(tb):
                 pre_realize_bitcast_names.add(realized[n].get_name())
@@ -2176,6 +2376,33 @@ def lower_helion_kernel(
     has_unaligned_example = False
     symbolic_stride_examples: list[torch.Tensor] = []
     same = cast("dict[str,str]", output_spec.get(_KEYWORD_SAME_INPUTS, {}))
+    groups = list(cast("list[tuple[str, ...]]", output_spec.get(_SHARED_STORAGE, [])))
+    if (
+        output_spec.get(_EFFECTFUL)
+        and get_backend(kernel.settings.backend).orders_overlapping_inputs
+    ):
+        # A previous runtime-selected result gets fresh fake storage in
+        # Dynamo, even when it returns an operand. Use the same possible
+        # aliases here as for inter-kernel ordering below.
+        for name in mutated_inputs_list:
+            if name not in realized:
+                continue
+            node = realized[name]
+            targets = {
+                target.get_name() for target in _KernelEffect.mutation_targets([node])
+            }
+            if len(targets) > 1:
+                aliases = tuple(
+                    key
+                    for key, other in realized.items()
+                    if other.get_name() != node.get_name()
+                    and other.get_name() in targets
+                )
+                if aliases:
+                    groups.append((name, *aliases))
+    shared_views = (
+        bool(groups) and get_backend(kernel.settings.backend).orders_overlapping_inputs
+    )
     for n, r in realized.items():
         if n in same:
             continue
@@ -2271,6 +2498,7 @@ def lower_helion_kernel(
     with CompileEnvironment.inductor_lowering_context():
         if (
             output_spec.get(_REQUIRES_ISOLATED_LOWERING)
+            or shared_views
             or has_static_dims
             or (
                 has_unaligned_example
@@ -2342,6 +2570,9 @@ def lower_helion_kernel(
                 f"{kernel.fn.__name__!r}; this configuration cannot be lowered safely"
             )
 
+    if shared_views:
+        _record_view_aliases(bound, groups)
+
     # Derive output structure from bound kernel using inductor-time input layouts.
     # This gives correct strides even when inductor changes input memory layouts.
     if not flat_leaves:
@@ -2350,6 +2581,9 @@ def lower_helion_kernel(
             realized_inputs=realized,
             structured_outputs=None,
             mutated_input_names=mutated_inputs_list,
+            effectful=bool(output_spec.get(_EFFECTFUL)),
+            mutation_peers=mutation_peers,
+            shared_views=shared_views,
             direct_aliases={},
             kernel=kernel,
             bound_kernel=bound,
@@ -2370,6 +2604,9 @@ def lower_helion_kernel(
     leaf_specs_list = cast("list[dict[str, object]]", output_spec.get("leaf_specs", []))
     if leaf_specs_list:
         repeated = cast("dict[int,int]", output_spec.get("repeated_outputs", {}))
+        guarded_layouts = cast(
+            "dict[int, object]", output_spec.get(_RESULT_OFFSET_GUARDS, {})
+        )
         original_ids: set[int] = set()
         for i, (leaf, spec) in enumerate(
             zip(flat_leaves, leaf_specs_list, strict=True)
@@ -2387,9 +2624,11 @@ def lower_helion_kernel(
             # after guards made the corresponding Inductor sizes static, and
             # so can the sizes of inputs that the capture traced as symbols.
             # A leaf of literal sizes can hold them in its strides. Only a
-            # leaf and a spec of literals stand as they are.
+            # leaf and a spec of literals stand as they are, unless Dynamo
+            # guarded a result choice the lowering's input offsets can change.
             if (
                 not sampled_repeat
+                and i not in guarded_layouts
                 and all(isinstance(s, int) for s in (*leaf.shape, *leaf.stride()))
                 and all(isinstance(s, int) for s in (*spec_shape, *spec_stride))
             ):
@@ -2408,7 +2647,18 @@ def lower_helion_kernel(
     structured = pytree.tree_unflatten(flat_leaves, tree_spec)
 
     # Flatten return_ast to index by leaf_idx (same traversal as build_multi_outputs).
-    flat_ast = _flatten_return_ast(return_ast, structured)
+    # Inductor enumerates tuples and lists, but treats a dict as a
+    # non-tensor leaf. Flatten the generated host result in the same order
+    # as the HOP, leaving no named output for epilogue fusion.
+    flatten_result = any(
+        isinstance(v, dict)
+        for v in pytree.tree_leaves(structured, is_leaf=lambda x: isinstance(x, dict))
+    )
+    if flatten_result:
+        structured = flat_leaves
+        flat_ast = [None] * len(flat_leaves)
+    else:
+        flat_ast = _flatten_return_ast(return_ast, structured)
     assert len(flat_ast) == len(flat_leaves), (
         f"flat_ast length ({len(flat_ast)}) != flat_leaves length ({len(flat_leaves)})"
     )
@@ -2457,7 +2707,12 @@ def lower_helion_kernel(
             if name in realized
         },
         on_tensor_leaf=on_tensor_leaf,
-        fusion_enabled=kernel.settings.torch_compile_fusion
+        flatten_result=flatten_result,
+        effectful=bool(output_spec.get(_EFFECTFUL)),
+        mutation_peers=mutation_peers,
+        shared_views=shared_views,
+        fusion_enabled=not output_spec.get(_EFFECTFUL)
+        and kernel.settings.torch_compile_fusion
         and bound.env.backend.supports_inductor_fusion,
         pre_realize_bitcast_names=frozenset(pre_realize_bitcast_names),
         kernel=kernel,
@@ -2532,6 +2787,38 @@ class _DeviceCheck(ExternKernel):
         pass
 
 
+@register_lowering(helion_storage_copy, type_promotion_kind=None)
+def lower_helion_storage_copy(
+    x: TensorBox,
+    *,
+    memory_format: torch.memory_format | None = None,
+    preserve_strides: bool = False,
+) -> TensorBox:
+    # Views of this storage must see the layout recorded during capture,
+    # even if Inductor changes the layout of the producer.
+    node = V.graph.current_node
+    (source,) = node.all_input_nodes
+    # A still-private empty allocation already provides a distinct buffer.
+    # Cloning its placeholder value would generate a fill kernel.
+    aten = torch.ops.aten
+    private_empty = (
+        preserve_strides
+        and len(source.users) == 1
+        and source.target
+        in (
+            aten.empty.memory_format,
+            aten.empty_like.default,
+            aten.empty_strided.default,
+            aten.new_empty.default,
+            aten.new_empty_strided.default,
+        )
+    )
+    required = ExternKernel.require_exact_strides(
+        x if private_empty else clone(x), node.meta["val"].stride()
+    )
+    return required if isinstance(required, TensorBox) else TensorBox(required)
+
+
 @register_lowering(helion_kernel_wrapper_checking, type_promotion_kind=None)
 @register_lowering(helion_kernel_wrapper_functional, type_promotion_kind=None)
 def lower_helion_kernel_functional(
@@ -2551,7 +2838,7 @@ def lower_helion_kernel_functional(
     }
     # Match the functional HOP's strided copies, before sharing a clone
     # among aliases. A source that was itself a producer needs a layout.
-    if _CONTAINER_WRITES in output_spec:
+    if _CONTAINER_WRITES in output_spec or _PRESERVE_VIEW_LAYOUT in output_spec:
         for name in tensors_to_clone:
             if name in same or not isinstance(tensor_args.get(name), TensorBox):
                 continue

@@ -1793,18 +1793,7 @@ _CELLS = [
         _masked_store_over_a_tile_from,
         (_ONE_ENTRY, _FLOATS, _FLAG, 2, "a load at the tile"),
     ),
-    # ---- Another form of the masked store.  The store's rule counts
-    # ``tile.block_size`` as a number, the device IR reads it as the tile:
-    # refused where the store is typed, before any lowering, and so is a
-    # value of another rank than the stack's.
-    _Cell(
-        _A_STORE,
-        "a tile's block size as the index",
-        _masked_store_through_one_address,
-        _one_address("a block size as the index"),
-        refused="no tile's block size as an index",
-        error=exc.TypeInferenceError,
-    ),
+    # A value of another rank is refused before lowering.
     _Cell(
         _A_STORE,
         "a value of another rank than the stack's",
@@ -1835,6 +1824,11 @@ _CELLS = [
                 "a number as its value",
                 "a number as the value",
                 "a stored value that is no tensor",
+            ),
+            (
+                "a tile's block size as the index",
+                "a block size as the index",
+                "an access through a stack tensor at a number or a scalar index",
             ),
             (
                 "a number as its index",

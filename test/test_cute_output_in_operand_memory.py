@@ -565,22 +565,13 @@ def test_inductors_render_of_an_output_that_a_host_branch_picks_carries_the_guar
     takes a stored tensor for apart only where the graph gives it memory of
     its own.
 
-    ``torch.compile`` copies the arguments that its capture names as mutated
-    (``lower_helion_kernel_functional`` clones them and names them to the
-    render), so a kernel that stores into an argument, or through a host
-    view of one, stores into memory of its own there, and Inductor's renders
-    of it name no guard.  The capture names no argument for a store into a
-    branch's pick (KNOWN_GAPS.md,
-    torch-compile-names-no-argument-for-a-host-branchs-pick), so the pick
-    reaches the kernel as the graph has it: Inductor's renders, for static
-    and for symbolic input layouts, name the guard, where the bind's own
-    code names none for the same tensors.  So do the renders of a kernel
-    that stores into an argument for a caller that copies nothing (a
-    lowering that calls ``lower_helion_kernel`` itself).  A graph that
-    copies the argument that the branch may pick gives the pick memory of
-    its own, the copy's or the kernel's allocation: its renders name no
-    guard."""
+    A direct write or a write through a view uses a functional clone.
+    A host selection records the possible destination but runs on the
+    original arguments, so the render still needs the alias guard.
+    The last two cases check both renderings independently of capture.
+    """
     # Its module needs a PyTorch with the template lowering.
+    from helion._compiler._dynamo.variables import _EFFECTFUL
     from helion._compiler._dynamo.variables import infer_output_spec
 
     require_cute_codegen()
@@ -596,20 +587,23 @@ def test_inductors_render_of_an_output_that_a_host_branch_picks_carries_the_guar
             ("view", _contract_into_a_view, (a, weight, offsets, table)),
             ("pick", _contract_into_a_branch, (a, weight, offsets, out, False)),
         ):
-            # The inputs that ``lower_helion_kernel_functional`` clones.
-            mutated[name] = infer_output_spec(kernel, args)["mutated_inputs"]
+            spec = infer_output_spec(kernel, args)
+            mutated[name] = spec["mutated_inputs"]
+            assert bool(spec.get(_EFFECTFUL)) == (name == "pick")
             bound = kernel._bind_isolated(args)
             config = bound.config_spec.default_config()
             bounds[name] = (bound, config)
             own[name] = wrapper_plans(bound.to_code(config, output_origin_lines=False))
-            copied[name] = _inductor_plans(bound, config, mutated[name])
+            copied[name] = _inductor_plans(
+                bound, config, [] if spec.get(_EFFECTFUL) else mutated[name]
+            )
         nothing_copied = _inductor_plans(*bounds["argument"], [])
         picked_copy = _inductor_plans(*bounds["pick"], ["given"])
 
     def kinds(plans: list[dict[str, object]]) -> list[object]:
         return [plan["kind"] for plan in plans]
 
-    assert mutated == {"argument": ["out"], "view": ["table"], "pick": []}
+    assert mutated == {"argument": ["out"], "view": ["table"], "pick": ["given"]}
     for name in mutated:
         assert kinds(own[name]) == WORKLIST_PLANS
     for rendered in (*copied["argument"], *copied["view"], *picked_copy):

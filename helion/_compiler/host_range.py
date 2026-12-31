@@ -18,6 +18,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from .. import language as language_module
 from .ast_extension import ExtendedAST
 from .ast_extension import create
+from .ast_extension import expr_from_string
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,10 +31,33 @@ if TYPE_CHECKING:
     from .host_function import HostFunction
 
 
-def materialize_range_reads(
-    func: HostFunction, reads: dict[ast.AST, str], reserved: set[str]
+def materialize_host_reads(
+    func: HostFunction, reads: dict[ast.AST, tuple[str, int | None]], reserved: set[str]
 ) -> None:
     """Evaluate each metadata expression once at its original host read."""
+
+    # An observed value must be available to the launch in the outer
+    # function. A nested local never is. Python also forbids assignment
+    # expressions in the iterable part of a comprehension.
+    for statement in func.body:
+        for scope in ast.walk(statement):
+            if not isinstance(
+                scope,
+                (
+                    ast.DictComp,
+                    ast.ListComp,
+                    ast.GeneratorExp,
+                    ast.FunctionDef,
+                    ast.Lambda,
+                ),
+            ):
+                continue
+            # The iterable forbids a walrus. In a filter or element
+            # it would bind only the last iteration's value, including
+            # scalar reads. Only the materialized collection escapes.
+            func.compiler_state.nested_reads.update(
+                reads[child][0] for child in ast.walk(scope) if child in reads
+            )
 
     class Materialize(ast.NodeTransformer):
         def visit(self, node: ast.AST) -> ast.AST:
@@ -42,11 +66,41 @@ def materialize_range_reads(
             if node in reads:
                 assert isinstance(node, ExtendedAST) and isinstance(result, ast.expr)
                 with node:
+                    name, rank = reads[node]
+                    if rank is not None:
+                        check = func.compiler_state.rank_check
+                        if check is None:
+                            check = "_helion_check_rank"
+                            while check in reserved:
+                                check += "_"
+                            reserved.add(check)
+                            func.compiler_state.rank_check = check
+                        from .type_info import SequenceType
+
+                        if name in func.compiler_state.selected_results:
+                            # A different arm can return a non-tensor
+                            # passed straight back to the caller.
+                            source = ", 'selection'"
+                        elif isinstance(node._type_info, SequenceType):
+                            source = ", 'grid shape'"
+                        else:
+                            source = (
+                                ", 'allocation'" if isinstance(node, ast.Call) else ""
+                            )
+                        result = expr_from_string(
+                            f"{check}({{result}}, {rank}{source})",
+                            result=result,
+                        )
+                    if name in func.compiler_state.nested_reads:
+                        # A pure host use needs no observation. Check for
+                        # actual reads of the temporary when emitting the
+                        # launch, after the layout arguments are known.
+                        return result
                     return create(
                         ast.NamedExpr,
                         target=create(
                             ast.Name,
-                            id=reads[node],
+                            id=name,
                             ctx=create(ast.Store),
                             _type_info=node._type_info,
                         ),

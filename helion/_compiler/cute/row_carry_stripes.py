@@ -19,6 +19,7 @@ from ..ast_extension import ExtendedAST
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import LoopSpecBlockSizeSource
 from ..source_location import SourceLocation
+from ..variable_origin import BlockSizeValueOrigin
 from .autotune.config_keys import COMPACT_ROWS_KEY
 from .fragment_vector_io import static_int
 from .fragment_vector_io import static_strides
@@ -118,13 +119,26 @@ def complete_row_extent(
             else []
         )
 
+    from ..host_function import HostFunction
+
+    # A scalar subscript reads the configured width, which retiling
+    # would change even if all tensor uses are otherwise row-local.
+    width_values = {
+        symbol
+        for symbol, entry in HostFunction.current().expr_to_origin.items()
+        if type(entry.origin) is BlockSizeValueOrigin and entry.origin.block_id == axis
+    }
+
     def touches(v: object) -> bool:
         if isinstance(v, (tuple, list)):
             return any(touches(x) for x in v)
         return (
             bool(row_dims(v))
             or isinstance(v, torch.SymInt)
-            and env.resolve_block_id(v) == axis
+            and (
+                env.resolve_block_id(v) == axis
+                or not width_values.isdisjoint(v.node.expr.free_symbols)
+            )
         )
 
     def first_tile(node: object) -> bool:
@@ -210,8 +224,8 @@ def complete_row_extent(
                 indices = user.args[1]
                 if not isinstance(indices, (tuple, list)) or width not in indices:
                     return False
-                # x[tile] and x[tile.block_size] are identical in the FX IR.
-                # Only the former denotes a coordinate that may be retiled.
+                # Confirm the coordinate against the source as well, since
+                # rewrites can synthesize or copy memory operations.
                 location = user.meta.get("location")
                 if not isinstance(location, SourceLocation):
                     return False
@@ -238,6 +252,8 @@ def complete_row_extent(
             value = n.meta.get("val")
             if isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
                 expr = value.node.expr
+                if not width_values.isdisjoint(expr.free_symbols):
+                    return None
                 if width_symbol in expr.free_symbols:
                     if expr != width_symbol or not private_width(n):
                         return None

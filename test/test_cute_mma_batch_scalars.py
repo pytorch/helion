@@ -27,8 +27,7 @@ program for these loads, and the kernels here have none.
 
 The rows named ``_pin`` hold what KNOWN_GAPS.md records for these kernels:
 a contraction under a device branch
-(cute-persistent-tcgen05-contraction-under-an-if), a subscript that is the
-tile's block size (tile-block-size-subscript-read-as-the-tile), and the
+(cute-persistent-tcgen05-contraction-under-an-if) and the
 right programs that do not compile under their own default config
 (cute-batch-tile-scalars-refused).
 
@@ -1214,44 +1213,27 @@ def test_a_branch_around_a_batched_contraction_is_refused_under_its_default_pin(
     _assert_pipeline_takes_the_batch_at_the_begin(code)
 
 
-def test_a_block_size_subscript_stores_the_tiles_own_batch_pin() -> None:
-    """KNOWN_GAPS.md, tile-block-size-subscript-read-as-the-tile:
-    ``out[batch.block_size]`` names batch 1 on every tile of a root in tiles
-    one batch wide.  The trace hands the lowerings the tile's own symbol for
-    it, and each stores the tile's own batch: the pipeline of the default
-    config, and the generic lowering on a target without tensor cores."""
-    candidate, code = _default("store at the block size")
-    assert candidate
-    _assert_pipeline_takes_the_batch_at_the_begin(code)
-    no_tensor_cores = SimpleNamespace(
-        universal=False, warp_f16bf16=False, tcgen05_f16bf16=False
-    )
-    with cpu_render_target(mma_support=no_tensor_cores):
-        bound = _batch_root._bind_isolated(_args("store at the block size"))
+def test_a_block_size_subscript_stores_one_batch() -> None:
+    """The GEMM reads at the batch's begin and writes at its width."""
+    case = "store at the block size"
+    candidate, code = _default(case)
+    assert not candidate
+    assert "a.iterator.toint() + cutlass.Int64(tile_offset_0)" in code
+    assert "out.iterator.toint() + cutlass.Int64(1) * 524288" in code
+    with cpu_render_target(mma_support=_WITHOUT_TCGEN05["no MMA"]):
+        bound = _batch_root._bind_isolated(_args(case))
         code = bound.to_code(
-            bound.config_spec.default_config(), output_origin_lines=False
+            helion.Config(block_sizes=[16, 16, 16]), output_origin_lines=False
         )
     assert "nvgpu.tcgen05" not in code and "cute.gemm(" not in code
-    assert "indices_0 = tile_offset_0\n" in code
-    assert re.search(rf"\(out\.iterator \+ {_INT}\(indices_0\) \*", code)
+    assert re.search(rf"\(out\.iterator \+ {_INT}\(1\) \*", code)
 
 
-def test_a_block_size_subscript_under_a_scaled_value_ends_the_bind_pin() -> None:
-    """KNOWN_GAPS.md, tile-block-size-subscript-read-as-the-tile: the store
-    at ``out[batch.block_size]`` of a value scaled by ``scale[batch.end]``.
-    The load of one entry at the tile's end ends the bind
-    (test_a_load_of_one_entry_at_a_tiles_scalar_ends_the_bind_pin), so
-    under CuTe the kernel does not reach the store."""
+def test_a_scaled_store_keeps_the_block_size_distinct_from_the_end() -> None:
     case = "scaled by the entry at the end, stored at the block size"
-    require_cute_codegen()
-    with (
-        cpu_render_target(mma_support=tcgen05_mma_support()),
-        pytest.raises(
-            helion.exc.BackendUnsupported,
-            match="a load of one entry at a scalar of a tile",
-        ),
-    ):
-        _CASES[case][0]._bind_isolated(_args(case))
+    _, code = _default(case)
+    assert re.search(r"scale\.iterator .*tile_offset_0 \+ _BLOCK_SIZE_0", code)
+    assert re.search(rf"\(out\.iterator \+ {_INT}\(1\) \*", code)
 
 
 def _launch(kernel: helion.Kernel, *args: object) -> None:

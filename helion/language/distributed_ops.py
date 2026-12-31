@@ -155,15 +155,13 @@ def _prepare_remote_copy_args(
 ]:
     from .tile_proxy import Tile
 
-    src_index = Tile._prepare_index(src_index)
-    src_index = Tile._tiles_to_sizes_for_index(src_index)
     if dst is None:
         dst = src
+    # Check both extents before a configured width becomes a plain integer.
     if dst_index is None:
         dst_index = src_index
-    else:
-        dst_index = Tile._prepare_index(dst_index)
-        dst_index = Tile._tiles_to_sizes_for_index(dst_index)
+    src_index = Tile._tiles_to_sizes_for_index(Tile._prepare_index(src_index), src)
+    dst_index = Tile._tiles_to_sizes_for_index(Tile._prepare_index(dst_index), dst)
     for entry in (*src_index, *dst_index):
         refuse_bool_index_entry(entry)
     if isinstance(src, torch.Tensor) and isinstance(dst, torch.Tensor):

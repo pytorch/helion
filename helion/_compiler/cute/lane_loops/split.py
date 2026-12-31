@@ -80,6 +80,7 @@ from .markers import HELION_LANE_CARRY_ATTR
 from .markers import HELION_LANE_KEPT_ATTR
 from .markers import HELION_LANE_SPLIT_ATTR
 from .markers import HELION_REDUCTION_VLOOP_ATTR
+from .markers import HELION_SNAPSHOT_LANES_ATTR
 from .markers import HELION_VECTOR_REDUCTION_OWNER_ATTR
 from .markers import NESTED_OWNER_REFUSAL
 from .markers import LaneSplitRecord
@@ -90,7 +91,6 @@ from .markers import _find_lane_reduce_call
 from .markers import _int_literal
 from .markers import _is_constexpr_lane_iter
 from .markers import _is_lane_reduce_marker_assign
-from .markers import _lane_loop_extent
 from .markers import _LaneReduceMarker
 from .markers import _literal_lane_loop_extent
 from .markers import _static_lane_loop_extent
@@ -944,10 +944,12 @@ def _split_impure_producer(
     from ...ast_read_writes import ReadWrites
 
     extent = _static_lane_loop_extent(loop)
+    # Computed rows carry a constexpr count checked against this same
+    # register limit by the host wrapper.
+    snapshot_lanes = getattr(loop, HELION_SNAPSHOT_LANES_ATTR, None)
     if (
         not cta_uniform
-        or extent is None
-        or not 1 <= extent <= 256
+        or (snapshot_lanes is None and (extent is None or not 1 <= extent <= 256))
         or loop.orelse
         or len(markers) != 1
         or len(impure_indices) != 1
@@ -1108,7 +1110,8 @@ def _split_impure_producer(
     def unrolled(statements: list[ast.AST]) -> ast.For:
         clone = _clone_lane_loop_with_body(loop, statements)
         clone.iter = cast(
-            "ast.expr", expr_from_string(f"cutlass.range_constexpr({extent})")
+            "ast.expr",
+            expr_from_string(f"cutlass.range_constexpr({snapshot_lanes or extent})"),
         )
         return clone
 
@@ -4657,7 +4660,9 @@ def _split_lane_loop_with_register_stash(
     """
     body: list[ast.AST] = list(loop.body)
     marker_indices = {i for i, _ in markers}
-    extent = _lane_loop_extent(loop)
+    extent = _literal_lane_loop_extent(loop)
+    if extent is None:
+        return None
 
     # Compute region: prefix of the body up to (and including) the last
     # unduplicatable statement, or an atomic behind it that a reduction reads.

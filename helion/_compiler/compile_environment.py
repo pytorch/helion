@@ -1250,12 +1250,21 @@ class CompileEnvironment:
         # of an output that is not proved fresh (``grouped_sink_alias_plan``,
         # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
         self.host_changed_tensor_storage = False
-        self.host_augmented_tensors: set[torch.Tensor] = set()
+        self.host_written_tensors: set[torch.Tensor] = set()
         # Whether the host code calls what the trace cannot see into
         # (``possibly_written_arg_indices``).
         self.host_calls_opaque_code = False
         # What the host code stores to with x[...] = y (likewise).
         self.host_subscript_stores: set[torch.Tensor] = set()
+        # A wrapper tensor's sizes, strides and storage offset may all
+        # supply another tensor's reduction extent after binding.
+        # These expressions describe the sample only, never an equality.
+        self.host_layout_samples: dict[sympy.Symbol, sympy.Expr | None] = {}
+        # An observed subscript or reshape can only alias its receiver or
+        # make a fresh copy. A factory always has its own fresh storage.
+        # This excludes unrelated allocations, without proving alignment,
+        # strides, or a definite alias with the receiver.
+        self.host_layout_bases: dict[torch.UntypedStorage, torch.Tensor] = {}
         # Fresh allocations whose layout torch builds itself (every fresh
         # factory but the ``*_strided`` ones), with their layout at allocation
         # (``allocation_is_non_overlapping``).
@@ -1267,6 +1276,13 @@ class CompileEnvironment:
         # signature. Derived host results must not inherit a representative
         # layout, even when input shapes and strides are otherwise static.
         self._runtime_layout_storages: set[torch.UntypedStorage] = set()
+        # Possible bases for computed subscripts, runtime-selected shapes
+        # and conditional copies of a selected tensor.
+        # Only for tracking effects. A runtime copy can have independent
+        # storage, so these edges must never establish layout or alias facts.
+        self.host_subscript_bases: dict[
+            torch.UntypedStorage, set[torch.UntypedStorage]
+        ] = {}
         self._runtime_layout_stride_symbols: dict[
             torch.UntypedStorage, set[sympy.Symbol]
         ] = {}
@@ -1400,6 +1416,11 @@ class CompileEnvironment:
             sympy.Expr, tuple[str, tuple[int | sympy.Expr, ...]]
         ] = {}
         self.block_sizes: list[BlockSizeInfo] = []
+        # Keep the reach of each use. A guarded and an unguarded access can
+        # select the same width in tensors of the same size.
+        self.block_size_indices: dict[
+            tuple[int, sympy.Expr, tuple[sympy.Expr, ...]], None
+        ] = {}
         # The reduction dims a subscript's static extent allocated
         # (``new_index_result``) and, for each one a reduction was lowered
         # over, the number of block sizes when the first such reduction was
@@ -2722,6 +2743,17 @@ class CompileEnvironment:
             self.host_changed_tensor_storage = True
             self._invalidate_tensor_storage_provenance(changed)
 
+    def tensor_may_have_host_write(self, tensor: torch.Tensor) -> bool:
+        # A host selection can return the tensor itself, so even a write
+        # that left the sample unchanged may change its rank on reuse.
+        return tensor in self.host_written_tensors or any(
+            any(
+                owner is tensor
+                for owner in self._joined_tensor_metadata_owners.get(receiver, ())
+            )
+            for receiver in self.host_written_tensors
+        )
+
     def tensor_layout_alternatives(
         self, tensor: torch.Tensor
     ) -> tuple[torch.Tensor, ...] | None:
@@ -2750,7 +2782,8 @@ class CompileEnvironment:
         host code points no tensor at another storage
         (``host_changed_tensor_storage``): its own and, where a host
         selection merged tensors into it, the storage of each of them,
-        through nested selections.
+        through nested selections. Include possible bases of computed
+        subscripts and reshapes even if the example took a copy.
 
         A view of a selection shares them, and they stay recorded behind a
         call of the host code at which ``tensor_storage_provenance`` discards
@@ -2763,6 +2796,8 @@ class CompileEnvironment:
             if storage in found:
                 continue
             found[storage] = None
+            if storage not in self._fresh_allocation_storages:
+                pending.extend(self.host_subscript_bases.get(storage, ()))
             pending.extend(
                 original
                 for _owner, original in self._joined_tensor_storage_owners.get(
@@ -3245,7 +3280,11 @@ class CompileEnvironment:
             for value in pytree.tree_leaves(inputs)
             if isinstance(value, torch.Tensor)
         }
-        if input_storages & self._runtime_layout_storages:
+        if runtime_inputs := input_storages & self._runtime_layout_storages:
+            # A host branch can select the receiver itself. For instance
+            # flattening one branch makes a copy and the other is contiguous.
+            bases = runtime_inputs & self.host_subscript_bases.keys()
+            bases.update(runtime_inputs & self._joined_tensor_storage_owners.keys())
             for value in pytree.tree_leaves(result):
                 if (
                     isinstance(value, torch.Tensor)
@@ -3254,6 +3293,92 @@ class CompileEnvironment:
                     # Views already share their source's marker. The host-call
                     # snapshot separately handles mutations of existing inputs.
                     self.mark_runtime_tensor_layout(value)
+                    # reshape/contiguous may copy in the trace but return a
+                    # view at launch. A proven fresh allocation stops the
+                    # walk in tensor_storage_alternatives.
+                    if bases:
+                        self.host_subscript_bases.setdefault(
+                            value.untyped_storage(), set()
+                        ).update(bases)
+
+    def host_layout_field(
+        self,
+        sample: int | torch.SymInt | None,
+        *,
+        key: tuple[object, ...] | None = None,
+        size: bool = False,
+    ) -> torch.SymInt:
+        """A fresh host result that can size a tensor independently of the key."""
+        if sample is None:
+            field = self.create_unbacked_symint()
+        else:
+            hint = self.size_hint(sample)
+            if size:
+                hint = max(1, hint)
+            field = (
+                self.create_unbacked_symint(hint)
+                if key is None
+                else self.cached_create_unbacked_symint(key, hint)
+            )
+        self.host_layout_samples[_symint_sympy_symbol(field)] = (
+            _to_sympy(sample) if sample is not None else None
+        )
+        return field
+
+    def host_subscript_tensor(
+        self,
+        node: ast.expr,
+        example: torch.Tensor,
+        *,
+        base: torch.Tensor,
+        selected_owners: list[torch.Tensor] | None = None,
+        repeated: bool = False,
+    ) -> torch.Tensor:
+        """Observe host geometry and keep possible owners for write tracking."""
+        # A comprehension can visit the same AST with different keys.
+        # Sizes, strides and offsets of separate elements are independent.
+        site = object() if repeated else node
+        sizes = tuple(
+            self.host_layout_field(
+                size, key=("host_subscript_size", site, i), size=True
+            )
+            for i, size in enumerate(example.shape)
+        )
+        strides = tuple(
+            self.host_layout_field(stride, key=("host_subscript_stride", site, i))
+            for i, stride in enumerate(example.stride())
+        )
+        offset = self.host_layout_field(
+            example.storage_offset(), key=("host_subscript_offset", site)
+        )
+        # Size the fake storage for the entire view. Metadata operations
+        # such as unsqueeze_ check that even its last element fits.
+        extent = (
+            offset
+            + 1
+            + sum(
+                (size - 1) * stride for size, stride in zip(sizes, strides, strict=True)
+            )
+        )
+        storage = torch.empty(extent, dtype=example.dtype, device=example.device)
+        result = storage.as_strided(sizes, strides, offset)
+        self.mark_runtime_tensor_layout(result)
+        self._runtime_layout_stride_symbols[result.untyped_storage()] = {
+            symbol for stride in strides for symbol in _symint_free_symbols(stride)
+        }
+        # Neither aliasing nor alignment follows from the example's storage.
+        self._invalidated_storage_provenance.add(result.untyped_storage())
+        owners = {base.untyped_storage()}
+        if selected_owners is None:
+            self.host_layout_bases[result.untyped_storage()] = (
+                self.host_layout_bases.get(base.untyped_storage(), base)
+            )
+        else:
+            # A selected call can allocate for the sample but return a view
+            # at launch. Its sample cannot prove disjointness from an input.
+            owners.update(t.untyped_storage() for t in selected_owners)
+        self.host_subscript_bases[result.untyped_storage()] = owners
+        return result
 
     def runtime_layout_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
         """Use actual host strides while preserving the fake storage alias."""

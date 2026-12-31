@@ -5290,7 +5290,14 @@ class WalkDeviceAST(NodeVisitor):
         if (tile := tile_spanned_by_slice(lower, upper)) is not None:
             # ``tile.begin:tile.end`` indexes what the tile does; as a range
             # its length would be a device value, which no range can take.
-            return tile
+            # Keep it a tile until memory indexing has distinguished it
+            # from a written scalar tile.block_size.
+            block_id = CompileEnvironment.current().get_block_id(tile)
+            assert block_id is not None
+            return cast(
+                "Tile",
+                TileIndexType(DeviceOrigin(current_location()), block_id).proxy(),
+            )
 
         if not (_is_static_slice_bound(lower) and _is_static_slice_bound(upper)):
             # The positions are coordinates, of a tile's index type
@@ -5501,6 +5508,20 @@ class WalkDeviceAST(NodeVisitor):
         if isinstance(type_info, SequenceType):
             index_value = self.visit(node.slice)
             if isinstance(index_value, int):
+                if (
+                    type_info.record_choices
+                    and isinstance(value, ast.Name)
+                    and value.id not in self.scope
+                    and type_info.origin.is_host()
+                ):
+                    # A variable-length host record has no single proxy.
+                    # Lift its actual field, just like its length.
+                    origin = GetItemOrigin(NameOrigin(value.id), index_value)
+                    field = type_info.propagate_getitem(
+                        LiteralType(origin, index_value), origin
+                    )
+                    field.populate_symbol_origins(origin)
+                    return field.proxy()
                 sequence = self.visit(value)
                 # The item first: an index that the sequence does not hold
                 # gets the sequence's own error, not the one for an item

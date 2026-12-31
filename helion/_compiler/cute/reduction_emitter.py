@@ -105,11 +105,13 @@ from .iota_utils import cute_padded_range_length
 from .lane_cluster_split import cluster_split_races
 from .lane_cluster_split import loop_cluster_n
 from .lane_loops.markers import HELION_REDUCTION_VLOOP_ATTR
+from .lane_loops.markers import HELION_SNAPSHOT_LANES_ATTR
 from .lane_loops.markers import HELION_VECTOR_REDUCTION_OWNER_ATTR
 from .lane_loops.markers import _create_lane_loop
 from .lane_loops.markers import _grouped_two_stage_reduce_stmts
 from .lane_loops.markers import _grouped_warp_reduce_expr
 from .lane_loops.markers import _lane_reduce_marker_expr
+from .lane_loops.owner_guards import _has_impure_inline_asm
 from .math_templates import argreduce_candidate_expr
 from .matmul_fallback import _widen_lane_layout_for_barrier_phases
 from .packet_scans import PacketScanRow
@@ -146,6 +148,8 @@ from .unpadded_rows import resident_row_layout
 from .unpadded_rows import unpadded_row_layout
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ...runtime.config import Config
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
@@ -162,12 +166,30 @@ class CutePersistentReductionStrategy(PersistentReductionStrategy):
     (``CutePersistentReductionEmitter.emit_synthetic_lane_preamble``); every
     other reduction uses the generic per-thread form."""
 
+    def __init__(self, fn: DeviceFunction, block_index: int) -> None:
+        super().__init__(fn, block_index)
+        emitter = self.emitter
+        assert isinstance(emitter, CutePersistentReductionEmitter)
+        if emitter.runtime_extent and self._synthetic_cute_lane_var is None:
+            # Even a row that fits in one warp at bind may need several
+            # elements per thread at launch.
+            self._synthetic_cute_lane_var = fn.new_var(
+                f"synthetic_lane_{block_index}", dce=False
+            )
+            fn.cute_state.lanes.full_slice_lanes[self._synthetic_cute_lane_var] = (
+                block_index
+            )
+
     def _codegen_index(
         self, state: CodegenState, block_size_var: str, numel: sympy.Expr
     ) -> None:
         current_grid = state.codegen.current_grid_state
         emitter = self.emitter
         assert isinstance(emitter, CutePersistentReductionEmitter), type(emitter)
+        if emitter.runtime_extent and current_grid is None:
+            raise exc.BackendUnsupported(
+                "cute", "a computed reduction outside the grid lane nest"
+            )
         guard = thread_budget.row_thread_guard(state.codegen, self)
         if guard is not None:
             emitter.ensure_row_mask()
@@ -1142,7 +1164,7 @@ def _reads_padded_range_load(
 def select_past_padded_ranges(
     state: CodegenState,
     input_name: str,
-    ranges: list[tuple[str, int]],
+    ranges: Sequence[tuple[str, int | str]],
     fill: float | bool,
     acc_dtype: torch.dtype,
 ) -> str:
@@ -1187,6 +1209,9 @@ class CutePersistentReductionEmitter(
     # elements of the reduction then, as on Triton, and the identity would
     # replace them.
     padded_range_filled: bool = False
+    computed_extent: bool = False
+    computed_bucket_keyed: bool = False
+    runtime_extent: bool = False
 
     def claims_thread_axis(self) -> bool:
         if self.strategy._cute_axis_partner is not None:
@@ -1211,11 +1236,15 @@ class CutePersistentReductionEmitter(
 
     def plan_hint_bucket(self, extent: object, size_hint: int) -> int | None:
         if isinstance(extent, sympy.Expr) and extent.free_symbols:
+            env = CompileEnvironment.current()
+            if not extent.free_symbols.isdisjoint(env.host_layout_samples):
+                # The host computes this tensor after binding. No input
+                # size key can tell which bucket its reduction will need.
+                self.computed_extent = True
+                return next_power_of_2(size_hint)
             # The same layout follows a dynamic tensor size only within the
             # hint's power-of-2 bucket; the bound kernel keys that bucket.
-            cute_env_state(
-                CompileEnvironment.current()
-            ).hint_sized_reduction_extents.add(extent)
+            cute_env_state(env).hint_sized_reduction_extents.add(extent)
             return next_power_of_2(size_hint)
         return None
 
@@ -1250,15 +1279,60 @@ class CutePersistentReductionEmitter(
             numel,
         )
 
+    def _key_computed_sample(self) -> None:
+        # Rebind if an input bucket that sized a fixed or bounded layout
+        # changes (e.g. the columns of x[perm]). The actual width can still
+        # differ from the sample, so the capacity guard must stay.
+        env = CompileEnvironment.current()
+        extent = env.block_sizes[self.strategy.block_index].numel
+        assert isinstance(extent, sympy.Expr)
+        # A subscript of a computed tensor can sample an earlier field,
+        # and slicing can make the width an expression in that field.
+        # Unwind in reverse creation order, just for this binding hint.
+        # As in the descriptor pass, key only expressions in input sizes.
+        # Don't ask the autotuner to rebind a width that has no key.
+        for symbol, sample in reversed(env.host_layout_samples.items()):
+            if sample is not None and symbol in extent.free_symbols:
+                extent = extent.xreplace({symbol: sample})
+        from .runtime_hooks import _input_size_of
+
+        if extent.free_symbols and all(
+            isinstance(symbol, sympy.Symbol) and _input_size_of(env, symbol) is not None
+            for symbol in extent.free_symbols
+        ):
+            cute_env_state(env).hint_sized_reduction_extents.add(extent)
+            self.computed_bucket_keyed = True
+
     def plan_max_threads(self, max_threads: int) -> int:
         strategy = self.strategy
         max_threads = cute_live_reduction_threads(max_threads)
+        if self.computed_extent:
+            env = CompileEnvironment.current()
+            state = cute_env_state(env)
+            # Scans plan their carry and direction from the step count.
+            # Matmul has its own fold over K and static fragment layouts.
+            # Neither uses the scalar reduction's variable-length walk.
+            block = env.canonical_block_id(strategy.block_index)
+            if (
+                state.runtime_reduction_lanes is not False
+                and not _block_is_scanned(strategy.fn, strategy.block_index)
+                and not any(
+                    axis is not None and env.canonical_block_id(axis) == block
+                    for fact in env.config_spec.matmul_facts
+                    for axis in (fact.m_block_id, fact.n_block_id, fact.k_block_id)
+                )
+            ):
+                self.runtime_extent = True
+                state.runtime_reduction_lanes = True
+            else:
+                self._key_computed_sample()
         # Indexed reductions (argmin/argmax) on CuTe only have a
         # warp-level reduction primitive that takes
-        # ``threads_in_group <= 32``. Cap the persistent thread
-        # count to the warp size so the emitted
-        # ``cute.arch.warp_reduction`` is correct.
-        if _block_has_indexed_reduction(strategy.fn, strategy.block_index):
+        # ``threads_in_group <= 32``. A variable-length lane walk also
+        # combines per-thread partials with this warp primitive.
+        if self.runtime_extent or _block_has_indexed_reduction(
+            strategy.fn, strategy.block_index
+        ):
             max_threads = min(max_threads, _CUTE_WARP_REDUCTION_THREADS)
         return max_threads
 
@@ -2093,6 +2167,14 @@ class CutePersistentReductionEmitter(
     def emit_hint_bucket_guard(
         self, state: CodegenState, block_size_var: str, expr_str: str
     ) -> None:
+        if self.runtime_extent:
+            state.codegen.host_statements.append(
+                statement_from_string(
+                    f"if {block_size_var} > {2**31 - 1}:\n"
+                    "    raise RuntimeError('CuTe computed reduction exceeds the Int32 lane range')"
+                )
+            )
+            return
         if (bucket := self.strategy._cute_hint_bucket) is not None:
             # The bound kernel keys this bucket, but a compiled
             # config called directly at another size bypasses
@@ -2106,12 +2188,77 @@ class CutePersistentReductionEmitter(
                 "Kernel itself (not the compiled config) so it "
                 "rebinds"
             )
+            if self.computed_extent:
+                message = (
+                    f"CuTe fixed layout for {expr_str} in the power-of-2 "
+                    f"bucket {bucket} cannot run this wider row"
+                )
+                if self.computed_bucket_keyed:
+                    message += f": {HINT_BUCKET_REFUSAL}"
             state.codegen.host_statements.append(
                 statement_from_string(
                     f"if {block_size_var} > {bucket}:\n"
                     f"    raise RuntimeError({message!r})"
                 )
             )
+
+    def _add_runtime_lane_loop(
+        self,
+        state: CodegenState,
+        grid: DeviceGridState,
+        lane: str,
+        width: str,
+    ) -> None:
+        """Walk one padded row, including on a call in a new bucket.
+
+        The wrapper passes the padded width as a cutlass.Constexpr. The
+        grid uses a conservative upper bound for address proofs while
+        placing its loops. Install the actual trip count before the lane
+        split, so every sweep uses it and no pass unrolls the example.
+        """
+        threads = self.strategy._thread_count
+        count = f"({width} + {threads - 1}) // {threads}"
+        grid.add_lane_loop(self.strategy.block_index, lane, (2**31 - 1) // threads)
+
+        def set_lane_count(body: list[ast.AST]) -> None:
+            for stmt in body:
+                for loop in ast.walk(stmt):
+                    if (
+                        isinstance(loop, ast.For)
+                        and isinstance(loop.target, ast.Name)
+                        and loop.target.id == lane
+                    ):
+                        loop.iter = cast(
+                            "ast.expr", expr_from_string(f"range({count})")
+                        )
+                        if _has_impure_inline_asm(loop):
+                            # The opaque producer split snapshots every lane
+                            # in registers. Keep its 256-element limit and
+                            # let a wider binding recruit more threads.
+                            # Once a whole warp participates, rebinding
+                            # in another size bucket cannot raise the cap.
+                            if threads < _CUTE_WARP_REDUCTION_THREADS:
+                                self._key_computed_sample()
+                            setattr(loop, HELION_SNAPSHOT_LANES_ATTR, count)
+                            message = "CuTe inline assembly snapshot exceeds 256 lanes per thread"
+                            if self.computed_bucket_keyed:
+                                # Even the widest layout cannot help past
+                                # 256 lanes per thread on all 32 threads.
+                                state.codegen.host_statements.append(
+                                    statement_from_string(
+                                        f"if {width} > {256 * _CUTE_WARP_REDUCTION_THREADS}:\n"
+                                        f"    raise RuntimeError({message!r})"
+                                    )
+                                )
+                                message += f": {HINT_BUCKET_REFUSAL}"
+                            state.codegen.host_statements.append(
+                                statement_from_string(
+                                    f"if {count} > 256:\n"
+                                    f"    raise RuntimeError({message!r})"
+                                )
+                            )
+
+        grid.body_finalizers.append(set_lane_count)
 
     def emit_synthetic_lane_preamble(
         self,
@@ -2244,11 +2391,16 @@ class CutePersistentReductionEmitter(
                     # An unrolled masked row unrolls its scalar lanes
                     # (``_plan_unrolled_masked_row``).
                     current_grid.constexpr_lane_vars.add(synthetic_lane_var)
-                current_grid.add_lane_loop(
-                    block_idx,
-                    synthetic_lane_var,
-                    strategy._synthetic_cute_lane_extent,
-                )
+                if self.runtime_extent:
+                    self._add_runtime_lane_loop(
+                        state, current_grid, synthetic_lane_var, block_size_var
+                    )
+                else:
+                    current_grid.add_lane_loop(
+                        block_idx,
+                        synthetic_lane_var,
+                        strategy._synthetic_cute_lane_extent,
+                    )
             index_expr = (
                 f"({strategy._index_init_expr(block_size_var, env.index_type(), block_idx)})"
                 f" + {env.index_type()}({synthetic_lane_var}) * {strategy._thread_count}"
@@ -2682,6 +2834,22 @@ class CutePersistentReductionEmitter(
             if packed is not None:
                 return packed
         default = ir.Reduction.default_accumulator(reduction_type, acc_dtype)
+        if (
+            self.computed_extent
+            and self.padded_range_filled
+            and isinstance(default, (float, int, bool))
+        ):
+            # The user's fill counts only up to the current padded length.
+            # A narrower bucket can leave entire threads outside that row.
+            width = strategy.block_size_var(strategy.block_index)
+            assert width is not None
+            input_name = select_past_padded_ranges(
+                state,
+                input_name,
+                [(strategy.index_var(strategy.block_index), width)],
+                default,
+                acc_dtype,
+            )
         if (
             strategy._synthetic_cute_lane_var is not None
             and isinstance(default, (float, int, bool))

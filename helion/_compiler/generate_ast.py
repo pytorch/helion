@@ -259,6 +259,11 @@ class GenerateAST(NodeVisitor, CodegenInterface):
 
         # Initialize our attributes
         self.host_function = func
+        self._factory_call: str | None = None
+        self._factory_device_source: str | None = None
+        self._host_locals = func.definition.function_locals.get(
+            (func.name, func.location.lineno or 0), frozenset()
+        )
         backend = CompileEnvironment.current().backend
         self.backend = backend
         # The backend's per-pass state (``Backend.new_codegen_state``); the
@@ -1464,6 +1469,21 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             return None
         return self.generic_visit(node)
 
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        # A nested function sees both its own locals and captured names.
+        assert isinstance(node, ExtendedAST)
+        previous = self._host_locals
+        self._host_locals = (
+            previous
+            | self.host_function.definition.function_locals.get(
+                (node.name, node._location.lineno or 0), frozenset()
+            )
+        )
+        try:
+            return self.generic_visit(node)
+        finally:
+            self._host_locals = previous
+
     def visit_Name(self, node: ast.Name) -> ast.AST:
         from .type_info import ConfigFragmentType
 
@@ -1493,7 +1513,11 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     if type(value) in (torch.dtype, torch.device)
                     else repr(value)
                 )
-            if origin.needs_rename():
+            # A local can inherit the origin of the global selected during
+            # tracing. Its assignment makes that selection again at launch.
+            if origin.needs_rename() and (
+                self.on_device or node.id not in self._host_locals
+            ):
                 # `x` => `_source_module.x`
                 return expr_from_string(origin.host_str())
         return node
@@ -1519,6 +1543,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             )
         elif (
             isinstance(type_info, SequenceType)
+            and not type_info.record_choices
             and type_info.element_types
             and all(isinstance(x, TileIndexType) for x in type_info.unpack())
         ):
@@ -1572,35 +1597,108 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     ast_args=[*ast_params.arguments.values()],
                 )
             )
-        if not self.on_device and self._needs_device_kwarg(node):
-            node = self._inject_device_kwarg(node)
         call = self.generic_visit(node)
         if not self.on_device and isinstance(func_node, ast.Name):
             # Keep a user's call distinct from a generated builtin call even
             # in a branch type propagation skipped.
             setattr(call, HOST_SOURCE_CALL_ATTR, True)
+        if not self.on_device and not any(kw.arg == "device" for kw in node.keywords):
+            assert isinstance(call, ast.Call)
+            self._supply_factory_device(func_node, call)
         return call
 
-    def _needs_device_kwarg(self, node: ast.Call) -> bool:
-        """Check if a host-level torch factory call is missing device=."""
+    def _factory_var(self, prefix: str) -> str:
+        # These names are read in nested Python scopes as well as the wrapper.
+        scopes = self.host_function.definition.function_locals.values()
+        name = self.device_function.new_var(prefix)
+        while any(name in scope for scope in scopes):
+            name = self.device_function.new_var(prefix)
+        return name
+
+    def _supply_factory_device(self, original: ast.expr, call: ast.Call) -> None:
+        """Default to the first tensor's device only for actual factories."""
         from .type_info import CallableType
+        from .type_info import NestedFunctionType
+        from .type_info import TensorType
 
-        func_node = node.func
-        if not isinstance(func_node, ExtendedAST):
-            return False
-        fn_type = func_node._type_info
-        if not isinstance(fn_type, CallableType):
-            return False
-        if fn_type.value not in _device_constructors():
-            return False
-        return not any(kw.arg == "device" for kw in node.keywords)
+        assert isinstance(original, ExtendedAST)
+        info = original._type_info
+        if info is None:
+            return
+        if (
+            isinstance(info, NestedFunctionType)
+            and isinstance(original, ast.Name)
+            and info.func_node.name == original.id
+        ):
+            return
+        factory = isinstance(info, CallableType) and any(
+            info.value is constructor for constructor in _device_constructors()
+        )
+        # A local or a computed callee can select a different callable on
+        # reuse, including a non-factory or a tensor method in either arm.
+        receiver = original
+        while isinstance(receiver, ast.Attribute):
+            if isinstance(receiver.value, ExtendedAST) and isinstance(
+                receiver.value._type_info, TensorType
+            ):
+                # A tensor method already has its receiver's device.
+                break
+            receiver = receiver.value
+        dynamic = (
+            isinstance(receiver, ast.Name)
+            and receiver.id in self._host_locals
+            or isinstance(receiver, (ast.IfExp, ast.Subscript, ast.Call))
+        )
+        if not (dynamic or factory):
+            return
+        name = self.host_function.first_tensor_param()
+        if name is None:
+            return
+        wrapped = dynamic or any(kw.arg is None for kw in call.keywords)
+        # Nested scopes can shadow even the first tensor parameter. Capture
+        # it once at wrapper entry, shared by direct and indirect factories.
+        if wrapped or any(
+            isinstance(
+                scope, (ast.FunctionDef, ast.ListComp, ast.DictComp, ast.GeneratorExp)
+            )
+            for scope in ExtendedAST.current()
+        ):
+            if self._factory_device_source is None:
+                self._factory_device_source = self._factory_var("_helion_device_source")
+                self.statements_stack[0].insert(
+                    0, statement_from_string(f"{self._factory_device_source} = {name}")
+                )
+            name = self._factory_device_source
+        if not wrapped:
+            call.keywords.append(
+                create(
+                    ast.keyword, arg="device", value=expr_from_string(f"{name}.device")
+                )
+            )
+            return
 
-    def _inject_device_kwarg(self, node: ast.Call) -> ast.Call:
-        if (name := self.host_function.first_tensor_param()) is not None:
-            device_expr = expr_from_string(f"{name}.device")
-            new_kw = create(ast.keyword, arg="device", value=device_expr)
-            node.keywords = [*node.keywords, new_kw]
-        return node
+        # Evaluate each expression once. Expanded keyword arguments may
+        # already supply a device. Positional-only parameters leave all
+        # user keyword names available to the original callable.
+        if self._factory_call is None:
+            self._factory_call = self._factory_var("_helion_factory_call")
+            self.ensure_module_statements("import torch.utils._device")
+            self.statements_stack[0].insert(
+                0,
+                statement_from_string(
+                    f"""def {self._factory_call}(fn, /, *args, **kwargs):
+    if "device" not in kwargs:
+        for op in torch.utils._device._device_constructors():
+            if fn is op:
+                kwargs["device"] = {name}.device
+                break
+    return fn(*args, **kwargs)
+"""
+                ),
+            )
+        call.args = [call.func, *call.args]
+        call.func = ast.Name(id=self._factory_call, ctx=ast.Load())
+        setattr(call, HOST_SOURCE_CALL_ATTR, True)
 
     def host_dead_code_elimination(
         self, dead_allocations: Collection[str] = ()

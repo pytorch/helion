@@ -386,6 +386,12 @@ def execute_thread_program(
     body: list[ast.stmt] = []
     for node in _Barriers().visit(ast.parse(source)).body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            # The wrapper qualifies shadowed builtins (including errors
+            # raised by its guards) with a fresh alias. Keep that alias.
+            if isinstance(node, ast.Import) and all(
+                alias.name == "builtins" for alias in node.names
+            ):
+                body.append(node)
             continue
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []

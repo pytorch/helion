@@ -10632,14 +10632,20 @@ class _Matcher:
         # A tensor the program both loads and stores (through any name or
         # view: by storage) is not staged: its tiles and side loads would
         # be read ahead of the stores.
+        # A computed host subscript can have synthetic storage even
+        # when the launch returns a view. Check every possible owner on
+        # both sides before prefetching a read ahead of a snapshot.
         stored = {
-            _storage(store.access) for store in (*program.stores, *program.vec_stores)
+            storage
+            for store in (*program.stores, *program.vec_stores)
+            for storage in self.env.tensor_storage_alternatives(store.access.fake)
         }
         if any(
-            not _is_call(access.node, memory_ops.store) and _storage(access) in stored
+            not _is_call(access.node, memory_ops.store)
+            and not stored.isdisjoint(self.env.tensor_storage_alternatives(access.fake))
             for access in program.accesses
         ) or any(
-            StorageWeakRef(fake.untyped_storage()) in stored
+            not stored.isdisjoint(self.env.tensor_storage_alternatives(fake))
             for fake, _name in program.side_tensors
         ):
             raise _NotMine

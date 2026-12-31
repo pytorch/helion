@@ -3696,6 +3696,21 @@ class ConfigSpec:
                     block_threshold, max_chunk = spec._limits(self)
                     if block_threshold is None:
                         continue
+                    # A computed wrapper tensor can grow independently of
+                    # every input bucket. Prefer a loop following its live
+                    # width, up to the backend's thread budget. As for a
+                    # wide row, respect a persistent override until a render
+                    # refuses it and retries with persistence disabled.
+                    if (
+                        new_loops[i] is None
+                        and spec.runtime_extent
+                        and not (_override_persistence and spec.override_persistent)
+                    ):
+                        new_loops[i] = min(
+                            block_threshold, next_power_of_2(max(8, spec.size_hint))
+                        )
+                        changed = True
+                        continue
                     if (
                         new_loops[i] is None
                         and spec.size_hint > block_threshold
@@ -6050,6 +6065,9 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
     # Unlike ``persistent_reason``, it leaves the slot rollable to the search
     # space, the seeds and the knobs.
     override_persistent: bool = False
+    # A host-derived extent that is not recoverable from the cache
+    # key can outgrow a layout sized from a single example.
+    runtime_extent: bool = False
 
     def __init__(
         self,
