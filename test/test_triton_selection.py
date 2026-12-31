@@ -895,7 +895,6 @@ def test_negative_byte_fill_launch_options_follow_triton_jit(
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@skipIfRefEager("reference folds do not include the masked rows yet")
 def test_negative_byte_fills_on_gpu():
     x = torch.ones((6, 16), device=DEVICE, dtype=torch.uint8)
     for fill in (-255, -1):

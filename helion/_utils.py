@@ -95,7 +95,7 @@ def convert_size_arg(size: object) -> object:
     """Convert a size argument that may contain RefTile objects.
 
     Handles:
-    - Single RefTile -> int (block_size)
+    - Single RefTile -> int (number of live lanes)
     - List/tuple containing RefTiles -> list with converted sizes
     - Other values -> unchanged
     """
@@ -105,7 +105,7 @@ def convert_size_arg(size: object) -> object:
     if isinstance(size, (list, tuple)):
         return [convert_size_arg(item) for item in size]
     if isinstance(size, RefTile):
-        return size._block_size
+        return size._live_size
     return size
 
 

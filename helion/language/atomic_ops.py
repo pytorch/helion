@@ -135,18 +135,25 @@ def _ref_atomic_binop(
         target,
         index,
         op,
-        _ref_operand(target, value),
+        _ref_operand(target, index, value),
         associative=True,
         extra_mask=extra_mask,
     )
 
 
-def _ref_operand(target: torch.Tensor, value: object) -> torch.Tensor:
+def _ref_operand(
+    target: torch.Tensor, index: list[object], value: object
+) -> torch.Tensor:
     """``value`` as a tensor in ``target``'s dtype, as Triton's and the CuTe
     backend's atomics convert it before they combine it with the element: an
     int64 value of 2**32 + 1 is 1 to an int32 target."""
+    from ..runtime.ref_mode import live_operand
+
     if isinstance(value, torch.Tensor):
-        return value.to(device=target.device, dtype=target.dtype)
+        # Trim before the cast loses the source tensor's tile axes.
+        return live_operand(value, target, index).to(
+            device=target.device, dtype=target.dtype
+        )
     if (
         isinstance(value, int)
         and not isinstance(value, bool)
@@ -199,17 +206,26 @@ def _ref_update(
     setitem, unless the strides of ``target[index]`` may overlap
     (``_ref_may_share``).
     """
+    from ..runtime.ref_mode import live_indices
+    from ..runtime.ref_mode import live_operand
+    from ..runtime.ref_mode import record_tile_load
+    from ..runtime.ref_mode import separate_index_tensors
     from .ref_tile import RefTile
 
+    original_index = index
+    index = live_indices(index)
+    if extra_mask is not None:
+        extra_mask = live_operand(extra_mask, target, index, mask=True)
+    independent = separate_index_tensors(target, index)
+    if independent is not None:
+        index = independent
     # A tile's block size where the entry is a tile, else None.
     tiles = [idx._block_size if isinstance(idx, RefTile) else None for idx in index]
     for idx in index:
         # Ahead of the number a 0-d index tensor becomes: a float one is no
-        # index, as one of more dims is none (``_ref_lane_coords``).  A tile
-        # is a tensor too, and is its slice.
+        # index, as one of more dims is none (``_ref_lane_coords``).
         if (
             isinstance(idx, torch.Tensor)
-            and not isinstance(idx, RefTile)
             and idx.ndim == 0
             and (idx.dtype.is_floating_point or idx.dtype.is_complex)
         ):
@@ -249,7 +265,7 @@ def _ref_update(
                 updated = torch.where(keep, updated, view)
             # pyrefly: ignore [bad-index, unsupported-operation]
             target[idx_tuple] = updated
-            return prev
+            return record_tile_load(prev, original_index, target)
     # A lane the mask leaves out names no element: its index may be out of
     # range even under ``eager_indices``, whose rules hold for the kept lanes.
     coords, keep, tile_dims = _ref_lane_coords(
@@ -258,6 +274,7 @@ def _ref_update(
         drop_out_of_range=not eager_indices or extra_mask is not None,
         wrap_negative=eager_indices,
         tiles=tiles,
+        separate=independent is not None,
     )
     offsets = torch.full_like(coords[0], target.storage_offset())
     for coord, stride in zip(coords, target.stride(), strict=True):
@@ -270,7 +287,8 @@ def _ref_update(
         if eager_indices and keep is not None and bool((masked & ~keep).any()):
             raise IndexError("index out of range in a lane extra_mask keeps")
         keep = masked if keep is None else keep & masked
-    return _ref_in_turn(target, offsets, keep, update, operands, associative)
+    prev = _ref_in_turn(target, offsets, keep, update, operands, associative)
+    return record_tile_load(prev, original_index, target)
 
 
 def _ref_may_share(view: torch.Tensor) -> bool:
@@ -465,10 +483,11 @@ def _ref_lane_coords(
     drop_out_of_range: bool = False,
     wrap_negative: bool = False,
     tiles: list[int | None],
+    separate: bool,
 ) -> tuple[list[torch.Tensor], torch.Tensor | None, dict[int, int]]:
     """Each lane's coordinate along every dim of ``target``, laid out like
     the compiled result of ``target[index]``: several 1-D index tensors
-    form a cartesian product, one dim each in place, while other index
+    and separated index tensors form a Cartesian product. Other index
     tensors broadcast together into dims at the first one's place; a
     ``None`` puts a dim of size 1 there, and the dims that ``index`` leaves
     out at the end are taken whole.  Negative indices wrap and out-of-range
@@ -483,7 +502,7 @@ def _ref_lane_coords(
     it (None for an entry that is no tile).  A float number in the index
     raises, as a float index tensor does and as compiled code refuses it."""
     tensors = [idx for idx in index if isinstance(idx, torch.Tensor)]
-    cartesian = CompileEnvironment.tensor_indexers_are_cartesian(tensors)
+    cartesian = separate or CompileEnvironment.tensor_indexers_are_cartesian(tensors)
     group = () if cartesian else torch.broadcast_shapes(*(t.shape for t in tensors))
     indexed = sum(idx is not None for idx in index)
     if indexed > target.ndim:
@@ -532,7 +551,7 @@ def _ref_lane_coords(
         start = rank
         if isinstance(idx, torch.Tensor):
             if cartesian:
-                rank += 1
+                rank += idx.ndim
             else:
                 if group_start is None:
                     group_start = rank
@@ -658,7 +677,7 @@ def _(
         target,
         index,
         _ref_add,
-        _ref_operand(target, value),
+        _ref_operand(target, index, value),
         # A floating add rounds after each lane, which no other grouping
         # keeps: 2**24 + 1 + 1 rounds back to 2**24 at each lane, where
         # 2**24 + (1 + 1) is 2**24 + 2.
@@ -1154,8 +1173,8 @@ def _(
         target,
         index,
         _ref_swap,
-        _ref_operand(target, expected),
-        _ref_operand(target, value),
+        _ref_operand(target, index, expected),
+        _ref_operand(target, index, value),
     )
 
 

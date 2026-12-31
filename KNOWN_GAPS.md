@@ -539,23 +539,27 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: Reference mode (`HELION_INTERPRET=1`) `RefTile.index`, with
   `index_dtype` an integer dtype other than int32 or int64.
-- What is wrong: Triton gives a tile's index the kernel's index dtype.
-  Reference mode gives int32 whenever the coordinates fit int32, so
-  arithmetic that leaves the index dtype's range differs. With
+- What is wrong: Triton can narrow the result of arithmetic on a tile's
+  index to the kernel's index dtype. Reference mode computes with int32
+  whenever the coordinates fit int32. With
   `index_dtype=torch.int16` and int64 `x` of 64 elements,
   `out[tile] = x[tile] + tile.index * 256 * 256` returns `x` under
   Triton on a B200, and `x + 65536 * arange(64)` in reference mode.
   Measured also at int8, uint8 and uint32. Arithmetic inside the dtype,
   gathers and stores are right. CuTe's generated code uses Int32 at
   int16, int8, uint8 and uint16, but was not run on a device.
-  Widening the offsets leaves two ambiguous layouts unchanged. See
-  `reference-mode-index-tensors-apart-broadcast-together` and
-  `zero-dim-index-counts-among-index-tensors` for separated groups
-  and scalar indices beside multiple vectors.
+  Widening offsets at memory accesses keeps the ambiguity of a scalar
+  beside adjacent vectors (`zero-dim-index-counts-among-index-tensors`).
 - Since: on `main` when the entry was added.
-- Why deferred: Changing the dtype of `RefTile.index` also changes
-  products with tensors, which Triton computes in int32. Matching needs
-  operation-specific promotion and separate wide-coordinate coverage.
+- Why deferred: The coordinate itself can be wider than the result.
+  In Triton's CPU interpreter, for an eight-element int16 input `x`
+  filled with 31000, `tile.index * 100 * 100` at lane 7 with int16
+  indices returns 4464, while `tile.index * x[tile]` returns 217000.
+  The emitted int32 coordinate is narrowed after each scalar product
+  but stays wide in the tensor product. With int8 indices that tensor
+  product instead returns 20392, as the coordinate is first cast to
+  int16. Matching needs operation-specific promotion and separate
+  wide-coordinate coverage.
 - Pinned by: `test_int16_tile_index_in_reference_mode` in
   `test/test_int64_indexing.py` covers arithmetic inside int16.
   `test_narrow_arange_index`, `test_narrow_integer_indices_are_offsets`
@@ -563,8 +567,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_ref_eager.py` cover the corrected memory accesses.
   The same module covers masked scalar and vector pairs, Parameter
   indices and adjacent broadcast groups. Its
-  `test_narrow_indices_do_not_enable_ambiguous_stores` checks that
-  widening does not admit the two ambiguous layouts above.
+  `test_narrow_indices_broadcast_only_when_adjacent` checks the scalar
+  beside two vectors and the product of two separated columns.
 
 ## tile-index-and-range-pair-by-block
 
@@ -675,12 +679,24 @@ inputs with two seeds, six element layouts and three loop layouts.
   compile under Triton 3.7.1 only with the masks of the padding lanes,
   which upstream main does not have; so do other atomic adds of this
   layout, such as the one through `[x, tile, z]` in a block of 8.
+
+  Reference mode follows the eager pairs for broadcast-compatible
+  multi-axis indices under Triton. For example, with the 4 x 6 `x`
+  above, `out[x, 1, x] = 1.0` sets six diagonal elements in Triton's
+  CPU interpreter and in Triton reference mode. CuTe reference mode
+  gives the indices independent axes and sets all 36 elements. A row
+  or column with an inserted singleton axis still takes one independent
+  axis on either backend. The reference layout does not reproduce the
+  block-dependent behavior of Triton's generated code described above.
 - Since: on `main` when the entry was added.
 - Why deferred: Placing each dim needs the positions computed for
   broadcast index tensors, in typing and in code. It changes kernels
   that compile today, and some forms such as `out[x, tile, a2]` already
   match PyTorch at every block size.
 - Pinned by: `test/test_index_tensor_broadcast.py::test_an_index_of_two_dims_apart_from_one_with_a_dim_compiles_as_it_did` holds PyTorch's result where one block holds the tile; what smaller blocks give is not held. `test/test_index_tensor_broadcast.py::test_an_index_of_two_dims_apart_from_a_zero_dim_index_renders` holds that the code of such a subscript with a 0-d index tensor renders, and `test/test_index_tensor_broadcast.py::test_an_index_of_two_dims_beside_a_range_and_a_zero_dim_index_matches_eager` the store and the atomic add through `[x, 1, a2, z]` to PyTorch's result.
+  `test_separated_matrix_indices_follow_backend_layout` and
+  `test_separated_matrix_indices_masked_access` in `test/test_ref_eager.py`
+  cover the reference layouts.
 
 ## zero-dim-index-counts-among-index-tensors
 
@@ -752,153 +768,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_index_tensor_broadcast.py::test_an_operand_of_another_lane_source_keeps_the_subscript_refused`
   (blocks of 4 over six elements; a block that holds them:
   `test/test_index_tensor_broadcast.py::test_a_tile_that_one_block_holds_is_no_lane_source_of_its_own`).
-
-## reference-mode-index-tensors-apart-broadcast-together
-
-- Area: reference mode (`_handle_getitem`, `_handle_setitem`,
-  `_ref_lane_coords`), loads, stores and atomics through two index
-  tensors, not both one-dimensional, with a tile, slice, integer, `...`
-  or `None` between them.
-- What is wrong: CuTe's generated code gives each of the two index
-  tensors its dims at its own place and does not broadcast them against
-  each other; Triton's code generation does not compile such an index
-  (below). Reference mode indexes with PyTorch, which broadcasts them
-  together and, with a tile or a slice between, puts their dims first.
-  Where the sizes do not fit, that raises. Where they fit, it loads or
-  stores other elements with no error: two index tensors of the same
-  length, in a load and in a store or an atomic of a number. With `x`
-  int32 of 2 x 3 x 2 holding 1 to 12, `r = tile_r.index[:, None]` and
-  `c = tile_c.index[:, None]`, inside
-  `for tile_r, tile_c in hl.tile([x.size(0), x.size(2)]):`
-
-  ```python
-  out[tile_r, :, tile_c] = x[r, :, c]
-  out[r, :, c] = 5
-  hl.atomic_add(out, [r, slice(None), c], 5)
-  ```
-
-  the load gives `[[1, 3], [1, 3], [1, 3]]` for `out[0]`, where `x[0]` is
-  `[[1, 2], [3, 4], [5, 6]]`, and the store and the atomic write
-  `out[0, :, 0]` and `out[1, :, 1]` only. A tile in place of the slice
-  gives the same in the three statements, and an `...` in the two
-  subscripts. With an integer, `x[r, 1, c]` returns `x[0, 1, 0]` and
-  `x[1, 1, 1]`, each twice, and `out[r, 1, c] = 5` and
-  `hl.atomic_add(out, [r, 1, c], 5)` write those two elements. `hl.load`
-  and `hl.store` raise for these forms (`torch.meshgrid: Expected 0D or
-  1D tensor`).
-
-  The compiled side was measured on the CPU, with the commit that adds
-  this entry. CuTe's code, run thread by thread on a model of its launch
-  (`execute_pointwise_thread_program`,
-  `helion/_testing/cute_thread_simulator.py`), loads `x` and writes all
-  twelve elements, in the store and in the atomic, with the slice and
-  with the tile, and in the two subscripts with the `...`; with the
-  integer it loads and writes the four elements of `[:, 1, :]`. It
-  stores each element once. Triton's code generation stops at an
-  assertion for every one of these statements, `hl.load` and `hl.store`
-  among them, raised as `InductorLoweringError`: for the three above
-  `Invalid index 3 for shape [u0, u2, u1]`
-  (`TileStrategyDispatch.expand_str`, `helion/_compiler/tile_dispatch.py`),
-  and with the integer an assertion that has no message
-  (`SubscriptIndexing.compute_per_dim_indexing`,
-  `helion/_compiler/indexing_strategy.py`). It stops there on `main` as
-  well, so no Triton kernel has a result for them.
-
-  With a `None` between the two index tensors, a subscript whose index
-  names every dim of the tensor raises: the `None` puts the last index
-  tensor at a position past the last dim
-  (`refuse_none_between_index_tensors`). So does a subscript with an
-  `...` that stands for no dim there, `x[r, ..., c]` for `x` of two dims
-  (`refuse_index_tensor_past_last_dim`), but for a number stored through
-  a column and a row, which every layout stores alike. An atomic takes
-  the index with the `None`:
-  `hl.atomic_add(out, [r, None, c], 5)` in `out` of 2 x 2 writes
-  `out[0, 0]` and `out[1, 1]`, where CuTe's code writes all four
-  elements. A subscript whose index leaves a dim of the tensor behind it
-  does not raise and takes PyTorch's layout too. With `x` int32 of
-  2 x 2 x 2 holding 1 to 8, `r` and `c` as above and the tiles over the
-  first two dims,
-
-  ```python
-  out[tile_r, :, tile_c, :] = x[r, None, c]
-  out[r, None, c] = 5
-  ```
-
-  the load gives `[[1, 2], [1, 2]]` for `out[0, 0]` and `[[7, 8], [7, 8]]`
-  for `out[1, 0]`, where CuTe's code gives `x[0]` and `x[1]`, and the
-  store writes `out[0, 0]` and `out[1, 1]` only, where CuTe's code
-  writes all eight elements. With `c = tile_c.index[None, :]`, a column
-  and a row, the load gives `[[1, 2], [1, 2]]` and `[[5, 6], [5, 6]]`, and
-  the store is right. Triton's code generation stops at the same
-  assertion for the four (`Invalid index 5 for shape [u0, 1, u1, u2]`).
-
-  A load has another wrong result than on `main` through
-  `[r, None, row, c]` with a one-dimensional `r`, a zero-dimensional
-  `row`, a `c` of one element and a dim behind the index. With `b` int32
-  of 2 x 2 x 1 x 2 holding 1 to 8 and `row` 1,
-  `a[tile_r, :, tile_c, :] = b[tile_r.index, None, row,
-  tile_c.index[:, None]]` gives `3 4 3 4`, where CuTe's code gives
-  `3 4 7 8`. `main` gives `1 2 1 2`: it clamps `row` to the dim at its
-  position in the index, which has one element, and here `row` is
-  clamped to its own dim. No element that was right is wrong.
-
-  The atomics lay their index out themselves (`_ref_lane_coords`): index
-  tensors that are not all one-dimensional broadcast together into dims
-  at the first one's place, whatever stands between them, which is the
-  atomic's result above.
-
-  One kind of subscript store takes PyTorch's layout through the code it
-  had on `main`, which is kept because it is right for some inputs. A
-  tensor stored through a
-  tile between an index tensor of two dims and a zero-dimensional one,
-  which the direct assignment refuses for its shape, is broadcast
-  against PyTorch's layout of the indexed elements and cut by the tile
-  (`_masked_by_bounds`): right for a value that is constant along the
-  index tensor's dim, and wrong for one that varies. With `x` int64 of
-  2 x 3 holding 1 to 6, `out` of 2 x 3 x 4 and `row` 1,
-  `out[tile_r.index[:, None], tile_m, row] = x[tile_r, tile_m] + 0`
-  stores `1 2 3` in both rows of `out[:, :, 1]`, where CuTe's code
-  stores `1 2 3` and `4 5 6`: 3 of 24 elements, as on `main`. The direct
-  assignment alone raises for that store, and for the store of a
-  constant value, which is right, with it; the exception is a gain that
-  is given up to have the constant back.
-
-  A gathered index tensor brings elements that a tile's own index does
-  not have: one out of range, and one past the size of the dim at the
-  index tensor's position in the index, to which `main` clamped it. A
-  number stored through two index tensors with dims in such an index,
-  with an element out of range, is stored at the clamped indices, each
-  index tensor clamped to the dim at its position in the index, as on
-  `main` (`_handle_setitem`), where that store ran on `main`: no index
-  tensor stands at a position past the last dim, and every clamped
-  index is inside the dim it indexes. Any other store of a number
-  drops the pair out of range. The pair, clamped, may name an element
-  that the layout with each index tensor's dims at its own place writes,
-  or one that no layout writes. With `r` a column of a tile's index and
-  `c` a column gathered from the columns 0 and -1,
-  `out[:, r, None, c] = 7` in `out` of 2 x 2 x 3 x 2 writes column 0 of
-  both rows, which is that layout without the element out of range; if
-  the pair is dropped, the second row stays unwritten. With `c` a row
-  gathered from the columns 0 and 5, `out[r, None, c] = 7` in `out` of
-  2 x 3 x 2 writes columns 0 and 1 of both rows, where that layout
-  writes column 0; if the pair is dropped, column 0 alone is written.
-  With the two columns 0 and 5 in the first store, column 0 of the first
-  row and column 1 of the second are written, and the second row's
-  column 0 stays unwritten with the pair dropped as well. `main`'s store
-  is kept, so that no store that is right on `main` is wrong; dropping
-  the pair, as a store through an index of integers, slices, tiles and
-  index tensors does, is the other choice.
-- Since: on `main` when this entry was added.
-- Why deferred: reference mode would have to lay the index out itself,
-  which needs marks that tell a `[:, None]` dim from a one-element tile
-  dim. Refusing the forms takes away product-shaped kernels that are
-  right today.
-- Pinned by: the two results that `main`'s code brings back, in
-  `test/test_ref_eager.py::TestRefEagerMisc::test_store_through_a_tile_beside_a_column_as_before`
-  (the varying value stored by its first row) and
-  `test/test_ref_eager.py::TestRefEagerMisc::test_store_of_a_number_through_none_keeps_the_clamped_store`
-  (a number at the clamped indices: a store that is right through them
-  and one that is wrong). No test holds the other wrong results.
 
 ## atomic-number-operand-outside-the-targets-dtype
 
@@ -7494,95 +7363,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   So the default needs a layout for these tensors first, with timings.
 - Pinned by: none.
 
-## ref-eager-block-sized-accumulator-beside-a-clipped-tile
-
-- Area: Ref-eager mode (`HELION_INTERPRET=1`, `helion.RefMode.EAGER`),
-  every backend, combining block-sized tensors with values that hold only
-  a tile's live lanes.
-- What is wrong: in ref mode `hl.register_block_size(n)` is the whole extent
-  `n`, while a tile of `hl.tile(0, end, block_size=block)` stops at `end`.
-  `RefModeTorchFunctionMode._handle_binary_op` adds such operands over
-  their overlap only when no dimension of either is 1; otherwise PyTorch
-  broadcasts them. With a one-element row tile:
-
-  ```python
-  block_k = hl.register_block_size(cols)
-  for tile_r in hl.tile(rows, block_size=1):
-      n = lengths[tile_r]
-      acc = hl.zeros([tile_r, block_k], dtype=torch.float32)
-      for tile_k in hl.tile(0, n.amax(), block_size=block_k):
-          in_row = tile_k.index[None, :] < n[:, None]
-          acc = acc + hl.load(x, [tile_r, tile_k], extra_mask=in_row)
-      out[tile_r] = acc.sum(dim=1)
-  ```
-
-  `x` of shape `(4, 16)` and `lengths = [5, 0, 16, 9]` raise `RuntimeError:
-  The size of tensor a (16) must match the size of tensor b (5) at
-  non-singleton dimension 1`, and with `lengths = [1, 16, 0, 16]` the row of
-  length 1 broadcasts its one element across the accumulator and sums to 16
-  times its value. Compiled code computes the masked sums.
-
-  A one-dimensional loop with a single live lane now tracks direct
-  tile loads (including masked loads) through multiplication. When the
-  result has the block width, `sum`, `mean`, `prod`, `amin`, `amax` and
-  the no-dimension forms of `min` and `max` in that iteration see only
-  the first lane. For example, with
-  `x = torch.ones(5)` and `out = torch.empty_like(x)`:
-
-  ```python
-  for t in hl.tile(5, block_size=4):
-      lane = hl.arange(t.block_size)
-      out[t] = (x[t] * (lane + 1)).sum()
-  ```
-
-  The last element is now 1. It was 10 at `ab8b7aabb`. This also
-  covers multiplying by a vector gathered with integer offsets,
-  including `weights[(lane == 0).to(torch.uint8)]`.
-
-  Addition can still count the padding. In the same loop use
-  `x = torch.arange(1., 6.)`, `weights = torch.tensor([2., 5., 1., 1.])`
-  and `idx = (lane == 0).int()`. For `(x[t] + weights[idx]).sum()`,
-  reference mode gives 31 on the last tile. On B200 Triton gives
-  10 with `hl.arange(t.block_size)`, but 16 if the range is written
-  `hl.arange(4)`. Only the first range shares the tile's mask.
-  Replacing the expression with `(x[t] * weights[idx] + lane).sum()`
-  gives 61 instead of 25 with the tile-sized range. A block-wide
-  accumulator or another operation after a product can lose the
-  information about the live lanes. This includes taking a view of
-  a product. A write through a view invalidates the original's record
-  and only the result of the multiplication gets a new record.
-
-  Where the operation needs equal lengths, it raises. With the same
-  loop, `out = torch.empty(2, 5)` and `v = x[t]`, either of
-
-  ```python
-  out[:, t] = torch.stack((v, lane.float()))
-  out[:, t] = torch.cat((v[None, :], lane[None, :].float()), dim=0)
-  ```
-
-  raises for lengths 1 and 4 on the last tile, measured at `aba75086d`.
-  Using `v = hl.load(x, [t], extra_mask=t.begin + lane < 5)` now
-  raises too. The masked read used to stack or concatenate
-  four elements and let the store drop the last three. A reshape of
-  the live value to the tile can fail for the same reason
-  (`ref-eager-partial-tile-size-sums-padding`).
-- Since: reproduced on `main` at `4c10a917f`.
-- Why deferred: Reference mode sees a plain integer in range expressions,
-  so a general fix needs each axis's origin through arithmetic, masks and
-  reductions. Using the overlap for size-1 dimensions would silently drop
-  lanes when the block is narrower than the extent. The fix is a redesign
-  of ref-mode shape handling.
-- Pinned by: `test_reduce_product_of_single_live_lane_and_gather` and
-  `test_product_tail_reductions_keep_the_block_for_other_uses` in
-  `test/test_ref_eager.py` cover vector products. The jagged sum and
-  mean examples avoid the accumulator problem. They
-  index whole blocks, `tile_k.begin + hl.arange(block_k)` masked to each
-  row, so that the loaded block has the accumulator's extent in ref mode
-  too, and `test_jagged_sum` and `test_jagged_mean` run in ref-eager mode
-  on Triton, the backend of CI's ref-eager lane. Under CuTe they skip in
-  ref-eager mode because CuTe's rows-only kernels use `hl.jagged_tile`,
-  which has no ref mode yet.
-
 ## cute-fragment-captures-across-reused-tile-blocks
 
 - Area: CuTe computed fragments in nested loops that share one
@@ -9268,92 +9048,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   kernel and tensors, which the test binds under the modelled B200
   (`tcgen05_target`) and holds to one operand plan and no output
   descriptor there as well.
-
-## ref-eager-partial-tile-size-sums-padding
-
-- Area: reference mode (`HELION_INTERPRET=1`, every backend), a tile
-  used as a size in `expand`, `view`, `reshape` or a torch factory in
-  the last, partial tile, and a tile-sized value at an index tensor.
-- What is wrong: ref mode gives a tile in those size arguments its block
-  size (`convert_size_arg`, through
-  `RefModeTorchFunctionMode._handle_size_arg_method`,
-  `_handle_factory_func` and `_handle_factory_method`), also in a partial
-  tile, so a reduction over such a dim adds the padding lanes, and a
-  `-1` beside the tile reshapes rows wrongly; compiled code masks the
-  padding lanes.
-
-  ```python
-  @helion.kernel(static_shapes=True, autotune_effort="none")
-  def k(x: torch.Tensor) -> torch.Tensor:  # x: [16, 128]
-      out = torch.empty([16], device=x.device, dtype=x.dtype)
-      for tile_x, tile_q in hl.tile([16, 3], block_size=[None, 4]):
-          v = x[tile_x, :].reshape([tile_x, 1, 128])
-          v = v.expand(tile_x, tile_q, 128)
-          out[tile_x] = torch.sum(torch.sum(v, -1), -1)
-      return out
-  ```
-
-  Compiled (Triton, H100) it returns `3 * x.sum(-1)`; in ref mode
-  `4 * x.sum(-1)`. In `hl.tile(3, block_size=4)`,
-  `x[tile, :].reshape(tile, -1).sum(-1)` of a `[3, 8]` `x` reshapes the
-  loaded `[3, 8]` to `[4, 6]` and returns wrong sums, and a loaded dim,
-  which holds the tile's 3 live lanes, cannot be sized by the tile:
-  `x[tile].reshape([tile, 1])` raises "shape '[4, 1]' is invalid for input
-  of size 3" and `x[tile][:, None].expand(tile, 8)` raises "The expanded
-  size of the tensor (4) must match the existing size (3) at non-singleton
-  dimension 0", forms that compiled code takes. Measured on `main` at
-  354f13853 and at a5e5b3a09.
-
-  The keyword spelling `torch.ones(size=[tile])` (also `torch.zeros` and
-  `torch.full`) explicitly declines a partial tile given directly in
-  the size, as does `torch.reshape(input=x, shape=(tile, -1))` with its
-  input passed by keyword. The positional conversion would silently
-  include padding.
-
-  With `size=torch.Size([tile])` the tile is already gone before the
-  factory call. `RefTile.__index__` supplies its block size as an int.
-  With three lanes in a block of four, `torch.ones(size=torch.Size([tile])).sum()`
-  returns four in eager mode and three on Triton and CuTe (B200).
-  The positional form already returned four at `aba75086d`, where the
-  keyword form failed for all sizes.
-
-  At an index tensor, a store or an atomic (`helion/language/atomic_ops.py`,
-  `_ref_broadcast`; `helion/runtime/ref_mode.py`, `_handle_setitem`) of a
-  value that a tile sizes raises in a last tile of fewer elements than the
-  block, where reference mode cuts such a value for arithmetic and for a
-  store or an atomic at the tile itself:
-
-  ```python
-  for tile in hl.tile(x.size(0), block_size=4):
-      hl.atomic_add(out, [idx[tile]], torch.ones([tile]))
-      # also [tile.index], and: out[idx[tile]] = torch.full([tile], 3.0)
-  ```
-
-  With 6 elements the second tile, of two, raises `RuntimeError: The
-  expanded size of the tensor (2) must match the existing size (4)` (the
-  store: `shape mismatch: value tensor of shape [4] cannot be broadcast
-  to indexing result of shape [2]`). With 7 elements the second tile has
-  three, and the three statements raise in the same way (`(3) must match
-  the existing size (4)`, `... of shape [3]`). The eight atomics share the
-  implementation. Triton's code, run through Triton's CPU interpreter,
-  runs the three statements and updates the six elements, and the seven.
-  At an index tensor nothing tells reference mode that the value's dim is
-  a tile's: the index is a tensor of the tile's elements and the value an
-  ordinary tensor of the block's length. Cutting every longer value to the
-  lanes hides shapes that are wrong (four values at an index of one lane).
-- Since: on `main` (354f13853) when this entry was added. `convert_size_arg`
-  has given the block size since db41224c4 (#495), so that `reshape` can
-  mix tiles with `tile.block_size` expressions.
-- Why deferred: ref mode keeps live lengths in loads and block sizes in
-  size arguments, and reconciles them only in stores and some binary
-  ops. Measured local fixes make programs that work today raise or
-  return wrong rows, so the fix is a redesign of ref mode's tile sizes.
-- Pinned by: `test/test_ref_eager.py::TestRefEagerMisc::test_factories_take_size_by_keyword`
-  and `test_keyword_reshape_refuses_a_partial_tile` in the same class
-  check the refusal of partial tiles by keyword.
-  `test/test_inductor_backend.py::TestInductorBackend::
-  test_reduction_runs_count_a_broadcast_value`, which reaches it through
-  helion.inductor, skips ref mode.
 
 ## host-call-trusts-a-fake-mode-with-state-of-the-callers
 
@@ -11228,6 +10922,7 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size
 
 - Area: Triton and TileIR full slices pinned to a static factory's padded width.
+  Also Triton reductions over partial tile axes merged by a view.
   The built-in Triton and TileIR backends restore the logical dimension for a
   static width in a single top-level grid with a mean, variance or
   standard deviation when `factory_extent_calls` in
@@ -11259,13 +10954,32 @@ inputs with two seeds, six element layouts and three loop layouts.
   and the result is 1. With a dynamic width, `acc = x.new_zeros(96)`
   and no range, the result is 0.75 for the same data. A variance over
   the padded dimension can also include padding in its squared deviations.
+
+  A merged axis can also lose the live extent. On Triton's interpreter
+  at `18fd45b6e`, take `x = torch.arange(6.).reshape(2, 3)` and
+  `for i, j in hl.tile(x.shape, block_size=[4, 4])`. The mean of
+  `(x[i, j] * (hl.arange(j.block_size) + 1)).view(-1)` divides the
+  correct sum 34 by 16 instead of 6. This still happens with the
+  reference fix, which gives 34/6 in reference mode.
+
+  On zeros of shape (2, 6) with a column tile `t` of width 4, take
+  `a = x[:, t].flatten()` and use only its shape. On the final tile,
+  `torch.ones(a.shape).reshape(2, -1).sum(-1).sum()` gives 8 in
+  Triton's interpreter and 4 in reference mode. This also reproduces
+  on `baed2c77d`. The generated reshape can recover the tile mask in
+  other contexts, including `test_folded_shape_reuse_matches_triton`,
+  where the kernel also consumes the values of `a`.
 - Since: reproduced without a range on `main` at `4c10a917f`.
 - Why deferred: an unconditional join breaks existing programs and saved
   configs, such as `reduction_loops=[None]` rejected with "expected 0,
   got 1". A general fix needs per-axis logical sizes through shape
-  queries, helper calls and indexing. See
+  queries, helper calls, indexing and views. In a merged axis a
+  corrected divisor also needs a mask on the reshaped numerator,
+  including after arithmetic that changes the padding. See
   `padded-static-extent-typed-as-its-lane-count`.
-- Pinned by: the range and repeated-axis config tests and the derived
+- Pinned by: `test_reshape_folds_two_partial_axes` and
+  `test_folded_pointwise_over_two_tiles_matches_triton` check live means
+  in reference mode. The range and repeated-axis config tests and the derived
   shape test in `test/test_reductions.py` protect the working cases.
   `test_row_statistics_beside_a_padded_factory` and the RMSNorm backward
   test in `test/test_examples.py` cover the corrected statistics.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 
@@ -10,7 +11,6 @@ from .._compiler.fill_value import fill_masked_value
 from .._compiler.fill_value import fill_value_ast
 from ..exc import NotInsideKernel
 from . import _decorators
-from .ref_tile import RefTile
 from .tile_ops import _EXPLICIT_BLOCK_SIZE
 
 if TYPE_CHECKING:
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from .._compiler.inductor_lowering import CodegenState
+    from .ref_tile import RefTile
 
 __all__ = ["arange", "full", "zeros"]
 
@@ -183,19 +184,17 @@ def _(
     dtype: torch.dtype = torch.float32,
     device: torch.device | None = None,
 ) -> torch.Tensor:
-    processed_shape = []
-    for s in shape:
-        if isinstance(s, RefTile):
-            processed_shape.append(s.end - s.begin)
-        else:
-            processed_shape.append(s)
+    from ..runtime.ref_mode import _factory_size
+    from ..runtime.ref_mode import record_tile_shape
+
     env = CompileEnvironment.current()
-    return torch.full(
-        processed_shape,
+    result = torch.full(
+        cast("list[int]", _factory_size(shape)),
         value,
         dtype=dtype,
         device=env.device if device is None else device,
     )
+    return record_tile_shape(result, shape, factory=True)
 
 
 def arange(
@@ -239,10 +238,8 @@ def arange(
             dtype not in (torch.uint16, torch.uint32, torch.uint64)
             or kwargs.get("out") is not None
             or not RefModeContext.has_current()
-            or (context := RefModeContext.current()).has_partial_tile
         ):
             raise
-        context.used_unsigned_fallback = True
         return torch.arange(  # pyrefly: ignore [no-matching-overload]
             *args, **kwargs, dtype=torch.int64, device=target
         ).to(dtype)
