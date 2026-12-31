@@ -20,6 +20,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfMTIA
 from helion._testing import skipIfRocm
+from helion._testing import skipIfXPU
 from helion._testing.autodiff_shapes import ALIAS_SHAPE_CASES
 from helion._testing.autodiff_shapes import TRITON_ONLY_ALIAS_SHAPE_CASES
 from helion._testing.autodiff_shapes import alias_shape_backward
@@ -2454,6 +2455,9 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
     @skipIfCute(
         "the scan-hop backward's Q K^T bmm reduces head_dim across threads with "
         "batch, M and the key chunk already on CuTe's three thread axes"
+    )
+    @skipIfXPU(
+        "Triton-XPU TritonIntelGPURemoveLayoutConversions fails with unexpected op in rewrite"
     )
     @pytest.mark.timeout(300)
     def test_example_attention_non_divisible_seqlen(self):

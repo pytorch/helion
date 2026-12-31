@@ -1337,7 +1337,7 @@ class TestCachedLaunchSupport(unittest.TestCase):
 
 
 @pytest.mark.cuda
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@onlyOn(["cuda", "rocm", "xpu"])
 @onlyBackends(["triton"])
 @skipIfRefEager("ref eager mode launches no Triton kernel")
 class TestCachedLaunches(unittest.TestCase):
@@ -1546,6 +1546,7 @@ class TestCachedLaunches(unittest.TestCase):
             self.kernel.pre_run_hooks.clear()
         self.assertEqual(asked, ["second"])
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_capture_replays_a_cached_launch(self) -> None:
         """A cached launch under graph capture launches on the capture stream:
         the replay computes the inputs' sum again."""

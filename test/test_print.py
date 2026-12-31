@@ -47,6 +47,15 @@ class TestPrint(RefEagerTestDisabled, TestCase):
             self.assertIn(f"'{prefix}'", code)
             self.assertIn(f"tl.device_print('{prefix}'", code)
 
+    def _synchronize_device_prints(self, result: object) -> None:
+        if isinstance(result, torch.Tensor) and result.device.type == DEVICE.type:
+            if result.device.type == "xpu":
+                # Work around https://github.com/pytorch/pytorch/issues/208988:
+                # torch.accelerator.synchronize() calls zeDeviceSynchronize on XPU,
+                # which does not flush the device printf buffer; stream sync does.
+                torch.xpu.current_stream(result.device).synchronize()
+            torch.accelerator.synchronize()
+
     def run_kernel_and_capture_output(self, kernel_fn, args):
         """Helper to run kernel and capture output"""
         if hasattr(self, "_capfd"):
@@ -57,8 +66,7 @@ class TestPrint(RefEagerTestDisabled, TestCase):
             code, result = code_and_output(kernel_fn, args)
 
             # Wait for any device prints to reach the host
-            if hasattr(result, "device") and result.device.type == DEVICE.type:
-                torch.accelerator.synchronize()
+            self._synchronize_device_prints(result)
 
             # Grab what pytest captured:  stdout + stderr
             out, err = self._capfd.readouterr()
@@ -88,8 +96,7 @@ class TestPrint(RefEagerTestDisabled, TestCase):
                 code, result = code_and_output(kernel_fn, args)
 
                 # Force GPU synchronization to ensure all device prints complete
-                if hasattr(result, "device") and result.device.type == DEVICE.type:
-                    torch.accelerator.synchronize()
+                self._synchronize_device_prints(result)
 
                 # Ensure all output is flushed
                 sys.stdout.flush()

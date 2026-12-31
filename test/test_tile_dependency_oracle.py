@@ -33,7 +33,6 @@ from helion._compiler import tile_dependency as td
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
-from helion._testing import skipUnlessCudaBuilt
 from helion._testing import tile_dependency_oracle as oracle
 from helion._testing.cute_codegen import cuda_metadata_trace
 import helion.language as hl
@@ -1016,7 +1015,6 @@ def _check(
         )
 
 
-@skipUnlessCudaBuilt()
 @skipUnlessBackends(["triton"])
 @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
@@ -1243,7 +1241,6 @@ def test_peer_endpoints_keep_only_rank_free_ranges() -> None:
     assert (local <= rank_free).all() and local.sum() < rank_free.sum()
 
 
-@skipUnlessCudaBuilt()
 @skipUnlessBackends(["triton"])
 @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
@@ -1396,7 +1393,6 @@ def test_coarser_rungs_contain_random_relations(seed: int) -> None:
                 assert (items == items[0]).all(), (seed, relation, coarse)
 
 
-@skipUnlessCudaBuilt()
 @skipUnlessBackends(["triton"])
 @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
