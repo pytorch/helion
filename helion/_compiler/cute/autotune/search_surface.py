@@ -146,6 +146,8 @@ from ..gathered_launch import GATHERED_SEED_THREADS
 from ..gathered_launch import gathered_launch_compatible
 from ..gathered_panel_layout import RING_STAGES
 from ..gathered_panel_layout import STAGED_VALUE_WIDTHS
+from ..nested_reductions import keep_nested_reductions_whole
+from ..nested_reductions import keeps_nested_reduction_whole
 from ..nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
 from ..nvfp4_attention_config import normalize_nvfp4_attention_config
 from ..packet_scans import plan_packet_scan
@@ -6466,6 +6468,19 @@ def normalize_after_sequences(
     _normalize_cute_tiles_per_block(config_spec, config, fix_invalid=fix_invalid)
     # Config accepts nested per-loop block sizes; inspect the flattened tiles.
     blocks = config.get("block_sizes")
+    if config.get("cute_fragment_register_lanes") and isinstance(blocks, list):
+        from ..fragment_registers import a_lane_may_hold
+
+        if not a_lane_may_hold(
+            config_spec.cute_fragment_register_values,
+            lambda axis: config_spec.block_sizes.config_get(blocks, axis),
+            cast("int", config.get("cute_fragment_threads", 128)),
+        ):
+            if not fix_invalid:
+                raise InvalidConfig("a lane has no registers for its share of a value")
+            config.pop("cute_fragment_register_lanes")
+            config.pop("cute_fragment_register_warp_sums", None)
+
     if config.get("cute_fragment_row_carry"):
         if isinstance(blocks, list) and any(
             isinstance(tile := config_spec.block_sizes.config_get(blocks, axis), int)
@@ -7161,6 +7176,9 @@ def normalize_reduction_threads(
                         or _cute_config_forms_lane_unrolled_row(
                             config_spec, config, spec, available
                         )
+                        or keeps_nested_reduction_whole(
+                            config_spec, config, spec.block_id
+                        )
                         or (
                             # Withheld, the unrolled masked row rolls as it
                             # did before that layout
@@ -7177,9 +7195,9 @@ def normalize_reduction_threads(
                         )
                     ):
                         # Only the register tile honours the schedule
-                        # knobs; a one-vector lane or a lane-unrolled row
-                        # that is not one keeps its lane loop but drops
-                        # them below.
+                        # knobs; a one-vector lane, a lane-unrolled row or
+                        # one of two nested reductions that is not one
+                        # keeps its lane loop but drops them below.
                         register_tile = register_tile or forms_register_tile
                         continue
                     if override_persistence and spec.override_persistent:
@@ -9930,6 +9948,7 @@ class CuteSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
         normalize_after_sequences(config_spec, config, fix_invalid=fix_invalid)
+        keep_nested_reductions_whole(config_spec, config, fix_invalid=fix_invalid)
 
     def reduction_loop_chunk_cap(
         self, config_spec: ConfigSpec, max_chunk: int, block_threshold: int
@@ -9947,6 +9966,7 @@ class CuteSearchSurface(BackendSearchSurface):
             cute_config_forms_unrolled_masked_row(config_spec, config, block_id)
             or cute_config_forms_wide_vector_row(config_spec, config, block_id)
             or cute_config_forms_slice_packets(config_spec, config, block_id)
+            or keeps_nested_reduction_whole(config_spec, config, block_id)
         )
 
     def normalize_reduction_threads(

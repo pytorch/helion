@@ -36,10 +36,10 @@ from helion._testing.kept_row_kernels import KEPT_ROW_PACKETS
 from helion._testing.kept_row_kernels import PRODUCT_PACKETS
 from helion._testing.kept_row_kernels import SUMMED_ROW_LOOPED
 from helion._testing.kept_row_kernels import kept_row_maxima
+from helion._testing.kept_row_kernels import kept_row_maxima_summed
 from helion._testing.kept_row_kernels import kept_row_means
 from helion._testing.kept_row_kernels import kept_row_sums
 from helion._testing.kept_row_kernels import kept_row_sums_less_maxima
-from helion._testing.kept_row_kernels import kept_row_sums_summed
 from helion._testing.kept_row_kernels import rows_times_a_matrix
 import helion.language as hl
 
@@ -254,16 +254,16 @@ class TestCuteHoistWarpReduce(TestCase):
         self.assertTrue(torch.equal(copy, x + 1))
 
     def test_a_kept_row_that_is_reduced_next_keeps_its_sum(self) -> None:
-        """``y[tile, :, :].sum(-1).sum(-1)`` with the row in the looped
+        """``y[tile, :, :].amax(-1).sum(-1)`` with the row in the looped
         strategy's vector lanes: each lane is reduced over the last dim,
         then the row is."""
         y = torch.randn(3, 32, 4, device=DEVICE)
         out = torch.full((3,), float("nan"), device=DEVICE)
         code, result = code_and_output(
-            kept_row_sums_summed, (y, out), **SUMMED_ROW_LOOPED
+            kept_row_maxima_summed, (y, out), **SUMMED_ROW_LOOPED
         )
         self.assertNotIn("_helion_vfold_acc_", code)
-        torch.testing.assert_close(result, y.sum((-1, -2)))
+        torch.testing.assert_close(result, y.amax(-1).sum(-1))
 
     def test_warp_reduce_hoisted_out_of_v_loop(self) -> None:
         """The pass must remove the ``cute.arch.warp_reduction_max`` and

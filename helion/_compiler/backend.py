@@ -725,9 +725,12 @@ class Backend(abc.ABC):
 
     @property
     def requires_merged_reduction_dims(self) -> bool:
-        """Whether a multi-dim reduction chain ``merge_reduction_dims`` cannot
-        flatten is a refusal (``BackendUnsupported``) rather than lowered as
-        its chain of single-dim reductions, unless
+        """Whether ``merge_reduction_dims`` flattens the dims of a multi-dim
+        reduction wherever it can prove to: with everything else that is
+        computed along them, and for a chain of reductions that the kernel
+        writes itself.  A multi-dim ``any`` or ``all`` that it cannot flatten,
+        and any multi-dim reduction without ``static_shapes``, is then a
+        refusal (``BackendUnsupported``) unless
         ``defer_unmerged_reduction_chain`` requires a complete backend owner."""
         return False
 

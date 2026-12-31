@@ -230,6 +230,7 @@ def normalize_nested_lane_reductions(
     proven_disjoint_tensor_pairs: set[frozenset[str]],
     proven_tensor_stride_values: dict[tuple[str, int], int],
     rename_groups: dict[str, str],
+    scalar_definitions: Mapping[str, ast.AST] | None = None,
 ) -> list[ast.AST]:
     """Finish an inner lane reduction before an enclosing lane consumes it.
 
@@ -264,6 +265,7 @@ def normalize_nested_lane_reductions(
     ) -> list[ast.AST]:
         result: list[ast.AST] = []
         for statement in statements:
+            statement = _inside_tile_lanes(statement, rename_groups)
             lane = getattr(statement, HELION_LANE_LOOP_VAR_ATTR, None)
             is_lane = (
                 isinstance(statement, ast.For)
@@ -317,7 +319,76 @@ def normalize_nested_lane_reductions(
 
     # ``uniform_names`` (the kernel arguments, the preamble's scalars) also
     # seed the scalar rule that alone proves a loop's iterator.
-    return visit(body, None, set(uniform_names), set(uniform_names), {}, {})
+    return visit(
+        body,
+        None,
+        set(uniform_names),
+        set(uniform_names),
+        {},
+        dict(scalar_definitions or {}),
+    )
+
+
+def _inside_tile_lanes(statement: ast.AST, renames: Mapping[str, str]) -> ast.AST:
+    """The loops of a tile's lanes, where ``statement`` is a lane loop around them whose
+    reductions stand in the loop that they hold::
+
+        for lane_1 in range(8):  # the rows of a slice
+            indices_1 = ...
+            for lane_0 in range(4):  # the elements of the tile
+                indices_0 = ...
+                for lane_2 in range(9):  # the elements of a row
+                    ...
+                    sum_1 = _helion_lane_reduce(amax, ..., owner_lane="lane_1")
+
+    Each element of the tile has results of its own for both reductions, so the loop of
+    the rows may as well run inside those of the tile, next to the loop of the elements:
+    ``_normalize_one`` takes such a pair.  Any other statement stays as it is.
+    """
+    lane = getattr(statement, HELION_LANE_LOOP_VAR_ATTR, None)
+    if lane is None or not isinstance(statement, ast.For):
+        return statement
+    loops = [statement]
+    while True:
+        *ahead, last = loops[-1].body
+        if (
+            not isinstance(last, ast.For)
+            or last.orelse
+            or not isinstance(last.target, ast.Name)
+            or not all(
+                _is_proven_relocatable_assignment(one, allow_load=False)
+                for one in ahead
+            )
+        ):
+            return statement
+        if any(
+            (marker := _is_lane_reduce_marker_assign(one)) is not None
+            and marker.owner_lane == lane
+            for one in last.body
+        ):
+            break
+        loops.append(last)
+    _, *tile = loops
+    if statement.orelse or not tile:
+        return statement
+
+    def names(nodes: Sequence[ast.AST], *, written: bool) -> set[str]:
+        found: set[str] = set()
+        for node in nodes:
+            effects = ReadWrites.from_ast(node)
+            found.update(effects.writes if written else effects.reads)
+        return {renames.get(name, name) for name in found}
+
+    *own, _ = statement.body
+    heads = [part for loop in tile for part in (loop.target, loop.iter)]
+    between = [one for loop in tile for one in loop.body[:-1]]
+    bound = names([*between, *heads], written=True)
+    if (names(own, written=True) | {lane}) & (
+        names([*between, *heads], written=False) | bound
+    ) or names([*own, statement.iter], written=False) & bound:
+        return statement
+    tile[-1].body[-1] = _clone_lane_loop_with_body(statement, [*own, last])
+    return tile[0]
 
 
 def _reject_schedule() -> NoReturn:

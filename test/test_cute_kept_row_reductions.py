@@ -27,10 +27,10 @@ from helion._testing.kept_row_kernels import KEPT_ROW_PACKETS
 from helion._testing.kept_row_kernels import PRODUCT_PACKETS
 from helion._testing.kept_row_kernels import SUMMED_ROW_LOOPED
 from helion._testing.kept_row_kernels import kept_row_maxima
+from helion._testing.kept_row_kernels import kept_row_maxima_summed
 from helion._testing.kept_row_kernels import kept_row_means
 from helion._testing.kept_row_kernels import kept_row_sums
 from helion._testing.kept_row_kernels import kept_row_sums_less_maxima
-from helion._testing.kept_row_kernels import kept_row_sums_summed
 from helion._testing.kept_row_kernels import row_sums_then_kept_row_sums
 from helion._testing.kept_row_kernels import rows_times_a_matrix
 
@@ -155,13 +155,11 @@ def test_each_column_of_a_product_is_summed_on_its_own() -> None:
 
 
 def test_a_kept_row_that_is_reduced_next_reduces_each_lane_first() -> None:
-    """``y[tile, :, :].sum(-1).sum(-1)``: the first reduction keeps the row
-    and the second sums it.  The row's lanes are not the first reduction's
-    either way: each is reduced over the last dim inside the lane loop, and
-    the reduction over the row follows the loop.  (Folding the lanes into
-    the first reduction gave the same sum here, as the second took the row's
-    sum anyway; the hoist does not know what follows a reduce.)"""
-    kernel = _render(kept_row_sums_summed, (_Y, torch.empty(3)), SUMMED_ROW_LOOPED)
+    """``y[tile, :, :].amax(-1).sum(-1)``: the first reduction keeps the row
+    and the second sums it.  The row's lanes are not the first reduction's:
+    each is reduced over the last dim inside the lane loop, and the reduction
+    over the row follows the loop."""
+    kernel = _render(kept_row_maxima_summed, (_Y, torch.empty(3)), SUMMED_ROW_LOOPED)
     assert "_helion_vfold_acc_" not in ast.unparse(kernel)
     (lanes,) = _v_loops(kernel)
     assert isinstance(lanes.target, ast.Name)

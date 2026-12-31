@@ -159,6 +159,17 @@ def runtime_lane_expr(index_type: str) -> str:
     )
 
 
+_RUNTIME_LANES = {
+    ast.dump(ast.parse(runtime_lane_expr(index_type), mode="eval").body): index_type
+    for index_type in ("cutlass.Int32", "cutlass.Int64")
+}
+
+
+def runtime_lane_type(lane: ast.AST) -> str | None:
+    """The index type of ``lane``, a :func:`runtime_lane_expr` (None: it is none)."""
+    return _RUNTIME_LANES.get(ast.dump(lane))
+
+
 def int_keyword(call: ast.Call, name: str) -> int | None:
     """The literal ``int`` value of keyword ``name`` of ``call``, else None."""
     for keyword in call.keywords:

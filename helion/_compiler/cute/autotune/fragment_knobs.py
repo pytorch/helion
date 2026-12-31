@@ -869,6 +869,34 @@ def _holds_registers(env: CompileEnvironment, region: FragmentRegion) -> bool:
     return register_layout_supported(env, region.graphs, allow_unbound=True)
 
 
+def _register_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
+    """The roots whose values the registers of the largest block can hold where each tile
+    has one element, and the values that they reduce."""
+    from ..fragment_registers import a_lane_may_hold
+    from ..fragment_registers import reduced_values
+
+    values = {
+        region.root: reduced
+        for region in fragment_regions(ir)
+        if discovery_supported(env, region)
+        and _holds_registers(env, region)
+        and a_lane_may_hold(
+            reduced := reduced_values(env, region.graphs),
+            lambda _: 1,
+            max(cute_fragment_threads.THREADS),
+        )
+    }
+    return RootFacts(
+        frozenset(values),
+        (
+            (
+                "cute_fragment_register_values",
+                tuple(value for reduced in values.values() for value in reduced),
+            ),
+        ),
+    )
+
+
 def _has_scan(env: CompileEnvironment, region: FragmentRegion) -> bool:
     return any(node.target is scan_ops._associative_scan for node in _nodes(region))
 
@@ -1710,7 +1738,7 @@ REGISTER_LANES = FragmentKnob(
     "cute_fragment_register_lanes",
     "register_lanes",
     115,
-    (discovery_supported, _holds_registers),
+    roots=_register_roots,
     coverage=KnobCoverage(
         domain=REGISTER_LANE_CHOICES,
         legacy=REGISTER_LANES_OFF,
@@ -1724,7 +1752,7 @@ REGISTER_WARP_SUMS = FragmentKnob(
     "cute_fragment_register_warp_sums",
     "register_warp_sums",
     116,
-    (discovery_supported, _holds_registers),
+    roots=_register_roots,
     root_ids_attr="cute_fragment_register_lanes_root_ids",
     coverage=KnobCoverage(
         carrier=_parent_carrier(("cute_fragment_register_lanes", 1)), resource=False
