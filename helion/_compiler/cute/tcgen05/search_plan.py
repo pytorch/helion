@@ -2847,15 +2847,15 @@ def enable_cute_tcgen05_search(
         static_m is not None
         and static_m < TCGEN05_ONE_CTA_MAX_BLOCK_M
         and (
-            (spec.tcgen05.staged_epilogue and fixed_n_width is None)
+            spec.tcgen05.staged_epilogue
             or (dual_b_count > 1 and static_k is not None and static_k >= 128)
         )
         and _n_block_admits(env, lhs.shape[-2], TCGEN05_ONE_CTA_MAX_BLOCK_M)
     ):
         # Dual-B decode uses 128 rows across a CTA pair. A staged epilogue
         # on one CTA also needs 128 rows: the 64-row default assigns two
-        # lanes per row and fails the staged epilogue ownership check.
-        # A full-width wt[t, :] operand has a working 64-row scalar path.
+        # lanes per row and fails the staged epilogue ownership check, or
+        # leaves the products of sums[i] = a.sum(1) to the threads.
         max_search_m = max(max_search_m, TCGEN05_ONE_CTA_MAX_BLOCK_M)
         with contextlib.suppress(KeyError):
             m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
