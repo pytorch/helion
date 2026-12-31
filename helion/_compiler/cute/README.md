@@ -2095,7 +2095,7 @@ flat names.  The
 core defaults of the `new_*_state` hooks are `None`: only a CuTe compile
 carries these objects, and core reaches them through `Backend` hooks
 (`synthetic_thread_axis_sizes`,
-`consume_root_lane_loop_suppression`, `reorder_post_loop_statements`,
+`consume_root_lane_loop_suppression`,
 `roots_fissioned`, `finalize_host_statements`, ...) or inside this package.
 
 ## 6. The autotune surface boundary

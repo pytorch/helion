@@ -3767,15 +3767,6 @@ class Backend(abc.ABC):
         owns the lanes itself.  ``False`` by default."""
         return False
 
-    def reorder_post_loop_statements(
-        self, fn: DeviceFunction, body: list[ast.AST]
-    ) -> list[ast.AST]:
-        """Order the flat-grid kernel ``body`` so the statements the backend
-        tagged as post-loop cleanup run last (the persistent path pulls them
-        out of its work loop through ``split_persistent_post_loop``).
-        ``body`` unchanged by default."""
-        return body
-
     def roots_fissioned(self, env: CompileEnvironment) -> bool:
         """Whether the backend launches this kernel's root loops separately
         itself (CuTe's materialized fission), so the shared-program-id rules

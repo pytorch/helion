@@ -326,7 +326,6 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertIsNone(backend.demote_loop_tile_vec_stores(arg, [0]))
                 self.assertEqual(backend.synthetic_thread_axis_sizes(arg), {})
                 self.assertFalse(backend.consume_root_lane_loop_suppression(arg))
-                self.assertIs(backend.reorder_post_loop_statements(arg, body), body)
                 self.assertFalse(backend.roots_fissioned(arg))
                 self.assertIsNone(backend.new_env_state())
                 self.assertIsNone(backend.new_codegen_state())

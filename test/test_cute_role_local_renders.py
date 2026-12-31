@@ -81,6 +81,8 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import patch_target_facts
 from helion._testing.cute_dense_tcgen05 import make_bias_residual_gelu_kernel
 from helion._testing.cute_dense_tcgen05 import make_tcgen05_persistent_config
+from helion._testing.cute_mixed_stores import mm_add_in_a_loop
+from helion._testing.cute_mixed_stores import mm_and_products_in_a_loop
 import helion.language as hl
 from helion.language import _tracing_ops
 from helion.runtime.cute.launcher import _tcgen05_grouped_tensor_cache_key
@@ -168,6 +170,72 @@ def _two_k_loop_matmuls(
             second = torch.addmm(second, c[tile_m, tile_k], d[tile_k, tile_n])
         other[tile_m, tile_n] = second.to(other.dtype)
     return out, other
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _one_matmul_a_branch(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    """A plain product on each side of a branch of the device."""
+    m, k = a.shape
+    _, n = b.shape
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        if tile_m.begin < 128:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = acc
+        else:
+            second = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                second = torch.addmm(second, a[tile_m, tile_k], b[tile_k, tile_n])
+            other[tile_m, tile_n] = second
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_matmuls_and_two_stores(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    """Two plain products in two K loops, and then both stores."""
+    m, k = a.shape
+    _, n = b.shape
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        second = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            second = torch.addmm(second, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+        other[tile_m, tile_n] = second
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_k_loop_matmuls_a_branch(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    """Two plain products in two K loops under a branch of the device."""
+    m, k = a.shape
+    _, n = b.shape
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        if tile_m.begin < 128:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = acc
+            second = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                second = torch.addmm(second, a[tile_m, tile_k], b[tile_k, tile_n])
+            other[tile_m, tile_n] = second
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -1315,15 +1383,15 @@ def _k_loop_of(bound: BoundKernel[object]) -> tuple[list[GraphInfo], torch.fx.Gr
     return graphs, k_loop
 
 
-def _tmem_permit_calls(tree: ast.AST) -> list[str]:
-    """The TMEM ``allocate`` and ``relinquish_alloc_permit`` calls under
-    ``tree``, in the order of the source."""
+def _tmem_calls(tree: ast.AST) -> list[str]:
+    """The ``allocate``, ``relinquish_alloc_permit`` and ``free`` calls of the
+    TMEM allocators under ``tree``, in the order of the source."""
     calls = [
         (node.lineno, node.col_offset, node.func.attr)
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr in ("allocate", "relinquish_alloc_permit")
+        and node.func.attr in ("allocate", "relinquish_alloc_permit", "free")
         and "tmem_allocator" in ast.unparse(node.func.value)
     ]
     return [name for _line, _column, name in sorted(calls)]
@@ -2012,8 +2080,8 @@ class TestRoleLocalRenders(RenderPins):
         # allocation. The flat products of two K loops allocate again after
         # it, and so does one product in a loop the CTA runs again.
         self.assertEqual(
-            _tmem_permit_calls(ast.parse(_flat_two_k_loop_render())),
-            ["allocate", "relinquish_alloc_permit"] * 2,
+            _tmem_calls(ast.parse(_flat_two_k_loop_render())),
+            ["allocate", "relinquish_alloc_permit", "free"] * 2,
         )
         tree = ast.parse(
             _render(
@@ -2025,13 +2093,91 @@ class TestRoleLocalRenders(RenderPins):
         # The device counter's loop is the render's one `while`; both calls
         # are in its body.
         (loop,) = [node for node in ast.walk(tree) if isinstance(node, ast.While)]
+        calls = ["allocate", "relinquish_alloc_permit", "free"]
+        body = ast.Module(body=loop.body, type_ignores=[])
+        self.assertEqual(_tmem_calls(body), calls)
+        self.assertEqual(_tmem_calls(tree), calls)
+
+    def test_the_next_kernel_starts_behind_the_last_tmem_allocation(self) -> None:
+        # Released ahead of it, a CTA of the next kernel takes the TMEM in between
+        # and waits for this kernel, which never gets it back.
+        release = "cute.arch.griddepcontrol_launch_dependents()"
+        gemm = _gemm_args(256, 128, 64)
+        out = torch.empty(256, 128)
+        count = torch.full([1], 2, dtype=torch.int32)
+
+        def body(
+            kernel: helion.Kernel, *args: torch.Tensor, placement: str = "auto"
+        ) -> str:
+            config = _config(pid_type="flat", cute_pdl=True, cute_pdl_release=placement)
+            (function,) = [
+                node
+                for node in ast.parse(_render(kernel, args, config)).body
+                if isinstance(node, ast.FunctionDef)
+                and node.name == f"_helion_{kernel.name}"
+            ]
+            return ast.unparse(function)
+
+        for placement in ("auto", "none"):
+            code = body(_two_k_loop_matmuls, *gemm, *gemm, placement=placement)
+            *_ahead, behind = code.split(".allocate(")
+            self.assertEqual((code.count(release), behind.count(release)), (1, 1))
+        # Every pass of a loop allocates, and so do two products of a branch.
+        for kernel, args in (
+            (_repeated_matmul, (*gemm, count)),
+            (mm_add_in_a_loop, (*gemm, out)),
+            (_two_k_loop_matmuls_a_branch, (*gemm, out, out.clone())),
+        ):
+            code = body(kernel, *args)
+            self.assertEqual(code.count(release), 1)
+            self.assertTrue(code.endswith(f"\n    {release}"))
+        # A CTA takes one side of a branch, and allocates once there.
+        code = body(_one_matmul_a_branch, *gemm, out, out.clone())
+        self.assertEqual((code.count(".allocate("), code.count(release)), (2, 4))
+
+    def test_a_cta_that_holds_tmem_keeps_the_permit_for_more(self) -> None:
+        # Two CTAs on an SM that give it up between their two allocations can each
+        # take TMEM that the other one still needs.
+        out = torch.empty(256, 128)
+        both = _two_matmuls_and_two_stores
+        in_a_loop = mm_and_products_in_a_loop
+
+        def code(kernel: helion.Kernel, *tile: int, **more: object) -> str:
+            args = (*_gemm_args(256, 128, 64), out, out.clone())
+            if kernel is in_a_loop:
+                args = (*args, False)
+            config = _config(pid_type="flat", block_sizes=[*tile], **more)
+            return _render(kernel, args, config)
+
+        def calls(source: str) -> list[str]:
+            return _tmem_calls(ast.parse(source))
+
+        kept = ["allocate", "allocate", "relinquish_alloc_permit", "free", "free"]
+        self.assertEqual(calls(code(both, 128, 32, 16)), kept)
+        self.assertEqual(calls(code(both, 128, 128, 16)), kept)
+        # The loop allocates again as long as it runs.
         self.assertEqual(
-            _tmem_permit_calls(ast.Module(body=loop.body, type_ignores=[])),
-            ["allocate", "relinquish_alloc_permit"],
+            calls(code(in_a_loop, 128, 128, 16)),
+            ["allocate", "allocate", "free", "free"],
         )
-        self.assertEqual(
-            _tmem_permit_calls(tree), ["allocate", "relinquish_alloc_permit"]
-        )
+        # An SM has 512 columns. With these small tiles the operands of 25 CTAs fit into
+        # its shared memory, but only the threads of eight. If all eight hold 32, enough
+        # is left for the next 32. With the large ones the operands of one CTA fit, which
+        # holds 256.
+        given_up = [*["allocate", "relinquish_alloc_permit"] * 2, "free", "free"]
+        small = code(both, 64, 16, 16, tcgen05_ab_stages=1)
+        self.assertEqual(calls(small), given_up)
+        self.assertEqual(calls(code(both, 128, 128, 64)), given_up)
+        # A CTA that takes 512 for each matmul has no room for the second.
+        with self.assertRaisesRegex(helion.exc.InvalidConfig, "2 matmuls .* 1024"):
+            code(both, 128, 256, 16)
+        one_stage = code(both, 128, 256, 16, tcgen05_acc_stages=1)
+        self.assertEqual(calls(one_stage), kept)
+        # The kernel before this one can need the permit, too.
+        for columns, waits in ((128, True), (16, False)):
+            source = code(both, 128, columns, 16, cute_pdl=True)
+            ahead, *_behind = source.split(".allocate(")
+            self.assertEqual("cute.arch.griddepcontrol_wait()" in ahead, waits)
 
 
 # A persistent N,M worklist by name: no promotion decides what it renders.

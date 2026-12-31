@@ -8476,17 +8476,27 @@ inputs with two seeds, six element layouts and three loop layouts.
       other[tile_m, tile_n] = second
   ```
 
-  On the TMA path this renders allocate, relinquish, allocate, relinquish,
-  which the DSL forbids. Scalar producers render allocate, allocate,
-  relinquish, relinquish. Measured on a GB300 under [128, 128, 16], the
-  two products at K=32 are right on 128 CTAs and do not return within 60 s
-  on 1024 or 8192. At K=36 they do not return within 30 s on 128 or 1024
-  CTAs. No cause is established. A TMEM deadlock between two CTAs on one SM
-  is inferred for K=32 only. One product in a loop also allocates in every
-  pass, after it freed the TMEM of the last one. No failure of that is known:
-  on a GB300, 18 kernels with a `for`, a `while` or two nested loops were
-  right under all 1,745 configs that ran, at three to seven sizes (73 more
-  were refused).
+  On the TMA path this renders allocate, relinquish, free, allocate,
+  relinquish, free, and the DSL forbids an allocation after the relinquish.
+  No failure of it is known. On a GB300, 1,742 sequences of launches of 13
+  kernels were right: one to three products in a tile, in loops and
+  branches, alone and with other tcgen05 kernels before or behind them.
+  Scalar producers give up the permit behind the store.
+
+  A CTA that holds TMEM while it allocates more keeps the permit where the
+  CTAs of its kernel could run out of TMEM on an SM
+  (`passes.pdl._keep_tmem_permit`). One that holds none does not, as no
+  other CTA of its SM could allocate until its last pass: with it,
+  `out[m, n] = acc` in a loop of three passes takes 330 us instead of 111
+  for 4096 x 1024 x 512 BF16.
+
+  The CTAs of kernels on other streams are not counted, as codegen does not
+  know them. Eight CTAs that hold 32 columns each and gave up the permit
+  can wait for 32 more while a CTA of another kernel holds the permit and
+  256 columns, and waits for 256 more. No launch did: 640 sets of kernels
+  on two or three streams were right, among them 396 made for this case.
+  With the permit kept in every kernel no CTA could wait for them, but a
+  kernel whose CTAs have room takes 812 us then instead of 185.
 - Since: on `main` when the entry was added.
 - Why deferred: one shared allocation per CTA is a redesign of the TMEM
   lifecycle in code shared by every tcgen05 kernel, so it changes kernels

@@ -24757,7 +24757,8 @@ def plan_tcgen05_pipeline(
     # (every warp) ahead of its first TMA load, the plain persistent kernel
     # in its TMA-load and epilogue roles ahead of their first global reads
     # (``program_id``'s ``general_pdl``), and the MMA warp releases the
-    # dependents after its last MMA. ``passes.pdl.pdl_applies``
+    # dependents after its last MMA (behind the last TMEM allocation alone,
+    # ``passes.pdl._end_of_repeated_allocations``). ``passes.pdl.pdl_applies``
     # (``cute_state.cute_pdl_entry_wait``) checks that every global read of
     # the generated body sits behind a wait on its own path and otherwise
     # puts a wait at the top of the body: the grouped kernels (layout reads
