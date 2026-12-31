@@ -11262,6 +11262,8 @@ def _cute_flat_gather_sink_pointer(
     subscript: Sequence[object],
     index_exprs: Sequence[str],
     tensor_name: str,
+    *,
+    graphs: Sequence[GraphInfo] = (),
 ) -> tuple[str, CuteVloopWrapperFact, bool] | None:
     """Pointer of a flattened gather with the lane block's index as its own term.
 
@@ -11280,10 +11282,17 @@ def _cute_flat_gather_sink_pointer(
     chunk straddling the tile's extent (``whole_chunks_in_tensor``), or None
     when any part of the proof fails (the ordinary lifted-index pointer is
     used).
+
+    With ``graphs``, those being lowered, a gather in the loop of a rolled
+    reduction finds the tile index that was traced ahead of the loop.  Without
+    them it loads one element at a time, at any address.  So they are read only
+    where every launch has the tensor where the trace has it
+    (``sink_grid_vector_loops``, ``traced_tensors``).
     """
     from ..tile_strategy import DeviceGridState
     from .flat_gather_lane import match_flat_gather_lane
     from .flat_gather_lane import row_is_multiple_of
+    from .promote_output_axis import traced_tensor_test
 
     env = CompileEnvironment.current()
     if state.device_function.cute_state.split_store_owners:
@@ -11320,7 +11329,11 @@ def _cute_flat_gather_sink_pointer(
     stride = tensor.stride(tensor_dim)
     if not (isinstance(stride, int) and stride == 1):
         return None
-    split = match_flat_gather_lane(raw_subscript[position], env)
+    if graphs and (
+        env.config_spec.unversioned_aot_code or not traced_tensor_test()(tensor)
+    ):
+        return None
+    split = match_flat_gather_lane(raw_subscript[position], env, graphs=graphs)
     if split is None:
         return None
     wrapper = next(
@@ -12968,6 +12981,12 @@ def _(state: CodegenState) -> object:
         flat_gather = _cute_flat_gather_sink_pointer(
             state, tensor, subscript, site.index_exprs, site.tensor_name
         )
+        through_graphs = flat_gather is None
+        if through_graphs:
+            flat_gather = _cute_flat_gather_sink_pointer(
+                *(state, tensor, subscript, site.index_exprs, site.tensor_name),
+                graphs=state.codegen.codegen_graphs,
+            )
         if flat_gather is not None:
             from .device_state import CuteVloopLoadFact
 
@@ -12991,6 +13010,7 @@ def _(state: CodegenState) -> object:
                     dtype=tensor.dtype,
                     eviction_suffix=eviction_suffix,
                     whole_chunks_in_tensor=whole_chunks,
+                    through_graphs=through_graphs,
                 )
             )
         else:

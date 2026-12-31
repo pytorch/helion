@@ -1071,6 +1071,10 @@ class CuteVloopLoadFact:
     # and the chunk bases are V-aligned), so a chunk straddling a dynamic
     # tile extent may be loaded whenever its first lane is in bounds.
     whole_chunks_in_tensor: bool = False
+    # A gather that is found through the graphs around its loop only
+    # (``_cute_flat_gather_sink_pointer``).  A V-loop that does not sink with it is
+    # tried without it.
+    through_graphs: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

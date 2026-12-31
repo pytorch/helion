@@ -50,6 +50,7 @@ from ...language import view_ops
 from ..compile_environment import CompileEnvironment
 from .analysis.match_common import node_tensor
 from .gathered_bounds import _adds_unit_dims
+from .gathered_bounds import outer_value
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Argument
 
     from ..device_ir import DeviceIR
+    from ..device_ir import GraphInfo
 
 _INTEGER_DTYPES = frozenset(
     {torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64}
@@ -128,11 +130,15 @@ def _block_id_of_size(env: CompileEnvironment, size: object) -> int | None:
 
 
 def _tile_index_block(
-    node: object, env: CompileEnvironment, *, tile_index_loads: bool = True
+    node: object,
+    env: CompileEnvironment,
+    *,
+    tile_index_loads: bool = True,
+    graphs: Sequence[GraphInfo] = (),
 ) -> int | None:
     """The block id of a (broadcast view of a) bare ``tile_index`` node;
-    ``tile_index_loads`` as for :func:`match_flat_gather_lane`."""
-    current = node
+    ``tile_index_loads`` and ``graphs`` as for :func:`match_flat_gather_lane`."""
+    current = outer_value(node, graphs)
     while isinstance(current, Node) and current.op == "call_function":
         if current.target is tile_ops.tile_index:
             value = node_tensor(current)
@@ -141,17 +147,17 @@ def _tile_index_block(
             return _block_id_of_size(env, value.shape[0])
         if not _is_broadcast_view(current, tile_index_loads=tile_index_loads):
             return None
-        current = current.args[0]
+        current = outer_value(current.args[0], graphs)
     return None
 
 
-def _keeps_index_values(node: object) -> bool:
+def _keeps_index_values(node: object, graphs: Sequence[GraphInfo] = ()) -> bool:
     """Whether the views between ``node`` and the ``tile_index`` under it
     keep every index value: a dtype conversion among them must be to an
     integer dtype that holds every value of the one it converts (``int32``
     to ``int64``), not one that can wrap an index (``int32`` to ``uint8``).
     An index is not negative, so the dtypes' largest values decide."""
-    current = node
+    current = outer_value(node, graphs)
     while isinstance(current, Node) and current.target is not tile_ops.tile_index:
         if current.target is torch.ops.prims.convert_element_type.default:
             source = node_tensor(current.args[0])
@@ -164,7 +170,7 @@ def _keeps_index_values(node: object) -> bool:
                 or torch.iinfo(converted.dtype).max < torch.iinfo(source.dtype).max
             ):
                 return False
-        current = current.args[0]
+        current = outer_value(current.args[0], graphs)
     return True
 
 
@@ -215,6 +221,7 @@ def match_flat_gather_lane(
     *,
     tile_index_loads: bool = True,
     broadcast_terms: bool = True,
+    graphs: Sequence[GraphInfo] = (),
 ) -> FlatGatherLaneSplit | None:
     """Match an integer index tensor ``row + tile_index(block)``.
 
@@ -230,7 +237,10 @@ def match_flat_gather_lane(
     only, not the ``hl.load`` a root grid tile's ``tile.index[:, None]``
     traces to.  Without ``broadcast_terms`` both terms must have the
     index's rank, where the add otherwise broadcasts a term of lower rank
-    from the right.
+    from the right.  With ``graphs``, those being lowered, an input of a
+    rolled reduction's loop graph is the value it stands for: the tile index
+    of ``x_flat[1024 * hl.arange(m)[:, None] + tile_n.index]`` in a sum over
+    its rows, traced ahead of the loop.
     """
     if not isinstance(index, Node) or index.op != "call_function":
         return None
@@ -242,11 +252,13 @@ def match_flat_gather_lane(
     if index_value is None or index_value.dtype not in _INTEGER_DTYPES:
         return None
     for lane_term, row in (index.args, index.args[::-1]):
-        block_id = _tile_index_block(lane_term, env, tile_index_loads=tile_index_loads)
+        block_id = _tile_index_block(
+            lane_term, env, tile_index_loads=tile_index_loads, graphs=graphs
+        )
         if (
             block_id is None
             or not isinstance(row, Node)
-            or not _keeps_index_values(lane_term)
+            or not _keeps_index_values(lane_term, graphs)
         ):
             continue
         lane_value = node_tensor(lane_term)
