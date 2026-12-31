@@ -15,6 +15,7 @@ import typing
 from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import Protocol
+import weakref
 
 import sympy
 import torch
@@ -136,11 +137,37 @@ def _symbolic_like(value: object, other: object) -> object:
     return symbolic - symbolic + value
 
 
+# The number of each module that generated code imports, by the module's ``id`` and
+# name, and the numbers that are left for each name.
+_module_numbers: dict[tuple[int, str], tuple[Callable[[], object], int]] = {}
+_numbers_left: dict[str, Iterator[int]] = {}
+
+
+def _module_number(name: str, module: object) -> int:
+    """1 for the first module ``name`` that generated code imports, 2 for the next one:
+    a program can load two files as ``rows``, or one file twice."""
+    key = id(module), name
+    known = _module_numbers.get(key)
+    if known is None or known[0]() is not module:
+        numbers = _numbers_left.setdefault(name, itertools.count(1))
+        # Another object that a program puts into ``sys.modules`` is kept: a
+        # ``SimpleNamespace`` allows no weak reference.
+        held = (
+            weakref.ref(module)
+            if isinstance(module, types.ModuleType)
+            else lambda: module
+        )
+        known = _module_numbers[key] = held, next(numbers)
+    return known[1]
+
+
 class GlobalImport(NamedTuple):
     value: object
     module: str
     alias: str
     member: str | None = None
+    # (``_module_number``)
+    number: int = 1
 
     def __repr__(self) -> str:
         return f"<GlobalImport '{self.codegen()}'>"
@@ -151,7 +178,15 @@ class GlobalImport(NamedTuple):
                 return f"from {self.module} import {self.member} as {self.alias}"
             return f"from {self.module} import {self.member}"
         if self.alias is not None:
-            return f"import {self.module} as {self.alias}"
+            line = f"import {self.module} as {self.alias}"
+            if self.number > 1:
+                # ``import rows as _source_module, rows as _source_module_2``: nothing
+                # reads the second name.  It makes this code another one than that of
+                # the same kernel in the first module ``rows``.  ``PyCodeCache`` loads a
+                # source once, so the wrapper and the stages of a split kernel would
+                # have the globals of the first module.
+                line += f", {self.module} as {self.alias}_{self.number}"
+            return line
         return f"import {self.module}"
 
 
@@ -779,6 +814,7 @@ class HostFunction:
                 value=module,
                 module=module_name,
                 alias=SOURCE_MODULE,
+                number=_module_number(module_name, module),
             )
         return AttributeOrigin(GlobalOrigin(SOURCE_MODULE), name)
 
@@ -808,6 +844,7 @@ class HostFunction:
                 value=module,
                 module=module_name,
                 alias=self._unused_import_alias(),
+                number=_module_number(module_name, module),
             )
         return AttributeOrigin(
             GlobalOrigin(self.global_imports[module_name].alias), name

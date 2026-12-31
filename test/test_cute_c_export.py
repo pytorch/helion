@@ -38,6 +38,7 @@ from helion._testing import EXAMPLES_DIR
 from helion._testing import import_path
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import load_generated_module
 from helion._testing.paged_attention_batch import kernel_arguments
 from helion._testing.paged_attention_batch import paged_batch
 from helion.experimental import cute_export
@@ -930,6 +931,39 @@ def test_a_launch_that_reads_a_global_tensor_is_refused(tmp_path: Path) -> None:
     for kernel in (_plus_table, _plus_local_table, _plus_listed_table):
         with pytest.raises(NotImplementedError, match="global or a closure"):
             cute_export.export_cute_kernel_to_c(kernel, (x,), None, tmp_path, "table")
+
+
+_READS_ITS_MODULE = """
+import helion
+import helion.language as hl
+import torch
+
+LIMITS = [torch.float32]
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def doubled(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty((32,), dtype=LIMITS[0])
+    for i in hl.tile(32):
+        out[i] = 2 * x[i]
+    return out
+"""
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_an_export_reads_the_globals_of_its_own_module(tmp_path: Path) -> None:
+    # PyCodeCache finds loaded code by its text.
+    (tmp_path / "exported_rows.py").write_text(_READS_ITS_MODULE)
+    x = torch.randn(32, device=DEVICE)
+    first = load_generated_module(tmp_path / "exported_rows.py")
+    _c_export._capture(first.doubled, (x,), None, 16)
+    second = load_generated_module(tmp_path / "exported_rows.py")
+    second.doubled.bind((x,))
+    first.LIMITS[0] = torch.bfloat16
+    (launch,) = _c_export._capture(second.doubled, (x,), None, 16)
+    dtypes = [arg.dtype for arg in launch.args if isinstance(arg, torch.Tensor)]
+    assert dtypes == [torch.float32, torch.float32]
 
 
 def test_a_function_variable_named_like_an_import_is_no_module_read() -> None:

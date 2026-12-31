@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import linecache
 import math
 import struct
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 from unittest.mock import Mock
 from unittest.mock import patch
@@ -19,9 +22,11 @@ from helion._testing import matchesBackends
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import load_generated_module
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.external import _ExternalKernelAdapter
 from helion.autotuner.external import create_user_config_spec
+from helion.autotuner.precompile_future import _serialize_compiled_fn
 import helion.language as hl
 from helion.runtime.config import _config_key
 from helion.runtime.config_cache import ConfigCache
@@ -542,3 +547,86 @@ def test_unhashable_container_subclass_is_conservatively_keyed_without_copy_hook
     assert "before" in repr(cache)
     assert cache.popitem()[1] == "before"
     assert not cache
+
+
+_READS_ITS_MODULE = """
+import helion
+import helion.language as hl
+import torch
+
+LIMITS = [torch.float32]
+BIAS = 1.0
+
+
+@helion.kernel(autotune_effort="none")
+def doubled(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty((32,), dtype=LIMITS[0])
+    for tile in hl.tile(32):
+        out[tile] = 2 * x[tile]
+    return out
+
+
+def shift(value):
+    return value + BIAS
+"""
+
+
+def _elementwise():
+    @helion.kernel(autotune_effort="none")
+    def apply(x: torch.Tensor, function) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = function(x[tile])
+        return out
+
+    return apply
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("alias", ["_source_module", "_global_source0"])
+def test_two_modules_of_one_name_keep_their_globals(tmp_path, alias):
+    # The two files have one text, and both modules have this name.
+    name = f"rows{alias}"
+    codes = []
+    for number in range(2):
+        path = tmp_path / str(number) / f"{name}.py"
+        path.parent.mkdir()
+        path.write_text(_READS_ITS_MODULE)
+        module = load_generated_module(path)
+        if alias == "_source_module":
+            bound = cpu_bind(module.doubled, (torch.empty(32),))
+        else:
+            bound = cpu_bind(_elementwise(), (torch.empty(32), module.shift))
+        config = bound.config_spec.default_config()
+        codes.append(bound.to_code(config))
+        with patch.object(bound.env.backend, "after_compile"):
+            wrapper = bound.compile_config(config)
+        assert wrapper.__globals__[alias] is module
+        # The worker of a search gets the file of that module.
+        shipped = _serialize_compiled_fn(wrapper).source_modules
+        assert shipped == [(name, str(path))]
+        # ``torch.compile`` and exported files load the text by themselves.
+        (tmp_path / "text.py").write_text(codes[-1])
+        assert vars(load_generated_module(tmp_path / "text.py"))[alias] is module
+    first, second = (
+        next(line for line in code.splitlines() if line.startswith(f"import {name} "))
+        for code in codes
+    )
+    assert first == f"import {name} as {alias}"
+    assert second == f"{first}, {name} as {alias}_2"
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_an_object_that_is_no_module_can_hold_a_kernel(monkeypatch):
+    # A ``SimpleNamespace`` allows no weak reference.
+    name = "rows_in_a_namespace"
+    file = f"<{name}>"
+    lines = _READS_ITS_MODULE.splitlines(keepends=True)
+    monkeypatch.setitem(linecache.cache, file, (len(lines), None, lines, file))
+    for holder in (SimpleNamespace(__name__=name), ModuleType(name)):
+        monkeypatch.setitem(sys.modules, name, holder)
+        exec(compile(_READS_ITS_MODULE, file, "exec"), vars(holder))
+        bound = cpu_bind(holder.doubled, (torch.empty(32),))
+        with patch.object(bound.env.backend, "after_compile"):
+            wrapper = bound.compile_config(bound.config_spec.default_config())
+        assert wrapper.__globals__["_source_module"] is holder

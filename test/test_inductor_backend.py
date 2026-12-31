@@ -7998,7 +7998,8 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         def stand_in(bound_kernel, args, **kwargs):
             self.assertIsNot(bound_kernel.kernel, module.kernel)
             config = bound_kernel.config_spec.default_config()
-            self.assertIn("as _source_module\n", bound_kernel.to_triton_code(config))
+            code = bound_kernel.to_triton_code(config)
+            self.assertRegex(code, r" as _source_module(,|\n)")
             bound_kernel.compile_config(config)
             return SimpleNamespace(autotune=lambda skip_cache: config)
 

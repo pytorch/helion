@@ -30,6 +30,7 @@ from torch.utils._sympy.functions import Min
 import helion
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
+from helion._testing.cute_codegen import load_generated_module
 from helion.experimental import cute_export
 from helion.experimental.cute_export import CuteKernelRange
 from helion.experimental.cute_export import CuteKernelTensor
@@ -469,6 +470,43 @@ def test_a_dynamic_kernel_dispatches_its_ranges_by_m(tmp_path: Path) -> None:
         export.launch(
             a, bias, torch.empty(1000, 64, device=DEVICE).t().contiguous().t()
         )
+
+
+_READS_ITS_MODULE = """
+import helion
+import helion.language as hl
+import torch
+
+LIMITS = [torch.float32]
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=False)
+def doubled(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty(x.shape, dtype=LIMITS[0])
+    for i, j in hl.tile(x.shape):
+        out[i, j] = 2 * x[i, j]
+    return out
+"""
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_an_export_reads_the_globals_of_its_own_module(tmp_path: Path) -> None:
+    # PyCodeCache finds loaded code by its text.
+    (tmp_path / "exported_rows.py").write_text(_READS_ITS_MODULE)
+    x = torch.randn(100, 64, device=DEVICE)
+    args = cute_export.symbolic_arguments((x,), ({0: Dim("M", min=2, max=4096)},))
+    modules, exports = [], []
+    for name in ("first", "second"):
+        modules.append(load_generated_module(tmp_path / "exported_rows.py"))
+        exports.append(
+            cute_export.export_cute_kernel_to_c(
+                modules[-1].doubled, args, [(2, None, _SMALL)], tmp_path, name
+            )
+        )
+    for module, export in zip(modules, exports, strict=True):
+        (launch,) = export.launches
+        assert launch.host_function.__globals__["_source_module"] is module
 
 
 @pytest.mark.cuda
