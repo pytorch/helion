@@ -20,6 +20,8 @@ from helion._testing.cute_row_reduction import scale_by_row_sum
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
 from helion._testing.cute_row_reduction import staged_row_sum_into
+from helion._testing.cute_row_reduction import threads_load_operands
+from helion._testing.cute_row_reduction import unit_rows_of_heads
 import helion.language as hl
 
 
@@ -783,3 +785,66 @@ def test_softmax_sums_that_share_a_maximum() -> None:
     v = x.float() @ b.float() - 8
     torch.testing.assert_close(p, v.exp().sum(1, keepdim=True))
     torch.testing.assert_close(q, v.exp2().sum(1, keepdim=True))
+
+
+def test_threads_load_the_rows_of_a_whole_axis() -> None:
+    _requires_sm100()
+    # Read as w[k, n], the rows of w would go on into memory behind it.
+    x = torch.randint(-2, 3, (100, 256), device=DEVICE).bfloat16()
+    w = torch.randint(-2, 3, (192, 256), device=DEVICE).bfloat16()
+    out = torch.empty((100, 192), device=DEVICE, dtype=x.dtype)
+    bound = staged_row_sum_into._bind_isolated((x, w, out))
+    bound.compile_config(threads_load_operands())(x, w, out)
+    y = (x.float() @ w.float().T).bfloat16().float()
+    expected = (y - y.sum(1, keepdim=True)).bfloat16()
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+def test_threads_load_the_rows_of_a_head() -> None:
+    _requires_sm100()
+    # (A persistent kernel of one CTA whose threads load runs one tile.)
+    x = torch.randint(-2, 3, (100, 256), device=DEVICE).bfloat16()
+    w = torch.randint(-2, 3, (1, 64, 256), device=DEVICE).bfloat16()
+    out = torch.empty((100, 1, 64), device=DEVICE, dtype=x.dtype)
+    bound = unit_rows_of_heads._bind_isolated((x, w, out))
+    bound.compile_config(threads_load_operands())(x, w, out)
+    y = torch.einsum("mk,hnk->mhn", x.float(), w.float())
+    expected = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+def test_threads_load_the_rows_of_pairs() -> None:
+    _requires_sm100()
+    x = torch.randint(-2, 3, (100, 256), device=DEVICE).bfloat16()
+    w = torch.randint(-2, 3, (64, 2, 256), device=DEVICE).bfloat16()
+    out = torch.empty((100, 64, 2), device=DEVICE, dtype=x.dtype)
+    bound = paired_unit_rows._bind_isolated((x, w, out))
+    bound.compile_config(threads_load_operands())(x, w, out)
+    y = torch.einsum("mk,nsk->mns", x.float(), w.float())
+    expected = y / y.abs().amax((1, 2), keepdim=True)
+    torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("rows, blocks", [(4, [1, 16]), (4, None), (1, None)])
+def test_few_rows_of_a_whole_axis(rows: int, blocks: list[int] | None) -> None:
+    # (On any GPU: no tile of tcgen05's has so few rows.)
+    x = torch.randint(-2, 3, (rows, 64), device=DEVICE).bfloat16()
+    w = torch.randint(-2, 3, (32, 64), device=DEVICE).bfloat16()
+    out = torch.empty((rows, 32), device=DEVICE, dtype=x.dtype)
+    bound = staged_row_sum_into._bind_isolated((x, w, out))
+    config = helion.Config(block_sizes=blocks) if blocks else None
+    bound.compile_config(config or bound.config_spec.default_config())(x, w, out)
+    y = (x.float() @ w.float().T).bfloat16().float()
+    expected = (y - y.sum(1, keepdim=True)).bfloat16()
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+def test_few_rows_of_pairs() -> None:
+    x = torch.randint(1, 3, (1, 64), device=DEVICE).bfloat16()
+    w = torch.randint(-2, 3, (16, 2, 64), device=DEVICE).bfloat16()
+    out = torch.empty((1, 16, 2), device=DEVICE, dtype=x.dtype)
+    bound = paired_unit_rows._bind_isolated((x, w, out))
+    bound.compile_config(bound.config_spec.default_config())(x, w, out)
+    y = torch.einsum("mk,nsk->mns", x.float(), w.float())
+    expected = y / y.abs().amax((1, 2), keepdim=True)
+    torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
