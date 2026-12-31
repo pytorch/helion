@@ -53,7 +53,8 @@ _GELU_ERF_FAST_C3 = 0.0370509493
 _GELU_ERF_FAST_C5 = -0.0003588524
 _GELU_ERF_FAST_X2_MAX_HEX = "0f41A00000"  # 20.0f
 
-# Libdevice ``__nv_erff`` exact polynomial coefficients (CUDA 13 / sm_100):
+# Libdevice ``__nv_erff`` exact polynomial coefficients (CUDA 13.2 / sm_100; those of
+# 13.0 differ):
 #   |x| >= ERF_THR: copysign(1 - ex2(-|x + x * P_big(|x|)|), x)
 #   |x| <  ERF_THR: x + x * P_small(x^2)
 # Evaluating both branches in packed f32x2 FFMA2 and selecting per lane matches
