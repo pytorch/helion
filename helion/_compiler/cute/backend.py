@@ -4887,6 +4887,7 @@ class CuteBackend(Backend):
             "_cute_exact_div_fast_f32x2": "from helion._compiler.cute.device.ptx import exact_div_fast_f32x2 as _cute_exact_div_fast_f32x2",
             "_cute_exp_f32x2_parts": "from helion._compiler.cute.device.ptx import exp_f32x2_parts as _cute_exp_f32x2_parts",
             "_cute_erf_f32x2": "from helion._compiler.cute.epilogue_helpers import erf_f32x2 as _cute_erf_f32x2",
+            "_cute_ldsm_x4_trans_b16": "from helion._compiler.cute.vec_utils import ldsm_x4_trans_b16 as _cute_ldsm_x4_trans_b16",
             "_cute_log1p_f32x2": "from helion._compiler.cute.epilogue_helpers import log1p_f32x2 as _cute_log1p_f32x2",
             "_cute_tanh_f32x2": "from helion._compiler.cute.epilogue_helpers import tanh_f32x2 as _cute_tanh_f32x2",
             "_cute_half_packet_extremum_f32": "from helion._compiler.cute.device.half_extrema import half_packet_extremum_f32 as _cute_half_packet_extremum_f32",

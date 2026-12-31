@@ -543,6 +543,13 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         y.  Otherwise it stores one value at a time and has neighbouring y, whose
         packets the pass then reads whole (``staged_loads._read_strip``).
 
+        A thread with a few y stores a packet of x at once only where the tile of x is
+        the innermost loop.  In ``out[z, x, y] = a[z, y, x]`` it is not, and the seed of
+        such a tile names an order that ends with it: that made 128 of 128 seeds of 76
+        such kernels faster on a GB300, 1.1x to 5.3x.  With one y a thread the packets
+        are stored in any order and the written one stays: the other took up to 1.5x as
+        long.  It stays beside a store that lies otherwise (``_alike``), too.
+
         Whether a tile stages, the pass decides on the generated body.  Where it
         refuses (a second load of ``a`` at another index), the tile loads directly.
 
@@ -653,6 +660,16 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             blocks = {
                 b: spec.block_sizes.block_id_lookup(b) for b in (x, y, *store.batch)
             }
+            orders = {
+                item.block_id: sorted(
+                    range(len(item.block_ids)), key=lambda i: item.block_ids[i] == x
+                )
+                for item in spec.loop_orders
+                if vector > 1
+                and stores_alike
+                and sizes[y] > counts[y]
+                and x in item.block_ids[:-1]
+            }
             if counts[x] * counts[y] < warp or any(
                 not block.min_size <= sizes[b] <= block.max_size
                 for b, block in blocks.items()
@@ -673,6 +690,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                         ),
                         "cute_staged_load": True,
                     }
+                    | (
+                        {"loop_orders": _seq_config_list(spec.loop_orders, orders)}
+                        if orders
+                        else {}
+                    )
                 )
             )
         return seeds, more
