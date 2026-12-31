@@ -1162,8 +1162,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## host-control-flow-binds-as-if-it-ran
 
 - Area: host scopes of loops and branches in type propagation
-  (`visit_For`, `visit_While`, `visit_If`, `LocalScope.merge_if_else`),
-  every backend.
+  (`visit_For`, `visit_While`, `visit_If`, `LocalScope.merge_if_else`,
+  `_call_nested_function`), every backend.
 - What is wrong: `visit_For` returns with the loop's scope still open,
   so nested host loops and branches bind a name otherwise than Python,
   with no error. A branch holding a host loop keeps its earlier bindings
@@ -1190,8 +1190,13 @@ inputs with two seeds, six element layouts and three loop layouts.
       factor = 2
   ```
 
-  leaves 0. A loop that may run no iteration binds as if it ran, and a
-  loop's `else` block is typed with the names from ahead of the loop.
+  leaves 0. A nested function with a host loop leaves its own scope open
+  as well: after `count = 2` and a host call `describe(5)` of such a
+  `def describe(count)`, the kernel reads 5 for its own `count`, and after
+  `scale = 2` and `assert n > 0, (describe(5), (scale := 3))` it reads 3 for
+  `scale` although the assertion holds (both bound on the CPU, CuTe and
+  Triton). A loop that may run no iteration binds as if it ran, and a loop's
+  `else` block is typed with the names from ahead of the loop.
   Measured in Triton's CPU interpreter, 42 of 454 nested kernels and 126
   of 384 kernels with maybe-empty loops or `else` blocks compute another
   value than Python.
@@ -1220,6 +1225,48 @@ inputs with two seeds, six element layouts and three loop layouts.
   unbound name. Checking unconditionally rejects skipped branches,
   while reporting only executed reads needs a device error signal
   and a way to observe it across asynchronous backends.
+- Pinned by: none.
+
+## host-assignment-that-python-skips-keeps-one-value
+
+- Area: type propagation of the wrapper (`visit_Compare`, `visit_Try`,
+  `visit_Assert`), every backend.
+- What is wrong: the trace gives a name one value where Python may have
+  skipped the assignment. Each form stands ahead of a loop with
+  `out[i] = scale * x[i]`, which has the wrong literal in the generated code
+  (bound on the CPU, CuTe and Triton):
+
+  ```python
+  scale = 2
+  ignored = n < 2 < (scale := 3)  # n = 5: Python stops, and scale is 2
+  ```
+
+  multiplies by 3, also with `2 < 1` in the place of `n < 2`, and so does
+
+  ```python
+  try:
+      scale = 2
+      assert n > 0, (scale := 3)  # n = 5: scale is 2
+  except AssertionError:
+      pass
+  ```
+
+  With `scale = 3`, `assert n > 0` and `scale = 2` in the `try`, a call with
+  `n = 0` multiplies by 2, where Python has 3. Without a value before it, the
+  kernel multiplies by 3 after `2 < 1 < (scale := 3)` and after
+  `assert n > 0, (scale := 3)`, and Python raises an UnboundLocalError.
+- Since: on `main` when the entry was added.
+- Why deferred: a name that may have either value has to merge its types.
+  Kernels that compile today have types that do not merge, such as
+  `limit = None` ahead of `0 < n <= (limit := x.size(0))`, or need the literal,
+  such as `"ab"[index]`. An operand behind a comparison that the trace finds
+  false cannot just be dropped: a later call can find `limits.which < 1` true
+  if the program sets that attribute of a module between the calls, and so can
+  a later step of a host loop, whose body is typed twice. A special case for two
+  constants, as in `2 < 1`, would leave the rest. A `try` needs the bindings
+  from each point where it can fail. A name that only a message assigns stays
+  known for the messages behind it, as in `assert n > 2, (why := "small")` ahead
+  of `assert n < 9, why`.
 - Pinned by: none.
 
 ## mutable-global-predicate-keeps-the-binding-call-value

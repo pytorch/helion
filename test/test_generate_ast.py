@@ -197,6 +197,98 @@ def _local_in_skipped_expressions(x, enabled: hl.constexpr):
     return out
 
 
+def _message_that_assigns(x, out, n: int):
+    assert n > 0, (out := x)  # noqa: RUF018 -- the assignment is the point
+    for tile in hl.tile(x.size(0)):
+        out[tile] = 2 * x[tile]
+    return out
+
+
+def _message_in_a_branch(x, out, n: int):
+    scale = 2
+    if n > 0:
+        assert n > 1, (scale := 3)  # noqa: RUF018 -- the assignment is the point
+    for tile in hl.tile(x.size(0)):
+        out[tile] = scale * x[tile]
+    return out
+
+
+def _message_through_a_function(x, out, n: int):
+    def describe(value):
+        for _ in range(2):
+            pass
+        return "small"
+
+    limit = None
+    if n > 0:
+        limit = 2
+        assert n > 1, describe(limit := 2)
+    assert limit, "no limit"
+    assert n > 0, (why := describe(x))
+    assert n < 9, why
+    for tile in hl.tile(x.size(0)):
+        out[tile] = 2 * x[tile]
+    return out
+
+
+def _message_that_passes_a_name_on(x, out, n: int):
+    def describe(value):
+        for _ in range(2):
+            pass
+        return "small"
+
+    assert n > 0, describe(out := x)  # noqa: RUF018 -- the assignment is the point
+    for tile in hl.tile(x.size(0)):
+        out[tile] = 2 * x[tile]
+    return out
+
+
+_untraceable = object()
+
+
+def _message_that_is_never_typed(x, out, n: int):
+    assert n > 0, [lambda: (_untraceable := 1) for _ in ()]
+    for tile in hl.tile(x.size(0)):
+        out[tile] = 2 * x[tile]
+    return out
+
+
+def _assertion_in_a_function(x, out, n: int):
+    scale = 2
+
+    def check(value):
+        assert value > 0, "not positive"
+        if value > 1:
+            scale = "large"  # a local of ``check``
+        return scale
+
+    check(n)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = scale * x[tile]
+    return out
+
+
+def _message_that_the_next_one_reads(x, out, n: int):
+    assert n > 0, (why := "small")
+    assert n < 9, why
+    for tile in hl.tile(x.size(0)):
+        out[tile] = 2 * x[tile]
+    return out
+
+
+def _caught_message_that_assigns(x, out, n: int):
+    scale = 3
+    caught = False
+    try:
+        assert n > 5, (scale := 2)  # noqa: RUF018 -- the assignment is the point
+    except AssertionError:
+        caught = True
+    assert caught or scale == 3
+    for tile in hl.tile(x.size(0)):
+        out[tile] = scale * x[tile]
+    return out
+
+
 def _comprehension_target_is_private(x):
     out = torch.empty_like(x)
     items = [host_scale + 1 for host_scale in (1, 2)]
@@ -1807,6 +1899,30 @@ class TestLexicalBindings(RefEagerTestDisabled, TestCase):
                 )
                 if result is not None:
                     torch.testing.assert_close(result, x * 2, rtol=0, atol=0)
+
+    def test_the_message_of_an_assertion_leaves_the_names_alone(self):
+        # The kernel stores into ``out``, and gets the scale of a call that goes on
+        # behind an assertion that failed.
+        for kernel, argument in (
+            (_message_that_assigns, " out,"),
+            (_message_in_a_branch, " out,"),
+            (_message_through_a_function, " out,"),
+            (_message_that_passes_a_name_on, " out,"),
+            (_message_that_is_never_typed, " out,"),
+            (_assertion_in_a_function, " out,"),
+            (_message_that_the_next_one_reads, " out,"),
+            (_caught_message_that_assigns, " scale,"),
+        ):
+            x = torch.arange(8.0)
+            code, result = _bind_and_interpret(kernel, x, x * 0, 3)
+            (launch,) = (
+                line
+                for line in _statements(code)
+                if "_launcher(" in line and "def " not in line
+            )
+            assert argument in launch, (kernel, launch)
+            if result is not None:
+                torch.testing.assert_close(result, x * 2, rtol=0, atol=0)
 
     def test_short_circuit_cannot_introduce_a_binding(self):
         @helion.kernel(static_shapes=True)
