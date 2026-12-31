@@ -1296,6 +1296,10 @@ class Backend(abc.ABC):
     # automatic index width Int64. Triton refuses an access that Int32 cannot reach.
     widens_for_created_tensors: bool = False
 
+    # A backend where adding a padded lane to a signed 64-bit coordinate
+    # can overflow before the mask runs uses this unsigned carrier instead.
+    unsigned_lane_offset_type: str | None = None
+
     def tile_index_dtype(
         self, index_dtype: torch.dtype, *, serial_device_lane: bool = False
     ) -> torch.dtype:

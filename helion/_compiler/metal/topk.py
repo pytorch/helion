@@ -694,21 +694,15 @@ def _lane_loop(fn: DeviceFunction, block_id: int) -> tuple[str, int] | None:
     return None
 
 
-def _refuse_counter_overflow(extent: sympy.Expr, block_size: int) -> None:
-    """Refuse a rolled top-k whose loop counter could pass ``INT_MAX``.
-
-    The printer's loop counters are ``int`` (KNOWN_GAPS.md,
-    ``metal-loop-counter-overflows-int``): a loop over ``extent`` in steps of
-    ``block_size`` ends with the counter at ``extent`` rounded up to a step.
-    A symbolic extent, which could take any size at launch, is not rolled
-    (``MetalBackend.rolls_topk``) and is refused here should one reach it.
-    """
-    if extent.is_Integer and -(-int(extent) // block_size) * block_size < 2**31:
+def _check_rolled_extent(extent: sympy.Expr) -> None:
+    """Each live position must fit below the uint sentinel ``_INDEX_NONE``.
+    The loop counter itself widens where needed (``loop_counter``)."""
+    if extent.is_Integer and int(extent) < 2**32:
         return
     raise exc.BackendUnsupported(
         "metal",
-        f"torch.topk rolled over a dim of size {extent} in steps of "
-        f"{block_size}: the loop's int counter could pass 2**31 - 1; leave "
+        f"torch.topk rolled over a dim of size {extent}: a position could "
+        "reach the uint sentinel 2**32 - 1; leave "
         "the dimension persistent (reduction_loops=None)",
     )
 
@@ -763,9 +757,8 @@ def codegen_topk_metal(ctx: LoweringContext, node: Node) -> object:
     rolled = isinstance(strategy, LoopedReductionStrategy)
     if rolled:
         assert isinstance(strategy, LoopedReductionStrategy)
-        _refuse_counter_overflow(
-            env.specialize_expr(env.block_sizes[strategy.block_index].numel),
-            strategy.block_size,
+        _check_rolled_extent(
+            env.specialize_expr(env.block_sizes[strategy.block_index].numel)
         )
     if k == 0:
         # After the guard: the loop the roller made for an empty selection

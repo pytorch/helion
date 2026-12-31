@@ -3865,7 +3865,8 @@ def pipeline_tile_copies(
     loop_var: str,
     start: str,
     end: str,
-    step: str,
+    counter: str,
+    next_offset: str,
     pad: str,
     state: EmitState,
     expr: Callable[[ast.expr], str],
@@ -3928,17 +3929,17 @@ def pipeline_tile_copies(
             before += [f"{pad}{copy.bits} {reg}_next = {copy.zero};" for reg in regs]
             before += [
                 f"{pad}if ({start} < {end}) {{",
-                f"{pad}    const int {loop_var} = {start};",
+                f"{pad}    const {counter} {loop_var} = {start};",
             ]
             before += [f"{pad}{line}" for line in loads] + [f"{pad}}}"]
             top += [f"{pad}    {copy.bits} {reg} = {reg}_next;" for reg in regs]
             ahead += [f"{pad}    {line}" for line in loads]
     if ahead:
         top += [
-            f"{pad}    if ({loop_var} + {step} < {end}) {{",
-            f"{pad}        const int _pipe_next = {loop_var} + {step};",
+            f"{pad}    if ({next_offset} < {end}) {{",
+            f"{pad}        const {counter} _pipe_next = {next_offset};",
             f"{pad}        {{",
-            f"{pad}            const int {loop_var} = _pipe_next;",
+            f"{pad}            const {counter} {loop_var} = _pipe_next;",
             *(f"{pad}        {line}" for line in ahead),
             f"{pad}        }}",
             f"{pad}    }}",
@@ -4427,6 +4428,8 @@ def prefetch_loads(
     body: list[ast.stmt],
     loop_var: str,
     end: str,
+    counter: str,
+    saturated_next: str | None,
     pad: str,
     state: EmitState,
     emit_body: Callable[
@@ -4578,12 +4581,17 @@ def prefetch_loads(
                                 early[key] = f"_early_{state.early_count + len(early)}"
         # The emission reuses the elements whether or not any load moves.
         state.prefetch[stmt] = (k, early, elements, frozenset(early_sides))
+        # Even the test for a next tile executes on the last iteration.
+        # Use the loop's saturating increment where an add could overflow.
+        nxt_offset = saturated_next or f"{loop_var} + {step * simdgroups}"
+        ahead_test = f"{nxt_offset} < {end}"
         if vector_sides or rows is not None:
-            ahead_test = f"{loop_var} + {step} < {end}"
-            if not any(line.strip().startswith(f"const int {NEXT_K} ") for line in top):
+            if not any(
+                line.strip().startswith(f"const {counter} {NEXT_K} ") for line in top
+            ):
                 top.append(
-                    f"{pad}    const int {NEXT_K} = ({ahead_test}) ? "
-                    f"{loop_var} + {step} : {loop_var};"
+                    f"{pad}    const {counter} {NEXT_K} = ({ahead_test}) ? "
+                    f"{nxt_offset} : {loop_var};"
                 )
             next_facts = dict(facts)
             next_facts[NEXT_K] = facts[k]
@@ -4669,7 +4677,7 @@ def prefetch_loads(
                 )
         if not early:
             continue
-        next_tile = f"{loop_var} + {step * simdgroups} < {end}"
+        next_tile = ahead_test
         state.early_count += len(early)
         for (ptr, rest, coeff), name in early.items():
             first = rest + Affine.of(int(coeff * begin))

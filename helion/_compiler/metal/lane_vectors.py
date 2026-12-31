@@ -153,6 +153,7 @@ from .lane_fold import pointer_base
 from .lane_fold import subscript_read
 from .lane_fold import tl_load
 from .lane_fold import tl_store
+from .loop_counter import NARROW_RANGE
 from .masked_branch import lane_call
 from .msl_expr import PURE_CALLS
 
@@ -551,6 +552,12 @@ class _LaneLoop:
             orelse=[],
             lineno=0,
         )
+        if extent < 2**31:
+            # Each complete run ends at most at extent.
+            assert isinstance(lanes_loop.iter, ast.Call)
+            lanes_loop.iter.keywords.append(
+                ast.keyword(NARROW_RANGE, ast.Constant(True))
+            )
         runs = _call(
             "range", [ast.Constant(0), ast.Constant(extent), ast.Constant(VECTOR_LANES)]
         )

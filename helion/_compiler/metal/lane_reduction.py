@@ -103,6 +103,7 @@ if TYPE_CHECKING:
 
 MARKER = "_metal_lane_reduce"
 ALIAS_CHECKS_PREFIX = "_METAL_LANE_ALIAS_CHECKS_"
+INDEPENDENT_BUFFERS_PREFIX = "_METAL_INDEPENDENT_BUFFERS_"
 
 #: The storage pairs a shader's launch checks (:func:`record_alias_checks`),
 #: a stored tensor first, each mapped to whether the call must prove the pair

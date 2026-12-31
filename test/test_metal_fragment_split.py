@@ -187,6 +187,37 @@ def five_groups(
 
 
 class TestFragmentSplit(TestCase):
+    def test_split_runtime_start(self) -> None:
+        @helion.kernel(**S)
+        def from_start(x: torch.Tensor, y: torch.Tensor, start: int) -> torch.Tensor:
+            m, k = x.size()
+            n = y.size(1)
+            out = torch.empty([m, n], dtype=F32, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=F32)
+                for tk in hl.tile(start, k):
+                    acc = torch.addmm(acc, x[tm, tk], y[tk, tn])
+                out[tm, tn] = acc
+            return out
+
+        # No group gets a tile. Even the second group's initial offset
+        # must fit before the loop gets a chance to test it against K.
+        args = (
+            torch.empty(16, 64, dtype=torch.float16),
+            torch.empty(64, 16, dtype=torch.float16),
+            2**63 - 1,
+        )
+        config = fragment_config([16, 16, 16], num_warps=2)
+        msl = render_msl(from_start, args, config)
+        header = next(line for line in msl.splitlines() if "for (long offset_" in line)
+        limit = "metal::numeric_limits<long>::max()"
+        delta = "_frag_sg * (long(_BLOCK_SIZE_2))"
+        self.assertIn(
+            f"((static_cast<long>(start)) > {limit} - {delta} ? {limit} : "
+            f"(static_cast<long>(start)) + {delta}); offset_2 < 64;",
+            header,
+        )
+
     def test_one_simdgroup(self) -> None:
         """At ``num_warps=1`` one SIMD group runs each K loop whole, with no
         SIMD group index and no combine.  The journal pins the MSL of a

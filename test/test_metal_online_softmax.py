@@ -166,8 +166,11 @@ def test_dynamic_rows_need_fusion():
     with patch.object(kernel.settings, "static_shapes", False):
         kernel.reset()
         try:
-            assert _reduction_loops(render_msl(kernel, args, config)) == 2
-            assert _reduction_loops(render_msl(kernel, args, ROLLED)) == 1
+            # A capture lacks the native plan's guard on the by-value
+            # stop. Both loops must handle a full-width row length.
+            loop = "for (long roffset_1 = 0; roffset_1 < "
+            assert render_msl(kernel, args, config).count(loop) == 2
+            assert render_msl(kernel, args, ROLLED).count(loop) == 1
         finally:
             kernel.reset()
 

@@ -175,22 +175,22 @@ class TestMetalTopkCodegen(unittest.TestCase):
         dynamic = helion.kernel(row_topk.fn, backend="metal", static_shapes=False)
         bound = dynamic.bind((x, 2048, True))
         self.assertNotIn("roffset", bound.to_code(bound.config_spec.default_config()))
-        # A run-time extent could pass a rolled loop's int counter's range,
+        # A run-time extent could reach the selection's uint sentinel,
         # so a top-k of fewer than the row offers no reduction loop to roll
         # (a static one does) ...
         for static, loops in ((False, []), (True, [None])):
             kernel = helion.kernel(row_topk.fn, backend="metal", static_shapes=static)
             config = kernel.bind((x, 16, True)).config_spec.default_config()
             self.assertEqual(len(config.get("reduction_loops", [])), len(loops))
-        # ... and a static extent whose last step passes it is refused.
-        huge = torch.empty(1, 1, dtype=torch.float16).expand(1, 2**31 - 1)
+        # ... and a static extent can step past INT_MAX while every live
+        # position still fits below the sentinel.
+        scalar = torch.empty(1, 1, dtype=torch.float16)
+        config = helion.Config(block_sizes=[1], num_warps=4, reduction_loops=[128])
         for k in (16, 0):
-            with self.assertRaisesRegex(exc.BackendUnsupported, "int counter"):
-                row_topk.bind((huge, k, True)).to_code(
-                    helion.Config.from_dict(
-                        {"block_sizes": [1], "num_warps": 4, "reduction_loops": [128]}
-                    )
-                )
+            args = (scalar.expand(1, 2**31 - 1), k, True)
+            self.assertIn("for (long roffset_1", render_msl(row_topk, args, config))
+            with self.assertRaisesRegex(exc.BackendUnsupported, "uint sentinel"):
+                row_topk.bind((scalar.expand(1, 2**32), k, True)).to_code(config)
 
     def test_tile(self) -> None:
         """A top-k over a tile counts positions from the tile's first

@@ -9238,25 +9238,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   contract that every search and the handoff read.
 - Pinned by: none.
 
-## metal-loop-counter-overflows-int
-
-- Area: the Metal printer (`helion/_compiler/metal/msl_ast_walker.py`),
-  every `range` and `tl.range` loop it emits.
-- What is wrong: Each loop counter is a signed `int`, so a loop whose last
-  trip ends at or past 2**31 overflows, which is undefined behavior in
-  MSL. A rolled row sum over
-  `torch.empty(1, 1, device="mps").expand(1, 2**31 - 1)` with
-  `block_sizes=[1], reduction_loops=[128]` renders the condition
-  `roffset_1 < 2147483647` with step `_REDUCTION_BLOCK_1`. The last
-  `+= 128` takes `roffset_1` from 2147483520 to 2**31. Metal configs have
-  no `index_dtype` to widen the counter.
-- Since: on `main` when the entry was added.
-- Why deferred: Every emitted loop shares the counter type, so widening it
-  changes code, register use and timing of every Metal kernel with a loop.
-  Descending `hl.grid` loops need a signed counter, and judging the change
-  takes Metal-wide measurements.
-- Pinned by: none.
-
 ## cute-launch-takes-another-element-type
 
 - Area: the CuTe launcher, for a launch through a bind's host function
@@ -9287,28 +9268,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   kernel and tensors, which the test binds under the modelled B200
   (`tcgen05_target`) and holds to one operand plan and no output
   descriptor there as well.
-
-## metal-mpp-int8-accumulates-through-float-before-m5
-
-- Area: Metal MPP matmuls of int8 operands into an int32 accumulator
-  (`metal_matmul="mpp"`, `mpp_matmul.py`). Measured wrong on an M4 Pro
-  under macOS 27. The M5 Max is exact. Other GPUs before the M5 are not
-  measured.
-- What is wrong: an int32 accumulator past 2**24 loses its low bits, as
-  a float32 sum would. Take int8 `x` (32 x 1072) and `y` (1072 x 128),
-  zero except `x[:, :1064] = 127`, `x[:, 1064] = 9`, `y[:1040] = 127`,
-  `y[1040:1064] = 1`, `y[1064] = 1`. Then
-  `acc = torch.addmm(acc, x[tm, tk], y[tk, :])` over `hl.tile(k)` from
-  int32 `hl.zeros` gives 2**24 + 1 everywhere in eager PyTorch and 2**24
-  from MPP at `block_sizes=[32, 16], num_warps=4`. Helion emits `int8_t`
-  operands and an `int` destination, so the rounding is inside MPP's
-  `matmul2d`.
-- Since: on `main` when the entry was added.
-- Why deferred: a fix picks another int8 lowering on the GPUs that round
-  (fragment or scalar path, or a split of K below 2**24). That changes
-  code and timing of every int8 MPP matmul there and needs measurements
-  on each GPU.
-- Pinned by: none.
 
 ## ref-eager-partial-tile-size-sums-padding
 
@@ -9900,71 +9859,48 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## metal-repeated-store-loop-unproven-storage
 
-- Area: Metal, a device loop repeated whole once per lane that stores to
-  a buffer argument (`register_repeated_stores`), with MPS storage the
-  allocator cannot vouch for (Torch 2.9 to 2.11, or a foreign DLPack
-  `MTLBuffer`).
-- What is wrong: each lane's pass stores before the next lane's pass
-  loads, where the program loads first. The launch refuses a shown
-  overlap but runs when `buffer_overlap._relation` returns None, so two
-  distinct handles over one allocation get the reorder. Inside
-  `for rows in hl.tile(4):` at `block_sizes=[4, 16]`,
-  `num_threads=[1, 16]`, this keeps the `cols` loop in the lane loop.
+- Area: Metal device loops repeated per lane where
+  `lane_fold.jam_lanes_into_loops` cannot restore tile order. The loop
+  stores to one buffer and reads or writes it at another address, or
+  accesses two buffers on storage the allocator cannot vouch for
+  (Torch 2.9 to 2.11 or a foreign DLPack `MTLBuffer`).
+- What is wrong: a lane can overwrite the next lane's input or change
+  which store writes an element last. For distinct arguments the launch
+  refuses a shown overlap. For an unproven pair or accesses to a
+  single buffer at potentially overlapping addresses it interleaves the
+  lanes in statement order where the lane jam applies, including the
+  four-row copy and reversal. Examples that can keep the loop whole
+  include more than 64 copies, lane-dependent control flow, a carry
+  between lanes, a live lane value after the loop, a top-k selection,
+  an atomic add or lane arrays beyond the per-thread budget.
+  Rendered on CPU for two [128, 32] tensors
+  with `lane_arg_relations` returning `((0, 1, False),)`,
+  `block_sizes=[128, 16]` and `num_threads=[1, 16]`, this still emits the
+  column loop inside the 128-lane loop. If distinct buffer handles
+  overlap with `out` one row ahead of `x`, row 0 overwrites row 1's input.
 
   ```python
-  for cols in hl.tile(32):
-      out[rows, cols] = x[rows, cols]
+  for rows in hl.tile(128):
+      for cols in hl.tile(32):
+          out[rows, cols] = x[rows, cols]
   ```
 
-  Rendered on a CPU, shifted views of one tensor are refused, and the
-  same call with the relation forced to None runs.
-- Since: on `main` at `57246ef7` without any check: there such a loop runs
-  on every overlapping call, shifted views of one tensor included (rendered
-  on a CPU). The check that refuses the overlaps a call shows came with
-  "[metal] Prove lane-loop memory effects and parallelize slice epilogues".
-- Why deferred: refusing unproven pairs would refuse every such MPS
-  launch on Torch 2.9 to 2.11. A precise fix needs an ownership proof or
-  a placement change shared with CuTe.
-- Pinned by: `test/test_metal_repeated_loop.py`,
-  `test_launch_refuses_unproven_pairs_only_where_the_schedule_needs_them_apart`;
-  `test/test_metal.py`,
-  `TestMetalLaneLoopReductions.test_store_loop_repeated_per_lane_runs_without_ownership_check`.
+  With one [128, 32] tensor and the same config, replacing the assignment
+  with `x[rows, cols] = x[127 - rows.index, cols]` emits the same loop
+  order. Row 127 reads the copy of itself already stored into row 0.
+  With `x[rows, cols] = 1.0` followed by
+  `x[127 - rows.index, cols] = 2.0`, the rendered order leaves rows
+  64 through 127 at 1 instead of 2.
 
-## metal-selected-loads-unproven-storage
-
-- Area: Metal masked loads made unconditional by `select_masked_loads`,
-  in kernels whose launch plans do not key on `lane_arg_relations`, with
-  storages the call cannot prove apart (Torch 2.9 to 2.11, or a foreign
-  DLPack `MTLBuffer`).
-- What is wrong: masked-off lanes read element 0 and discard it. That
-  read can race with another thread writing the same bytes through
-  another argument. Rendered on a CPU at `block_sizes=[8]`,
-  `num_threads=[8]`, with `x` and `out` 7-element float32
-  `torch.frombuffer` views of one allocation and `out` starting 6
-  elements before `x`, this loads `x` as
-  `_helion_masked(x[(mask ? index : 0)], ...)`.
-
-  ```python
-  @helion.kernel(backend="metal", static_shapes=True)
-  def shifted_copy(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-      for t in hl.tile(x.size(0)):
-          out[t] = hl.load(x, [t], extra_mask=t.index > 0)
-      return out
-  ```
-
-  The masked-off lane of `t = 0` reads `x[0]` while the thread of `t = 6`
-  writes those bytes as `out[6]`.
-- Since: on `main` when this entry was added. "[metal] Move bfloat lane runs
-  four lanes at a time as their bits" loads such buffers under their masks
-  in the kernels whose launch plans key on `lane_arg_relations`; a kernel
-  whose masked loads keep their slice positions keys on them ("[metal] Deal
-  slice lanes in blocks; keep a masked load's unmasked positions"), and so
-  does one whose config sets `metal_tile_stash` ("[metal] Read a tile
-  loop's loads from registers in a later loop over its tiles").
-- Why deferred: checking every kernel keys every launch plan on
-  `lane_arg_relations`, about 2 us more host time per launch on an M4
-  Pro, and changes masked-load code in working kernels.
-- Pinned by: none.
+- Since: on `main` at `57246ef7` without any overlap check. Reproduced
+  the in-place reversal at `b4cc1b1e8` and the two stores at `1f05186fc`
+  on `origin/main` by rendering MSL on CPU.
+- Why deferred: refusing unproven pairs would reject disjoint MPS
+  launches on older Torch. Different addresses in one buffer can also
+  belong to disjoint slices. Restoring order for arbitrary lane counts
+  and control flow needs a different placement or an ownership proof.
+- Pinned by: none for the remaining cases. `test/test_metal_repeated_loop.py`
+  checks the bounded copy, reversal, paired stores and reduction beside the copy.
 
 ## overlapping-captures-leave-the-streams-on-a-capture
 

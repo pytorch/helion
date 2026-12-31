@@ -66,7 +66,7 @@ def _lines(msl: str) -> bool:
 _M5 = (
     sys.platform == "darwin"
     and torch.backends.mps.is_available()
-    and (coop_layout.gpu_family() in ("M5", "M6"))
+    and coop_layout.gpu_family() in coop_layout.EXACT_INT8_FAMILIES
 )
 
 
@@ -160,11 +160,7 @@ class TestMppLinesMps(unittest.TestCase):
         """A line reduction's terms keep the accumulator's int32 type until
         the kernel converts them: each row's accumulator is 2**24 + 1, past
         float32's exact integers, and (acc - 2**24) sums to 128 per row.
-        On the M5 only: earlier GPUs' MPP int8 matmuls round the accumulator
-        past 2**24 with or without lines (KNOWN_GAPS.md,
-        metal-mpp-int8-accumulates-through-float-before-m5)."""
-        if not _M5:
-            self.skipTest("MPP's int32 accumulator is exact past 2**24 on M5 only")
+        Earlier GPUs carry the upper bits separately across K tiles."""
         k = 1072
         x = torch.zeros(32, k, dtype=torch.int8)
         y = torch.zeros(k, 128, dtype=torch.int8)
@@ -179,6 +175,7 @@ class TestMppLinesMps(unittest.TestCase):
             "lines_int",
         )
         self._lines_as_on_m5(msl)
+        self.assertEqual("_mpp_hi_" in msl, not _M5)
         torch.testing.assert_close(out.cpu(), torch.full((32,), 128.0))
 
     def test_attention_nan(self) -> None:

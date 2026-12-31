@@ -314,8 +314,7 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                     reach = 1 << (per_thread - 1).bit_length()
                     shape = (1, threads, max(lanes, min(reach, _REREAD_MAX_LANES)))
                     width = min(threads * shape[2], pass_high)
-                    # A pass loop's counter is a signed int: no wide tile
-                    # whose last step would pass INT_MAX.
+                    # Prefer wide tiles that still allow 32-bit counters.
                     if steps_fit_int(device_ir, dict.fromkeys(pass_block_ids, width)):
                         one_row.append(shape)
                 shapes = one_row + shapes
@@ -734,8 +733,8 @@ class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
     (``_stream_config``); where that layout does not fit, it is the row
     seed's 128 threads of 8 lanes over 1024-element pass blocks.  Both are
     sized for 2-byte elements, so only rows whose passes load nothing but
-    2-byte elements qualify, and only where the passes' ``int`` counters
-    cannot step past ``INT_MAX`` (``steps_fit_int``).
+    2-byte elements qualify. Offer these seeds only where the passes
+    can keep 32-bit counters (``steps_fit_int``).
     """
 
     name = "metal_streaming_reduction"

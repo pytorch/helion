@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import ast
 import re
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.metal import metal_jit
 from helion._compiler.metal.lane_fold import INSIDE_SLICE_GLOBAL
 from helion._compiler.metal.msl_ast_walker import _masked_positions_moved
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import _load
 from helion._testing.metal import elementwise_add
 from helion._testing.metal import previous_rows
 from helion._testing.metal import render_code_and_msl
@@ -74,6 +77,75 @@ def test_a_buffer_that_may_overlap_a_written_one_loads_under_its_mask() -> None:
     overlapping = render_msl(slice_row_sums_into, args, config, run_args=(x, out))
     assert "(mask_0 ? x[((indices_0 * 8) + (0 + indices_1))] : (0))" in overlapping
     assert kept not in overlapping, overlapping
+
+
+def test_bfloat_lane_loads_with_unclassified_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate MPS without the allocator ownership check. All three lanes
+    # can select a bfloat's bits when the wrapper allocates the sums. A
+    # caller's sums could alias x, so even a masked-off read of x[0] is unsafe.
+    x = torch.empty(37, 300, dtype=torch.bfloat16)
+    sums = torch.empty(37, dtype=x.dtype)
+    config = helion.Config(block_sizes=[1], num_warps=4)
+    monkeypatch.setattr(metal_jit, "lane_arg_relations", lambda args: ((0, 1, False),))
+    fresh = render_msl(slice_row_sums, (x,), config)
+    assert "inline bfloat _helion_masked(const device bfloat&" in fresh
+    assert fresh.count("_helion_masked(x[") == 3
+    caller = render_msl(slice_row_sums_into, (x, sums), config)
+    assert "_helion_masked(x[" not in caller
+    assert caller.count("? x[") == 3
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def shifted_copy(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for t in hl.tile(x.size(0)):
+        out[t] = hl.load(x, [t], extra_mask=t.index > 0)
+    return out
+
+
+def test_scalar_selection_rechecks_a_warm_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    # No slices or lane loops. Distinct storage handles, with x[0] at
+    # out[6]: the only conflicting read is the one a select would add.
+    memory = bytearray(13 * 4)
+    x = torch.frombuffer(memory, dtype=torch.float32, count=7, offset=24)
+    out = torch.frombuffer(memory, dtype=torch.float32, count=7)
+    apart = (torch.empty(7), torch.empty(7))
+    config = helion.Config(block_sizes=[8], num_threads=[8])
+    mod, _, _ = _load(shifted_copy, apart, config, module_key="scalar_selection")
+    compiler = Mock()
+    monkeypatch.setattr(torch.mps, "compile_shader", compiler)
+    mod.shifted_copy(*apart)
+    mod.shifted_copy(x, out)
+    mod.shifted_copy(*apart)
+    assert compiler.call_count == 2
+    fast, guarded = [call.args[0] for call in compiler.call_args_list]
+    assert "_helion_masked(x[" in fast
+    assert "_helion_masked(x[" not in guarded and "? x[indices_0] :" in guarded
+    monkeypatch.setattr(metal_jit, "lane_arg_relations", lambda args: ((0, 1, False),))
+    mod.shifted_copy(*apart)
+    assert compiler.call_count == 3
+    assert compiler.call_args.args[0] == guarded
+
+
+def test_fresh_output_keeps_selection_without_launch_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = torch.empty(7), torch.empty(7)
+    config = helion.Config(block_sizes=[8], num_threads=[8])
+    mod, _, _ = _load(elementwise_add, args, config, module_key="fresh_selection")
+    monkeypatch.setattr(
+        metal_jit, "lane_arg_relations", lambda args: ((0, 2, False), (1, 2, False))
+    )
+    compiler = Mock()
+    monkeypatch.setattr(torch.mps, "compile_shader", compiler)
+    mod.elementwise_add(*args)
+    assert "_helion_masked(x[" in compiler.call_args.args[0]
+    monkeypatch.setattr(
+        metal_jit, "lane_arg_relations", Mock(side_effect=AssertionError)
+    )
+    mod.elementwise_add(*args)
+    compiler.assert_called_once()
 
 
 def test_a_kernel_named_like_a_recorded_slice() -> None:

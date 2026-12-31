@@ -14,11 +14,12 @@ import torch
 
 import helion
 from helion._testing import skipUnlessBackends
-from helion._testing.metal import MPS_PROVES_BUFFERS_APART
 from helion._testing.metal import kernel_body
 from helion._testing.metal import run_with_msl
 import helion.language as hl
 from helion.runtime import capture_metal_launches
+
+DEVICE = "mps"
 
 pytestmark = skipUnlessBackends(["metal"])
 
@@ -33,12 +34,16 @@ _NAN_BITS = [0x7FC1, 0xFF81]
 
 
 @helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
-def _copy_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _copy_rows(
+    x: torch.Tensor, sums: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     # A row copied beside its sum, whose lanes the kernel unrolls; rows of
     # 300 are no multiple of the lanes, so each lane's load is masked.
     m, n = x.shape
     out = torch.empty_like(x)
-    total = torch.empty([m], dtype=torch.float32, device=x.device)
+    total = (
+        torch.empty([m], dtype=torch.float32, device=x.device) if sums is None else sums
+    )
     for tile_m in hl.tile(m):
         row = x[tile_m, :]
         out[tile_m, :] = row
@@ -66,22 +71,23 @@ def _rows(special: list[float]) -> torch.Tensor:
 @_requires_mps
 def test_masked_loads_keep_bfloat_subnormals() -> None:
     x = _rows(_SPECIALS)
-    (out, _), _, msl = run_with_msl(_copy_rows, (x.to("mps"),))
-    if MPS_PROVES_BUFFERS_APART:
-        assert "_helion_masked(x[" in kernel_body(msl)
+    (out, _), _, msl = run_with_msl(_copy_rows, (x.to(DEVICE),))
+    assert "_helion_masked(x[" in kernel_body(msl)
     assert torch.equal(out.cpu().view(torch.int16), x.view(torch.int16))
-    # Without the MPS allocator's ownership check (Torch 2.9 to 2.11) x may
-    # share memory with an output, so each load stays under its mask.
+    # The wrapper proves fresh outputs apart from x even without the MPS
+    # allocator's ownership check. A caller's row sums need that check,
+    # so without it each lane must load x under its mask.
+    total = torch.empty(x.size(0), dtype=torch.float32, device=DEVICE)
     with patch.object(torch._C, "_mps_host_alias_storage", None, create=True):
         (out, _), _, msl = run_with_msl(
-            _copy_rows, (x.to("mps"),), module_key="conditional"
+            _copy_rows, (x.to(DEVICE), total), module_key="conditional"
         )
     assert "_helion_masked(x[" not in kernel_body(msl)
+    assert "? x[" in kernel_body(msl)
     assert torch.equal(out.cpu().view(torch.int16), x.view(torch.int16))
     # The selects with x bound in constant memory, as MLX binds a small input.
-    (launch,) = capture_metal_launches(_copy_rows, (x.to("mps"),))
-    if MPS_PROVES_BUFFERS_APART:
-        assert "_helion_masked(x[" in kernel_body(launch.source)
+    (launch,) = capture_metal_launches(_copy_rows, (x.to(DEVICE),))
+    assert "_helion_masked(x[" in kernel_body(launch.source)
     device = "device bfloat* x [[buffer(0)]]"
     assert device in launch.source
     source = launch.source.replace(device, device.replace("device", "constant"))
@@ -101,7 +107,7 @@ def test_masked_loads_keep_bfloat_subnormals() -> None:
 
 @helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
 def _emulated_rows(
-    x: torch.Tensor, keep: torch.Tensor
+    x: torch.Tensor, keep: torch.Tensor, peaks: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # The round trips Inductor's emulate_precision_casts writes beside a row
     # reduction, whose lanes the kernel unrolls: bfloat loads widened and
@@ -117,6 +123,8 @@ def _emulated_rows(
         kept = keep[tile_m, :]
         pick[tile_m, :] = torch.where(kept, held, -held).to(torch.bfloat16)
         peak = held.amax(-1, keepdim=True)
+        if peaks is not None:
+            peaks[tile_m] = peak.squeeze(-1)
         scaled = ((held - peak) * 1.5).to(torch.bfloat16).to(torch.float32)
         picked = torch.where(held > 0, held, scaled)
         weight = kept.to(torch.bfloat16).to(torch.float32)
@@ -142,32 +150,37 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
 def test_converted_values_match_eager() -> None:
     # Signed zeros, infinities, NaN and the largest finite values; then bfloat
     # subnormals, which the copies keep as the rounding did (arithmetic on
-    # them flushes, as on origin/main).  Without the MPS allocator's ownership
-    # check (Torch 2.9 to 2.11) x's loads stay under their masks.
+    # them flushes, as on origin/main). A caller's peaks exercise the
+    # conditional loads just as a caller's sums do for _copy_rows.
     x = _rows([0.0, -0.0, math.inf, -math.inf, math.nan, 3.38e38, -3.38e38, -2.5])
     tiny = _rows(_SPECIALS)
     keep = torch.rand(37, 300, generator=torch.Generator().manual_seed(1)) > 0.3
-    for owned in (True, False):
+    for conditional in (False, True):
+        peaks = (
+            torch.empty(x.size(0), dtype=torch.float32, device=DEVICE)
+            if conditional
+            else None
+        )
         alias = (
-            None
-            if owned
-            else patch.object(torch._C, "_mps_host_alias_storage", None, create=True)
+            patch.object(torch._C, "_mps_host_alias_storage", None, create=True)
+            if conditional
+            else contextlib.nullcontext()
         )
         for values in (x, tiny):
-            with alias or contextlib.nullcontext():
+            with alias:
                 (out, trip, pick), _, msl = run_with_msl(
                     _emulated_rows,
-                    (values.to("mps"), keep.to("mps")),
-                    module_key="" if owned else "conditional",
+                    (values.to(DEVICE), keep.to(DEVICE), peaks),
+                    module_key="conditional" if conditional else "",
                 )
             body = kernel_body(msl)
-            if not owned or MPS_PROVES_BUFFERS_APART:
-                assert ("_helion_masked(x[" in body) == owned
             # Each lane rounds its scaled difference and its product, and
             # converts nothing else: its round trips, selects and bool are
             # bfloat values.
             lanes = body.count("trip[")
             assert lanes > 1
+            assert body.count("_helion_masked(x[") == (0 if conditional else lanes)
+            assert body.count("? x[") == (lanes if conditional else 0)
             assert body.count("helion_bf16_cast(") == 2 * lanes
             assert torch.equal(trip.cpu().view(torch.int16), values.view(torch.int16))
             expected = torch.where(keep, values, -values)

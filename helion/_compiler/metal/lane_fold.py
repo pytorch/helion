@@ -39,9 +39,9 @@ This is the tile's own order.  A Helion statement acts on the whole tile, as
 a Triton op acts on a whole block before the next op runs; the lane loop only
 serialized the block, which is valid until a statement needs every lane.
 
-:func:`jam_lanes_into_loops` jams lane loops for speed rather than validity:
-one around a ``for`` loop that loads a value no lane depends on, so the load
-runs once per iteration instead of once per lane.
+:func:`jam_lanes_into_loops` also jams loops to restore statement order
+across stores and possibly aliased accesses, or to share a lane-independent
+load across the lanes.
 
 Runs on the device body right before MSL emission, with no compile
 environment, so the fold carries its MSL accumulator type.
@@ -60,7 +60,9 @@ from typing import TypeVar
 from typing import cast
 
 from ... import exc
+from ._constants import MAX_THREADS_PER_THREADGROUP
 from .msl_expr import cast_source
+from .msl_expr import is_atomic_add
 from .reduction import combine_expr
 
 if TYPE_CHECKING:
@@ -211,6 +213,8 @@ def jam_lanes_into_loops(
     read_after: frozenset[str] = frozenset(),
     selections: frozenset[str] = frozenset(),
     taken: set[str] | None = None,
+    repeated: frozenset[frozenset[str]] = frozenset(),
+    constants: Mapping[str, int] | None = None,
 ) -> list[ast.stmt]:
     """Unroll and jam each lane loop around a ``for`` loop whose body loads
     a value that doesn't depend on the lane.
@@ -225,12 +229,17 @@ def jam_lanes_into_loops(
     A jam reorders every loop in the lane loop's body, so each of them must
     have such a load: a norm's reduction loop, which loads only its row,
     runs slower with its lanes interleaved, whatever a later loop shares.
+    An exception is a loop that stores beside an access the launch cannot
+    prove disjoint (a pair in ``repeated``) or accesses the stored buffer at
+    another address. Jamming runs each statement across all lanes before
+    the next, preserving both the inputs and the last writer.
 
     A loop is jammed only where :class:`LaneJam` can (no control flow on a
     lane-dependent value), where no value carries from one lane to the next
     (lane-dependent or not: a jam runs a lane-independent statement once) or
     out of the loop (*read_after*: the names read after *body* runs), within
-    :data:`MAX_JAMMED_COPIES` copies of a statement, where the lane arrays it
+    :data:`MAX_JAMMED_COPIES` copies of a statement (:data:`MAX_LANE_COPIES`
+    where restoring store order), where the lane arrays it
     copies fit :data:`MAX_LANE_ARRAY_BYTES`, and where the loop starts no
     top-k selection (a call of a function in *selections*, the sites' init
     helpers): copies of a selection would share its threadgroup scratch."""
@@ -249,9 +258,14 @@ def jam_lanes_into_loops(
         if (
             is_lane_loop(stmt)
             and not _calls(stmt, selections)
-            and (jam := _speed_jam(stmt, after, taken)) is not None
+            and (jam := _loop_jam(stmt, after, taken, repeated, out, constants))
+            is not None
         ):
-            out.extend(jam_lanes_into_loops(jam.jam(), after, selections, taken))
+            out.extend(
+                jam_lanes_into_loops(
+                    jam.jam(), after, selections, taken, repeated, constants
+                )
+            )
         elif isinstance(stmt, (ast.For, ast.If)):
             # A loop's next iteration reads what its body reads before
             # assigning it.
@@ -261,8 +275,12 @@ def jam_lanes_into_loops(
                 else after
             )
             jammed = copy.copy(stmt)
-            jammed.body = jam_lanes_into_loops(stmt.body, inner, selections, taken)
-            jammed.orelse = jam_lanes_into_loops(stmt.orelse, after, selections, taken)
+            jammed.body = jam_lanes_into_loops(
+                stmt.body, inner, selections, taken, repeated, constants
+            )
+            jammed.orelse = jam_lanes_into_loops(
+                stmt.orelse, after, selections, taken, repeated, constants
+            )
             out.append(jammed)
         else:
             out.append(stmt)
@@ -279,21 +297,98 @@ def _calls(tree: ast.AST, functions: frozenset[str]) -> bool:
     )
 
 
-def _speed_jam(
-    loop: ast.For, read_after: frozenset[str], taken: set[str] | None
+def _needs_store_order(
+    loop: ast.For,
+    repeated: frozenset[frozenset[str]],
+    prefix: list[ast.stmt],
+    constants: Mapping[str, int] | None,
+) -> bool:
+    """Keep pointwise updates rolled. Different addresses through the same
+    name can meet across lanes, even when both accesses are writes. Two
+    distinct names can also overlap at launch."""
+    from .store_disjoint import StoreOffsets
+
+    stores: dict[str, list[ast.Call]] = {}
+    for node in ast.walk(loop):
+        if is_store(node) and (base := pointer_base(node.args[0])) is not None:
+            stores.setdefault(base, []).append(node)
+    if not stores:
+        return False
+    if repeated:
+        touched = names_in(loop.body)
+        if any(pair <= touched and pair & stores.keys() for pair in repeated):
+            return True
+    for node in ast.walk(loop):
+        if subscript_read(node) in stores:
+            return True
+        if (load := tl_load(node)) is None:
+            continue
+        reader = pointer_base(load.args[0])
+        if reader is None or reader not in stores:
+            continue
+        address = ast.dump(load.args[0])
+        if any(ast.dump(store.args[0]) != address for store in stores[reader]):
+            return True
+    # Only stores by different lanes of this thread change order. Include
+    # the indices an earlier jam computed just before the lane loop.
+    offsets: StoreOffsets | None = None
+    nested = {
+        child
+        for node in ast.walk(loop)
+        if node is not loop and isinstance(node, (ast.For, ast.While))
+        for child in ast.walk(node)
+        if is_store(child)
+    }
+    for group in stores.values():
+        if len(group) < 2 and group[0] not in nested:
+            continue
+        if offsets is None:
+            offsets = StoreOffsets(
+                [*prefix, loop],
+                {},
+                (MAX_THREADS_PER_THREADGROUP,) * 3,
+                within=loop,
+                constants=constants,
+            )
+        if any(
+            store in nested and not offsets.disjoint_lanes(store) for store in group
+        ):
+            return True
+        addresses = {store: ast.dump(store.args[0]) for store in group}
+        for first, second in itertools.combinations(group, 2):
+            if addresses[first] == addresses[second]:
+                continue
+            if not offsets.disjoint(first, second):
+                return True
+    return False
+
+
+def _loop_jam(
+    loop: ast.For,
+    read_after: frozenset[str],
+    taken: set[str] | None,
+    repeated: frozenset[frozenset[str]],
+    prefix: list[ast.stmt],
+    constants: Mapping[str, int] | None,
 ) -> LaneJam | None:
     """The jam of *loop* if :func:`jam_lanes_into_loops` takes it."""
     extent = lane_extent(loop)
     if extent is None or extent < 2:
         return None
-    if extent * _copies_made(loop.body) > MAX_JAMMED_COPIES:
+    copies = extent * _copies_made(loop.body)
+    if copies > MAX_LANE_COPIES:
+        return None
+    ordered = _needs_store_order(loop, repeated, prefix, constants) and not any(
+        is_atomic_add(node) for node in ast.walk(loop)
+    )
+    if not ordered and copies > MAX_JAMMED_COPIES:
         return None
     jam = LaneJam(loop, taken=taken)
     if (
         jam.carried(_writes(loop) | jam.dependent)
         or jam.dependent & read_after
         or jam.lane_flow() is not None
-        or not _every_loop_shares_a_load(loop.body, jam.dependent)
+        or not (ordered or _every_loop_shares_a_load(loop.body, jam.dependent))
         or extent * _lane_array_bytes(loop.body, jam.dependent) > MAX_LANE_ARRAY_BYTES
     ):
         return None

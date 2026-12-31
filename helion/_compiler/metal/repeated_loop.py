@@ -1,4 +1,4 @@
-"""Memory-effect proof for a Metal loop kept whole by lane placement."""
+"""Memory-effect proofs for Metal lane loops and masked loads."""
 
 from __future__ import annotations
 
@@ -7,13 +7,16 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 from ... import exc
+from ..ast_extension import statement_from_string
 from ..device_function import TensorArg
 from .lane_alias import lane_argument_pair_overlaps
 from .lane_fold import is_lane_loop
+from .lane_fold import load_mask_other
 from .lane_fold import pointer_base
 from .lane_fold import subscript_read
 from .lane_fold import tl_load
 from .lane_fold import tl_store
+from .lane_reduction import INDEPENDENT_BUFFERS_PREFIX
 from .lane_reduction import add_alias_check
 from .msl_expr import PHILOX_UNIFORM
 
@@ -215,7 +218,45 @@ def prove_repeated_read_peer(
     return True
 
 
-def register_repeated_stores(fn: DeviceFunction, fn_def: ast.FunctionDef) -> None:
+def register_independent_buffers(
+    fn: DeviceFunction, fn_def: ast.FunctionDef, disjoint: set[frozenset[str]]
+) -> None:
+    """A selected load can read a masked-off element. Preserve the wrapper's
+    allocation proof at launch, including on Torch versions that cannot
+    identify their allocator's buffers. A pointwise kernel writing a fresh
+    output then needs no new launch guard."""
+    if not disjoint or not any(
+        (load := tl_load(node)) is not None and load_mask_other(load) is not None
+        for node in ast.walk(fn_def)
+    ):
+        return
+    renames = fn.variable_renames()
+    tensors = {arg.name for arg in fn.arguments if isinstance(arg, TensorArg)}
+    names = {renames.get(name, name): name for name in tensors}
+    if len(names) != len(tensors):
+        return
+    independent = tuple(
+        sorted(
+            name
+            for name, original in names.items()
+            if all(
+                frozenset((original, other)) in disjoint
+                for other in tensors
+                if other != original
+            )
+        )
+    )
+    if independent:
+        fn.codegen.module_statements.append(
+            statement_from_string(
+                f"{INDEPENDENT_BUFFERS_PREFIX}{fn_def.name} = {independent!r}"
+            )
+        )
+
+
+def register_repeated_stores(
+    fn: DeviceFunction, fn_def: ast.FunctionDef, disjoint: set[frozenset[str]]
+) -> None:
     """Check, at launch, each caller buffer that a device loop stores to
     inside a lane loop against the lane loop's other buffers.
 
@@ -224,16 +265,17 @@ def register_repeated_stores(fn: DeviceFunction, fn_def: ast.FunctionDef) -> Non
     loads before it stores; the reorder holds only while those buffers do
     not overlap.  A binding whose overlap facts show a pair overlapping
     refuses the config, so a search over it picks another.  Placement
-    emitted such loops unchecked, so the launch
-    (``lane_reduction.record_alias_checks``) refuses a call whose buffers
-    overlap and still runs one whose MPS storage the allocator does not
-    vouch for (KNOWN_GAPS.md, ``metal-repeated-store-loop-unproven-storage``)."""
+    emitted such loops unchecked, so the launch refuses a shown overlap
+    and asks ``lane_fold.jam_lanes_into_loops`` to run the lanes in tile
+    order on storage the allocator does not vouch for. Reads through
+    the writer's own name are visible to the jam without a launch check
+    (``lane_fold._needs_store_order``). See KNOWN_GAPS.md,
+    ``metal-repeated-store-loop-unproven-storage``, for loops it cannot jam."""
     renames = fn.variable_renames()
     tensors = {
         arg.name: arg.fake_value for arg in fn.arguments if isinstance(arg, TensorArg)
     }
     names = {renames.get(name, name): name for name in tensors}
-    disjoint = fn.proven_disjoint_tensor_pairs()
     checks = cast("AliasChecks", fn.backend_state)
 
     def bases(node: ast.AST, access: Callable[[ast.AST], ast.Call | None]) -> set[str]:

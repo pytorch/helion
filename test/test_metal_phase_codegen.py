@@ -30,6 +30,7 @@ from helion._compiler.metal.ticketed_phases import launch_dims
 from helion._compiler.metal.tile_completion import TILE_COMPLETION_GLOBAL
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import render_code_and_msl
 from helion._testing.metal import render_msl
 from helion._testing.metal_export import add_one
 from helion._testing.metal_fragment import fragment_atom
@@ -354,16 +355,25 @@ class TestMetalPhaseCodegen(unittest.TestCase):
         along y and so takes ``tid[1] < 1``."""
         split_k_matmul = import_example("split_k_barrier").split_k_matmul
         a, b = torch.randn(16, 4096), torch.randn(4096, 16)
-        code = split_k_matmul.bind((a, b)).to_code(
+        code, msl = render_code_and_msl(
+            split_k_matmul,
+            (a, b),
             helion.Config(
                 block_sizes=[16, 16, 16, 1, 1],
                 reduction_loops=[1024],
                 split_k=64,
                 pid_type="flat",
-            )
+            ),
         )
         self.assertIn("_block_dims=(128, 1, 1)", code)
         self.assertRegex(code, r"tl\.store\(tmp \+ [^\n]*, acc, None\)\n")
+        # The reduction steps past split_k by a whole block. MSL spells
+        # signed saturating addition addsat, including for a step of 128.
+        self.assertRegex(
+            msl,
+            r"roffset_(\d+) < split_k; roffset_\1 = "
+            r"metal::addsat\(roffset_\1, int\(_REDUCTION_BLOCK_\1\)\)",
+        )
         x = torch.randn(64, 64, dtype=torch.float16)
         code = scale_then_matmul.bind((x, x.clone())).to_code(
             helion.Config(block_sizes=[1, 64, 32, 32, 32], pid_type="flat")

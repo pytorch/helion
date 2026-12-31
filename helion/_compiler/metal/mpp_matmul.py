@@ -1584,15 +1584,21 @@ _NIBBLE_LEFTS = {
 
 
 #: The largest int32 sum an int8 MPP op keeps exact on every GPU measured:
-#: an M4 Pro rounds past 2**24 (KNOWN_GAPS.md,
-#: ``metal-mpp-int8-accumulates-through-float-before-m5``).
+#: an M4 Pro rounds past 2**24. Larger accumulators split their bits
+#: between two tensors on such GPUs (``msl_ast_walker._emit_coop_run``).
 _INT8_EXACT = 1 << 24
 
 
 def _int8_sum_exact(group: MppGroup) -> bool:
-    """Whether an int8 x int8 op over 4-bit codes, each product at most
-    128 x 8 in magnitude, keeps its int32 sum below :data:`_INT8_EXACT`,
-    past which GPUs before the M5 round it: a product the op starts afresh
+    """Keep the staging policy for signed nibbles strictly below 2**24."""
+    bound = _int8_sum_bound(group, 8)
+    return bound is not None and bound < _INT8_EXACT
+
+
+def _int8_sum_bound(group: MppGroup, rhs_bound: int) -> int | None:
+    """An absolute bound on an int8 x int8 op's partial sums, each product
+    at most 128 x ``rhs_bound`` (8 for signed nibbles, 128 for full int8).
+    A product the op starts afresh
     at each K tile (no seed) sums the tile, a static block's or at most an
     op's; an accumulator the op carries across the K loop from a
     constant fill sums the fill and the K loop's codes.  A staged seed, an
@@ -1610,11 +1616,11 @@ def _int8_sum_exact(group: MppGroup) -> bool:
         codes = tile if tile is not None else MAX_OP_TILE[2]
     else:
         if group.seed.target is not full or group.update or len(group.levels) > 1:
-            return False
+            return None
         fill = group.seed.args[1]
         assert isinstance(fill, (int, float))
         start = abs(int(fill))
-    return codes is not None and start + codes * 128 * 8 < _INT8_EXACT
+    return None if codes is None else start + codes * group.k_factor * 128 * rhs_bound
 
 
 def _nibble_view(
@@ -5787,6 +5793,14 @@ def _acc_expr(
         for o, e in zip((group.lhs, group.rhs), expand, strict=True)
     )
     dtypes = (lhs_dtype, rhs_dtype, dtype_str(group.acc_dtype))
+    if (
+        dtypes == ("int8_t", "int8_t", "int")
+        and group.seed is not None
+        and group.product is None
+        and not any(expand)  # _check_int8_chain has proved these
+        and ((bound := _int8_sum_bound(group, 128)) is None or bound > _INT8_EXACT)
+    ):
+        keywords += ", split_int=True"
     staged = [
         int(o.staged or e) for o, e in zip((group.lhs, group.rhs), expand, strict=True)
     ]
@@ -7511,7 +7525,11 @@ def elementize(
                     for i, a in enumerate(call.args)
                     if i not in (0, ACC_FILL, ACC_SEED)
                 ],
-                [k for k in call.keywords if k.arg not in ("rows", "carry")],
+                [
+                    k
+                    for k in call.keywords
+                    if k.arg not in ("rows", "carry", "split_int")
+                ],
             )
         )
         keyed.setdefault(key, []).append(root)

@@ -321,6 +321,21 @@ class TestFragmentShare(TestCase):
         )
         self.assertEqual(msl.count("threadgroup_barrier("), 1)
 
+    def test_wide_k_prefetch(self) -> None:
+        meta = torch.device("meta")
+        k = 2**31 + 128
+        args = (
+            torch.empty(100, k, dtype=torch.float16, device=meta),
+            torch.empty(128, k * 6 // 16, dtype=torch.int16, device=meta),
+            torch.empty(128, k // 128, dtype=torch.float16, device=meta),
+            torch.empty(128, k // 128, dtype=torch.float16, device=meta),
+        )
+        msl = render_msl(
+            affine_mm_f16, args, _share([64, 64, 64], 4, range_num_stages=[2])
+        )
+        self.assertIn("for (long offset_2", msl)
+        self.assertIn("const long _frag_kn = (offset_2 + 64 < ", msl)
+
     def test_pipelined(self) -> None:
         """A K loop loading a tile ahead (``range_num_stages=2``) over a shared
         6-bit weight in 64 x 64 x 64 tiles, past an M tail (``SharePipe``):

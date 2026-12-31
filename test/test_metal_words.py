@@ -678,7 +678,8 @@ class TestPipelinedLoads:
         q, kc, ks, vc, vs = self._cache(320)
         args = (q, kc, ks, vc, vs, torch.tensor([299]), 0.088, 4, False, True)
         msl = render_msl(words_attention, args, _mpp(block_sizes=[16, 32], num_warps=2))
-        k_loop = msl.index("for (int offset_")
+        # Both ends come from the position tensor and can span uint.
+        k_loop = msl.index("for (long offset_")
         qk_run, pv_run = (m.start() for m in re.finditer(r"_mpp_op_\d\.run\(", msl))
         # The first K tile's codes and pairs, ahead of the loop.
         assert re.search(r"auto load_\w+ = \(mask_\w+ \? kc\[", msl[:k_loop]), msl

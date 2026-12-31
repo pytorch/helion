@@ -16,7 +16,10 @@ import torch
 import helion
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.metal import metal_jit
+from helion._compiler.metal.lane_fold import is_store
+from helion._compiler.metal.lane_fold import jam_lanes_into_loops
 from helion._compiler.metal.repeated_loop import inspect_pinned_for
+from helion._compiler.metal.store_disjoint import StoreOffsets
 from helion._compiler.tile_strategy import DeviceGridState
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
@@ -186,6 +189,130 @@ def _row_copy_renderer() -> tuple[str, Callable[[tuple[object, ...]], str]]:
     return msl_renderer(_row_copy, (torch.empty(4, 32), torch.empty(4, 32)), config)
 
 
+@pytest.mark.parametrize("reverse", [True, False])
+@forbid_cuda_work()
+def test_in_place_permutation_reads_the_tile_before_storing(reverse: bool) -> None:
+    @helion.kernel(backend="metal", static_shapes=True)
+    def update(x: torch.Tensor, reverse: hl.constexpr) -> None:
+        for rows in hl.tile(x.size(0)):
+            for cols in hl.tile(x.size(1)):
+                if reverse:
+                    x[rows, cols] = x[3 - rows.index, cols]
+                else:
+                    x[rows, cols] = x[rows, cols] + 1
+
+    args = (torch.empty(4, 32), reverse)
+    config = helion.Config(block_sizes=[4, 16], num_threads=[1, 16])
+    host, render = msl_renderer(update, args, config)
+    assert "_METAL_LANE_ALIAS_CHECKS_" not in host
+    msl = render(args)
+    if not reverse:
+        # Pointwise updates can keep the original loop.
+        assert "for (int lane_0" in msl
+        return
+    assert "for (int lane_0" not in msl
+    loop = msl[msl.index("for (int offset_1") :]
+    accesses = [line.strip() for line in loop.splitlines() if "x[" in line]
+    assert len(accesses) == 8
+    assert all(" = x[" in line for line in accesses[:4])
+    assert all(line.startswith("x[") for line in accesses[4:])
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@forbid_cuda_work()
+def test_repeated_stores_preserve_the_last_writer(reverse: bool) -> None:
+    @helion.kernel(backend="metal", static_shapes=True)
+    def overwrite(x: torch.Tensor, reverse: hl.constexpr) -> None:
+        for rows in hl.tile(x.size(0)):
+            for cols in hl.tile(x.size(1)):
+                x[rows, cols] = 1.0
+                if reverse:
+                    x[3 - rows.index, cols] = 2.0
+                else:
+                    x[rows, cols] = 2.0
+
+    args = (torch.empty(4, 32), reverse)
+    config = helion.Config(block_sizes=[4, 16], num_threads=[1, 16])
+    host, render = msl_renderer(overwrite, args, config)
+    assert "_METAL_LANE_ALIAS_CHECKS_" not in host
+    msl = render(args)
+    # Each column belongs to one thread. Writing both values per lane
+    # leaves rows 2 and 3 at 1 when the second store reverses the rows.
+    assert ("for (int lane_0" in msl) == (not reverse)
+    loop = msl[msl.index("for (int offset_1") :]
+    stores = re.findall(r"x\[.*?\] = (.*?);", loop)
+    copies = 4 if reverse else 1
+    assert stores == ["1.0"] * copies + ["2.0"] * copies
+
+
+@pytest.mark.parametrize(
+    "second, rolled",
+    [
+        ("start + 4", True),  # Adjacent intervals.
+        ("start + 3", False),  # Lane 3 would overwrite lane 0's second store.
+        (f"start + {2**32 + 3}", False),  # Possible 32-bit wrap.
+        ("2 * start - 4", False),  # Different coefficients of the same base.
+        ("other + 4", False),  # No known separation between the two bases.
+    ],
+)
+def test_lane_store_intervals(second: str, rolled: bool) -> None:
+    src = f"""
+    start = pid * block_size + tid[0] * 8
+    first_col = start + 0
+    second_col = {second}
+    for lane_0 in range(4):
+        tl.store(out + (first_col + lane_0), 1.0, None)
+        tl.store(out + (second_col + lane_0), 2.0, None)
+    """
+    body = jam_lanes_into_loops(ast.parse(textwrap.dedent(src)).body)
+    assert isinstance(body[-1], ast.For) == rolled
+    if not rolled:
+        values = [
+            ast.literal_eval(stmt.value.args[1])
+            for stmt in body
+            if isinstance(stmt, ast.Expr) and is_store(stmt.value)
+        ]
+        assert values == [1.0] * 4 + [2.0] * 4
+
+
+@pytest.mark.parametrize("step, twice", [(1, True), (3, False), (4, False)])
+def test_nested_store_must_keep_the_last_writer(step: int, twice: bool) -> None:
+    src = f"""
+    for lane_0 in range(4):
+        i = tid[0] * 4 + lane_0
+        for k in tl.range(0, 2):
+            j = i + k * {step}
+            {"tl.store(out + j, 9, None)" if twice else ""}
+            tl.store(out + j, lane_0, None)
+    """
+    body = jam_lanes_into_loops(ast.parse(textwrap.dedent(src)).body)
+    # Only a step of four keeps every lane's writes disjoint.
+    (outer,) = [stmt for stmt in body if isinstance(stmt, ast.For)]
+    assert ast.unparse(outer.target) == ("lane_0" if step == 4 else "k")
+
+
+def test_store_proof_keeps_threads_and_nested_iterations_distinct() -> None:
+    src = """
+    for lane_0 in range(4):
+        i = tid[0] * 4 + lane_0
+        for k in tl.range(0, 2):
+            tl.store(out + i, 1.0, None)
+            tl.store(out + i + 4, 2.0, None)
+            tl.store(out + i + k * 3, 3.0, None)
+    """
+    body = ast.parse(textwrap.dedent(src)).body
+    (loop,) = body
+    assert isinstance(loop, ast.For)
+    first, second, third = [n for n in ast.walk(loop) if is_store(n)]
+    # The next thread's first store hits this thread's second. Within a
+    # thread only k = 1 can make the third store hit the second.
+    frame = (2, 1, 1)
+    assert not StoreOffsets(body, {}, frame).disjoint(first, second)
+    lanes = StoreOffsets(body, {}, frame, within=loop)
+    assert lanes.disjoint(first, second)
+    assert not lanes.disjoint(second, third)
+
+
 @forbid_cuda_work()
 def test_store_loop_repeated_per_lane_is_checked_without_overlap_facts():
     host, render = _row_copy_renderer()
@@ -226,6 +353,14 @@ def test_store_loop_repeated_per_lane_refuses_a_binding_that_overlaps():
 def test_launch_refuses_unproven_pairs_only_where_the_schedule_needs_them_apart(
     monkeypatch,
 ):
+    args = torch.empty(4, 32), torch.empty(4, 32)
+    _, render = _row_copy_renderer()
+    assert "for (int lane_0" in render(args)
+    _, sums = msl_renderer(
+        _row_copy_and_sums,
+        args,
+        helion.Config(block_sizes=[4, 16], num_threads=[1, 16]),
+    )
     # Treat every pair as MPS storage the allocator does not vouch for: a
     # Torch without the ownership check, or a foreign buffer.
     monkeypatch.setattr(
@@ -238,13 +373,41 @@ def test_launch_refuses_unproven_pairs_only_where_the_schedule_needs_them_apart(
             )
         ),
     )
-    _row_copy_renderer()[1](
-        (torch.empty(4, 32), torch.empty(4, 32))
-    )  # Unchecked before.
+    for source in (render(args), sums(args)):
+        # The first store cannot overwrite a later lane's first load. In
+        # the reduction variant the second load of each row follows the
+        # store, as in the tile program.
+        loop = source[source.index("for (int offset_1") :]
+        assert "for (int lane_0" not in source
+        assert loop.count("out[") == 4
+        first, *rest = loop.split("out[")
+        assert first.count(" = x[") == 4
+        assert all(" = x[" not in s for s in rest[:-1])
+        assert rest[-1].count(" = x[") == (4 if "sums[" in loop else 0)
     with pytest.raises(
         helion.exc.BackendUnsupported, match="out0 may share memory with a"
     ):
         _two_pass_renderer()[1](_fixture()[0])
+
+
+@forbid_cuda_work()
+def test_repeated_loop_rechecks_ownership_on_a_warm_launch(monkeypatch):
+    args = torch.empty(4, 32), torch.empty(4, 32)
+    config = helion.Config(block_sizes=[4, 16], num_threads=[1, 16])
+    compiled = _row_copy.bind(args).compile_config(config)
+    compiler = Mock()
+    monkeypatch.setattr(torch.mps, "compile_shader", compiler)
+    compiled(*args)
+    with monkeypatch.context() as unowned:
+        unowned.setattr(metal_jit, "lane_arg_relations", lambda args: ((0, 1, False),))
+        compiled(*args)
+        compiled(*args)
+    compiled(*args)
+    assert compiler.call_count == 2
+    fast, ordered = [call.args[0] for call in compiler.call_args_list]
+    assert "for (int lane_0" in fast
+    assert "for (int lane_0" not in ordered
+    assert ordered.index("load__lane3 = x[") < ordered.index("out[")
 
 
 @helion.kernel(backend="metal", static_shapes=True)
