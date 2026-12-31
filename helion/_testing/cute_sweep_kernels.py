@@ -11,7 +11,10 @@ has its second sweep read back the workspace its first sweep stored,
 behind the read-after-write barrier its loads put before
 them.  ``scaled_workspace_reload`` adds the inputs both
 sweeps read after a workspace store or behind that barrier
-(``test/test_cute_rolled_packet_hoist.py``).  ``third_softmax``'s first
+(``test/test_cute_rolled_packet_hoist.py``).  ``rms_norm`` and
+``layer_norm`` are the two- and three-sweep row normalizations of the
+reduction-loop, packet-motion and staging tests, and ``staged_row_config``
+is the config of the shared-memory staging tests.  ``third_softmax``'s first
 sweep reads its scaled row twice and its store sweep once, so only the store
 sweep's ``x / 3 - 0.5`` contracts into an FMA: the codegen test checks that
 the store sweep keeps its own exp.
@@ -153,6 +156,71 @@ def scaled_workspace_config(
     values["cute_reduction_reloads"] = [reloads]
     if bool_byte_packets:
         values["cute_bool_byte_packets"] = True
+    return helion.Config(**values)
+
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = x[tile_m, :].to(torch.float32)
+        variance = torch.mean(acc * acc, dim=-1)
+        inv_rms = torch.rsqrt(variance + eps)
+        out[tile_m, :] = (acc * inv_rms[:, None] * weight[:].to(torch.float32)).to(
+            x.dtype
+        )
+    return out
+
+
+def layer_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for rows in hl.tile(m):
+        values = x[rows, :].float()
+        mean = values.sum(-1) / n
+        centered = values - mean[:, None]
+        variance = (centered * centered).sum(-1) / n
+        out[rows, :] = (
+            centered * torch.rsqrt(variance + eps)[:, None] * weight[:].float()
+        ).to(x.dtype)
+    return out
+
+
+def staged_row_config(
+    spec: ConfigSpec,
+    reloads: str,
+    *,
+    vector_width: int = 8,
+    threads: int = 128,
+    row_threads: int = 1,
+    **knobs: object,
+) -> helion.Config:
+    """A row kernel's sweeps as the staging tests run them
+    (``test/test_cute_stage_sweep_packets.py`` on CPU,
+    ``test/test_cute_staged_sweeps.py`` on a GPU): one row per CTA in a
+    cluster of four, 4096-element chunks on ``threads`` threads in strided
+    packets of ``vector_width`` elements (16 bytes of a 16-bit dtype by
+    default), with ``reloads`` reloads; ``row_threads`` threads on the row
+    block's axis, and ``knobs`` replace or add entries."""
+    (rdim,) = spec.reduction_loops.valid_block_ids()
+    values: dict[str, Any] = {
+        "block_sizes": [1],
+        "reduction_loops": [4096],
+        "num_threads": [
+            threads if block_id == rdim else row_threads
+            for block_id in spec.num_threads.valid_block_ids()
+        ],
+        "cute_vector_widths": [
+            vector_width if block_id == rdim else 1
+            for block_id in spec.cute_vector_widths.valid_block_ids()
+        ],
+        "cute_lane_layouts": [
+            "strided" for _ in spec.cute_lane_layouts.valid_block_ids()
+        ],
+        "cute_reduction_reloads": [reloads],
+        "cute_cluster_n": 4,
+    }
+    values.update(knobs)
     return helion.Config(**values)
 
 

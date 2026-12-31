@@ -259,6 +259,39 @@ def call_path_str(node: ast.AST) -> str | None:
     return None if path is None else ".".join(path)
 
 
+def rounded_division(dividend: str, divisor: str) -> str:
+    """The round-to-nearest fp32 division (``div.rn.f32``) of two fp32
+    scalars, as ``CuteHandlerOpOverrides.div_rn`` writes it for a quotient
+    that is truncated or floored, for ``addcdiv`` and for a statistic's sum
+    over its count.  The templates that compute such a statistic themselves
+    write it with this text, and the passes read it with
+    ``is_rounded_division``."""
+    return (
+        f"cute.math.div({dividend}, {divisor}, "
+        "rounding=cute.math.RoundingMode.NEAREST_EVEN)"
+    )
+
+
+def is_rounded_division(node: ast.AST) -> TypeGuard[ast.Call]:
+    """Whether ``node`` is ``rounded_division``'s call: ``cute.math.div`` of
+    two operands whose one keyword is the rounding mode to nearest.
+
+    Nothing else is that division.  The DSL's ``div(x, y, fastmath, approx,
+    ftz, full, rounding)`` obeys ``approx`` and ``full`` before the mode,
+    given by keyword or by position, and divides plainly with
+    ``rounding=None``: each of those is ``div.approx`` or ``div.full``,
+    which ptxas ends in a product."""
+    return (
+        isinstance(node, ast.Call)
+        and call_path(node.func) == ("cute", "math", "div")
+        and len(node.args) == 2
+        and len(node.keywords) == 1
+        and node.keywords[0].arg == "rounding"
+        and call_path(node.keywords[0].value)
+        == ("cute", "math", "RoundingMode", "NEAREST_EVEN")
+    )
+
+
 def block_uniform_scalar(
     value: ast.AST,
     name_uniform: Callable[[str], bool],

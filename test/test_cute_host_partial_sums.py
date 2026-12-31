@@ -28,6 +28,7 @@ import helion
 from helion._compiler.cute import host_partial_sums
 from helion._compiler.cute.autotune.search_surface import host_sum_choices
 from helion._compiler.cute.host_partial_sums import _MAX_ROWS
+from helion._compiler.cute.pdl_defer_wait import DEFER_WAIT_ATTRIBUTE
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
@@ -392,6 +393,23 @@ def test_the_search_ends_by_trying_its_structures_under_every_tail() -> None:
             if candidate.config.config[key] != parent.config[key]
         }
         assert changed <= {pipeline, _KEY}
+
+
+def test_a_kernel_whose_epilogue_writes_its_sums_defers_no_wait() -> None:
+    # ``cute_pdl_defer_wait`` lets a kernel run ahead of its dependency wait
+    # where the launcher knows what it writes.  The partial sums' output and
+    # ticket are arguments the generated epilogue writes, through stores no
+    # graph holds: a contract would call them read-only, and a kernel
+    # behind this one could read the sum before it is written.
+    bound = cpu_bind(_block_sums, (torch.empty(96, 40),))
+    wait = "cute.arch.griddepcontrol_wait()"
+    for tail, shaped in (("off", True), ("epilogue", False)):
+        config = _config(bound, tail)
+        config.config.update(cute_pdl=True, cute_pdl_defer_wait=True)
+        code = bound.to_code(config)
+        assert (f".{DEFER_WAIT_ATTRIBUTE} = " in code) is shaped, tail
+        assert (f"!= 0:\n        {wait}" in code) is shaped, tail
+        assert wait in code
 
 
 def test_the_kernel_sums_the_rows_and_the_host_reads_its_output() -> None:

@@ -93,6 +93,8 @@ _PURE = _CASTS | {
     "cute.arch.fmin",
     "cute.arch.fmax",
     "cute.math.fma",
+    # A statistic's sum over its count (``CuteHandlerOpOverrides.div_rn``).
+    "cute.math.div",
 }
 
 

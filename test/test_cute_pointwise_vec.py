@@ -414,14 +414,16 @@ class TestCutePointwiseVec(TestCase):
         args = (x, mask, total)
         seeds = _sink_normalize.bind(args).config_spec.compiler_seed_configs
         # Only a guard that this run takes the seed: its row tile, the one
-        # unflattened tile of 1024 (the CPU test
-        # test_narrow_rows_seed_a_whole_row_tile pins it).
+        # unflattened tile of 1024 under the default pipeline (the CPU test
+        # test_narrow_rows_seed_a_whole_row_tile pins it; the tile that walks
+        # the rows sharing the mask's packets is seeded under opt2).
         (seed,) = [
             s
             for s in seeds
             if cast("list[int]", s.config["block_sizes"])[-1] == 1024
             and not any(cast("list[bool]", s.config.get("flatten_loops") or []))
             and not s.config.get("cute_proven_bounds")
+            and s.config.get("cute_compiler_pipeline", "default") == "default"
         ]
         _, flattened = code_and_output(_sink_normalize, args, **seeds[0].config)
         code, out = code_and_output(_sink_normalize, args, **seed.config)

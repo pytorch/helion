@@ -211,6 +211,19 @@ def test_rebound_numeric_helper_cannot_hide_an_effect(helper: str) -> None:
     )
 
 
+def test_a_division_with_a_rounding_mode_is_a_recipe() -> None:
+    # A statistic's sum over its count (``CuteHandlerOpOverrides.div_rn``):
+    # the rounding mode is a member of an enum, no value of the kernel's.
+    quotient = (
+        "cute.math.div(cutlass.Float32(total), cutlass.Float32(count), rounding={mode})"
+    )
+    nearest = quotient.format(mode="cute.math.RoundingMode.NEAREST_EVEN")
+    assert build_recipe(_expr(nearest), [], {"total", "count"}) is not None
+    for mode in ("cute.math.modes.NEAREST_EVEN", "cute.math.RoundingMode.pick()"):
+        recipe = build_recipe(_expr(quotient.format(mode=mode)), [], {"total", "count"})
+        assert recipe is None, mode
+
+
 def test_shadowed_assignments_keep_original_dependencies() -> None:
     statements = _body("x = a + 1\ny = x * 2\nx = a + 10\nz = y + x\n")
     recipe = build_recipe(_expr("z"), statements, {"a"})

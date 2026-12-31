@@ -28,6 +28,7 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessCuteAvailable
 import helion.autotuner.benchmarking as benchmarking
 import helion.autotuner.metrics as autotune_metrics
+import helion.runtime as helion_runtime
 from helion.runtime.settings import default_autotuner_fn
 
 pytestmark = pytest.mark.cpu_only
@@ -10985,8 +10986,6 @@ def test_cudagraph_defaults_off(monkeypatch):
 
 
 def test_cudagraph_replay_wraps_callable(monkeypatch):
-    import helion.runtime as helion_runtime
-
     fake_cuda = _FakeCuda()
     monkeypatch.setattr(benchmarking, "torch", _fake_torch(fake_cuda))
     capture_streams = []
@@ -11139,6 +11138,49 @@ def test_cudagraph_auto_skips_nested_capture(monkeypatch):
         return "nested"
 
     assert benchmarking._maybe_cudagraph_replay(fn) is fn
+
+
+def test_a_required_cudagraph_replay_raises_where_it_would_fall_back(monkeypatch):
+    """``required`` hands back a replay or raises: with the switch off, where
+    graphs are unavailable and where the capture fails, the eager call is
+    not what the caller asked to time."""
+
+    def fn():
+        return "eager"
+
+    fake_cuda = _FakeCuda()
+    monkeypatch.setattr(benchmarking, "torch", _fake_torch(fake_cuda))
+    monkeypatch.setattr(
+        helion_runtime,
+        "cute_cuda_graph",
+        lambda *, stream: _FakeCuteGraphContext(fake_cuda),
+    )
+    # Unset, the switch is on for a required replay.
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    replay = benchmarking._maybe_cudagraph_replay(fn, required=True)
+    assert replay is not fn and replay() == "eager"
+    assert fake_cuda.graph_obj.replay_count == 1
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "0")
+    with pytest.raises(RuntimeError, match="HELION_BENCHMARK_CUDAGRAPH turns"):
+        benchmarking._maybe_cudagraph_replay(fn, required=True)
+    assert benchmarking._maybe_cudagraph_replay(fn) is fn
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH")
+
+    def failed_capture(*, stream: object) -> object:
+        raise RuntimeError("the capture was invalidated")
+
+    monkeypatch.setattr(helion_runtime, "cute_cuda_graph", failed_capture)
+    with pytest.raises(RuntimeError, match="the capture was invalidated"):
+        benchmarking._maybe_cudagraph_replay(fn, required=True)
+    assert benchmarking._maybe_cudagraph_replay(fn, default_enabled=True) is fn
+    monkeypatch.setattr(benchmarking, "torch", _fake_torch(_FakeCuda(available=False)))
+    with pytest.raises(RuntimeError, match="unavailable: CUDA is unavailable"):
+        benchmarking._maybe_cudagraph_replay(fn, required=True)
+    # (the ranks of a process group do not agree on a capture's outcome)
+    with pytest.raises(ValueError, match="across the ranks"):
+        benchmarking.interleaved_bench(
+            [fn], repeat=1, require_cudagraph=True, process_group_name="group"
+        )
 
 
 def _two_launch_host(a: object) -> object:

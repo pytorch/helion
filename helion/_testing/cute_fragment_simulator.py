@@ -412,6 +412,10 @@ def simulate_independent_fragment(
                     ),
                     tanh=np.tanh,
                     sqrt=np.sqrt,
+                    # The round-to-nearest quotient of a statistic's count:
+                    # numpy's division of the operands' own type.
+                    RoundingMode=SimpleNamespace(NEAREST_EVEN="rn"),
+                    div=lambda a, b, rounding=None: operator.truediv(a, b),
                 ),
                 make_layout=lambda shape: shape,
                 assume=lambda value, *, divby: value,

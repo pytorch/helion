@@ -402,7 +402,18 @@ def test_simt_domain_and_default_are_independent_of_matmul_coverage() -> None:
     bound, _ = _bind("softmax")
     spec = bound.config_spec
     assert not spec.cute_matmul_min_blocks_search_enabled
-    assert spec._flat_fields()[MIN_BLOCKS_KEY].choices == (0, 1, 2, 3, 4, 6, 8, 10)
+    assert spec._flat_fields()[MIN_BLOCKS_KEY].choices == (
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        10,
+    )
     assert (
         spec.structural_fingerprint() == previous.config_spec.structural_fingerprint()
     )

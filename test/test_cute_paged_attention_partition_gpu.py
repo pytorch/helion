@@ -1533,19 +1533,37 @@ def test_a_graphs_workspace_is_released_with_the_graph(default_balanced):
             time.sleep(0.001)
         return key not in state.captured
 
-    def held():
-        return sum(key[-1] == geometry for key in state.captured)
+    def ended(key, seconds=10.0):
+        """CUDA ends a lease at no set time behind the destruction of its
+        graph: wait for the lease on ``key``'s graph to end and leave it for
+        a launch to find (``released`` takes it)."""
+        (lease,) = (lease for lease, leased in state.leases.items() if leased == key)
+        posted = ctypes.c_int()
+        deadline = time.monotonic() + seconds
+        while True:
+            assert not libc.sem_getvalue(ctypes.c_void_p(lease), ctypes.byref(posted))
+            if posted.value or time.monotonic() >= deadline:
+                return posted.value > 0
+            time.sleep(0.001)
 
-    # Graphs earlier tests destroyed are not this test's.
+    def held():
+        return sum(key in state.captured for key in keys)
+
+    libc = ctypes.CDLL(None)
+    # Graphs earlier tests destroyed are not this test's. CUDA may end their
+    # leases while it runs: what remains of their buffers stays allocated
+    # until this test has compared the memory in use.
     torch.cuda.synchronize()
     paged_partition._release_destroyed(state)
+    others = list(state.captured.values())
     # A live graph keeps its buffer through replays and looks at its lease.
     graph, result, key = capture()
     assert key in state.leases.values()
     for _replay in range(2):
         replay(graph, result)
-        assert paged_partition._release_destroyed(state) == 0
-    assert key in state.captured
+        # (a poll may return what a graph of an earlier test used)
+        paged_partition._release_destroyed(state)
+        assert key in state.captured
     # Reset: the lease ends, and the buffer's memory is the allocator's.
     torch.cuda.synchronize()
     allocated = torch.cuda.memory_allocated(DEVICE)
@@ -1556,12 +1574,21 @@ def test_a_graphs_workspace_is_released_with_the_graph(default_balanced):
     # Captured again and again, reset or collected, with an eager launch in
     # between (the next capture adopts its spare) and without one (the
     # capture allocates in its graph). Nothing releases here but the
-    # launches themselves, which return what the destroyed graphs used: the
-    # lease of the graph destroyed last may end a moment later, never an
-    # earlier one's, so two buffers are the most that are held.
+    # launches themselves, which return what the destroyed graphs used: a
+    # capture begins once the lease of the graph before it has ended, and
+    # its launch returns that graph's buffer, so the loop's graphs hold one
+    # buffer at most.
     in_use = []
+    keys = []
     for attempt in range(18):
+        # The buffer of the graph before this one: still held, unless the
+        # eager launch behind that graph found its lease ended.
+        expired = [earlier for earlier in keys if earlier in state.captured]
+        assert expired == keys[-1:] or (attempt % 3 == 1 and not expired), attempt
+        assert all(map(ended, expired)), attempt
         graph, result, key = capture()
+        assert not any(earlier in state.captured for earlier in expired), attempt
+        keys.append(key)
         replay(graph, result)
         if attempt % 2:
             graph.reset()
@@ -1569,11 +1596,14 @@ def test_a_graphs_workspace_is_released_with_the_graph(default_balanced):
         torch.cuda.synchronize()
         if attempt % 3 == 0:
             _launch(balanced, args)
-        assert held() <= 2, attempt
+        assert held() <= 1, attempt
         in_use.append(torch.cuda.memory_allocated(DEVICE))
-    # The memory in use does not grow with the captures: it differs by the
-    # spare of an eager launch and by the buffer of the last graph.
-    assert max(in_use) - min(in_use) <= 2 * nbytes, in_use
+    # The memory in use does not grow with the captures. Of these buffers it
+    # holds the last graph's where no eager launch followed the capture, and
+    # where one did that launch's spare and, unless the launch returned it,
+    # the graph's.
+    assert max(in_use) - min(in_use) <= nbytes, in_use
+    del others
     assert released(key)
     # A cute_cuda_graph owns its buffer: no lease, released at its reset.
     graph, result, key = capture(cute_cuda_graph)

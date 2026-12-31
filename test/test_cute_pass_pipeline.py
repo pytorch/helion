@@ -18,6 +18,10 @@ from helion._compiler.cute.passes.pipeline import KERNEL_DEF_PASSES
 from helion._compiler.cute.passes.pipeline import DeviceBodyPass
 from helion._compiler.cute.passes.pipeline import PassContext
 from helion._compiler.cute.passes.pipeline import _check_pass_order
+from helion._compiler.cute.share_row_invariant_operands import (
+    share_row_invariant_operands,
+)
+from helion._compiler.cute.widen_lane_words import widen_lane_words
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.stored_row_kernels import random_rows_into
 
@@ -74,11 +78,13 @@ DEVICE_BODY_PASS_NAMES = [
     "fuse_fma",
     "ring_mma_dot",
     "fragment_mma_dot",
+    "stage_sweep_packets",
     "plan_lane_unroll",
     "unroll_lane_loads",
     "fold_lane_reductions",
     "stash_sibling_lane_loads",
     "split_lane_loads",
+    "complete_carried_folds",
     "prefetch_reduction_packets",
     "pipeline_inner_loads",
     "pipeline_state_loads",
@@ -105,6 +111,9 @@ DEVICE_BODY_PASS_NAMES = [
     "cut_carried_values",
     "jam_grid_lanes",
     "issue_packets_first",
+    # The last rewrite: the condition and the copy for valid lanes of
+    # ``cute_fold_valid_groups``, as ``complete_carried_folds`` wrote them.
+    "guard_valid_copies",
 ]
 
 KERNEL_DEF_PASS_NAMES = [
@@ -116,6 +125,12 @@ KERNEL_DEF_PASS_NAMES = [
     "lower_scalar_policy_loads",
     "lower_packet_store_policy",
     "validate_shared_arenas",
+    # Ahead of every pass that rewrites an element load: the fp64 deviation
+    # sums of ``cute_fixed_point_sums``.
+    "fixed_point_sums",
+    # By the shuffle folds' names, so ahead of the native warp reductions:
+    # the quotient pairs of ``cute_lane_quotients``.
+    "lane_quotients",
     # Ahead of the pairing, whose numbering of the lanes the hoist does not match; a
     # config that stages or guards its lanes has it after those passes, below.
     "hoist_vector_broadcast_loads",
@@ -136,9 +151,13 @@ KERNEL_DEF_PASS_NAMES = [
     # After the table: the element hints of ``cute_scalar_load_hints``, on
     # the loads every earlier pass left plain.
     "hint_element_loads",
-    # After every pass that rewrites a load: a row-invariant operand of
-    # several row groups, staged through shared memory once per CTA from the
-    # final load calls.
+    # Last of the passes that match a packet's 16-bit lanes: the bf16 lanes
+    # of ``cute_pair_lane_math`` widened from their packet's words.
+    "widen_lane_words",
+    # After every pass that rewrites a load, ``widen_lane_words`` among them
+    # (a packet that loads as words keeps its loads): a row-invariant operand
+    # of several row groups, staged through shared memory once per CTA from
+    # the final load calls.
     "share_row_invariant_operands",
     # After every pass that rewrites a load, before the shared-memory check:
     # a row loop's packets copied one trip ahead (``cute_row_lookahead_stages``).
@@ -288,6 +307,72 @@ def test_every_entry_is_handed_statements_that_unparse() -> None:
     # The entries after the Philox lowering, one of each stage.
     assert "philox_lanes_" in handed["cut_carried_values"]
     assert "philox_lanes_" in handed["reassociate_boolean_guards"]
+
+
+# One 16-byte bf16 packet of ``in2`` a lane, read by a packed fp32 pair in
+# the form ``pair_lane_math`` leaves, behind a row's first load and a loop
+# (the body of ``test_cute_shared_row_invariant_operands.py``).
+_PAIRED_OPERAND = """
+def k(in0, in2, out0):
+    reduction_lane_base_1 = cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    row = cute.arch.load(in0.iterator + reduction_lane_base_1, ir.VectorType.get([8], cutlass.Uint16.mlir_type))
+    for i in cutlass.range_constexpr(2):
+        acc = row
+    w0 = _cute_load_v16b_if(in2.iterator + cutlass.Int32(reduction_lane_base_1 + cutlass.Int32(0)) * cutlass.Int32(in2.layout.stride[0]), reduction_lane_base_1 + cutlass.Int32(0) < 256, ir.VectorType.get([8], cutlass.Uint16.mlir_type))
+    for v_pair in cutlass.range_constexpr(4):
+        load = cutlass.Uint16(w0[2 * v_pair]).bitcast(cutlass.BFloat16)
+        x = cutlass.Float32(load)
+        load_b = cutlass.Uint16(w0[2 * v_pair + 1]).bitcast(cutlass.BFloat16)
+        x_b = cutlass.Float32(load_b)
+        y, y_b = cute.arch.mul_packed_f32x2((x, x_b), (x, x_b))
+"""
+
+
+def test_a_packet_widened_to_words_keeps_its_loads_in_every_row_group() -> None:
+    """``widen_lane_words`` and ``share_row_invariant_operands`` both end
+    the post-rename stage, and both match a LayerNorm's weight packets
+    (under ``cute_pair_lane_math``, which a kernel that offers it has on,
+    and ``cute_share_invariant_operands``).  The table has the widening
+    first: a packet that loads as 32-bit words is no carrier as wide as its
+    tensor's elements, and the share pass leaves that operand its global
+    loads in every row group.  The other order would load the words from an
+    image of 16-bit carriers.  So the widening stays out of the CTAs the
+    share pass stages in (``_widen_lane_words_on``;
+    test_the_widening_stays_out_of_a_cta_whose_operands_are_staged in
+    test_cute_shared_row_invariant_operands.py)."""
+    names = [entry.name for entry in KERNEL_DEF_PASSES]
+    assert names.index("widen_lane_words") < names.index("share_row_invariant_operands")
+
+    def staged(definition: ast.FunctionDef) -> bool:
+        return share_row_invariant_operands(
+            definition,
+            thread_block_dims=(32, 2, 1),
+            constexpr_values={},
+            uniform_names=frozenset(),
+            tensor_element_bytes={"in0": 2, "in2": 2, "out0": 2},
+            proven_tensor_stride_values={("in2", 0): 1},
+            proven_disjoint_tensor_pairs={
+                frozenset(pair)
+                for pair in (("in0", "in2"), ("in0", "out0"), ("in2", "out0"))
+            },
+            footprint=lambda definition: (0, 0),
+            smem_budget=lambda: 232448,
+        )
+
+    (plain,) = ast.parse(_PAIRED_OPERAND).body
+    assert isinstance(plain, ast.FunctionDef)
+    # The 16-bit packet alone is one the share pass stages.
+    assert staged(plain) and "_shr_img_" in ast.unparse(plain)
+
+    (definition,) = ast.parse(_PAIRED_OPERAND).body
+    assert isinstance(definition, ast.FunctionDef)
+    definition.body = widen_lane_words(
+        definition.body, target_device_capability=(10, 0)
+    )
+    widened = ast.unparse(definition)
+    assert "ir.VectorType.get([4], cutlass.Uint32.mlir_type)" in widened
+    assert not staged(definition)
+    assert ast.unparse(definition) == widened
 
 
 if __name__ == "__main__":

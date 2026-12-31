@@ -119,11 +119,16 @@ def _mean_divisors(code: str) -> list[int]:
             return constant(cast.group(1) or cast.group(2))
         return int(value)
 
+    # The round-to-nearest division of a statistic's sum by its count.
+    quotient = {
+        "triton": r"= tl\.div_rn\(tl\.cast\(\w+_extra\w*, tl\.float32\), "
+        r"tl\.cast\((v_\d+), tl\.float32\)\)$",
+        "cute": r"= cute\.math\.div\(cutlass\.Float32\(\w+_extra\w*\), "
+        r"cutlass\.Float32\((v_\d+)\), "
+        r"rounding=cute\.math\.RoundingMode\.NEAREST_EVEN\)$",
+    }.get(_get_backend(), r"= \w+_extra\w* / (v_\d+)$")
     return [
-        constant(divisor)
-        for divisor in re.findall(
-            r"= \w+_extra\w* / (v_\d+)$", code, flags=re.MULTILINE
-        )
+        constant(divisor) for divisor in re.findall(quotient, code, flags=re.MULTILINE)
     ]
 
 

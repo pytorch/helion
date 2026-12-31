@@ -1613,6 +1613,13 @@ class Backend(abc.ABC):
         """Whether reductions may be carried by a tile strategy's lane loop."""
         return False
 
+    def rolls_user_reduction(self, device_ir: DeviceIR, node: torch.fx.Node) -> bool:
+        """Whether a reduction loop can fold the ``hl.reduce`` node ``node``
+        chunk by chunk: each lane keeps its own accumulators, which the
+        user's combine function joins after the loop.  Otherwise the dim it
+        reduces stays persistent."""
+        return False
+
     def numeric_pointwise_operand(
         self,
         value: ast.AST,
@@ -1848,7 +1855,12 @@ class Backend(abc.ABC):
         ``final_selection_l2_flush_mode``); a per-call flushed one (``call``
         or ``kernel``) also times a warm selection's cold tie-break column
         (``final_selection_second_regime``). ``None`` keeps the search's
-        regime and a ``call`` column."""
+        regime and a ``call`` column. ``kernel`` (the CUDA activity trace)
+        stands for the searches that time their candidates from the trace
+        (``autotune_short_kernel_below_us``): one that kept the event timer
+        because its kernel is long against an event step ranks its
+        finalists per call between CUDA events, read by the central mean
+        of a window (``PopulationBasedSearch._events_rank_finalists``)."""
         return None
 
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:

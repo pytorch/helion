@@ -70,12 +70,20 @@ edit as well until its point is autotuned again.
   comparison stays one of the kernels. One departure is prescribed: the
   split statistics of "Counts and statistics" pass four workspaces where
   Inductor passes three, three of them in fp64 (28 bytes per block and
-  channel against 12); that traffic is part of the port's time.
+  channel against 12); that traffic is part of the port's time. (Their
+  fast-math mode passes Inductor's three.)
 - **Same math.** Load in the input dtype, compute in fp32 like Inductor
   (`.to(torch.float32)` at loads, cast to the output dtype at stores), keep
   the graph's op order and constants, and use the functions the graph names
   (`torch.exp`, `torch.rsqrt`, true division), not approximations of them;
-  do not enable `fast_math`. Integer index math (iota, fmod, floor-divide)
+  do not set `fast_math` in a decorator. The setting is the user's
+  (`HELION_FAST_MATH`), off in every measurement of a port's default mode,
+  and what a port returns with it off may not depend on it. Its own mode
+  has its own name in the harness (`cute_fast_math`: README, Fast-math
+  mode), and a port says what its kernels do under it only where that is
+  another algorithm than Helion's own approximate lowerings, as the five
+  BatchNorm-statistics ports do (next rule, "The fast-math mode"). Integer
+  index math (iota, fmod, floor-divide)
   uses the same formulas as the graph. The split statistics of the next
   rule and one port's split sums in the rule after it are the exceptions:
   they are taken in fp64.
@@ -113,10 +121,28 @@ edit as well until its point is autotuned again.
   or `hl.constexpr` divisor is the same multiply written out (with static
   shapes, `torch.sum(x, -1) / hidden` at `hidden = 192` computes
   `sum * 0.005208333333333333`). Where Inductor's kernel divides a sum by a
-  count (a persistent reduction's statistics), write the same division, so
-  both sides round alike: `torch.mean` for a mean, `/` by the count for a
+  count (a persistent reduction's statistics), write the same division:
+  `torch.mean` for a mean, `/` by the count for a
   variance, a literal divisor for a literal in the graph (`div(x, 512)`);
-  keep other run-time counts runtime arguments.
+  keep other run-time counts runtime arguments. `torch.mean` (and the mean
+  and the variance of `torch.var`, `torch.std` and `torch.var_mean`) is
+  correctly rounded without `fast_math` (`div.rn`), except in the staged
+  epilogue of a fused GEMM, which divides with `/` where it guards its
+  columns (a width the column block does not divide, in most layouts) and
+  multiplies by the count's reciprocal where it does not (the same
+  `KNOWN_GAPS.md` entry as below). A quotient the kernel
+  writes with `/` is not, a mean spelled `torch.sum(x, -1) / n` included:
+  ptxas contracts the product inside `div.full` into a subtract that
+  reads it, so `x - sum / 768` of a row of one value is `-x * 2**-25` and
+  not 0, and a LayerNorm of such a row is off by 0.03 `x` times its weight
+  where eager returns the bias (the audit's constant-row inputs, which the
+  LayerNorm ports failed while `torch.mean` was a `/`). Stored or
+  multiplied before the subtract, the quotient is within 2 ulp, and such a
+  row is not centred at 1000 columns (`KNOWN_GAPS.md`,
+  `fp32-quotient-within-2-ulp-or-contracted`). Centre on a `torch.mean`,
+  taken in the kernel that centres, never on a quotient the kernel writes
+  with `/`. Inductor's kernel multiplies by the reciprocal there, so the
+  two sides differ by that rounding.
   Where Inductor's kernel runs Welford (`welford_reduce`,
   `welford_combine`: every looped or split `var_mean`), its mean is never
   the quotient of a sum: the recurrences divide only differences, and a mean
@@ -217,6 +243,199 @@ edit as well until its point is autotuned again.
   effect: Inductor's mean error at CuTe's default and campaign configs and
   on Triton, 1.1 to 1.3 times it on near-constant rows at 3 of 6 random
   CuTe configs. Converting them to the fp64 moments above is open.
+
+  **The fast-math mode.** Five ports state a second form of their split
+  statistics, for Helion's `fast_math` setting: `var_mean_42fad1ece813`,
+  `var_mean_var_mean_mean_0efb69a14422`, `var_mean_mean_5a1b8c788e4b`,
+  `var_mean_mean_e790938418f4` and `var_mean_var_mean_5cc92f5d49c1`. On a
+  GB300, whose fp64 unit runs at about a seventieth of its fp32 rate, the
+  fp64 moments above are where these ports' time goes, and the user's
+  decision of 2026-12-09 allows Inductor's recurrence as their first
+  statistics level on one condition: where it is less accurate than the
+  fp64 moments it goes behind `fast_math`, and what the ports return by
+  default stays what it was. It is less accurate (below). So:
+
+  - With the setting off, the default, a port is everything above, and
+    every result is bit for bit what it was before the second form
+    existed (compared at the 58 shape points at which these ports run, on
+    both backends, at the default and the tuned configs).
+  - With it on, the first level folds each block with the recurrence of
+    Inductor's `welford_combine` in fp32 (as the ports spell it: without
+    the zero delta for equal means and the `tl.fma` spelling that the
+    helper has in PyTorch 2.17), `hl.reduce` with that combine function
+    over the block's dim (inside the loop over the tile's dim where a port
+    loops over a block's rows, a masked row with weight 0), and writes
+    Inductor's three fp32 workspaces: mean, m2, weight. The levels above
+    read those partials and are otherwise the default mode's: the n-way
+    combine about the first block's mean, the variance, `rsqrt(var + eps)`
+    and the momentum updates in fp64, each result rounded once, and a
+    channel with an infinity or a NaN still gets NaN statistics. Helion's
+    own approximate lowerings come with the setting, in every kernel:
+    `div.approx` for fp32 `/` (the recurrence's `weight_2 / new_weight`,
+    a pooled mean's quotient, SiLU's division), an approximate `exp`,
+    CuTe's fast `rsqrt` on the fp64 variance, no select on the padding of
+    a masked sum; on Triton `fast_dividef` and a `maximum` without NaN
+    propagation.
+
+  A port states the two forms as two definitions of the same kernels
+  under a test of the setting as its decorators take it (`FAST_MATH =
+  helion.Settings().fast_math`, then `if not FAST_MATH:` around the
+  statistics kernels of the default mode and `else:` around the Welford
+  form's), with the same kernel names and launches in both and `forward`
+  passing on whatever partials a form stores. A module then holds one
+  mode's kernels, every one of them called and pinned, and the harness
+  names the mode with the backend (`cute_fast_math`; README, Fast-math
+  mode). The two modes are tuned, pinned, timed and recorded apart: a
+  number of one is never a number of the other, and a port's ratio is its
+  default mode's unless it says `fast_math`.
+
+  Measured on a GB300, as this rule's check prescribes: per-channel errors
+  of every statistic against an exact float64 evaluation of the graph, at
+  each of the 58 shape points at which these ports run, on the nine input
+  families of the check and the repro's own inputs, with Inductor's kernel
+  on the same draws. Cells are the mean |error| in fp32 ulps (bias) over
+  the seven families that are not centered; the batch mean is shown on the
+  centered ones, where it is small against the spread. The default mode is
+  the same at every config and on both backends: correctly rounded. At the
+  selected shape points (the tuned config is the pick of a cold full
+  autotune of each mode):
+
+  | port (rows a block at its selected point) | statistic | default mode | fast-math, default config | fast-math, tuned config | fast-math, two random configs | fast-math on Triton | Inductor's kernel |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `var_mean_42fad1ece813` (128) | rstd | 0.239 (-0.01) | 0.244 (-0.05) | 0.284 (-0.09) | 0.308 (-0.05) | 0.242 (-0.04) | 0.457 (-0.23) |
+  | | running variance | 0.25 (+0.00) | 0.251 (+0.01) | 0.253 (+0.01) | 0.259 (+0.01) | 0.251 (+0.01) | 0.281 (+0.01) |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.25 (0%) | 0.375 (33%) | 1.45 (76%) | 0.898 (59%) | 0.25 (10%) | 0.75 (59%) |
+  | `var_mean_var_mean_mean_0efb69a14422` (128) | rstd | 0.24 (+0.02) | 0.246 (-0.03) | 0.349 (-0.05) | 0.36 (-0.09) | 0.244 (-0.02) | 0.501 (+0.03) |
+  | | running variance | 0.251 (+0.00) | 0.251 (+0.01) | 0.258 (+0.01) | 0.259 (+0.01) | 0.251 (+0.01) | 0.287 (-0.04) |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.245 (0%) | 0.367 (38%) | 1.85 (84%) | 1.29 (74%) | 0.265 (10%) | 1.47 (80%) |
+  | `var_mean_mean_5a1b8c788e4b` (392) | rstd | 0.263 (-0.02) | 0.272 (-0.10) | 0.275 (-0.09) | 0.275 (-0.09) | 0.265 (-0.04) | 0.536 (-0.03) |
+  | | running variance | 0.251 (-0.00) | 0.251 (+0.01) | 0.251 (+0.01) | 0.251 (+0.01) | 0.251 (+0.00) | 0.286 (-0.03) |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.249 (0%) | 1.31 (77%) | 1.76 (82%) | 1.86 (83%) | 1.17 (74%) | 2.27 (86%) |
+  | `var_mean_mean_e790938418f4` (680, looped) | rstd | 0.248 (+0.04) | 0.251 (+0.00) | 0.258 (-0.03) | 0.258 (-0.03) | 0.256 (+0.03) | 0.439 (-0.13) |
+  | | running variance | 0.25 (+0.00) | 0.25 (+0.01) | 0.25 (+0.01) | 0.25 (+0.01) | 0.251 (+0.00) | 0.283 (-0.01) |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.25 (0%) | 0.722 (62%) | 0.646 (59%) | 0.646 (59%) | 1.48 (79%) | 2.79 (88%) |
+  | `var_mean_var_mean_5cc92f5d49c1` (25088, looped) | rstd | 0.266 (-0.04) | 0.315 (-0.12) | 0.311 (-0.11) | 0.318 (-0.13) | 2.45 (+0.40) | 0.465 (+0.02) |
+  | | running variance | 0.249 (+0.00) | 0.255 (+0.02) | 0.255 (+0.02) | 0.257 (+0.01) | 0.722 (-0.20) | 0.281 (-0.03) |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.249 (0%) | 1.34 (77%) | 1.28 (77%) | 1.01 (72%) | 7.79 (96%) | 1.8 (83%) |
+
+  Over every shape point of a port, at the default configs (the last
+  column counts the (shape point, family) cells of all ten families):
+
+  | port (shape points) | statistic | default mode | fast-math, default config | fast-math, two random configs | Inductor's kernel | cells in which the fast-math mode's mean error is larger / smaller than Inductor's (z > 3) |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 42fad (26) | rstd | 0.246 (+0.01) | 0.275 (-0.01) | 0.505 (+0.15) | 0.455 (-0.15) | 24 / 214 of 260 |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.25 (0%) | 2.1 (80%) | 3.75 (88%) | 2.09 (83%) | 22 / 149 of 260 |
+  | 0efb6 (1) | rstd | 0.24 (+0.02) | 0.246 (-0.03) | 0.36 (-0.09) | 0.501 (+0.03) | 0 / 10 of 10 |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.245 (0%) | 0.367 (38%) | 1.29 (74%) | 1.47 (80%) | 0 / 8 of 10 |
+  | 5a1b8 (2) | rstd | 0.262 (-0.03) | 0.272 (-0.10) | 0.277 (-0.09) | 0.539 (-0.03) | 0 / 20 of 20 |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.249 (0%) | 1.31 (77%) | 2.14 (84%) | 2.26 (86%) | 0 / 13 of 20 |
+  | e7909 (10) | rstd | 0.25 (+0.01) | 0.258 (-0.03) | 0.267 (-0.05) | 0.457 (-0.07) | 0 / 99 of 100 |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.245 (0%) | 0.592 (56%) | 0.633 (58%) | 1.84 (83%) | 0 / 77 of 100 |
+  | 5cc92 (19) | rstd | 0.257 (-0.01) | 0.319 (-0.07) | 0.336 (-0.10) | 0.516 (-0.05) | 4 / 186 of 190 |
+  | | batch mean, centered inputs: median (share above half an ulp) | 0.255 (0%) | 0.776 (64%) | 0.701 (62%) | 1.21 (73%) | 19 / 115 of 190 |
+
+  - Against the default mode the fast-math mode is never the more
+    accurate one. In no channel of any statistic was it closer to the
+    exact value (2.06 million channel-samples a statistic on inputs that
+    are not centered, at the default configs; the same at the tuned ones),
+    and its rstd is further from it in 5 to 9% of the channels at the
+    three ports whose blocks are a dim and at
+    `var_mean_mean_e790938418f4`, and in a sixth of them at
+    `var_mean_var_mean_5cc92f5d49c1`. An fp32 Welford accumulator loses
+    accuracy with the elements it folds in sequence, and a config decides
+    how many accumulators a block gets where the block is a dim: 32 at
+    CuTe's default config, fewer where a search prefers it. Where a port
+    loops over the block, CuTe folds the loop as one reduction, a tree
+    over each thread's elements whatever the tile's size, with the
+    threads' partials joined behind the loop (`docs/backends.md`): the
+    block size and the thread count change which elements a thread holds
+    and how they are grouped, so the bits can differ between configs, and
+    no config folds a block in one sequence (CuTe's default
+    config and its searches put the warps of a CTA on a long block, each
+    thread loading its lanes of a trip as packets). Triton's
+    `tl.reduce` is a tree over a tile's chunk; the chunks of a looped
+    block are folded in sequence there, which is why the mode is at its
+    least accurate on Triton at the looped ports' long blocks.
+  - Against Inductor's kernel it is mixed, by the port and by the length
+    of a block, so the rule above (not less accurate than Inductor's
+    kernel) does not hold for this mode everywhere, which is one more
+    reason it is an opt-in. Where a block is a dim and short (the three
+    selected points above), its rstd and running variance are more
+    accurate than Inductor's at every config measured, and its batch mean
+    on centered inputs is worse at two of the three tuned configs. At
+    `var_mean_42fad1ece813`'s four shape points with 100,352 rows a block
+    its rstd is 0.68 to 0.75 ulp against 0.43 (bias +0.6), and random
+    configs of the form read up to 7 ulp from 6,272 rows a block on. The
+    two looped ports are more accurate than Inductor's kernel on CuTe in
+    rstd and in the running variance: `var_mean_mean_e790938418f4` at
+    every one of its ten shape points, in every statistic and at every
+    config measured (rstd 0.25 to 0.28 against 0.43 to 0.48),
+    `var_mean_var_mean_5cc92f5d49c1` on average, in each of the seven
+    families that are not centered, and at 18 of its 19 shape points
+    (rstd 0.28 to 0.40 against 0.40 to 0.79 at the default config). At
+    that port's shortest block, 98 rows, the mode is behind Inductor's
+    kernel (rstd 0.55 at the default config and 0.46 with one thread on
+    the block against 0.41, the batch mean on centered inputs 0.63 against
+    0.27; at 196 rows rstd is level, 0.40, and the batch mean behind,
+    0.63 against 0.29), and no fold of the partials can be ahead there:
+    with each block's statistics taken exactly and rounded once into the
+    three fp32 workspaces, the mode still reads 0.42 and 0.41 for rstd.
+    That port's batch mean is level with Inductor's kernel's on the
+    inputs that are not centered (0.95 against 0.84 ulp at the default
+    config, 0.81 to 0.89 at the other layouts) and ahead in six of the
+    seven families; in the seventh, an offset an image (the mean drifts
+    along a block), it reads 4.6 against 3.4 ulp at the default config
+    and 3.4 to 4.2 at the other layouts, on 4 to 128 independent draws a
+    shape point (the channels of a draw share its offsets), where the
+    exact first level in fp32 workspaces reads 1.7: the fold's tree over
+    contiguous stretches of a block costs what the four fp32 partials
+    leave. On 4,262 independent draws of that family (38 to 256 a shape
+    point) the default config reads 5.3 against Inductor's 6.8 (the mean
+    over a draw's channels as one sample: z -1.3, behind in 52% of the
+    draws) and the other layouts 5.8 to 6.6: level, with a sign that the
+    sample decides. On Triton the looped ports stay
+    less accurate than Inductor's kernel at long blocks
+    (`var_mean_var_mean_5cc92f5d49c1`: rstd 2.45 ulp at the selected
+    point, 45 at its largest).
+  - Helion's own `fast_math` lowerings change no statistic: with the
+    setting on and off the Welford form returned the same mean, rstd and
+    running statistics in every channel at the default configs of all 58
+    shape points, on CuTe (2.94 million channel-samples a statistic) and
+    on Triton (2.68 million), and the same mean error of the activation
+    and the pooled output to four digits. What the mode loses, it loses
+    to the recurrence.
+  - Beyond precision: a finite element whose squared deviation overflows
+    fp32 (1e25 among ordinary values, say) leaves its channel without a
+    usable rstd, 0 or NaN, where the default mode's fp64 moments give the
+    correctly rounded one. Inductor's kernel fails the same way. In the
+    two ports that loop over a block's rows a deviation is also taken from
+    a masked row's zero, so there one element above about 1.8e19 in
+    magnitude is enough, in a channel of one constant value too.
+  - Time, on a GB300 (a cold full CuTe autotune of each mode, both modes
+    timed against the same baselines in the same nine bench processes;
+    the fastest of the Inductor compiles and the oracle over the port,
+    median of the processes; read while the default listing had three
+    Inductor compiles, without `inductor_cdmk`, and before an autotune
+    ended with the cache-hint polish): the mode reads 1.337 where the
+    default mode reads 1.060 at `var_mean_42fad1ece813`, 1.102 for 0.996 at
+    `var_mean_var_mean_mean_0efb69a14422`, 1.082 for 1.070 at
+    `var_mean_mean_5a1b8c788e4b`, 1.438 for 1.070 at
+    `var_mean_mean_e790938418f4` and 1.568 for 1.043 at
+    `var_mean_var_mean_5cc92f5d49c1`. It is the faster form at all five:
+    by 21, 10 and 1% of the port's time where a block is a dim of a view,
+    by 26 and 33% at the two looped ports. (While CuTe folded a looped
+    block one element a trip on one thread, the looped ports read 0.92
+    and 0.04 in the mode.) These ratios move with Inductor's pick of a
+    process: at `var_mean_var_mean_5cc92f5d49c1` the mode's 52.9 us read
+    1.32 to 1.75 in the nine.
+
+  Do not give another port a second form to move a number: this one is the
+  user's decision for these five, and the rule above (a port is not less
+  accurate than Inductor's kernel) is what a port's default mode is held
+  to everywhere. Every other port that takes split statistics, those
+  ported since among them, has the one form above; under a fast-math
+  backend name it is the same statements with Helion's own approximate
+  lowerings.
 - **Long split sums.** The order of a sum's adds is the search's ("Same
   math"), and step 4's gate bounds it: where an fp32 sum fails the gate at
   a config the search can pick, the port accumulates it in fp64 and rounds

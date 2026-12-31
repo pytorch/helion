@@ -233,17 +233,18 @@ def canonicalize_traced_graphs_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
     """Graph rewrites that must precede ``prepare_graph_lowerings``:
-    reduction canonicalization, the one-hot sum fold, scaled-contraction
-    exposure, the no-op store / accumulation / u32-multiply peepholes, the
-    flat gather lane's place in its index's add chain, the whole-root plan
-    exposures (the first that matches stops the rest, in this order: SM120
-    NVFP4-KV attention, BF16-KV attention, MXFP8, batched whole-K MXFP8,
-    SM120 NVFP4, SM120 W4A8), affine-reduction factoring under ``fast_math`` and
-    the half-precision atomic output promotion (a host-AST rewrite as well as a
-    graph one).  The nested graphs' arguments follow the values the rewrites
-    replace (``_remap_node_args``).  Then a gather runs ahead of the stores that
-    change what it has loaded, and the conversions between fp32 and int64
-    go through int32 where the values fit it."""
+    reduction canonicalization, the shifted-extremum and one-hot sum folds,
+    scaled-contraction exposure, the no-op store / accumulation / u32-multiply
+    peepholes, the flat gather lane's place in its index's add chain, the
+    whole-root plan exposures (the first that matches stops the rest, in this
+    order: SM120 NVFP4-KV attention, BF16-KV attention, MXFP8, batched whole-K
+    MXFP8, SM120 NVFP4, SM120 W4A8), affine-reduction factoring under
+    ``fast_math`` and the half-precision atomic output promotion (a host-AST
+    rewrite as well as a graph one).  The nested graphs' arguments follow the
+    values the rewrites replace (``_remap_node_args``); behind that, and ahead
+    of the atomic output promotion, a gather runs ahead of the stores that
+    change what it has loaded, and the conversions between fp32 and int64 go
+    through int32 where the values fit it."""
     from .bf16_kv_attention import expose_bf16_kv_attention
     from .block_scaled_dot import expose_scaled_dot
     from .canonicalize_reductions import canonicalize_reductions
@@ -251,6 +252,7 @@ def canonicalize_traced_graphs_pass(
     from .flat_gather_lane import reassociate_flat_gather_lanes
     from .fold_noop_stores import fold_noop_stores
     from .fold_one_hot_reductions import fold_one_hot_reductions
+    from .fold_shifted_extrema import fold_shifted_extrema
     from .fuse_mm_accumulation import fuse_mm_accumulation
     from .fuse_native_s2f6 import fuse_native_s2f6
     from .fuse_u32_multiply import fuse_u32_multiply
@@ -265,6 +267,7 @@ def canonicalize_traced_graphs_pass(
     # Each value a rewrite replaced, with what replaced it.
     replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     replaced.update(canonicalize_reductions(device_ir))
+    replaced.update(fold_shifted_extrema(device_ir))
     replaced.update(fold_one_hot_reductions(device_ir))
     scaled_contractions = expose_scaled_contractions(device_ir)
     for graph_info in device_ir.graphs:
@@ -1183,6 +1186,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     ),
     DeviceIRStage.REDUCTION_BLOCK_IDS_REGISTERED: (
         search_surface.register_grid_tile_slots,
+        search_surface.pin_custom_reduce_tiles,
     ),
     DeviceIRStage.REDUCTION_ROLLING_ANALYZED: (
         search_surface.register_reduction_layout_slots,

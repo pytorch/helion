@@ -71,6 +71,39 @@ and ``torch.var_mean`` too unless the infinity is the last element it folds:
 its block stores a NaN sum and m2 (the block's stored mean is infinite when
 the infinity sits outside the pivot row). Finite values give a finite mean
 and rstd.
+
+That is the port's default mode. With Helion's ``fast_math`` setting
+(``HELION_FAST_MATH=1``, ``FAST_MATH`` below; ``cute_fast_math`` and
+``triton_fast_math`` in the harness) the statistics kernels take the Welford
+form instead, under the same names: ``bn_welford_partials`` keeps its loop over
+a block's elements with Inductor's index math and folds each chunk with
+Inductor's ``welford_combine`` in fp32 (``hl.reduce`` over the tile's dim, an
+element past the end with weight 0; the chunks are combined with the same
+function) and writes Inductor's three fp32 workspaces (mean, m2, weight), and
+``bn_welford_combine_update`` reads those partials and is otherwise the
+default's: the n-way combine about the first block's mean, the variance,
+``rsqrt(var + eps)`` and the momentum updates in fp64, each result rounded
+once. Helion's own approximate lowerings apply to every kernel of the mode as
+well (``div.approx`` for fp32 ``/``, CuTe's fast ``rsqrt``); they changed no
+statistic of any channel measured. An fp32 accumulator loses accuracy with the
+elements it folds in sequence, so the mode is less accurate than the default
+one (in no channel measured was it closer to the exact value), which is why the
+user's rule of 2026-12-09 put it behind the setting. CuTe folds the loop over a
+block's elements as one reduction (a tree over each thread's elements, the
+threads' partials joined behind the loop: docs/backends.md), so a block does
+not pass through one long fp32 chain there. At this shape point rstd on inputs
+that are not centered is off by 0.315 ulp on average at CuTe's default config
+and by 0.311 at the tuned one, where the default mode's is 0.266 and Inductor's
+kernel's 0.465; the batch mean on centered inputs by a median of 1.34 and 1.28
+ulp, where theirs are 0.249 and 1.8 (PORTING.md, "The fast-math mode", has the
+other shape points: at blocks of 98 rows the mode's rstd is behind Inductor's
+kernel's, 0.55 against 0.41, and its batch mean on inputs whose mean drifts
+from image to image is level with Inductor's or behind it by the layout; on
+Triton, which folds a block's chunks in sequence, rstd is 2.45 ulp at this
+point). A finite element whose squared deviation overflows fp32 leaves its
+channel without a usable rstd (0 or NaN), as in Inductor's kernel. On a GB300
+the mode read 1.568 of the fastest baseline where the default mode read 1.043
+in the same bench processes (52.9 us against 79.3).
 """
 
 from __future__ import annotations
@@ -94,122 +127,252 @@ EPS, MOMENTUM, KEEP, UNBIAS = torch.tensor(
 ).tolist()
 
 
-@helion.kernel(static_shapes=True)
-def bn_welford_partials(
-    x_rows: torch.Tensor, splits: hl.constexpr
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    # x_rows: [N, H*W, C] bf16, a permuted view of the NCHW input.
-    batch, hw, channels = x_rows.shape
-    total = batch * hw
-    rows_per_split = (total + splits - 1) // splits
-    sum_p = torch.empty([splits, channels], dtype=torch.float64, device=x_rows.device)
-    mean_p = torch.empty([splits, channels], dtype=torch.float64, device=x_rows.device)
-    m2_p = torch.empty([splits, channels], dtype=torch.float64, device=x_rows.device)
-    weight_p = torch.empty(
-        [splits, channels], dtype=torch.float32, device=x_rows.device
+# A Welford partial: the mean, the sum of squared deviations from it (m2)
+# and the weight (the count) of the elements it stands for.
+_Welford = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def welford_combine(left: _Welford, right: _Welford) -> _Welford:
+    # The recurrence of Inductor's
+    # torch._inductor.runtime.triton_helpers.welford_combine, the combine
+    # function of the Welford form's first level. (The helper itself, in
+    # PyTorch 2.17, also takes a zero delta for equal means, which keeps
+    # two infinite means from a NaN, and spells the two updates as tl.fma;
+    # this is the recurrence without either.)
+    mean_1, m2_1, weight_1 = left
+    mean_2, m2_2, weight_2 = right
+    delta = mean_2 - mean_1
+    new_weight = weight_1 + weight_2
+    w2_over_w = torch.where(new_weight == 0.0, 0.0, weight_2 / new_weight)
+    return (
+        mean_1 + delta * w2_over_w,
+        m2_1 + m2_2 + delta * delta * weight_1 * w2_over_w,
+        new_weight,
     )
-    for tile_s, tile_c in hl.tile([splits, channels]):
-        # The block's moments about its first element, in fp64: the
-        # deviations of bf16 values and their squares are exact there, and so
-        # are their sums while they fit 53 bits, whatever chunks the block is
-        # cut into.
-        # first, r: indices into the channel's flattened (n, h, w) elements.
-        # The pivot is loaded as a [tile_s, 1, tile_c] chunk of one element,
-        # like the loop's chunks, and summed over it (rank-one index tensors
-        # for the view's two row indices give a load of another rank).
-        first = tile_s.index[:, None] * rows_per_split
-        pivot = torch.sum(
-            hl.load(
-                x_rows,
-                [first // hw, first % hw, tile_c],
-                extra_mask=(first < total)[:, :, None],
-            ).to(torch.float64),
-            dim=1,
+
+
+# Helion's ``fast_math`` setting as the kernels below are built with it: the
+# default of the decorators, ``HELION_FAST_MATH`` when this file is imported.
+FAST_MATH = helion.Settings().fast_math
+
+if not FAST_MATH:
+
+    @helion.kernel(static_shapes=True)
+    def bn_welford_partials(
+        x_rows: torch.Tensor, splits: hl.constexpr
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # x_rows: [N, H*W, C] bf16, a permuted view of the NCHW input.
+        batch, hw, channels = x_rows.shape
+        total = batch * hw
+        rows_per_split = (total + splits - 1) // splits
+        sum_p = torch.empty(
+            [splits, channels], dtype=torch.float64, device=x_rows.device
         )
-        shifted_sum = hl.zeros([tile_s, tile_c], dtype=torch.float64)
-        shifted_sq = hl.zeros([tile_s, tile_c], dtype=torch.float64)
-        for tile_r in hl.tile(rows_per_split):
-            r = tile_s.index[:, None] * rows_per_split + tile_r.index[None, :]
-            valid = (r < total) & (tile_r.index[None, :] < rows_per_split)
-            values = hl.load(
-                x_rows, [r // hw, r % hw, tile_c], extra_mask=valid[:, :, None]
-            ).to(torch.float64)
-            # A masked load reads zeros: the deviations are selected, so
-            # that a masked lane adds nothing to either sum.
-            shifted = torch.where(valid[:, :, None], values - pivot[:, None, :], 0.0)
-            shifted_sum = shifted_sum + torch.sum(shifted, dim=1)
-            shifted_sq = shifted_sq + torch.sum(shifted * shifted, dim=1)
-        # The block's elements: rows_per_split, fewer in a partial last block
-        # and none in a block past the end (which a channel of a few elements
-        # can leave): such a block's statistics are zeros of zero weight.
-        count = torch.clamp(total - first, min=0, max=rows_per_split).to(torch.float64)
-        offset = torch.where(count > 0.0, shifted_sum / count, 0.0)
-        block_sum = pivot * count + shifted_sum
-        # A block that holds an infinity has an infinite or NaN sum here and
-        # a NaN m2 (inf - inf); its sum is stored as NaN, as Inductor's
-        # recurrence returns the mean.
-        spread = block_sum - block_sum
-        sum_p[tile_s, tile_c] = torch.where(torch.isnan(spread), spread, block_sum)
-        # The block's mean rides along: the combine takes the block means'
-        # deviations from it, without a division per block.
-        mean_p[tile_s, tile_c] = pivot + offset
-        m2_p[tile_s, tile_c] = shifted_sq - shifted_sum * offset
-        weight_p[tile_s, tile_c] = hl.zeros(
-            [tile_s, tile_c], dtype=torch.float32
-        ) + count.to(torch.float32)
-    return sum_p, mean_p, m2_p, weight_p
+        mean_p = torch.empty(
+            [splits, channels], dtype=torch.float64, device=x_rows.device
+        )
+        m2_p = torch.empty(
+            [splits, channels], dtype=torch.float64, device=x_rows.device
+        )
+        weight_p = torch.empty(
+            [splits, channels], dtype=torch.float32, device=x_rows.device
+        )
+        for tile_s, tile_c in hl.tile([splits, channels]):
+            # The block's moments about its first element, in fp64: the
+            # deviations of bf16 values and their squares are exact there, and so
+            # are their sums while they fit 53 bits, whatever chunks the block is
+            # cut into.
+            # first, r: indices into the channel's flattened (n, h, w) elements.
+            # The pivot is loaded as a [tile_s, 1, tile_c] chunk of one element,
+            # like the loop's chunks, and summed over it (rank-one index tensors
+            # for the view's two row indices give a load of another rank).
+            first = tile_s.index[:, None] * rows_per_split
+            pivot = torch.sum(
+                hl.load(
+                    x_rows,
+                    [first // hw, first % hw, tile_c],
+                    extra_mask=(first < total)[:, :, None],
+                ).to(torch.float64),
+                dim=1,
+            )
+            shifted_sum = hl.zeros([tile_s, tile_c], dtype=torch.float64)
+            shifted_sq = hl.zeros([tile_s, tile_c], dtype=torch.float64)
+            for tile_r in hl.tile(rows_per_split):
+                r = tile_s.index[:, None] * rows_per_split + tile_r.index[None, :]
+                valid = (r < total) & (tile_r.index[None, :] < rows_per_split)
+                values = hl.load(
+                    x_rows, [r // hw, r % hw, tile_c], extra_mask=valid[:, :, None]
+                ).to(torch.float64)
+                # A masked load reads zeros: the deviations are selected, so
+                # that a masked lane adds nothing to either sum.
+                shifted = torch.where(
+                    valid[:, :, None], values - pivot[:, None, :], 0.0
+                )
+                shifted_sum = shifted_sum + torch.sum(shifted, dim=1)
+                shifted_sq = shifted_sq + torch.sum(shifted * shifted, dim=1)
+            # The block's elements: rows_per_split, fewer in a partial last block
+            # and none in a block past the end (which a channel of a few elements
+            # can leave): such a block's statistics are zeros of zero weight.
+            count = torch.clamp(total - first, min=0, max=rows_per_split).to(
+                torch.float64
+            )
+            offset = torch.where(count > 0.0, shifted_sum / count, 0.0)
+            block_sum = pivot * count + shifted_sum
+            # A block that holds an infinity has an infinite or NaN sum here and
+            # a NaN m2 (inf - inf); its sum is stored as NaN, as Inductor's
+            # recurrence returns the mean.
+            spread = block_sum - block_sum
+            sum_p[tile_s, tile_c] = torch.where(torch.isnan(spread), spread, block_sum)
+            # The block's mean rides along: the combine takes the block means'
+            # deviations from it, without a division per block.
+            mean_p[tile_s, tile_c] = pivot + offset
+            m2_p[tile_s, tile_c] = shifted_sq - shifted_sum * offset
+            weight_p[tile_s, tile_c] = hl.zeros(
+                [tile_s, tile_c], dtype=torch.float32
+            ) + count.to(torch.float32)
+        return sum_p, mean_p, m2_p, weight_p
 
+    @helion.kernel(static_shapes=True)
+    def bn_welford_combine_update(
+        sum_p: torch.Tensor,
+        mean_p: torch.Tensor,
+        m2_p: torch.Tensor,
+        weight_p: torch.Tensor,
+        running_mean: torch.Tensor,
+        running_var: torch.Tensor,
+        eps: hl.constexpr,
+        momentum: hl.constexpr,
+        keep: hl.constexpr,
+        unbias: hl.constexpr,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # sum_p, mean_p, m2_p: [splits, C] fp64 partials, weight_p their fp32
+        # counts (zero for a block past the end); running_*: [C] fp32, updated in
+        # place.
+        splits, channels = sum_p.shape
+        mean_out = torch.empty([channels], dtype=torch.float32, device=sum_p.device)
+        rstd_out = torch.empty([channels], dtype=torch.float32, device=sum_p.device)
+        for tile_c in hl.tile(channels):
+            # The n-way (Chan) combine in fp64. The mean is the sum of the block
+            # sums (exact, like them) over the count; the second moment is taken
+            # about the first block's mean, a pivot again, from the block means'
+            # deviations. The mean, the variance and rstd round once, to fp32.
+            weights = weight_p[:, tile_c].to(torch.float64)
+            total = torch.sum(weights, dim=0)
+            mean64 = torch.sum(sum_p[:, tile_c], dim=0) / total
+            pivot = mean_p[0, tile_c]
+            shifted = mean_p[:, tile_c] - pivot[None, :]
+            shifted_sum = torch.sum(weights * shifted, dim=0)
+            m2 = torch.sum(m2_p[:, tile_c] + weights * shifted * shifted, dim=0)
+            mean = mean64.to(torch.float32)
+            # The weights sum to N*H*W exactly; m2 - shifted_sum**2 / total over
+            # total, in one division.
+            var64 = (m2 * total - shifted_sum * shifted_sum) / (total * total)
+            # rstd from the fp64 variance, rounded once: fp64 rsqrt is within an
+            # fp64 ulp; fp32 rsqrt is the GPU's approximation (in Inductor's too).
+            rstd_out[tile_c] = torch.rsqrt(var64 + eps).to(torch.float32)
+            # The momentum updates in fp64, rounded once: of the fp64 variance,
+            # and of the mean as it is stored. In fp32 the two products' sum rounds
+            # two or three times (Inductor's kernel: twice, the running one fused).
+            running_var[tile_c] = (
+                var64 * unbias * momentum + running_var[tile_c].to(torch.float64) * keep
+            ).to(torch.float32)
+            running_mean[tile_c] = (
+                mean.to(torch.float64) * momentum
+                + running_mean[tile_c].to(torch.float64) * keep
+            ).to(torch.float32)
+            mean_out[tile_c] = mean
+        return mean_out, rstd_out
 
-@helion.kernel(static_shapes=True)
-def bn_welford_combine_update(
-    sum_p: torch.Tensor,
-    mean_p: torch.Tensor,
-    m2_p: torch.Tensor,
-    weight_p: torch.Tensor,
-    running_mean: torch.Tensor,
-    running_var: torch.Tensor,
-    eps: hl.constexpr,
-    momentum: hl.constexpr,
-    keep: hl.constexpr,
-    unbias: hl.constexpr,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # sum_p, mean_p, m2_p: [splits, C] fp64 partials, weight_p their fp32
-    # counts (zero for a block past the end); running_*: [C] fp32, updated in
-    # place.
-    splits, channels = sum_p.shape
-    mean_out = torch.empty([channels], dtype=torch.float32, device=sum_p.device)
-    rstd_out = torch.empty([channels], dtype=torch.float32, device=sum_p.device)
-    for tile_c in hl.tile(channels):
-        # The n-way (Chan) combine in fp64. The mean is the sum of the block
-        # sums (exact, like them) over the count; the second moment is taken
-        # about the first block's mean, a pivot again, from the block means'
-        # deviations. The mean, the variance and rstd round once, to fp32.
-        weights = weight_p[:, tile_c].to(torch.float64)
-        total = torch.sum(weights, dim=0)
-        mean64 = torch.sum(sum_p[:, tile_c], dim=0) / total
-        pivot = mean_p[0, tile_c]
-        shifted = mean_p[:, tile_c] - pivot[None, :]
-        shifted_sum = torch.sum(weights * shifted, dim=0)
-        m2 = torch.sum(m2_p[:, tile_c] + weights * shifted * shifted, dim=0)
-        mean = mean64.to(torch.float32)
-        # The weights sum to N*H*W exactly; m2 - shifted_sum**2 / total over
-        # total, in one division.
-        var64 = (m2 * total - shifted_sum * shifted_sum) / (total * total)
-        # rstd from the fp64 variance, rounded once: fp64 rsqrt is within an
-        # fp64 ulp; fp32 rsqrt is the GPU's approximation (in Inductor's too).
-        rstd_out[tile_c] = torch.rsqrt(var64 + eps).to(torch.float32)
-        # The momentum updates in fp64, rounded once: of the fp64 variance,
-        # and of the mean as it is stored. In fp32 the two products' sum rounds
-        # two or three times (Inductor's kernel: twice, the running one fused).
-        running_var[tile_c] = (
-            var64 * unbias * momentum + running_var[tile_c].to(torch.float64) * keep
-        ).to(torch.float32)
-        running_mean[tile_c] = (
-            mean.to(torch.float64) * momentum
-            + running_mean[tile_c].to(torch.float64) * keep
-        ).to(torch.float32)
-        mean_out[tile_c] = mean
-    return mean_out, rstd_out
+else:
+
+    @helion.kernel(static_shapes=True)
+    def bn_welford_partials(
+        x_rows: torch.Tensor, splits: hl.constexpr
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # x_rows: [N, H*W, C] bf16, a permuted view of the NCHW input.
+        batch, hw, channels = x_rows.shape
+        total = batch * hw
+        rows_per_split = (total + splits - 1) // splits
+        mean_p = torch.empty(
+            [splits, channels], dtype=torch.float32, device=x_rows.device
+        )
+        m2_p = torch.empty(
+            [splits, channels], dtype=torch.float32, device=x_rows.device
+        )
+        weight_p = torch.empty(
+            [splits, channels], dtype=torch.float32, device=x_rows.device
+        )
+        for tile_s, tile_c in hl.tile([splits, channels]):
+            # A block past the end (which a channel of a few elements can leave)
+            # keeps these zeros: statistics of zero weight.
+            mean = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            m2 = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            weight = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            for tile_r in hl.tile(rows_per_split):
+                # r: indices into the channel's flattened (n, h, w) elements.
+                r = tile_s.index[:, None] * rows_per_split + tile_r.index[None, :]
+                valid = (r < total) & (tile_r.index[None, :] < rows_per_split)
+                values = hl.load(
+                    x_rows, [r // hw, r % hw, tile_c], extra_mask=valid[:, :, None]
+                ).to(torch.float32)
+                # A masked element has no weight: the combine leaves the
+                # statistics it is folded into as they are.
+                counts = torch.where(valid[:, :, None], 1.0, 0.0) + torch.zeros_like(
+                    values
+                )
+                chunk = hl.reduce(
+                    welford_combine, (values, torch.zeros_like(values), counts), dim=1
+                )
+                mean, m2, weight = welford_combine((mean, m2, weight), chunk)
+            mean_p[tile_s, tile_c] = mean
+            m2_p[tile_s, tile_c] = m2
+            weight_p[tile_s, tile_c] = weight
+        return mean_p, m2_p, weight_p
+
+    @helion.kernel(static_shapes=True)
+    def bn_welford_combine_update(
+        mean_p: torch.Tensor,
+        m2_p: torch.Tensor,
+        weight_p: torch.Tensor,
+        running_mean: torch.Tensor,
+        running_var: torch.Tensor,
+        eps: hl.constexpr,
+        momentum: hl.constexpr,
+        keep: hl.constexpr,
+        unbias: hl.constexpr,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # mean_p, m2_p, weight_p: [splits, C] fp32 partials (zero weight for a
+        # block past the end); running_*: [C] fp32, updated in place.
+        splits, channels = mean_p.shape
+        mean_out = torch.empty([channels], dtype=torch.float32, device=mean_p.device)
+        rstd_out = torch.empty([channels], dtype=torch.float32, device=mean_p.device)
+        for tile_c in hl.tile(channels):
+            # The n-way (Chan) combine of the fp32 partials in fp64, about the
+            # first block's mean.
+            weights = weight_p[:, tile_c].to(torch.float64)
+            total = torch.sum(weights, dim=0)
+            pivot = mean_p[0, tile_c].to(torch.float64)
+            shifted = mean_p[:, tile_c].to(torch.float64) - pivot[None, :]
+            shifted_sum = torch.sum(weights * shifted, dim=0)
+            m2 = torch.sum(
+                m2_p[:, tile_c].to(torch.float64) + weights * shifted * shifted, dim=0
+            )
+            # A channel that holds an infinity or a NaN has an infinite or NaN
+            # block mean: its statistics are NaN, as the recurrence returns them.
+            spread = shifted_sum - shifted_sum
+            mean64 = pivot + shifted_sum / total + spread
+            mean = mean64.to(torch.float32)
+            var64 = (m2 * total - shifted_sum * shifted_sum) / (total * total) + spread
+            rstd_out[tile_c] = torch.rsqrt(var64 + eps).to(torch.float32)
+            running_var[tile_c] = (
+                var64 * unbias * momentum + running_var[tile_c].to(torch.float64) * keep
+            ).to(torch.float32)
+            running_mean[tile_c] = (
+                mean.to(torch.float64) * momentum
+                + running_mean[tile_c].to(torch.float64) * keep
+            ).to(torch.float32)
+            mean_out[tile_c] = mean
+        return mean_out, rstd_out
 
 
 @helion.kernel(static_shapes=True)
@@ -256,15 +419,12 @@ def forward(inputs: list) -> tuple[torch.Tensor, ...]:
         (x0, running_mean0, running_var0),
         (x1, running_mean1, running_var1),
     ):
-        sum_p, mean_p, m2_p, weight_p = bn_welford_partials(
-            x.view(n, c, h * w).permute(0, 2, 1), SPLITS
-        )
+        # The blocks' partials go on as the statistics kernels pass them:
+        # four workspaces, three for the Welford form (``FAST_MATH``).
+        partials = bn_welford_partials(x.view(n, c, h * w).permute(0, 2, 1), SPLITS)
         stats.append(
             bn_welford_combine_update(
-                sum_p,
-                mean_p,
-                m2_p,
-                weight_p,
+                *partials,
                 running_mean,
                 running_var,
                 EPS,

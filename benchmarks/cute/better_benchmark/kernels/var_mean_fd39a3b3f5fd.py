@@ -49,7 +49,7 @@ def select_residual_add_layernorm_train(
     for tile_r in hl.tile(rows):
         # add(residual, select(pairs, 3, 0)): the select is a stride-2 load.
         summed = residual[tile_r, :] + pairs[tile_r, :, 0]
-        # torch.mean divides by the count, as Inductor does (a constant
+        # torch.mean divides by the count, correctly rounded (a constant
         # divisor would become a reciprocal multiply).
         mean = torch.mean(summed, dim=-1)
         centered = summed - mean[:, None]

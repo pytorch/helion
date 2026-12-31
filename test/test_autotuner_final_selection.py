@@ -3,10 +3,12 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import functools
 import inspect
 import json
 import logging
 import os
+import statistics
 import tempfile
 import time
 from types import SimpleNamespace
@@ -4793,6 +4795,249 @@ class TestFinalSelection(TestCase):
             probe.assert_not_called()
             self.assertEqual(sized.tiebreak_rounds, rounds)
 
+    @staticmethod
+    def _trace_backend_search(
+        *, events_resolve: bool
+    ) -> tuple[PopulationBasedSearch, PopulationMember]:
+        """A search of a backend that names the trace for its finalists
+        (CuTe), which kept the event timer for its candidates because its
+        kernel is long against an event step (``events_resolve``) or timed
+        them from the trace."""
+        member = _member(32, 0.3)
+        search = _make_search([member], policy=FinalSelectionConfig())
+        search.config_spec = SimpleNamespace(  # type: ignore[misc]
+            final_selection_family_keys=(),
+            backend=SimpleNamespace(
+                get_do_bench=lambda: None,
+                default_final_selection_regime=lambda: "kernel",
+            ),
+        )
+        search.events_resolve_candidates = events_resolve
+        return search, member
+
+    def test_events_rank_the_finalists_of_a_search_they_resolve(self) -> None:
+        """A backend names the trace for kernels an event step cannot tell
+        apart. A search that kept the event timer because its kernel is
+        long against a step ranks its finalists per call between CUDA
+        events as well, read by their central mean, and never asks the
+        worker for a profiling session (the activity API stays attached to
+        a process and changes what its later calls read); one that timed
+        its candidates from the trace keeps the trace and its medians. A
+        regime that the environment names stands either way: that selection
+        runs as it did, in the backend's regime where the names leave one
+        open."""
+        search, _member_ = self._trace_backend_search(events_resolve=True)
+        with (
+            patch.dict(os.environ, {}),
+            patch.object(search, "_kernel_timer_usable") as probe,
+        ):
+            _clear_regime_envs()
+            self.assertTrue(search._events_rank_finalists())
+            self.assertEqual(search._final_selection_regime(), "call")
+            self.assertIsNone(search._final_selection_second_regime("call"))
+            self.assertTrue(search._final_selection_reads_central_mean("call"))
+            self.assertFalse(search._final_selection_reads_central_mean("replay"))
+            # sized as it is measured: one column
+            self.assertEqual(search._final_selection_sizing_policy().tiebreak_rounds, 0)
+        probe.assert_not_called()
+        # The selection's own regime, the search's and the target's, each
+        # named alone: (regime, second regime) as for a search that timed
+        # its candidates from the trace, windows read by their medians.
+        for name, value, regime, second in (
+            ("HELION_AUTOTUNE_FINAL_L2_FLUSH", "kernel", "kernel", None),
+            ("HELION_AUTOTUNE_FINAL_L2_FLUSH", "call", "call", None),
+            # a warm selection's cold column stays the backend's trace
+            ("HELION_AUTOTUNE_FINAL_L2_FLUSH", "replay", "replay", "kernel"),
+            ("HELION_AUTOTUNE_L2_FLUSH", "call", "call", None),
+            ("HELION_AUTOTUNE_TARGET_REGIME", "kernel", "kernel", None),
+            ("HELION_AUTOTUNE_TARGET_REGIME", "call", "kernel", "call"),
+        ):
+            regimes = []
+            for events_resolve in (True, False):
+                named, _member_ = self._trace_backend_search(
+                    events_resolve=events_resolve
+                )
+                with (
+                    patch.dict(os.environ, {}),
+                    patch.object(named, "_kernel_timer_usable", return_value=True),
+                ):
+                    _clear_regime_envs()
+                    os.environ[name] = value
+                    self.assertFalse(named._events_rank_finalists(), (name, value))
+                    selected = named._final_selection_regime()
+                    regimes.append(
+                        (selected, named._final_selection_second_regime(selected))
+                    )
+                    self.assertFalse(
+                        named._final_selection_reads_central_mean(selected),
+                        (name, value),
+                    )
+                    sized = named._final_selection_sizing_policy()
+                    self.assertEqual(
+                        sized.tiebreak_rounds > 0, second is not None, (name, value)
+                    )
+            self.assertEqual(regimes, [(regime, second)] * 2, (name, value))
+        search, _member_ = self._trace_backend_search(events_resolve=False)
+        with (
+            patch.dict(os.environ, {}),
+            patch.object(search, "_kernel_timer_usable", return_value=True),
+        ):
+            _clear_regime_envs()
+            self.assertFalse(search._events_rank_finalists())
+            self.assertEqual(search._final_selection_regime(), "kernel")
+            self.assertIsNone(search._final_selection_second_regime("kernel"))
+            self.assertFalse(search._final_selection_reads_central_mean("call"))
+        # a backend that names no timer keeps its medians, whatever the
+        # search's kernel reads
+        search = _make_search([_member(32, 0.3)], policy=FinalSelectionConfig())
+        search.events_resolve_candidates = True
+        with patch.dict(os.environ, {}):
+            _clear_regime_envs()
+            self.assertFalse(search._events_rank_finalists())
+            self.assertEqual(search._final_selection_regime(), "call")
+            self.assertFalse(search._final_selection_reads_central_mean("call"))
+
+    def test_event_ranked_finalists_are_read_by_their_central_mean(self) -> None:
+        """Both measurers of a selection that takes the events in place of
+        the trace ask their timer for the central mean of a ``call``
+        window: the worker's job by name, the in-process timer by reading
+        every sample. A selection that ranks by its medians calls both as
+        it always did."""
+        for events_resolve in (True, False):
+            search, member = self._trace_backend_search(events_resolve=events_resolve)
+            provider = Mock(spec=LocalBenchmarkProvider)
+            provider.mutated_arg_indices = []
+            provider.private_argument_copies_affordable.return_value = False
+            provider.steady_window_benchmark_available.return_value = True
+            provider._subprocess_benchmark_uses_wall_clock.return_value = False
+            provider.worker_kernel_timer_available.return_value = True
+            provider.benchmark_isolated.return_value = [0.3]
+            search.benchmark_provider = provider
+            policy = FinalSelectionConfig(top_k=2, rounds=2, screen_rep_ms=0)
+            with (
+                patch.dict(os.environ, {}),
+                patch.object(
+                    base_search_module, "kernel_timer_available", return_value=True
+                ),
+            ):
+                _clear_regime_envs()
+                with search._final_selection_measurer([member], policy) as measurer:
+                    self.assertIsInstance(measurer, _WorkerFinalSelectionMeasurer)
+                    self.assertEqual(
+                        measurer.regime_label, "call" if events_resolve else "kernel"
+                    )
+                    self.assertEqual(measurer.measure(0, 3, 4), 0.3)
+            kwargs = provider.benchmark_isolated.call_args.kwargs
+            if events_resolve:
+                self.assertIs(kwargs["central_mean"], True)
+                self.assertEqual(kwargs["l2_flush_mode"], "call")
+                provider.worker_kernel_timer_available.assert_not_called()
+            else:
+                self.assertNotIn("central_mean", kwargs)
+                self.assertEqual(kwargs["l2_flush_mode"], "kernel")
+        # in this process: the samples of a window sit on two steps of the
+        # event clock, three quarters of them on the lower one
+        samples = [0.0815] * 30 + [0.0824] * 10
+        seen: list[dict[str, object]] = []
+
+        def bench(fn: Callable[[], object], **kwargs: object) -> object:
+            seen.append(kwargs)
+            return list(samples) if kwargs["return_mode"] == "all" else 0.0815
+
+        fn = lambda: None  # noqa: E731
+        with patch.object(base_search_module, "do_bench", new=bench):
+            for central_mean, regime, expected in (
+                (True, "call", statistics.fmean(sorted(samples)[4:-4])),
+                (True, "replay", 0.0815),
+                (False, "call", 0.0815),
+            ):
+                with _InProcessFinalSelectionMeasurer(
+                    [fn],
+                    (),
+                    bench,
+                    process_group_name=None,
+                    log=search.log,
+                    l2_flush_mode=regime,
+                    central_mean=central_mean,
+                ) as measurer:
+                    self.assertAlmostEqual(measurer.measure(0, 3, 4), expected)
+        self.assertEqual(
+            [kwargs["return_mode"] for kwargs in seen], ["all", "median", "median"]
+        )
+        # a backend's own steady bench knows no samples
+        measurer = _InProcessFinalSelectionMeasurer(
+            [fn],
+            (),
+            lambda fn, **kwargs: 0.5,
+            process_group_name=None,
+            log=search.log,
+            l2_flush_mode="call",
+            central_mean=True,
+        )
+        self.assertFalse(measurer.central_mean)
+        # ... and a window that is read from the batched graph replays a
+        # search settled on is read as that search's candidates were, by
+        # its median, whatever was asked
+        replays = {
+            "default_cudagraph": True,
+            "replay_batch_us": 1024.0,
+            "replay_batch_only": True,
+        }
+        with patch.object(base_search_module, "do_bench", new=bench):
+            measurer = _InProcessFinalSelectionMeasurer(
+                [fn],
+                (),
+                bench,
+                process_group_name=None,
+                log=search.log,
+                l2_flush_mode="call",
+                timer_kwargs=replays,
+                central_mean=True,
+            )
+            self.assertFalse(measurer.central_mean)
+            self.assertEqual(measurer.measure(0, 3, 4), 0.0815)
+        self.assertEqual(seen[-1]["return_mode"], "median")
+        self.assertEqual({key: seen[-1][key] for key in replays}, replays)
+
+    def test_event_ranked_selection_logs_and_reports_its_statistic(self) -> None:
+        """The finalists of a search whose events resolve its configs: the
+        one with the lowest central mean of its ``call`` windows wins, and
+        the log and the metrics name the statistic."""
+        fast = _member(32, 0.0824)
+        slow = _member(64, 0.0815)
+        policy = FinalSelectionConfig(top_k=4, rounds=2, screen_rep_ms=0)
+        search = _make_search([slow, fast], policy=policy)
+        search.config_spec = SimpleNamespace(  # type: ignore[misc]
+            final_selection_family_keys=(),
+            backend=SimpleNamespace(default_final_selection_regime=lambda: "kernel"),
+            compiler_default_config=None,
+        )
+        search.events_resolve_candidates = True
+        truth = {id(fast): 0.0817, id(slow): 0.0821}
+        measurer = _FakeMeasurer(lambda member, window: truth[id(member)])
+        with (
+            patch.dict(os.environ, {}),
+            patch.object(search, "_final_selection_measurer", new=measurer),
+            patch.object(search, "_kernel_timer_usable") as probe,
+            self.assertLogs(search.log._logger, level=logging.INFO) as logs,
+        ):
+            _clear_regime_envs()
+            search.log.level = logging.INFO
+            self.assertIs(search.final_rebenchmark_best(slow), fast)
+        probe.assert_not_called()
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["l2_flush_mode"], "call")
+        self.assertEqual(metrics["window_statistic"], "central_mean")
+        self.assertIsNone(metrics["second_l2_flush_mode"])
+        self.assertTrue(
+            any(
+                "(L2 call, central mean of the event times)" in line
+                for line in logs.output
+            )
+        )
+        self.assertEqual(measurer.second_windows, [])
+
     def test_cold_column_takes_the_backend_kernel_timer(self) -> None:
         """A warm CuTe selection's cold column times per call flushed from
         the trace (the backend's ``kernel`` regime) where the benchmark worker
@@ -6768,6 +7013,62 @@ class TestPrivateKernelArgs(TestCase):
         # the search's jobs keep the worker's HELION_AUTOTUNE_L2_FLUSH regime
         self.assertIsNone(seen[0]["l2_flush_mode"])
         self.assertEqual(seen[1]["l2_flush_mode"], "replay")
+
+    @pytest.mark.cpu_only
+    def test_benchmark_job_reads_a_call_window_by_its_central_mean(self) -> None:
+        """A job asked for the central mean reads every sample of a per-call
+        flushed, event-timed window; a window in another regime, a traced
+        one and a wall-clock one keep their median, as does every job that
+        is not asked."""
+        samples = [0.0815] * 30 + [0.0824] * 10 + [0.5, -0.01]
+        seen: list[dict[str, object]] = []
+
+        def fake_bench(fn: Callable[[], object], **kwargs: object) -> object:
+            seen.append(kwargs)
+            return list(samples) if kwargs["return_mode"] == "all" else 1.5
+
+        with (
+            patch(
+                "helion.autotuner.benchmark_job._load_compiled_fn_for_worker",
+                return_value=lambda *args: args,
+            ),
+            patch("helion.autotuner.benchmark_job._unload_compiled_fn"),
+            patch(
+                "helion.autotuner.benchmark_job.load_trusted_kernel_args",
+                return_value=("shared",),
+            ),
+            patch("helion.autotuner.benchmark_job.do_bench", side_effect=fake_bench),
+            patch(
+                "helion.autotuner.benchmark_job.do_bench_generic",
+                side_effect=fake_bench,
+            ),
+            patch(
+                "helion.autotuner.benchmark_job.kernel_timer_unready_reason",
+                return_value=None,
+            ),
+            patch.dict(os.environ, {}),
+        ):
+            _clear_regime_envs()
+            job = functools.partial(BenchmarkJob, object(), "args.pt")  # type: ignore[arg-type]
+            # the swamped sample (-0.01) and the stalled one (0.5) are left
+            # out, then a tenth of the samples at each end
+            central = statistics.fmean(sorted(samples[:40])[4:-4])
+            self.assertAlmostEqual(
+                job(l2_flush_mode="call", central_mean=True)(), central
+            )
+            # (a job that names no regime runs in the worker's, per call)
+            self.assertAlmostEqual(job(central_mean=True)(), central)
+            for kwargs in (
+                {"l2_flush_mode": "call"},
+                {"l2_flush_mode": "replay", "central_mean": True},
+                {"l2_flush_mode": "kernel", "central_mean": True},
+                {"use_wall_clock": True, "central_mean": True},
+                {"trace_kernel_durations": True, "central_mean": True},
+            ):
+                self.assertEqual(job(**kwargs)(), 1.5, kwargs)
+        self.assertEqual(
+            [kwargs["return_mode"] for kwargs in seen], ["all"] * 2 + ["median"] * 5
+        )
 
     def test_benchmark_job_reads_the_private_slot(self) -> None:
         seen: dict[str, object] = {}

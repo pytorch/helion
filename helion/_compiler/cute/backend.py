@@ -78,7 +78,9 @@ from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
 from .dtypes import cute_cast_text
 from .exp2_fastmath import FTZ_SAFE_EXP2_META_KEY
 from .exp2_fastmath import TEMPLATE_EXP2_META_KEY
+from .fixed_point_sums import HELPER_IMPORTS as FIXED_POINT_SUM_IMPORTS
 from .gathered_launch import gathered_launch_compatible
+from .lane_quotients import HELPER_IMPORTS as LANE_QUOTIENT_IMPORTS
 from .launch_shape import LaunchShapeFlags
 from .launch_shape import check_launch_shape
 from .launch_shape import live_grid_thread_extents
@@ -2161,7 +2163,14 @@ class CuteBackend(Backend):
     def default_final_selection_regime(self) -> str | None:
         """Finalists are timed from the CUDA activity trace (``kernel``):
         CUDA events read tcgen05 GEMM finalists that differ by 2-3% alike
-        (see ``benchmarking._do_bench_kernel_durations``)."""
+        (see ``benchmarking._do_bench_kernel_durations``).  That is the
+        timer of the kernels an event step cannot resolve: a search whose
+        best initial config reads at or above the bound of its timer choice
+        (``autotune_short_kernel_below_us``, and no less than a replay
+        batch's kernel time where it times its candidates in its own
+        process) keeps the event timer for its candidates and ranks its
+        finalists per call between CUDA events as well
+        (``PopulationBasedSearch._events_rank_finalists``)."""
         return "kernel"
 
     @property
@@ -2971,11 +2980,17 @@ class CuteBackend(Backend):
     ) -> object | None:
         from ...language import _tracing_ops
         from ...language import memory_ops as lang_memory_ops
+        from .carried_fold_lowering import DEFERRED_CARRIED_FOLD
+        from .carried_fold_lowering import is_deferred
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
         from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
         from .tcgen05.row_reduction import TCGEN05_2D_SINK_OWNER_KEY
 
+        if is_deferred(cast("GenerateAST", cg), node):
+            # A node of a carried update: the fold computes it behind the
+            # loop (``carried_fold_lowering``).
+            return DEFERRED_CARRIED_FOLD
         cute_state = cg.device_function.cute_state
         if (
             node in cute_state.tcgen05.prologue_suppressed_nodes
@@ -3672,6 +3687,7 @@ class CuteBackend(Backend):
         ctx: DeviceBodyContext,
     ) -> list[ast.stmt]:
         from ..uint64_grid import narrow_uint64_grid_uses
+        from . import pdl_defer_wait
         from .autotune.config_keys import EARLY_INDEXED_INPUT_KEY
         from .autotune.config_keys import SELECTION_HANDOFF_KEY
         from .autotune.config_keys import SPARE_ROW_PREFETCH_KEY
@@ -3749,6 +3765,11 @@ class CuteBackend(Backend):
         # Last: every pass and installer above reads or writes plain
         # ``.store`` statements (``run_scalar_store_policy``).
         run_scalar_store_policy(fn_def, ctx)
+        # Behind that last store rewrite, on the definition every pass has
+        # seen with the plain entry wait: ``cute_pdl_defer_wait``'s two
+        # waits.  The contract follows with the host-side metadata
+        # (``finalize_host_statements``).
+        pdl_defer_wait.finalize(fn, fn_def)
         return statements
 
     tells_views_apart = True
@@ -4781,6 +4802,7 @@ class CuteBackend(Backend):
                 "from cutlass.experimental.primitives import "
                 "cp_async_shared_global as _cute_cp_async_shared_global"
             ),
+            "_cute_stage_cp_async_16": "from helion._compiler.cute.device.ptx import cp_async_16 as _cute_stage_cp_async_16",
             "_cute_ring_cp_async_16": "from helion._compiler.cute._flash_row_mma_runtime import cp_async_16 as _cute_ring_cp_async_16",
             "_cute_ring_cp_async_16_zfill": "from helion._compiler.cute._mma_dag_runtime import cp_async_16_zfill as _cute_ring_cp_async_16_zfill",
             "_cute_ring_ldmatrix_x4": "from helion._compiler.cute._flash_row_mma_runtime import ldmatrix_x4 as _cute_ring_ldmatrix_x4",
@@ -4910,6 +4932,8 @@ class CuteBackend(Backend):
             "_cute_grid_barrier": "from helion._compiler.cute.grid_barrier import grid_barrier as _cute_grid_barrier",
             "_cute_tmem_store_atom": "from helion._compiler.cute.split_k_exchange import tmem_store_atom as _cute_tmem_store_atom",
             "_cute_join_cast": "from helion._compiler.cute.join_cast import join_cast as _cute_join_cast",
+            "_cute_fold_device_value": "from helion._compiler.cute.fold_valid_groups import device_value as _cute_fold_device_value",
+            "_cute_fold_all_hold": "from helion._compiler.cute.fold_valid_groups import all_hold as _cute_fold_all_hold",
             "_cute_warp_mma_s8": "from helion._compiler.cute.warp_int8_mma import MmaS8Op as _cute_warp_mma_s8",
             "_cute_exact_div_bounds_f32": "from helion._compiler.cute.exact_division import exact_div_bounds_f32 as _cute_exact_div_bounds_f32",
             "_cute_exact_div_fast_f32": "from helion._compiler.cute.exact_division import exact_div_fast_f32 as _cute_exact_div_fast_f32",
@@ -4922,6 +4946,8 @@ class CuteBackend(Backend):
             "_cute_tanh_f32x2": "from helion._compiler.cute.epilogue_helpers import tanh_f32x2 as _cute_tanh_f32x2",
             "_cute_half_packet_extremum_f32": "from helion._compiler.cute.device.half_extrema import half_packet_extremum_f32 as _cute_half_packet_extremum_f32",
             "_cute_copysign": "from helion._compiler.cute.copysign import copysign as _cute_copysign",
+            **FIXED_POINT_SUM_IMPORTS,
+            **LANE_QUOTIENT_IMPORTS,
             "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",
             "_cute_atomic_min_float32": "from helion._compiler.cute.atomic_helpers import atomic_min_float32 as _cute_atomic_min_float32",
@@ -6422,6 +6448,11 @@ class CuteBackend(Backend):
     def supports_lane_loop_reductions(self) -> bool:
         return True
 
+    def rolls_user_reduction(self, device_ir: DeviceIR, node: torch.fx.Node) -> bool:
+        from .reduce_ops import rolls_user_reduction
+
+        return rolls_user_reduction(device_ir, node)
+
     def thread_in_tile_mask_expr(
         self, block_size_var: str, *, axis: int = 0
     ) -> str | None:
@@ -7585,6 +7616,7 @@ class CuteBackend(Backend):
         return Tcgen05PersistentProgramIDs(is_blocked=pid_type == "persistent_blocked")
 
     def lower_owned_lane_loop(self, codegen: GenerateAST) -> None:
+        from . import pdl_defer_wait
         from .host_partial_sums import reserve_device_partial_sums
         from .lane_loops.root_passes import run_root_lane_passes
 
@@ -7592,6 +7624,9 @@ class CuteBackend(Backend):
         # The body is complete and the launch call is rendered next: the
         # kernel gets the arguments of the sums it computes for the host.
         reserve_device_partial_sums(codegen)
+        # ... and the wait mode of a deferred dependency wait
+        # (``cute_pdl_defer_wait``).
+        pdl_defer_wait.reserve(codegen)
 
     def tracks_statement_owners(self) -> bool:
         return True
@@ -7775,6 +7810,7 @@ class CuteBackend(Backend):
     ) -> tuple[list[ast.AST], list[ast.AST]]:
         from ...runtime.cute.launch_descriptor import wrapper_plan_bakes_tensor_shapes
         from ..compile_environment import CompileEnvironment
+        from . import pdl_defer_wait
         from .host_metadata import can_bake_tensor_shapes
         from .host_metadata import post_kernel_metadata_statements
         from .host_partial_sums import EPILOGUE
@@ -7790,8 +7826,13 @@ class CuteBackend(Backend):
         env = CompileEnvironment.current()
         fn = codegen.device_function
         # The wrapper plans index the launcher's argument order, so they are
-        # resolved before the host passes below rewrite the wrapper.
-        metadata = post_kernel_metadata_statements(codegen, host)
+        # resolved before the host passes below rewrite the wrapper, and so
+        # is the contract of a deferred dependency wait: both behind
+        # ``drop_unused_scratch_arguments``, which moves later arguments up.
+        metadata = [
+            *post_kernel_metadata_statements(codegen, host),
+            *pdl_defer_wait.contract_statements(fn),
+        ]
         bakes_tensor_shapes = can_bake_tensor_shapes(codegen)
         if not bakes_tensor_shapes:
             statements = [

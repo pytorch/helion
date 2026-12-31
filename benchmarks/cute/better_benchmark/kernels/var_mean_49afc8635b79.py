@@ -36,7 +36,7 @@ def residual_add_layernorm(
             torch.float32
         )
         add_out[tile_r, :] = summed.to(add_out.dtype)
-        # torch.mean divides by the count, as Inductor does (a constant
+        # torch.mean divides by the count, correctly rounded (a constant
         # divisor would become a reciprocal multiply).
         mean = torch.mean(summed, dim=-1, keepdim=True)
         centered = summed - mean

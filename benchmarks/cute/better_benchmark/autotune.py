@@ -24,7 +24,19 @@ that quote the port's source (``code_nosrc_sha256``), which is the one the
 kernel is pinned by, so a comment in the port or a line added above a kernel
 leaves the record standing.
 
-On the CuTe backend in the port regime the autotune ends with the polish of
+On the CuTe backend in the port regime two steps follow the searches, each
+on the port's own time, which no search of one kernel reads. The first
+chooses the port's launch forms (``launch_policy.py``; ``--launch-policy
+tuned`` skips it): the tuned port is timed with its kernels launched plainly
+or as programmatic dependents, and where a variant beats the picks, the
+record's ``kernels`` are those of the port built in the chosen forms (the
+searches' picks stay under ``tuned_kernels``), the forms' graph replay is
+judged (against eager PyTorch and the forms' own eager call, and with
+``common.check_written``, as ``bench.py`` judges the replay it times), and
+the record's round trip (above) and ``errors_vs_eager`` are that port's. The
+record's ``launch_policy`` entry names the choice.
+
+The autotune then ends with the polish of
 the port's cache hints (``polish.py``; ``--no-polish`` skips it): the
 searches read one kernel's time each, and a cache hint also decides what the
 port's other kernels find in L2. The record gets a ``polish`` entry, and the
@@ -32,7 +44,11 @@ kernels a move was accepted for hold the polished decorator and digests in
 ``kernels`` (the searches' entries stay under ``polish.searched_kernels``).
 A polish that accepts nothing, that fails, or that another process's work on
 the GPU reached (it is discarded; the record still counts as the job's
-samples say) leaves the searches' picks.
+samples say) leaves the searches' picks. The polish runs behind the launch
+forms and the round trip, on the record as they left it: where a variant
+replaced the picks, what the polish starts from, keeps under
+``polish.searched_kernels`` and falls back to are the kernels in the chosen
+forms, and a move changes a cache policy of such a kernel and no launch key.
 
 Run it through ``campaign.py``, which gives every job a fresh process, a
 random seed (a fresh one, or with ``--seeds-from`` the one another run's
@@ -41,6 +57,13 @@ cache directories and a file for the search's per-config log; standalone::
 
     python benchmarks/cute/better_benchmark/autotune.py \\
         var_mean_004f9a9ea198 --backend cute --output /tmp/cfg.json
+
+``--backend cute_fast_math`` (or ``triton_fast_math``) autotunes the port's
+fast-math mode: the process runs with ``HELION_FAST_MATH=1``, so every kernel
+is built, searched and pinned under Helion's ``fast_math`` setting, and the
+record is that mode's (its ``backend`` carries the suffix, as its file's name
+does, and ``fast_math`` says what the kernels were built with, in either
+mode).
 
 Either way the autotune is cold: ``HELION_FORCE_AUTOTUNE=1`` unless the
 environment sets it (an empty value sets nothing), so no config comes from
@@ -75,6 +98,7 @@ if __name__ == "__main__":
             os.environ[name] = value
 
 from benchmarks.cute.better_benchmark import common
+from benchmarks.cute.better_benchmark import launch_policy
 from benchmarks.cute.better_benchmark import polish
 import torch
 
@@ -122,6 +146,9 @@ def new_record(
         "backend": backend,
         "regime": regime or common.default_regime(backend),
         "status": "error",
+        # The mode the port's kernels are built and searched in: Helion's
+        # fast_math setting, on under a fast-math backend name.
+        "fast_math": common.builds_with_fast_math(backend),
         "env": {k: v for k, v in os.environ.items() if k.startswith("HELION_")},
         "gpu": common.gpu_info(),
         "versions": common.versions(),
@@ -192,9 +219,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         port = common.load_port(args.repro_id, args.backend)
         tuned_at = time.monotonic()
         regimes: dict[str, dict[str, Any]] = {}
+        launched: list[str] = []
         with (
             torch.no_grad(),
-            common.kernels_in_sequence(port, regime, regimes, alone_reason),
+            common.kernels_in_sequence(port, regime, regimes, alone_reason, launched),
         ):
             actual = port.forward(common.make_inputs(args.repro_id, shape))
             torch.cuda.synchronize()
@@ -221,6 +249,68 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "the port's module, so the harness could not follow them: the "
                 "port regime needs every kernel call (PORTING.md)"
             )
+        if regime == "port" and args.launch_policy == "port":
+            # How the kernels launch behind one another, by the port's own
+            # time: no search's timer sees it (``launch_policy``).
+            policy = launch_policy.choose(
+                port, args.repro_id, shape, args.backend, len(launched)
+            )
+            chosen = policy.pop("decorators", None)
+            record["launch_policy"] = policy
+            if chosen is not None:
+                # The searches' picks stay in the record beside the kernels
+                # the port is pinned to, which are read off the port built
+                # from the chosen decorators as the picks were off theirs.
+                record["tuned_kernels"] = kernels
+                shaped = common.load_port(args.repro_id, args.backend, pinned=chosen)
+                eager = common.forward_on_poisoned_memory(shaped, args.repro_id, shape)
+                kernels = common.bound_kernel_records(shaped)
+                record["kernels"] = kernels
+                # The forms act in a captured graph, the deferred wait only
+                # there, and the round trip below runs eager calls: judge
+                # the replay of the chosen forms too, which is what the
+                # bench times. Against eager PyTorch like the eager outputs,
+                # and against the forms' own eager call with the tolerance
+                # enforced: integer and boolean outputs element for element,
+                # float outputs within the eager check's tolerance (one that
+                # contended float atomics add into comes out in scheduling
+                # order, which a replay need not share with an eager call).
+
+                def replay(byte: int = common.POISON_BYTE) -> object:
+                    with torch.no_grad():
+                        return common.replay_on_poisoned_memory(
+                            shaped.forward,
+                            common.make_inputs(args.repro_id, shape),
+                            lambda: common.make_inputs(args.repro_id, shape),
+                            byte,
+                        )
+
+                replayed = replay()
+                # Every element has to be the replay's own, as the bench
+                # asks of the replay it times: the comparisons below take
+                # two NaNs for equal, and the fill of a float output is one
+                # (an element the replay left unwritten where the eager
+                # outputs hold a NaN), and they skip a stochastic output.
+                common.check_written(replayed, replay)
+                # The record's kernels are the chosen forms' now, and so are
+                # its errors: those of the replay that was judged.
+                record["errors_vs_eager"] = common.output_errors(replayed, expected)
+                check(replayed, expected, args, record)
+                try:
+                    common.check_outputs(
+                        replayed,
+                        eager,
+                        rtol=args.rtol,
+                        atol=args.atol,
+                        stochastic=args.stochastic,
+                    )
+                except AssertionError as error:
+                    raise RuntimeError(
+                        f"the chosen launch forms ({policy['chosen']}) return "
+                        "other outputs from their CUDA graph replay than from "
+                        f"their eager call: {error}; --launch-policy tuned "
+                        "keeps the searches' picks"
+                    ) from error
         # Round trip: rebuild from the recorded decorators, as bench.py will.
         record["pin_roundtrip"] = common.pinned_round_trip(
             args.repro_id,
@@ -264,7 +354,14 @@ def main() -> None:
         default=None,
         help="shape hash (default: the repro's selection.json point, else its first)",
     )
-    parser.add_argument("--backend", required=True, choices=("cute", "triton"))
+    parser.add_argument(
+        "--backend",
+        required=True,
+        choices=common.PORT_BACKENDS,
+        help="the Helion backend; with the suffix _fast_math, the port's "
+        "fast-math mode on it (every kernel built with Helion's fast_math "
+        "setting), which has a record of its own",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rtol", type=float, default=2e-2)
     parser.add_argument("--atol", type=float, default=2e-2)
@@ -280,13 +377,26 @@ def main() -> None:
         "event-timed searches were not measured in the port regime)",
     )
     parser.add_argument(
+        "--launch-policy",
+        choices=("port", "tuned"),
+        default="port",
+        help="how a port's kernels launch behind one another: 'port' times "
+        "the tuned port in a few dependent-launch forms and keeps the fastest "
+        "(the port regime only; launch_policy.py); 'tuned' keeps what the "
+        "searches picked, as the port regime did before",
+    )
+    parser.add_argument(
         "--no-polish",
         action="store_true",
-        help="end with the searches: no polish of the cache hints on the "
-        "port's own time (polish.py; it runs for --backend cute in the port "
-        "regime)",
+        help="end with the searches and the launch forms: no polish of the "
+        "cache hints on the port's own time (polish.py; it runs on the CuTe "
+        "backend, a port's fast-math mode included, in the port regime)",
     )
     args = parser.parse_args()
+    if common.fast_math_mode(args.backend):
+        # For the whole job: the searches' workers and the record's ``env``
+        # see the setting that ``load_port`` builds the kernels with.
+        os.environ["HELION_FAST_MATH"] = "1"
     activity: dict[str, Any] = {}
     with common.watch_foreign_gpu_activity(activity):
         record = run(args)

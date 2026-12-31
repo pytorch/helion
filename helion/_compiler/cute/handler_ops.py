@@ -42,6 +42,7 @@ from ..inductor_lowering import functional_target
 from ..inductor_lowering import rounds_its_quotient
 from ..inductor_lowering_extra import carried_by_its_loop
 from ..inductor_lowering_extra import power_multiplies_as_eager
+from ._ast_pass_utils import rounded_division
 from .dtypes import FP8_DTYPES
 from .dtypes import cast_operand_text
 from .dtypes import cute_cast_text
@@ -258,7 +259,7 @@ class CuteHandlerOpOverrides(HandlerOpOverrides):
         # the lowering to round where eager does and for the store to cast.
         return handler._lift(
             expr_from_string(
-                "cute.math.div({a}, {b}, rounding=cute.math.RoundingMode.NEAREST_EVEN)",
+                rounded_division("{a}", "{b}"),
                 a=handler._create_cast_expr(a, torch.float32),
                 b=handler._create_cast_expr(b, torch.float32),
             )

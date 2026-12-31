@@ -722,8 +722,11 @@ def test_snapshot_final_epoch_scalars_native(threads, width, dtype):
         ", approx=True, ftz=True",
         ", approx=False, ftz=True",
         ", ftz=False, approx=True",
+        # A statistic's sum over its count: the round-to-nearest division.
+        ", rounding=cute.math.RoundingMode.NEAREST_EVEN",
     ],
 )
+@pytest.mark.cpu_only
 def test_div_recipe_preserves_exact_semantic_flags(flags):
     from helion._compiler.cute.published_scalars import _recipe
 
@@ -745,6 +748,9 @@ def test_div_recipe_preserves_exact_semantic_flags(flags):
         "cute.math.div(1, shared[0], approx=1)",
         "cute.math.div(1, shared[0], ftz=None)",
         "cute.math.div(1, shared[0], rounding=mode)",
+        "cute.math.div(1, shared[0], rounding=cute.math.RoundingMode.TOWARD_ZERO)",
+        "cute.math.div(1, shared[0], rounding=cute.math.RoundingMode.NEAREST_EVEN, approx=True)",
+        "cute.math.div(1, shared[0], False, True, rounding=cute.math.RoundingMode.NEAREST_EVEN)",
         "cute.math.div(1, shared[0], fastmath=True)",
         "cute.math.div(1, shared[0], loc=None)",
         "cute.math.div(1, shared[0], **options)",
@@ -753,6 +759,7 @@ def test_div_recipe_preserves_exact_semantic_flags(flags):
         "cute.math.div(1, shared[0], approx=True, approx=False)",
     ],
 )
+@pytest.mark.cpu_only
 def test_div_recipe_declines_dynamic_semantics_and_unsupported_abi(call):
     from helion._compiler.cute.published_scalars import _recipe
     from helion._compiler.cute.published_scalars import _Value

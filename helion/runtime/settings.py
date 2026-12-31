@@ -956,10 +956,12 @@ class Settings(_Settings):
         ),
         "fast_math": (
             "If True, enable fast math approximations (Helion-level, including the CuTe "
-            "flash-attention polynomial exp2 packets and, on Triton, reduction_fusion's "
-            "online-softmax fold of a looped max and its exp-sum, and Inductor-level). "
-            "May reduce numerical precision and change NaN/Inf behavior. "
-            "Set HELION_FAST_MATH=1 to enable."
+            "flash-attention polynomial exp2 packets, CuTe's fold of a tile loop of "
+            "hl.reduce whose combine function calls torch.fmax or torch.fmin and, on "
+            "Triton, reduction_fusion's online-softmax fold of a looped max and its "
+            "exp-sum, and Inductor-level). "
+            "May reduce numerical precision and change NaN/Inf behavior and the sign "
+            "of a zero. Set HELION_FAST_MATH=1 to enable."
         ),
         "fp_contraction": (
             "If True (the default), the backend compilers may contract a "

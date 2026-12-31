@@ -57,6 +57,7 @@ from helion._compiler.cute.state import cute_env_state
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import without_packed_register_row_twins
 from helion._testing.cute_codegen import without_wide_row_reload_seed
 from helion._testing.cute_row_seed_kernels import argmax_rows
 import helion.language as hl
@@ -1350,7 +1351,10 @@ def test_rows_outside_the_layout_get_no_seed(width: int, reason: str) -> None:
 def test_the_unpadded_seeds_are_preferred_to_the_masked_ones(
     width: int, layouts: list[tuple[object, ...]]
 ) -> None:
-    bound, _args = _rms_bound(width)
+    # (the launch-bound twins of the register rows follow every family:
+    # test_cute_packed_register_row_seeds.py)
+    with without_packed_register_row_twins():
+        bound, _args = _rms_bound(width)
     spec = bound.config_spec
     (row,) = [b.block_id for b in bound.env.block_sizes if b.reduction]
     unpadded = [

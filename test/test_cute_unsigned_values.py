@@ -1094,8 +1094,9 @@ def test_a_reduction_that_selects_packed_fp4_bytes_is_the_backends_to_refuse() -
     """A reduction hands the bytes to the kernel's function, and a zero to
     the lanes outside the tile (``_mask_to``, here of gathered bytes: those
     of a load are zero already).  With a function that selects between bytes
-    this rule has nothing to refuse; the backend reduces with the functions
-    it knows (a sum, an extremum), for any dtype, and says so."""
+    this rule has nothing to refuse; the backend folds a function of the
+    kernel's own for other dtypes (``reduce_ops._fold_custom_reduce``) and
+    reduces packed bytes with the functions it knows alone, and says so."""
     packed = torch.empty(8, 16, dtype=torch.float4_e2m1fn_x2)
     index = torch.empty(8, 16, dtype=torch.int64)
     with (

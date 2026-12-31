@@ -267,7 +267,8 @@ def aggregate_bench_records(
     - ``status`` ok only when the implementation is ok and timed in every
       counted process, ``numerics_pass`` and ``code_matches_autotune`` false
       when any process says so: a result that one of several processes does
-      not reproduce is not a result.
+      not reproduce is not a result. ``fast_math`` is true when any process
+      says so, for the same reason.
 
     The aggregate also keeps what ran right behind each Helion port in
     each counted process's rounds (``behind_helion_per_process``: each
@@ -407,6 +408,11 @@ def aggregate_bench_records(
             values = [i.get(verdict) for i in infos]
             if any(value is not None for value in values):
                 info[verdict] = _all_or_any_false(values)
+        if any(i.get("fast_math") for i in infos):
+            # One process that built the port under Helion's fast_math
+            # setting makes the point's timing no timing of the default
+            # mode, whatever the representative says (``report.summarize``).
+            info["fast_math"] = True
         impls[impl] = info
     out["impls"] = impls
     # Each counted process's baseline two ways (fastest_inductor), from the
@@ -474,6 +480,29 @@ ALL_IMPLS = (
 # README's Timers section measured. (``inductor_noassert`` needs naming as
 # well, but is an Inductor compile, ``INDUCTOR_IMPLS``, not Helion code.)
 OPT_IN_IMPLS = ("inductor_helion_pretuned", "inductor_helion")
+# A port's fast-math mode is named with its backend: ``<backend>_fast_math``
+# is the port on that Helion backend with every kernel built under Helion's
+# ``fast_math`` setting (``HELION_FAST_MATH=1`` while ``load_port`` imports
+# and pins them), where ``<backend>`` alone leaves the setting to the
+# environment, in which it is off unless the caller turned it on. The name
+# stands wherever a backend names a port: ``autotune.py --backend``,
+# ``campaign.py --backends``, the autotune record's file and ``backend``,
+# and the implementation ``helion_<backend>_fast_math`` of ``bench.py``,
+# which is timed only when ``--impls`` names it and has a record, a slot and
+# timings of its own beside the default mode's in the same process. What
+# the setting changes is the kernels' own business: the lowerings Helion
+# gives its approximate forms to, and, in the five BatchNorm-statistics
+# ports, the form of the statistics kernels (PORTING.md, "Counts and
+# statistics").
+FAST_MATH_SUFFIX = "_fast_math"
+HELION_BACKENDS = ("triton", "cute")
+PORT_BACKENDS = (
+    *HELION_BACKENDS,
+    *(backend + FAST_MATH_SUFFIX for backend in HELION_BACKENDS),
+)
+FAST_MATH_IMPLS = tuple(
+    f"helion_{backend}{FAST_MATH_SUFFIX}" for backend in HELION_BACKENDS
+)
 # Judged by the gate against the default Inductor compile ("inductor"),
 # which the gate judges too: against itself, that fails only an output that
 # is not finite where the reference is (_anchored_leaf). bench.py gates
@@ -483,8 +512,33 @@ GATED_IMPLS = (
     "oracle",
     "helion_triton",
     "helion_cute",
+    *FAST_MATH_IMPLS,
     *OPT_IN_IMPLS,
 )
+
+
+def bench_listing(backends: Sequence[str]) -> tuple[str, ...]:
+    """The implementations a campaign's benches time when ``--bench-impls``
+    names none: ``ALL_IMPLS``, and the fast-math modes among ``backends``
+    (``FAST_MATH_IMPLS``, in that order) behind the ports and before the
+    memory copy, so that an Inductor compile still never runs right behind
+    Helion code (README, Timers)."""
+    extra = [
+        impl for impl in FAST_MATH_IMPLS if impl.removeprefix("helion_") in backends
+    ]
+    at = ALL_IMPLS.index("memcopy")
+    return (*ALL_IMPLS[:at], *extra, *ALL_IMPLS[at:])
+
+
+def helion_backend(backend: str) -> str:
+    """The Helion backend of a port's backend name: the name itself, or what
+    stands before ``FAST_MATH_SUFFIX`` in the name of a fast-math mode."""
+    return backend.removesuffix(FAST_MATH_SUFFIX)
+
+
+def fast_math_mode(backend: str) -> bool:
+    """Whether a port's backend name is that of its fast-math mode."""
+    return backend.endswith(FAST_MATH_SUFFIX)
 
 
 # The backend of the pinned helion.inductor code in inductor_pretuned/, whose
@@ -493,8 +547,9 @@ INDUCTOR_PRETUNED_BACKEND = "cute"
 
 
 def impl_backend(impl: str) -> str | None:
-    """The Helion backend whose code an implementation runs, the ports' and the
-    pinned helion.inductor code's (INDUCTOR_PRETUNED_BACKEND), or None for the
+    """The backend name of the Helion code an implementation runs, the ports'
+    (a fast-math mode's with its suffix: ``PORT_BACKENDS``) and the pinned
+    helion.inductor code's (INDUCTOR_PRETUNED_BACKEND), or None for the
     others."""
     if impl.startswith("helion_"):
         return impl.removeprefix("helion_")
@@ -1051,7 +1106,16 @@ def load_port(
     """Import the Helion port of ``repro_id`` with its kernels on ``backend``.
 
     Kernels take their backend from ``HELION_BACKEND`` when they are
-    decorated, so each backend gets its own module instance. ``pinned`` maps a
+    decorated, so each backend gets its own module instance. So does a
+    port's fast-math mode (``backend`` with ``FAST_MATH_SUFFIX``:
+    ``cute_fast_math``): its kernels are decorated, and pinned, with
+    ``HELION_FAST_MATH=1``, since a decorator the autotuner reports does not
+    name the setting. A port defines its kernels by the setting where its
+    two modes differ in more than Helion's own lowerings (PORTING.md,
+    "Counts and statistics"), so the module of each mode holds that mode's
+    kernels alone. Without the suffix the setting is the environment's, as
+    it was before the modes had names (``builds_with_fast_math`` says which
+    a name gives). ``pinned`` maps a
     kernel's global name to the ``@helion.kernel(...)`` decorator the
     autotuner reported for it (config plus the codegen settings it ran with);
     every kernel is then rebuilt from that decorator, which reproduces the
@@ -1083,11 +1147,15 @@ def load_port(
     # nothing (settings made under the override, like the kernels': the
     # caller's HELION_BACKEND does not matter to a port).
     effort: dict[str, str] = {}
+    # (any backend Helion knows by that name: the test lanes load the ports
+    # on ``tileir`` too; the harness's own choices are ``PORT_BACKENDS``)
+    helion_name = helion_backend(backend)
     if pinned is None and not os.environ.get("HELION_AUTOTUNE_EFFORT", "").strip():
-        with env_override(HELION_BACKEND=backend):
+        with env_override(HELION_BACKEND=helion_name):
             if not helion.Settings().force_autotune:
                 effort["HELION_AUTOTUNE_EFFORT"] = "none"
-    with env_override(HELION_BACKEND=backend, **effort):
+    mode = {"HELION_FAST_MATH": "1"} if fast_math_mode(backend) else {}
+    with env_override(HELION_BACKEND=helion_name, **mode, **effort):
         name = f"_bb_port_{repro_id}_{backend}"
         spec = importlib.util.spec_from_file_location(name, path)
         assert spec is not None and spec.loader is not None
@@ -1098,11 +1166,16 @@ def load_port(
         if not kernels:
             raise ValueError(f"{path} defines no @helion.kernel")
         for kernel_name, kernel in kernels.items():
-            if kernel.settings.backend != backend:
+            if kernel.settings.backend != helion_name:
                 raise ValueError(
                     f"{repro_id}.{kernel_name} pins "
                     f"backend={kernel.settings.backend!r}; ports must leave the "
                     "backend to HELION_BACKEND"
+                )
+            if mode and not kernel.settings.fast_math:
+                raise ValueError(
+                    f"{repro_id}.{kernel_name} pins fast_math=False; ports "
+                    "must leave the setting to HELION_FAST_MATH"
                 )
         if pinned is None:
             return module
@@ -1122,13 +1195,44 @@ def load_port(
                 rebuilt = eval(decorator[1:], namespace)(kernel.fn)
                 if rebuilt.settings.force_autotune:
                     raise RuntimeError(f"pinned {kernel_name} would still autotune")
-                if rebuilt.settings.backend != backend:
+                if rebuilt.settings.backend != helion_name:
                     raise ValueError(
                         f"pinned decorator of {kernel_name} is for "
-                        f"{rebuilt.settings.backend!r}, not {backend!r}"
+                        f"{rebuilt.settings.backend!r}, not {helion_name!r}"
+                    )
+                if rebuilt.settings.fast_math != kernel.settings.fast_math:
+                    # The port chose this kernel's form by the setting.
+                    raise ValueError(
+                        f"pinned decorator of {kernel_name} sets fast_math="
+                        f"{rebuilt.settings.fast_math}, and the port's kernel "
+                        f"was built with {kernel.settings.fast_math}"
                     )
                 setattr(module, kernel_name, rebuilt)
     return module
+
+
+def builds_with_fast_math(backend: str) -> bool:
+    """Whether ``load_port`` builds a port's kernels on ``backend`` with
+    Helion's ``fast_math`` setting in this process: under a fast-math name
+    always, under a plain one when the environment turns the setting on
+    (``HELION_FAST_MATH``, which a campaign's jobs never inherit). The
+    autotune, bench and check records name it as the port's mode
+    (``fast_math``)."""
+    import helion
+
+    return fast_math_mode(backend) or helion.Settings().fast_math
+
+
+def record_fast_math(tuned: dict[str, Any], backend: str) -> bool:
+    """The mode a port's autotune record on ``backend`` was tuned in
+    (Helion's ``fast_math`` setting): what the record names, or, for one
+    made before records named the mode, the mode of its file's name, with
+    the setting its job's environment recorded (a campaign's jobs clear
+    ``HELION_*``; a search started by hand may have set it)."""
+    if "fast_math" in tuned:
+        return bool(tuned["fast_math"])
+    recorded = str((tuned.get("env") or {}).get("HELION_FAST_MATH", "")).strip()
+    return fast_math_mode(backend) or recorded.lower() in ("1", "true", "yes", "on")
 
 
 def autotune_record(
@@ -1339,7 +1443,7 @@ def default_regime(backend: str) -> str:
     is a coarse reading of a short kernel (a 6 us max pool read 18 to 19 us
     in 2 us steps, rank correlation -0.12 with the port), and no Triton port
     was measured. ``--regime`` names one regime for both backends."""
-    return "port" if backend == "cute" else "alone"
+    return "port" if helion_backend(backend) == "cute" else "alone"
 
 
 def polishes(backend: str, regime: str | None, no_polish: bool) -> bool:
@@ -1348,10 +1452,14 @@ def polishes(backend: str, regime: str | None, no_polish: bool) -> bool:
     default), unless ``--no-polish``. The polish reads the port's kernels in
     sequence, as that regime's searches do, and one of its two moves is a
     CuTe store policy; a Triton autotune, and one whose searches timed every
-    kernel alone, ends with its searches. ``campaign.py`` asks as well: a
-    job that polishes may run longer (``campaign.job_timeout_s``)."""
+    kernel alone, ends with its searches. A port's fast-math mode is tuned
+    as its backend's default mode is (``helion_backend``: ``default_regime``
+    and the launch forms go by it too), so that the two modes of a port,
+    which a bench times side by side, end with the same steps.
+    ``campaign.py`` asks as well: a job that polishes may run longer
+    (``campaign.job_timeout_s``)."""
     regime = regime or default_regime(backend)
-    return backend == "cute" and regime == "port" and not no_polish
+    return helion_backend(backend) == "cute" and regime == "port" and not no_polish
 
 
 def record_regime(record: dict[str, Any]) -> str:
@@ -1378,6 +1486,7 @@ def kernels_in_sequence(
     regime: str,
     regimes: dict[str, dict[str, Any]],
     alone_reason: str = "--regime alone",
+    launched: list[str] | None = None,
 ) -> Iterator[None]:
     """Run a port's ``forward`` with its kernels followed as a sequence, so
     a search that starts inside (a kernel's first call) times its candidates
@@ -1413,7 +1522,8 @@ def kernels_in_sequence(
     one name per call. A call that reads an earlier output as another dtype
     has no prelude, and neither has any call after it (``KernelSequence``):
     those kernels are tuned alone, with that reason. During every call
-    ``searching_call`` names it, for the search it may start.
+    ``searching_call`` names it, for the search it may start. ``launched``,
+    when given, receives the name of every kernel call in launch order.
     """
     from helion.autotuner.benchmark_prelude import KernelSequence
     from helion.autotuner.benchmark_prelude import PreludeUnsupported
@@ -1423,7 +1533,8 @@ def kernels_in_sequence(
         raise ValueError(f"regime {regime!r}: one of {REGIMES}")
     kernels = port_kernels(module)
     sequence = KernelSequence()
-    launched: list[str] = []
+    if launched is None:
+        launched = []
 
     @contextlib.contextmanager
     def in_call(name: str, entry: dict[str, Any]) -> Iterator[None]:
@@ -2025,6 +2136,52 @@ def forward_on_poisoned_memory(
         outputs = call_on_poisoned_memory(
             port.forward, lambda: make_inputs(repro_id, shape), byte
         )
+    torch.cuda.synchronize()
+    return outputs
+
+
+def replay_on_poisoned_memory(
+    call: Callable[[list[Any]], Any],
+    inputs: list[Any],
+    fresh_inputs: Callable[[], list[Any]],
+    byte: int = POISON_BYTE,
+) -> Any:
+    """``call``'s outputs from the replay of a CUDA graph, the way the
+    timers run it: warmed up eagerly (on ``fresh_inputs()``: a repro can
+    write into its inputs), then captured on ``inputs`` and replayed once.
+    An implementation may take another path under capture than in an eager
+    call: the oracles of the dropout repros draw their random numbers in
+    the kernel from Inductor's seed (``tl.rand``) while capturing and load
+    a random tensor matching eager's otherwise, and a CuTe kernel with a
+    deferred dependency wait (``cute_pdl_defer_wait``) runs ahead of its
+    wait in a captured graph alone.
+
+    The replay runs on poisoned memory. The capture allocates the call's
+    outputs and writes nothing, so between the capture and the replay the
+    outputs that the call allocated are filled with ``byte``, and so is the
+    memory the allocator holds free, the buffers that the captured call
+    freed among it: what the replay does not write is then that byte, not
+    the zeros of fresh device memory or what an earlier call left.
+
+    The replay draws its random numbers from the generator state the caller
+    left (the gate's seed, ``rng_check``): the warm-up and its fresh inputs
+    (``make_inputs`` reseeds) move the generator, and a graph that draws its
+    seed table from it (``prims.inductor_seeds``) otherwise drew from
+    wherever they left it, so even the default Inductor compile's masks
+    differed from its own direct call's."""
+    # (imported here: rng_check imports this module)
+    from benchmarks.cute.better_benchmark import rng_check
+    import torch
+
+    state = rng_check.rng_state()
+    call(fresh_inputs())
+    torch.cuda.synchronize()
+    held = allocated_blocks()
+    graph, outputs = capture_graph(lambda: call(inputs))
+    poison_free_memory(byte)
+    poison_new_outputs(outputs, held, byte)
+    rng_check.set_rng_state(state)
+    graph.replay()
     torch.cuda.synchronize()
     return outputs
 

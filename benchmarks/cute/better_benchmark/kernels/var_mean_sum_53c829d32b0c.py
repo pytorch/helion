@@ -35,7 +35,7 @@ def layernorm_stats_row_sums(
     row_sums = torch.empty([rows], dtype=torch.float32, device=x.device)
     for tile_r in hl.tile(rows):
         row = x[tile_r, :].to(torch.float32)
-        # torch.mean divides by the count, as Inductor does (a constant
+        # torch.mean divides by the count, correctly rounded (a constant
         # divisor would become a reciprocal multiply).
         mean = torch.mean(row, dim=-1)
         centered = row - mean[:, None]

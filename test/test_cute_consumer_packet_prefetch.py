@@ -10,16 +10,17 @@ import pytest
 import torch
 
 from test.test_cute_bounded_cache_codegen import _cpu_target
-from test.test_cute_full_reduction_loop_encoding import rms_norm
 
 import helion
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.fuse_two_pass_loads import fuse_two_pass_loads
 import helion._compiler.cute.prefetch_reduction_packets as prefetch_module
 from helion._compiler.cute.prefetch_reduction_packets import prefetch_reduction_packets
+import helion._compiler.cute.widen_lane_words as widen_module
 from helion._testing import DEVICE
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_sweep_kernels import rms_norm
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import ConfigSpec
@@ -306,7 +307,14 @@ def test_diagnostic_fuser_override_disables_optional_motion(
 def test_reload_enum_preserves_old_prefix_and_default() -> None:
     item = CuteReductionReloadSpec(block_id=1)
     fragment = item._fragment(ConfigSpec(backend=CuteBackend()))
-    assert tuple(fragment.choices) == ("auto", "register", "gmem", "register_prefetch")
+    assert tuple(fragment.choices) == (
+        "auto",
+        "register",
+        "gmem",
+        "register_prefetch",
+        "smem",
+        "smem_prefetch",
+    )
     assert item._fill_missing() == "auto"
     assert fragment.search_values() == list(fragment.choices)
     assert "register_prefetch" in fragment.pattern_neighbors("register")
@@ -546,16 +554,23 @@ def test_multirow_launch_dimensions_allow_prefetch_without_changing_math(
             flat, enabled = generation.strict_config_pair(requested)
             assert generation.strict_unflatten(flat) == enabled
             assert enabled == requested
-        control = bound.to_code(effective)
-        code = bound.to_code(enabled)
-        # Reproduce the old grammar on this actual generated launch, rather
-        # than changing packet indices or masks to introduce the intrinsic.
-        with patch.object(
-            prefetch_module,
-            "_PURE",
-            prefetch_module._PURE - {"cute.arch.block_dim"},
-        ):
-            legacy = bound.to_code(enabled)
+        # The motion is compared on the 16-bit carriers the prefetch pass
+        # moves.  Packed pairs alone read the weight's lanes, so
+        # ``widen_lane_words``, the last pass that matches a packet's lanes,
+        # loads its packet as words wherever it stands, and the cache the
+        # motion fills then holds the widened lanes (checked at the end).
+        with patch.object(widen_module, "widen_lane_words", lambda body, **_: body):
+            control = bound.to_code(effective)
+            code = bound.to_code(enabled)
+            # Reproduce the old grammar on this actual generated launch,
+            # rather than changing packet indices or masks to introduce the
+            # intrinsic.
+            with patch.object(
+                prefetch_module,
+                "_PURE",
+                prefetch_module._PURE - {"cute.arch.block_dim"},
+            ):
+                legacy = bound.to_code(enabled)
         bodies = [
             next(
                 node.body
@@ -617,6 +632,21 @@ def test_multirow_launch_dimensions_allow_prefetch_without_changing_math(
             and ast.unparse(statement.value.func) == "cute.arch.griddepcontrol_wait"
         )
         assert wait < bodies[1].index(producer) < bodies[1].index(consumer)
+        # The kernel as it is generated: the weight's one packet load stands
+        # where the motion put it and loads words, and the cache holds fp32
+        # lanes where it held the carriers.
+        cache = "_consume_prefetch_0 = cute.make_rmem_tensor(32, cutlass.{})"
+        weight_packet = "= _cute_load_l2_evict_last(weight.iterator"
+        widened = bound.to_code(enabled)
+        assert cache.format("Uint16") in code
+        assert cache.format("Float32") in widened
+        assert cache.format("Uint16") not in widened
+        for text, vector in (
+            (code, "ir.VectorType.get([8], cutlass.Uint16.mlir_type))"),
+            (widened, "ir.VectorType.get([4], cutlass.Uint32.mlir_type))"),
+        ):
+            (load,) = [line for line in text.splitlines() if weight_packet in line]
+            assert load.endswith(vector), load
         assert all(call.call_count == 0 for call in native)
         assert tune.call_count == 0
     assert torch.cuda.is_initialized() == initialized

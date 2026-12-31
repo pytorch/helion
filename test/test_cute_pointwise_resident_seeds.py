@@ -293,19 +293,34 @@ def test_narrow_rows_seed_a_whole_row_tile(width: int, seeded: bool) -> None:
     )
     seeds = bound.config_spec.compiler_seed_configs
     assert seeds[0].config["flatten_loops"] == [True]
-    rows = [s for s in seeds if s.config.get("cute_pair_lane_math")]
+    paired = [s for s in seeds if s.config.get("cute_pair_lane_math")]
     if not seeded:
-        assert rows == []
+        assert paired == []
         return
-    # The seed and its proven-bounds counterpart.
-    assert sorted(bool(s.config.get("cute_proven_bounds")) for s in rows) == [
+    # One row a tile, and four rows of the heads (which the mask does not
+    # index) a thread under opt2: each with its proven-bounds counterpart,
+    # and the second, whose threads hold four packets, with the strided
+    # prefetch twins of a multi-packet tile.
+    rows = [s for s in paired if "cute_compiler_pipeline" not in s.config]
+    shared = [s for s in paired if s.config.get("cute_compiler_pipeline") == "opt2"]
+    assert len(rows) + len(shared) == len(paired)
+    assert [bool(s.config.get("cute_proven_bounds")) for s in rows] == [False, True]
+    assert [bool(s.config.get("cute_proven_bounds")) for s in shared[:2]] == [
         False,
         True,
     ]
-    for seed in rows:
-        assert _geometry(seed) == ((1, 1, 1024), (1, 1, 128))
-        assert seed.config["cute_vector_widths"] == [1, 1, 8]
-        assert not any(cast("list[bool]", seed.config.get("flatten_loops", [])))
+    assert [s.config.get("cute_packet_prefetch") for s in shared[2:]] == [None, 2]
+    for family, blocks in ((rows, (1, 1, 1024)), (shared, (4, 1, 1024))):
+        for seed in family:
+            assert _geometry(seed) == (blocks, (1, 1, 128))
+            assert seed.config["cute_vector_widths"] == [1, 1, 8]
+            assert not any(cast("list[bool]", seed.config.get("flatten_loops", [])))
+            # The search space holds the seed as it is planted.
+            normalized = bound.config_spec.normalized_config(seed)
+            assert _geometry(normalized) == (blocks, (1, 1, 128))
+            assert normalized.config.get(
+                "cute_compiler_pipeline", "default"
+            ) == seed.config.get("cute_compiler_pipeline", "default")
     code = bound.to_code(rows[0])
     assert f"% {width}" not in code and f"// {width}" not in code
     assert code.count("ir.VectorType.get([8], cutlass.Uint16.mlir_type)") == 2
@@ -419,26 +434,79 @@ def test_a_row_tile_another_family_plants_is_not_planted_twice() -> None:
 
 
 @pytest.mark.parametrize(
-    ("queries", "geometry"),
-    [(64, ((1, 2, 512), (1, 2, 64))), (1, ((2, 1, 512), (2, 1, 64)))],
+    ("queries", "geometry", "shared_blocks"),
+    [
+        (64, ((1, 2, 512), (1, 2, 64)), (4, 2, 512)),
+        (1, ((2, 1, 512), (2, 1, 64)), None),
+    ],
     ids=["queries", "heads"],
 )
 def test_a_row_tile_takes_its_rows_from_an_outer_axis_long_enough(
-    queries: int, geometry: tuple[tuple[int, ...], tuple[int, ...]]
+    queries: int,
+    geometry: tuple[tuple[int, ...], tuple[int, ...]],
+    shared_blocks: tuple[int, ...] | None,
 ) -> None:
     """A 504-wide row spans 64 lanes of eight, so a 128-thread CTA takes two
-    rows: from the queries' axis, or from the heads when it holds one."""
+    rows: from the queries' axis, or from the heads when it holds one.  The
+    second seed's threads walk four heads each beside the queries' rows; the
+    heads that already hold the CTA's rows get no second seed."""
     bound = _bind(
         sink_normalize,
         torch.empty((8, queries, 504), dtype=torch.bfloat16),
         torch.empty((queries, 504), dtype=torch.bfloat16),
         torch.empty((8, queries)),
     )
-    rows = [
+    paired = [
         s
         for s in bound.config_spec.compiler_seed_configs
         if s.config.get("cute_pair_lane_math")
     ]
-    assert rows
+    rows = [s for s in paired if "cute_compiler_pipeline" not in s.config]
+    shared = [s for s in paired if s.config.get("cute_compiler_pipeline") == "opt2"]
+    assert rows and len(rows) + len(shared) == len(paired)
     for seed in rows:
         assert _geometry(seed) == geometry
+    assert bool(shared) is (shared_blocks is not None)
+    for seed in shared:
+        assert _geometry(seed) == (shared_blocks, geometry[1])
+
+
+def _unmasked_normalize(x: torch.Tensor, total: torch.Tensor) -> torch.Tensor:
+    """``sink_normalize`` without its mask: every packet operand indexes
+    every axis."""
+    out = torch.empty_like(x)
+    for tile_h, tile_q, tile_k in hl.tile(x.size()):
+        e = torch.exp(x[tile_h, tile_q, tile_k].float())
+        out[tile_h, tile_q, tile_k] = (e / total[tile_h, tile_q][:, :, None]).to(
+            out.dtype
+        )
+    return out
+
+
+@pytest.mark.parametrize("case", ["no shared operand", "two heads"])
+def test_a_row_tile_without_rows_to_share_keeps_the_one_seed(case: str) -> None:
+    """The second row tile walks four rows of an axis that a packet operand
+    does not index: a kernel whose packet operands all index every axis has
+    none, and neither has one whose shared axis is shorter than four rows."""
+    if case == "two heads":
+        bound = _bind(
+            sink_normalize,
+            torch.empty((2, 64, 1000), dtype=torch.bfloat16),
+            torch.empty((64, 1000), dtype=torch.bfloat16),
+            torch.empty((2, 64)),
+        )
+    else:
+        bound = _bind(
+            _unmasked_normalize,
+            torch.empty((8, 64, 1000), dtype=torch.bfloat16),
+            torch.empty((8, 64)),
+        )
+    paired = [
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get("cute_pair_lane_math")
+    ]
+    assert paired
+    for seed in paired:
+        assert "cute_compiler_pipeline" not in seed.config
+        assert _geometry(seed)[0] == (1, 1, 1024)

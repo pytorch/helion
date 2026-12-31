@@ -4,7 +4,10 @@ The Triton and CuTe backends compile an fp32 ``/`` to ``div.full.f32`` (a
 reciprocal and a multiply, within 2 ulp), which gives 33 / 33 just below 1:
 truncated or floored, that is 0.  A quotient its node rounds to an integer is
 ``div.rn`` instead (``GenerateASTFromInductor.truediv`` and ``div_rn``), and
-so is ``addcdiv``'s without ``fast_math``.
+so is ``addcdiv``'s without ``fast_math``, and a statistic's sum over its
+count (``torch.mean``, ``torch.var``): ptxas contracts the product inside
+``div.full`` into a subtract that centres on the mean, so a row of one value
+was not centred to zero.
 
 Floor division is eager's algorithm, which divides the dividend less its
 remainder (``inductor_lowering_extra._floor_divide_float``): flooring the
@@ -31,6 +34,7 @@ import torch
 import helion
 from helion._compiler.backend import FloorDivision
 from helion._compiler.flydsl.backend import FlyDSLBackend
+from helion._compiler.inductor_lowering import GenerateASTFromInductor
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
 from helion._testing import TestCase
@@ -287,6 +291,53 @@ def _addcdiv(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _centred(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :]
+        out[tile, :] = row - torch.mean(row, dim=-1, keepdim=True)
+    return out
+
+
+def _variance(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.var(x[tile, :], dim=-1)
+    return out
+
+
+def _variance_and_mean(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :]
+        var, mean = torch.var_mean(row, dim=-1, keepdim=True, correction=0)
+        out[tile, :] = (row - mean) * torch.rsqrt(var + 1e-5)
+    return out
+
+
+def _layer_norm(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """The statements of the better-benchmark LayerNorm ports
+    (``var_mean_da5aa7a47091``): a two-pass variance in fp32."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :].to(torch.float32)
+        centered = row - torch.mean(row, dim=-1, keepdim=True)
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-12)
+        y = y * weight[None, :].to(torch.float32) + bias[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def _constant_rows(columns: int, dtype: torch.dtype) -> torch.Tensor:
+    """256 rows of ``columns`` elements, each row one bf16 value: every
+    partial sum of a row is exact in fp32, in any order."""
+    values = torch.linspace(-12.4, 12.4, 256, device=DEVICE).to(torch.bfloat16)
+    return values.to(dtype)[:, None].expand(256, columns).contiguous()
+
+
 def _eager_cuda(
     x: torch.Tensor | float, y: torch.Tensor | float, dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -380,12 +431,13 @@ def _render(
     **settings: object,
 ) -> str:
     """``fn``'s generated code for a dividend of ``dtype`` and a divisor of
-    ``divisor_dtype`` (the same dtype by default), bound on CPU, once per
-    module.  ``traced_on_cuda`` traces the inputs as ``cuda:0`` tensors, as
-    the kernels of a host number are.  The code is the kernel's with or
-    without ``debug_dtype_asserts``: the statements that the setting adds
-    (``_DEBUG_DTYPE_ASSERT``) are left out, so that a cast that is counted
-    or looked for is one that the lowering wrote."""
+    ``divisor_dtype`` (the same dtype by default), or for the one ``[rows,
+    7]`` tensor of ``dtype`` that a statistic's kernel takes, bound on CPU,
+    once per module.  ``traced_on_cuda`` traces the inputs as ``cuda:0``
+    tensors, as the kernels of a host number are.  The code is the kernel's
+    with or without ``debug_dtype_asserts``: the statements that the setting
+    adds (``_DEBUG_DTYPE_ASSERT``) are left out, so that a cast that is
+    counted or looked for is one that the lowering wrote."""
     x = torch.ones(64, dtype=dtype)
     y = torch.ones(64, dtype=divisor_dtype or dtype)
     args: tuple[object, ...] = (x, y)
@@ -396,6 +448,8 @@ def _render(
         _floor_divided_by_a_scalar,
     ):
         args = (x, 3.0)
+    if fn in (_centred, _variance, _variance_and_mean):
+        args = (torch.ones(8, 7, dtype=dtype),)
     with ExitStack() as stack:
         if traced_on_cuda or fn in (
             _addcdiv,
@@ -578,6 +632,96 @@ class TestRoundedDivision(TestCase):
         # Nothing rounds addcdiv's quotient to an integer, so ``fast_math``
         # leaves it the backend's ``/``.
         self.assertNotIn(DIV_RN[_get_backend()], _render(_addcdiv, fast_math=True))
+
+    @skipIfRefEager("checks the generated code")
+    def test_a_statistic_divides_its_sum_by_the_count_with_div_rn(self) -> None:
+        division = DIV_RN[_get_backend()]
+        # The mean; the mean and the variance of ``torch.var``.
+        self.assertEqual(_render(_centred).count(division), 1)
+        self.assertEqual(_render(_variance).count(division), 2)
+        # ``torch.var_mean`` divides its variance at a node of two tensors.
+        self.assertEqual(_render(_variance_and_mean).count(division), 2)
+        # A 16-bit mean is computed in fp32; a float64 ``/`` is correctly
+        # rounded already; ``fast_math`` keeps the backend's ``/``.
+        self.assertIn(division, _render(_centred, torch.bfloat16))
+        self.assertNotIn(division, _render(_centred, torch.float64))
+        self.assertNotIn(division, _render(_centred, fast_math=True))
+        self.assertNotIn(division, _render(_variance, fast_math=True))
+
+    @skipIfRefEager("checks the generated code")
+    def test_a_quotient_that_stays_a_division_asks_inductor_for_no_div_rn(
+        self,
+    ) -> None:
+        """PyTorch before 2.12 has no ``div_rn`` among Inductor's op
+        overrides.  A quotient that a lowering asks to be rounded and that
+        keeps ``/`` (a float64 one, a statistic's or ``addcdiv``'s under
+        ``fast_math``) is the handler's own ``truediv``."""
+        default = GenerateASTFromInductor._default
+
+        def without_div_rn(
+            handler: GenerateASTFromInductor,
+            name: str,
+            args: tuple[object, ...],
+            kwargs: dict[str, object],
+        ) -> str:
+            self.assertNotEqual(name, "div_rn")
+            return default(handler, name, args, kwargs)
+
+        division = DIV_RN[_get_backend()]
+        with patch.object(GenerateASTFromInductor, "_default", without_div_rn):
+            for fn, dtype, settings in (
+                (_centred, torch.float64, {}),
+                (_variance_and_mean, torch.float64, {}),
+                (_centred, torch.float32, {"fast_math": True}),
+                (_variance_and_mean, torch.float32, {"fast_math": True}),
+            ):
+                code = _render.__wrapped__(fn, dtype, **settings)
+                self.assertNotIn(division, code, (fn.__name__, dtype, settings))
+            for fn, settings in (
+                (_floored_in_place, {"divisor_dtype": torch.float64}),
+                (_addcdiv, {"fast_math": True}),
+            ):
+                code = _render.__wrapped__(fn, **settings)
+                self.assertNotIn(division, code, (fn.__name__, settings))
+
+    @pytest.mark.cuda
+    @skipIfRefEager(
+        "eager's torch.mean multiplies by the count's reciprocal on a CUDA "
+        "device, which leaves most of these rows uncentred"
+    )
+    def test_a_row_of_one_value_is_centred_to_zero(self) -> None:
+        """1000 is no power of two, and the product with its rounded
+        reciprocal is not the row's value for 172 of these 256 values: the
+        kernel's statements run by eager leave those rows uncentred.  The
+        difference from the mean was ``-c * 2**-24.3`` in every row on both
+        backends (the product fused into the subtract)."""
+        x = _constant_rows(1000, torch.float32)
+        _, out = code_and_output(helion.kernel(_centred, static_shapes=True), (x,))
+        torch.testing.assert_close(out, torch.zeros_like(x), rtol=0, atol=0)
+
+    @pytest.mark.cuda
+    def test_a_layer_norm_of_constant_rows_is_its_bias(self) -> None:
+        """The better-benchmark audit's ``rows_constant_exact``: eager's
+        ``var_mean`` of a constant row is the constant and 0, so the output
+        is the bias.  With the mean a fused ``sum * RN(1 / 768)`` the
+        centred row was ``-c * 2**-25`` and its variance ``c**2 * 2**-50``
+        beside an epsilon of 1e-12: the output was off by up to 4.6 on CuTe
+        (the audited ports by up to 1.5).  On Triton these statements
+        returned the bias before as well."""
+        x = _constant_rows(768, torch.bfloat16)
+        generator = torch.Generator(device=DEVICE).manual_seed(0)
+        weight, bias = (
+            (4 * torch.randn(768, device=DEVICE, generator=generator)).to(x.dtype)
+            for _ in range(2)
+        )
+        kernel = helion.kernel(_layer_norm, static_shapes=True)
+        _, out = code_and_output(kernel, (x, weight, bias))
+        var, mean = torch.var_mean(x.float(), dim=-1, keepdim=True, correction=0)
+        expected = ((x.float() - mean) * torch.rsqrt(var + 1e-12) * weight + bias).to(
+            x.dtype
+        )
+        torch.testing.assert_close(expected, bias.expand_as(x), rtol=0, atol=0)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     @skipIfRefEager("checks the generated code")
     def test_the_quotient_is_div_rn(self) -> None:

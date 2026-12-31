@@ -41,9 +41,11 @@ The jobs:
   ``<run>/logs/search/<repro>__<shape>__<backend>/search.csv`` (``SEARCH_LOG``;
   ``--no-search-logs`` keeps none), so a campaign's searches can be analysed
   afterwards without replaying them. A CuTe autotune in the port regime
+  chooses the port's launch forms behind its searches (``launch_policy.py``,
+  within ``--autotune-timeout-s``) and
   ends with the polish of the port's cache hints (``polish.py``), for which
   the job may run ``--polish-timeout-s`` beyond ``--autotune-timeout-s``;
-  ``--no-polish`` ends every autotune with its searches.
+  ``--no-polish`` ends every autotune without the polish.
 - ``bench``: ``bench.py`` for one (repro, shape) once its autotunes have
   finished, whether or not they succeeded (a backend without a usable
   autotune record fails on its own; the other implementations are timed),
@@ -68,6 +70,17 @@ autotune. A run can thus come in two phases: ``--backends cute`` runs every
 CuTe autotune and the benches, which time Helion-Triton with the provisional
 configs; then ``--backends triton`` runs the Triton autotunes and benches
 each point again after its own.
+
+``--backends`` also takes a port's fast-math mode (``cute_fast_math``,
+``triton_fast_math``: ``common.PORT_BACKENDS``). Its autotunes build and
+search every kernel under Helion's ``fast_math`` setting and write records
+of their own (``<run>/configs/<repro>__<shape>__cute_fast_math.json``), and
+the benches time it as an implementation of its own
+(``helion_cute_fast_math``) beside the default listing, behind the ports
+(``common.bench_listing``), so that ``--backends cute,cute_fast_math`` times
+both modes of a port against the same baselines in one process. A campaign
+whose ``--backends`` names no such mode runs as it did before the modes had
+names.
 
 A job during which a process outside it computed on its GPU (its record's
 ``foreign_gpu_activity`` reaches ``common.CONTAMINATION_SM_PCT``, an
@@ -873,7 +886,7 @@ def main() -> None:
     parser.add_argument(
         "--no-polish",
         action="store_true",
-        help="end every autotune with its searches (autotune.py --no-polish): "
+        help="end every autotune without the polish (autotune.py --no-polish): "
         "no polish of the cache hints on the port's own time, which the CuTe "
         "autotunes of the port regime end with otherwise",
     )
@@ -985,8 +998,15 @@ def main() -> None:
                 f"would tune Triton ports in {triton_regime!r}; plan the run "
                 "again with plan_run.py --regime, or run in the plan's regime"
             )
-    # The implementations the benches time (bench.py --impls; None: all).
+    # The implementations the benches time (bench.py --impls; None: all of
+    # its default listing). A fast-math mode among --backends is timed
+    # beside that listing, behind the ports (common.bench_listing): the
+    # mode is an implementation of its own, which bench.py times only when
+    # it is named.
+    listing = common.bench_listing(backends)
     bench_impls: str | None = args.bench_impls or None
+    if bench_impls is None and listing != common.ALL_IMPLS:
+        bench_impls = ",".join(listing)
     if "inductor_helion" in (bench_impls or "").split(","):
         parser.error(
             "--bench-impls names inductor_helion: a campaign job clears the "
@@ -1012,7 +1032,9 @@ def main() -> None:
         # earlier start made of another run's pick, say, timed beside the
         # picks of this start's DIR. The pinned helion.inductor code is CuTe's.
         timed = (None, *backends)
-        given = [impl for impl in (bench_impls or "").split(",") if impl]
+        # (what --bench-impls names: the listing a fast-math mode among
+        # --backends stands behind is the campaign's own, filtered below)
+        given = [impl for impl in (args.bench_impls or "").split(",") if impl]
         unselected = [impl for impl in given if common.impl_backend(impl) not in timed]
         if "inductor_helion_pretuned" in unselected:
             parser.error(
@@ -1028,9 +1050,7 @@ def main() -> None:
                 "of it this run holds"
             )
         bench_impls = ",".join(
-            impl
-            for impl in given or common.ALL_IMPLS
-            if common.impl_backend(impl) in timed
+            impl for impl in given or listing if common.impl_backend(impl) in timed
         )
         if not args.configs_from.is_dir():
             parser.error(f"--configs-from {args.configs_from}: no such directory")

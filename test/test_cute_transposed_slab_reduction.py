@@ -25,6 +25,7 @@ from helion._compiler.cute.autotune.heuristics.cute_transposed_slab_reduction im
 from helion._testing import cpu_render_target
 from helion._testing import patch_target_facts
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import without_packed_register_row_twins
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -45,7 +46,13 @@ NUM_SM = 1
 
 @pytest.fixture(autouse=True)
 def cpu_only() -> Iterator[None]:
-    with cpu_render_target(reduction_smem_budget_bytes=232448, num_sm=NUM_SM):
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=232448, num_sm=NUM_SM),
+        # (the launch-bound twins of the kernel's register rows follow
+        # every family, this one too, and are no lead seeds:
+        # test_cute_packed_register_row_seeds.py)
+        without_packed_register_row_twins(),
+    ):
         yield
 
 

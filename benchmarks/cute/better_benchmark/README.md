@@ -90,8 +90,13 @@ at both.
   kernel's winning `@helion.kernel(...)` decorator and the digests of the
   code it generates, by which the kernel is pinned afterwards (What a pin
   compares, below). On the CuTe backend a kernel that the port runs behind
-  earlier kernels is tuned behind them, and the port's cache hints are
-  polished after the searches (How a port is tuned, below).
+  earlier kernels is tuned behind them, and after the searches the port's
+  launch forms are chosen and its cache hints are polished (How a port is
+  tuned, below).
+- `launch_policy.py`: how a tuned port's kernels launch behind one another
+  (plainly, or as programmatic dependents, padded or not), which no search
+  can see: `autotune.py` times the port in a few such forms and keeps the
+  fastest (Launch forms, below).
 - `polish.py`: the cache-hint polish, which reads a tuned port's whole cold
   time for moves of one kernel's cache policy, and for one candidate a pass
   of several kernels' moves that gained too little alone, and keeps those
@@ -115,7 +120,7 @@ at both.
   benches every point in several fresh processes (Baseline, below),
   `--regime` names one tuning regime for both backends (`alone` tunes every
   kernel alone as the runs before the port regime did), `--no-polish` ends
-  every autotune with its searches (no cache-hint polish), and every
+  every autotune without the cache-hint polish, and every
   search's per-config log is kept under the run's `logs/search`.
 - `plan_run.py`: plan a campaign from earlier runs' records: every CuTe
   autotune, the Triton autotunes whose earlier records cannot be reused
@@ -545,6 +550,126 @@ What the record says, and what follows from it:
   542 s for the two of sum_sum_sum_907cbb3d9f19, 435 s against 570 s for
   the max pool of pointwise_b0a24575ebc9.
 
+### Launch forms: chosen by the port's time
+
+A search reads a candidate's own run time, behind a marker kernel. Three
+knobs of a CuTe kernel act on what lies between two kernels and read as
+ties there, so a pick has them or not by the tie:
+
+- `cute_pdl` launches a kernel as a programmatic dependent of the kernel
+  before it: part of its launch hides behind that kernel's tail, about 0.3
+  us a kernel;
+- `cute_pdl_defer_wait` lets such a kernel read and compute while a
+  predecessor that writes none of its operands still runs (in a captured
+  graph, which is how the bench replays a port). The second statistics
+  kernel of a port with two BatchNorms then runs beside the first one's
+  combine kernel;
+- `cute_pdl_spread` pads a dependent's shared memory so that its CTAs
+  cannot pack onto the SMs its primary left idle. Without the pad a small
+  dependent behind a long kernel can run packed (the 4.6 us combine kernel
+  of var_mean_mean_e790938418f4 took 11.0 us in one campaign's pick); with
+  it some kernels lose more than the launch gains (below).
+
+So when a port's kernels are tuned, `autotune.py` times the port itself, the
+way the bench times `cold_us` (the port's `forward` replayed from a CUDA
+graph behind an L2 flush, the variants interleaved on one set of inputs),
+in a few launch forms, and pins it to the fastest (`launch_policy.py`):
+
+- the picks as the searches left them;
+- every kernel launched plainly (`plain`), as a dependent with the deferred
+  wait and the pad (`dependent`), or as that without the pad
+  (`dependent_unpadded`);
+- from the picks, or from one of those forms where it gains 1% on them, one
+  kernel at a time in each other form, a step taken when it gains 1% again.
+
+A variant replaces the picks only when a final comparison of the two reads
+it more than 1% faster; otherwise the port stays as tuned. The forms set a
+config's dependent-launch keys and nothing else, on the kernels whose picks
+name `cute_pdl` and no key of a family that owns its dependent launch: a
+pick with a `tcgen05_*` key (a tcgen05 config names `cute_pdl` too) or with
+the paired attention kernels' `cute_pdl_capture_overlap` keeps its launch
+keys in every variant. A form names no release placement of its own: a
+kernel it shapes as a dependent releases where `cute_pdl_release="auto"`
+does, so a pick that names another placement (`launch`, say, which a search
+samples only in the autotuner's cycle regime,
+`HELION_AUTOTUNE_PRELUDE_REGIME=cycle`, and a campaign's jobs clear the
+variable) keeps it in the variant of the picks and in the kernels a variant
+leaves at their picks. A port that launches one kernel has nothing to
+choose, and neither has a Triton port.
+
+The forms act between the kernels of one captured graph, so every variant
+is captured into a CUDA graph and replayed once before it is timed. A
+variant that does not capture is left out with its error; where the picks
+themselves do not, or `HELION_BENCHMARK_CUDAGRAPH=0` turns the timer's
+replay off, the pass chooses nothing (`not applicable`, with the reason).
+The timer captures graphs of its own. Left to itself it times a call whose
+capture fails eagerly and says nothing, so the pass asks it to raise there
+(`interleaved_bench`'s `require_cudagraph`) and pauses the garbage
+collector as `bench.py`'s timers do (a collection during a capture can
+invalidate it); a comparison that raises leaves the picks in place, with
+the `error` in the record.
+
+For forms that replace the picks, `autotune.py` also judges their graph
+replay, on poisoned memory like its eager round trip (the deferred wait
+runs ahead of a kernel's wait in a captured graph only): an element the
+replay leaves unwritten fails the record (`common.check_written`, which
+replays once more on the second fill where an output holds the first).
+The replay is
+checked against eager PyTorch as the eager outputs are, and it has to
+return what the forms' own eager call returns or the record fails: integer
+and boolean outputs element for element, float outputs within the eager
+check's tolerance (`--rtol`, `--atol`; an output that contended float
+atomics add into comes out in scheduling order, which a replay need not
+share with an eager call), outputs that depend on random numbers left out.
+
+On a GB300, with the picks of earlier campaigns (the pass alone, no search;
+`cold_us` of the port as the pass reads it, picks then choice):
+
+```text
+point                                  picks     choice    form chosen
+var_mean_var_mean_mean_0efb69a14422    33.0 us   28.8 us   dependent (every kernel)
+var_mean_var_mean_5cc92f5d49c1         86.5 us   82.7 us   dependent_unpadded (every kernel)
+var_mean_mean_e790938418f4            146.2 us  139.4 us   plain (every kernel)
+var_mean_42fad1ece813                  12.2 us   (kept)    the picks were dependents already; plain reads 12.9 us
+var_mean_mean_5a1b8c788e4b             78.0 us   (kept)    plain reads 80.4 us, every kernel a dependent 85.5 us
+max_amax_sum_bbcd2529e855              82.1 us   (kept)    every form within 0.4%
+```
+
+The forms are worth 4 to 13% where they act, in either direction: the first
+port gains 13% from dependents (its second statistics kernel takes 4.1 us
+of its own behind the first combine kernel where it took 7.0 us), and the
+third loses 25% with the pad on its pooling kernel (183 us) and so runs
+plain. A single form for every kernel is not the answer for a port either
+(the fifth port's picks mix them), which is why the pass ends kernel by
+kernel.
+
+What the record says:
+
+- `launch_policy`: the choice (`status`: `chosen`, `kept` or `not
+  applicable` with a `reason`; `chosen`, the variant's name; where a final
+  comparison ran, the variant it held against the picks, `candidate`, and
+  its `gain` on them there, whether or not it replaced them: a variant
+  replaces the picks only when it reads faster by more than 1% of their
+  time, and never on a reading that is no timing), every variant's forms and
+  readings (`variants`) and the comparisons in order (`steps`; a step's
+  `median_us` is each variant's reading: the mean of the medians of its
+  forward-order and reverse-order rounds, `common.order_balanced`, as the
+  bench reads `cold_us`).
+- `kernels` are the kernels the port is pinned to, read off the port built
+  in the chosen forms; `tuned_kernels` holds the searches' picks where a
+  variant replaced them.
+- `autotune.py --launch-policy tuned` keeps the searches' picks, as the
+  port regime did before the pass; `--regime alone` does too. A record
+  without `launch_policy` was made that way, or before the pass.
+- The cache-hint polish (next section) runs behind the pass and the round
+  trip of the port it left: the polish starts from the kernels in the
+  chosen forms, and a move of it changes a cache policy of a kernel and
+  none of its launch keys.
+
+The readings are the pass's own: variants of one port side by side, on one
+set of inputs, are compared with each other and not with a bench's timing
+of the port (Timers: slots of one process differ by about 1%).
+
 ### The cache-hint polish
 
 A search reads one kernel's own time. A cache hint also decides what the
@@ -668,6 +793,18 @@ What the record says, and what follows from it:
 - A polish starts from the searches' picks. Run on a record that an
   earlier polish moved, it takes the record back to them first, and its
   entry names the moves it replaces (`replaces`).
+- Behind the launch forms (above), the searches' picks of this section are
+  the record's `kernels` as that pass left them. Where a variant replaced
+  the picks, the polish starts from the port in the chosen forms,
+  `polish.searched_kernels` keeps a moved kernel's entry in those forms,
+  and a polish that accepts nothing, fails or is discarded leaves them;
+  the searches' own picks stay under `tuned_kernels`. The two steps set
+  disjoint keys of a config (the dependent-launch keys; one cache policy
+  and the load forms it needs), and each reads the port with its own timer
+  and rule (`interleaved_bench` and a gain of 1%; `cold_windows` and twice
+  a measured spread). `autotune.py` judged the chosen forms' graph replay
+  before the polish; a polished port is checked by its eager round trip
+  and, like every pick, by `bench.py`'s gate on its replay.
 - `polish` names what other processes computed on the GPU during the
   polish (`foreign_gpu_activity` and its coverage, as a job's record has
   them for the job): the samples of the polish's own stretch, at the end
@@ -768,6 +905,64 @@ and `campaign.py` does not bench the point again for it) while that record
 holds the same kernels: by the digests without source-line comments where
 the entry and the record both hold them, by those of the whole text
 otherwise.
+
+## Fast-math mode
+
+Helion's `fast_math` setting (`Settings.fast_math`, `HELION_FAST_MATH`: "may
+reduce numerical precision") is off in everything above. No port sets it
+(PORTING.md, Same math), and a campaign's jobs never inherit it: `job_env`
+clears the `HELION_*` variables. A port with the setting on is another
+implementation, its fast-math mode, and the harness names it with the
+backend: `cute_fast_math` and `triton_fast_math` (`common.PORT_BACKENDS`)
+are the port on that backend with every kernel built under the setting.
+
+- `common.load_port(repro, "cute_fast_math")` imports and pins the port's
+  kernels with `HELION_FAST_MATH=1` (a decorator the autotuner reports does
+  not name the setting) as a module of its own, so both modes of a port can
+  live in one process. A plain backend name leaves the setting to the
+  environment, as before.
+- `autotune.py --backend cute_fast_math` searches the mode cold, the whole
+  job under `HELION_FAST_MATH=1`, and writes
+  `<repro>__<shape>__cute_fast_math.json`. A mode is tuned by the steps of
+  its backend (How a port is tuned): on `cute_fast_math` the port regime,
+  the launch forms and the cache-hint polish (`common.default_regime`,
+  `launch_policy.choose` and `common.polishes` go by
+  `common.helion_backend`), so that the two modes of a port end with the
+  same steps; on `triton_fast_math` the regime `alone` and neither step.
+  `bench.py` times it as
+  `helion_cute_fast_math`, only when `--impls` names it, pinned to that
+  record, in a slot of its own beside the default mode's: both modes are
+  timed against the same baselines in the same interleaved rounds.
+  `check_port.py --backends cute_fast_math` checks it like a backend.
+- `campaign.py --backends cute,cute_fast_math` runs both autotunes and lists
+  the mode in its benches behind the ports and before the memcopy
+  (`common.bench_listing`), where no Inductor compile runs right behind
+  Helion code. To time a mode beside default picks that another run tuned,
+  bench a directory that holds both records with `--configs-from DIR
+  --backends cute,cute_fast_math --phases bench`.
+- Every record names the mode: an autotune record's `fast_math` (and its
+  `backend`, its file's name and `env.HELION_FAST_MATH`), a port's entry in
+  a bench record (`fast_math`), `check_port.py`'s per-backend record. A
+  bench refuses a record tuned in the other mode.
+- `report.py` reports the default mode: its tables, its `--goal` ratio and
+  its aggregates do not count `helion_cute_fast_math`, whose timings and
+  gate verdict are in the bench records (the numerics column shows the
+  verdict where a bench timed it). A ratio of the mode is the same rule on
+  its entry: per process, the fastest baseline over its `cold_us`.
+- Two ports side by side are not interchangeable slots (Timers: a record
+  read 1.3% lower in its own slot than in three others), so compare the
+  two modes over several processes, and a mode's ratio to the baselines
+  with a run that lists the default mode beside it the same way.
+
+What the setting changes is the kernels' business. For most ports it is
+Helion's approximate lowerings alone (`div.approx` for fp32 `/`, approximate
+`exp` and `rsqrt`, no select on a masked sum's padding; on Triton
+`fast_dividef` and a `maximum` without NaN propagation), and the search
+space (some CuTe knobs exist only with it, some only without). The five
+BatchNorm-statistics ports also take another form of their statistics
+kernels under it, Inductor's Welford recurrence in fp32, which is faster on
+a GB300 and less accurate than their default form (PORTING.md, "Counts and
+statistics", The fast-math mode).
 
 ## Baseline: several bench processes
 

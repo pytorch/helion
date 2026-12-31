@@ -17,6 +17,7 @@ from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import
     CuteRolledClusterPacketHeuristic,
 )
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_codegen import without_packed_register_row_twins
 from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
@@ -123,6 +124,7 @@ def test_actual_full_population_keeps_old_prefix_and_contains_full_row(
         patch.object(
             cute_heuristics, "row_stream_retention_seed_configs", return_value=[]
         ),
+        without_packed_register_row_twins(),
     ):
         with patch.object(
             CuteRolledClusterPacketHeuristic, "full_row_seed_configs", return_value=[]

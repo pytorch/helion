@@ -4606,6 +4606,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_fragment_wide_cta",
     "cute_packet_scan",
     "cute_transposed_sum",
+    "cute_carried_fold",
 )
 
 

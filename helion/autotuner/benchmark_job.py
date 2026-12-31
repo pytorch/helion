@@ -36,6 +36,7 @@ from .benchmarking import do_bench_cuda_graph
 from .benchmarking import do_bench_generic
 from .benchmarking import kernel_timer_unready_reason
 from .benchmarking import l2_flush_sweep
+from .benchmarking import positive_central_mean
 from .benchmarking import prelude_trace_unready_reason
 from .benchmarking import steady_graph_dispatch
 from .benchmarking import synchronize_device
@@ -188,6 +189,15 @@ class BenchmarkJob(PhasedJob):
     # reading) such a window is read with CUDA events.
     replay_batch_us: float | None = None
     replay_batch_only: bool = False
+    # Read a window of per-call flushed, event-timed calls by the central
+    # mean of its samples instead of their median
+    # (``benchmarking.positive_central_mean``): the windows of a final
+    # selection whose finalists differ by less than a step of the event
+    # clock (``PopulationBasedSearch._final_selection_reads_central_mean``).
+    # Any other window (the trace, a wall clock, batched graph replays,
+    # another L2 regime, rotating banks, a prelude's cycles) is read as
+    # without it.
+    central_mean: bool = False
 
     def _check_prelude_mode(self) -> None:
         """A prelude needs a timer that flushes before every call and can
@@ -474,10 +484,18 @@ class BenchmarkJob(PhasedJob):
                                     f"the benchmark worker cannot read the "
                                     f"CUDA activity trace: {reason}"
                                 )
+                        central = (
+                            self.central_mean
+                            and not self.use_wall_clock
+                            and not kernel_window
+                            and not traced
+                            and self.replay_batch_us is None
+                            and _resolve_l2_flush_mode(self.l2_flush_mode) == "call"
+                        )
                         # return_mode="median" guarantees a float return.
                         result = bench(
                             benchmark_fn,
-                            return_mode="median",
+                            return_mode="all" if central else "median",
                             warmup=self.warmup,
                             rep=self.rep,
                             fixed_repetitions=self.fixed_repetitions,
@@ -490,6 +508,8 @@ class BenchmarkJob(PhasedJob):
                             # (likewise named only for graph replays)
                             **self._replay_kwargs(),
                         )
+                        if central:
+                            result = positive_central_mean(cast("list[float]", result))
                 latency = cast("float", result) / self.input_banks
             except BaseException as error:
                 if phase_key is not None:

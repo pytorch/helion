@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import dataclasses
+import logging
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
@@ -55,6 +56,8 @@ from .tcgen05.tile_factor import bind_tile_factor_to_block_source
 from .tcgen05.tmem_a_xform import tmem_a_kvec_tma_eligible_count
 from .tcgen05_config import facts
 
+log = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
@@ -63,8 +66,10 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import BlockSizeSpec
     from ...autotuner.config_spec import ConfigSpec
     from ..device_ir import DeviceIR
+    from ..device_ir import GraphInfo
     from ..device_ir_analysis import DeviceIRAnalysis
     from ..host_function import HostFunction
+    from .carried_fold import CarriedFold
     from .cute_mma import _CuteMmaNode
     from .radix_store import RadixStoreLayout
     from .tcgen05.search_plan import CuteTcgen05SearchPlan
@@ -630,11 +635,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .analysis.routed_row_schema import register_row_schema
     from .cached_gathers import has_loaded_index_gathers
     from .early_sweep_loads import has_late_read_operands
+    from .fixed_point_sums import has_fixed_point_sum_sites
     from .guarded_lanes import has_guarded_lane_sites
     from .half_extremum_folds import has_half_extremum_reduction
     from .handler_ops import has_fp32_extrema
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
     from .idle_blocks import has_idle_blocks
+    from .lane_quotients import has_lane_quotient_sites
     from .materialized_fission_codegen import is_single_consumer_row_stats_fission
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_calls
@@ -734,6 +741,14 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # A loop over lists of unequal length whose blocks can tell that they lie
     # past the end of theirs: ending them at once is tunable.
     config_spec.cute_idle_block_sites = has_idle_blocks(device_ir)
+
+    # An fp64 sum in a kernel that reads a bf16 or fp16 tensor: taking the
+    # sums of such elements' deviations in integers is tunable.
+    config_spec.cute_fixed_point_sum_sites = has_fixed_point_sum_sites(device_ir)
+
+    # Two fp64 divisions: taking a pair of them behind a reduction's fold by
+    # one division is tunable.
+    config_spec.cute_lane_quotient_sites = has_lane_quotient_sites(device_ir)
 
     # A reduction over a strided full slice beside a contiguous grid tile:
     # sinking its V-loop and unrolling its lanes are tunable at every extent,
@@ -2398,6 +2413,247 @@ def row_itemsizes(env: CompileEnvironment, device_ir: DeviceIR) -> dict[int, int
     return widest
 
 
+def block_size_independent_graph_ids(
+    graphs: Sequence[GraphInfo], root_ids: Sequence[int]
+) -> frozenset[int]:
+    """The graphs of ``graphs`` that every config runs, as far as block
+    sizes go: those the roots reach without entering a side of an ``if``
+    whose test some config may decide, because it reads nothing but block
+    sizes that configs set.
+
+    A config that decides such a test emits one side of the branch and none
+    of the other (``DeviceFunction.evaluate_constexpr_condition``), so what
+    a kernel does on such a side says nothing about the configs that leave
+    it out: an ``hl.reduce`` with a custom combine there neither pins its
+    tile nor marks its reduction block (``pin_custom_reduce_tiles``,
+    ``register_reduction_layout_slots``).  Leaving a side out of the
+    planning costs a config that emits it a refusal at most, where planning
+    for it would change the code of the configs that leave it out.
+
+    A test on a fixed block size that is a run-time value alone
+    (``block_size=x.size(0) // 2`` under dynamic shapes) is no such branch:
+    no config decides it, and both of its sides are always emitted.  The
+    copies that reduction rolling's analysis appends are reached by no root
+    and stand for nothing here: the graphs they copy do.
+    """
+    from ...language import _tracing_ops
+    from ..device_ir import control_flow_child_graph_ids
+    from ..host_function import HostFunction
+    from ..variable_origin import BlockSizeOrigin
+
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
+
+    def set_by_config(symbol: sympy.Basic) -> bool:
+        """Whether ``symbol`` is a block size that a config may give a
+        number: any but a fixed one that is a run-time value alone.  A fixed
+        size that reads a tunable written inline may be a number at the
+        configs whose tunables make it one
+        (``FixedBlockSizeSource.from_config``), also where it reads a
+        run-time size beside it; whether any config does is not solved for
+        here."""
+        info = origins.get(symbol)
+        if info is None or not isinstance(info.origin, BlockSizeOrigin):
+            return False
+        source = env.block_sizes[info.origin.block_id].block_size_source
+        return not (
+            isinstance(source, FixedBlockSizeSource)
+            and isinstance(source.value, torch.SymInt)
+            and not source.varies_with_config
+        )
+
+    def reads_block_sizes_alone(test: object) -> bool:
+        value = test.meta.get("val") if isinstance(test, torch.fx.Node) else test
+        if not isinstance(value, torch.SymBool):
+            return False
+        expr = value._sympy_()
+        return (
+            isinstance(expr, sympy.Basic)
+            and bool(expr.free_symbols)
+            and all(set_by_config(symbol) for symbol in expr.free_symbols)
+        )
+
+    pending = list(root_ids)
+    found: set[int] = set()
+    while pending:
+        graph_id = pending.pop()
+        if graph_id in found:
+            continue
+        found.add(graph_id)
+        for node in graphs[graph_id].graph.nodes:
+            if (
+                node.op == "call_function"
+                and node.target is _tracing_ops._if
+                and reads_block_sizes_alone(node.args[0])
+            ):
+                continue
+            pending.extend(control_flow_child_graph_ids(node))
+    return frozenset(found)
+
+
+def pin_custom_reduce_tiles(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Pin the block size of every tile that an ``hl.reduce`` with a combine
+    function of the user's own reduces to one element, unless the tile's
+    loop is a carried fold.
+
+    A tile's elements spread over its threads and their lanes, and a combine
+    without a warp primitive would have to fold a thread's lanes before the
+    statements that read the result, which only the lane split's two passes
+    place.  A loop that does nothing but fold its tiles' reductions into
+    carried values with the same combine has no such statement: it is one
+    reduction over the loop's whole extent (``carried_fold.prove``), which
+    ``carried_fold_lowering`` folds at any block size, so its tile is
+    searched like any other (``ConfigSpec.cute_carried_fold_block_ids``).
+
+    Any other tile holds one element a trip: its reduction is the element
+    (``reduce_ops._fold_custom_reduce``), and the tile loop folds the trips
+    in order through the statements around the call.  The reason is logged.
+
+    A reduction on a side of a branch that the block sizes decide pins
+    nothing: a config whose block sizes leave that side out emits none of
+    it (``DeviceFunction.evaluate_constexpr_condition``) and keeps the sizes
+    it names, and one that takes the side with several elements a trip is
+    folded where its loop is a carried fold and refused by the lowering
+    otherwise, as a tile of a fixed block size is.  Nor does a tile whose
+    registered block size starts above one
+    (``hl.register_block_size(8, 32)``): one element is no size it admits,
+    so its spec stays as registered and the lowering refuses the tile.
+    """
+    from ...language.reduce_ops import _reduce
+    from . import carried_fold
+    from .reduce_ops import has_custom_combine
+    from .reduction_emitter import _custom_reduced_block_id
+
+    env = CompileEnvironment.current()
+    block_sizes = env.config_spec.block_sizes
+    always = block_size_independent_graph_ids(device_ir.graphs, device_ir.root_ids)
+    folded: dict[int, bool] = {}
+    pinned: dict[int, str] = {}
+    for graph_id, graph_info in enumerate(device_ir.graphs):
+        if graph_id not in always:
+            continue
+        for node in graph_info.graph.nodes:
+            if node.target is not _reduce or not has_custom_combine(
+                node, device_ir.graphs[node.args[0]]
+            ):
+                continue
+            block_id = _custom_reduced_block_id(node)
+            if block_id is None:
+                continue
+            block_id = env.canonical_block_id(block_id)
+            if (
+                env.block_sizes[block_id].reduction
+                or block_id not in block_sizes.valid_block_ids()
+            ):
+                continue
+            proof = carried_fold.prove(graph_info, device_ir.graphs)
+            if (
+                isinstance(proof, carried_fold.CarriedFold)
+                and proof.reduction is node
+                and proof.block_id == block_id
+            ):
+                folded[block_id] = _carried_fold_may_join_threads(
+                    env, device_ir, graph_info, proof
+                )
+            else:
+                pinned[block_id] = (
+                    proof.reason
+                    if isinstance(proof, carried_fold.Refusal)
+                    else "the reduction is no statement of the tile's own loop"
+                )
+    for block_id, why in pinned.items():
+        spec = block_sizes.block_id_lookup(block_id)
+        if spec.min_size > 1:
+            # (a pin below the minimum would normalize back and forth)
+            continue
+        log.info(
+            "tile block %d holds one element a trip: its hl.reduce with a "
+            "custom combine function is not folded over the loop (%s)",
+            block_id,
+            why,
+        )
+        # The compiler's seeds size this tile like any other: quietly.
+        spec.pin_structurally(
+            1,
+            reason="an hl.reduce with a custom combine function over "
+            f"the tile's dim that its loop does not fold as one reduction ({why})",
+            warn=False,
+        )
+        spec.default_size = 1
+    env.config_spec.cute_carried_fold_block_ids = frozenset(
+        block_id for block_id in folded if block_id not in pinned
+    )
+    env.config_spec.cute_carried_fold_joining_block_ids = frozenset(
+        block_id
+        for block_id, joins in folded.items()
+        if joins and block_id not in pinned
+    )
+
+
+def _carried_fold_may_join_threads(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    graph_info: GraphInfo,
+    proof: CarriedFold,
+) -> bool:
+    """Whether the tile of the carried fold ``proof`` may hold several
+    threads: they join behind the loop, in a collective that every thread of
+    the cell has to reach, with the launch's other threads below them.
+
+    That is the case where the kernel is one root whose only loop or branch
+    is the fold's loop, and whose only blocks are the root's grid tiles and
+    the fold's tile, each of them a block that a config sizes: no other
+    strategy then claims a thread axis, and the threads below the tile's
+    are the ones a config names (a grid tile of a fixed block size takes
+    threads that no config sequence holds, so the normalizer could not
+    count them).  The lowering proves the thread group again from the launch
+    (``carried_fold_lowering.lower_reduction``); any other tile folds on one
+    thread, which needs no collective.
+
+    Nor may the root hold an inline assembly that the kernel declares
+    impure: every thread of the tile runs the root's statements, and such a
+    statement has no guard that keeps it to one thread of an axis it does
+    not index (KNOWN_GAPS.md,
+    cute-impure-asm-repeats-on-threads-of-an-axis-it-does-not-index).  With
+    one thread on the tile it runs as often as it did while the tile held
+    one element a trip.
+    """
+    from ...language.inline_asm_ops import inline_asm_elementwise
+    from ..device_ir import control_flow_child_graph_ids
+    from . import carried_fold
+
+    if len(device_ir.root_ids) != 1:
+        return False
+    root = device_ir.graphs[device_ir.root_ids[0]]
+    sites = carried_fold.loop_call_sites(graph_info, device_ir.graphs)
+    if len(sites) != 1 or sites[0].graph is not root.graph:
+        return False
+    if any(
+        node is not sites[0] and control_flow_child_graph_ids(node)
+        for node in root.graph.nodes
+    ):
+        return False
+    if any(
+        node.target is inline_asm_elementwise and node.args[4] is not True
+        for node in root.graph.nodes
+    ):
+        return False
+    blocks = {
+        env.canonical_block_id(block_id)
+        for grid in device_ir.grid_block_ids
+        for block_id in grid
+    }
+    blocks.add(proof.block_id)
+    sized = set(env.config_spec.block_sizes.valid_block_ids())
+    return all(
+        env.canonical_block_id(info.block_id) in blocks
+        and (info.block_id in sized or env.canonical_block_id(info.block_id) in sized)
+        for info in env.block_sizes
+    )
+
+
 def register_reduction_layout_slots(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
@@ -2424,14 +2680,31 @@ def register_reduction_layout_slots(
     # every dim or a dim of no block (``_block_has_user_reduce``).
     from ...language.reduce_ops import _reduce
     from ...language.scan_ops import _associative_scan
+    from .reduce_ops import has_custom_combine
+    from .reduction_emitter import _custom_reduced_block_id
     from .reduction_emitter import _reduced_block_id
     from .reduction_emitter import _scanned_block_id
 
     user_reduced = [
-        _reduced_block_id(node)
+        _custom_reduced_block_id(node)
+        if has_custom_combine(node, device_ir.graphs[node.args[0]])
+        else _reduced_block_id(node)
         for graph_info in device_ir.graphs
         for node in graph_info.graph.nodes
         if node.target is _reduce
+    ]
+    # Those with a combine function of the user's own (``has_custom_combine``)
+    # that no branch on block sizes can leave out
+    # (``block_size_independent_graph_ids``); None, a dim of no block,
+    # stands for every block here too.
+    always = block_size_independent_graph_ids(device_ir.graphs, device_ir.root_ids)
+    custom_reduced = [
+        _custom_reduced_block_id(node)
+        for graph_id, graph_info in enumerate(device_ir.graphs)
+        if graph_id in always
+        for node in graph_info.graph.nodes
+        if node.target is _reduce
+        and has_custom_combine(node, device_ir.graphs[node.args[0]])
     ]
     # Likewise the blocks the scans run along (``_block_is_scanned``).
     scanned = [
@@ -2467,6 +2740,11 @@ def register_reduction_layout_slots(
             for block_id in user_reduced
         ):
             env.config_spec.cute_user_reduce_block_ids.add(rdim.block_id)
+        if any(
+            block_id is None or env.canonical_block_id(block_id) == rdim.block_id
+            for block_id in custom_reduced
+        ):
+            env.config_spec.cute_custom_reduce_block_ids.add(rdim.block_id)
         if any(
             block_id is None or env.canonical_block_id(block_id) == rdim.block_id
             for block_id in scanned

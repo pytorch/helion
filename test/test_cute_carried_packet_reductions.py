@@ -9,12 +9,12 @@ import pytest
 import torch
 
 from test.test_cute_bounded_cache_codegen import _cpu_target
-from test.test_cute_full_reduction_loop_encoding import rms_norm
 
 import helion
 from helion._compiler.cute.vector_reduction_packets import _bounded_count
 from helion._compiler.cute.vector_reduction_packets import optimize_vector_reductions
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_sweep_kernels import rms_norm
 from helion.autotuner.config_generation import ConfigGeneration
 
 pytestmark = pytest.mark.cpu_only

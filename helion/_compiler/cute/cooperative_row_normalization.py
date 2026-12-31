@@ -23,6 +23,7 @@ from ..program_id import NUM_SM_VAR
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import parse_expr
 from ._ast_pass_utils import phase_barrier_call
+from ._ast_pass_utils import rounded_division
 from ._ast_pass_utils import same_expr
 from .active_phase_joins import participants
 from .active_phase_joins import static_phase_bound
@@ -73,7 +74,25 @@ class NormalizedRow:
     inverse: str
     thread: str
     sweep: tuple[str, ...] = ()
+    # The division of the kernel's own statistic, which the cooperative one
+    # repeats (``inverse_rms``): ``div.approx`` under ``fast_math``, the
+    # round-to-nearest one of a ``torch.mean``, else ``/``.
     approximate: bool = False
+    rounded: bool = False
+
+    def inverse_rms(self, total: str) -> str:
+        """The reciprocal root of the mean square, from the squares' sum
+        ``total``, with the division the kernel's statement has."""
+        if self.approximate:
+            return f"cute.math.rsqrt(cute.math.div(cutlass.Float32({total}), cutlass.Float32({self.width}), approx=True, ftz=True) + {self.epsilon}, fastmath=True)"
+        mean = (
+            rounded_division(
+                f"cutlass.Float32({total})", f"cutlass.Float32({self.width})"
+            )
+            if self.rounded
+            else f"{total} / cutlass.Float32({self.width})"
+        )
+        return f"cute.math.rsqrt({mean} + {self.epsilon})"
 
 
 def consecutive_terminal_roots(ir: DeviceIR) -> tuple[int, int] | None:
@@ -568,11 +587,7 @@ def install(fn: DeviceFunction, definition: ast.FunctionDef) -> None:
                 start=_PARTIALS,
                 bound=p.width,
                 eps=c.epsilon,
-                statistic=(
-                    f"cute.math.rsqrt(cute.math.div(cutlass.Float32({v['total']}), cutlass.Float32({p.width}), approx=True, ftz=True) + {c.epsilon}, fastmath=True)"
-                    if c.approximate
-                    else f"cute.math.rsqrt({v['total']} / cutlass.Float32({p.width}) + {c.epsilon})"
-                ),
+                statistic=c.inverse_rms(v["total"]),
                 count=count,
                 threads=threads,
                 coordinate=coordinate,

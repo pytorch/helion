@@ -274,11 +274,14 @@ class Config(Mapping[str, object]):
         cute_share_invariant_operands: bool | None = None,
         cute_pair_lane_math: bool | None = None,
         cute_end_idle_blocks: bool | None = None,
+        cute_fixed_point_sums: bool | None = None,
+        cute_lane_quotients: bool | None = None,
         cute_lane_unroll: int | None = None,
         cute_unpadded_rows: bool | None = None,
         cute_bool_byte_packets: bool | None = None,
         cute_uniform_lane_compares: bool | None = None,
         cute_tail_peel: bool | None = None,
+        cute_fold_valid_groups: bool | None = None,
         cute_guarded_lanes: bool | None = None,
         cute_indexed_packets: bool | None = None,
         cute_fmnmx_extrema: bool | None = None,
@@ -302,6 +305,7 @@ class Config(Mapping[str, object]):
         cute_pdl_capture_overlap: bool | None = None,
         cute_pdl_release: CutePdlReleaseLiteral | None = None,
         cute_pdl_spread: bool | None = None,
+        cute_pdl_defer_wait: bool | None = None,
         cute_warp_aggregated_atomics: bool | None = None,
         cute_privatize_atomics: bool | None = None,
         cute_packet_prefetch: int | None = None,
@@ -541,7 +545,13 @@ class Config(Mapping[str, object]):
                 cost of the registers the second lane holds early. Each paired
                 operation returns the bits of its scalar form. The last bits of a
                 result can still change: beside paired operations the compiler may
-                fuse other products into other sums of the kernel. It also folds
+                fuse other products into other sums of the kernel. A sum or a
+                difference that reads a quotient the kernel writes with ``/``
+                stays scalar: the default fp32 division ends in a product,
+                which the scalar code contracts into its reader (under
+                ``Settings.cute_exact_division`` only a quotient by what
+                may be a power of two does). The rounded division of a
+                ``torch.mean`` is no such product. It also folds
                 the maxima and minima of bf16 and f16 vector lanes as packed half2
                 words.
                 It applies to kernels with fp32 exps, sigmoids, erfs, log1ps,
@@ -565,6 +575,35 @@ class Config(Mapping[str, object]):
                 before it loads anything else, so the option can cost a little
                 where no block is idle. On by default where it is part of the
                 kernel's autotune search space.
+            cute_fixed_point_sums: Take the fp64 sums of bf16 or fp16
+                elements' deviations from a pivot, and of their squares, in
+                64-bit integers: each thread scales the elements it meets
+                onto one grid, sums them exactly and converts once after
+                its loop, where the fp64 statements round at each add past
+                53 bits. Elements outside the thread's window (27 bits wide,
+                raised over the largest element), infinities and NaNs take
+                the fp64 statements, so every result is the kernel's sum
+                with part of it exact and the adds of the rest in another
+                order (a thread that holds more than 255 elements folds its
+                integer sums into the fp64 ones in between). For GPUs whose
+                fp64 unit is far slower than their integer units. Disabled
+                by default; offered to the autotuner for kernels with an
+                fp64 sum that read a bf16 or fp16 tensor. A binding whose
+                code an AOT bundle without versions may hold keeps its fp64
+                statements under the option: the integer sums are calls of
+                a runtime module that the bundle's export does not take.
+            cute_lane_quotients: Take two fp64 quotients of values that
+                every thread of a reduction's thread group holds (sums folded
+                across the group, and fp64 arithmetic on them) by one
+                division: the lower half of the group's lanes divides the
+                first pair of operands, the upper half the second, and a
+                shuffle hands each half the other's quotient. The quotients
+                are the kernel's own divisions, bit for bit. For GPUs whose
+                fp64 unit runs one warp instruction at a time, where a
+                kernel's second division costs what its first does whatever
+                the number of lanes that need it. Disabled by default;
+                offered to the autotuner for kernels with two fp64
+                divisions.
             cute_lane_unroll: Unroll factor (1, 2, 4, 8, 16) for per-thread
                 lane loops: every unrolled lane's loads, the scalar loads of
                 its vector loop included, issue before the first of them
@@ -677,6 +716,50 @@ class Config(Mapping[str, object]):
                 over a static extent that loads a float tensor along its tile
                 and no matmul, and elsewhere rejected (an explicit False is
                 dropped).
+            cute_fold_valid_groups: Where a tile loop folds its tiles'
+                ``hl.reduce`` into loop-carried values with the reduction's
+                own combine function (a carried fold, which CuTe lowers as
+                one reduction over the loop), emit each group of trace-time
+                lanes (``cute_lane_unroll``, and the vector lanes of the
+                packets that ``cute_vector_widths`` gives the tile) twice:
+                one copy for a group in
+                which every index condition its lanes test holds (the masks
+                of a partial tile and of the loads, the conditions of
+                ``torch.where``), with those selects resolved and the
+                constants they leave folded through the combine, and the
+                general copy for any other group.  Every element is folded
+                as before, in the same tree.  A select that the general
+                copy runs on the device hands on a value of the device of
+                its operand's type; wherever such a select stood, the
+                second copy holds a value of the device too (the operand
+                that the resolved select keeps, a node of the fold's tree,
+                a literal that is folded from them, each rounded to its
+                type as the select rounds it), so the CuTe DSL never
+                computes with a constant when it traces the kernel where
+                the general copy computes on the device.  Constants are
+                folded here only where the device computes the same value:
+                an add, a subtraction, a product, a negation or a
+                comparison of fp32 constants whose operands and result fp32
+                holds exactly, of fp64 constants (Python's doubles round as
+                the device's) and of integers within Int32, a division by a
+                power of two, and a select on a constant condition (one
+                on a bare constant of a CuTe DSL type stays as it is
+                written, as the general copy has it).  A
+                group with an index condition that Python decides when the
+                kernel is traced, or that is a constant of a CuTe DSL
+                type, runs the general copy alone.  So like
+                ``cute_tail_peel`` its only possible
+                numeric effect is FMA contraction where selects kept
+                products apart.
+                Offered to the autotuner on kernels with a carried fold
+                over a tile whose block size a config sets, and rejected on
+                any other kernel (an explicit False is dropped; a fold over
+                a tile of a fixed block size is lowered the same way but
+                has no knob).  Off in the option's own default; where the
+                fold's layouts are seeded, the first seed is the default
+                config and turns it on.  A config that sets it where no
+                fold's lanes are unrolled or loaded as packets is
+                normalized to off.
             cute_guarded_lanes: Run the loads and the arithmetic of a tile's
                 lanes under the guard of the stores they feed, so a thread
                 that the tile masks turn off (a partial last tile, a block
@@ -1301,8 +1384,9 @@ class Config(Mapping[str, object]):
                 this way parks the CTAs of every later kernel, so no default
                 takes it and only a search timed in back-to-back cycles
                 behind a prelude (``autotune_prelude_regime="cycle"``)
-                samples it; paged attention kernels take ``entry`` for it.
-                Every placement reads the same data: a dependent's own wait
+                samples it; paged attention kernels and the kernels that
+                ``cute_pdl_defer_wait`` gives a wait mode take ``entry`` for
+                it. Every placement reads the same data: a dependent's own wait
                 blocks until this grid has completed and flushed. On the
                 tcgen05 GEMM kernels, whose lowering waits in its warp roles
                 and releases after the last MMA, ``entry``, ``last_wave``
@@ -1322,6 +1406,34 @@ class Config(Mapping[str, object]):
                 allocation already holds its CTAs to that density, when the
                 grid is sized at runtime, and on the families that own their
                 dependent launch.
+            cute_pdl_defer_wait: Let a ``cute_pdl`` kernel that is captured into
+                a CUDA graph run ahead of its dependency wait. The kernel takes
+                one more argument, its wait mode, and waits in one of two
+                places: at entry (the mode every launch starts with), or ahead
+                of its first access to a tensor it writes, with everything it
+                reads from its other tensors and computes before that
+                overlapping the kernel launched before it. The launcher picks
+                the second place for a captured launch whose one predecessor
+                in the graph is a kernel whose launch it recorded (one with
+                this option, or a paired attention kernel under
+                ``cute_pdl_capture_overlap``: the two share one record of a
+                capture's launches and their writes), when neither that
+                kernel nor a kernel still running behind it writes a storage
+                this kernel reads (the proof of ``cute_pdl_capture_overlap``,
+                from the tensors the launches were given). Eager launches, a
+                predecessor the launcher has no record of and several
+                predecessors keep the wait at entry, and so does a kernel
+                that touches a written tensor in its first statement.
+                Results are those of the wait at entry: every write still
+                follows the completion of every earlier kernel. As with that
+                option, the captured graph's topology and parameter addresses
+                must stay as captured. Off by default; inert when ``cute_pdl``
+                is off and on kernels the option cannot shape: the families
+                that own their dependent launch or launch through a host
+                wrapper, kernels with host zero fills that launch as fill
+                kernels, with a random number stream or scratch arguments,
+                and kernels whose writes cannot all be named. The autotuner
+                does not search it: a kernel's isolated timing cannot see it.
             cute_warp_aggregated_atomics: Combine relaxed Int32 zero/one ticket
                 reservations for equal addresses within each active warp. Each
                 lane retains its own valid fetch-add return value. Off by default.
@@ -1533,11 +1645,14 @@ class Config(Mapping[str, object]):
             "cute_share_invariant_operands": cute_share_invariant_operands,
             "cute_pair_lane_math": cute_pair_lane_math,
             "cute_end_idle_blocks": cute_end_idle_blocks,
+            "cute_fixed_point_sums": cute_fixed_point_sums,
+            "cute_lane_quotients": cute_lane_quotients,
             "cute_lane_unroll": cute_lane_unroll,
             "cute_unpadded_rows": cute_unpadded_rows,
             "cute_bool_byte_packets": cute_bool_byte_packets,
             "cute_uniform_lane_compares": cute_uniform_lane_compares,
             "cute_tail_peel": cute_tail_peel,
+            "cute_fold_valid_groups": cute_fold_valid_groups,
             "cute_guarded_lanes": cute_guarded_lanes,
             "cute_indexed_packets": cute_indexed_packets,
             "cute_fmnmx_extrema": cute_fmnmx_extrema,
@@ -1561,6 +1676,7 @@ class Config(Mapping[str, object]):
             "cute_pdl_capture_overlap": cute_pdl_capture_overlap,
             "cute_pdl_release": cute_pdl_release,
             "cute_pdl_spread": cute_pdl_spread,
+            "cute_pdl_defer_wait": cute_pdl_defer_wait,
             "cute_warp_aggregated_atomics": cute_warp_aggregated_atomics,
             "cute_privatize_atomics": cute_privatize_atomics,
             "cute_packet_prefetch": cute_packet_prefetch,

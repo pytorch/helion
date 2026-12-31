@@ -87,6 +87,7 @@ from .benchmarking import clear_jit_fast_path_caches
 from .benchmarking import do_bench
 from .benchmarking import do_bench_generic
 from .benchmarking import final_selection_l2_flush_mode
+from .benchmarking import final_selection_regime_named
 from .benchmarking import final_selection_second_regime
 from .benchmarking import final_selection_target_regime
 from .benchmarking import graph_replay_reads
@@ -95,6 +96,7 @@ from .benchmarking import kernel_timer_available
 from .benchmarking import l2_flush_sweep
 from .benchmarking import launch_count
 from .benchmarking import mirrored_bench_generic
+from .benchmarking import positive_central_mean
 from .benchmarking import replay_batch_tick
 from .benchmarking import untraced_regime
 from .compiler_refinement import MAX_REFINEMENT_TRIALS
@@ -2279,8 +2281,12 @@ class _WorkerFinalSelectionMeasurer:
         timeout_s: float,
         l2_flush_mode: str | None = None,
         desc: str = "Final selection",
+        central_mean: bool = False,
     ) -> None:
         self.provider = provider
+        # read the event-timed ``call`` windows by their central mean
+        # (``PopulationBasedSearch._final_selection_reads_central_mean``)
+        self.central_mean = central_mean
         self.fns = list(fns)
         self.private_copies = private_copies
         self.slots: list[int | None] = [
@@ -2351,6 +2357,8 @@ class _WorkerFinalSelectionMeasurer:
             benchmark = functools.partial(
                 benchmark, fixed_repetitions=fixed_repetitions
             )
+        if self.central_mean and l2_flush_mode == "call":
+            benchmark = functools.partial(benchmark, central_mean=True)
         try:
             results = benchmark(
                 [self.fns[index]],
@@ -2390,6 +2398,7 @@ class _InProcessFinalSelectionMeasurer:
         log: AutotuningLogger,
         l2_flush_mode: str | None = None,
         timer_kwargs: Mapping[str, object] | None = None,
+        central_mean: bool = False,
     ) -> None:
         self.fns = list(fns)
         # What the steady bench takes for a per-call flushed window besides
@@ -2398,6 +2407,13 @@ class _InProcessFinalSelectionMeasurer:
         # are read on the timer that ranked its candidates. Another regime's
         # windows are timed as that regime says.
         self.timer_kwargs = dict(timer_kwargs or {})
+        # (only the CUDA event timer's ``call`` windows are read that way,
+        # and only between events: a search that settled on graph replays
+        # reads its finalists from them, ``timer_kwargs``, as it read its
+        # candidates)
+        self.central_mean = (
+            central_mean and steady_bench is do_bench and not self.timer_kwargs
+        )
         # the private clones stay alive (with their sacrificial clone) until exit
         self.args: _PrivateBenchmarkArgs | Sequence[object] | None = args
         self.args_by_fn: list[Sequence[object]] = (
@@ -2457,17 +2473,20 @@ class _InProcessFinalSelectionMeasurer:
             kwargs["l2_flush_mode"] = regime
             if regime == "call":
                 kwargs.update(self.timer_kwargs)
+        central = self.central_mean and kwargs.get("l2_flush_mode") == "call"
         try:
             timing = self.steady_bench(
                 run,
                 warmup=warmup_ms,
                 rep=rep_ms,
-                return_mode="median",
+                return_mode="all" if central else "median",
                 process_group_name=self.process_group_name,
                 **kwargs,
             )
         finally:
             clear_jit_fast_path_caches(self.fns[index], self.log)
+        if central:
+            return positive_central_mean(cast("Sequence[float]", timing))
         if isinstance(timing, tuple):
             timing = timing[0]
         return float(timing)
@@ -2542,6 +2561,17 @@ class PopulationBasedSearch(BaseSearch):
     # trace (``reads_kernel_durations``).
     replays_candidates: bool = False
     _candidate_timer_settled: bool = False
+    # Whether this search kept the CUDA event timer because its initial
+    # population's best config reads at or above the bound of its timer
+    # choice (``_settle_candidate_timer``: ``short_kernel_below_us``, and
+    # for a search that times its candidates in this process no less than
+    # a replay batch's kernel time): an event step is then small against a
+    # reading, and the final selection ranks its finalists per call with
+    # CUDA events, read by their central mean, where the backend names the
+    # trace for the kernels the events cannot tell apart
+    # (``_events_rank_finalists``). Never set on a search that settled on
+    # the trace or on graph replays.
+    events_resolve_candidates: bool = False
 
     def __init__(
         self,
@@ -3000,7 +3030,9 @@ class PopulationBasedSearch(BaseSearch):
     ) -> float | None:
         """Per-window duration of the second column for budget sizing, or
         ``None`` when the second column uses full steady windows."""
-        backend_regime = self._backend_final_regime()
+        # (the backend's regime as the selection takes it, like the sizing
+        # policy's: ``_final_backend_regime``)
+        backend_regime = self._final_backend_regime()
         regime = final_selection_l2_flush_mode(backend_regime)
         second = final_selection_second_regime(regime, backend_regime)
         if not self._final_selection_burst_tiebreak_eligible(regime, second, policy):
@@ -3031,7 +3063,9 @@ class PopulationBasedSearch(BaseSearch):
         """
         policy = self.final_selection
         assert policy is not None
-        backend_regime = self._backend_final_regime()
+        # (the backend's regime as the selection takes it:
+        # ``_final_backend_regime``)
+        backend_regime = self._final_backend_regime()
         regime = final_selection_l2_flush_mode(backend_regime)
         second = final_selection_second_regime(regime, backend_regime)
         if (
@@ -4616,6 +4650,19 @@ class PopulationBasedSearch(BaseSearch):
             max(self.short_kernel_below_us, SEARCH_REPLAY_BATCH_US)
             if in_process
             else self.short_kernel_below_us
+        )
+        # A kernel long against an event step, read as every search reads
+        # one by default (per call flushed, eagerly): the other reasons to
+        # keep the events below say that this search cannot trace, not that
+        # its events resolve its configs. The bound is this search's: in
+        # this process the events resolve no kernel under a replay batch,
+        # whether or not the search can move to the replays.
+        self.events_resolve_candidates = (
+            self.performance_unit == "ms"
+            and self._benchmark_prelude is None
+            and self.best_perf_so_far * 1000.0 >= bound
+            and _resolve_l2_flush_mode(None) == "call"
+            and not _env_get_bool(_BENCHMARK_CUDAGRAPH_ENV, default=False)
         )
         if (
             self.performance_unit != "ms"
@@ -6570,20 +6617,77 @@ class PopulationBasedSearch(BaseSearch):
         (``Backend.default_final_selection_regime``)."""
         return self.config_spec.backend.default_final_selection_regime()
 
+    def _events_rank_finalists(self) -> bool:
+        """Whether CUDA events rank this search's finalists although its
+        backend names the trace (``kernel``) for them.
+
+        A backend names the trace for the kernels whose configs an event
+        step cannot tell apart. A search that kept the event timer for its
+        candidates because its kernel is long against a step
+        (``events_resolve_candidates``) has no such kernel, and the trace
+        is then the wrong objective: a profiling session changes what it
+        times, by an amount that depends on the config. On GB300, RMSNorm
+        bf16 ``[32768, 16384]``, the same loop of flushed calls first
+        between CUDA events alone and then under the trace as well: every
+        kernel starts 4.0 to 4.7 us behind the flush under the trace, and
+        a call moves by -2.6 to +4.0 us. One kernel under two launch
+        bounds (three resident blocks per SM asked of ptxas, and none)
+        read 301.3 and 304.2 us in the trace, and 305.6 and 303.6 us per
+        flushed call in a process that never traced, which is what a
+        caller's kernel sequence runs (and what a benchmark times). Why is
+        not established; the readings fit a launch that the activity API
+        delays by about 4 us and a kernel that wins some of that back
+        behind a memory system the flush has had time to leave. Such a
+        search ranks its finalists as it ranked its candidates, per call
+        between CUDA events, in a worker that ran no profiling session.
+        A regime that the environment names stands
+        (``final_selection_regime_named``: the selection's own, the
+        search's or the target's): that selection runs as named, in the
+        backend's regime where the names leave one open.
+        """
+        return (
+            self.events_resolve_candidates
+            and self._backend_final_regime() == "kernel"
+            and not final_selection_regime_named()
+        )
+
+    def _final_backend_regime(self) -> str | None:
+        """``_backend_final_regime`` as this search's final selection uses
+        it: none where CUDA events rank the finalists
+        (``_events_rank_finalists``), so the regimes resolve as for a
+        backend that names no timer."""
+        return None if self._events_rank_finalists() else self._backend_final_regime()
+
+    def _final_selection_reads_central_mean(self, regime: str | None) -> bool:
+        """Whether a window of the final selection in ``regime`` is read
+        by the central mean of its event times instead of their median.
+
+        Event times sit on the device clock's grid (about 1 us on GB300,
+        2 us on B200), so the median of a window is a grid value: finalists
+        closer than a step tie or swap places with the phase of the grid
+        (RMSNorm bf16 ``[32768, 4096]`` configs of 81.6 to 82.3 us read
+        81.47 or 82.37). Their mean reads the share of samples on each
+        value (``benchmarking.central_mean``). Only the selections that
+        take the events in place of the trace read it
+        (``_events_rank_finalists``); every other one keeps its median.
+        """
+        return regime == "call" and self._events_rank_finalists()
+
     def _final_selection_second_regime(self, regime: str) -> str | None:
         """``final_selection_second_regime`` where this process can time it,
         ``None`` when that falls back to ``regime`` itself (a ``kernel``
         target timed as ``call`` beside a ``call`` selection)."""
         second = self._traceable(
-            final_selection_second_regime(regime, self._backend_final_regime())
+            final_selection_second_regime(regime, self._final_backend_regime())
         )
         return None if second == regime else second
 
     def _final_selection_regime(self) -> str:
         """The regime the final selection times its finalists in, with the
-        backend's default (``final_selection_l2_flush_mode``)."""
+        backend's default (``final_selection_l2_flush_mode``) unless CUDA
+        events rank them (``_events_rank_finalists``)."""
         regime = self._traceable(
-            final_selection_l2_flush_mode(self._backend_final_regime())
+            final_selection_l2_flush_mode(self._final_backend_regime())
         )
         assert regime is not None
         return regime
@@ -6596,6 +6700,7 @@ class PopulationBasedSearch(BaseSearch):
         the final selection's L2 regime (``_final_selection_regime``)."""
         provider = self.benchmark_provider
         l2_flush_mode = self._final_selection_regime()
+        central_mean = self._final_selection_reads_central_mean(l2_flush_mode)
         window_s = (policy.warmup_ms + policy.rep_ms) / 1000.0
         thermal_s = (policy.thermal_warmup_ms + policy.rep_ms) / 1000.0
         # The timer sizes its repetitions from an estimate pass, so a kernel
@@ -6619,6 +6724,7 @@ class PopulationBasedSearch(BaseSearch):
                     private_copies=private_copies,
                     timeout_s=timeout_s,
                     l2_flush_mode=l2_flush_mode,
+                    central_mean=central_mean,
                 )
         else:
             private_copies = False
@@ -6650,6 +6756,7 @@ class PopulationBasedSearch(BaseSearch):
             log=self.log,
             l2_flush_mode=l2_flush_mode,
             timer_kwargs=self._replay_timer_kwargs(self._steady_bench()),
+            central_mean=central_mean,
         )
 
     @_retry_without_private_copies
@@ -7610,10 +7717,12 @@ class PopulationBasedSearch(BaseSearch):
             if selected is not None
             else "none (no eligible finalist)"
         )
+        central_mean = self._final_selection_reads_central_mean(regime_label)
+        statistic = ", central mean of the event times" if central_mean else ""
         self.log(
             f"Final selection: {len(finalists)} shortlisted, {len(survivors)} "
             f"finalists x {policy.rounds} rounds of {policy.warmup_ms}+{policy.rep_ms} ms "
-            f"windows (L2 {regime_label}) in {wall_s:.1f}s; selected "
+            f"windows (L2 {regime_label}{statistic}) in {wall_s:.1f}s; selected "
             f"{selected_text}{second_clause} "
             "(* selected, P pinned seed, F family quota"
             + (", D defending default" if defends else "")
@@ -7632,6 +7741,8 @@ class PopulationBasedSearch(BaseSearch):
                 else {"prelude_steps": len(self._benchmark_prelude.steps)}
             ),
             "l2_flush_mode": regime_label,
+            # (only where the windows are not read by their median)
+            **({"window_statistic": "central_mean"} if central_mean else {}),
             "second_l2_flush_mode": None if burst_tiebreak else second_regime,
             "burst_tiebreak": burst_tiebreak,
             "target_regime": final_selection_target_regime(),

@@ -7,7 +7,6 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
 import helion
-from helion import exc
 from helion._compiler.cute.canonicalize_reductions import _independent_combines
 from helion._compiler.cute.canonicalize_reductions import canonicalize_reductions
 from helion._compiler.device_ir import DeviceIR
@@ -18,7 +17,6 @@ from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
-from helion._testing import skipIfCute
 from helion._testing import skipIfFn
 from helion._testing import skipIfRefEager
 import helion.language as hl
@@ -59,6 +57,22 @@ def scaled_max_combine_fn(x, y):
 def scaled_add_combine_fn(x, y):
     """A sum whose constant takes the input's dtype in the generated helper."""
     return x + y * 1.0
+
+
+def welford_combine_fn(left, right):
+    """Combine two (mean, m2, weight) statistics: the mean, the sum of
+    squared deviations from it and the count of the union.  A statistic of
+    zero weight leaves the other as it is."""
+    mean_1, m2_1, weight_1 = left
+    mean_2, m2_2, weight_2 = right
+    delta = mean_2 - mean_1
+    weight = weight_1 + weight_2
+    share = torch.where(weight == 0.0, 0.0, weight_2 / weight)
+    return (
+        mean_1 + delta * share,
+        m2_1 + m2_2 + delta * delta * weight_1 * share,
+        weight,
+    )
 
 
 def keep_left_max_combine_fn(x, y):
@@ -357,7 +371,6 @@ class TestReduce(RefEagerTestBase, TestCase):
             self.assertIn("tl.reduce", code)
             self.assertIn("add_combine_fn_", code)
 
-    @skipIfCute("CuTe supports only builtin hl.reduce combine functions")
     def test_reduce_helpers_keep_their_dtypes(self):
         """One combine function over a bf16 and an fp32 row: each keeps its own
         helper (a shared one would cast the fp32 partial sums to bf16)."""
@@ -630,10 +643,12 @@ class TestReduce(RefEagerTestBase, TestCase):
         lambda: _get_backend() != "cute",
         "Triton lowers the combine function itself",
     )
-    def test_reduce_refuses_combines_ending_in_a_builtin(self):
+    def test_reduce_folds_combines_ending_in_a_builtin(self):
         """A combine whose last op is a built-in reduction's, applied to
         anything but the two operands (or with an extra argument), is not that
-        reduction: it must be refused rather than lowered as one."""
+        reduction: CuTe folds it as the user's function.  None of the three is
+        associative, so one thread per row tells: it walks the row from its
+        first element, the reference's left fold."""
 
         @helion.kernel(autotune_effort="none")
         def scaled_max_kernel(x: torch.Tensor) -> torch.Tensor:
@@ -658,13 +673,66 @@ class TestReduce(RefEagerTestBase, TestCase):
                 )
             return out
 
-        x = torch.randn(8, 16, device=DEVICE)
-        for kernel in (scaled_max_kernel, keep_left_max_kernel, tuple_add_alpha_kernel):
-            with (
-                self.subTest(kernel=kernel.fn.__name__),
-                self.assertRaisesRegex(exc.BackendUnsupported, "custom combine"),
-            ):
-                code_and_output(kernel, (x,), block_size=4)
+        # Small integers: the sums are exact.
+        x = torch.randint(-8, 9, [8, 40], device=DEVICE).to(torch.float32)
+        expected = {
+            scaled_max_kernel: torch.maximum(x[:, 0], (2 * x[:, 1:]).amax(1)),
+            keep_left_max_kernel: x[:, 0],
+            tuple_add_alpha_kernel: x[:, 0] + 2 * x[:, 1:].sum(1),
+        }
+        for kernel, reference in expected.items():
+            with self.subTest(kernel=kernel.fn.__name__):
+                code, out = code_and_output(
+                    kernel, (x,), block_size=4, reduction_loops=[8], num_threads=[0, 1]
+                )
+                self.assertNotIn("warp_reduction", code)
+                torch.testing.assert_close(out, reference, rtol=0, atol=0)
+
+    @onlyBackends(["triton", "cute"])
+    def test_reduce_custom_combine_over_a_tile_dim(self):
+        """A combine function of the user's own over the dim of an explicit
+        ``hl.tile`` loop: every trip reduces its chunk and the kernel combines
+        the chunks with the same function.  Triton reduces a chunk of the
+        block size, its padded lanes zeros of zero weight; CuTe pins such a
+        tile to one element a trip, whatever block size the config names."""
+
+        @helion.kernel(autotune_effort="none")
+        def chunked_welford_kernel(
+            x: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows, cols = x.shape
+            mean_out = torch.empty([rows], dtype=torch.float32, device=x.device)
+            m2_out = torch.empty([rows], dtype=torch.float32, device=x.device)
+            weight_out = torch.empty([rows], dtype=torch.float32, device=x.device)
+            for row in hl.tile(rows):
+                mean = hl.zeros([row], dtype=torch.float32)
+                m2 = hl.zeros([row], dtype=torch.float32)
+                weight = hl.zeros([row], dtype=torch.float32)
+                for col in hl.tile(cols):
+                    values = x[row, col].to(torch.float32)
+                    chunk = hl.reduce(
+                        welford_combine_fn,
+                        (values, torch.zeros_like(values), torch.ones_like(values)),
+                        dim=1,
+                    )
+                    mean, m2, weight = welford_combine_fn((mean, m2, weight), chunk)
+                mean_out[row] = mean
+                m2_out[row] = m2
+                weight_out[row] = weight
+            return mean_out, m2_out, weight_out
+
+        # 100 columns in chunks of 16: the last chunk has 12 padded lanes.
+        generator = torch.Generator().manual_seed(0)
+        x = (torch.randn([6, 100], generator=generator) * 2 + 0.75).to(DEVICE)
+        _, (mean, m2, weight) = code_and_output(
+            chunked_welford_kernel, (x,), block_sizes=[2, 16]
+        )
+        values = x.double()
+        expected_mean = values.mean(1)
+        expected_m2 = ((values - expected_mean[:, None]) ** 2).sum(1)
+        torch.testing.assert_close(mean.double(), expected_mean, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(m2.double(), expected_m2, rtol=1e-5, atol=0)
+        torch.testing.assert_close(weight, torch.full_like(weight, 100.0))
 
     def test_reduce_min(self):
         """Test reduce with minimum operation."""

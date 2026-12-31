@@ -230,12 +230,20 @@ class ReductionRoller:
 
     def is_reduction(self, node: torch.fx.Node) -> bool:
         """Check if a node is a reduction: a reduction over the rolled dim,
+        an ``hl.reduce`` over it that the backend folds chunk by chunk
+        (``Backend.rolls_user_reduction``; of a tuple one, each result),
         or a ``torch.topk`` over it on a backend that merges a top-k across
         the loop's chunks (``Backend.rolls_topk``), unless its ``k`` results
         span the rolled dim again (a sort), which no merge after the loop
         can hand to a loop over that dim."""
         if node.op != "call_function":
             return False
+        if node.target is _reduce:
+            # A tuple hl.reduce has no value of its own: its results, which
+            # index it, are the reductions.
+            return not node.args[4] and self._rolls_user_reduction(node)
+        if self._user_reduction(node) is not None:
+            return True
         if node.target in _SELECTIONS:
             if not (
                 node.target is torch.ops.aten.topk.default
@@ -256,6 +264,42 @@ class ReductionRoller:
         return (
             isinstance(lowering := node.meta["lowering"], ReductionLowering)
             and lowering.block_index == self.rdim.block_id
+        )
+
+    def _user_reduction(self, node: torch.fx.Node) -> torch.fx.Node | None:
+        """The ``hl.reduce`` this loop folds that ``node`` is, or whose tuple
+        result ``node`` indexes."""
+        if node.target is operator.getitem:
+            node = node.args[0]  # pyrefly: ignore[bad-assignment]
+            if not isinstance(node, torch.fx.Node) or not (
+                node.target is _reduce and node.args[4]
+            ):
+                return None
+        if node.target is _reduce and self._rolls_user_reduction(node):
+            return node
+        return None
+
+    def _rolls_user_reduction(self, node: torch.fx.Node) -> bool:
+        """Whether ``node``, an ``hl.reduce``, reduces the rolled dim alone
+        and the backend folds it in a reduction loop."""
+        inputs = node.args[1]
+        first = inputs[0] if isinstance(inputs, (tuple, list)) else inputs
+        if not isinstance(first, torch.fx.Node):
+            return False
+        value = first.meta.get("val")
+        if not isinstance(value, torch.Tensor):
+            return False
+        dim = node.args[2]
+        if dim is None and value.ndim == 1:
+            # Every dim of a vector is its one dim.
+            dim = 0
+        if not isinstance(dim, int):
+            return False
+        env = CompileEnvironment.current()
+        return (
+            env.get_block_id(value.shape[dim % value.ndim]) == self.rdim.block_id
+            and self._count_rdim_axes_in_val(value) == 1
+            and env.backend.rolls_user_reduction(self.device_ir, node)
         )
 
     def _selects_over_rdim(self, node: torch.fx.Node) -> bool:
@@ -287,7 +331,8 @@ class ReductionRoller:
         assert node.op == "call_function", f"Unsupported node type {node.op}"
 
         if node.target is _reduce:
-            # TODO(jansel): support rolling user-defined reductions
+            if self._rolls_user_reduction(node):
+                return True
             raise NotImplementedError(
                 "hl._reduce operations are not compatible with reduction rolling"
             )
@@ -723,6 +768,11 @@ class ReductionRoller:
                     for user in orig_node.users
                 )
             )
+            if needs_output and "val" not in orig_node.meta:
+                # A tuple hl.reduce leaves the loop through its results.
+                raise NotImplementedError(
+                    "a tuple hl.reduce in another reduction loop than its results"
+                )
             if needs_output:
                 outputs[orig_node] = inner_node
             self.available.add(orig_node)
@@ -1521,7 +1571,8 @@ class ReductionRoller:
             if not self.is_reduction(node):
                 continue
             seen: set[torch.fx.Node] = set()
-            stack = [arg for arg in node.all_input_nodes if on_rdim(arg)]
+            reduction = self._user_reduction(node) or node
+            stack = [arg for arg in reduction.all_input_nodes if on_rdim(arg)]
             while stack:
                 value = stack.pop()
                 if value in seen:

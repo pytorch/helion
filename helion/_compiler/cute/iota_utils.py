@@ -27,6 +27,9 @@ from ...language import creation_ops
 from ...language import memory_ops
 from ...language import view_ops
 from ...language.atomic_ops import ATOMIC_OPS
+from ...language.atomic_ops import atomic_extra_mask
+from ...language.reduce_ops import _reduce
+from ...language.scan_ops import _associative_scan
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
@@ -97,10 +100,28 @@ def _view_axes(
     return pairs
 
 
-def _range_axes(value: Node, dim: int, user: Node) -> Iterator[int]:
-    """The axes of user that carry the given range dimension of value."""
+_SORTS = (torch.ops.aten.sort.default, torch.ops.aten.sort.stable)
+
+
+def _is_pointwise_part(value: Node, user: Node) -> bool:
+    """Whether ``user`` is a pointwise buffer of a lowering that made
+    several (``_inductor_lowering_extra``: a mean divides the sum of its
+    extra node, a variance squares deviations on one), reading ``value``
+    element for element."""
+    from ..inductor_lowering import PointwiseLowering
+
+    extra = _tracing_ops._inductor_lowering_extra
+    return isinstance(user.meta.get("lowering"), PointwiseLowering) and (
+        user.target is extra or value.target is extra
+    )
+
+
+def _range_axes(value: Node, dim: int, user: Node, out: object = None) -> Iterator[int]:
+    """The axes of user that carry the given range dimension of value;
+    ``out`` is one result of a user that returns several."""
     src = value.meta.get("val")
-    out = user.meta.get("val")
+    if out is None:
+        out = user.meta.get("val")
     if not isinstance(src, torch.Tensor) or not isinstance(out, torch.Tensor):
         return
     # A pointwise operand or a load mask broadcasts from the right.
@@ -120,8 +141,12 @@ def _range_axes(value: Node, dim: int, user: Node) -> Iterator[int]:
         user.target in (_tracing_ops._phi, _tracing_ops._mask_to)
         or user.target in _LANE_PASSTHROUGH_TARGETS
         or _is_elementwise(user.target)
+        or _is_pointwise_part(value, user)
     ):
         yield aligned
+    elif user.target is _associative_scan or user.target in _SORTS:
+        # The results of a scan and of a sort have the shapes of the inputs.
+        yield dim
     elif user.target in VIEW_TARGETS or user.target in (
         torch.ops.aten.squeeze.dim,
         torch.ops.aten.squeeze.default,
@@ -206,8 +231,13 @@ def _branch_results(cg: GenerateAST, call: Node, value: Node) -> Iterator[Node]:
     info = cg.get_graph(true_id)
     if not isinstance(info, IfGraphInfo) or not info.branches_outputs:
         return
+    taken = cg.device_function.constexpr_taken_graph_id(call)
     for use in call.users:
         if use.target is not operator.getitem or not isinstance(use.args[1], int):
+            continue
+        # (the results of the if side, then those of the else side)
+        side = use.args[1] // len(info.branches_outputs)
+        if taken is not None and call.args[1 + side] != taken:
             continue
         source = info.result_source(call, use.args[1])
         if source is value:
@@ -221,10 +251,18 @@ def _branch_results(cg: GenerateAST, call: Node, value: Node) -> Iterator[Node]:
 
 
 def _captured_range_users(cg: GenerateAST, call: Node, value: Node) -> Iterator[Node]:
-    """Uses of a captured value across a for loop or conditional."""
+    """Uses of a captured value across a for loop or conditional, without
+    the side of a conditional that the config's code leaves out
+    (``DeviceFunction.constexpr_taken_graph_id``)."""
+    children: tuple[tuple[int, int], ...]
     if call.target is _tracing_ops._if:
         yield from _branch_results(cg, call, value)
-        children = ((1, 3), (2, 4))
+        taken = cg.device_function.constexpr_taken_graph_id(call)
+        children = tuple(
+            (key, position)
+            for key, position in ((1, 3), (2, 4))
+            if taken is None or call.args[key] == taken
+        )
     elif _tracing_ops.is_for_loop_target(call.target):
         children = ((0, 3),)
     else:
@@ -239,14 +277,23 @@ def _captured_range_users(cg: GenerateAST, call: Node, value: Node) -> Iterator[
 
 
 def _range_uses(
-    cg: GenerateAST, source: Node, length: int
+    cg: GenerateAST, source: Node, length: int, unfollowed: list[Node] | None = None
 ) -> Iterator[tuple[Node, int, Node]]:
     """Each ``(value, dim, user)`` where a user reads the range's axis.
 
     A loop can compute a whole vector before the reduction sweep. Follow
-    its capture and result slots, including both arms of a branch. A scalar
-    subscript adds no axis, and a mask can carry the same lanes as an index.
+    its capture and result slots, including both arms of a branch that the
+    config's code holds. A scalar subscript adds no axis, and a mask can
+    carry the same lanes as an index.
+
+    The walk fails open: an operation that ``_range_axes`` has no rule for
+    ends it, and what reads the range's axis behind that operation is not
+    seen. ``unfollowed`` collects the users at which it ends with a tensor
+    that something reads (an atomic's previous values among them) and the
+    while loops, which are not entered, for a caller that fails closed
+    (``cute_range_tile``, in a kernel that folds a custom combine).
     """
+    from ..device_ir import WhileLoopGraphInfo
     from ..device_ir import control_flow_parent_entries
 
     graphs = cg.codegen_graphs
@@ -280,6 +327,12 @@ def _range_uses(
         for user in value.users:
             if user.op == "output":
                 pending.extend((use, dim) for use in returned(value, user))
+                if unfollowed is not None and isinstance(
+                    by_graph[value.graph], WhileLoopGraphInfo
+                ):
+                    # A value that the body of a while loop returns: the
+                    # parents above hold no while loop.
+                    unfollowed.append(user)
                 continue
             if (
                 _tracing_ops.is_for_loop_target(user.target)
@@ -292,16 +345,40 @@ def _range_uses(
             yield value, dim, user
             if _reduced_block(value, dim, user) is not None:
                 continue
-            out = user.meta.get("val")
-            if isinstance(out, torch.Tensor):
-                for axis in _range_axes(value, dim, user):
-                    if (
-                        0 <= axis < out.ndim
-                        and CompileEnvironment.current().known_equal(
-                            out.size(axis), length
-                        )
-                    ):
-                        pending.append((user, axis))
+            # An operation of several results (a tuple ``hl.reduce`` or scan,
+            # ``var_mean``) hands them on by ``getitem``.
+            results = (
+                [user]
+                if isinstance(user.meta.get("val"), torch.Tensor)
+                else [use for use in user.users if use.target is operator.getitem]
+            )
+            if (axis := _axis_behind_reduction(value, dim, user)) is not None:
+                pending.extend((result, axis) for result in results)
+                continue
+            followed = False
+            for result in results:
+                out = result.meta.get("val")
+                if not isinstance(out, torch.Tensor):
+                    continue
+                for axis in _range_axes(value, dim, user, out):
+                    if 0 <= axis < out.ndim and _has_length(out.size(axis), length):
+                        pending.append((result, axis))
+                        followed = True
+            if (
+                not followed
+                and unfollowed is not None
+                # A result that nothing reads, or that is no tensor, such as
+                # a size, hands no axis on.  A while loop is not entered.
+                and (
+                    user.target is _tracing_ops._while_loop
+                    or any(
+                        isinstance(result.meta.get("val"), torch.Tensor)
+                        and result.users
+                        for result in results
+                    )
+                )
+            ):
+                unfollowed.append(user)
 
 
 def _reduced_block(value: Node, dim: int, user: Node) -> int | None:
@@ -317,7 +394,54 @@ def _reduced_block(value: Node, dim: int, user: Node) -> int | None:
         and dim in lowering._get_reduction_dims(user.meta["orig_node"], tensor)
     ):
         return lowering.block_index
+    if user.target is _reduce and isinstance(tensor, torch.Tensor):
+        # An ``hl.reduce`` that stays an API op (a combine function of the
+        # user's own, an arg-reduction) has no ``ReductionLowering``.  Its
+        # dim's block is the one its lowering reduces
+        # (``reduce_ops._dim_reduction_strategy``).
+        reduced = user.args[2] if len(user.args) > 2 else user.kwargs.get("dim")
+        if reduced is None or cast("int", reduced) % tensor.ndim == dim:
+            return CompileEnvironment.current().resolve_block_id(tensor.shape[dim])
     return None
+
+
+def _has_length(size: int | torch.SymInt, length: int) -> bool:
+    """Whether a dim of ``size`` holds the range's ``length`` elements: the
+    sizes are equal, or ``size`` is the symbol of the reduction block that a
+    dim of that length resolves to (a row gathered by the range beside a
+    reduction of the same extent)."""
+    env = CompileEnvironment.current()
+    if env.known_equal(size, length):
+        return True
+    block_id = env.get_block_id(size)
+    return (
+        block_id is not None
+        and env.block_sizes[block_id].reduction
+        and env.resolve_block_id(length) == block_id
+    )
+
+
+def _axis_behind_reduction(value: Node, dim: int, user: Node) -> int | None:
+    """The axis that ``dim`` of ``value`` has in the results of ``user``, a
+    reduction over other dims; None for any other ``user``."""
+    from ..inductor_lowering import ReductionLowering
+
+    lowering = user.meta.get("lowering")
+    tensor = value.meta.get("val")
+    if not isinstance(tensor, torch.Tensor):
+        return None
+    if isinstance(lowering, ReductionLowering):
+        reduced = lowering._get_reduction_dims(user.meta["orig_node"], tensor)
+        out = user.meta.get("val")
+        kept = isinstance(out, torch.Tensor) and out.ndim == tensor.ndim
+    elif user.target is _reduce and len(user.args) > 3 and user.args[2] is not None:
+        reduced = [cast("int", user.args[2]) % tensor.ndim]
+        kept = bool(user.args[3])
+    else:
+        return None
+    if dim in reduced:
+        return None
+    return dim if kept else dim - sum(r < dim for r in reduced)
 
 
 def cute_range_reaches_rolled_reduction(
@@ -347,11 +471,26 @@ def cute_range_tile(cg: GenerateAST, source: Node, length: int) -> int | None:
     """
     env = CompileEnvironment.current()
     blocks: set[int | None] = set()
-    for value, dim, user in _range_uses(cg, source, length):
+    unfollowed: list[Node] = []
+    for value, dim, user in _range_uses(cg, source, length, unfollowed):
         if (reduced := _reduced_block(value, dim, user)) is not None:
             blocks.add(reduced)
         else:
             blocks.update(_accessed_blocks(value, dim, user))
+    if unfollowed and _folds_custom_combine(cg):
+        # A reduction of the range's axis, or an access of a tile, behind an
+        # operation that the walk does not follow would not be seen.  A
+        # kernel that folds a custom combine compiles only since that fold,
+        # so none that worked is refused here.
+        end = unfollowed[0]
+        loop = end.op == "output" or end.target is _tracing_ops._while_loop
+        raise exc.BackendUnsupported(
+            "cute",
+            "one hl.arange() through "
+            f"{'a while loop' if loop else getattr(end.target, '__name__', end.target)}, "
+            "where its axis is not followed, "
+            "in a kernel that folds a custom hl.reduce combine",
+        )
     tiles = {b for b in blocks if b is not None and not env.block_sizes[b].reduction}
     if not tiles:
         return None
@@ -362,15 +501,41 @@ def cute_range_tile(cg: GenerateAST, source: Node, length: int) -> int | None:
     return tiles.pop()
 
 
+def _folds_custom_combine(cg: GenerateAST) -> bool:
+    """Whether the config's code folds an ``hl.reduce`` under a combine
+    function of the user's own (``reduce_ops.has_custom_combine``)."""
+    from .reduce_ops import has_custom_combine
+
+    live = CompileEnvironment.current().backend.constexpr_live_graph_ids(
+        cg.device_function
+    )
+    return any(
+        node.target is _reduce
+        and has_custom_combine(node, cg.get_graph(cast("int", node.args[0])))
+        for info in cg.codegen_graphs
+        if live is None or info.graph_id in live
+        for node in info.graph.nodes
+    )
+
+
 def _accessed_blocks(value: Node, dim: int, user: Node) -> Iterator[int | None]:
     """The block of each dim that ``value``'s ``dim`` meets in a load's mask or
-    in a store's index, value or mask (None: a dim that no block sizes)."""
+    in the index, the value or the mask of a store or an atomic (None: a dim
+    that no block sizes)."""
     env = CompileEnvironment.current()
     region: Sequence[int | torch.SymInt]
+    operands: Sequence[object]
     if user.target is memory_ops.load:
         operands, region = user.args[2:3], user.meta["val"].shape
-    elif user.target is memory_ops.store and isinstance(user.args[0], Node):
-        operands = user.args[2:4]
+    elif (user.target is memory_ops.store or user.target in ATOMIC_OPS) and isinstance(
+        user.args[0], Node
+    ):
+        if user.target is memory_ops.store:
+            operands = user.args[2:4]
+        else:
+            # (target, index, *values, sem, extra_mask), as
+            # ``_prepare_mem_args`` lays an atomic's arguments out.
+            operands = (*user.args[2:-2], atomic_extra_mask(user.args))
         entries = cast("list[object]", user.args[1])
         # A tensor index sizes its dims of the stored region itself.
         if any(entry is value for entry in entries):

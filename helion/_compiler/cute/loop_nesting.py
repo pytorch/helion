@@ -110,25 +110,28 @@ def constexpr_live_graph_ids(
     """The graphs reachable from the roots without entering the untaken side
     of a branch whose test is a constant for ``config``
     (``device_function.constexpr_condition``), or ``None`` when no branch test
-    is such a constant.
+    the walk reaches is such a constant.
 
     CuTe emits only the taken side of such a branch, so the graphs left out
     need no tile strategies and must not claim thread axes.  That includes
     the rolled copies of a dead graph, which nothing references until rolling
     is applied.
+
+    A test is decided where the walk from the roots reaches its branch, as
+    the lowering decides it where it emits the branch: one inside an untaken
+    side is never evaluated, and need not be defined at this config's block
+    sizes (``37 % (block_size - 8)`` under ``if block_size > 8``).
     """
     from ...language import _tracing_ops
     from ..device_function import constexpr_taken_graph_id
     from ..device_ir import control_flow_child_graph_ids
 
-    taken_sides: dict[torch.fx.Node, int] = {}
-    for info in graphs:
-        for node in info.graph.find_nodes(op="call_function", target=_tracing_ops._if):
-            taken = constexpr_taken_graph_id(node, config)
-            if taken is not None:
-                taken_sides[node] = taken
-    if not taken_sides:
+    if not any(
+        info.graph.find_nodes(op="call_function", target=_tracing_ops._if)
+        for info in graphs
+    ):
         return None
+    decided = False
     pending = list(device_ir.root_ids)
     live: set[int] = set()
     while pending:
@@ -137,11 +140,17 @@ def constexpr_live_graph_ids(
             continue
         live.add(graph_id)
         for node in graphs[graph_id].graph.nodes:
-            if node in taken_sides:
-                pending.append(taken_sides[node])
-            else:
+            taken = (
+                constexpr_taken_graph_id(node, config)
+                if node.op == "call_function" and node.target is _tracing_ops._if
+                else None
+            )
+            if taken is None:
                 pending.extend(control_flow_child_graph_ids(node))
-    return frozenset(live)
+            else:
+                decided = True
+                pending.append(taken)
+    return frozenset(live) if decided else None
 
 
 def _k_loop_callers(

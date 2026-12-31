@@ -6602,6 +6602,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         timeout: float | None = None,
         l2_flush_mode: str | None = None,
         candidate: bool = False,
+        central_mean: bool = False,
     ) -> float | None:
         """Time ``fn`` in the benchmark worker; ``None`` when the worker
         cannot take it (the caller falls back in-process, or a re-timing has
@@ -6664,6 +6665,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             phase_cache_key=phase_cache_key,
             replay_batch_us=replay_batch_us,
             replay_batch_only=replay_batch_us is not None and not candidate,
+            central_mean=central_mean,
         )
         if timeout is None:
             timeout = float(self.settings.autotune_benchmark_timeout)
@@ -7127,6 +7129,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         timeout: float | None = None,
         l2_flush_mode: str | None = None,
         fixed_repetitions: int | None = None,
+        central_mean: bool = False,
     ) -> list[IsolatedBenchmarkTiming] | None:
         if not self._subprocess_benchmark_enabled():
             return None
@@ -7148,6 +7151,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 continue
             if fresh_process and self._benchmark_worker is not None:
                 self._shutdown_isolated_worker(index - 1 if index else None, timings)
+            # (named only where asked: a window read by its median calls the
+            # job as it always did)
+            asked: dict[str, Any] = {}
+            if central_mean:
+                asked["central_mean"] = True
             try:
                 try:
                     timing = run_job(
@@ -7157,6 +7165,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         args_slot=args_slot,
                         timeout=timeout,
                         l2_flush_mode=l2_flush_mode,
+                        **asked,
                     )
                 except BenchmarkWorkerUnkillable as error:
                     # the worker that could not be reaped ran this candidate;

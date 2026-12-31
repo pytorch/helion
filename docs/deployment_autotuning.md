@@ -227,7 +227,12 @@ thermal warmup, one screen when the shortlist is long, and four rounds of
 across rounds picks the returned config.  (The CuTe backend times each
 window in the benchmark worker per call flushed from the CUDA activity
 trace instead: the warmup and at most 1000 timed calls, traced in one
-session; see `HELION_AUTOTUNE_TARGET_REGIME`.)  This adds roughly 60-150 s
+session.  A CuTe search that kept CUDA events for its candidates, because
+its kernel is long against a step of the event clock (64 us or more in the
+benchmark worker), ranks its finalists per flushed call between CUDA events
+as well, each window read by the central mean of its event times, unless
+the environment names an L2 regime; see `HELION_AUTOTUNE_TARGET_REGIME`.)
+This adds roughly 60-150 s
 to every full-effort autotune on every backend (the search's own 50-200 ms
 windows mis-rank finalists by 3-6% on power-limited GPUs such as B200, and
 a window needs about 500 ms of warmup after the idle gap between windows

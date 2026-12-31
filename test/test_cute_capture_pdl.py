@@ -583,6 +583,22 @@ def test_native_mode_patch_leaves_a_node_of_another_kernel(kept):
     assert tuple(value.raw for value in values) == original
 
 
+def test_native_mode_patch_of_an_8_byte_mode_needs_every_declared_parameter():
+    """The mode of a deferred wait is the Int64 that a launch passes a Python
+    integer as, the size of a pointer: it is patched in a kernel that kept
+    every declared parameter, and not in one that lost one."""
+    declared = (8, 8, 8)
+    driver, values, updated = _node_driver(declared)
+    original = tuple(value.raw for value in values)
+    assert driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, declared)
+    assert updated == [(*original[:-1], b"\1" + b"\0" * 7)]
+    driver, values, updated = _node_driver((8, 8))
+    original = tuple(value.raw for value in values)
+    assert not driver.set_wait_mode(7, WaitMode.BEFORE_WRITES, declared)
+    assert updated == []
+    assert tuple(value.raw for value in values) == original
+
+
 def test_native_mode_patch_needs_the_end_of_the_parameters():
     """A query that fails for another reason does not tell where the list ends."""
     for end in (999, 700):  # CUDA_ERROR_UNKNOWN, CUDA_ERROR_ILLEGAL_ADDRESS

@@ -1110,9 +1110,8 @@ class PortBench:
         if config == self.searched[name]:
             return self.decorators[name]
         moved = dict(config)
-        if self.backend == "cute" and moved.get(LOAD_KEY) != self.searched[name].get(
-            LOAD_KEY
-        ):
+        cute = common.helion_backend(self.backend) == "cute"
+        if cute and moved.get(LOAD_KEY) != self.searched[name].get(LOAD_KEY):
             # (imported here: the CuTe backend's module, for its ports only)
             from helion._compiler.cute.autotune.search_surface import (
                 reopen_load_hint_forms,
@@ -1412,6 +1411,10 @@ def polished(
     The polish starts from the searches' picks: a record that an earlier
     polish moved is taken back to them first (``searched_record``), and its
     entry names what that polish had accepted (``replaces``).
+    Behind ``autotune.py``'s launch forms (``launch_policy.py``) the picks
+    are the record's ``kernels`` as that pass left them: the kernels in the
+    chosen forms where a variant replaced the searches' picks, which stay
+    under ``tuned_kernels``.
 
     The returned record is that one with a ``polish`` entry (the log of
     ``polish``, with the GPU, the calls of a sample, what other processes
@@ -1554,7 +1557,13 @@ def main() -> None:
     )
     parser.add_argument("repro_id")
     parser.add_argument("--shape", default=None)
-    parser.add_argument("--backend", default="cute", choices=("cute",))
+    parser.add_argument(
+        "--backend",
+        default="cute",
+        choices=[b for b in common.PORT_BACKENDS if common.helion_backend(b) == "cute"],
+        help="the CuTe backend, or with the suffix _fast_math a port's fast-math "
+        "mode on it (the record of that mode)",
+    )
     parser.add_argument(
         "--configs-dir",
         type=Path,

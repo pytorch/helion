@@ -811,6 +811,57 @@ def test_timers_hand_the_searchs_batch_to_their_graph_replays(monkeypatch) -> No
 
 
 @pytest.mark.cpu_only
+def test_an_interleaved_pass_names_a_required_capture_only_where_asked(
+    monkeypatch,
+) -> None:
+    """``interleaved_bench`` hands ``require_cudagraph`` to the capture of
+    every function (``_maybe_cudagraph_replay``'s ``required``) and names
+    nothing of it where the caller did not ask, so a capture is called as it
+    was by every other pass."""
+    runtime = pytest.importorskip("triton.runtime")
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            assert enable_timing
+
+        def record(self) -> None:
+            pass
+
+        def elapsed_time(self, other: Event) -> float:
+            return 2.0
+
+    interface = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    driver = SimpleNamespace(
+        get_device_interface=lambda: interface,
+        get_empty_cache_for_benchmark=lambda: "buffer",
+        clear_cache=lambda buffer: None,
+    )
+    monkeypatch.setattr(runtime.driver, "_active", driver)
+    asked: list[dict[str, object]] = []
+
+    def capture(fn: Callable[[], object], **kwargs: object) -> Callable[[], object]:
+        asked.append(kwargs)
+        return fn
+
+    monkeypatch.setattr(benchmarking, "_maybe_cudagraph_replay", capture)
+    fns = [lambda: None, lambda: None]
+    # (every capture is told the pass's process group, whose ranks agree on
+    # it; none here)
+    assert benchmarking.interleaved_bench(fns, repeat=3) == [2.0, 2.0]
+    assert asked == [{"default_enabled": False, "process_group_name": None}] * 2
+    asked.clear()
+    benchmarking.interleaved_bench(fns, repeat=3, default_cudagraph=True)
+    assert asked == [{"default_enabled": True, "process_group_name": None}] * 2
+    asked.clear()
+    benchmarking.interleaved_bench(fns, repeat=3, require_cudagraph=True)
+    assert (
+        asked
+        == [{"default_enabled": False, "process_group_name": None, "required": True}]
+        * 2
+    )
+
+
+@pytest.mark.cpu_only
 def test_an_interleaved_pass_keeps_its_budget_in_batches_of_flushed_calls(
     monkeypatch,
 ) -> None:

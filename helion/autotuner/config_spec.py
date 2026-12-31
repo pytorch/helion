@@ -1445,6 +1445,17 @@ class ConfigSpec:
         # fold the user's ``other``, which need not be the combine's
         # identity, so such a row never runs unpadded.
         self.cute_user_reduce_block_ids: set[int] = set()
+        # Those among them whose ``hl.reduce`` has a combine function of the
+        # user's own: its threads join through warp shuffles, so it runs
+        # persistent only with one element per thread of one warp.
+        self.cute_custom_reduce_block_ids: set[int] = set()
+        # The tile blocks whose loops fold their tiles' ``hl.reduce`` into
+        # carried values with the reduction's own combine function, which
+        # CuTe lowers as one reduction over the loop
+        # (``carried_fold.prove``), and those among them whose threads may
+        # join behind the loop.
+        self.cute_carried_fold_block_ids: frozenset[int] = frozenset()
+        self.cute_carried_fold_joining_block_ids: frozenset[int] = frozenset()
         # The reduction blocks a scan may run along (``_block_is_scanned``):
         # their parallel scans walk the cyclic lanes, so such a row never
         # holds several packets per thread.
@@ -1771,6 +1782,14 @@ class ConfigSpec:
         # masked off, all of them (``idle_blocks.has_idle_blocks``), so
         # ``cute_end_idle_blocks`` is tunable.
         self.cute_idle_block_sites = False
+        # Set by DeviceIR analysis: an fp64 sum in a kernel that reads a
+        # bf16 or fp16 tensor (``fixed_point_sums.has_fixed_point_sum_sites``),
+        # so ``cute_fixed_point_sums`` is tunable.
+        self.cute_fixed_point_sum_sites = False
+        # Set by DeviceIR analysis: two fp64 divisions
+        # (``lane_quotients.has_lane_quotient_sites``), so
+        # ``cute_lane_quotients`` is tunable.
+        self.cute_lane_quotient_sites = False
         # Set by DeviceIR analysis: a load through a computed or gathered
         # coordinate or with an ``extra_mask``
         # (``guarded_lanes.has_guarded_lane_sites``), so
@@ -5829,6 +5848,10 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         # ``_normalize``). ``None`` where no surface pinned this block.
         self.structural_pin: int | None = None
         self.structural_pin_reason: str = ""
+        # Whether normalizing another value onto the pin warns: not where the
+        # compiler's own seeds, written for the unpinned block, are among
+        # the configs that name one (``pin_structurally``).
+        self.structural_pin_warns: bool = True
         self._structural_pin_warned: set[int] = set()
         # The search floors before and after ``ConfigSpec.raise_grid_block_minimums``
         # raised this block's, ``None`` where it did not
@@ -5874,7 +5897,8 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             # surface offers, so the value is normalized onto its envelope.
             if result not in self._structural_pin_warned:
                 self._structural_pin_warned.add(result)
-                log.warning(
+                log.log(
+                    logging.WARNING if self.structural_pin_warns else logging.DEBUG,
                     "%s=%d in the provided config is normalized onto %d: "
                     "%s pins this block size",
                     name,
@@ -5898,18 +5922,22 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         ):
             self.autotuner_min = self.occupancy_floor[0]
 
-    def pin_structurally(self, value: int, *, reason: str) -> None:
+    def pin_structurally(self, value: int, *, reason: str, warn: bool = True) -> None:
         """Pin this block size to the one value a fused lowering admits.
 
         The autotuner's range collapses to ``value`` and ``_normalize`` maps
         any other provided value onto it (with a logged warning naming the
         key and ``reason``), so a config pinned by a decorator or loaded from
         a cache written for another backend still reaches the fused family.
+        With ``warn`` false the message is logged for debugging only: for a
+        pin that the compiler's seeds of the kernel are not written for,
+        whose every seed would warn.
         """
         self.autotuner_min = value
         self.max_size = value
         self.structural_pin = value
         self.structural_pin_reason = reason
+        self.structural_pin_warns = warn
 
     @property
     def shrink_minimum(self) -> int | None:
@@ -6291,6 +6319,8 @@ _CUTE_REDUCTION_RELOAD_CHOICES: tuple[str, ...] = (
     "register",
     "gmem",
     "register_prefetch",
+    "smem",
+    "smem_prefetch",
 )
 # Manual unroll of the row lane loop of a sunk vector nest (``cute_vloop_sink``).
 _CUTE_LANE_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4, 8, 16)
@@ -6410,12 +6440,26 @@ class CuteReductionReloadSpec(_BlockIdItem):
     prefetches one proven read-only consumer packet across a one-trip
     reduction.
 
+    ``"smem"`` stages the slice of the row that a CTA sweeps in shared
+    memory (``stage_sweep_packets``): ``cp.async`` copies the first sweep's
+    packets there from global memory, all of a thread's copies in flight
+    before its first use, and every sweep reads the stage, so the row is
+    read from global memory once and no register holds it across the
+    sweeps.  ``"smem_prefetch"`` also loads the later sweeps' other
+    read-only packets (a normalization's weight) into registers while the
+    copies are in flight.  Both recompute what ``"gmem"`` recomputes, and a
+    sweep group the pass cannot stage (packets that are no whole 16-byte
+    units, a slice past what the block's shared memory holds beside the
+    most the body's other allocations may take, a tensor the kernel may
+    write) runs as under ``"gmem"``.
+
     The resident reduction schedules (``cute_reduction_schedule``
     ``"resident"`` and ``"pipelined"``) sweep a row's features once more than
     they have sums that depend on each other, and hold the floating-point
     values that a later sweep reads in register fragments whatever the mode,
-    but for ``"gmem"`` (a mask or an integer is computed again in every mode,
-    its load included):
+    but for ``"gmem"`` and the staged modes, which these schedules run as
+    ``"gmem"`` (they have no sweeps to stage; a mask or an integer is computed
+    again in every mode, its load included):
     each sweep then computes the values of the earlier ones that it reads
     again, on the row's loads, which come from the stage under
     ``"pipelined"``, as far as the shared memory holds the row, and from global

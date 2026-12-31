@@ -7229,6 +7229,11 @@ class HelperFunctionGraphInfo(NodeArgsGraphInfo):
 
     _param_names: list[str] = dataclasses.field(default_factory=list)
     original_function_name: str | None = dataclasses.field(default=None)
+    # A reduction's combine function that its eager mode and its compiled
+    # mode call with their operands in different layouts
+    # (``helper_function.reduction_layouts_differ``): this graph is the
+    # compiled layout's.
+    layouts_differ: bool = dataclasses.field(default=False)
 
     @property
     def name(self) -> str:
@@ -7243,6 +7248,7 @@ class HelperFunctionGraphInfo(NodeArgsGraphInfo):
             **super().kwargs(),
             "_param_names": [*self._param_names],
             "original_function_name": self.original_function_name,
+            "layouts_differ": self.layouts_differ,
         }
 
     def find_input_nodes(self) -> list[torch.fx.Node]:

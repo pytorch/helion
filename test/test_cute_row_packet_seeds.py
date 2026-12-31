@@ -58,10 +58,14 @@ from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     slice_packet_entries,
 )
+from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import (
+    CuteRowStreamRetentionHeuristic,
+)
 from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import without_packed_register_row_twins
 from helion._testing.cute_codegen import without_wide_row_reload_seed
 from helion._testing.cute_dropout_rows import dropout_residual_norm
 from helion._testing.cute_row_seed_kernels import batch_norm_training_flat_runs
@@ -929,6 +933,38 @@ def _rotate(tokens: int, heads: int, dim: int) -> BoundKernel:
     )
 
 
+def _retention_twins(twins: list[Config]) -> list[Config]:
+    """The carriers of the stream-retention twins ``twins``
+    (``cute_row_stream_retention``), a pair per carrier: each twin without
+    the policies and the packet form it adds, after checking that the first
+    of a pair retains the first of the two streams and streams the second,
+    and the second the other way round."""
+    carriers = []
+    for index, twin in enumerate(twins):
+        policies = [
+            policy for policy in twin.config["load_eviction_policies"] if policy
+        ]
+        # The streams' slots alternate.
+        first, second = (
+            ("l1_l2_last", "nc_l2_first")
+            if index % 2 == 0
+            else ("nc_l2_first", "l1_l2_last")
+        )
+        assert set(policies[::2]) == {first}
+        assert set(policies[1::2]) == {second}
+        assert twin.config["cute_wide_packet_hints"] is True
+        carriers.append(
+            Config.from_dict(
+                {
+                    key: value
+                    for key, value in twin.config.items()
+                    if key not in ("load_eviction_policies", "cute_wide_packet_hints")
+                }
+            )
+        )
+    return carriers
+
+
 @functools.cache
 def _render(bound: BoundKernel, seed: Config) -> str:
     """The code of ``seed`` as the search compiles it: normalized, which must
@@ -1032,19 +1068,32 @@ def test_non_power_of_two_row_below_the_occupancy_floor_gets_seeds() -> None:
             "strided"
         )
         assert config["cute_reduction_reloads"] == ["register_prefetch"]
-    # The unrolled masked row's seed follows: a warp per row holding one
-    # 16-byte packet per thread, four rows per CTA.
-    (unrolled,) = spec.compiler_seed_configs[len(seeds) :]
-    assert spec.compiler_seed_configs == [*seeds, unrolled]
+    # The kernel's seeds are these two and, behind them, their twins that
+    # retain one of the two input streams in L2 (``_retention_twins``).  The
+    # unrolled masked row's seed follows: a warp per row holding one 16-byte
+    # packet per thread, four rows per CTA.
+    assert spec.compiler_seed_configs[:2] == seeds
+    *twins, unrolled = spec.compiler_seed_configs[len(seeds) :]
+    assert _retention_twins(twins) == [
+        seeds[0],
+        seeds[0],
+        seeds[1],
+        seeds[1],
+    ]
     assert unrolled.config["num_threads"] == [4, 32]
     assert spec.autotuner_heuristics == [
         CuteSubwarpRowHeuristic.name,
+        CuteRowStreamRetentionHeuristic.name,
         "cute_unrolled_masked_rows",
     ]
     # The search takes the seeds as they are.
     pairs = spec.create_config_generation().seed_flat_config_pairs()
     assert [normalized.config["num_threads"] for _, normalized in pairs] == [
         [8, 8],
+        [8, 4],
+        [8, 8],
+        [8, 8],
+        [8, 4],
         [8, 4],
         [4, 32],
     ]
@@ -1206,6 +1255,7 @@ def test_evict_first_rows_decline_misaligned_or_overlapping_inputs() -> None:
 
 
 @pytest.mark.parametrize("width, threads", [(3072, 128), (8192, 256)])
+@without_packed_register_row_twins()
 def test_wide_row_reload_keeps_two_passes(width: int, threads: int) -> None:
     fn = import_example("rms_norm").rms_norm_fwd.fn
     bound = _bound(fn, (256, width), (width,))
@@ -1234,6 +1284,7 @@ def test_wide_row_reload_keeps_two_passes(width: int, threads: int) -> None:
         assert "_cute_store_u16x8_streaming(out.iterator" in code
 
 
+@without_packed_register_row_twins()
 def test_wide_row_reload_preserves_the_seed_prefix() -> None:
     fn = import_example("rms_norm").rms_norm_fwd.fn
     args = (
@@ -1355,6 +1406,21 @@ def test_sm107_streamed_row_default_keeps_the_reference_scalar(
     assert "_cute_load_l2_evict_last" in bound.to_code(default)
 
 
+@pytest.mark.parametrize("width", [4096, 8192])
+def test_sm107_streamed_row_default_stays_ahead_of_the_twins(width: int) -> None:
+    """The launch-bound twins of a row's seeds stand behind every other
+    seed, the promoted default among them: the seeds without the twins are
+    a prefix of the seeds with them."""
+    rows = 49152 * 4096 // width
+    with without_packed_register_row_twins():
+        plain = _streamed_row("rms", rows, width=width).config_spec
+    spec = _streamed_row("rms", rows, width=width).config_spec
+    old, seeds = plain.compiler_seed_configs, spec.compiler_seed_configs
+    assert plain.compiler_default_config in old
+    assert spec.compiler_default_config == plain.compiler_default_config
+    assert len(seeds) > len(old) and seeds[: len(old)] == old
+
+
 @pytest.mark.parametrize("op", ["rms", "softmax"])
 @pytest.mark.parametrize("case", ["unaligned", "sm103", "small"])
 def test_sm107_streamed_row_default_requires_aligned_large_rows(
@@ -1456,11 +1522,23 @@ def test_warp_rows_above_the_occupancy_floor_are_seeded() -> None:
     assert _values(seeds, "block_sizes") == [[2], [4]]
     assert _values(seeds, "num_threads") == [[2, 32], [4, 32]]
     # The packet row follows them
-    # (``test_packet_rows_follow_the_16_byte_warp_rows``).
+    # (``test_packet_rows_follow_the_16_byte_warp_rows``), and behind it
+    # the twins of the first two row seeds, the warp rows, that retain one
+    # of the two input streams.
     assert spec.compiler_seed_configs[:2] == seeds
+    assert spec.compiler_seed_configs[2:3] == _seeds(
+        CuteFlooredPacketRowHeuristic, bound
+    )
+    assert _retention_twins(spec.compiler_seed_configs[3:]) == [
+        seeds[0],
+        seeds[0],
+        seeds[1],
+        seeds[1],
+    ]
     assert spec.autotuner_heuristics == [
         CuteFlooredWarpRowHeuristic.name,
         CuteFlooredPacketRowHeuristic.name,
+        CuteRowStreamRetentionHeuristic.name,
     ]
 
 
@@ -1533,8 +1611,14 @@ def test_packet_rows_take_a_floor_above_the_warp_rows() -> None:
         "cute_lane_layouts": ["strided", "blocked"],
         "cute_reduction_reloads": ["register_prefetch"],
     }
-    assert spec.compiler_seed_configs == [seed]
-    assert spec.autotuner_heuristics == [CuteFlooredPacketRowHeuristic.name]
+    # Behind it, its twins that retain one of the two input streams: the
+    # packet row is the kernel's row plan.
+    assert spec.compiler_seed_configs[:1] == [seed]
+    assert _retention_twins(spec.compiler_seed_configs[1:]) == [seed, seed]
+    assert spec.autotuner_heuristics == [
+        CuteFlooredPacketRowHeuristic.name,
+        CuteRowStreamRetentionHeuristic.name,
+    ]
     # The search times it right after the promoted default.
     assert spec.autotuner_lead_seeds == [seed]
     code = _render(bound, seed)
@@ -1582,7 +1666,15 @@ def test_packet_rows_follow_the_16_byte_warp_rows() -> None:
     assert seed.config["block_sizes"] == [4]
     assert seed.config["num_threads"] == [4, 16]
     assert _row_entry(bound, seed, "cute_vector_widths") == 16
-    assert spec.compiler_seed_configs == [*warp_rows, seed]
+    # (behind the three, the retention twins of the first two row seeds:
+    # ``test_warp_rows_above_the_occupancy_floor_are_seeded``)
+    assert spec.compiler_seed_configs[:3] == [*warp_rows, seed]
+    assert _retention_twins(spec.compiler_seed_configs[3:]) == [
+        warp_rows[0],
+        warp_rows[0],
+        warp_rows[1],
+        warp_rows[1],
+    ]
     assert spec.autotuner_lead_seeds == [seed]
 
 
@@ -1596,8 +1688,18 @@ def test_packet_row_that_is_a_warp_row_is_not_seeded_twice() -> None:
     warp_rows = _seeds(CuteFlooredWarpRowHeuristic, bound)
     assert _values(warp_rows, "num_threads") == [[2, 32], [4, 32]]
     assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
-    assert spec.compiler_seed_configs == warp_rows
-    assert spec.autotuner_heuristics == [CuteFlooredWarpRowHeuristic.name]
+    # (the warp rows and their retention twins)
+    assert spec.compiler_seed_configs[:2] == warp_rows
+    assert _retention_twins(spec.compiler_seed_configs[2:]) == [
+        warp_rows[0],
+        warp_rows[0],
+        warp_rows[1],
+        warp_rows[1],
+    ]
+    assert spec.autotuner_heuristics == [
+        CuteFlooredWarpRowHeuristic.name,
+        CuteRowStreamRetentionHeuristic.name,
+    ]
     assert spec.autotuner_lead_seeds == []
     # Beside a swept quarter row the packet row would spell the row's 32
     # threads for the slice, which the first warp row's twin with packets on

@@ -17,6 +17,7 @@ from helion._compiler.cute.autotune.heuristics.cute_full_chunk_row import (
 from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
     CuteRolledClusterPacketHeuristic,
 )
+from helion._testing.cute_codegen import without_packed_register_row_twins
 from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
@@ -99,6 +100,9 @@ def cpu_only() -> Iterator[None]:
         patch.object(
             CuteRolledClusterPacketHeuristic, "get_seed_configs", return_value=[]
         ),
+        # (the launch-bound twins of this family's register rows follow
+        # every family: test_cute_packed_register_row_seeds.py)
+        without_packed_register_row_twins(),
     ):
         yield
     assert torch.cuda.is_initialized() == initialized

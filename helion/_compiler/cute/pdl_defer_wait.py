@@ -1,0 +1,364 @@
+"""``cute_pdl_defer_wait``: a ``cute_pdl`` kernel that can run ahead of its
+dependency wait.
+
+A kernel launched as a programmatic dependent (``cute_pdl``) waits at entry
+for the kernel before it, so two kernels of a sequence never run at the same
+time, also where the second reads nothing the first writes. A split
+BatchNorm forward launches statistics, combine, statistics, combine and
+then the normalization: the second statistics kernel reads only its own
+activation, and it waits for a combine kernel that an fp64 unit keeps busy
+for microseconds on a few warps per SM.
+
+With the knob the kernel takes one more argument, its wait mode, and waits
+in one of two places:
+
+- mode 0, the value every launch passes: at entry, the ``cute_pdl`` wait;
+- any other mode: ahead of the first top-level statement that names a tensor
+  the kernel may write, or that may end a block which would store nothing
+  (``cute_end_idle_blocks``). What precedes it reads the kernel's other
+  tensors and computes, while the kernel before this one still runs.
+
+The second place is safe exactly when no kernel that may still be running
+writes a storage this kernel reads ahead of its wait. Only a launch that is
+captured into a CUDA graph can know that: the launcher inspects the node the
+launch added, and when its one dependency is a kernel it has recorded (one
+with this contract or a paired attention kernel, which enter the same guard:
+either way a launch whose writes it knows) and neither that kernel nor one
+still pending behind it writes a storage this kernel's read-only tensors
+lie in, it sets the node's mode argument
+(``helion.runtime.cute.capture_pdl``, the proof of the paired attention
+kernels' ``cute_pdl_capture_overlap``; ``capture_pdl_launch`` builds this
+kernel's effects from the contract below). Everything else keeps mode 0:
+eager launches, a kernel ahead that the guard has no record of, several or
+unknown predecessors, a tensor layout the launcher does not pass as one
+pointer.
+
+Either way every write of the kernel follows the completion of every kernel
+launched before it, and the kernel completes after them, so results are
+those of the wait at entry and a kernel behind this one may rely on its own
+wait as before. A block that ends at once waits first for that reason: a
+launch whose blocks have all ended is complete.
+
+The body is the ``cute_pdl`` kernel's: ``reserve`` only adds the argument
+(before the launch call is rendered), and ``finalize`` rewrites the entry
+wait and places the second one on the finished kernel definition, after
+every pass has run on the plain form; ``contract_statements`` then renders
+the contract against the launch arguments as they finally are. The kernel
+keeps its release where
+``cute_pdl_release`` put it; in the deferred mode it precedes the wait, and
+the launcher's record of a deferred launch therefore holds the writes of
+every kernel it overlapped as well. ``launch`` is the exception: a kernel
+with the wait mode takes ``entry`` for it
+(``passes.pdl._pdl_release_placement``), since in mode 0 its release must
+follow its wait for the guard's proof.
+
+The contract is the kernel attribute ``DEFER_WAIT_ATTRIBUTE``
+(``pdl_release``): the name of the mode parameter, its position among the
+launch arguments, and the positions of the tensor arguments with whether the
+kernel may write each.
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+from typing import TYPE_CHECKING
+
+import torch
+
+from ...language import memory_ops
+from ..ast_extension import statement_from_string
+from ..device_function import ConstExprArg
+from ..device_function import SymbolArgument
+from ..device_function import TensorArg
+from ..device_function import _is_literal_constexpr
+from ..device_ir import HelperFunctionGraphInfo
+from ..device_ir import reachable_graphs
+from ..source_location import SyntheticLocation
+from .idle_blocks import END_BLOCK
+from .passes.pdl import _late_pdl_wait_names
+from .passes.pdl import pdl_applies
+from .pdl_release import CUTE_PDL_DEFER_WAIT_KEY
+from .pdl_release import DEFER_WAIT_ATTRIBUTE
+from .register_loads import _host_memory_effects
+from .register_loads import has_opaque_inline_asm
+from .state import cute_codegen_state
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from ..device_function import DeviceFunction
+    from ..device_ir import GraphInfo
+    from ..generate_ast import GenerateAST
+
+_WAIT = "cute.arch.griddepcontrol_wait()"
+_RELEASE = "cute.arch.griddepcontrol_launch_dependents()"
+
+
+@dataclasses.dataclass(frozen=True)
+class DeferredWait:
+    """A kernel that ``reserve`` gave a wait-mode argument: the argument's
+    name and the kernel-argument names of the tensors it may write.
+    ``granted`` once ``finalize`` placed the two waits: the kernel then gets
+    its contract (``contract_statements``)."""
+
+    mode: str
+    written: frozenset[str]
+    granted: bool = False
+
+
+def written_tensor_arguments(
+    fn: DeviceFunction, graphs: Sequence[GraphInfo]
+) -> frozenset[str] | None:
+    """The kernel-argument names of every tensor a store or an atomic of the
+    kernel may reach: the arguments whose fake tensors share a storage with
+    a written one (a host view, an alias). None when an access to global
+    memory cannot be named by a tensor argument (a store or a load through
+    a stack tensor's pointers: the launcher sees the pointer table, never
+    the buffers it points to) or inline assembly outside the scalar envelope
+    could hide one.
+
+    The graphs read are those the roots reach through control flow and
+    every helper graph the kernel holds: a combine function's statements
+    are inlined where its ``hl.reduce`` is lowered
+    (``reduce_ops._inline_combine``), and no control-flow edge leads to
+    them."""
+
+    reachable = [
+        *reachable_graphs(list(graphs)),
+        *(info for info in graphs if isinstance(info, HelperFunctionGraphInfo)),
+    ]
+    if has_opaque_inline_asm(reachable):
+        return None
+    storages = set()
+    for effect, target in _host_memory_effects(reachable, loads=True):
+        if effect.target is memory_ops.load:
+            # A load ahead of the deferred wait reads what the launcher took
+            # for the launch's reads, the storages of its tensor arguments.
+            # A stack tensor's first argument is its pointer tuple.
+            if not isinstance(effect.args[0], torch.fx.Node):
+                return None
+            continue
+        if target is None:
+            return None
+        storages.add(target.untyped_storage())
+    return frozenset(
+        argument.name
+        for argument in fn._tensor_args.values()
+        if argument.fake_value.untyped_storage() in storages
+    )
+
+
+def _plain_arguments(codegen: GenerateAST) -> bool:
+    """Whether the kernel's arguments are its tensors and plain scalars: no
+    host wrapper plan or wrapper-only parameter, no extra or prologue
+    parameter, no random number stream or scratch argument, no tensor
+    descriptor, no output that a generated epilogue writes (the partial
+    sums of ``cute_host_paired_sum="epilogue"``, whose stores no graph
+    holds), no tensor argument that a lowering added on its own (the
+    semaphore of a persistent kernel's grid barrier, which
+    ``program_id`` appends and ``grid_barrier`` adds into with no graph
+    node: ``written_tensor_arguments`` speaks of the tensors the graphs
+    name, ``DeviceFunction.tensor_arg``'s, and of no other), and not the
+    tcgen05 entry-wait path.
+
+    ``reserve`` asks ahead of the launch call and ``finalize`` asks again on
+    the finished kernel: the device-body passes run between the two, and a
+    lowering of theirs can give the kernel a wrapper plan and parameters of
+    its own (the gathered pipeline's TMA descriptors, which
+    ``passes.pipeline`` appends to the signature, behind the mode)."""
+
+    fn = codegen.device_function
+    traced = {id(argument) for argument in fn._tensor_args.values()}
+    return not (
+        fn.cute_state.tcgen05.pdl_entry_wait
+        or any(
+            isinstance(argument, TensorArg) and id(argument) not in traced
+            for argument in fn.arguments
+        )
+        or cute_codegen_state(codegen).wrapper_plans
+        or fn.wrapper_only_params
+        or codegen._extra_params
+        or fn.sourceless_prologue_params
+        or fn.has_rng_ops()
+        or fn._scratch_args
+        or fn._tensor_descriptor_args
+        or cute_codegen_state(codegen).partial_sums
+    )
+
+
+def reserve(codegen: GenerateAST) -> None:
+    """Ahead of the launch call: give a kernel the knob can shape its
+    wait-mode argument, which the launch passes as 0.
+
+    The knob shapes a kernel on the generic ``cute_pdl`` path whose
+    arguments are its tensors and plain scalars (``_plain_arguments``), so
+    that the mode is its last device parameter and every access to global
+    memory goes through a named tensor argument, with no host zero fill that
+    launches as a fill kernel (whose wait ``passes.pdl`` places itself) and
+    accesses that can all be named (``written_tensor_arguments``).
+    ``finalize`` holds the finished kernel to the same."""
+
+    fn = codegen.device_function
+    if fn.config.config.get(CUTE_PDL_DEFER_WAIT_KEY) is not True:
+        return
+    if not pdl_applies(fn) or not _plain_arguments(codegen) or _late_pdl_wait_names(fn):
+        return
+    written = written_tensor_arguments(fn, codegen.codegen_graphs)
+    if written is None:
+        return
+    mode = fn.new_var("pdl_wait_mode")
+    fn.arguments.append(SymbolArgument(mode, "0"))
+    # Only ``finalize`` names it in the body.
+    fn.placeholder_args.add(mode)
+    fn.cute_state.lanes.pdl_deferred_wait = DeferredWait(mode, written)
+
+
+def _mentions(statement: ast.AST, names: frozenset[str]) -> bool:
+    return any(
+        isinstance(node, ast.Name) and node.id in names for node in ast.walk(statement)
+    )
+
+
+def _may_end_the_block(statement: ast.AST) -> bool:
+    """Whether ``statement`` holds the test of ``idle_blocks`` that ends a
+    block which would store nothing."""
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == END_BLOCK
+        for node in ast.walk(statement)
+    )
+
+
+def _launch_positions(fn: DeviceFunction) -> dict[str, int]:
+    """Kernel-argument name -> its position among the arguments of the
+    launch call (``DeviceFunction.codegen_function_call``: the sorted
+    arguments without the constexprs inlined at module level)."""
+
+    return {
+        argument.name: index
+        for index, argument in enumerate(
+            argument
+            for argument in fn.sorted_args()
+            if not (
+                isinstance(argument, ConstExprArg) and _is_literal_constexpr(argument)
+            )
+        )
+    }
+
+
+def finalize(fn: DeviceFunction, definition: ast.FunctionDef) -> None:
+    """On the finished kernel definition: make the entry wait the mode-0
+    wait and place the deferred one ahead of the first top-level statement
+    behind it that names a written tensor or may end the block (after the
+    last statement when none does). The kernel is then ``granted`` its contract, which
+    ``contract_statements`` renders once the launch arguments are final.
+
+    Nothing changes, and the kernel has no contract, unless the definition
+    holds exactly one wait and it is a top-level statement (the form
+    ``passes.pdl.prepare_device_body`` gives a kernel on the generic path),
+    no release of the dependents ahead of that wait,
+    the kernel's arguments are still plain (``_plain_arguments``: a
+    device-body pass behind ``reserve`` may have added a wrapper plan or
+    parameters) and only Constexpr parameters, which the wrapper bakes,
+    follow the mode in the definition: the launcher patches the mode as
+    the last device parameter of the launch it was given
+    (``capture_pdl_launch._prepare_deferred_wait_launch``). The mode
+    argument is then unused and the kernel waits at entry."""
+
+    deferred = fn.cute_state.lanes.pdl_deferred_wait
+    if deferred is None or not _plain_arguments(fn.codegen):
+        return
+    body = definition.body
+    waits = [
+        index for index, statement in enumerate(body) if ast.unparse(statement) == _WAIT
+    ]
+    nested = sum(
+        isinstance(node, ast.Call) and ast.unparse(node) == _WAIT
+        for node in ast.walk(definition)
+    )
+    if len(waits) != 1 or nested != 1:
+        return
+    if any(
+        isinstance(node, ast.Call) and ast.unparse(node) == _RELEASE
+        for statement in body[: waits[0]]
+        for node in ast.walk(statement)
+    ):
+        # A release ahead of the entry wait (``cute_pdl_release: launch``,
+        # which ``passes.pdl._pdl_release_placement`` gives no kernel that
+        # ``reserve`` shaped): the capture guard takes a kernel with the
+        # contract for an anchor because its CTAs release after waiting.
+        return
+    renames = fn.variable_renames()
+    mode = renames.get(deferred.mode, deferred.mode)
+    positions = _launch_positions(fn)
+    tensors = [
+        argument
+        for argument in fn.sorted_args()
+        if isinstance(argument, TensorArg) and argument.name in positions
+    ]
+    # (the definition's names are the renamed ones)
+    names = [argument.arg for argument in definition.args.args]
+    parameters = set(names)
+    if (
+        deferred.mode not in positions
+        or mode not in parameters
+        or any(
+            renames.get(argument.name, argument.name) not in parameters
+            for argument in tensors
+        )
+        or any(
+            argument.annotation is None
+            or ast.unparse(argument.annotation) != "cutlass.Constexpr"
+            for argument in definition.args.args[names.index(mode) + 1 :]
+        )
+    ):
+        return
+    written = frozenset(renames.get(name, name) for name in deferred.written)
+    entry = waits[0]
+    first = next(
+        (
+            index
+            for index in range(entry + 1, len(body))
+            if _mentions(body[index], written) or _may_end_the_block(body[index])
+        ),
+        len(body),
+    )
+    with SyntheticLocation():
+        body.insert(first, statement_from_string(f"if {mode} != 0:\n    {_WAIT}"))
+        body[entry] = statement_from_string(f"if {mode} == 0:\n    {_WAIT}")
+    fn.cute_state.lanes.pdl_deferred_wait = dataclasses.replace(deferred, granted=True)
+
+
+def contract_statements(fn: DeviceFunction) -> list[ast.stmt]:
+    """The module statement that sets the contract of a kernel ``finalize``
+    gave its two waits; none for any other kernel.
+
+    Rendered with the kernel's other host-side metadata
+    (``CuteBackend.finalize_host_statements``), behind
+    ``scratch_tensors.drop_unused_scratch_arguments``: a scratch tensor the
+    finished kernel no longer reads loses its parameter and its launch
+    argument there, and every later argument of the launch moves up, so
+    the positions are those of the launch as it is called."""
+
+    deferred = fn.cute_state.lanes.pdl_deferred_wait
+    if deferred is None or not deferred.granted:
+        return []
+    renames = fn.variable_renames()
+    positions = _launch_positions(fn)
+    tensors = [
+        argument
+        for argument in fn.sorted_args()
+        if isinstance(argument, TensorArg) and argument.name in positions
+    ]
+    contract = {
+        "mode_param": renames.get(deferred.mode, deferred.mode),
+        "mode_idx": positions[deferred.mode],
+        "tensor_idx": [positions[argument.name] for argument in tensors],
+        "stored": [argument.name in deferred.written for argument in tensors],
+    }
+    with SyntheticLocation():
+        return [
+            statement_from_string(f"{fn.name}.{DEFER_WAIT_ATTRIBUTE} = {contract!r}")
+        ]

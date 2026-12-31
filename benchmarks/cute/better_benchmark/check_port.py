@@ -144,6 +144,7 @@ def check_backend(
 ) -> dict[str, Any]:
     record: dict[str, Any] = {"backend": backend, "status": "error"}
     try:
+        record["fast_math"] = common.builds_with_fast_math(backend)
         port = common.load_port(repro_id, backend)
         out = common.forward_on_poisoned_memory(port, repro_id, shape)
         record.update(judge(out, eager_out, gate, port, repro_id, shape, args))
@@ -231,6 +232,16 @@ def check_pinned(
         if tuned.get("status") != "ok":
             record["status"] = "missing"
             return record
+        # As bench.py's pinned_port: the record's mode is the mode the
+        # kernels are built in here.
+        record["fast_math"] = common.builds_with_fast_math(backend)
+        tuned_mode = common.record_fast_math(tuned, backend)
+        if tuned_mode != record["fast_math"]:
+            raise RuntimeError(
+                f"the autotune record of {repro_id} on {backend} was tuned "
+                f"with fast_math={tuned_mode}, and its kernels would now be "
+                f"built with fast_math={record['fast_math']}"
+            )
         port = common.load_port(
             repro_id, backend, pinned=common.per_kernel(tuned["kernels"], "decorator")
         )
@@ -252,7 +263,13 @@ def main() -> None:
         default=None,
         help="shape hash (default: the repro's selection.json point, else its first)",
     )
-    parser.add_argument("--backends", default="triton,cute")
+    parser.add_argument(
+        "--backends",
+        default="triton,cute",
+        help="comma-separated, of common.PORT_BACKENDS: the Helion backends, "
+        "and with the suffix _fast_math a port's fast-math mode on one "
+        "(its kernels built with Helion's fast_math setting)",
+    )
     parser.add_argument("--random-configs", type=int, default=0)
     parser.add_argument("--rtol", type=float, default=2e-2)
     parser.add_argument("--atol", type=float, default=2e-2)

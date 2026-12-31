@@ -195,6 +195,58 @@ If you need the absolute coordinate, add the origin in 64-bit arithmetic.
 Split larger ranges on the host so each loop's counter and increments fit.
 Computed fragments and root grids use separate loop lowerings.
 
+For `hl.reduce` with a combine function of your own (one that CuTe does not
+recognize as a built-in reduction such as a sum or a maximum), CuTe folds
+the elements of the reduced dimension and leaves out the padding past them,
+which is what Helion's reference mode returns; `other` is the result of an
+empty reduction. Triton folds `other` once for every padded element of a
+block instead, so pass an identity of your combine function as `other`:
+the padding then adds nothing on either backend. (The order in which a
+floating-point combine folds the elements can still differ between
+backends and block sizes.) Over the dimension of an explicit `hl.tile`
+loop, CuTe folds a loop that does nothing but reduce each tile and fold the
+result into loop-carried values with the same combine function
+(`carry = combine(carry, hl.reduce(combine, ..., dim=<the tile's dim>))`,
+the operands in either order, the carried values and the results of one
+dtype and shape and read by nothing else) as one reduction over the whole
+loop: each thread folds its elements in a tree, the threads' partials are
+joined behind the loop, and the carried value is the fold's first operand
+(its last one where the statement passes it as the right operand): it is
+combined with the first partial of one thread, not with the reduction of
+all elements. The
+associativity and commutativity that `hl.reduce` asks of the combine
+function therefore cover that statement too, and the block size and the
+thread count change which elements a thread holds and how they are grouped,
+not only how many trips the loop takes. The statement's combine is then
+computed as the reduction's own is, from the combine function's graph.
+That graph differs from the statement where the combine function calls
+`torch.fmax` or `torch.fmin`: it holds the decomposition every `hl.reduce`
+uses, which returns its right operand on a tie between `+0.0` and `-0.0`
+(as the Triton backend computes the statement), where eager PyTorch on a
+GPU and the same call on `float32` values in a statement of a CuTe kernel
+return `+0.0` for `torch.fmax` and `-0.0` for `torch.fmin` (on 16-bit
+floats that call returns its right operand too). CuTe therefore folds such
+a loop only in a kernel that sets `fast_math`; a tie between the two zeros
+then returns the right operand of each combine of the fold, so which zero
+the loop returns follows the grouping. Without `fast_math` the loop is not
+folded and its statement stays the native call. In any loop over a tile
+that such a reduction reduces and that CuTe does not fold, the tile holds
+one element per trip. The combine
+function has
+to return the dtype of its inputs. A callback over several inputs has to be
+one that the reference mode and the compiler call alike. A plain Python
+function whose signature takes both two tuples and their elements, with
+four or more parameters but not two per input
+(`def combine(a, b, c=None, d=None, op=torch.add)` over two inputs), gets
+tuples from the first and elements from the second, so make parameters
+behind the operands keyword-only; a combine decorated with `@helion.kernel`
+gets the reference mode's layout from both. CuTe refuses a combine of
+another dtype and a callback that the two modes call differently with
+`BackendUnsupported`. The combine function is also evaluated on values
+that are no elements (an accumulator's initial `other`, a lane without an
+element, whose result is discarded), so it has to be defined for every
+value of its inputs' dtype.
+
 ### TileIR
 
 TileIR feeds Triton code through NVIDIA's CUDA Tile IR toolchain. Use it to

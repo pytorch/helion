@@ -22,6 +22,7 @@ from helion._compiler.cute._ast_pass_utils import dealias_shared_nodes
 from helion._compiler.cute._ast_pass_utils import deep_clone
 from helion._compiler.cute._ast_pass_utils import expand_lane
 from helion._compiler.cute._ast_pass_utils import exposed_reads
+from helion._compiler.cute._ast_pass_utils import is_rounded_division
 from helion._compiler.cute._ast_pass_utils import is_staged_loop
 from helion._compiler.cute._ast_pass_utils import is_trace_time_test
 from helion._compiler.cute._ast_pass_utils import is_vloop
@@ -35,6 +36,7 @@ from helion._compiler.cute._ast_pass_utils import rename_names
 from helion._compiler.cute._ast_pass_utils import reparse_expr
 from helion._compiler.cute._ast_pass_utils import replace_call
 from helion._compiler.cute._ast_pass_utils import replace_node
+from helion._compiler.cute._ast_pass_utils import rounded_division
 from helion._compiler.cute._ast_pass_utils import same_expr
 from helion._compiler.cute._ast_pass_utils import substitute_names
 
@@ -1823,3 +1825,26 @@ def test_dealias_shared_nodes_copies_repeated_positions_with_their_markers() -> 
     assert getattr(copy, "marker", None) == "kept"
     assert ast.unparse(ast.Module(body=body, type_ignores=[])) == rendered
     assert ast.dump(deep_clone(shared)) == ast.dump(shared)
+
+
+def test_the_rounded_division_is_the_call_with_the_one_keyword() -> None:
+    # What ``CuteHandlerOpOverrides.div_rn`` writes, and nothing else: the
+    # DSL's ``div(x, y, fastmath, approx, ftz, full, rounding)`` obeys
+    # ``approx`` and ``full`` before the mode, by keyword or by position,
+    # and divides plainly with ``rounding=None``.
+    nearest = "rounding=cute.math.RoundingMode.NEAREST_EVEN"
+    assert rounded_division("a", "b") == f"cute.math.div(a, b, {nearest})"
+    assert is_rounded_division(parse_expr(rounded_division("a", "f(b)")))
+    for call in (
+        "cute.math.div(a, b)",
+        "cute.math.div(a, b, rounding=None)",
+        "cute.math.div(a, b, rounding=mode)",
+        "cute.math.div(a, b, rounding=cute.math.RoundingMode.ZERO)",
+        f"cute.math.div(a, b, {nearest}, approx=True)",
+        f"cute.math.div(a, b, {nearest}, full=True)",
+        f"cute.math.div(a, b, False, True, {nearest})",
+        f"cute.math.div(a, {nearest})",
+        f"cute.math.mul(a, b, {nearest})",
+        "a / b",
+    ):
+        assert not is_rounded_division(parse_expr(call)), call

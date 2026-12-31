@@ -6,6 +6,7 @@ import contextlib
 import gc
 import hashlib
 import importlib.metadata
+import inspect
 import itertools
 import json
 import math
@@ -37,6 +38,7 @@ from benchmarks.cute.better_benchmark import check_port
 from benchmarks.cute.better_benchmark import common
 from benchmarks.cute.better_benchmark import inductor_code
 from benchmarks.cute.better_benchmark import inductor_pretuned
+from benchmarks.cute.better_benchmark import launch_policy
 from benchmarks.cute.better_benchmark import ncu_profile
 from benchmarks.cute.better_benchmark import plan_run
 from benchmarks.cute.better_benchmark import polish
@@ -2426,6 +2428,7 @@ def test_an_autotune_record_names_the_outputs_it_judged_against_inductor(
             rtol=2e-2,
             atol=2e-2,
             regime=None,
+            launch_policy="port",
             no_polish=True,
         )
         return autotune.run(job)
@@ -2470,6 +2473,7 @@ def test_an_autotune_hands_its_ok_record_to_the_cache_hint_polish(
             rtol=2e-2,
             atol=1e-3,
             regime=None,
+            launch_policy="port",
             no_polish=False,
         )
         vars(job).update(fields)
@@ -2484,6 +2488,8 @@ def test_an_autotune_hands_its_ok_record_to_the_cache_hint_polish(
     (call,) = handed
     assert call["record"]["status"] == "ok" and call["record"]["kernels"] == kernels
     assert call["record"]["pin_roundtrip"] == {"k": True}
+    # (the launch forms come first: this port launches no second kernel)
+    assert call["record"]["launch_policy"]["status"] == "not applicable"
     assert torch.equal(call["expected"][1], torch.tensor(_EAGER_ORDER))
     assert (call["rtol"], call["atol"]) == (2e-2, 1e-3)
     assert call["stochastic"] == set()
@@ -2751,6 +2757,14 @@ def test_an_aggregate_keeps_what_ran_behind_a_port(tmp_path: Path) -> None:
     ]
     assert "behind_helion" not in record
     assert record["carryover_risk"] == [risk]
+    # One process that built the port under fast_math marks the aggregate,
+    # whichever process is its representative.
+    assert not record["impls"]["helion_cute"].get("fast_math")
+    for marked in names:
+        processes[marked]["impls"]["helion_cute"]["fast_math"] = True  # type: ignore[index]
+        again = common.aggregate_bench_records(processes, digests)  # type: ignore[arg-type]
+        assert again["impls"]["helion_cute"]["fast_math"] is True
+        del processes[marked]["impls"]["helion_cute"]["fast_math"]  # type: ignore[index]
     # A first process recorded before the fields hides no later one's.
     del processes[names[0]]["behind_helion"], processes[names[0]]["carryover_risk"]  # type: ignore[attr-defined]
     record = common.aggregate_bench_records(processes, digests)  # type: ignore[arg-type]
@@ -3148,6 +3162,7 @@ def test_an_autotune_fails_a_pick_that_skips_part_of_its_output(
             rtol=2e-2,
             atol=2e-2,
             regime=None,
+            launch_policy="port",
             no_polish=True,
         )
         return autotune.run(job)
@@ -3399,6 +3414,17 @@ def test_an_autotune_record_names_how_each_kernel_was_tuned(
     monkeypatch.setattr(common, "check_written", lambda outputs, rerun: None)
     hooks: list[Callable[[object], None]] = []
     monkeypatch.setattr(autotune, "register_post_autotune_hook", hooks.append)
+    # The port regime then times the tuned port in its launch forms
+    # (``launch_policy``): here it keeps the picks.
+    policies: list[tuple[str, int]] = []
+
+    def choose(
+        port: object, repro: str, shape: str, backend: str, launches: int
+    ) -> dict[str, object]:
+        policies.append((backend, launches))
+        return {"status": "kept", "chosen": launch_policy.TUNED}
+
+    monkeypatch.setattr(launch_policy, "choose", choose)
 
     def tuned(backend: str = "cute", regime: str | None = None) -> dict[str, object]:
         seen.clear()
@@ -3409,6 +3435,7 @@ def test_an_autotune_record_names_how_each_kernel_was_tuned(
             rtol=2e-2,
             atol=2e-2,
             regime=regime,
+            launch_policy="port",
             no_polish=True,
         )
         return autotune.run(job)
@@ -3418,6 +3445,9 @@ def test_an_autotune_record_names_how_each_kernel_was_tuned(
     record = tuned()
     assert record["status"] == "ok", record.get("error")
     assert record["regime"] == "port"
+    assert record["launch_policy"] == {"status": "kept", "chosen": "tuned"}
+    assert "tuned_kernels" not in record
+    assert policies == [("cute", 4)]
     assert {name: entry["regime"] for name, entry in record["regimes"].items()} == {
         "partials": "alone",
         "column_sum": "port",
@@ -3432,6 +3462,8 @@ def test_an_autotune_record_names_how_each_kernel_was_tuned(
     # The old one, for a comparison with records made before.
     record = tuned(regime="alone")
     assert record["status"] == "ok" and record["regime"] == "alone"
+    # (which leaves the picks' launch forms alone, as it tunes them alone)
+    assert "launch_policy" not in record and len(policies) == 1
     assert all(entry["regime"] == "alone" for entry in record["regimes"].values())
     assert all(prelude is None for _name, prelude in seen)
     # It is Triton's default (its event-timed searches were not measured
@@ -3477,6 +3509,590 @@ def test_an_autotune_record_names_how_each_kernel_was_tuned(
     assert "forward ran ['partials'] other than through" in failed["error"]
     # (tuned alone, nothing depends on the calls before a kernel)
     assert tuned(regime="alone")["status"] == "ok"
+
+
+class _ShapedKernel:
+    """A tuned kernel as ``launch_policy`` reads it: its pick's config and
+    the decorator of a config."""
+
+    settings = None
+
+    def __init__(self, **config: object) -> None:
+        self._config = helion.Config.from_dict(config)
+
+    def format_kernel_decorator(self, config: helion.Config, settings: object) -> str:
+        return f"@helion.kernel({json.dumps(config.config, sort_keys=True)})"
+
+
+def _shaped_port(
+    monkeypatch: pytest.MonkeyPatch,
+    readings: dict[str, float],
+    unbuildable: tuple[str, ...] = (),
+    uncapturable: tuple[str, ...] = (),
+) -> tuple[types.SimpleNamespace, list[dict[str, str]]]:
+    """A tuned port of two kernels whose picks name ``cute_pdl`` (``first``
+    launched plainly, ``second`` as a padded dependent), one whose pick does
+    not and one of the tcgen05 family, whose pick names it too, with
+    ``readings`` as each variant's time in every comparison (100 us where it
+    names none), no build for the variants in ``unbuildable`` and no graph
+    replay for those in ``uncapturable`` (named by their two kernels' forms,
+    ``tuned`` for the picks). Returns the port and the decorators of every
+    port that was built."""
+    kernels = {
+        "first": _ShapedKernel(block_sizes=[8], cute_pdl=False),
+        "second": _ShapedKernel(
+            block_sizes=[4],
+            cute_pdl=True,
+            cute_pdl_spread=True,
+            cute_pdl_release="auto",
+        ),
+        "own": _ShapedKernel(block_sizes=[2]),
+        "gemm": _ShapedKernel(
+            block_sizes=[16], cute_pdl=True, tcgen05_strategy="role_local"
+        ),
+    }
+    port = types.SimpleNamespace(forward=lambda inputs: None, **kernels)
+    monkeypatch.setattr(
+        common,
+        "port_kernels",
+        lambda module: {
+            name: value
+            for name, value in vars(module).items()
+            if isinstance(value, _ShapedKernel)
+        },
+    )
+    monkeypatch.setattr(common, "_bound_kernel", lambda name, kernel: kernel)
+    monkeypatch.setattr(common, "make_inputs", lambda *args, **kwargs: [])
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    built: list[dict[str, str]] = []
+
+    def load_port(
+        repro: str, backend: str, pinned: dict[str, str]
+    ) -> types.SimpleNamespace:
+        first = json.loads(pinned["first"][len("@helion.kernel(") : -1])
+        second = json.loads(pinned["second"][len("@helion.kernel(") : -1])
+        forms = {
+            (False, None): "plain",
+            (True, True): "dependent",
+            (True, False): "dependent_unpadded",
+        }
+        name = "/".join(
+            forms[config["cute_pdl"], config.get("cute_pdl_spread")]
+            for config in (first, second)
+        )
+        if name in unbuildable:
+            raise RuntimeError(f"{name} does not build")
+        built.append(pinned)
+        return types.SimpleNamespace(forward=lambda inputs: name)
+
+    monkeypatch.setattr(common, "load_port", load_port)
+    port.forward = lambda inputs: "tuned"
+
+    def replays(call: Callable[[], object]) -> None:
+        if (name := call()) in uncapturable:
+            raise RuntimeError(f"{name} does not capture")
+
+    monkeypatch.setattr(launch_policy, "replays", replays)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+
+    def time(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        for call in calls.values():
+            call()
+        return {name: [readings.get(name, 100.0)] * rounds for name in calls}
+
+    monkeypatch.setattr(launch_policy, "_time", time)
+    return port, built
+
+
+def test_the_launch_policy_keeps_the_fastest_launch_forms_of_a_tuned_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One form for every kernel gains 12% on the picks, and one kernel in
+    # another form 2% more: that variant replaces the picks.
+    port, built = _shaped_port(
+        monkeypatch,
+        {
+            "plain": 101.0,
+            "dependent": 88.0,
+            "dependent_unpadded": 95.0,
+            "dependent+second=dependent_unpadded": 86.0,
+        },
+    )
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["status"] == "chosen"
+    assert record["chosen"] == "dependent+second=dependent_unpadded"
+    assert record["gain"] == pytest.approx(0.14)
+    assert record["kernels"] == ["first", "second"]
+    # Only the dependent-launch keys of the kernels that name ``cute_pdl``
+    # change, and a form's absent keys are left out.
+    chosen = {
+        name: json.loads(decorator[len("@helion.kernel(") : -1])
+        for name, decorator in record["decorators"].items()
+    }
+    assert chosen == {
+        "first": {
+            "block_sizes": [8],
+            "cute_pdl": True,
+            "cute_pdl_defer_wait": True,
+            "cute_pdl_release": "auto",
+            "cute_pdl_spread": True,
+        },
+        "second": {
+            "block_sizes": [4],
+            "cute_pdl": True,
+            "cute_pdl_defer_wait": True,
+            "cute_pdl_release": "auto",
+            "cute_pdl_spread": False,
+        },
+        "own": {"block_sizes": [2]},
+        # A family that owns its dependent launch keeps its pick, which
+        # names ``cute_pdl`` like the others.
+        "gemm": {
+            "block_sizes": [16],
+            "cute_pdl": True,
+            "tcgen05_strategy": "role_local",
+        },
+    }
+    assert all(
+        json.loads(pinned["gemm"][len("@helion.kernel(") : -1]) == chosen["gemm"]
+        for pinned in built
+    )
+    assert [step["step"] for step in record["steps"]] == [
+        "uniform",
+        "kernel first",
+        "kernel second",
+        "final",
+    ]
+    assert record["steps"][-1]["median_us"] == {
+        "tuned": 100.0,
+        "dependent+second=dependent_unpadded": 86.0,
+    }
+    assert record["variants"]["plain"]["kernels"] == {
+        "first": "plain",
+        "second": "plain",
+    }
+    assert record["variants"]["tuned"]["cold_us"]["final"] == [100.0] * 4
+    assert built[0]["own"] == '@helion.kernel({"block_sizes": [2]})'
+
+
+def test_the_launch_policy_keeps_the_picks_without_a_gain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Half a percent is two readings of one port: the picks stay, and every
+    # kernel is still tried in each form from them.
+    port, _built = _shaped_port(
+        monkeypatch, {"dependent": 99.5, "first=dependent": 99.6}
+    )
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert "decorators" not in record and "candidate" not in record
+    assert [step["step"] for step in record["steps"]] == [
+        "uniform",
+        "kernel first",
+        "kernel second",
+    ]
+    # ``first`` launched plainly is the pick again: it is not built twice.
+    assert set(record["steps"][1]["median_us"]) == {
+        "tuned",
+        "first=dependent",
+        "first=dependent_unpadded",
+    }
+    assert record["variants"]["first=plain"]["same_as"] == "tuned"
+    assert "cold_us" not in record["variants"]["first=plain"]
+    # A step of one kernel that the final comparison does not confirm
+    # leaves the picks in place too.
+    readings = {"second=dependent_unpadded": 98.0}
+    port, _built = _shaped_port(monkeypatch, readings)
+    time = launch_policy._time
+
+    def unconfirmed(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        if set(calls) == {"tuned", "second=dependent_unpadded"}:
+            readings["second=dependent_unpadded"] = 99.8
+        return time(calls, rounds, repeat)
+
+    monkeypatch.setattr(launch_policy, "_time", unconfirmed)
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert record["candidate"] == "second=dependent_unpadded"
+    assert record["gain"] == pytest.approx(0.002)
+    # (``second`` launched plainly is the port with every kernel plain)
+    assert record["variants"]["second=plain"]["same_as"] == "plain"
+
+
+def test_the_launch_policy_takes_no_variant_on_a_reading_that_is_no_timing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The timer reads infinity for a call none of whose flush-subtracted
+    # samples stayed positive. Picks that read so are not beaten by a
+    # variant that reads a time: nothing was compared, and the picks stay.
+    port, _built = _shaped_port(monkeypatch, {"tuned": math.inf, "dependent": 88.0})
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert "decorators" not in record and "candidate" not in record
+    # ... in the final comparison either, where the gain would read 100%.
+    readings = {"dependent": 88.0}
+    port, _built = _shaped_port(monkeypatch, readings)
+    time = launch_policy._time
+
+    def unread(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        if set(calls) == {"tuned", "dependent"}:
+            readings["tuned"] = math.inf
+        return time(calls, rounds, repeat)
+
+    monkeypatch.setattr(launch_policy, "_time", unread)
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert (record["candidate"], record["gain"]) == ("dependent", None)
+    assert "decorators" not in record
+    # A variant that reads no timing is no candidate.
+    port, _built = _shaped_port(monkeypatch, {"dependent": math.inf})
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert "candidate" not in record
+
+
+def test_a_gain_of_the_threshold_itself_replaces_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # "More than 1%" in every step: 99 against 100 is the threshold itself
+    # (and 1 - 99 / 100 a little above 0.01 in floating point).
+    assert not launch_policy.gains({"a": 99.0, "b": 100.0}, "a", "b", 0.01)
+    assert launch_policy.gains({"a": 98.9, "b": 100.0}, "a", "b", 0.01)
+    readings = {"dependent": 98.0}
+    port, _built = _shaped_port(monkeypatch, readings)
+    time = launch_policy._time
+
+    def at_the_threshold(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        if set(calls) == {"tuned", "dependent"}:
+            readings["dependent"] = 99.0
+        return time(calls, rounds, repeat)
+
+    monkeypatch.setattr(launch_policy, "_time", at_the_threshold)
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert record["candidate"] == "dependent"
+    assert record["gain"] == pytest.approx(0.01)
+
+
+def test_a_comparison_times_required_graph_replays_in_alternating_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # What ``_time`` asks of the timer, which every other test replaces: a
+    # replay of every call or an error, a flush before each timed call, and
+    # the calls in forward order in even rounds and in reverse order in odd
+    # ones, each reading (ms) handed back to the call it is of (us).
+    asked: list[tuple[list[float], dict[str, object]]] = []
+
+    def interleaved_bench(
+        fns: list[Callable[[], float]], **keywords: object
+    ) -> list[float]:
+        timed = [fn() for fn in fns]
+        asked.append((timed, keywords))
+        return timed
+
+    monkeypatch.setattr(
+        launch_policy.benchmarking, "interleaved_bench", interleaved_bench
+    )
+    calls = {"a": lambda: 0.001, "b": lambda: 0.002, "c": lambda: 0.004}
+    readings = launch_policy._time(calls, 4, 7)
+    assert readings == {
+        "a": [pytest.approx(1.0)] * 4,
+        "b": [pytest.approx(2.0)] * 4,
+        "c": [pytest.approx(4.0)] * 4,
+    }
+    forward = [0.001, 0.002, 0.004]
+    assert [timed for timed, _ in asked] == [forward, forward[::-1]] * 2
+    assert all(
+        keywords == {"repeat": 7, "require_cudagraph": True, "l2_flush_mode": "call"}
+        for _, keywords in asked
+    )
+
+
+def test_a_launch_form_s_reading_is_balanced_over_the_two_orders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The rounds alternate the variants' order, and a reading is the mean of
+    # the medians of the rounds in each order, as the bench reads cold_us
+    # (the median of all four would be 100 here).
+    port, _built = _shaped_port(monkeypatch, {})
+
+    def time(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        return {
+            name: [96.0, 100.0, 100.0, 100.0] if name == "dependent" else [100.0] * 4
+            for name in calls
+        }
+
+    monkeypatch.setattr(launch_policy, "_time", time)
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["steps"][0]["median_us"]["dependent"] == 99.0
+    assert record["steps"][0]["median_us"]["tuned"] == 100.0
+
+
+def test_the_launch_policy_leaves_out_what_it_cannot_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A variant that does not build is left out with its error.
+    port, _built = _shaped_port(
+        monkeypatch, {"dependent_unpadded": 80.0}, unbuildable=("dependent/dependent",)
+    )
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["chosen"] == "dependent_unpadded"
+    assert (
+        "dependent/dependent does not build" in record["variants"]["dependent"]["error"]
+    )
+    assert "dependent" not in record["steps"][0]["median_us"]
+    # So is one that does not replay from a CUDA graph: the timer would run
+    # it eagerly beside the others' replays, and the forms act in a graph.
+    port, _built = _shaped_port(
+        monkeypatch,
+        {"dependent": 70.0, "dependent_unpadded": 80.0},
+        uncapturable=("dependent/dependent",),
+    )
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["chosen"] == "dependent_unpadded"
+    assert (
+        "dependent/dependent does not capture"
+        in record["variants"]["dependent"]["error"]
+    )
+    # A comparison whose timer could not replay a variant raises (the timer
+    # captures graphs of its own): the picks stay, with the error.
+    port, _built = _shaped_port(monkeypatch, {"dependent": 70.0})
+
+    def failed_capture(
+        calls: dict[str, Callable[[], object]], rounds: int, repeat: int
+    ) -> dict[str, list[float]]:
+        raise RuntimeError("the capture was invalidated")
+
+    monkeypatch.setattr(launch_policy, "_time", failed_capture)
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert (record["status"], record["chosen"]) == ("kept", "tuned")
+    assert "the capture was invalidated" in record["error"]
+    assert "decorators" not in record
+    # (only the timer's failures: an error of the selection itself is one)
+    port, _built = _shaped_port(monkeypatch, {"dependent": 70.0})
+    decorators_of = launch_policy.decorators_of
+
+    def no_such_kernel(port: object, forms: dict[str, str]) -> dict[str, str]:
+        if forms:
+            raise KeyError("no such kernel")
+        return decorators_of(port, forms)
+
+    monkeypatch.setattr(launch_policy, "decorators_of", no_such_kernel)
+    with pytest.raises(KeyError, match="no such kernel"):
+        launch_policy.choose(port, "r", "s", "cute", 3)
+    monkeypatch.setattr(launch_policy, "decorators_of", decorators_of)
+    # Without a replay of the picks, or with the timer's graph replay turned
+    # off, there is nothing to compare.
+    port, _built = _shaped_port(
+        monkeypatch, {"dependent": 70.0}, uncapturable=("tuned",)
+    )
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["status"] == "not applicable"
+    assert record["reason"] == "the tuned port does not replay from a CUDA graph"
+    assert "tuned does not capture" in record["error"]
+    port, _built = _shaped_port(monkeypatch, {"dependent": 70.0})
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "0")
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["status"] == "not applicable"
+    assert "HELION_BENCHMARK_CUDAGRAPH" in record["reason"]
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH")
+    # One launch has nothing behind it; a port without a kernel that names
+    # ``cute_pdl`` has nothing to set; and the forms are the CuTe backend's.
+    for backend, launches, reason in (
+        ("cute", 1, "launches one kernel"),
+        ("cute_fast_math", 1, "launches one kernel"),
+        ("triton", 3, "the CuTe backend's"),
+    ):
+        record = launch_policy.choose(port, "r", "s", backend, launches)
+        assert record["status"] == "not applicable" and reason in record["reason"]
+    del port.first, port.second
+    record = launch_policy.choose(port, "r", "s", "cute", 3)
+    assert record["status"] == "not applicable"
+    assert record["reason"] == "no kernel's pick names cute_pdl"
+
+
+def test_an_autotune_record_holds_the_kernels_of_the_chosen_launch_forms(
+    tie_order_repro: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    port, _seen, _kernels = _sequenced_port(monkeypatch)
+    monkeypatch.setattr(common, "make_inputs", lambda *args, **kw: [torch.arange(12.0)])
+    monkeypatch.setattr(
+        common,
+        "load_repro_module",
+        lambda repro_id: types.SimpleNamespace(Repro=lambda: lambda x: (x * 66.0,)),
+    )
+    monkeypatch.setattr(common, "stochastic_outputs", lambda *args: set())
+    monkeypatch.setattr(common, "inductor_outputs", lambda *args: None)
+    loaded: list[object] = []
+
+    def load_port(
+        repro_id: str, backend: str, pinned: object = None
+    ) -> types.SimpleNamespace:
+        loaded.append(pinned)
+        return port
+
+    monkeypatch.setattr(common, "load_port", load_port)
+    picks = _toy_kernels("cute")
+    shaped = _toy_kernels("cute", version=2)
+    records = iter((picks, shaped))
+    monkeypatch.setattr(common, "bound_kernel_records", lambda port: next(records))
+    monkeypatch.setattr(common, "pin_roundtrip", lambda port, kernels: {"k": True})
+    monkeypatch.setattr(
+        common,
+        "forward_on_poisoned_memory",
+        lambda port, *args: port.forward([torch.arange(12.0)]),
+    )
+    # (what is asked whether it was written in full, with the outputs of the
+    # run on the second fill)
+    written: list[tuple[object, object]] = []
+    monkeypatch.setattr(
+        common,
+        "check_written",
+        lambda outputs, rerun: written.append(
+            (outputs, rerun(common.POISON_RECHECK_BYTE))
+        ),
+    )
+    monkeypatch.setattr(autotune, "register_post_autotune_hook", lambda hook: None)
+    chosen = {"k": "@helion.kernel(version=2, cute_pdl=True)"}
+    monkeypatch.setattr(
+        launch_policy,
+        "choose",
+        lambda *args: {
+            "status": "chosen",
+            "chosen": "dependent",
+            "gain": 0.12,
+            "decorators": chosen,
+        },
+    )
+    # The chosen forms' graph replay is judged beside their eager call.
+    replays: list[int] = []
+
+    def replay(
+        call: Callable[[list[object]], object],
+        inputs: list[object],
+        fresh: Callable[[], list[object]],
+        byte: int,
+    ) -> object:
+        # (one unit in the last place above the eager outputs: within the
+        # tolerance, and told apart from them below)
+        replays.append(byte)
+        return tuple(
+            torch.nextafter(out, torch.full_like(out, torch.inf))
+            for out in call(inputs)  # type: ignore[union-attr]
+        )
+
+    monkeypatch.setattr(common, "replay_on_poisoned_memory", replay)
+    job = argparse.Namespace(
+        repro_id="r",
+        shape="s",
+        backend="cute",
+        rtol=2e-2,
+        atol=2e-2,
+        regime=None,
+        launch_policy="port",
+        no_polish=True,
+    )
+    record = autotune.run(job)
+    assert record["status"] == "ok", record.get("error")
+    # The replay, like the eager round trip behind it, has to have written
+    # every element: the two are asked in that order, the replay's own
+    # outputs with a replay on the second fill to run again.
+    assert replays == [common.POISON_BYTE, common.POISON_RECHECK_BYTE]
+    eager_outputs = torch.arange(12.0) * 66.0
+    replayed = torch.nextafter(eager_outputs, torch.full_like(eager_outputs, torch.inf))
+    (asked, rerun), (round_trip, _) = written
+    assert torch.equal(asked[0], replayed) and torch.equal(rerun[0], replayed)
+    assert torch.equal(round_trip[0], eager_outputs)
+    # The port is pinned to the kernels of the chosen forms, read off the
+    # port that was built from their decorators; the searches' picks stay
+    # beside them, and the choice's own record names no decorator twice.
+    assert record["kernels"] == shaped and record["tuned_kernels"] == picks
+    assert record["launch_policy"] == {
+        "status": "chosen",
+        "chosen": "dependent",
+        "gain": 0.12,
+    }
+    # (the unpinned port, the port of the chosen forms, the round trip)
+    assert loaded == [None, chosen, {"k": shaped["k"]["decorator"]}]
+    # ``--launch-policy tuned`` keeps what the searches picked.
+    records = iter((picks,))
+    loaded.clear()
+    job.launch_policy = "tuned"
+    record = autotune.run(job)
+    assert record["status"] == "ok" and record["kernels"] == picks
+    assert "launch_policy" not in record and "tuned_kernels" not in record
+    assert loaded == [None, {"k": picks["k"]["decorator"]}]
+    # (nothing was chosen, so no replay was judged)
+    assert len(replays) == 2
+    # A replay that leaves an element unwritten fails the record, also
+    # where its values pass (an element whose fill is the value eager has).
+    records = iter((picks, shaped))
+    job.launch_policy = "port"
+
+    def unwritten(outputs: object, rerun: Callable[[int], object]) -> None:
+        if len(replays) > 2:
+            raise common.UnwrittenOutput("output 0: 3 elements unwritten")
+
+    monkeypatch.setattr(common, "check_written", unwritten)
+    record = autotune.run(job)
+    assert record["status"] == "error"
+    assert "output 0: 3 elements unwritten" in record["error"]
+    monkeypatch.setattr(common, "check_written", lambda outputs, rerun: None)
+    # Forms whose replay returns something else than their eager call fail
+    # the record: the bench times the replay.
+    records = iter((picks, shaped))
+    monkeypatch.setattr(
+        common,
+        "replay_on_poisoned_memory",
+        lambda call, inputs, fresh, byte: tuple(out + 1.0 for out in call(inputs)),
+    )
+    record = autotune.run(job)
+    assert record["status"] == "error"
+    assert "the chosen launch forms (dependent) return other outputs" in record["error"]
+    assert "output 0" in record["error"]
+    # A float output may differ within the eager check's tolerance, as one
+    # that contended atomics add into does from call to call.
+    records = iter((picks, shaped))
+    monkeypatch.setattr(
+        common,
+        "replay_on_poisoned_memory",
+        lambda call, inputs, fresh, byte: tuple(
+            torch.nextafter(out, torch.full_like(out, torch.inf))
+            for out in call(inputs)
+        ),
+    )
+    record = autotune.run(job)
+    assert record["status"] == "ok", record.get("error")
+    # The cache-hint polish comes behind the launch forms and the round
+    # trip: it is handed the record of the port in the chosen forms, with
+    # the searches' picks beside them, and returns the autotune's record.
+    records = iter((picks, shaped))
+    handed: list[dict[str, Any]] = []
+
+    def polished(record: dict[str, Any], **judged: Any) -> dict[str, Any]:
+        handed.append(dict(record))
+        return {**record, "polish": {"status": "unchanged"}}
+
+    monkeypatch.setattr(polish, "polished", polished)
+    job.no_polish = False
+    record = autotune.run(job)
+    assert record["status"] == "ok", record.get("error")
+    (given,) = handed
+    assert given["status"] == "ok" and given["pin_roundtrip"] == {"k": True}
+    assert given["kernels"] == shaped and given["tuned_kernels"] == picks
+    assert given["launch_policy"]["chosen"] == "dependent"
+    assert record["polish"] == {"status": "unchanged"}
+    assert record["kernels"] == shaped and record["tuned_kernels"] == picks
 
 
 def test_a_search_must_have_run_the_prelude_its_call_was_given() -> None:
@@ -6233,7 +6849,12 @@ def test_a_ports_bench_entry_names_its_autotune_record_before_the_port_loads(
         # (a record made before autotune.py named a regime: tuned alone)
         "autotune_regime": "alone",
         "autotune_regimes": {},
+        # The mode the port's kernels are built in: Helion's fast_math
+        # setting, off for a plain backend name unless the environment
+        # turns it on.
+        "fast_math": False,
     }
+    monkeypatch.delenv("HELION_FAST_MATH", raising=False)
     info: dict[str, object] = {"status": "error"}
     with pytest.raises(helion.exc.InvalidConfig):
         bench.pinned_port(info, configs, "sum_000000000001", "s1", "cute")
@@ -7417,6 +8038,286 @@ def test_a_campaign_on_a_written_plan_runs_exactly_its_jobs(
     with pytest.raises(SystemExit):
         plan_run.main()
     assert "already holds records" in capsys.readouterr().err
+
+
+# The five BatchNorm-statistics ports whose statistics kernels have a second
+# form for Helion's fast_math setting (PORTING.md, "Counts and statistics").
+_TWO_FORM_PORTS = (
+    "var_mean_42fad1ece813",
+    "var_mean_var_mean_mean_0efb69a14422",
+    "var_mean_mean_5a1b8c788e4b",
+    "var_mean_mean_e790938418f4",
+    "var_mean_var_mean_5cc92f5d49c1",
+)
+
+
+def test_a_ports_fast_math_mode_is_named_with_its_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HELION_FAST_MATH", raising=False)
+    assert common.PORT_BACKENDS == (
+        "triton",
+        "cute",
+        "triton_fast_math",
+        "cute_fast_math",
+    )
+    for backend in ("triton", "cute"):
+        mode = f"{backend}_fast_math"
+        assert common.helion_backend(backend) == backend
+        assert common.helion_backend(mode) == backend
+        assert not common.fast_math_mode(backend) and common.fast_math_mode(mode)
+        # The mode has the regime of its backend, a record of its own and
+        # an implementation of its own, which the gate judges. Its autotune
+        # ends with the steps of its backend's: the cache-hint polish too.
+        assert common.default_regime(mode) == common.default_regime(backend)
+        assert common.polishes(mode, None, False) == (backend == "cute")
+        assert not common.polishes(mode, None, True)
+        assert not common.polishes(mode, "alone", False)
+        path = common.config_record_path(Path("configs"), "r", "s", mode)
+        assert path.name == f"r__s__{mode}.json"
+        assert common.impl_backend(f"helion_{mode}") == mode
+        assert common.runs_helion_code(f"helion_{mode}")
+        assert f"helion_{mode}" in bench.GATED_IMPLS
+        assert not common.builds_with_fast_math(backend)
+        assert common.builds_with_fast_math(mode)
+    # It is timed only when named: the default listing is what it was, and
+    # a campaign with the mode among its backends lists it behind the
+    # ports, where no Inductor compile runs right behind Helion code.
+    assert not set(common.FAST_MATH_IMPLS) & set(common.ALL_IMPLS)
+    assert common.bench_listing(["cute", "triton"]) == common.ALL_IMPLS
+    assert common.bench_listing(["cute", "cute_fast_math"]) == (
+        "inductor",
+        "inductor_cd",
+        "inductor_cdmk",
+        "inductor_max",
+        "oracle",
+        "helion_triton",
+        "helion_cute",
+        "helion_cute_fast_math",
+        "memcopy",
+    )
+    # A plain name leaves the setting to the environment, as before.
+    monkeypatch.setenv("HELION_FAST_MATH", "1")
+    assert common.builds_with_fast_math("cute")
+
+
+def test_a_port_loads_on_a_backend_the_harness_does_not_tune(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # ``PORT_BACKENDS`` are the names the harness's own tools take; the
+    # loader builds a port on any backend Helion has, as the TileIR job
+    # does for test_better_benchmark_statistics.py, in either mode.
+    monkeypatch.delenv("HELION_FAST_MATH", raising=False)
+    monkeypatch.setenv("ENABLE_TILE", "1")
+    assert "tileir" not in common.PORT_BACKENDS
+    for backend, fast_math in (("tileir", False), ("tileir_fast_math", True)):
+        port = common.load_port("pointwise_0872313c7e7a", backend)
+        (kernel,) = common.port_kernels(port).values()
+        assert (kernel.settings.backend, kernel.settings.fast_math) == (
+            "tileir",
+            fast_math,
+        )
+
+
+@pytest.mark.parametrize("repro", _TWO_FORM_PORTS)
+def test_a_statistics_port_defines_its_kernels_by_the_fast_math_setting(
+    repro: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HELION_FAST_MATH", raising=False)
+    exact = common.load_port(repro, "cute")
+    fast = common.load_port(repro, "cute_fast_math")
+    # Each mode has a module and kernels of its own, and loading one leaves
+    # the environment, and so the other, as it was.
+    assert "HELION_FAST_MATH" not in os.environ
+    assert exact is not fast
+    assert not exact.FAST_MATH and fast.FAST_MATH
+    exact_kernels = common.port_kernels(exact)
+    fast_kernels = common.port_kernels(fast)
+    # The same kernels by name, launched alike, so that a record of either
+    # mode pins every kernel of its module.
+    assert list(exact_kernels) == list(fast_kernels)
+    for name in exact_kernels:
+        assert not exact_kernels[name].settings.fast_math, name
+        assert fast_kernels[name].settings.fast_math, name
+    # The first statistics level: fp64 moments about a pivot into four
+    # workspaces by default, Inductor's recurrence into three under
+    # fast_math. The last kernel of a port is the same function in both.
+    *statistics, last = exact_kernels
+    first = statistics[0]
+    exact_source = inspect.getsource(exact_kernels[first].fn)
+    fast_source = inspect.getsource(fast_kernels[first].fn)
+    assert "hl.reduce" not in exact_source and "torch.float64" in exact_source
+    assert "hl.reduce(" in fast_source and "welford_combine" in fast_source
+    assert "torch.float64" not in fast_source
+    returns = [
+        inspect.signature(kernels[first].fn).return_annotation.count("torch.Tensor")
+        for kernels in (exact_kernels, fast_kernels)
+    ]
+    assert returns == [4, 3]
+    assert inspect.getsource(exact_kernels[last].fn) == inspect.getsource(
+        fast_kernels[last].fn
+    )
+    # A pinned kernel keeps its mode: the decorator the autotuner reports
+    # does not name the setting, so load_port pins under it.
+    decorator = "@helion.kernel(static_shapes=True, backend='cute')"
+    for backend, mode in (("cute", False), ("cute_fast_math", True)):
+        pinned = common.load_port(
+            repro, backend, pinned=dict.fromkeys(exact_kernels, decorator)
+        )
+        for name, kernel in common.port_kernels(pinned).items():
+            assert kernel.settings.fast_math == mode, (backend, name)
+    # A pick that names another mode than the port was built in is refused.
+    wrong = decorator.replace(")", ", fast_math=False)")
+    with pytest.raises(ValueError, match="fast_math"):
+        common.load_port(
+            repro, "cute_fast_math", pinned=dict.fromkeys(exact_kernels, wrong)
+        )
+
+
+def test_a_bench_pins_a_record_of_its_own_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HELION_FAST_MATH", raising=False)
+    configs = tmp_path / "configs"
+    loads: list[object] = []
+    monkeypatch.setattr(
+        common, "load_port", lambda repro, backend, pinned: loads.append(backend)
+    )
+    # Each mode's record names the mode, and its entry in a bench does too.
+    for backend, mode in (("cute", False), ("cute_fast_math", True)):
+        _toy_tuned(tmp_path, "sum_000000000001", "s1", backend)
+        path = configs / f"sum_000000000001__s1__{backend}.json"
+        tuned = {**json.loads(path.read_text()), "fast_math": mode}
+        path.write_text(json.dumps(tuned))
+        info: dict[str, object] = {}
+        bench.pinned_port(info, configs, "sum_000000000001", "s1", backend)
+        assert info["fast_math"] is mode
+        assert info["autotune_record"] == str(path)
+    assert loads == ["cute", "cute_fast_math"]
+    # A record of the other mode under a mode's name is refused before the
+    # port loads: its kernels may be another form of the port's.
+    path = configs / "sum_000000000001__s1__cute.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "fast_math": True}))
+    info = {}
+    with pytest.raises(RuntimeError, match="fast_math=True"):
+        bench.pinned_port(info, configs, "sum_000000000001", "s1", "cute")
+    assert loads == ["cute", "cute_fast_math"] and info["fast_math"] is False
+    # A record made before records named the mode is of the mode its file
+    # names: a plain one is refused where the environment turns the setting
+    # on, unless its job recorded the setting too.
+    legacy = {k: v for k, v in json.loads(path.read_text()).items() if k != "fast_math"}
+    path.write_text(json.dumps(legacy))
+    assert not common.record_fast_math(legacy, "cute")
+    assert common.record_fast_math(legacy, "cute_fast_math")
+    bench.pinned_port({}, configs, "sum_000000000001", "s1", "cute")
+    monkeypatch.setenv("HELION_FAST_MATH", "1")
+    with pytest.raises(RuntimeError, match="tuned with fast_math=False"):
+        bench.pinned_port({}, configs, "sum_000000000001", "s1", "cute")
+    with_setting = {**legacy, "env": {"HELION_FAST_MATH": "1"}}
+    path.write_text(json.dumps(with_setting))
+    assert common.record_fast_math(with_setting, "cute")
+    bench.pinned_port({}, configs, "sum_000000000001", "s1", "cute")
+    assert loads == ["cute", "cute_fast_math", "cute", "cute"]
+    # check_port.py's pinned check refuses the other mode's record alike.
+    path.write_text(json.dumps({**legacy, "status": "ok"}))
+    args = argparse.Namespace(configs_dir=configs)
+    checked = check_port.check_pinned(
+        "sum_000000000001", "s1", "cute", args, None, None
+    )
+    assert checked["status"] == "error" and checked["fast_math"] is True
+    assert "tuned with fast_math=False" in checked["error"]
+    assert loads == ["cute", "cute_fast_math", "cute", "cute"]
+
+
+def test_the_numerics_column_tells_the_fast_math_modes_apart() -> None:
+    labels = [report.NUMERICS_LABELS[impl] for impl in common.FAST_MATH_IMPLS]
+    assert labels == ["triton_fm", "cute_fm"]
+
+
+def test_a_fast_math_timing_under_a_plain_name_shows_but_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A bench run by hand under HELION_FAST_MATH=1 times the port's
+    # fast-math mode as ``helion_cute`` and says so in its entry: the row
+    # shows the timing, and no aggregate takes it for the default mode's.
+    run = tmp_path / "run"
+    times = {"inductor": 100.0, "helion_cute": 50.0, "helion_triton": 80.0}
+    _toy_bench(run, "sum_000000000001", "s1", times, helion_cute={"fast_math": True})
+    _toy_tuned(run, "sum_000000000001", "s1", "cute")
+    _toy_tuned(run, "sum_000000000001", "s1", "triton")
+    monkeypatch.setattr(sys, "argv", ["report.py", str(run)])
+    report.main()
+    found = json.loads((run / "report.json").read_text())
+    row = found["rows"]["cold_us"][0]
+    assert row["helion_cute"] == 50.0 and row["cute_vs_inductor"] == 2.0
+    assert list(row["issues"]) == ["cute mode"]
+    assert row["issues"]["cute mode"].startswith("fast_math: ")
+    assert "helion_cute" not in row["counted"] and "helion_triton" in row["counted"]
+    every = found["aggregates"]["cold_us"]["all kernels"]
+    assert every["kernels"] == 0 and every["cute_vs_inductor"] is None
+    assert every["triton_vs_inductor_kernels"] == 1
+
+
+@pytest.mark.slow
+@_requires_proc
+def test_a_campaign_tunes_and_times_a_fast_math_mode_beside_the_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "sum_000000000001__s1"
+    both = tmp_path / "both"
+    both.mkdir()
+    # (the campaign's own environment has the setting on: no job may take it)
+    monkeypatch.setenv("HELION_FAST_MATH", "1")
+    run, events = _stub_campaign(both, monkeypatch, {}, backends="cute,cute_fast_math")
+    starts = [e["job"] for e in events if e["kind"] == "job_start"]
+    assert starts == [
+        f"autotune:{name}__cute",
+        f"autotune:{name}__cute_fast_math",
+        f"bench:{name}",
+    ]
+    # The mode's autotune is a job of its own with a record of its own, and
+    # the bench lists the mode behind the ports.
+    for backend in ("cute", "cute_fast_math"):
+        record = json.loads((run / "configs" / f"{name}__{backend}.json").read_text())
+        assert record["backend"] == backend
+        log = run / "logs" / "autotune" / f"{name}__{backend}.log"
+        assert f"--backend {backend} " in log.read_text().splitlines()[0]
+    listing = ",".join(common.bench_listing(["cute", "cute_fast_math"]))
+    command = (run / "logs" / "bench" / f"{name}.log").read_text().splitlines()[0]
+    assert f"--impls {listing}" in command
+    timed = json.loads((run / "bench" / f"{name}.json").read_text())["impls"]
+    assert timed["helion_cute"]["status"] == "ok"
+    assert timed["helion_cute_fast_math"]["status"] == "ok"
+    # No job inherits the setting from the campaign's environment.
+    for record in (run / "configs").glob("*.json"):
+        assert "HELION_FAST_MATH" not in json.loads(record.read_text())["env"]
+    # Without the mode a campaign names no listing: bench.py's default.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    run, events = _stub_campaign(plain, monkeypatch, {}, backends="cute")
+    starts = [e["job"] for e in events if e["kind"] == "job_start"]
+    assert starts == [f"autotune:{name}__cute", f"bench:{name}"]
+    command = (run / "logs" / "bench" / f"{name}.log").read_text().splitlines()[0]
+    assert "--impls" not in command
+    # Another run benches both modes' picks (the README's command, without
+    # --bench-impls): the campaign's own listing, less the port of the
+    # backend --backends leaves out, is no request for that port.
+    again = tmp_path / "again"
+    again.mkdir()
+    run, events = _stub_campaign(
+        again,
+        monkeypatch,
+        {},
+        "--configs-from",
+        str(both / "run" / "configs"),
+        "--phases",
+        "bench",
+        backends="cute,cute_fast_math",
+    )
+    assert [e["job"] for e in events if e["kind"] == "job_start"] == [f"bench:{name}"]
+    command = (run / "logs" / "bench" / f"{name}.log").read_text().splitlines()[0]
+    timed = [impl for impl in listing.split(",") if impl != "helion_triton"]
+    assert f"--impls {','.join(timed)} " in command + " "
 
 
 def _polish_campaign(
@@ -11020,8 +11921,11 @@ def test_a_record_that_holds_inductor_noassert_takes_it_into_the_baseline(
     # row's verdicts name it and the compile in the gate's order: each only
     # where the bench timed it.
     assert held["helion_inductor_vs_inductor"] == pytest.approx(72 / 66)
+    # (the ports' fast-math modes are timed only when named, like the cold
+    # compile: this bench named neither)
+    unnamed = ("inductor_helion", *common.FAST_MATH_IMPLS)
     assert list(held["numerics"]) == [
-        impl for impl in common.GATED_IMPLS if impl != "inductor_helion"
+        impl for impl in common.GATED_IMPLS if impl not in unnamed
     ]
     assert list(plain["numerics"]) == [
         impl for impl in common.GATED_IMPLS if impl in common.ALL_IMPLS

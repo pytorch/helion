@@ -1,4 +1,6 @@
-"""Single paired-kernel effect adapter for guarded capture PDL overlap."""
+"""Effect adapters for guarded capture PDL overlap: the paired attention
+kernel's, and that of a kernel with a deferred dependency wait
+(``cute_pdl_defer_wait``)."""
 
 from __future__ import annotations
 
@@ -71,10 +73,17 @@ def _launch_stream_capturing(tensor: torch.Tensor) -> bool:
         return torch.cuda.is_current_stream_capturing()
 
 
-def has_capture_contract(kernel: object) -> bool:
-    """Whether ``kernel``'s wrapper plans carry the capture PDL contract:
-    only such a kernel's launches can enter the guard
-    (``prepare_capture_launch``).  The plans are set once, with the kernel."""
+# The contract of a kernel with a deferred dependency wait, which the
+# compiler sets on the kernel with its definition
+# (``helion._compiler.cute.pdl_defer_wait.finalize``): the positions of its
+# wait-mode argument and of its tensor arguments among the launch arguments,
+# and which of those tensors it may write.
+DEFER_WAIT_ATTRIBUTE = "_helion_cute_pdl_defer_wait"
+
+
+def _paired_contract(kernel: object) -> bool:
+    """Whether ``kernel``'s wrapper plans carry the paired attention
+    kernel's capture PDL contract."""
     plans = getattr(cast("Any", kernel), "_helion_cute_wrapper_plans", ())
     return (
         len(plans) == 2
@@ -84,11 +93,155 @@ def has_capture_contract(kernel: object) -> bool:
     )
 
 
+def _deferred_wait_contract(
+    kernel: object,
+) -> tuple[int, tuple[int, ...], tuple[bool, ...]] | None:
+    """``(mode position, tensor positions, written flags)`` of a kernel with a
+    deferred dependency wait (``DEFER_WAIT_ATTRIBUTE``), None for any other
+    kernel and for a contract that is not of that form."""
+    contract = getattr(cast("Any", kernel), DEFER_WAIT_ATTRIBUTE, None)
+    if not isinstance(contract, dict):
+        return None
+    mode = contract.get("mode_idx")
+    tensors = contract.get("tensor_idx")
+    stored = contract.get("stored")
+    if (
+        type(mode) is not int
+        or not isinstance(tensors, list)
+        or not isinstance(stored, list)
+        or not tensors
+        or len(tensors) != len(stored)
+        or any(type(index) is not int for index in tensors)
+        or any(type(flag) is not bool for flag in stored)
+        or mode in tensors
+    ):
+        return None
+    return mode, tuple(tensors), tuple(stored)
+
+
+def has_capture_contract(kernel: object) -> bool:
+    """Whether ``kernel`` carries a capture PDL contract, in its wrapper
+    plans (the paired attention kernel) or as its deferred dependency wait:
+    only such a kernel's launches can enter the guard
+    (``prepare_capture_launch``).  Both are set once, with the kernel."""
+    return _paired_contract(kernel) or _deferred_wait_contract(kernel) is not None
+
+
+def _capture_driver() -> tuple[CudaCaptureDriver | None, CaptureGuard]:
+    """This thread's driver adapter (None where the versioned entry points
+    are missing) and its guard. Runs only on an initialized, warmed CUDA
+    path."""
+    if not hasattr(_LOCAL, "driver"):
+        try:
+            _LOCAL.driver = CudaCaptureDriver()
+        except (AttributeError, OSError):
+            # Older/missing versioned driver entry points cannot establish the
+            # edge-data/ABI proof. They retain the ordinary early wait.
+            _LOCAL.driver = None
+        _LOCAL.guard = CaptureGuard()
+    return _LOCAL.driver, _LOCAL.guard
+
+
+def _prepare_deferred_wait_launch(
+    kernel: object,
+    contract: tuple[int, tuple[int, ...], tuple[bool, ...]],
+    args: tuple[object, ...],
+    grid: tuple[int, ...],
+) -> PendingCaptureLaunch | None:
+    """The pending launch of a kernel with a deferred dependency wait, None
+    for a launch that keeps its wait at entry whatever precedes it: an eager
+    one, a first (unwarmed) one, one whose arguments are not the contract's,
+    or whose device parameters are not one pointer per tensor with the mode
+    as the last of them.
+
+    What the kernel reads ahead of the deferred wait lies in the tensors it
+    never writes; the tensors it may write it first touches behind that wait
+    (``pdl_defer_wait.finalize``), so they count as writes alone, as the
+    paired kernel's launch workspace does (``LaunchEffects``)."""
+    mode, indices, stored = contract
+    if mode >= len(args) or max(indices) >= len(args):
+        return None
+    # Every enqueue passes the entry wait; only the proof below replaces it.
+    if type(args[mode]) is not int or args[mode] != 0:
+        return None
+    first = args[indices[0]]
+    if not isinstance(first, torch.Tensor) or not first.is_cuda:
+        return None
+    # Eager relaunches leave here, as the paired kernel's do.
+    if not _launch_stream_capturing(first):
+        return None
+    if (
+        getattr(cast("Any", kernel), "_helion_cute_use_pdl", False) is not True
+        or getattr(cast("Any", kernel), LAST_LAUNCH_CACHE_ATTRIBUTE, None) is None
+    ):
+        return None
+    if not 1 <= len(grid) <= 3 or any(
+        type(size) is not int or size <= 0 for size in grid
+    ):
+        return None
+    reads: list[StorageRange] = []
+    writes: list[StorageRange] = []
+    device: torch.device | None = None
+    for index, is_store in zip(indices, stored, strict=True):
+        tensor = args[index]
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cuda":
+            return None
+        if device is None:
+            device = tensor.device
+        elif device != tensor.device:
+            return None
+        storage = tensor.untyped_storage()
+        begin = storage.data_ptr()
+        assert device.index is not None
+        interval = StorageRange(device.index, begin, begin + storage.nbytes())
+        (writes if is_store else reads).append(interval)
+    assert device is not None
+    # One pointer per tensor (a baked layout) and the scalars, with the mode
+    # as the last device parameter: only Constexpr arguments, which the
+    # wrapper bakes, may follow it in the launch.
+    schema = getattr(cast("Any", kernel), LAST_LAUNCH_CACHE_ATTRIBUTE).launch.schema
+    if len(schema) != len(args) or schema[mode] != ("scalar", "int"):
+        return None
+    parameter_sizes: list[int] = []
+    for position, entry in enumerate(schema):
+        if entry[0] == "scalar_constexpr":
+            continue
+        if position > mode:
+            return None
+        if entry[0] == "tensor" and len(entry) in (5, 6):
+            if position not in indices:
+                return None
+            parameter_sizes.append(8)
+        elif entry[0] == "scalar" and position not in indices:
+            parameter_sizes.append({"bool": 1, "int": 8, "float": 4}[entry[1]])
+        else:
+            return None
+    driver, guard = _capture_driver()
+    if driver is None:
+        return None
+    with torch.cuda.device(device):
+        stream = int(torch.cuda.current_stream(device).cuda_stream)
+        before = driver.snapshot(stream)
+    if before is None:
+        return None
+    return PendingCaptureLaunch(
+        driver,
+        guard,
+        before,
+        LaunchEffects(tuple(reads), tuple(writes)),
+        tuple(parameter_sizes),
+        device,
+    )
+
+
 def prepare_capture_launch(
     kernel: object, args: tuple[object, ...], grid: tuple[int, ...]
 ) -> PendingCaptureLaunch | None:
     """Only a warmed, fully audited single-kernel wrapper may enter the guard."""
-    if not has_capture_contract(kernel):
+    deferred = _deferred_wait_contract(kernel)
+    if deferred is not None:
+        return _prepare_deferred_wait_launch(kernel, deferred, args, grid)
+    if not _paired_contract(kernel):
         return None
     plans = cast("Any", kernel)._helion_cute_wrapper_plans
     indices = plans[1]["tensor_idx"]
@@ -165,18 +318,9 @@ def prepare_capture_launch(
     # the CUDA adapter also checks each actual parameter size before copying.
     parameter_sizes.extend(suffix)
     # This routine only runs on an already initialized/warmed CUDA path.
-    if not hasattr(_LOCAL, "driver"):
-        try:
-            _LOCAL.driver = CudaCaptureDriver()
-        except (AttributeError, OSError):
-            # Older/missing versioned driver entry points cannot establish the
-            # edge-data/ABI proof. They retain the ordinary early wait.
-            _LOCAL.driver = None
-        _LOCAL.guard = CaptureGuard()
-    driver: CudaCaptureDriver | None = _LOCAL.driver
+    driver, guard = _capture_driver()
     if driver is None:
         return None
-    guard: CaptureGuard = _LOCAL.guard
     with torch.cuda.device(device):
         stream = int(torch.cuda.current_stream(device).cuda_stream)
         before = driver.snapshot(stream)

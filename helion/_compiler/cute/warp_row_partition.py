@@ -26,6 +26,7 @@ from ..inductor_lowering import ReductionLowering
 from ..reduction_strategy import LoopedReductionStrategy
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import call_path
+from ._ast_pass_utils import is_rounded_division
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import parse_expr
 from ._ast_pass_utils import same_expr
@@ -200,16 +201,17 @@ def pure_row_expression(node: ast.AST, inputs: set[str]) -> bool:
             ):
                 inputs.add(base)
             elif call_path(a.func) == ("cute", "math", "div"):
-                if (
-                    len(a.args) != 2
-                    or len(a.keywords) != 2
-                    or {kw.arg for kw in a.keywords} != {"approx", "ftz"}
-                    or any(
-                        not isinstance(kw.value, ast.Constant)
-                        or kw.value.value is not True
+                # The approximate division of ``fast_math``, or the
+                # round-to-nearest one of a statistic's sum over its count.
+                approximate = (
+                    len(a.keywords) == 2
+                    and {kw.arg for kw in a.keywords} == {"approx", "ftz"}
+                    and all(
+                        isinstance(kw.value, ast.Constant) and kw.value.value is True
                         for kw in a.keywords
                     )
-                ):
+                )
+                if len(a.args) != 2 or not (approximate or is_rounded_division(a)):
                     return False
             elif call_path(a.func) not in {
                 ("cutlass", "Float32"),

@@ -320,21 +320,21 @@ def _check_no_twin(bound: BoundKernel, seeded: bool = True) -> None:
             148,
             [(128, 16, 8, 8, 3), (256, 32, 8, 8, 2)],
         ),
-        # 80 SMs take five and three CTAs each: the bounds the search
-        # offers from there are 6 and 3.
+        # 80 SMs take five and three CTAs each, both bounds the search
+        # offers.
         (
             (64, 128, 768),
             torch.bfloat16,
             80,
-            [(128, 16, 8, 8, 6), (256, 32, 8, 8, 3)],
+            [(128, 16, 8, 8, 5), (256, 32, 8, 8, 3)],
         ),
-        # 16 splits of 8192 columns: 1024 CTAs at 8 a SM hold 1024 threads,
-        # the most a bound is seeded for, and so do 512 wider ones at 4.
+        # 16 splits of 8192 columns: 1024 CTAs at 7 a SM, and 512 wider ones
+        # at 4, which hold 1024 threads, the most a bound is seeded for.
         (
             (16, 256, 8192),
             torch.bfloat16,
             148,
-            [(128, 16, 8, 8, 8), (256, 32, 8, 8, 4)],
+            [(128, 16, 8, 8, 7), (256, 32, 8, 8, 4)],
         ),
         # A grid of fewer CTAs than SMs: one a SM.
         ((8, 128, 768), torch.float32, 148, [(64, 16, 8, 8, 1), (128, 32, 8, 8, 1)]),

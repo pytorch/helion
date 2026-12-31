@@ -503,8 +503,8 @@ def test_masked_cluster_seeds_fill_every_reload_slot() -> None:
         reloads = seed.config["cute_reduction_reloads"]
         assert len(reloads) == 2
         modes.append(spec.cute_reduction_reloads.config_get(reloads, row))
-    # The register seeds come first, then the gmem seeds.
-    assert set(modes) == {"register", "gmem"}
+    # The register seeds come first, then the gmem seeds and the staged ones.
+    assert set(modes) == {"register", "gmem", "smem_prefetch"}
     assert modes[0] == "register"
     # The search takes them: a list of one entry did not transfer.
     for seed in (seeds[0], seeds[-1]):

@@ -2919,14 +2919,14 @@ def _stream_policies(bound: BoundKernel, *streams: str) -> list[str]:
         (768, _TILED_ROWS, 148, 1),
         (768, _TILED_ROWS, 3, 2),
         (768, _TILED_ROWS, 2, 3),
-        # Five per SM: the searched count that holds them is 6, at which the
-        # row's 96 threads launch with 112 registers each.
-        (768, _TILED_ROWS, 1, None),
+        # Five per SM, a searched count, at which the row's 96 threads
+        # launch with 136 registers each.
+        (768, _TILED_ROWS, 1, 5),
         # 256 threads keep 128 registers at two CTAs per SM, not at three.
         (2048, 8, 3, 2),
         (2048, 8, 2, None),
-        # One warp keeps them at six.
-        (256, 2, 1, 6),
+        # One warp keeps them at five.
+        (256, 2, 1, 5),
         # A loop of three rows runs none of its trips at two rows.
         (768, _SERIAL_ROWS, 148, None),
     ],

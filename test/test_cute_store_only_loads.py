@@ -624,10 +624,12 @@ def test_a_later_sweep_that_reads_the_lanes_keeps_their_select() -> None:
         lanes = _lanes_of(
             _render(atomic_in_a_later_sweep, args, _rows_config(_BF16, 64))
         )
-        # One lane of the first sweep and a pair of the second, whose adds are a packet.
+        # One lane of the first sweep and a pair of the second, whose adds are a
+        # packet and whose words widen to fp32 (``widen_lane_words``).
         assert len(lanes) == 3, lanes
+        assert lanes[0].endswith("if mask_1 else cutlass.BFloat16(0)")
         assert all(
-            lane.endswith("if mask_1 else cutlass.BFloat16(0)") for lane in lanes
+            lane.endswith("if mask_1 else cutlass.Float32(0)") for lane in lanes[1:]
         )
 
 

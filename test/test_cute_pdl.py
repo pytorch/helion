@@ -33,8 +33,10 @@ of this module.
 from __future__ import annotations
 
 import ast
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -49,8 +51,12 @@ from test.test_cute_dynamic_vector_reduction import _rolled_config
 import helion
 from helion import exc
 from helion._compiler.cute.backend import CuteBackend
+from helion._compiler.cute.passes import pdl
 from helion._compiler.cute.pdl_release import ZERO_FILL_KERNEL_PREFIX
+from helion._compiler.cute.pdl_release import block_barriers_per_sm
 from helion._compiler.cute.pdl_release import generic_release_rendered
+from helion._compiler.cute.pdl_release import last_wave_guard
+from helion._compiler.cute.pdl_release import padded_grid_is_resident
 from helion._compiler.cute.pdl_release import resident_ctas_per_sm
 from helion._testing import DEVICE
 from helion._testing import TestCase
@@ -92,6 +98,7 @@ from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_pair_dynamic
 from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_static
 from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_static
 from helion._testing.cute_zero_fill import COLUMN_SUM_CONFIG as _ATOMIC_COLUMN_SUM
+from helion._testing.cute_zero_fill import atomic_column_sum
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
 from helion.autotuner.benchmark_prelude import PreludeStep
 from helion.autotuner.benchmark_prelude import timed_behind
@@ -638,6 +645,42 @@ def test_a_proposed_launch_release_stays_only_where_the_search_ranks_it(
     assert admitted(False, {"cute_pdl_release": "launch"}) == "launch"
 
 
+def test_a_kernel_with_a_deferred_wait_releases_behind_its_entry_wait() -> None:
+    # ``launch`` puts the release ahead of the kernel's own wait.  A kernel
+    # that ``cute_pdl_defer_wait`` gave a wait mode is an anchor of the
+    # capture guard (``runtime.cute.capture_pdl.CaptureGuard``): the guard
+    # lets a dependent read ahead of its wait behind this kernel's entry
+    # wait only because every CTA of this kernel releases after waiting.
+    # Such a kernel takes ``entry`` for ``launch``, as the paged attention
+    # plans do; every other placement is the config's.
+
+    def placement(
+        release: str,
+        *,
+        deferred: object = None,
+        plans: tuple[dict[str, object], ...] = (),
+    ) -> str:
+        fn = SimpleNamespace(
+            codegen=None,
+            config=SimpleNamespace(config={"cute_pdl_release": release}),
+            cute_state=SimpleNamespace(
+                lanes=SimpleNamespace(
+                    pdl_deferred_wait=deferred, pdl_loader_tail_release=False
+                ),
+                tcgen05=SimpleNamespace(pdl_entry_wait=False),
+            ),
+        )
+        state = SimpleNamespace(wrapper_plans=list(plans))
+        with patch.object(pdl, "cute_codegen_state", return_value=state):
+            return pdl._pdl_release_placement(cast("Any", fn))
+
+    assert placement("launch") == "launch"
+    assert placement("launch", deferred=object()) == "entry"
+    assert placement("launch", plans=({"kind": "helion_paged_attention"},)) == "entry"
+    for release in ("entry", "exit", "none", "last_wave"):
+        assert placement(release, deferred=object()) == release
+
+
 def test_the_flat_round_trip_keeps_the_grid_rule(cpu_only: None) -> None:
     # The search canonicalizes every compiler seed and pinned finalist
     # through flatten -> unflatten, which fills every field of the flat
@@ -803,6 +846,28 @@ def test_the_implicit_release_counts_the_launch_grid(cpu_only: None) -> None:
         assert "_helion_cute_cluster_shape = (1, 2, 1)" in code
         assert _launch(code) == ("(*(4,), 2)", 128)
         assert _last_wave_guard(code) == guard, num_sm
+    # ``cute_pdl_spread`` settles nothing for a cluster launch, whose CTAs
+    # are placed a cluster at a time: the eight CTAs on 7 SMs keep the guard
+    # behind the pad, though two 128-thread CTAs per SM are within the
+    # bounds of ``padded_grid_is_resident``.  The same rows without clusters
+    # (four CTAs on 3 SMs, two per SM) get the plain release from the pad.
+    for cluster, num_sm, pad, guard in (
+        (2, 7, 76761, "if pdl_cta >= 1:"),
+        (1, 3, 76785, None),
+    ):
+        config = {**clustered.config, "cute_cluster_n": cluster}
+        with patch.object(spec, "num_sm", num_sm):
+            bare = bound.to_code(
+                spec.normalized_config(helion.Config.from_dict(config))
+            )
+            code = bound.to_code(
+                spec.normalized_config(
+                    helion.Config.from_dict({**config, "cute_pdl_spread": True})
+                )
+            )
+        assert _last_wave_guard(bare) == "if pdl_cta >= 1:", cluster
+        assert _PAD.format(pad) in code
+        assert _last_wave_guard(code) == guard, cluster
 
 
 _GRID_CTAS = (
@@ -1220,6 +1285,273 @@ def test_the_spread_pad_follows_the_launch_grid(cpu_only: None) -> None:
         )
     )
     assert spread == on
+
+
+def test_a_padded_grid_is_resident_within_its_registers_and_barriers() -> None:
+    # The pad admits ``ceil(CTAs / SMs)`` CTAs per SM by shared memory.  The
+    # launch proves that many resident where the SM's 65536 registers hold
+    # them at 256 a thread, the most a thread can own (eight warps), and its
+    # block barriers hold them at the sixteen a CTA can name.
+    # CUDA's occupancy model: 64 barriers where an SM holds 32 CTAs, the 24
+    # of the parts that hold 24; nothing for a part it does not list.
+    for capability, barriers in (
+        ((9, 0), 64),
+        ((10, 0), 64),
+        ((10, 3), 64),
+        ((11, 1), 64),
+        ((10, 1), 24),
+        ((11, 0), 24),
+        ((12, 0), 24),
+        ((8, 9), 0),
+        ((13, 0), 0),
+        (None, 0),
+    ):
+        assert block_barriers_per_sm(capability) == barriers, capability
+    # 64 barriers: four CTAs per SM, within eight warps.
+    assert padded_grid_is_resident(352, 152, 32, 64)  # three one-warp CTAs
+    assert padded_grid_is_resident(1008, 252, 32, 64)  # four
+    assert not padded_grid_is_resident(1008, 251, 32, 64)  # five: 80 barriers
+    assert padded_grid_is_resident(1008, 252, 64, 64)  # four of two warps
+    assert not padded_grid_is_resident(1008, 252, 96, 64)  # four of three
+    assert padded_grid_is_resident(1008, 504, 128, 64)  # two of four warps
+    # The registers alone: eight warps, counted in whole warps per CTA.
+    assert padded_grid_is_resident(1008, 126, 32, 128)  # eight one-warp CTAs
+    assert not padded_grid_is_resident(1008, 125, 32, 128)  # nine
+    assert padded_grid_is_resident(148, 148, 225, 64)
+    assert not padded_grid_is_resident(148, 148, 257, 64)
+    # 24 barriers hold one CTA that names sixteen; none are none.
+    assert padded_grid_is_resident(148, 148, 32, 24)
+    assert not padded_grid_is_resident(149, 148, 32, 24)
+    assert not padded_grid_is_resident(148, 148, 32, 0)
+    # No grid, no SM count, no launch shape: nothing is proved.
+    assert not padded_grid_is_resident(0, 148, 32, 64)
+    assert not padded_grid_is_resident(352, 0, 32, 64)
+    assert not padded_grid_is_resident(352, 152, 0, 64)
+
+
+def test_the_padded_grid_proof_reads_the_launch_of_the_kernel() -> None:
+    # What the pass asks of the kernel before the bound: a static grid and a
+    # launch block, no cluster launch, and nothing that may hold tensor
+    # memory, whose pool the bound does not count (the tcgen05 entry-wait
+    # path, a lowering with an occupancy of its own, a matmul lowered
+    # through tcgen05, a wrapper plan).
+
+    def proved(
+        ctas: int | None = 352,
+        capability: tuple[int, int] | None = (10, 3),
+        wrapper_plans: tuple[object, ...] = (),
+        **state: object,
+    ) -> bool:
+        lanes = {"launch_block": (8, 4, 1), "simt_cluster_n": 1, "grid_cluster_n": 1}
+        tcgen05 = {
+            "pdl_entry_wait": False,
+            "min_blocks_per_mp": None,
+            "matmul_fx_nodes": set(),
+        }
+        for key, value in state.items():
+            (lanes if key in lanes else tcgen05)[key] = value
+        fn = SimpleNamespace(
+            codegen=None,
+            cute_state=SimpleNamespace(
+                lanes=SimpleNamespace(**lanes), tcgen05=SimpleNamespace(**tcgen05)
+            ),
+        )
+        env = SimpleNamespace(
+            config_spec=SimpleNamespace(num_sm=152, target_device_capability=capability)
+        )
+        plans = SimpleNamespace(wrapper_plans=list(wrapper_plans))
+        with (
+            patch.object(pdl, "pdl_launch_ctas", return_value=ctas),
+            patch.object(pdl, "cute_codegen_state", return_value=plans),
+            patch.object(pdl.CompileEnvironment, "current", return_value=env),
+        ):
+            return pdl._padded_grid_is_resident(cast("Any", fn))
+
+    assert proved()
+    assert not proved(ctas=None)
+    assert not proved(launch_block=None)
+    assert not proved(launch_block=(128, 4, 1))
+    assert not proved(simt_cluster_n=2)
+    assert not proved(grid_cluster_n=2)
+    assert not proved(pdl_entry_wait=True)
+    assert not proved(min_blocks_per_mp=1)
+    assert not proved(matmul_fx_nodes={object()})
+    assert not proved(wrapper_plans=({"use_pdl": True},))
+    # Three CTAs that name sixteen barriers each need 48: a 24-barrier part
+    # and a part the occupancy model does not list keep the estimate.
+    assert not proved(capability=(12, 0))
+    assert not proved(capability=None)
+
+
+def _statements(*sources: str) -> list[ast.stmt]:
+    return [ast.parse(source).body[0] for source in sources]
+
+
+_GUARD_INDEX = (
+    "pdl_cta = cutlass.Int32(cute.arch.block_idx()[0]) + "
+    "cutlass.Int32(cute.arch.grid_dim()[0]) * cutlass.Int32(cute.arch.block_idx()[1])"
+)
+_GUARD = f"if pdl_cta >= 48:\n    {_RELEASE}\nelse:\n    pass"
+
+
+def test_only_the_rendered_guard_gives_way_to_the_release() -> None:
+    # The rewrite takes the two statements ``last_wave`` renders and nothing
+    # that resembles them: a kernel's own statements keep the user's names,
+    # so an assignment to ``pdl_cta_flag`` and an ``if`` behind the wait are
+    # the kernel's code (``none`` and ``exit`` leave them right there).
+    def rewritten(*sources: str) -> tuple[int, list[str]]:
+        body = _statements(*sources)
+        removed = pdl._release_at_entry(body)
+        return removed, [ast.unparse(statement) for statement in body]
+
+    tail = "out[0] = x[0]"
+    # Right behind the wait, and leading the body ahead of a late wait.
+    assert rewritten(_WAIT, _GUARD_INDEX, _GUARD, tail) == (1, [_WAIT, _RELEASE, tail])
+    late = _GUARD.replace("pdl_cta", "pdl_cta_1")
+    assert rewritten(
+        _GUARD_INDEX.replace("pdl_cta", "pdl_cta_1"), late, "acc = 0", _WAIT, tail
+    ) == (1, [_RELEASE, "acc = 0", _WAIT, tail])
+    assert last_wave_guard(_statements(_GUARD_INDEX, _GUARD)) is not None
+    # Look-alikes stay as they are, in either position.
+    for index, guard in (
+        ("pdl_cta_flag = n > 4", "if pdl_cta_flag:\n    out[0] = 1"),
+        (
+            "pdl_cta_flag = n > 4",
+            "if pdl_cta_flag >= 4:\n    out[0] = 1\nelse:\n    pass",
+        ),
+        (_GUARD_INDEX, f"if pdl_cta >= 48:\n    {_RELEASE}"),
+        (_GUARD_INDEX, f"if pdl_cta >= 48:\n    {_RELEASE}\nelse:\n    out[0] = 1"),
+        (_GUARD_INDEX, f"if pdl_cta > 48:\n    {_RELEASE}\nelse:\n    pass"),
+        (_GUARD_INDEX, f"if other >= 48:\n    {_RELEASE}\nelse:\n    pass"),
+        (
+            _GUARD_INDEX,
+            f"if pdl_cta >= 48:\n    {_RELEASE}\n    out[0] = 1\nelse:\n    pass",
+        ),
+        ("cta = 0", _GUARD.replace("pdl_cta", "cta")),
+    ):
+        assert last_wave_guard(_statements(index, guard)) is None, guard
+        for sources in (
+            (_WAIT, index, guard, tail),
+            (index, guard, "acc = 0", _WAIT, tail),
+        ):
+            expected = [ast.unparse(statement) for statement in _statements(*sources)]
+            assert rewritten(*sources) == (0, expected), guard
+    assert last_wave_guard(_statements(_GUARD_INDEX)) is None
+    assert rewritten(_WAIT, tail) == (0, [_WAIT, tail])
+
+
+def test_a_padded_grid_the_launch_proves_resident_releases_at_entry(
+    cpu_only: None,
+) -> None:
+    # 1008 CTAs on 336 SMs under ``cute_min_blocks_per_mp`` 2.  The release
+    # placement reads the hint as the kernel's occupancy (672 slots) and
+    # guards the last wave.  The hint is a floor on what ptxas leaves room
+    # for; the pad sets the density, three CTAs per SM, and three one-warp
+    # CTAs are resident whatever their code.  The padded kernel therefore
+    # has no last wave: behind the guard its first 336 CTAs would release
+    # only at their exit and hold the dependents back to the kernel's end.
+    x = torch.empty(1000, 1008, dtype=torch.bfloat16)
+    w = torch.empty(1008, dtype=torch.bfloat16)
+    bound = cpu_bind(scale_rows, (x, w))
+    spec = bound.config_spec
+    assert spec.target_device_capability == (10, 0)  # 64 barriers per SM
+
+    def code(threads: list[int], num_sm: int = 336, **config: object) -> str:
+        normalized = spec.normalized_config(
+            helion.Config(
+                block_sizes=[16, 64], num_threads=threads, cute_pdl=True, **config
+            )
+        )
+        with patch.object(spec, "num_sm", num_sm):
+            return bound.to_code(normalized)
+
+    def release(text: str) -> list[str]:
+        statements = [ast.unparse(statement) for statement in _kernel_def(text).body]
+        index = statements.index(_WAIT)
+        return statements[index + 1 : index + 4]
+
+    hinted = {"cute_min_blocks_per_mp": 2}
+    unpadded = code([1, 32], **hinted)
+    assert _launch(unpadded) == ("(1008,)", 32)
+    assert _last_wave_guard(unpadded) == "if pdl_cta >= 336:"
+    padded = code([1, 32], **hinted, cute_pdl_spread=True)
+    assert release(padded) == [_RELEASE, _PAD.format(57345), _KEEP]
+    assert "pdl_cta" not in padded
+    # The code ``entry`` names, and what the guard's explicit name renders
+    # on a grid without a last wave.
+    for placement in ("entry", "last_wave"):
+        assert padded == code(
+            [1, 32], **hinted, cute_pdl_spread=True, cute_pdl_release=placement
+        )
+    # A hint at or above the pad's density, or none, already rendered it.
+    for hint in (0, 3):
+        assert release(
+            code([1, 32], cute_min_blocks_per_mp=hint, cute_pdl_spread=True)
+        ) == [_RELEASE, _PAD.format(57345), _KEEP]
+    # ``none`` and ``exit`` release nowhere early and keep their placement.
+    for placement in ("none", "exit"):
+        late = code([1, 32], **hinted, cute_pdl_spread=True, cute_pdl_release=placement)
+        assert release(late)[:2] == [_PAD.format(57345), _KEEP]
+    # Past the bounds the guard stays, ahead of the pad: five one-warp CTAs
+    # per SM name up to 80 barriers of 64, four two-warp ones are eight
+    # warps and four of four warps sixteen.  On a part with 24 barriers
+    # three CTAs are past them as well.
+    for threads, num_sm, hint, capability, guard in (
+        ([1, 32], 252, 3, (10, 0), None),
+        ([1, 32], 251, 4, (10, 0), "if pdl_cta >= 4:"),
+        ([2, 32], 252, 3, (10, 0), None),
+        ([2, 64], 252, 3, (10, 0), "if pdl_cta >= 252:"),
+        ([2, 64], 504, 1, (10, 0), None),
+        ([1, 32], 336, 2, (10, 1), "if pdl_cta >= 336:"),
+    ):
+        with patch.object(spec, "target_device_capability", capability):
+            text = code(
+                threads, num_sm, cute_min_blocks_per_mp=hint, cute_pdl_spread=True
+            )
+        assert _last_wave_guard(text) == guard, (threads, num_sm, capability)
+        assert _KEEP in text
+        assert (release(text)[0] == _RELEASE) is (guard is None)
+
+
+def test_a_padded_grid_behind_a_late_wait_releases_at_entry(cpu_only: None) -> None:
+    # Behind its fill kernel the accumulator's kernel waits late and its
+    # release leads the body.  256 CTAs of four warps on 148 SMs are two per
+    # SM: at ``cute_min_blocks_per_mp`` 1 the release is guarded, and the
+    # pad proves the grid resident, so the leading guard gives way too.  The
+    # wait stays where it was, the pad behind it.
+    x = torch.empty(1024, 1024, dtype=torch.bfloat16)
+    bound = cpu_bind(atomic_column_sum, (x,))
+    spec = bound.config_spec
+
+    def body(**config: object) -> list[str]:
+        text = bound.to_code(
+            spec.normalized_config(
+                helion.Config(
+                    block_sizes=[64, 64],
+                    num_threads=[2, 64],
+                    cute_pdl=True,
+                    cute_min_blocks_per_mp=1,
+                    **config,
+                )
+            )
+        )
+        assert _launch(text) == ("(256,)", 128)
+        return [ast.unparse(statement) for statement in _kernel_def(text).body]
+
+    guarded = body()
+    assert guarded[0].startswith("pdl_cta = ")
+    assert guarded[1].startswith("if pdl_cta >= 108:")
+    wait = guarded.index(_WAIT)
+    assert wait > 2
+    padded = body(cute_pdl_spread=True)
+    assert padded[0] == _RELEASE
+    assert padded.count(_RELEASE) == 1 and not any("pdl_cta" in s for s in padded)
+    assert padded.index(_WAIT) == wait - 1
+    assert padded[wait : wait + 2] == [_PAD.format(76801), _KEEP]
+    # The statements between the release and the wait are the guarded
+    # kernel's, and so is everything behind the pad.
+    assert padded[1 : wait - 1] == guarded[2:wait]
+    assert padded[wait + 2 :] == guarded[wait + 1 :]
 
 
 def test_the_spread_knob_rides_on_cute_pdl(cpu_only: None) -> None:

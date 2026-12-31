@@ -180,6 +180,9 @@ def _without(code: str, prefix: str) -> list[str]:
 
 
 _VECTOR = "ir.VectorType.get([8], cutlass.Uint16.mlir_type)"
+# The same packet of bf16 lanes that packed fp32 pairs alone read, which
+# ``widen_lane_words`` loads as words: the load keeps its form and its hint.
+_WORDS = "ir.VectorType.get([4], cutlass.Uint32.mlir_type)"
 
 
 @pytest.mark.parametrize(
@@ -201,9 +204,9 @@ def test_a_lane_packet_takes_its_slots_hint(policy: str, head: str, tail: str) -
     # none, nor does any slot under the default config: plain packets.
     assert len(packets["w"]) == 1, packets
     assert packets["w"][0].startswith(f"{head}w.iterator + "), packets
-    assert packets["w"][0].endswith(f"{_VECTOR}{tail}"), packets
+    assert packets["w"][0].endswith(f"{_WORDS}{tail}"), packets
     for value in (*packets["b"], *_packets(plain, "_helion_affine_load")["w"]):
-        assert value.startswith("cute.arch.load(") and value.endswith(f"{_VECTOR})")
+        assert value.startswith("cute.arch.load(") and value.endswith(f"{_WORDS})")
     # Nothing else changes.
     prefix = "_helion_affine_load"
     assert _without(hinted, prefix) == _without(plain, prefix)
@@ -225,8 +228,10 @@ def test_an_fp16_packet_takes_an_l2_policy() -> None:
 def test_a_spelled_hint_reaches_the_packet() -> None:
     code = _code("spelled", torch.bfloat16, _FLAT)
     packets = _packets(code, "_helion_affine_load")
-    assert packets["w"][0].endswith(", level1_eviction_priority='evict_last')")
-    assert packets["b"][0].endswith(f"{_VECTOR})"), packets
+    assert packets["w"][0].endswith(
+        f"{_WORDS}, level1_eviction_priority='evict_last')"
+    ), packets
+    assert packets["b"][0].endswith(f"{_WORDS})"), packets
 
 
 @pytest.mark.parametrize(

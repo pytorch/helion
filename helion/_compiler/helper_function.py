@@ -110,22 +110,7 @@ def create_combine_function_wrapper(
         return lambda left, right: actual_fn(left, right)
 
     size = len(operands)
-    sig = inspect.signature(actual_fn)
-    # Previously, converting a decorated reduction called the Kernel again
-    # and failed. Use its working eager layout on the newly compilable path.
-    # Plain compiled callbacks and scans retain their existing convention.
-    prefer_eager = reduction_mode == "eager" or (
-        reduction_mode == "compiled" and actual_fn is not combine_fn
-    )
-    count = len(sig.parameters)
-    flat = count == 2 * size if prefer_eager and size > 1 else count >= 4
-    packed_args = (None, None)
-    flat_args = packed_args * size
-    try:
-        sig.bind(*(flat_args if flat else packed_args))
-    except TypeError:
-        sig.bind(*(packed_args if flat else flat_args))
-        flat = not flat
+    flat = _takes_operand_elements(combine_fn, size, reduction_mode)
 
     # Give FX only the actual operands. Passing the original signature would
     # also create placeholders for default parameters Python should supply.
@@ -143,6 +128,56 @@ def create_combine_function_wrapper(
         return fn(*args) if flat else fn(args[:size], args[size:])
 
     return from_flat
+
+
+def _takes_operand_elements(
+    combine_fn: CombineFunction,
+    size: int,
+    reduction_mode: Literal["compiled", "eager"] | None,
+) -> bool:
+    """Whether a combine over ``size`` inputs is called with the elements of
+    its two operands (``fn(*left, *right)``) and not with the two operands
+    as tuples (``fn(left, right)``)."""
+    actual_fn = extract_helper_function(combine_fn)
+    sig = inspect.signature(actual_fn)
+    # Previously, converting a decorated reduction called the Kernel again
+    # and failed. Use its working eager layout on the newly compilable path.
+    # Plain compiled callbacks and scans retain their existing convention.
+    prefer_eager = reduction_mode == "eager" or (
+        reduction_mode == "compiled" and actual_fn is not combine_fn
+    )
+    count = len(sig.parameters)
+    flat = count == 2 * size if prefer_eager and size > 1 else count >= 4
+    packed_args = (None, None)
+    flat_args = packed_args * size
+    try:
+        sig.bind(*(flat_args if flat else packed_args))
+    except TypeError:
+        sig.bind(*(packed_args if flat else flat_args))
+        flat = not flat
+    return flat
+
+
+def reduction_layouts_differ(
+    combine_fn: CombineFunction, operands: torch.Tensor | tuple[torch.Tensor, ...]
+) -> bool:
+    """Whether the eager and the compiled mode of a reduction call
+    ``combine_fn`` with its operands in different layouts
+    (``_takes_operand_elements``): a plain callback over several inputs
+    whose signature binds both two tuples and their elements, with four or
+    more parameters but not two an input. Over two inputs
+    ``def combine(a, b, c=None, d=None, op=torch.add)`` is one: the eager
+    mode takes the elements only for two parameters an input and passes
+    tuples, the compiled mode takes them from four parameters on. (Without
+    ``op`` both pass the four elements.) Its compiled result can then
+    differ from the reference's (KNOWN_GAPS.md,
+    ``ambiguous-multi-input-reduction-callback``)."""
+    if not isinstance(operands, (tuple, list)):
+        return False
+    size = len(operands)
+    return _takes_operand_elements(
+        combine_fn, size, "eager"
+    ) != _takes_operand_elements(combine_fn, size, "compiled")
 
 
 def trace_combine_graph(

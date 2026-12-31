@@ -166,6 +166,7 @@ from ..paged_attention_shared_memory import MMA_DAG_VALUE_RING_TILES_KEY
 from ..paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
 from ..pdl_release import CUTE_PDL_CAPTURE_DEFAULT
 from ..pdl_release import CUTE_PDL_CAPTURE_OVERLAP_KEY
+from ..pdl_release import CUTE_PDL_DEFER_WAIT_KEY
 from ..pdl_release import CUTE_PDL_RELEASE_CHOICES
 from ..pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from ..pdl_release import CUTE_PDL_SPREAD_KEY
@@ -460,6 +461,7 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "cute_pdl_capture_overlap",
         "cute_pdl_release",
         "cute_pdl_spread",
+        "cute_pdl_defer_wait",
         "cute_min_blocks_per_mp",
         "cute_tiles_per_block",
         "cute_end_idle_blocks",
@@ -2602,7 +2604,10 @@ def _normalize_cute_pdl(
     codegen so a flat configuration, which always carries the value, and
     a dict without the key render alike) and only acts when ``cute_pdl``
     is on; ``cute_pdl_spread`` (a boolean) pads the kernel's shared
-    memory to one wave's density and rides on ``cute_pdl`` the same way.
+    memory to one wave's density and rides on ``cute_pdl`` the same way,
+    as does ``cute_pdl_defer_wait`` (a boolean: the wait deferred to the
+    kernel's first written tensor where a captured launch proves that
+    safe, ``pdl_defer_wait``).
     With the knob off a non-default placement stays in the config
     (inert, like every other knob the kernel does not read) so a flat
     configuration survives the unflatten/flatten round trip the search
@@ -2652,12 +2657,25 @@ def _normalize_cute_pdl(
         config.pop(CUTE_PDL_SPREAD_KEY, None)
     elif CUTE_PDL_SPREAD_KEY in config:
         config[CUTE_PDL_SPREAD_KEY] = spread
+    # ``cute_pdl_defer_wait`` (a boolean) rides on ``cute_pdl`` like the
+    # pad. It is in no search layout (a kernel's isolated timing cannot see
+    # where the kernel waits), so only a config that names it holds it.
+    defer = config.get(CUTE_PDL_DEFER_WAIT_KEY, False)
+    if type(defer) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_PDL_DEFER_WAIT_KEY} must be a boolean")
+        defer = False
+    if not pdl and defer is False:
+        config.pop(CUTE_PDL_DEFER_WAIT_KEY, None)
+    elif CUTE_PDL_DEFER_WAIT_KEY in config:
+        config[CUTE_PDL_DEFER_WAIT_KEY] = defer
     if config_spec.has_explicit_pdl:
         # Explicit markers own the wait/release; canonicalize all automatic
         # policies to one identity so search does not retime identical code.
         config["cute_pdl"] = False
         config.pop("cute_pdl_release", None)
         config.pop(CUTE_PDL_SPREAD_KEY, None)
+        config.pop(CUTE_PDL_DEFER_WAIT_KEY, None)
 
 
 def _takes_capture_default(available: bool, config: Mapping[str, object]) -> bool:
@@ -3509,13 +3527,17 @@ def _hold_proposed_capture_policy(
 # carries them, no compiler seed names them, and the configs a search decodes
 # leave them out.  ``cute_scalar_store_policy`` (``scalar_store_policy``),
 # ``cute_narrow_load_hints``, whose hinted 2-byte load measured slower than
-# the plain one, and ``cute_row_lookahead_stages`` (``row_lookahead``), which
+# the plain one, ``cute_row_lookahead_stages`` (``row_lookahead``), which
 # refuses every kernel without a row loop of its form and is pinned where
-# one has it; ``Config`` says that the autotuner searches none of them.
+# one has it, and ``cute_pdl_defer_wait`` (``pdl_defer_wait``), whose
+# effect, running ahead of a predecessor that writes none of the kernel's
+# operands, a kernel's isolated timing cannot see; ``Config`` says that the
+# autotuner searches none of them.
 UNSEARCHED_PROPOSAL_KEYS: tuple[str, ...] = (
     SCALAR_STORE_POLICY_KEY,
     "cute_narrow_load_hints",
     ROW_LOOKAHEAD_KEY,
+    CUTE_PDL_DEFER_WAIT_KEY,
 )
 
 
@@ -6092,6 +6114,22 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_fixed_point_sums",
+        enabled=config_spec.cute_fixed_point_sum_sites,
+        requirement="an fp64 sum in a kernel that reads a bf16 or fp16 tensor",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_lane_quotients",
+        enabled=config_spec.cute_lane_quotient_sites,
+        requirement="two fp64 divisions",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_share_invariant_operands",
         enabled=config_spec.cute_share_invariant_operand_sites,
         requirement=(
@@ -6161,6 +6199,17 @@ def normalize_knobs(
         requirement=(
             "an hl.tile loop over a static extent that loads a float tensor "
             "along its tile, in a kernel without a matmul"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_fold_valid_groups",
+        enabled=bool(config_spec.cute_carried_fold_block_ids),
+        requirement=(
+            "a tile loop that folds its tiles' hl.reduce into loop-carried "
+            "values with the reduction's own combine function"
         ),
         fix_invalid=fix_invalid,
         fill=False,
@@ -7004,6 +7053,151 @@ def _shrink_tile_for_nested_reduction(
     return tile_threads
 
 
+# The longest row an ``hl.reduce`` with a combine function of the user's own
+# reduces persistent: one element per thread of a warp.
+_CUSTOM_REDUCE_PERSISTENT_EXTENT = 32
+
+
+def _reset_persistent_custom_reduce_threads(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> None:
+    """Give every persistent reduction of a custom combine its default
+    thread count where the config names fewer threads than the row's padded
+    extent.
+
+    That fold has one form, an element per thread
+    (``reduce_ops._fold_custom_reduce``): fewer threads would split the row
+    across per-thread lanes, which the lowering refuses.  Every such block
+    with a ``num_threads`` entry is visited, whether or not it has a
+    ``reduction_loops`` slot (an ``hl.arange``-indexed row has none)."""
+    threads = config.get("num_threads")
+    if not isinstance(threads, list) or not config_spec.cute_custom_reduce_block_ids:
+        return
+    loops = config.get("reduction_loops")
+    rolled = {
+        spec.block_id
+        for spec, loop in zip(
+            config_spec.reduction_loops,
+            loops if isinstance(loops, list) else [],
+            strict=False,
+        )
+        if loop is not None
+    }
+    valid = config_spec.num_threads.valid_block_ids()
+    for block_id in config_spec.cute_custom_reduce_block_ids:
+        if block_id in rolled or block_id not in valid:
+            continue
+        index = config_spec.num_threads.block_id_to_index(block_id)
+        extent = config_spec.num_threads.block_id_lookup(block_id).size_hint
+        if (
+            index < len(threads)
+            and isinstance(requested := threads[index], int)
+            and 0 < requested < next_power_of_2(extent)
+        ):
+            threads[index] = 0
+
+
+def _normalize_carried_folds(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> None:
+    """The layouts a carried fold takes (``carried_fold_lowering``).
+
+    One thread on the fold's tile folds alone, wherever its loop stands and
+    whatever else the launch holds.  Several threads join behind the loop,
+    which takes a thread group that the lowering can prove: the tile among
+    the blocks whose threads may join
+    (``ConfigSpec.cute_carried_fold_joining_block_ids``), every other tile
+    with one cell a thread (no lane loop around the collective), and the
+    tile's threads with the threads of the other tiles below them either
+    powers of two within one warp or, with no thread below, whole warps of
+    the CTA.  Any other config folds on one thread: the tile keeps its size,
+    whose elements are then the thread's lanes.
+
+    The fold's lanes are lanes of the tile's own loop (packets of vector
+    lanes where the tile takes a vector width), so the knobs that move
+    another block's lanes into the loop (``cute_grid_lane_jam``,
+    ``cute_vloop_sink``), split the loop (``cute_tail_peel``) or cut the
+    tile across a cluster are off.  So is ``cute_accumulate_stores``, which
+    asks for the sink (``normalize_knobs`` checked that ahead of this) and
+    goes with it, as in ``vloop_sink_off_config``.  Where a fold's tile
+    keeps several threads, ``cute_tiles_per_block`` is off too: a pack puts
+    the tiles of a one-element grid axis on a thread axis that no config
+    sequence counts, below the threads that join.
+    """
+    folds = config_spec.cute_carried_fold_block_ids
+    if not folds:
+        return
+    axes = _tile_axis_threads(
+        config_spec, config, _reduction_axis_block_ids(config_spec)
+    )
+    block_sizes = cast("list[int]", config.get("block_sizes", []) or [])
+    joins = False
+    for block_id in folds:
+        threads = axes.get(block_id, ("", 1))[1]
+        if threads <= 1:
+            continue
+        below = 1
+        cells_on_threads = True
+        for spec in config_spec.block_sizes:
+            if spec.block_id == block_id:
+                continue
+            other = axes.get(spec.block_id, ("", 1))[1]
+            below *= other
+            size = config_spec.block_sizes.config_get(block_sizes, spec.block_id, 1)
+            cells_on_threads &= not isinstance(size, int) or size <= other
+        if (
+            block_id in config_spec.cute_carried_fold_joining_block_ids
+            and cells_on_threads
+            and not threads & (threads - 1)
+            and not below & (below - 1)
+            and (below * threads <= 32 or (below == 1 and threads % 32 == 0))
+        ):
+            joins = True
+            continue
+        num_threads = config.get("num_threads")
+        if not isinstance(num_threads, list):
+            num_threads = [0] * len(config_spec.num_threads)
+            config["num_threads"] = num_threads
+        if block_id in config_spec.num_threads.valid_block_ids():
+            num_threads[config_spec.num_threads.block_id_to_index(block_id)] = 1
+    for key in (
+        "cute_grid_lane_jam",
+        "cute_vloop_sink",
+        "cute_accumulate_stores",
+        "cute_tail_peel",
+    ):
+        if config.get(key):
+            config[key] = False
+    if config.get("cute_cluster_n", 1) != 1:
+        config["cute_cluster_n"] = 1
+    if config.get("cute_cluster_warp_online"):
+        config["cute_cluster_warp_online"] = False
+    if joins and config.get("cute_tiles_per_block", 1) != 1:
+        config["cute_tiles_per_block"] = 1
+
+
+def _normalize_fold_valid_groups(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> None:
+    """``cute_fold_valid_groups`` is off where no carried fold has a group
+    of trace-time lanes to copy: ``cute_lane_unroll`` at 1 (or reset) and no
+    packet of vector lanes on a fold's tile."""
+    if not config.get("cute_fold_valid_groups"):
+        return
+    folds = config_spec.cute_carried_fold_block_ids
+    widths = config.get("cute_vector_widths")
+    packets = isinstance(widths, list) and any(
+        isinstance(width, int) and width > 1
+        for block_id in folds
+        if block_id in config_spec.cute_vector_widths.valid_block_ids()
+        and (index := config_spec.cute_vector_widths.block_id_to_index(block_id))
+        < len(widths)
+        for width in (widths[index],)
+    )
+    if not folds or (config.get("cute_lane_unroll", 1) == 1 and not packets):
+        config["cute_fold_valid_groups"] = False
+
+
 def normalize_reduction_threads(
     config_spec: ConfigSpec,
     config: dict[str, object],
@@ -7132,8 +7326,10 @@ def normalize_reduction_threads(
                 if available // fixed_threads >= 2:
                     available //= fixed_threads
 
-            def chunk_of(spec: ReductionLoopSpec) -> int:
+            def chunk_of(spec: ReductionLoopSpec, custom: bool) -> int:
                 chunk = min(spec.size_hint, available)
+                if custom:
+                    chunk = min(chunk, _CUSTOM_REDUCE_PERSISTENT_EXTENT)
                 if config_spec.max_reduction_loop is not None:
                     chunk = min(chunk, config_spec.max_reduction_loop)
                 # The chunk the flat search space holds for it, so that a
@@ -7160,6 +7356,13 @@ def normalize_reduction_threads(
                     break
                 if _skip_inactive_epilogue_rr(spec):
                     continue
+                # A combine function of the user's own joins the threads of
+                # one warp (``reduce_ops._fold_custom_reduce``), one element
+                # each when persistent: a longer row rolls.
+                custom = (
+                    spec.block_id in config_spec.cute_custom_reduce_block_ids
+                    and spec.size_hint > _CUSTOM_REDUCE_PERSISTENT_EXTENT
+                )
                 if (
                     enclosed
                     and new_loops[i] is None
@@ -7169,9 +7372,9 @@ def normalize_reduction_threads(
                         config_spec, config, spec.block_id
                     )
                 ):
-                    new_loops[i] = chunk_of(spec)
+                    new_loops[i] = chunk_of(spec, custom)
                     changed = True
-                elif new_loops[i] is None and spec.size_hint > available:
+                elif new_loops[i] is None and (spec.size_hint > available or custom):
                     # When other_threads consumes the entire CuTe 1024 thread
                     # budget there is no thread budget left for the reduction
                     # axis. A chunk of 1 is invalid (LoopedReductionStrategy
@@ -7199,11 +7402,12 @@ def normalize_reduction_threads(
                         continue
                     forms_register_tile = (
                         register_tiles
+                        and not custom
                         and cute_config_forms_register_tile(
                             config_spec, config, spec, available
                         )
                     )
-                    if (
+                    if not custom and (
                         forms_register_tile
                         or _cute_config_forms_one_vector_lane(
                             config_spec, config, spec, available
@@ -7236,10 +7440,22 @@ def normalize_reduction_threads(
                         register_tile = register_tile or forms_register_tile
                         continue
                     if override_persistence and spec.override_persistent:
+                        if custom:
+                            # Lanes would split the row a custom combine
+                            # joins one element a thread, so the override's
+                            # None is refused: ``ConfigSpec.normalize``
+                            # rolls the row as without it, with a warning.
+                            raise InvalidConfig(
+                                f"cute backend: reduction_loops[{i}]=None keeps "
+                                f"{spec.size_hint} elements persistent, more "
+                                f"than the {_CUSTOM_REDUCE_PERSISTENT_EXTENT} "
+                                "an hl.reduce with a custom combine function "
+                                "joins on one warp"
+                            )
                         # The override's None holds: the threads left walk
                         # the row in lanes rather than in a loop of chunks.
                         continue
-                    new_loops[i] = chunk_of(spec)
+                    new_loops[i] = chunk_of(spec, custom)
                     changed = True
                 elif (
                     new_loops[i] is None
@@ -7261,6 +7477,7 @@ def normalize_reduction_threads(
                     register_tile = True
             if changed:
                 config["reduction_loops"] = new_loops
+    _reset_persistent_custom_reduce_threads(config_spec, config)
     if not register_tile:
         # The register-tile schedule knobs mean nothing without the tile
         # (a one-vector persistent lane over an admitted reduction block);
@@ -8345,6 +8562,12 @@ def cute_flat_fields(
             # packet and no proven predicate, a shared-memory reduce in a loop
             # with a partial tile) the loop stays whole (``peel_vector_tails``).
             fields["cute_tail_peel"] = BooleanFragment()
+        if config_spec.cute_carried_fold_block_ids:
+            # A carried fold's groups of trace-time lanes in two copies: one
+            # for a group whose index conditions all hold, its selects
+            # resolved and its constants folded through the combine, and the
+            # general one (``carried_fold_lowering``).
+            fields["cute_fold_valid_groups"] = BooleanFragment()
         if staged_load_offered(config_spec):
             # A CTA's loads of one tensor read from a shared-memory image of
             # its footprint, which the CTA fills with 16-byte packets; the
@@ -8458,6 +8681,17 @@ def cute_flat_fields(
             # list's length in every block that has work. On unless a config says
             # otherwise (``register_idle_blocks_coverage`` has the measurements).
             fields["cute_end_idle_blocks"] = EnumFragment(choices=(True, False))
+        if config_spec.cute_fixed_point_sum_sites:
+            # The fp64 sums of 16-bit floats' deviations and of their
+            # squares in integers; each sum the kernel's own with part of
+            # it exact, a few integer instructions an element for four
+            # fp64 ones.
+            fields["cute_fixed_point_sums"] = BooleanFragment()
+        if config_spec.cute_lane_quotient_sites:
+            # Two fp64 quotients of a reduction's thread group by one
+            # division, in the two halves of the group's lanes; the same
+            # bits, one division's fp64 instructions less a warp.
+            fields["cute_lane_quotients"] = BooleanFragment()
         if config_spec.cute_pipeline_row_packet_sites:
             # A looped sweep's other row packets issued a trip ahead beside
             # its first (``pipeline_inner_loads._other_packets``); bitwise
@@ -8879,7 +9113,16 @@ def cute_flat_fields(
         # registers (32 and 40 warps/SM): a latency-bound
         # pointwise chain that ptxas leaves at 60 registers
         # (better-benchmark's gsw_dHdT, one element per thread)
-        # measured faster at 48.  A count the block cannot reach (more than 2048
+        # measured faster at 48.  5 and 7 are those caps for
+        # 256-thread CTAs (51 and 36 registers): a row held in
+        # registers at 32 bf16 elements a thread, which ptxas
+        # leaves at 64 registers (4 CTAs per SM), ran 4% faster
+        # at 5 (48 registers, nothing spilled) and 11% and 72%
+        # slower at 6 and 7, which spill (RMSNorm bf16
+        # [32768, 8192] on GB300: 162.5, 155.7, 180.3 and 280.1 us
+        # per call).  The count that helps is the one just short
+        # of spilling, so every count a CTA size can reach is a
+        # choice.  A count the block cannot reach (more than 2048
         # threads per SM) is ignored by ptxas, as 6 already is for
         # 512 threads.  A count is also a grant: at 0 ptxas holds the
         # registers under occupancy thresholds of its own, issuing some
@@ -8896,7 +9139,7 @@ def cute_flat_fields(
             and not config_spec.matmul_facts
         ):
             fields["cute_min_blocks_per_mp"] = EnumFragment(
-                choices=(0, 1, 2, 3, 4, 6, 8, 10)
+                choices=(0, 1, 2, 3, 4, 5, 6, 7, 8, 10)
             )
         # Several one-element grid tiles per CTA (thread sub-groups):
         # tiny-tile kernels are CTA-dispatch bound.
@@ -10013,7 +10256,9 @@ class CuteSearchSurface(BackendSearchSurface):
             wide_persistent_rows=wide_persistent_rows,
             rows_inside_lanes=rows_inside_lanes,
         )
+        _normalize_carried_folds(config_spec, config)
         _normalize_cute_lane_knobs(config_spec, config)
+        _normalize_fold_valid_groups(config_spec, config)
 
     def normalize_after_defaults(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool

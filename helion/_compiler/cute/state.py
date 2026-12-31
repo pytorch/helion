@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from .bf16_kv_attention import Bf16KvAttentionMatch
     from .bf16_kv_attention import Bf16KvAttentionPlan
     from .block_scaled_mma import NativeBlockScaledPlan
+    from .carried_fold_lowering import CarriedFoldPlan
     from .chunk_prepare import CuteChunkPreparePlan
     from .chunk_recurrence import CuteChunkRecurrencePlan
     from .collective_matmul import CollectiveMmaSite
@@ -108,6 +109,7 @@ if TYPE_CHECKING:
     from .packet_scans import PacketScan
     from .packet_scans import PacketScanRow
     from .parallel_row_sum import RowSumAnchor
+    from .pdl_defer_wait import DeferredWait
     from .register_region import RegisterRegionPlan
     from .resident_reductions import ResidentReductionLayout
     from .resident_sequence import SequenceRegion
@@ -374,6 +376,16 @@ class CuteCodegenState:
     # of a CTA take differently, and whether one more barrier can hang the kernel
     # (``loop_lengths.py``).
     divergent_calls: DivergentCalls | None = None
+    # The carried folds planned for the device loops (``carried_fold_lowering``):
+    # by the name their markers carry the fold's state in, by the nodes of
+    # their loops' reductions and updates, and by the loops' instances.
+    carried_folds: dict[str, CarriedFoldPlan] = dataclasses.field(default_factory=dict)
+    carried_fold_nodes: dict[Node, CarriedFoldPlan] = dataclasses.field(
+        default_factory=dict
+    )
+    carried_fold_loops: dict[int, CarriedFoldPlan] = dataclasses.field(
+        default_factory=dict
+    )
     uses_matmul: bool = False
     # Count declarations, not False-to-True transitions: an unrelated
     # matmul path must not inherit a register chain's shape-bake exemption.
@@ -1217,6 +1229,10 @@ class CuteLaneState:
     # from its loader's tail (where it renders ``cute_pdl_release:
     # loader_tail``), so ``passes.pdl`` places no release of its own.
     pdl_loader_tail_release: bool = False
+    # The wait-mode argument ``cute_pdl_defer_wait`` gave this kernel and
+    # the tensors it may write (``pdl_defer_wait.reserve``); None for a
+    # kernel the knob does not shape.
+    pdl_deferred_wait: DeferredWait | None = None
     # SASS-level checks the launcher runs on the compiled kernel before
     # its first launch (``helion.runtime.cute.sass_check``), declared by
     # the emitters whose instruction forms the DSL's assembler has
