@@ -2690,8 +2690,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
 
         - the element size has packets: the class the knob is offered on
           (``cute_staged_batched_store_sites``, by the proof's own table);
-        - the stored tensor's base is on a packet and its storage is proven
-          apart from the loaded tensor's (``base_aligned_for_seed``,
+        - the stored tensor's base is on a packet and it is proven to share no
+          element with the loaded tensor (``base_aligned_for_seed``,
           ``tensor_pairs_with_proven_disjoint_storage``: the proofs the
           pass reads, as a seed can ask them);
         - the grid has no more blocks than the proof evaluates

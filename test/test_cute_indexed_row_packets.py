@@ -681,8 +681,9 @@ def _rolled_lanes(spec: Any, seed: helion.Config) -> int:
 
 @pytest.mark.parametrize("form", ["transposed", "cat"])
 def test_a_rolled_seed_is_seeded_again_with_predicated_packets(form: str) -> None:
-    # With one of the two options these seeds keep a load or a select per lane, and
-    # no other family sets both.
+    # With one of the two options a cat keeps a load or a select per lane.  (The
+    # transposed row has its packets from ``cute_indexed_packets`` alone.)  No other
+    # family sets both.
     bound = cpu_bind(_row, (*_args(torch.bfloat16), _FORMS.index(form)))
     spec = bound.config_spec
     options = {"cute_indexed_packets": True, "cute_guarded_lanes": True}

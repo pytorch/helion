@@ -214,8 +214,9 @@ class RetryPolicy:
     policy sets the field's default); ``repair`` returns the config of that
     pass (or ``None`` to let the signal propagate) and may record on the
     compile environment what the next pass must withhold; ``scope`` brackets
-    every pass of one ``generate_ast`` call so such records are restored
-    afterwards.  The default retries nothing: ``except ()`` catches nothing.
+    every pass of one generation so such records are restored afterwards (``run``
+    may generate more than once in a ``generate_ast`` call).  The default retries
+    nothing: ``except ()`` catches nothing.
     """
 
     signals: tuple[type[BaseException], ...] = ()

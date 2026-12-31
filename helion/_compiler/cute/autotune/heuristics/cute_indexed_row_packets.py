@@ -1,9 +1,12 @@
 """Seeds that load a rolled row's packets through an index or under a mask.
 
 A row that ``reduction_loops`` rolls and that the kernel reads through an index
-tensor (a transposed row, ``x[64 * (r // 32) + r % 32]``) or under a mask (a part
-of a cat) needs two options to load as an unmasked row does.  On its own, each
-leaves work for every lane (one vector lane of 16-byte packets, bf16):
+tensor loads as packets with ``cute_indexed_packets`` where the index steps by one
+from a multiple of the packet's width.  That is enough if the index is proven to
+stay in the tensor as well, as of a transposed row (``x[64 * (r // 32) + r % 32]``).
+A row under a mask (a part of a cat) or at an index without that proof (a row at a
+gathered base, ``x[1024 * idx[y] + r]``) needs ``cute_guarded_lanes`` too, or each lane
+keeps a select (one vector lane of 16-byte packets, bf16):
 
     # neither: a load per element
     for lane in range(8):

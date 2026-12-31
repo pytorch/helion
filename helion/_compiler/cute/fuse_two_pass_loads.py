@@ -4183,9 +4183,10 @@ def fuse_two_pass_loads(
     path so kernels with 2-D / 3-D thread blocks (layernorm,
     block-pointer softmax) don't have rows clobber each other's slots.
 
-    ``proven_disjoint_tensor_pairs`` contains only argument-name pairs whose
-    allocations cannot overlap.  Distinct argument names are otherwise
-    conservatively treated as aliases across every store or atomic write.
+    ``proven_disjoint_tensor_pairs`` contains only argument-name pairs that
+    share no element (``DeviceFunction.proven_disjoint_tensor_pairs``).  Distinct
+    argument names are otherwise conservatively treated as aliases across every
+    store or atomic write.
 
     ``proven_tensor_stride_values`` supplies cache-keyed exact strides for the
     injectivity proof used by an in-place consume sweep. Without that proof,

@@ -1795,10 +1795,10 @@ def _tensors_lie_apart(
     *,
     registers: frozenset[str] = frozenset(),
 ) -> bool:
-    """Whether each access in ``nodes`` names its tensor, and every two tensors have
-    storages proven apart.  Two views of one storage, as ``b = a.view(8, 4)``, do not:
-    their subscripts do not tell whether they reach one element.  ``registers`` names
-    packets: ``packet[lane]`` reads no memory."""
+    """Whether each access in ``nodes`` names its tensor, and every two tensors are
+    proven to share no element.  Two views such as ``a`` and ``b = a.view(8, 4)`` are
+    not: their subscripts do not tell whether they reach one element.  ``registers``
+    names packets: ``packet[lane]`` reads no memory."""
     names = frozenset[str]().union(*map(_tensor_names, nodes)) - registers
     return all(
         _addressed_tensors(_address_base(address))
@@ -1905,7 +1905,8 @@ def place_kept_lane_loops(
     own. The new loops the split built to accumulate and consume the
     reduction are separate, even when they use the same lane variable.
     Movement across another argument's stores in an enclosing loop needs
-    a storage proof (``proven_disjoint_tensor_pairs``). If one pass cannot
+    a proof that the two share no element
+    (``proven_disjoint_tensor_pairs``). If one pass cannot
     preserve the order, try two (``_split_enclosing_loop``). With neither
     placement an enclosing loop keeps its original body, which can still
     repeat an access. A loop with shares retains its existing refusal.
@@ -1947,7 +1948,7 @@ def _order_enclosing_accesses(
     renames: Mapping[str, str],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]],
 ) -> list[_Statement]:
-    """Order each write against all accesses that could share its storage.
+    """Order each write against all accesses that could share an element with it.
 
     In particular, two overlapping arguments can have different fake storages
     under static shapes. Give each write every tensor it may reach, both for
