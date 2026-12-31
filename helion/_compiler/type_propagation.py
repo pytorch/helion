@@ -2671,9 +2671,27 @@ class TypePropagation(ast.NodeVisitor):
     def visit_Assert(self, node: ast.Assert) -> TypeInfo:
         # Visit the test expression for type checking, but ignore the result
         self.visit(node.test)
-        # Visit the optional message expression if present
-        if node.msg is not None:
-            self.visit(node.msg)
+        if node.msg is None:
+            return NoType(origin=self.origin())
+        # Python evaluates the message only where the test fails, and then a launch
+        # follows only where a ``try`` catches the error.  With a name that the message
+        # assigns again, as in
+        #     assert n > 2, (rows := x)
+        # a kernel that stores into ``rows`` would store into ``x``.
+        # (Behind the message ``self.scope`` can be another one: a nested function with
+        # a host loop leaves its own open.)
+        scope = self.scope
+        before = dict(scope.variables)
+        self.visit(node.msg)
+        if not any(
+            type(outer).__name__ in ("Try", "TryStar")
+            for outer in ExtendedAST.current()
+        ):
+            assigned, scope.variables = scope.variables, before
+            for name, info in assigned.items():
+                if scope.maybe_get(name) is None:
+                    # A later message may read it.
+                    scope.set(name, info)
         return NoType(origin=self.origin())
 
     # pyrefly: ignore [bad-assignment, bad-param-name-override, bad-override-mutable-attribute]
