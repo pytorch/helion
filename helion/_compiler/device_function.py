@@ -652,6 +652,9 @@ class DeviceFunction:
         self._grid_length_checks: set[str] = set()
         self._host_grid_operands: dict[sympy.Expr, str] = {}
         self.replayed_roundings: set[ast.AST] = set()
+        # What the lowering of a node read in place of an operand
+        # (``Backend.exchanged_node_operands``).
+        self.exchanged_operands: dict[torch.fx.Node, dict[torch.fx.Node, ast.AST]] = {}
         self._scale_values: dict[tuple[ScaleExpression, str | None], str] = {}
         self._scalar_doubles: dict[str, str] = {}
         self.signed_host_grid_bounds: set[sympy.Expr] = set()

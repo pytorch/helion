@@ -24,6 +24,7 @@ from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..dtype_utils import wrapped_integer
 from .reduce_ops import _register_helper_function
 from .reduce_ops import interpreter_hasattr
 from .tracing_ops import _tile_mask_expr
@@ -191,14 +192,12 @@ def _simplify_combine_views(graph: torch.fx.Graph) -> None:
                 continue
             node.meta["singleton_combine_view"] = True
         elif node.target is torch.ops.prims.iota.default:
-            from ..inductor_lowering_extra import _wrapped_integer
-
             start = node.kwargs["start"]
             dtype = node.meta["val"].dtype
             # arange wraps an out-of-range start in its integer dtype.
             # Some interpreter constant builders require it in range.
             if isinstance(start, int) and is_integer_dtype(dtype):
-                start = _wrapped_integer(start, dtype)
+                start = wrapped_integer(start, dtype)
             node.target = _ATEN.full.default
             node.args = ([], start)
             node.kwargs = {k: node.kwargs[k] for k in ("dtype", "device")}

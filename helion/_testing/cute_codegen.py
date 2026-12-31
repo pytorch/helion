@@ -1078,7 +1078,8 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
         is_distributed: bool = False,
         wide_empty_grid: bool = False,
     ) -> None:
-        assert device.type in ("cpu", "cuda")
+        # (Meta tensors have the layout of memory that no test can allocate.)
+        assert device.type in ("cpu", "cuda", "meta")
         old_init(
             env,
             torch.device("cuda:0"),

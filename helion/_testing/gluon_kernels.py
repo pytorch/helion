@@ -744,6 +744,18 @@ def live_mm_scale_mm(
     return out
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def gather_wrapping_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Columns 120 to 127 of ``rows``.  From lane 8 on the int32 sum is below 0, so each
+    column is 2**32 below the one that the box has, and outside of the cache."""
+    out = torch.empty([*rows.shape, 64], dtype=cache.dtype, device=cache.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        columns = (hl.arange(64, dtype=torch.int32) + 2147483640).to(torch.int64)
+        columns = columns - 2147483520
+        out[tile_b.begin, :, :] = cache[rows[tile_b.begin, :], columns]
+    return out
+
+
 @helion.kernel(
     static_shapes=True,
     backend="gluon",

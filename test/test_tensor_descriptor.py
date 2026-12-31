@@ -3085,6 +3085,56 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
                 self.assertIn("part_desc.load([", code)
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfRefEager("asserts the generated code")
+    @skipIfTileIR(
+        "TileIR takes pointer atomics, which write outside of the tensor here"
+    )
+    def test_a_box_whose_index_wraps_inside(self):
+        """The int32 sum wraps at row 12: the rows ahead of it are in the tensor, or those
+        behind it.  Each side is loaded, stored and added to by itself."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def move_rows(x, part, start, back, out, moved, added):
+            for col in hl.tile(x.size(1)):
+                rows = hl.arange(16, dtype=torch.int32) + start[0]
+                front = rows.to(torch.int64) - 2147483628
+                part_front = hl.load(part, [front, col], (front >= 0)[:, None])
+                rows = rows.to(torch.int64) + 2147483648 + back[0]
+                part_back = hl.load(part, [rows, col], (rows < 48)[:, None])
+                out[:, col] = part_front - part_back
+                hl.store(moved, [rows, col], x[:, col], (rows < 48)[:, None])
+                hl.atomic_add(added, [front, col], x[:, col], sem="relaxed")
+
+        x = torch.randn(16, 64, device=DEVICE)
+        part = torch.randn(48, 64, device=DEVICE)
+        for back in (0, 16):
+            with self.subTest(back=back):
+                out, moved, added = (torch.zeros_like(v) for v in (x, part, part))
+                start = torch.tensor([2**31 - 12], dtype=torch.int32, device=DEVICE)
+                shift = torch.tensor([back], device=DEVICE)
+                code, _ = code_and_output(
+                    move_rows,
+                    (x, part, start, shift, out, moved, added),
+                    block_sizes=[16],
+                    indexing="tensor_descriptor",
+                    atomic_indexing="tensor_descriptor",
+                )
+                for access in (
+                    "part_desc.load(",
+                    "moved_desc.store(",
+                    "added_desc.atomic_add(",
+                ):
+                    self.assertIn(access, code)
+                loaded = torch.cat((part[8:20], -part[back : back + 4]))
+                torch.testing.assert_close(out, loaded, rtol=0, atol=0)
+                expected = torch.zeros_like(part)
+                expected[back : back + 4] = x[12:]
+                torch.testing.assert_close(moved, expected, rtol=0, atol=0)
+                expected = torch.zeros_like(part)
+                expected[8:20] = x[:12]
+                torch.testing.assert_close(added, expected, rtol=0, atol=0)
+
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     @skipIfTileIR("tileir does not take host_tensor_descriptors")
     @skipIfRefEager("checks generated code")
