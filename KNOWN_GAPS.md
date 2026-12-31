@@ -3094,7 +3094,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Why deferred: Four analyses assume a load has the shape of its host
   tensor. They need a shared mapping from subscript entries to host
   and value dimensions, with gradients checked across all forms.
-- Pinned by: none.
+- Pinned by: `test_literal_index_does_not_set_the_iteration[16]` in
+  `test/test_autodiff_whole_inputs.py`, which expects the bare int's
+  gradient to fail in 16-wide backward tiles.
 
 ## autodiff-whole-read-tiled-by-its-length
 

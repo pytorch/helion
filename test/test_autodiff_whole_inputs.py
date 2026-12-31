@@ -23,16 +23,34 @@ pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["triton", "cute"])]
 
 
 def _backward(
-    kernel: Kernel[object], grad_out: torch.Tensor, *args: torch.Tensor
+    kernel: Kernel[object],
+    grad_out: torch.Tensor,
+    *args: torch.Tensor,
+    block_size: int | None = 16,
 ) -> tuple[torch.Tensor, ...]:
     """``helion.experimental.backward`` without a GPU.
 
     The forward binds against a modelled device, which gives the backward its
-    graph, and the generated backward runs in eager reference mode.
+    graph, and the generated backward runs in eager reference mode. There an
+    ``hl.tile`` without a block size takes its whole extent in one tile, in
+    which reading an input whole and by tile give the same numbers, so here
+    it takes tiles of ``block_size``; ``None`` keeps the one tile.
     """
+    tile_ref = hl.tile._ref_fn
+
+    def tile_in_blocks(
+        begin_or_end: object, end_or_none: object, given: object
+    ) -> object:
+        return tile_ref(
+            begin_or_end, end_or_none, block_size if given is None else given
+        )
+
     with cpu_render_target():
         kernel.bind(args)
-        with patch.dict(os.environ, {"HELION_INTERPRET": "1"}):
+        with (
+            patch.dict(os.environ, {"HELION_INTERPRET": "1"}),
+            patch.object(hl.tile, "_ref_fn", tile_in_blocks),
+        ):
             grads = helion.experimental.backward(kernel, grad_out, *args)
     return grads if isinstance(grads, tuple) else (grads,)
 
@@ -52,6 +70,14 @@ def _backward_and_source(
         grads = _backward(kernel, grad_out, *args)
     (source,) = sources
     return grads, source
+
+
+@helion.kernel(autotune_effort="none")
+def _count_against_whole(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = (x[tile].unsqueeze(1) > t[None, :]).sum(1) * x[tile]
+    return out
 
 
 @helion.kernel(autotune_effort="none")
@@ -560,15 +586,46 @@ def test_input_loaded_first_by_literal_index_does_not_set_the_loop() -> None:
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
-def test_literal_index_does_not_set_the_iteration() -> None:
-    # y[0] reads no tile of y, so the loop still spans x and grad_y sums
-    # every element of grad_out.
+@pytest.mark.parametrize(
+    "block_size",
+    [
+        None,
+        pytest.param(
+            16,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="autodiff-subscript-entries-by-position",
+            ),
+        ),
+    ],
+)
+def test_literal_index_does_not_set_the_iteration(block_size: int | None) -> None:
+    # y[0] reads no tile of y, so the loop still spans x, and in one tile
+    # grad_y sums every element of grad_out. In smaller tiles each tile
+    # stores its own sum into the one element of grad_y.
     torch.manual_seed(0)
     x = torch.randint(0, 5, (64,))
     y = torch.randn(1)
     grad_out = torch.randn(64)
-    _, grad_y = _backward(_literal_index, grad_out, x, y)
+    _, grad_y = _backward(_literal_index, grad_out, x, y, block_size=block_size)
     torch.testing.assert_close(grad_y, (grad_out * x).sum().reshape(1))
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_count_against_a_whole_read_spans_every_tile() -> None:
+    # t is as long as x, so a backward that read t by tile would count each
+    # element of x against one tile of t, which only tiles smaller than x
+    # show.
+    torch.manual_seed(0)
+    x = torch.randn(64)
+    t = torch.randn(64)
+    grad_out = torch.randn(64)
+    x_ref = x.clone().requires_grad_(True)
+    ((x_ref.unsqueeze(1) > t[None, :]).sum(1) * x_ref).backward(grad_out)
+    grad_x, grad_t = _backward(_count_against_whole, grad_out, x, t)
+    torch.testing.assert_close(grad_x, x_ref.grad)
+    torch.testing.assert_close(grad_t, torch.zeros_like(t))
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
