@@ -5213,6 +5213,19 @@ def _short_row_seeds(bound: BoundKernel, itemsize: int) -> list[dict[str, object
     ]
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_transpose_in(
+    x: torch.Tensor, z_low: hl.constexpr, y_high: hl.constexpr
+) -> torch.Tensor:
+    """``_batched_transpose_scale`` with a range of its own for the blocks of z and y."""
+    block_z = hl.register_block_size(z_low, 16)
+    block_y = hl.register_block_size(1, y_high)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile(x.shape, block_size=[block_z, block_y, None]):
+        out[tile_n, tile_c, tile_s] = x[tile_n, tile_c, tile_s] * 2
+    return out
+
+
 def test_short_rows_get_a_tile_of_4_kb() -> None:
     """Rows of 8 bf16 cut the tile of a line to 64 y by 8 x, 1 KB.  Two lines of y
     and two z make it 4 KB, and where y is short, more z do.  fp32 gets no such tile."""
@@ -5222,8 +5235,11 @@ def test_short_rows_get_a_tile_of_4_kb() -> None:
             ((512, 192, 8, bf16), ([2, 128, 8], [1, 64, 1], [1, 1, 8])),
             ((512, 40, 8, bf16), ([8, 32, 8], [1, 32, 1], [1, 1, 8])),
             ((512, 192, 16, bf16), ([1, 128, 16], [1, 64, 1], [1, 1, 16])),
-            # No more z than there are.
-            ((1, 192, 8, bf16), ([1, 128, 8], [1, 64, 1], [1, 1, 8])),
+            # No more z than there are, and none beyond the last one where y is high.
+            ((1, 256, 8, bf16), ([1, 128, 8], [1, 64, 1], [1, 1, 8])),
+            ((512, 256, 8, bf16), ([2, 128, 8], [1, 64, 1], [1, 1, 8])),
+            ((513, 256, 8, bf16), ([1, 256, 8], [1, 64, 1], [1, 1, 8])),
+            ((513, 384, 8, bf16), ([1, 256, 8], [1, 64, 1], [1, 1, 8])),
         ):
             bound = cpu_bind(_batched_transpose_scale, (_transposed(n, y, x, dtype),))
             seeds = _short_row_seeds(bound, dtype.itemsize)
@@ -5232,6 +5248,41 @@ def test_short_rows_get_a_tile_of_4_kb() -> None:
                 bound.config_spec.normalized_config(helion.Config(**seeds[0]))
             )
             assert "_cta_image" in code
+        # 200 y leave no higher tile, also where the rows of x are 256 apart.  Nor do
+        # rows of 256 that lie 64 apart, over one another.  Rows of 383, or 301 apart,
+        # take no packets.
+        apart = _transposed(513, 256, 8, bf16)[:, :200]
+        over = torch.empty(5, 704, dtype=bf16).unfold(1, 256, 64).transpose(1, 2)
+        odd = _transposed(513, 384, 8, bf16)[:, :383]
+        for x, tile in (
+            (_transposed(513, 200, 8, bf16), [2, 128, 8]),
+            (apart, [2, 128, 8]),
+            (over, [4, 64, 8]),
+            (odd, [2, 128, 8]),
+            (_transposed(513, 301, 8, bf16)[:, :300], [2, 128, 8]),
+            (_transposed(513, 384, 8, bf16)[:, :382], [1, 256, 8]),
+        ):
+            seeds = _short_row_seeds(cpu_bind(_batched_transpose_scale, (x,)), 2)
+            assert _tiles(seeds) == [(tile, [1, 64, 1], [1, 1, 8])]
+        # 64 y of fp32 are two lines, by four z also where some of these are left over.
+        for n, tile in ((2, [2, 64, 8]), (512, [4, 64, 8]), (513, [4, 64, 8])):
+            args = (_transposed(n, 256, 8, fp32),)
+            seeds = _short_row_seeds(cpu_bind(_transposed_as_bf16, args), 2)
+            assert _tiles(seeds)[-1][0] == tile
+        # int16 loads as bf16 does.
+        for y, tile in ((384, [1, 256, 8]), (383, [2, 128, 8])):
+            args = (_transposed(513, 384, 8, torch.int16)[:, :y],)
+            seeds = _short_row_seeds(cpu_bind(_transposed_as_bf16, args), 2)
+            assert _tiles(seeds)[-1][0] == tile
+        # A range that the kernel registers keeps the tile.
+        for z_low, y_high, tile in (
+            (1, 128, [2, 128, 8]),
+            (2, 512, [2, 128, 8]),
+            (1, 512, [1, 256, 8]),
+        ):
+            args = (_transposed(513, 256, 8, bf16), z_low, y_high)
+            seeds = _short_row_seeds(cpu_bind(_batched_transpose_in, args), 2)
+            assert _tiles(seeds) == [(tile, [1, 64, 1], [1, 1, 8])]
         # Rows of 48 bytes, of 14, which take no packets, and of fp32.
         for x, dtype in ((24, bf16), (7, bf16), (8, fp32), (4, fp32)):
             args = (_transposed(512, 192, x, dtype),)
@@ -6677,6 +6728,8 @@ class TestCuteTransposedStoreSeeds(TestCase):
         # The last tile of z and of y is a part of one.
         for dtype, (n, y, x) in (
             (torch.bfloat16, (37, 200, 8)),
+            # (An odd number of z and room for a higher tile: one z a tile.)
+            (torch.bfloat16, (37, 300, 8)),
             (torch.bfloat16, (9, 60, 100)),
             (torch.bfloat16, (9, 74, 64)),
             (torch.int32, (9, 152, 40)),
