@@ -55,7 +55,8 @@ first element alone is under the mask is one value for two bases), while
 the radices of the parts may tell the threads apart, so terms that are plain
 sums are compared as such too (``_plain_sum``), and so are two indices whose
 quotients and remainders by one number are equal (``e = base + lane`` in the
-address ``288 * (e // 286) + e % 286``).  A conjunct bounding the
+address ``288 * (e // 286) + e % 286``), where the kernel has the same numbers
+as the model (``_is_exact``).  A conjunct bounding the
 index by a uniform value instead (the end a kernel argument: a dynamic
 shape's size, a segment's end every thread loads alike) makes that value a
 radix of the argument: the terms
@@ -102,6 +103,7 @@ import ast
 import copy
 import dataclasses
 import enum
+import itertools
 import math
 import re
 from typing import TYPE_CHECKING
@@ -123,6 +125,8 @@ _REMAINDER = sympy.Function("_helion_remainder")
 # An index a tile mask's conjunct bounds, kept as one quantity of the proof
 # (``AddressMaps.bounds``); its argument is the index's value.
 _BOUNDED = sympy.Function("_helion_bounded")
+# A quantity under the bounds that hold for the kernel's own numbers (``bounds``).
+_EXACTLY = sympy.Function("_helion_exactly")
 _Equation = tuple[sympy.Expr, sympy.Expr, int]
 # A bound on a quantity of the proof (``AddressMaps.bounds``): a literal, a
 # uniform value the argument takes as a radix (``AddressMaps._forced_equal``), or
@@ -152,6 +156,11 @@ _OPERATORS: dict[str, type[ast.operator | ast.unaryop]] = {
     "_cute_python_mod": ast.Mod,
 }
 _LOOP_CALLS = ("range", "cutlass.range", "cutlass.range_constexpr")
+
+
+def _fits(reach: tuple[int, int] | None) -> bool:
+    """Whether the numbers from ``reach[0]`` to ``reach[1]`` are 32-bit ones."""
+    return reach is not None and reach[0] >= -(2**31) and reach[1] < 2**31
 
 
 def thread_symbol(axis: int) -> sympy.Symbol:
@@ -364,12 +373,12 @@ def whole_quantities(bounds: Mapping[sympy.Expr, Bound]) -> frozenset[sympy.Expr
     return frozenset(
         quantity
         for quantity, bound in bounds.items()
-        if not isinstance(bound, sympy.Symbol)
+        if not isinstance(bound, sympy.Symbol) and quantity.func is not _EXACTLY
     )
 
 
 class _Approximation(enum.Flag):
-    """What a term takes for what it is on most addresses only (``_plain_sum``)."""
+    """What a term takes for what it is on most addresses only."""
 
     NONE = 0
     # A quotient or a remainder, of a number that may have wrapped.
@@ -377,9 +386,21 @@ class _Approximation(enum.Flag):
     # One that the model has in another form, as ``4 * n`` for ``(n * 2**26) // 2**24``:
     # another number where the dividend wrapped.
     FOLDED = enum.auto()
+    # A number that may leave 32 bits: the kernel may have another one, which depends on
+    # the types.  So may one below zero of an unsigned type, or beside an operand of one.
+    WIDE = enum.auto()
+    # A quotient or a remainder of such a number.
+    WRAPS = enum.auto()
+    # A number of an unsigned type.
+    UNSIGNED = enum.auto()
+    # A value that the translation does not know, which may be a float.
+    UNKNOWN = enum.auto()
     # A part that may have another value: a cast to 8 or 16 bits, a name that may be a
     # float, the variable of a loop that another statement assigns too.
     VALUE = enum.auto()
+
+
+_INEXACT = _Approximation.WRAPS | _Approximation.UNKNOWN | _Approximation.VALUE
 
 
 @dataclasses.dataclass(frozen=True)
@@ -525,7 +546,8 @@ class AddressMaps:
     through its definition), ``loads`` the loads among the definitions by
     the name each defines, ``written`` the tensors any statement in view
     writes or may write, ``constants`` the values of the block-size
-    constants, ``axis_sizes`` the launch thread count along each axis and
+    constants, ``axis_sizes`` the launch thread count along each axis,
+    ``grid`` the launch's CTA count along each axis where it is known and
     ``carried`` the names whose value a loop around the body carries, which
     their definition ahead of the loop does not give.
     """
@@ -544,8 +566,14 @@ class AddressMaps:
         loads: Mapping[str, Load] | None = None,
         written: Iterable[str] = (),
         carried: Iterable[str] = (),
+        grid: Mapping[int, int] | None = None,
     ) -> None:
         self.axis_sizes = dict(axis_sizes)
+        # The number of CTAs along each launch axis by the symbol of the CTA's index.
+        self.grid = {
+            uniform_symbol(f"cute.arch.block_idx()[{axis}]"): count
+            for axis, count in (grid or {}).items()
+        }
         self.carried = frozenset(carried)
         self.renames = renames
         self.loaded = frozenset(loaded)
@@ -896,9 +924,17 @@ class AddressMaps:
         active: frozenset[str],
         bounded: frozenset[sympy.Expr],
     ) -> sympy.Expr | None:
+        others, self._approximates = self._approximates, _Approximation.NONE
         value = self._value(node, local, active, bounded)
         if value is None:
-            return self._unknown(node)
+            # It may be a float, of which a cast truncates a sum once and not each term.
+            self._approximates |= _Approximation.UNKNOWN
+            value = self._unknown(node)
+        else:
+            if not _fits(self._reach(value)):
+                self._approximates |= _Approximation.WIDE
+            self._promoted(value)
+        self._approximates |= others
         if bounded and _bounded_form(value) in bounded:
             return _bounded(value)
         return value
@@ -967,6 +1003,7 @@ class AddressMaps:
             right = self._translate(node.right, local, active, bounded)
             if left is None or right is None:
                 return None
+            self._promoted(left, right)
             if isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor, ast.RShift)):
                 # An unknown whose sign bit is that of its operands.
                 signs = [self._nonnegative(left), self._nonnegative(right)]
@@ -1017,22 +1054,94 @@ class AddressMaps:
                 return self._division(left, right, modulo)
             remainder = _REMAINDER(sympy.expand(left), sympy.expand(right))
             return self._division(left, right, cast("sympy.Expr", remainder))
-        self._approximates |= _Approximation.DIVISION
+        # (``/`` or a shift)
+        self._approximates |= _Approximation.VALUE
         return None
 
     def _division(
         self, left: sympy.Expr, right: sympy.Expr, result: sympy.Expr
     ) -> sympy.Expr:
-        """``result``, the model's quotient or remainder of ``left`` by ``right``.  Of a
-        number that wrapped it is another one, also where the model has a plain sum
-        for it."""
+        """``result``, the model's quotient or remainder of ``left`` by ``right``, the parts
+        translated last.  Of a number that wrapped it is another one, also where the model
+        has a plain sum for it."""
         self._approximates |= _Approximation.DIVISION
+        if _Approximation.WIDE in self._approximates:
+            self._approximates |= _Approximation.WRAPS
         if result.func not in (_FLOOR_DIVIDE, _MODULO, _REMAINDER) or result.args != (
             sympy.expand(left),
             sympy.expand(right),
         ):
             self._approximates |= _Approximation.FOLDED
         return result
+
+    def _promoted(self, *operands: sympy.Expr) -> None:
+        """Note an operation on ``operands``, the parts translated last: where one is
+        unsigned the kernel may take all of them so, and a number below zero for another.
+        (A signed type that is wider keeps it, but the translation knows no widths.)"""
+        if _Approximation.UNSIGNED in self._approximates and not all(
+            (reach := self._reach(operand)) is not None and reach[0] >= 0
+            for operand in operands
+        ):
+            self._approximates |= _Approximation.WIDE
+
+    def _reach(self, term: sympy.Expr) -> tuple[int, int] | None:
+        """The least and the largest number that ``term`` can be in any CTA of the launch,
+        None where a part of it has no known range.  The guards around an access count for
+        nothing."""
+        if isinstance(term, sympy.Integer):
+            return int(term), int(term)
+        if isinstance(term, sympy.Symbol):
+            if term in self.iteration_values:
+                return self._reach(self.iteration_values[term])
+            count = self.grid.get(term, self.ranges.get(term))
+            loop = self._variables.get(term)
+            if count is None or not (loop is None or loop.plain):
+                return None
+            return 0, max(count - 1, 0)
+        parts = [self._reach(cast("sympy.Expr", part)) for part in term.args]
+        if not parts or None in parts:
+            return None
+        (low, high), *others = cast("list[tuple[int, int]]", parts)
+        if term.func in (_FLOOR_DIVIDE, _MODULO, _REMAINDER):
+            ((divisor, largest),) = others
+            if not 0 < divisor == largest:
+                return None
+            if term.func is _FLOOR_DIVIDE:
+                return low // divisor, high // divisor
+            if low >= 0:
+                return 0, min(high, divisor - 1)
+            return (0 if term.func is _MODULO else 1 - divisor), divisor - 1
+        if not (isinstance(term, (sympy.Add, sympy.Mul)) or term.func is _BOUNDED):
+            return None
+        for least, most in others:
+            if isinstance(term, sympy.Add):
+                low, high = low + least, high + most
+            else:
+                ends = (low * least, low * most, high * least, high * most)
+                low, high = min(ends), max(ends)
+        return low, high
+
+    def _is_exact(self, term: sympy.Expr, differing: frozenset[sympy.Symbol]) -> bool:
+        """Whether two such terms are equal in the kernel only where the model has them so.
+
+        No number that a quotient or a remainder is taken of leaves 32 bits, so those are
+        the kernel's whatever the types are.  Sums and products of them may wrap, by
+        multiples of 2**32: the term stays in 32 bits too, but for the uniform values that
+        both accesses add to it."""
+        if self._approximate.get(term, _Approximation.NONE) & _INEXACT:
+            return False
+        own = []
+        for part in sympy.Add.make_args(sympy.expand(_sum_of_parts(term))):
+            coefficient, rest = cast("sympy.Expr", part).as_coeff_Mul()
+            if not (
+                coefficient.is_Integer
+                and isinstance(rest, sympy.Symbol)
+                and rest.name.startswith(_UNIFORM_PREFIX)
+                and rest not in self.iteration_values
+                and rest not in differing
+            ):
+                own.append(part)
+        return _fits(self._reach(sympy.Add(*own)))
 
     def _call(
         self,
@@ -1048,7 +1157,12 @@ class AddressMaps:
         if (cast_to or function == "int") and len(node.args) == 1:
             if cast_to and int(cast_to[1]) < 32:
                 self._approximates |= _Approximation.VALUE
-            return self._translate(node.args[0], local, active, bounded)
+            value = self._translate(node.args[0], local, active, bounded)
+            if function.rpartition(".")[2].startswith("Uint"):
+                self._approximates |= _Approximation.UNSIGNED
+            else:
+                self._approximates &= ~_Approximation.UNSIGNED
+            return value
         if function in _OPERATORS:
             op = _OPERATORS[function]()
             operands = [
@@ -1064,6 +1178,7 @@ class AddressMaps:
             if isinstance(op, ast.operator) and len(operands) == 2:
                 left, right = operands
                 assert left is not None and right is not None
+                self._promoted(left, right)
                 if function == "_cute_python_mod":
                     return self._division(left, right, _divided(ast.Mod, left, right))
                 return self._arithmetic(op, left, right)
@@ -1247,6 +1362,9 @@ class AddressMaps:
         reaching the body left it, over their own scope: a mask the nest
         defines over an index the statement redefines bounds the outer
         index, not the statement's.
+
+        The kernel may compare other numbers than the model has (``Uint8(e) < 4``).  Where
+        it cannot, the quantity ``_EXACTLY(q)`` has the bound of ``q`` as well.
         """
         local = self.locals[id(statement)]
         result: dict[sympy.Expr, Bound] = {}
@@ -1285,11 +1403,24 @@ class AddressMaps:
             return result
         if not (isinstance(node, ast.Compare) and len(node.ops) == 1):
             return {}
+        self._approximates = _Approximation.NONE
         left = self._translate(node.left, local, active, frozenset())
         right = self._translate(node.comparators[0], local, active, frozenset())
         if left is None or right is None:
             return {}
-        (op,) = node.ops
+        bounds = self._compared(node.ops[0], left, right)
+        self._promoted(left, right)
+        if not self._approximates & (_INEXACT | _Approximation.WIDE):
+            bounds |= {
+                cast("sympy.Expr", _EXACTLY(quantity)): bound
+                for quantity, bound in bounds.items()
+            }
+        return bounds
+
+    def _compared(
+        self, op: ast.cmpop, left: sympy.Expr, right: sympy.Expr
+    ) -> dict[sympy.Expr, Bound]:
+        """The quantities that ``left op right`` bounds (``bounds``)."""
         end = _as_modulo(right)
         if _as_modulo(left).is_Integer and not end.is_Integer:
             # ``c > t`` is ``t < c``.
@@ -1456,13 +1587,81 @@ class AddressMaps:
         an access standing in for more elements than its terms name decides
         nothing when the equations are unsolvable.
         """
+        return self.same_threads(
+            [first], [second], ranges=ranges, varying=varying, exact=exact
+        )
+
+    def same_threads(
+        self,
+        firsts: Sequence[Sequence[sympy.Expr | None]],
+        seconds: Sequence[Sequence[sympy.Expr | None]],
+        *,
+        ranges: Mapping[sympy.Expr, Bound | None],
+        varying: Iterable[str] = (),
+        exact: bool = True,
+    ) -> frozenset[sympy.Symbol]:
+        """The variables that every pair of accesses, one of ``firsts`` and one of
+        ``seconds``, forces equal (``same_thread``).
+
+        The digits of an index (``_prove``) count where they prove all that the other
+        steps do, for all of the pairs, and then alone.  Those take some numbers for
+        others (KNOWN_GAPS.md, cute-barrier-proof-takes-operations-approximately), and
+        the digits must not complete what they conclude: the threads of another axis, or
+        another pair whose barrier was the one that the digits make needless.  Nor must
+        an index without its bound, where that is not exact: what the digits prove has to
+        hold with all bounds and with the exact ones alone."""
         differing = frozenset(uniform_symbol(name) for name in varying)
+        exactly = self.pair_ranges({}, {})
+        for quantity, bound in ranges.items():
+            if quantity.func is _EXACTLY:
+                (of,) = cast("tuple[sympy.Expr]", quantity.args)
+                size = exactly.get(of)
+                if isinstance(size, int) and isinstance(bound, int):
+                    bound = min(size, bound)
+                exactly[of] = bound
+        ranges = {q: b for q, b in ranges.items() if q.func is not _EXACTLY}
+
+        def forced(digits: bool) -> frozenset[sympy.Symbol]:
+            result: frozenset[sympy.Symbol] | None = None
+            for first, second in itertools.product(firsts, seconds):
+                equal = self._proof(first, second, ranges, differing, exact, digits)
+                if digits and equal and exactly != ranges:
+                    equal &= self._proof(
+                        first, second, exactly, differing, exact, digits
+                    )
+                result = equal if result is None else result & equal
+                if not result:
+                    break
+            return result or frozenset()
+
+        proven = forced(digits=False)
+        if any(
+            term is not None and term.has(_FLOOR_DIVIDE, _MODULO, _REMAINDER)
+            for first in firsts
+            for term in first
+        ):
+            by_digits = forced(digits=True)
+            if proven - self.unknowns <= by_digits:
+                return by_digits
+        return proven
+
+    def _proof(
+        self,
+        first: Sequence[sympy.Expr | None],
+        second: Sequence[sympy.Expr | None],
+        ranges: Mapping[sympy.Expr, Bound | None],
+        differing: frozenset[sympy.Symbol],
+        exact: bool,
+        digits: bool,
+    ) -> frozenset[sympy.Symbol]:
+        """``_prove``, once for the same terms."""
         key = (
             tuple(first),
             tuple(second),
             tuple(sorted(ranges.items(), key=str)),
             differing,
             exact,
+            digits,
             # The translation of another access may find the same term approximate.
             tuple(
                 self._approximate.get(term)
@@ -1471,7 +1670,9 @@ class AddressMaps:
             ),
         )
         if key not in self._proofs:
-            self._proofs[key] = self._prove(first, second, ranges, differing, exact)
+            self._proofs[key] = self._prove(
+                first, second, ranges, differing, exact, digits
+            )
         return self._proofs[key]
 
     def apart_in_later_iterations(
@@ -1581,7 +1782,9 @@ class AddressMaps:
         index that has little effect, but the parts have no bound.  A cast of an integer
         to 32 or 64 bits moves it by multiples of 2**32.  So it does not matter to two
         sums whose parts, without the uniform values, stay in 32 bits."""
-        if term in self._approximate:
+        if self._approximate.get(term, _Approximation.NONE) & (
+            _Approximation.DIVISION | _Approximation.VALUE
+        ):
             return None
         parts = sympy.expand(_sum_of_parts(term).xreplace(modelled))
         low = high = 0
@@ -1610,7 +1813,15 @@ class AddressMaps:
         ranges: Mapping[sympy.Expr, Bound | None],
         differing: frozenset[sympy.Symbol],
         exact: bool,
+        digits: bool,
     ) -> frozenset[sympy.Symbol]:
+        """The proof of ``same_thread``.
+
+        With ``digits`` the quotients and remainders of a number give the number, and its
+        parts tell the threads apart: ``e // 286`` and ``e % 286`` name one ``e``.  That
+        takes exact numbers: the terms are left out that are not (``_is_exact``).  Nothing
+        is proven where the model has any term of the two accesses in another form, or with
+        a part of another value."""
         variables = set(self.ranges)
         modelled = {
             symbol: self.iteration_values[symbol]
@@ -1661,34 +1872,43 @@ class AddressMaps:
                 if atom not in unwrap
             },
         }
-        # (a term of the first access, the same term of the second, the
-        # modulus the equation holds under; zero for equality).
+        pairs = [
+            (a, b)
+            for a, b in zip(first, second, strict=True)
+            if a is not None and b is not None
+        ]
         unwrapped = [
             (
                 a.xreplace(unwrap).xreplace(modelled),
                 b.xreplace(unwrap).xreplace(modelled),
             )
-            for a, b in zip(first, second, strict=True)
-            if a is not None and b is not None
+            for a, b in pairs
         ]
+        # (a term of the first access, the same term of the second, the
+        # modulus the equation holds under; zero for equality).
         equations: list[_Equation] = [
             (_simplify_divmod(a), _simplify_divmod(b), 0) for a, b in unwrapped
         ]
+        if digits:
+            # (an index that is no quantity here may fold as well)
+            if any(
+                self._approximate.get(term, _Approximation.NONE)
+                & (_Approximation.FOLDED | _Approximation.VALUE)
+                for term in (*first, *second)
+                if term is not None
+            ) or any(
+                (a, b) != equation[:2]
+                for (a, b), equation in zip(unwrapped, equations, strict=True)
+            ):
+                return frozenset()
+            exact_terms = [
+                self._is_exact(a, differing) and self._is_exact(b, differing)
+                for a, b in pairs
+            ]
+            equations = list(itertools.compress(equations, exact_terms))
+            pairs = list(itertools.compress(pairs, exact_terms))
         known = set(equations)
         proven: set[sympy.Symbol] = set()
-        # Where only quotients and remainders in the form they have in the address make it
-        # approximate, the ones of a number give the number, and its parts stand for it:
-        # ``e // 286`` and ``e % 286`` name one ``e``, also where it wrapped.  An index
-        # that is no quantity here may fold as well.
-        exact_dividends = not any(
-            self._approximate.get(term, _Approximation.NONE)
-            & (_Approximation.FOLDED | _Approximation.VALUE)
-            for term in (*first, *second)
-            if term is not None
-        ) and all(
-            (a, b) == equation[:2]
-            for (a, b), equation in zip(unwrapped, equations, strict=True)
-        )
         unbounded = self.pair_ranges({}, {})
 
         def equal_by_parts(a: sympy.Expr, b: sympy.Expr) -> bool:
@@ -1709,9 +1929,7 @@ class AddressMaps:
             proven.update(outcome[0])
             return True
 
-        for a, b in zip(first, second, strict=True):
-            if a is None or b is None:
-                continue
+        for a, b in pairs:
             if not equal_by_parts(a, b) and exact:
                 return frozenset(variables)
         while equations:
@@ -1750,7 +1968,7 @@ class AddressMaps:
                     derived.append((dividend, other_dividend, 0))
                     # The next round takes a bounded index in it as one quantity.
                     if (
-                        exact_dividends
+                        digits
                         and not equal_by_parts(dividend, other_dividend)
                         and exact
                     ):
@@ -1800,9 +2018,8 @@ class AddressMaps:
                                 )
                 # ``p // d % m == q // d % m`` and ``p // (d * m) == q // (d * m)``
                 # together give ``p // d == q // d``: the middle one of three indices
-                # that a flat offset gives, ``p // 35``, ``p // 7 % 5``, ``p % 7``.  The
-                # next rounds take ``p`` for a number that has not wrapped.
-                if modulus == 0 and exact_dividends:
+                # that a flat offset gives, ``p // 35``, ``p // 7 % 5``, ``p % 7``.
+                if modulus == 0 and digits:
                     for ka, kb, kmod in known:
                         whole, digit = (
                             ((a, b), (ka, kb))

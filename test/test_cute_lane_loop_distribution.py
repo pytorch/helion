@@ -4574,6 +4574,7 @@ def _root_items(
     definitions: str,
     axis_sizes: dict[int, int],
     loop_headers: Sequence[ast.For] = (),
+    grid: dict[int, int] | None = None,
 ) -> list[str]:
     items: list[ast.AST | LanePlacement] = list(ast.parse(body).body)
     add_thread_barriers(
@@ -4584,6 +4585,7 @@ def _root_items(
         definitions=ast.parse(definitions).body,
         masks=frozenset(),
         loop_headers=loop_headers,
+        grid=grid,
     )
     return _kinds(items)
 
@@ -5319,6 +5321,233 @@ def test_what_a_quotient_and_a_remainder_of_one_index_prove(
         {0: 64},
     )
     assert items == (["stmt", "sync", "stmt"] if meet else ["stmt", "stmt"])
+
+
+# 45 times this number is 8 in 32 bits.
+_WRAPS_TO_8 = "cutlass.Int32(45) * cutlass.Int32(668106024)"
+
+
+@pytest.mark.parametrize(
+    ("stores_at", "loads_at", "address", "definition"),
+    [
+        # Thread 45 has the quotient 4: its product wraps to 0, and it loads what
+        # thread 0 stores.
+        pytest.param(
+            "base < 8",
+            "base < 500 and tid == 45",
+            "cutlass.Int32(1073741824) * (({e}) // 90) + ({e}) % 90",
+            "",
+            id="product",
+        ),
+        # Thread 1 stores the element 8 (``e = 8``) that thread 11 loads (``e = 90``).
+        pytest.param(
+            "base < 500",
+            "base < 500",
+            f"{_WRAPS_TO_8} * (({{e}}) // 90) + ({{e}}) % 90",
+            "",
+            id="factor",
+        ),
+        # 264 is 8 in eight bits: thread 33 loads the element 3 of ``e = 270``, which
+        # thread 0 stores for ``e = 1``.
+        pytest.param(
+            "cutlass.Int32(cutlass.Uint8(base)) < 200",
+            "cutlass.Int32(cutlass.Uint8(base)) < 200",
+            "({e}) // 90 + 3 * (({e}) % 90)",
+            "",
+            id="guard",
+        ),
+        # The sum of two halves is one, and a half is zero as an integer.
+        *(
+            pytest.param(
+                "base < 500",
+                "base < 500",
+                "96 * (({e}) // 90) + ({e}) % 90",
+                f"half = {value}\n",
+                id=name,
+            )
+            for name, value in (("float", "0.5"), ("quotient", "cutlass.Int32(1) / 2"))
+        ),
+    ],
+)
+def test_a_quotient_and_a_remainder_prove_nothing_beside_an_inexact_number(
+    stores_at: str, loads_at: str, address: str, definition: str
+) -> None:
+    """Thread and packet as above.  For the model the index is one thread's."""
+    stored = loaded = "base + k"
+    if definition:
+        stored += " + cutlass.Int32(half + half) - 2 * cutlass.Int32(half)"
+    accesses = (
+        (stores_at, f"{_pointer('x', address.format(e=stored))}.store(w)"),
+        (loads_at, f"v = {_pointer('x', address.format(e=loaded))}.load()"),
+    )
+    items = _root_items(
+        "".join(
+            f"if {guard}:\n    for k in range(8):\n        {access}\n"
+            for guard, access in accesses
+        ),
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\nbase = 8 * tid\n" + definition,
+        {0: 64},
+    )
+    assert items == ["stmt", "sync", "stmt"]
+
+
+@pytest.mark.parametrize("wraps", [True, False])
+def test_a_guard_that_folds_gives_a_thread_no_range(wraps: bool) -> None:
+    """The guard of the load is ``tid < 4`` for the model.  Thread 32 passes it too, as
+    its product is ``-2**31``: it loads at ``k = 0`` what thread 0 stores at ``k = 1``."""
+    guard = "tid < 4"
+    if wraps:
+        guard = f"(tid * cutlass.Int32({2**26})) // cutlass.Int32({2**24}) < 16"
+    element = _pointer("x", *_digits("(tid + 32 * k)"))
+    items = _root_items(
+        f"for k in range(2):\n    if tid < 4:\n        {element}.store(w)\n"
+        f"for k in range(2):\n    if {guard}:\n        v = {element}.load()\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+    )
+    assert items == (["stmt", "sync", "stmt"] if wraps else ["stmt", "stmt"])
+
+
+@pytest.mark.parametrize("end", [320, 340])
+def test_the_halves_of_a_row_are_apart_below_its_end(end: int) -> None:
+    """A row of 320 values stored as two halves of 16 x 10: the first half ends where the
+    second one starts, but only for ``e < 320``.  The CTA has a row of its own."""
+    element = _pointer("x", "row", "10 * (e // 20) + 160 * (e // 10 % 2) + e % 10")
+    items = _root_items(
+        f"if e < {end}:\n    {element}.store(w)\nif e < {end}:\n    v = {element}.load()\n",
+        "row = cutlass.Int32(cute.arch.block_idx()[0]) * 4\n"
+        "e = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 512},
+    )
+    assert items == (["stmt", "stmt"] if end == 320 else ["stmt", "sync", "stmt"])
+
+
+def test_a_guard_on_another_tensor_leaves_a_bound_as_it_is() -> None:
+    """The guard around ``y`` compares ``e`` in eight bits, the one around ``x`` does not.
+    Some threads skip the branch, so a barrier between its two accesses is refused."""
+    element = _pointer("x", "row", "10 * (e // 20) + 160 * (e // 10 % 2) + e % 10")
+    items = _root_items(
+        f"if cutlass.Int32(cutlass.Uint8(e)) < 4:\n    u = {_pointer('y', 'e')}.load()\n"
+        f"if e < 320:\n    {element}.store(w)\n    v = {element}.load()\n",
+        "row = cutlass.Int32(cute.arch.block_idx()[0]) * 4\n"
+        "e = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 512},
+    )
+    assert items == ["stmt", "stmt"]
+
+
+_IN_A_BLOCK = (
+    "block = cutlass.Int32(cute.arch.block_idx()[0])\n"
+    "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("at", "blocks", "barrier"),
+    [
+        ("block * 8 + tid", 5, False),
+        ("(block * 8 + tid) * 4", 5, False),
+        # Only the launch knows how many blocks there are, or ``n``.
+        ("block * 8 + tid", None, True),
+        ("block * n + tid", 5, True),
+    ],
+)
+def test_the_digits_of_a_tile_index_name_a_thread(
+    at: str, blocks: int | None, barrier: bool
+) -> None:
+    for indices in (_digits("at"), ("35 * (at // 35) + 7 * (at // 7 % 5) + at % 7",)):
+        element = _pointer("x", *indices)
+        items = _root_items(
+            f"{element}.store(w)\nv = {element}.load()\n",
+            _IN_A_BLOCK + f"at = {at}\n",
+            {0: 8},
+            grid=blocks and {0: blocks},
+        )
+        assert items == (["stmt", "sync", "stmt"] if barrier else ["stmt", "stmt"])
+
+
+# The remainder's dividend leaves 32 bits in the middle of block 1.  2**32 % 105 is 46, so
+# threads 0 and 46 have one remainder.
+_WRAPS_IN_A_BLOCK = (
+    "(_cute_python_mod(block * 64 + tid + cutlass.Int32(2147483552), 105))"
+)
+
+
+@pytest.mark.parametrize(
+    ("threads", "stored", "loaded", "guard", "last"),
+    [
+        # Block 4: the product is 0, and thread 0 loads the element 32.
+        pytest.param(
+            64,
+            "tid",
+            f"(tid + 8 * block - (block * cutlass.Int32({2**30})) // cutlass.Int32({2**27}))",
+            "",
+            None,
+            id="block",
+        ),
+        # Block 1: thread 0 has 96 at ``k = 0``, thread 16 at ``k = 1``.
+        pytest.param(
+            24,
+            f"(((block * 24 + tid) * cutlass.Int32({2**26})) // cutlass.Int32({2**24}) + 192 * k)",
+            None,
+            "",
+            None,
+            id="tile",
+        ),
+        pytest.param(64, _WRAPS_IN_A_BLOCK, None, "", None, id="remainder"),
+        # The lowest 16 bits of the index with their sign.  Block 4,096 has others.
+        pytest.param(
+            8,
+            "((block * 8 + tid) % 105)",
+            "(((block * 8 + tid) * cutlass.Int32(65536)) // cutlass.Int32(65536) % 105)",
+            "",
+            None,
+            id="shifted",
+        ),
+        # The guard keeps the product whole, and the proof divides it.
+        pytest.param(
+            8,
+            "((block * 8 + tid) % 105)",
+            "(((block * 8 + tid) * cutlass.Int32(65536)) // cutlass.Int32(65536) % 105)",
+            "((block * 8 + tid) * cutlass.Int32(65536)) < 1000000",
+            None,
+            id="shifted under a guard",
+        ),
+        # ``at < 4`` for the model, but all threads of block 1 pass it: thread 16 at
+        # ``k = 0`` and thread 0 at ``k = 1`` have element 16.
+        *(
+            pytest.param(32, "(tid + 16 * k)", None, guard, 0, id=name)
+            for name, guard in (
+                (
+                    "guard on a product",
+                    f"((block * 32 + tid) * cutlass.Int32({2**26})) // cutlass.Int32({2**24}) < 16",
+                ),
+                (
+                    "guard on a sum",
+                    "block * 32 + tid + cutlass.Int32(2147483616) < 4",
+                ),
+            )
+        ),
+    ],
+)
+def test_a_number_with_the_blocks_index_can_wrap(
+    threads: int, stored: str, loaded: str | None, guard: str, last: int | None
+) -> None:
+    """Its digits name a thread where the number stays in 32 bits in each block (``last``
+    is the last such one), and not where only the launch knows how many blocks there are.
+    Those of a remainder, or of a quotient that the proof has in another form, name none
+    (``last`` is None)."""
+    body = ""
+    for index, access in ((stored, "{}.store(w)"), (loaded or stored, "v = {}.load()")):
+        body += "for k in range(4):\n"
+        body += f"    if {guard or 'True'}:\n"
+        body += f"        {access.format(_pointer('x', *_digits(index)))}\n"
+    for blocks in (None, 1, 2, 3, 5, 4096, 4097):
+        proven = None not in (last, blocks) and blocks <= last + 1
+        items = _root_items(
+            body, _IN_A_BLOCK, {0: threads}, grid=blocks and {0: blocks}
+        )
+        assert items == (["stmt", "stmt"] if proven else ["stmt", "sync", "stmt"])
 
 
 @pytest.mark.parametrize("wraps", [True, False])
@@ -6267,6 +6496,12 @@ _FOLDED = f"(at + tid * cutlass.Int32({2**26}) // cutlass.Int32({2**24}))"
             pytest.param(list(_digits(p)), True, id=name)
             for name, p in (("wrapped", _WRAPPED), ("folded", _FOLDED))
         ),
+        # The offsets 8 and 35 are both element 8.
+        pytest.param(
+            [f"{_WRAPS_TO_8} * (at // 35) + 7 * (at // 7 % 5) + at % 7"],
+            True,
+            id="factor",
+        ),
     ],
 )
 def test_the_indices_of_a_flat_offset_name_one_element(
@@ -6276,12 +6511,24 @@ def test_the_indices_of_a_flat_offset_name_one_element(
     # an offset ``at`` and an element of its own if all of the indices together
     # determine the offset.
     element = _pointer("x", *indices)
+    if rejected:
+        with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+            _lanes_of_a_flat_tile(element, element)
+        return
+    assert _lanes_of_a_flat_tile(element, element) == ["stmt", "stmt"]
+
+
+def _lanes_of_a_flat_tile(
+    load: str, store: str, offset: str = "", blocks: int | None = None
+) -> list[str]:
+    """The body of four lanes of 64 threads that load and store at ``at``, one after the
+    other."""
     lanes = LanePlacement(
-        "lane_1", list(ast.parse(f"w = {element}.load()\n{element}.store(w)\n").body)
+        "lane_1", list(ast.parse(f"w = {load}.load()\n{store}.store(w)\n").body)
     )
     setup = (
         "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
-        "at = tid * 4 + cutlass.Int32(lane_1)\n"
+        f"at = {offset}tid * 4 + cutlass.Int32(lane_1)\n"
     )
     scope = LaneScope(
         "lane_1",
@@ -6293,23 +6540,224 @@ def test_the_indices_of_a_flat_offset_name_one_element(
         "lane_1 == 0",
         counts={"lane_1": 4},
     )
+    add_thread_barriers(
+        [lanes],
+        [scope],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=list(scope.setup),
+        masks=frozenset(),
+        grid=blocks and {0: blocks},
+    )
+    return _kinds(lanes.items)  # pyrefly: ignore [bad-argument-type]
 
-    def run() -> None:
-        add_thread_barriers(
-            [lanes],
-            [scope],
-            rename_groups={},
-            axis_sizes={0: 64},
-            definitions=list(scope.setup),
-            masks=frozenset(),
-        )
 
+@pytest.mark.parametrize(
+    ("widened", "rejected"),
+    [
+        ("(cutlass.Int64(cutlass.Uint32(at - 4)) + 4)", True),
+        # The other operand is unsigned, so ``at - 4`` becomes it too.
+        ("((at - 4) + cutlass.Uint64(4))", True),
+        ("(((at - 4) + cutlass.Uint64(4)) * 2 // 2)", True),
+        ("(cutlass.Int64(cutlass.Int32(at - 4)) + 4)", False),
+        ("cutlass.Uint32((at - 4) + 4)", False),
+        ("cutlass.Uint32(at)", False),
+    ],
+)
+def test_an_offset_that_is_widened_without_its_sign_is_another_one(
+    widened: str, rejected: bool
+) -> None:
+    """``at - 4`` is ``2**32 - 1`` as an unsigned number for ``at = 3``: the remainder is
+    0 then, and lane 3 loads what lane 0 has stored.  A signed one keeps its value."""
+    load = _pointer("x", *_digits("at")[:2], f"{widened} % 7")
+    store = _pointer("x", *_digits("at"))
     if rejected:
         with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
-            run()
+            _lanes_of_a_flat_tile(load, store)
         return
-    run()
-    assert _kinds(lanes.items) == ["stmt", "stmt"]  # pyrefly: ignore [bad-argument-type]
+    assert _lanes_of_a_flat_tile(load, store) == ["stmt", "stmt"]
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [_digits("at"), ("35 * (at // 35) + 7 * (at // 7 % 5) + at % 7",)],
+    ids=["three", "flat"],
+)
+def test_the_lanes_of_a_later_block_have_elements_of_their_own(
+    indices: tuple[str, ...],
+) -> None:
+    element = _pointer("x", *indices)
+    for block in (
+        "cutlass.Int32(cute.arch.block_idx()[0]) * 256 + ",
+        "cutlass.Int64(cute.arch.block_idx()[0]) * 2097152 + ",
+    ):
+        assert _lanes_of_a_flat_tile(element, element, block, 2) == ["stmt", "stmt"]
+        with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+            _lanes_of_a_flat_tile(element, element, block)
+
+
+_EIGHT_BITS = "cutlass.Int32(cutlass.Uint8(32 * row))"
+_FOLDED_ROW = f"((row * cutlass.Int32({2**29})) // cutlass.Int32({2**27}))"
+_WRAPPED_ROW = "_cute_python_mod(row + cutlass.Int32(2147483640), 17)"
+
+
+@pytest.mark.parametrize(
+    ("stored", "loaded", "guard"),
+    [
+        # Rows 0 and 8 are 0 in eight bits, and in 32 bits behind the product.
+        pytest.param(_EIGHT_BITS, _EIGHT_BITS, "", id="eight bits"),
+        pytest.param(_FOLDED_ROW, _FOLDED_ROW, "", id="product"),
+        # The sum of row 8 wraps: rows 7 and 8 have the remainder 8.
+        pytest.param(_WRAPPED_ROW, _WRAPPED_ROW, "", id="remainder"),
+        # Row 8 passes the guard too: it has at ``k = 0`` what row 0 has at ``k = 4``.
+        pytest.param("row + 2 * k", "row + 2 * k", f"{_EIGHT_BITS} < 64", id="guard"),
+        # Block 4: the product is 0, and row 0 loads what row 4 stores.
+        pytest.param(
+            "row",
+            f"row + block - (block * cutlass.Int32({2**30})) // cutlass.Int32({2**30})",
+            "",
+            id="block",
+        ),
+        # Row 0 loads what row 1 stores: ``2**32 % 17`` is 1.
+        pytest.param(
+            "row % 17", "((row - 4) + cutlass.Uint64(4)) * 2 // 2 % 17", "", id="sign"
+        ),
+    ],
+)
+def test_the_digits_of_a_thread_do_not_complete_an_inexact_proof(
+    stored: str, loaded: str, guard: str
+) -> None:
+    """The threads along one axis have the digits, and those along the other one a row
+    that the older steps of the proof take for their own.  Neither proves both."""
+    body = ""
+    for row, access in ((stored, "{}.store(w)"), (loaded, "v = {}.load()")):
+        body += "for k in range(5):\n"
+        body += f"    if {guard or 'True'}:\n"
+        body += (
+            f"        {access.format(_pointer('x', 'block', row, *_digits('tid')))}\n"
+        )
+    items = _root_items(
+        body,
+        _IN_A_BLOCK + "row = cutlass.Int32(cute.arch.thread_idx()[1])\n",
+        {0: 64, 1: 16},
+        grid={0: 5},
+    )
+    assert items == ["stmt", "sync", "stmt"]
+
+
+_OTHER_ROW = "cutlass.Int32(cutlass.Uint8(block + 256))"
+_SUMMED_LOADS = "{own}.store(w)\nv = {own}.load() + {other}.load()\n"
+_SEPARATE_LOADS = "{own}.store(w)\nv = {own}.load()\nu = {other}.load()\n"
+_GUARDED = (
+    "if {guard}:\n    {own}.store(w)\nif {guard}:\n    v = {own}.load()\n"
+    "u = {other}.load()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("own", "other", "body", "kinds"),
+    [
+        pytest.param(
+            ("cutlass.Int32(cutlass.Uint8(block))", *_digits("tid")),
+            (_OTHER_ROW, *_digits("(tid + 1)")),
+            _SUMMED_LOADS,
+            ["stmt", "sync", "stmt"],
+            id="eight bits",
+        ),
+        pytest.param(
+            ("block", *_digits("tid")),
+            (_OTHER_ROW, *_digits("(tid + 1)")),
+            _SUMMED_LOADS,
+            ["stmt", "sync", "stmt"],
+            id="one statement",
+        ),
+        # A remainder of the thread is no plain sum, whose digits would name it.
+        pytest.param(
+            ("block", *_digits("(tid % 64)")),
+            (_OTHER_ROW, *_digits("((tid + 1) % 64)")),
+            _SEPARATE_LOADS,
+            ["stmt", "sync", "stmt", "stmt"],
+            id="remainder",
+        ),
+        # The guard keeps the quotient whole, and it is no digit then.
+        pytest.param(
+            ("block", *_digits("tid")),
+            (_OTHER_ROW, *_digits("((tid + 1) % 64)")),
+            _GUARDED.replace("{guard}", "cutlass.Int32(cutlass.Uint8(tid // 7)) < 10"),
+            ["stmt", "sync", "stmt", "stmt"],
+            id="guard on a quotient",
+        ),
+        # So does this one with ``base``, and the remainder names no thread then.
+        pytest.param(
+            ("block", "(base + k) % 520"),
+            (_OTHER_ROW, "(base + k + 8) % 520"),
+            "for k in range(8):\n    if {guard}:\n        {own}.store(w)\n"
+            "for k in range(8):\n    if {guard}:\n        v = {own}.load()\n"
+            "for k in range(8):\n    u = {other}.load()\n".replace(
+                "{guard}", "cutlass.Int32(cutlass.Uint8(base)) < 600"
+            ),
+            ["stmt", "sync", "stmt", "stmt"],
+            id="guard on the index",
+        ),
+        # The store has two bounds for ``tid % 2``, the load one, and the proof none.  In
+        # block 2, thread 31 loads the element 64 of thread 32.
+        pytest.param(
+            ("block", "block * tid + tid % 2"),
+            (_OTHER_ROW, "block * ((tid + 1) % 64) + (tid + 1) % 2"),
+            "if {guard} and cutlass.Int32(cutlass.Uint8(tid % 2)) < 10:\n"
+            "    {own}.store(w)\n"
+            "if {guard}:\n    v = {own}.load()\n"
+            "u = {other}.load()\n".replace("{guard}", "tid % 2 < block"),
+            ["stmt", "sync", "stmt", "stmt"],
+            id="two guards",
+        ),
+    ],
+)
+def test_the_digits_of_a_thread_do_not_hide_another_load(
+    own: tuple[str, ...], other: tuple[str, ...], body: str, kinds: list[str]
+) -> None:
+    """The steps without digits take ``block + 256`` for another row.  In eight bits it is
+    the same one: thread 31 loads what thread 32 stores.  The barrier of the thread's own
+    element comes before that load too."""
+    body = body.format(own=_pointer("x", *own), other=_pointer("x", *other))
+    for grid in (None, {0: 5}):
+        definitions = _IN_A_BLOCK + "base = 8 * tid\n"
+        assert _root_items(body, definitions, {0: 64}, grid=grid) == kinds
+
+
+def test_a_guard_by_the_block_does_not_hide_another_load() -> None:
+    """The store has an odd column and the first load an even one.  With the bound
+    ``block`` the proof sees equal parities of the threads only, and keeps the barrier.
+    The second load needs it: in block 128, thread 31 loads the element 65 of thread 32."""
+    even = "2 * block * (tid % 2)"
+    guard = "cutlass.Int32(cutlass.Uint8(2 * tid + 1)) < block"
+    stored = _pointer("x", "block", f"{even} + 2 * tid + 1")
+    body = (
+        f"if {guard}:\n    {stored}.store(w)\n"
+        f"if {guard}:\n    v = {_pointer('x', 'block', even)}.load()\n"
+        f"u = {_pointer('x', _OTHER_ROW, '65')}.load()\n"
+    )
+    for grid in (None, {0: 129}):
+        items = _root_items(body, _IN_A_BLOCK, {0: 64}, grid=grid)
+        assert items == ["stmt", "sync", "stmt", "stmt"]
+
+
+@pytest.mark.parametrize(
+    ("row", "rows"), [("block * 16 + row", 16), ("rows[block]", 1), ("half", 1)]
+)
+def test_the_digits_of_a_thread_beside_a_row_that_they_do_not_need(
+    row: str, rows: int
+) -> None:
+    """Only the launch knows how many blocks there are, or the row that a block loads, and
+    the proof nothing of ``half`` but that both accesses have it."""
+    element = _pointer("x", row, *_digits("tid"))
+    items = _root_items(
+        f"{element}.store(w)\nv = {element}.load()\n",
+        _IN_A_BLOCK
+        + "row = cutlass.Int32(cute.arch.thread_idx()[1])\nhalf = tid & 1\n",
+        {0: 64, 1: rows},
+    )
+    assert items == ["stmt", "stmt"]
 
 
 def test_a_digit_of_one_offset_beside_that_of_another() -> None:

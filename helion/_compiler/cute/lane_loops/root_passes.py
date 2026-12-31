@@ -43,6 +43,7 @@ from .defer_tile_reductions import defer_tile_reductions
 from .markers import has_lane_reduce_markers
 from .markers import restore_unprocessed_lane_reduce_markers
 from .markers import validate_lane_reduce_owners
+from .nest_check import launch_grid
 from .nest_check import thread_axis_sizes
 from .nest_check import waits_for_threads
 from .owner_guards import _scalar_uniform_names
@@ -332,6 +333,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             proven_disjoint_pairs,
             thread_axis_sizes(fn),
             waits=waits_for_threads(),
+            grid=launch_grid(),
         )
     # Restructure chunked-recurrence ``for chunk: for lane:``
     # nests whose matmul ``dot_acc`` running-sum needs the

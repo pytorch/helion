@@ -28,6 +28,9 @@ from ...compile_environment import FixedBlockSizeSource
 from ...device_function import DeviceFunction
 from ...device_function import TensorArg
 from ...host_function import NoCurrentFunction
+from ...program_id import FlatProgramIDs
+from ...program_id import L2GroupingProgramIDs
+from ...program_id import XYZProgramIDs
 from ...reduction_strategy import LoopedReductionStrategy
 from ...tile_strategy import DeviceGridState
 from ...tile_strategy import DeviceLoopState
@@ -48,6 +51,7 @@ from ..idle_threads import barrier_rounds
 from ..idle_threads import later_barriers
 from ..idle_threads import note_barriers
 from ..loop_lengths import another_barrier_can_hang
+from ..state import cute_codegen_state
 from ..thread_budget import MAX_THREAD_BLOCK_DIMS
 from .barriers import add_thread_barriers
 from .markers import _encloses
@@ -242,6 +246,7 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
                 # (``end_idle_threads`` asks for no later round where one can hang.)
                 waits=later_root is None and waits_for_threads(),
                 tensor_dtypes=_tensor_dtypes(),
+                grid=launch_grid(),
                 # A looped reduction's iterations are chunks of one tile statement,
                 # which the program runs over every chunk before the next statement;
                 # its tile begins move by a block per chunk.
@@ -548,6 +553,35 @@ def thread_axis_sizes(
     return result
 
 
+def launch_grid() -> dict[int, int]:
+    """The CTAs of the launch along each axis: ``block_idx()[axis]`` is below that number.
+
+    Empty where only the launch knows them, or where the grid is not that of one root
+    loop (several of them, or a grid that the host's wrapper chooses).  A cluster has an
+    axis of its own behind the grid's."""
+    try:
+        function = DeviceFunction.current()
+    except NoCurrentFunction:
+        return {}
+    pid = function.pid
+    if isinstance(pid, L2GroupingProgramIDs):
+        pid = pid.parent_strategy
+    if (
+        pid is None
+        or type(pid) not in (FlatProgramIDs, XYZProgramIDs)
+        or pid.shared_pid_var is not None
+        or function.cute_state.lanes.launch_grid_multiplier != 1
+        or cute_codegen_state(function.codegen).wrapper_plans
+    ):
+        return {}
+    counts = (
+        [axis.static_num_pids() for axis in pid.pid_info]
+        if isinstance(pid, XYZProgramIDs)
+        else [pid.static_grid_size()]
+    )
+    return {axis: count for axis, count in enumerate(counts) if count is not None}
+
+
 def _tensor_dtypes() -> dict[str, torch.dtype]:
     """The dtypes of the kernel's tensor arguments by name.  Two of them can be views of one storage."""
     try:
@@ -609,6 +643,7 @@ def add_lane_nest_barriers(
                 # (``end_idle_threads`` asks for no later round where one can hang.)
                 waits=later_root is None and waits_for_threads(),
                 tensor_dtypes=_tensor_dtypes(),
+                grid=launch_grid(),
                 later_root=later_root,
             )
     _note_barriers(axis_sizes, of_root=True)

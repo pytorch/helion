@@ -2366,6 +2366,7 @@ def place_register_tile_accesses(
     axis_sizes: Mapping[int, int | None],
     *,
     waits: bool,
+    grid: Mapping[int, int] | None = None,
 ) -> list[ast.AST]:
     """Place a slice wrapped around a single vector of rows.
 
@@ -2398,6 +2399,7 @@ def place_register_tile_accesses(
                 axis_sizes,
                 result,
                 waits=waits,
+                grid=grid,
             )
             if placed is not None:
                 result.extend(placed)
@@ -2414,6 +2416,7 @@ def _place_register_tile(
     prefix: list[ast.AST],
     *,
     waits: bool,
+    grid: Mapping[int, int] | None = None,
 ) -> list[ast.AST] | None:
     rows = columns.body[1]
     assert isinstance(rows, ast.For)
@@ -2527,6 +2530,7 @@ def _place_register_tile(
                 masks=frozenset(),
                 scalar_loads=scalar_loads,
                 waits=waits,
+                grid=grid,
             )
         except exc.BackendUnsupported:
             # This is a candidate schedule. The incoming nest is still

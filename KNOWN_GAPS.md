@@ -9611,6 +9611,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   - A quotient or a remainder of a number that leaves 32 bits counts as that
     of the number: `(n * 2**26) // 2**24` as `4 * n`, also for `n = 32`, where
     the product is `-2**31`.
+  - A number below zero keeps its value where it meets an unsigned one:
+    `(n - 4) // cutlass.Uint32(7)` counts as -1 for `n = 3`, and is 613566756.
 
   So the element that one thread or lane loads and another one stores can
   look like two elements. This loop moves 256 columns by one place, in place:

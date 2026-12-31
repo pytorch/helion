@@ -1007,6 +1007,7 @@ def add_thread_barriers(
     carries: Sequence[ast.AST] = (),
     waits: bool = False,
     tensor_dtypes: Mapping[str, torch.dtype] | None = None,
+    grid: Mapping[int, int] | None = None,
     later_root: int | None = None,
 ) -> None:
     """Separate with block-wide barriers the tensor accesses threads could race on.
@@ -1017,7 +1018,8 @@ def add_thread_barriers(
     statements and trip counts; ``axis_sizes`` gives the launch thread count
     along each thread axis the body may address, None if only the launch knows
     it (the older rules take it for one thread, the newer ones for the most that
-    the axis can have); ``definitions`` are the
+    the axis can have); ``grid`` the launch's CTA count along each axis
+    where it is known; ``definitions`` are the
     per-thread index and mask definitions around the body (the lane setup,
     the thread axes without a lane loop, the vec wrappers' lane bases, the
     statements the per-thread loops among ``loop_headers`` run before the
@@ -1446,6 +1448,7 @@ def add_thread_barriers(
         loads=loads,
         carried=carried_values,
         written=written_tensors,
+        grid=grid,
     )
 
     def modelled(
@@ -1606,19 +1609,12 @@ def add_thread_barriers(
         varying: Iterable[str] = (),
         maps: AddressMaps = maps,
     ) -> frozenset[sympy.Symbol]:
-        """The variables every pair of accesses, one of ``mine`` and one of ``theirs``, forces equal (``AddressMaps.same_thread``)."""
+        """The variables every pair of accesses, one of ``mine`` and one of ``theirs``, forces equal (``AddressMaps.same_threads``)."""
         if mine is None or theirs is None:
             return frozenset()
-        result: frozenset[sympy.Symbol] | None = None
-        for access in mine:
-            for other in theirs:
-                if len(access) != len(other):
-                    return frozenset()
-                equal = maps.same_thread(access, other, ranges=ranges, varying=varying)
-                result = equal if result is None else result & equal
-                if not result:
-                    return frozenset()
-        return result or frozenset()
+        if len({len(access) for access in (*mine, *theirs)}) > 1:
+            return frozenset()
+        return maps.same_threads(mine, theirs, ranges=ranges, varying=varying)
 
     def same_thread(
         first: _Statement,
