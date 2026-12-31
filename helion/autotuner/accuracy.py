@@ -1,26 +1,39 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import math
+import random
+import time
 import types
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import ClassVar
 from typing import Literal
 from typing import NamedTuple
+from typing import cast
 
 import numpy as np
 import torch
+from torch.overrides import TorchFunctionMode
+from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
+from torch.utils._pytree import tree_leaves
+from torch.utils._pytree import tree_map_only
 
 from .kernel_args import PortableFunction
 from .kernel_args import _input_tree_leaves
+from .kernel_args import _map_tensor_leaves
 
 if TYPE_CHECKING:
     from typing import Callable
+    from typing import Iterable
     from typing import Iterator
+    from typing import Sequence
     from typing import TypeGuard
+
+    from torch._ops import OpOverload
 
     from ..runtime.settings import Settings
 
@@ -434,6 +447,211 @@ def _relative_l2_disagreement(
                 f"{max_relative_l2:.0e}"
             )
     return None
+
+
+def float_distance(
+    a: torch.Tensor, b: torch.Tensor | None = None
+) -> tuple[float, float]:
+    """The L2 norm and the largest element of the difference of two float or complex
+    tensors, both infinite where one has a NaN or an infinity that the other has not.
+    Without ``b``, those of the finite numbers of ``a``."""
+    x = torch.view_as_real(a.detach().resolve_conj()) if a.is_complex() else a.detach()
+    x = x.to(torch.float64 if x.dtype == torch.float64 else torch.float32)
+    if b is None:
+        y = x.where(~x.isfinite(), 0)
+    else:
+        y = b.detach()
+        y = torch.view_as_real(y.resolve_conj()) if b.is_complex() else y
+        y = y.to(x.dtype)
+    same = (x == y) | (x.isnan() & y.isnan())
+    delta = (x - y).where(~same, 0)
+    peak = delta.abs().amax()
+    if not peak.isfinite():
+        return math.inf, math.inf
+    # The squares of numbers below about 1e-19 would be zero in fp32.  (A tensor divides,
+    # and no Python number: see ``_relative_l2_disagreement``.)
+    norm = torch.linalg.vector_norm(delta / peak) * peak if peak else peak
+    return norm.item(), peak.item()
+
+
+def step_toward_zero(tensors: Iterable[torch.Tensor], *, seed: int = 0) -> None:
+    """Move about half of the elements of each float tensor to the next number toward
+    zero, in place.
+
+    Masks and indices among them stay as they are: equal numbers move alike, and whole
+    ones stay.  So do infinities, NaNs and the types of one byte."""
+    integers = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+    moved = []
+    for tensor in tensors:
+        itemsize = tensor.dtype.itemsize
+        if not tensor.is_floating_point() or itemsize == 1:
+            continue
+        # Without the repeats of ``expand``, which are one element in memory.
+        elements = tensor.detach()[
+            tuple(slice(None if stride else 1) for stride in tensor.stride())
+        ]
+        # As an integer, a float below its sign bit grows with its magnitude.
+        bits, size = (t.view(integers[itemsize]) for t in (elements, elements.abs()))
+        # The product wraps around: its sign is that of a hash of the number.
+        factor = random.Random(seed).getrandbits(8 * itemsize - 2) | 1
+        moves = (size * factor < 0) & ((elements - elements.trunc()).abs() > 0)
+        moved.append((elements, (bits - moves.to(bits.dtype)).view(elements.dtype)))
+    # Last, so that an element that two of the tensors share moves once.
+    for elements, values in moved:
+        elements.copy_(values)
+
+
+class TimeLimit(TorchDispatchMode):
+    """PyTorch code that ends in time: ``seconds`` later the next operation raises
+    ``TimeoutError``.  A loop of ``hl.grid`` runs its iterations one after the other in
+    reference mode."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__()
+        self._end = time.monotonic() + seconds
+
+    def __torch_dispatch__(
+        self,
+        func: OpOverload,
+        types: Sequence[type],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        if time.monotonic() > self._end:
+            raise TimeoutError("the eager run takes too long")
+        return func(*args, **(kwargs or {}))
+
+
+_WIDER = {torch.float32: torch.float64, torch.complex64: torch.complex128}
+_NARROWER = {wide: narrow for narrow, wide in _WIDER.items()}
+
+
+@contextlib.contextmanager
+def in_float64() -> Iterator[None]:
+    """PyTorch code computes in float64 here what it would compute in fp32, on arguments
+    that are ``widened``.  What fp32 rounds off comes back then.  A rounding to 16 bits
+    stays, as the code asks for it, and so does that of a number made of integers alone
+    (``torch.arange(8) / 3``), which only makes the result differ more from the exact one.
+
+    The code still sees fp32 as the type, so that ``torch.finfo(x.dtype).eps`` and each
+    branch on a type stay as they are.  Raises ``NotImplementedError`` for what would tell
+    it more or be another number (its storage, the bits of a number, ``torch.nextafter``),
+    for ``torch.tensor(0.1)``, which has rounded the number ahead of any operation, and
+    for code that has tensors of float64 itself."""
+    with _Fp32Names(), _Float64Numbers():
+        yield
+
+
+class _Float64Numbers(TorchDispatchMode):
+    """Makes a tensor of float64 where an operation would make one of fp32."""
+
+    def __torch_dispatch__(
+        self,
+        func: OpOverload,
+        types: Sequence[type],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        if func in (torch.ops.aten.nextafter.default, torch.ops.aten.view.dtype) or (
+            func is torch.ops.aten.lift_fresh.default
+            and cast("torch.Tensor", args[0]).dtype in _WIDER
+        ):
+            raise NotImplementedError(f"{func} depends on the type")
+        if func in (torch.ops.aten.mm.dtype, torch.ops.aten.bmm.dtype):
+            # What ``hl.dot`` runs.  It takes float64 without an ``out_dtype`` alone.
+            lhs, rhs, out_dtype = cast("Any", args)
+            return lhs.to(_WIDER[out_dtype]) @ rhs.to(_WIDER[out_dtype])
+        args, kwargs = tree_map_only(
+            torch.dtype, lambda dtype: _WIDER.get(dtype, dtype), (args, kwargs or {})
+        )
+        result = func(*args, **kwargs)
+        # (A view and an operation in place have the type of a tensor that is wide.)
+        if func.is_view or func._schema.is_mutable:
+            return result
+        if (
+            isinstance(result, torch.Tensor)
+            and result.dtype in _WIDER
+            and kwargs.get("dtype") is None
+            and any(argument.name == "dtype" for argument in func._schema.arguments)
+        ):
+            # ``torch.full([2], 0.1)`` has rounded the number.
+            return func(*args, **{**kwargs, "dtype": _WIDER[result.dtype]})
+        return tree_map_only(
+            torch.Tensor, lambda t: t.to(_WIDER.get(t.dtype, t.dtype)), result
+        )
+
+
+class _Fp32Names(TorchFunctionMode):
+    """Shows float64 to the code as fp32."""
+
+    # Methods and attributes, by name: a function mode gets a getter for the latter.
+    _DEPEND_ON_THE_TYPE = frozenset(
+        {
+            *("cdouble", "double", "element_size", "itemsize", "nbytes", "numpy"),
+            *("storage", "type", "untyped_storage"),
+        }
+    )
+
+    def __torch_function__(
+        self,
+        func: Callable[..., object],
+        types: Sequence[type],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        kwargs = kwargs or {}
+        name = getattr(func, "__name__", "")
+        if name == "__get__":
+            name = getattr(getattr(func, "__self__", None), "__name__", "")
+        # ``x.type(dtype)`` converts.  Its other forms give or take the name of a type.
+        to = args[1] if len(args) > 1 else kwargs.get("dtype")
+        converts = name == "type" and isinstance(to, torch.dtype)
+        asks = name in self._DEPEND_ON_THE_TYPE and not converts
+        if asks or any(
+            isinstance(leaf, torch.dtype) and leaf in _NARROWER
+            for leaf in tree_leaves((args, kwargs))
+        ):
+            raise NotImplementedError(f"{name}() depends on the type")
+        result = func(*args, **kwargs)
+        return (
+            _NARROWER.get(result, result) if isinstance(result, torch.dtype) else result
+        )
+
+
+def widened(args: Sequence[object]) -> Sequence[object]:
+    """``args`` with a copy in float64 of each fp32 tensor.  Those that share memory
+    share that of their copies."""
+    dtypes: dict[int, set[torch.dtype]] = {}
+    for tensor in _input_tree_leaves(args):
+        if isinstance(tensor, torch.Tensor):
+            address = tensor.untyped_storage().data_ptr()
+            dtypes.setdefault(address, set()).add(tensor.dtype)
+    for found in dtypes.values():
+        if not found.isdisjoint(_NARROWER):
+            raise NotImplementedError("the arguments have float64 themselves")
+        if len(found) > 1 and not found.isdisjoint(_WIDER):
+            raise NotImplementedError("two arguments share memory in two types")
+    copies: dict[int, torch.Tensor] = {}
+
+    def widen(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.dtype not in _WIDER:
+            return tensor
+        storage = tensor.untyped_storage()
+        address = storage.data_ptr()
+        if address not in copies:
+            whole = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+            whole.set_(storage, 0, (storage.nbytes() // tensor.dtype.itemsize,), (1,))
+            copies[address] = whole.to(_WIDER[tensor.dtype])
+        view = copies[address].as_strided(
+            tensor.size(), tensor.stride(), tensor.storage_offset()
+        )
+        view = view.conj() if tensor.is_conj() else view
+        return torch._neg_view(view) if tensor.is_neg() else view
+
+    try:
+        return _map_tensor_leaves(args, widen)
+    finally:
+        copies.clear()  # (_map_tensor_leaves leaves ``widen`` in a cycle)
 
 
 def entirely_nan(t: torch.Tensor, chunk_size: int = 2**22) -> bool:

@@ -37,6 +37,7 @@ from torch.utils._pytree import register_pytree_node
 
 import helion
 from helion._compiler.backend_registry import get_backend
+from helion._testing import pairwise
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
@@ -45,11 +46,17 @@ from helion.autotuner import benchmark_job
 from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner import config_generation
 from helion.autotuner.accuracy import RoundoffLimits
+from helion.autotuner.accuracy import TimeLimit
 from helion.autotuner.accuracy import _chunked_assert_close
 from helion.autotuner.accuracy import assert_close
 from helion.autotuner.accuracy import entirely_nan
+from helion.autotuner.accuracy import float_distance
+from helion.autotuner.accuracy import in_float64
+from helion.autotuner.accuracy import relative_l2_disagreement
 from helion.autotuner.accuracy import roundoff_limits
 from helion.autotuner.accuracy import same_values
+from helion.autotuner.accuracy import step_toward_zero
+from helion.autotuner.accuracy import widened
 from helion.autotuner.benchmark_prelude import PreludeRefused
 from helion.autotuner.benchmark_provider import _MAX_REFERENCE_BASELINE_ATTEMPTS
 from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_ATTEMPTS
@@ -209,6 +216,10 @@ def _provider(
         autotune_search_acf=[],
         disable_autotuner_heuristics=False,
         autotune_config_filter=None,
+        # (what tells rounding errors from a wrong config)
+        autotune_baseline_accuracy_check_fn=None,
+        autotune_baseline_atol=None,
+        autotune_baseline_rtol=None,
     )
     provider.args = (torch.zeros(4),)
     provider.log = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
@@ -295,6 +306,537 @@ def test_a_promoted_default_disagreeing_with_the_reference_is_refused() -> None:
     # The remedy that works: this comparison runs with the accuracy check off too.
     assert "autotune_baseline_fn" in message
     assert "HELION_AUTOTUNE_ACCURACY_CHECK" not in message
+
+
+def _sum_in_order(rows: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    total = torch.zeros_like(rows[:, 0])
+    for column in rows[:, order].unbind(1):
+        total = total + column
+    return total
+
+
+def _sum_of_centered(x: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    # Rounding errors alone, about 1e-6: the order of the additions decides them.
+    return _sum_in_order(x - x.mean(-1, True), order)
+
+
+def _rounding_provider(
+    first: Any, second: Any, args: tuple[Any, ...], eager: Any = None
+) -> tuple[LocalBenchmarkProvider, list[helion.Config]]:
+    """A provider whose execution default runs ``first`` and whose reference config runs
+    ``second`` on ``args``, for a kernel whose own Python is ``eager`` (``first``)."""
+    spec = _Spec(
+        {"block_sizes": [64], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+    provider, compiled, _warnings = _provider(spec, lambda config: True)
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> object:
+        compiled.append(config)
+        return first if config.config["mode"] == "mma" else second
+
+    provider.kernel.compile_config = compile_config  # pyrefly: ignore[bad-assignment]
+    provider.kernel.run_ref_beside_config = (  # pyrefly: ignore[bad-assignment]
+        lambda args, config: (eager or first)(*args)
+    )
+    provider.args = args
+    return provider, compiled
+
+
+_FORWARD = torch.arange(64)
+
+
+def _centered_rows(dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(0)
+    return torch.randn(256, 64, generator=generator).to(dtype)
+
+
+def _lost(x: torch.Tensor, scale: float) -> torch.Tensor:
+    """The sum in another order, less a part of its third term."""
+    return _sum_of_centered(x, _FORWARD.flip(0)) - scale * x[:, 3].float()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_two_configs_may_differ_by_rounding_errors(dtype: torch.dtype) -> None:
+    rows = _centered_rows(dtype)
+    first = _sum_of_centered(rows.float(), _FORWARD)
+    second = _sum_of_centered(rows.float(), _FORWARD.flip(0))
+    assert first.abs().max() < 1e-4
+    assert relative_l2_disagreement(first, second, 0.05) is not None
+
+    provider, compiled = _rounding_provider(
+        lambda x: _sum_of_centered(x.float(), _FORWARD),
+        lambda x: _sum_of_centered(x.float(), _FORWARD.flip(0)),
+        (rows,),
+    )
+    output, args = provider._compute_reference_baseline()
+    # The first run's output, on the inputs as they are.
+    assert torch.equal(output, first)
+    assert torch.equal(args[0], rows)
+    assert provider._last_baseline_config == provider.config_spec.default_config()
+    modes = [config.config["mode"] for config in compiled]
+    # Of each config: the same inputs and four steps.
+    assert modes == ["mma", "simt", *["mma"] * 5, *["simt"] * 5]
+
+
+def _refuses(
+    right: Any, wrong: Any, *args: Any, default_is_wrong: bool = False
+) -> list[helion.Config]:
+    """The configs that a search of the kernel ``right`` ran before it was refused, where
+    one of its configs gives ``wrong``."""
+    pair = (wrong, right) if default_is_wrong else (right, wrong)
+    provider, compiled = _rounding_provider(*pair, args, eager=right)
+    with pytest.raises(helion.exc.AutotuneError, match="disagree on the kernel's"):
+        provider._compute_reference_baseline()
+    return compiled
+
+
+def _forward(x: torch.Tensor) -> torch.Tensor:
+    return _sum_of_centered(x.float(), _FORWARD)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-3])
+@pytest.mark.parametrize("default_is_wrong", [False, True])
+def test_a_wrong_sum_is_no_rounding_error(scale: float, default_is_wrong: bool) -> None:
+    # Also not where the check of the candidates lets it pass: a thousandth of one term
+    # is below its 1e-2.
+    wrong = functools.partial(_lost, scale=scale)
+    _refuses(_forward, wrong, _centered_rows(), default_is_wrong=default_is_wrong)
+
+
+def test_rounding_errors_that_no_candidate_could_match_keep_the_limit() -> None:
+    # They are about 0.1, and a candidate may be 1e-2 away from the reference.
+    rows = _centered_rows() * 1e6
+    assert _forward(rows).abs().max() > 0.02
+    _refuses(_forward, lambda x: _sum_of_centered(x, _FORWARD.flip(0)), rows)
+
+
+def test_two_wrong_sums_are_no_rounding_errors() -> None:
+    # Each has the errors of numbers that are 100 times as large.
+    provider, _compiled = _rounding_provider(
+        lambda x: _forward(x * 100),
+        lambda x: _forward(x * -100.1),
+        (_centered_rows(),),
+        _forward,
+    )
+    with pytest.raises(helion.exc.AutotuneError, match="disagree on the kernel's"):
+        provider._compute_reference_baseline()
+
+
+@pytest.mark.parametrize("default_is_wrong", [False, True])
+def test_one_wrong_row_is_no_rounding_error(default_is_wrong: bool) -> None:
+    # Among 65,536 rows its error is less than the norm of the others' errors.
+    rows = _centered_rows().repeat(256, 1)
+
+    def wrong(x: torch.Tensor) -> torch.Tensor:
+        total = _sum_of_centered(x, _FORWARD.flip(0))
+        total[17] += 2e-4
+        return total
+
+    _refuses(_forward, wrong, rows, default_is_wrong=default_is_wrong)
+
+
+@pytest.mark.parametrize("default_is_wrong", [False, True])
+def test_a_small_error_in_every_row_is_no_rounding_error(
+    default_is_wrong: bool,
+) -> None:
+    # Eight times the errors of the right sum are less than its largest one tells.
+    rows = _centered_rows().repeat(256, 1)
+    error = 8 * float(_sum_of_centered(rows, _FORWARD).square().mean().sqrt())
+    _refuses(
+        _forward,
+        lambda x: _sum_of_centered(x, _FORWARD.flip(0)) + error,
+        rows,
+        default_is_wrong=default_is_wrong,
+    )
+
+
+@pytest.mark.parametrize(("value", "larger"), [(0.3, 1.0), (0.1, 3.0)])
+def test_a_value_as_small_as_the_rounding_errors_keeps_its_limit(
+    value: float, larger: float
+) -> None:
+    rows = _centered_rows().repeat(16, 1)
+    value *= float(_forward(rows).square().mean().sqrt())
+
+    def fn(x: torch.Tensor, order: torch.Tensor = _FORWARD) -> torch.Tensor:
+        return _sum_of_centered(x, order) + value
+
+    # The one config loses it, and may have larger errors.
+    _refuses(fn, lambda x: _sum_of_centered(x * larger, _FORWARD.flip(0)), rows)
+
+
+def test_a_sum_in_a_small_type_is_no_rounding_error() -> None:
+    def wrong(x: torch.Tensor) -> torch.Tensor:
+        x = x.float()
+        total = torch.zeros_like(x[:, 0]).bfloat16()
+        for column in (x - x.mean(-1, True)).unbind(1):
+            total = (total + column).bfloat16()
+        return total.float()
+
+    _refuses(_forward, wrong, (_centered_rows() * 1e-2).bfloat16())
+
+
+_VALUES = {
+    "a power": lambda x, y: x.abs() ** 16,
+    # Exact, and as small as a rounding step of the inputs.
+    "a difference": torch.sub,
+    # Those that such a step changes completely, for bf16 or at every scale.
+    "sin": lambda x, y: torch.sin(200 * x),
+    "sin of a logarithm": lambda x, y: torch.sin(1000 * torch.log(x.abs() + 1e-3)),
+    "sin of a difference": lambda x, y: torch.sin(1e6 * (x - y)),
+    "times the type's epsilon": lambda x, y: (
+        torch.sin(1000 * torch.log(x.abs() + 1e-3)) * torch.finfo(x.dtype).eps
+    ),
+    "beside rounding errors": lambda x, y: (
+        torch.sin(300 * x) * (x > 0.05) + x - x.mean(-1, True)
+    ),
+}
+
+
+# Each value in both a type where a rounding step of the inputs is as small as the errors
+# and one where it is large, and with the wrong config on either side: the two are not
+# treated alike.
+@pytest.mark.parametrize(
+    ("kind", "dtype", "default_is_wrong"),
+    pairwise(
+        kind=list(_VALUES),
+        dtype=[torch.float32, torch.bfloat16],
+        default_is_wrong=[False, True],
+    ),
+)
+def test_a_small_value_is_no_rounding_error(
+    kind: str, dtype: torch.dtype, default_is_wrong: bool
+) -> None:
+    x = _centered_rows(dtype)
+    y = torch.nextafter(x, torch.zeros_like(x))
+
+    def fn(x: torch.Tensor, y: torch.Tensor, columns: int = 64) -> torch.Tensor:
+        return _VALUES[kind](x.float(), y.float())[:, :columns].sum(-1) * 1e-4
+
+    # The one config loses a quarter of each row.
+    lossy = functools.partial(fn, columns=48)
+    if kind == "a power":
+        lossy = lambda x, y: fn(x, y) * 1.06  # noqa: E731
+    _refuses(
+        fn,
+        lossy,
+        x * 0.2 if kind == "a power" else x,
+        y,
+        default_is_wrong=default_is_wrong,
+    )
+
+
+@dataclasses.dataclass
+class _Held:
+    total: torch.Tensor
+
+
+def test_a_tensor_that_a_dataclass_holds_keeps_its_limit() -> None:
+    def writes(factor: float) -> Any:
+        def fn(held: _Held, x: torch.Tensor) -> None:
+            held.total.copy_(x[:, 0] * factor)
+
+        return fn
+
+    _refuses(writes(1.0), writes(1.5), _Held(torch.zeros(256)), _centered_rows())
+
+
+@pytest.mark.parametrize("beside", ["an index", "one output more"])
+def test_other_differences_are_no_rounding_errors(beside: str) -> None:
+    def fn(x: torch.Tensor, order: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        total = _sum_of_centered(x, order)
+        if beside == "an index":
+            return total, torch.tensor(10**6 + (order is _FORWARD))
+        return (total,) if order is _FORWARD else (total, total)
+
+    backward = _FORWARD.flip(0)
+    _refuses(lambda x: fn(x, _FORWARD), lambda x: fn(x, backward), _centered_rows())
+
+
+def test_an_output_that_changes_from_run_to_run_is_no_rounding_error() -> None:
+    generator = torch.Generator().manual_seed(1)
+
+    def races(x: torch.Tensor) -> torch.Tensor:
+        total = _sum_of_centered(x, _FORWARD.flip(0))
+        return total + 1e-6 * (torch.rand(total.shape, generator=generator) < 0.01)
+
+    compiled = _refuses(_forward, races, _centered_rows())
+    # Told by the first of its runs.
+    assert [c.config["mode"] for c in compiled][-2:] == ["mma", "simt"]
+
+
+def test_an_output_that_a_step_makes_infinite_is_no_rounding_error() -> None:
+    rows = _centered_rows()
+    rows[:, 0] = 0.7
+
+    def fn(x: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+        total = _sum_of_centered(x, order)
+        # (What runs in float64 has no such error.)
+        stepped = (x[:, 0] < 0.7) & (total.dtype == torch.float32)
+        return total + torch.where(stepped, math.inf, 0.0)
+
+    _refuses(lambda x: fn(x, _FORWARD), lambda x: fn(x, _FORWARD.flip(0)), rows)
+
+
+@pytest.mark.parametrize(
+    ("message", "raised"),
+    [
+        ("out of memory", helion.exc.AutotuneError),
+        # The device may be in a bad state.
+        (
+            "CUDA error: an illegal instruction was encountered",
+            helion.exc.InvalidConfig,
+        ),
+    ],
+)
+def test_a_run_that_fails_shows_no_rounding_errors(
+    message: str, raised: type[Exception]
+) -> None:
+    runs: list[torch.Tensor] = []
+
+    def once(x: torch.Tensor) -> torch.Tensor:
+        runs.append(x)
+        if len(runs) > 1:
+            raise RuntimeError(message)
+        return _sum_of_centered(x, _FORWARD)
+
+    provider, _compiled = _rounding_provider(
+        once,
+        lambda x: _sum_of_centered(x, _FORWARD.flip(0)),
+        (_centered_rows(),),
+        eager=_forward,
+    )
+    with pytest.raises(raised):
+        provider._compute_reference_baseline()
+    assert len(runs) == 2
+
+
+@pytest.mark.parametrize("why", ["ranks", "own check"])
+def test_searches_that_do_not_look_for_rounding_errors(why: str) -> None:
+    rows = _centered_rows()
+    backward = functools.partial(_sum_of_centered, order=_FORWARD.flip(0))
+    provider, compiled = _rounding_provider(_forward, backward, (rows,))
+    spec = provider.config_spec
+    first = spec.default_config(), (_forward(rows), (rows,))
+    second = spec.autotune_reference_config(), (backward(rows), (rows,))
+    assert provider._differ_by_rounding(first, second)
+    compiled.clear()
+    if why == "ranks":
+        provider.kernel.env.process_group_name = "group"  # pyrefly: ignore[read-only]
+    else:
+        provider.settings.autotune_baseline_accuracy_check_fn = assert_close
+    assert not provider._differ_by_rounding(first, second)
+    assert not compiled
+
+
+def test_products_of_the_inputs_that_cancel_are_rounding_errors() -> None:
+    # In fp32 the products round, too: the float64 run has to start at the inputs.
+    def fn(x: torch.Tensor, order: torch.Tensor = _FORWARD) -> torch.Tensor:
+        return _sum_in_order(x * 3, order) - _sum_in_order(x, order) * 3
+
+    rows = _centered_rows()
+    backward = functools.partial(fn, order=_FORWARD.flip(0))
+    assert relative_l2_disagreement(fn(rows), backward(rows), 0.05) is not None
+    provider, _compiled = _rounding_provider(fn, backward, (rows,))
+    output, _args = provider._compute_reference_baseline()
+    assert torch.equal(output, fn(rows))
+
+
+def test_a_kernel_without_an_eager_run_keeps_its_limit() -> None:
+    def fails(x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    provider, _compiled = _rounding_provider(
+        _forward,
+        lambda x: _sum_of_centered(x, _FORWARD.flip(0)),
+        (_centered_rows(),),
+        eager=fails,
+    )
+    with pytest.raises(helion.exc.AutotuneError, match="disagree on the kernel's"):
+        provider._compute_reference_baseline()
+
+
+def test_an_eager_run_that_takes_too_long_shows_no_rounding_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(benchmark_provider_module, "_EAGER_SECONDS", 0.0)
+    _refuses(
+        _forward, lambda x: _sum_of_centered(x, _FORWARD.flip(0)), _centered_rows()
+    )
+
+
+@pytest.mark.parametrize("kind", ["integers", "zeros"])
+def test_inputs_that_do_not_move_show_no_rounding_errors(kind: str) -> None:
+    rows = _centered_rows()
+    given = (rows * 100).to(torch.int32) if kind == "integers" else rows * 0
+
+    def fn(x: torch.Tensor, order: torch.Tensor = _FORWARD) -> torch.Tensor:
+        # (A constant of the kernel.)
+        numbers = rows if torch.empty(1).dtype == torch.float32 else rows.double()
+        return _sum_of_centered(numbers, order) + x[:, 0] * 0
+
+    _refuses(fn, functools.partial(fn, order=_FORWARD.flip(0)), given)
+
+
+def test_rounding_errors_beside_infinities() -> None:
+    # Row 5 is NaN in both outputs and in each run on moved inputs, too.
+    rows = _centered_rows()
+    rows[5, 7], rows[6] = math.inf, 0.0
+    provider, _compiled = _rounding_provider(
+        lambda x: _sum_of_centered(x, _FORWARD),
+        lambda x: _sum_of_centered(x, _FORWARD.flip(0)),
+        (rows,),
+    )
+    output, _args = provider._compute_reference_baseline()
+    assert isinstance(output, torch.Tensor)
+    assert output[5].isnan() and output[6] == 0
+
+
+def test_the_distance_of_two_tensors() -> None:
+    a = torch.tensor([3.0, 1.0, math.nan, math.inf])
+    b = torch.tensor([0.0, 5.0, math.nan, math.inf])
+    assert float_distance(a, b) == (5.0, 4.0)
+    assert float_distance(a.to(torch.complex64), a + 2j) == (4.0, 2.0)
+    assert float_distance(a, a) == (0.0, 0.0)
+    assert float_distance(a, a.nan_to_num()) == (math.inf, math.inf)
+    assert float_distance(a[3:], -a[3:]) == (math.inf, math.inf)
+    # Alone: its finite numbers, of the types of one byte and in float64 as well.
+    assert float_distance(torch.tensor([3.0, -4.0, math.nan, math.inf])) == (5.0, 4.0)
+    assert float_distance(torch.tensor([3.0, -4.0]).to(torch.float8_e4m3fn))[1] == 4.0
+    assert float_distance(torch.tensor([2e-100], dtype=torch.float64))[1] == 2e-100
+    # The squares of these are zero in fp32.
+    tiny = torch.tensor([3.0, -4.0]) * 2.0**-100
+    assert float_distance(tiny) == (5 * 2.0**-100, 4 * 2.0**-100)
+    assert float_distance(tiny * 0) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_a_step_toward_zero(dtype: torch.dtype) -> None:
+    generator = torch.Generator().manual_seed(0)
+    values = (torch.randn(1000, generator=generator) * 3).to(dtype).repeat(2)
+    special = torch.tensor([0, -0.0, math.inf, -math.inf, math.nan, 1, -7], dtype=dtype)
+    kept, once = special.clone(), values.clone()
+    # What ``expand`` repeats moves once, a transposed view as it lies.
+    row, turned = values[:8].clone(), values[:24].view(4, 6).clone()
+    step_toward_zero([kept, once, row.expand(5, 8), turned.t()], seed=3)
+    assert same_values(kept, special)
+    # (None of these is an integer.)
+    moved = once != values
+    assert 800 < int(moved.sum()) < 1200
+    toward = torch.nextafter(values, torch.zeros_like(values))
+    assert torch.equal(once, torch.where(moved, toward, values))
+    # Equal numbers move alike, wherever they are, and others with another seed.
+    assert torch.equal(once[:1000], once[1000:])
+    assert torch.equal(row, once[:8])
+    assert torch.equal(turned, once[:24].view(4, 6))
+    other = values.clone()
+    step_toward_zero([other], seed=4)
+    assert not torch.equal(other, once)
+    # An element of several tensors moves once.
+    shared = values.clone()
+    step_toward_zero([shared, shared, shared[:900], shared[500:]], seed=3)
+    assert torch.equal(shared, once)
+    for tensor in (torch.arange(4), torch.full((4,), 0.3).to(torch.float8_e4m3fn)):
+        before = tensor.clone()
+        step_toward_zero([tensor])
+        assert torch.equal(tensor.view(torch.uint8), before.view(torch.uint8))
+
+
+def test_code_in_float64() -> None:
+    x = torch.randn(8, 64, generator=torch.Generator().manual_seed(0))
+    half = x.bfloat16()
+
+    def fn(x: torch.Tensor, half: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        out = torch.empty(8, dtype=x.dtype)
+        out[:] = (x - x.mean(-1, True)).sum(-1)
+        rows = half.type(torch.float32)
+        assert torch.equal(rows, half.type(dtype=torch.float32))
+        total = torch.zeros(8)
+        total += (rows - rows.mean(-1, True)).sum(-1)
+        tenths = torch.full([2], 0.1), torch.full([2], 0.1, dtype=torch.float32)
+        # The code sees fp32, whatever it computes in.
+        assert x.dtype == rows.dtype == out.dtype == total.dtype == torch.float32
+        assert x.is_floating_point() and half.dtype == torch.bfloat16
+        epsilon = torch.full([2], torch.finfo(rows.dtype).eps)
+        thirds = torch.arange(8) / 3
+        others = (rows * 1.1).to(half.dtype), rows > 0
+        return out, total, *tenths, epsilon, *others, thirds
+
+    small, args = fn(x, half), widened((x, half))
+    with in_float64():
+        wide = fn(*args)
+        # (As ``hl.dot`` runs it.  A CPU has this one for no type.)
+        product = torch.mm(half, half.T, out_dtype=torch.float32)
+    assert [t.dtype for t in (*wide[:5], wide[7])] == [torch.float64] * 6
+    assert torch.equal(product, half.double() @ half.double().T)
+    for errors, exact in zip(small[:2], wide[:2], strict=True):
+        assert errors.abs().max() > 1e-7
+        assert exact.abs().max() < 1e-12
+    # (No number of fp32 is a tenth.)
+    assert wide[2].tolist() == wide[3].tolist() == [0.1] * 2
+    assert torch.equal(small[4].double(), wide[4])
+    # A number made of integers is rounded before it is widened.
+    assert torch.equal(small[7].double(), wide[7])
+    assert wide[5].dtype == torch.bfloat16
+    assert torch.equal(small[6], wide[6])
+
+
+# Each reaches a refusal of its own: a method that makes float64, float64 as an argument,
+# two operations, the size of a number asked in two ways, the name of the type asked and
+# given, the storage, and a tensor that is made ahead of any operation.
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: x.double(),
+        lambda x: torch.zeros(8, dtype=torch.float64),
+        lambda x: torch.nextafter(x, x + 1),
+        lambda x: x.view(torch.int32),
+        lambda x: x.element_size(),
+        lambda x: x.itemsize,
+        lambda x: x.type(),
+        lambda x: x.type(None),
+        lambda x: x.type("torch.DoubleTensor"),
+        lambda x: x.untyped_storage().nbytes(),
+        lambda x: x * torch.tensor(0.1),
+    ],
+)
+def test_code_that_is_another_one_in_float64(fn: Any) -> None:
+    fn(torch.ones(8))
+    (wide,) = widened((torch.ones(8),))
+    with pytest.raises(NotImplementedError), in_float64():
+        fn(wide)
+
+
+def test_widened_arguments() -> None:
+    x = torch.arange(24.0).view(4, 6)
+    half, number = x.bfloat16(), torch.arange(3)
+
+    def callback(value: torch.Tensor) -> torch.Tensor:
+        return value + x[1]
+
+    args = widened((x, x, x[1], x.T, half, number, 7, _Held(x), callback))
+    first, second, row, turned, *rest, held, fn = args
+    assert first.dtype == torch.float64 and torch.equal(first, x.double())
+    # One tensor stays one, and the others share its memory.
+    assert first is second is held.total
+    row[5] = -1
+    assert first[1, 5] == turned[5, 1] == fn(torch.zeros(6))[5] == -1
+    assert x[1, 5] == 11
+    assert rest[0] is half and rest[1] is number and rest[2] == 7
+    z = torch.view_as_complex(x.view(4, 3, 2).clone())
+    for view in (z.conj(), z.conj().imag):
+        assert widened((view,))[0].tolist() == view.tolist()
+    for refused in ((x, torch.view_as_complex(x.view(4, 3, 2))), (x.double(),)):
+        with pytest.raises(NotImplementedError):
+            widened(refused)
+
+
+def test_a_time_limit() -> None:
+    with TimeLimit(60):
+        assert torch.ones(2).tolist() == [1, 1]
+    with pytest.raises(TimeoutError), TimeLimit(0):
+        torch.ones(2)
 
 
 def test_the_disagreement_names_the_smaller_reference_config_that_ran() -> None:

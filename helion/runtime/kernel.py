@@ -138,6 +138,7 @@ from .config_cache import ConfigCache
 from .cute.structural_config import DEFAULT_STRUCTURAL_POLICY
 from .cute.structural_config import CuteStructuralConfig
 from .cute.structural_config import select_structural_policy
+from .ref_mode import RefMode
 from .ref_mode import RefModeContext
 from .ref_mode import is_ref_mode_enabled
 from .settings import Settings
@@ -7135,6 +7136,10 @@ def apply_mark_static(
                     env.specialized_vars.update(_symint_free_symbols(size))
 
 
+def _without_constexpr(args: Iterable[object]) -> list[object]:
+    return [arg.value if isinstance(arg, ConstExpr) else arg for arg in args]
+
+
 class BoundKernel(_AutotunableKernel, Generic[_R]):
     def __init__(
         self,
@@ -9614,15 +9619,25 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             )
             self._install_config(reference)
 
+    def run_ref_beside_config(self, args: Sequence[object], config: Config) -> object:
+        """``run_ref`` for a binding that compiles: what the kernel's own Python gives
+        for ``args``, with the tunables of ``config``."""
+        settings = dataclasses.replace(
+            self.settings, ref_mode=RefMode.EAGER, print_output_code=False
+        )
+        env = CompileEnvironment(
+            self.env.device, settings, index_dtype=self.env.index_dtype
+        )
+        with (
+            torch.no_grad(),
+            torch.autocast(env.device.type, enabled=False),
+            RefModeContext(env, config),
+        ):
+            return self.kernel.fn(*_without_constexpr(args))
+
     # pyrefly: ignore [bad-return]
     def run_ref(self, *args: object) -> _R:
-        # Unwrap ConstExpr arguments
-        clean_args = []
-        for arg in args:
-            if isinstance(arg, ConstExpr):
-                clean_args.append(arg.value)
-            else:
-                clean_args.append(arg)
+        clean_args = _without_constexpr(args)
 
         # Pass the config to RefModeContext. Ref mode does not autotune, so
         # without a config of its own a kernel whose calls select among the
