@@ -21,6 +21,7 @@ pytest.importorskip("cutlass.cute")
 
 import helion
 from helion import exc
+from helion._compiler.compile_environment import tensor_input_sources
 from helion._compiler.cute.pipeline_smem import Tcgen05PipelineSmemFacts
 from helion._compiler.cute.pipeline_smem import max_pipeline_ab_stages
 from helion._compiler.cute.pipeline_smem import pipeline_smem_bytes
@@ -30,12 +31,14 @@ from helion._compiler.cute.tcgen05_constants import TCGEN05_AUX_LOAD_MODE_SIMT
 from helion._compiler.cute.tcgen05_constants import TCGEN05_AUX_LOAD_MODE_TMA
 from helion._compiler.cute.tcgen05_constants import tcgen05_aux_ring_smem_bytes_per_cta
 from helion._testing import DEVICE
+from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_aux import cpu_codegen
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 import helion.language as hl
 
-pytestmark = skipUnlessBackends(["cute"])
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 MODE = TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
 EPI_TMA = TCGEN05_AUX_LOAD_MODE_EPI_TMA
@@ -62,6 +65,92 @@ def _residual_gemm(a: torch.Tensor, b: torch.Tensor, r: torch.Tensor) -> torch.T
     """One exact-shape auxiliary tile: ``c = a @ b + r``."""
     m, k = a.size()
     n = b.size(1)
+    c = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        c[tile_m, tile_n] = (acc + r[tile_m, tile_n].to(torch.float32)).to(a.dtype)
+    return c
+
+
+_GLOBAL_RESIDUAL: torch.Tensor
+
+
+def _global_residual_gemm_fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``c = a @ b + r`` with ``r`` a module global: no key of the binding
+    describes it."""
+    m, k = a.size()
+    n = b.size(1)
+    c = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        c[tile_m, tile_n] = (
+            acc + _GLOBAL_RESIDUAL[tile_m, tile_n].to(torch.float32)
+        ).to(a.dtype)
+    return c
+
+
+def _global_view_residual_gemm_fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``c = a @ b + r`` with ``r`` a view that the host code makes of a
+    module global."""
+    m, k = a.size()
+    n = b.size(1)
+    r = _GLOBAL_RESIDUAL[0]
+    c = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        c[tile_m, tile_n] = (acc + r[tile_m, tile_n].to(torch.float32)).to(a.dtype)
+    return c
+
+
+def _global_residual_gemm(
+    r: torch.Tensor, fn: object = _global_residual_gemm_fn
+) -> object:
+    """A fresh kernel of ``fn`` over the module global set to ``r`` (a kernel
+    reads a global's value at its first bind)."""
+    global _GLOBAL_RESIDUAL
+    _GLOBAL_RESIDUAL = r
+    return helion.kernel(
+        fn,  # type: ignore[arg-type]
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _restrided_residual_gemm(
+    a: torch.Tensor, b: torch.Tensor, r: torch.Tensor
+) -> torch.Tensor:
+    """``c = a @ b + r`` with ``r`` an argument that the host code restrides
+    in place by a module global's strides: no change while the global has
+    the argument's strides, as at the bind."""
+    m, k = a.size()
+    n = b.size(1)
+    r.as_strided_((m, n), _GLOBAL_RESIDUAL.stride())
+    c = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        c[tile_m, tile_n] = (acc + r[tile_m, tile_n].to(torch.float32)).to(a.dtype)
+    return c
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _view_residual_gemm(
+    a: torch.Tensor, b: torch.Tensor, r3: torch.Tensor
+) -> torch.Tensor:
+    """``c = a @ b + r`` with ``r`` a view that the host code makes of an
+    argument."""
+    m, k = a.size()
+    n = b.size(1)
+    r = r3[0]
     c = torch.empty([m, n], dtype=a.dtype, device=a.device)
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
@@ -355,7 +444,6 @@ def test_smem_model_prices_the_rings() -> None:
 
 
 # source only: the CPU lane
-@pytest.mark.cpu_only
 def test_rings_are_priced_in_their_own_dtype() -> None:
     """Each staged operand's ring holds the epilogue subtile in the operand's
     dtype: beside a (128, 32) FP32-output subtile a bf16 residual stages 8 KiB
@@ -383,7 +471,6 @@ def test_rings_are_priced_in_their_own_dtype() -> None:
 
 
 # source only: the CPU lane
-@pytest.mark.cpu_only
 def test_mixed_dtype_ring_stages_the_epilogue_subtile() -> None:
     """A bf16 residual of an FP32 output stages through a bf16 ring of the
     kernel's (FP32-sized) epilogue subtile, and the host TMA atom is built on
@@ -557,6 +644,73 @@ def test_tma_illegal_aux_views_keep_the_staged_modes_off(view: str) -> None:
                 bound.to_code(helion.Config.from_dict(config))
 
 
+def test_register_producer_copy_width_follows_the_operand_rows() -> None:
+    """The C-input warp's register (SIMT) copy of an exact-shape operand is
+    a vector along the operand's last dimension, 128 bits where CuTe admits
+    it. For contiguous rows the width is asked of CuTe at its compile time,
+    from the launch tensor (rows off 16 bytes take what they hold, the
+    repair of a ``tma`` sample leaves the warp on register reads there). A
+    strided or a column-major operand has no contiguous run, and one whose
+    traced strides do not hold proves none: single elements."""
+    m, n, k = 4096, 1024, 512
+    a = torch.empty((m, k), dtype=torch.float16)
+    b = torch.empty((k, n), dtype=torch.float16)
+    config = _producer_warp_tma(**{MODE: TCGEN05_AUX_LOAD_MODE_SIMT})
+    layout = "_cute_aux_copy_layout(cute.size(tcgen05_epi_tile[0]), cute.size(tcgen05_epi_tile[1]), 16"
+    at_launch = (
+        f"{layout}, _cute_aux_launch_copy_bits(tcgen05_aux_gmem_tile_0, 16, 128)))"
+    )
+    # (a runtime layout of an operand that no argument supplies: one element)
+    unguarded = (
+        f"{layout}, _cute_aux_launch_copy_bits(tcgen05_aux_gmem_tile_0, 16, 16)))"
+    )
+    one_element = f"{layout}, 16))"
+    residual = torch.empty((m, n), dtype=a.dtype)
+    views = _illegal_aux_views(m, n)
+    repaired = _normalize(
+        _residual_gemm, (a, b, views["offset_base"]), _producer_warp_tma(), fix=True
+    )
+    assert repaired[MODE] == TCGEN05_AUX_LOAD_MODE_SIMT
+    assert repaired["tcgen05_warp_spec_c_input_warps"] == 1
+    for r, call in (
+        (residual, at_launch),
+        (views["offset_base"], at_launch),
+        (views["row_stride_off_16"], at_launch),
+        (views["inner_stride_2"], one_element),
+        (views["column_major"], one_element),
+    ):
+        assert call in _render(_residual_gemm, (a, b, r), config)
+    # A module global, which no key of the binding describes: the generated
+    # code reads it at each launch, at whatever strides it has then. A baked
+    # layout is CuTe's to verify at the launch; a runtime layout, whose
+    # compiled kernel a later strided tensor behind the name would reuse,
+    # takes single elements. So does every view that the host code makes,
+    # of the global or of an argument: its strides can come from a value
+    # that no key holds.
+    assert unguarded in _render(_global_residual_gemm(residual), (a, b), config)
+    assert unguarded in _render(
+        _global_residual_gemm(residual[None], _global_view_residual_gemm_fn),
+        (a, b),
+        config,
+    )
+    assert unguarded in _render(_view_residual_gemm, (a, b, residual[None]), config)
+    # An argument itself, in a kernel whose host code could restride it
+    # behind the dispatch (an in-place call that changes nothing at the
+    # bind): single elements as well.
+    global _GLOBAL_RESIDUAL
+    _GLOBAL_RESIDUAL = residual
+    assert unguarded in _render(_restrided_residual_gemm, (a, b, residual), config)
+    # Code that runs without the binding's guards on the residual's strides
+    # (an Inductor render of a dynamic-shape graph) proves no contiguous run.
+    with cpu_codegen():
+        bound = _residual_gemm._bind_isolated((a, b, residual))
+        with bound.env.without_dispatch_guards(
+            tensor_input_sources({"r": residual}, [residual])
+        ):
+            code = bound.to_code(helion.Config.from_dict(config))
+    assert one_element in code
+
+
 def test_shared_fanout_takes_the_ring() -> None:
     """The two-output fanout family (``se_block_fwd``) keeps the shared
     schedule with the epilogue-issued ring; sharing one C ring across both
@@ -592,10 +746,9 @@ def test_shared_fanout_takes_the_ring() -> None:
     assert prefetch < loop < acc_wait
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
-    reason="tcgen05 requires an sm_100 GPU",
-)
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0), reason="tcgen05 requires an sm_100 GPU")
+@pytest.mark.cuda
 @pytest.mark.parametrize(
     "config",
     (
@@ -622,10 +775,9 @@ def test_gpu_numerics(config: dict[str, object]) -> None:
     torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-1)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
-    reason="tcgen05 requires an sm_100 GPU",
-)
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0), reason="tcgen05 requires an sm_100 GPU")
+@pytest.mark.cuda
 @pytest.mark.parametrize(
     ("residual_dtype", "out_dtype", "mode"),
     (
@@ -666,10 +818,9 @@ def test_gpu_mixed_dtype_rings(
     torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-1)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
-    reason="tcgen05 requires an sm_100 GPU",
-)
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0), reason="tcgen05 requires an sm_100 GPU")
+@pytest.mark.cuda
 @pytest.mark.parametrize("view", sorted(_illegal_aux_views(1, 1)))
 def test_gpu_tma_illegal_aux_views_are_refused(view: str) -> None:
     torch.manual_seed(0)
@@ -696,6 +847,7 @@ def test_gpu_tma_illegal_aux_views_are_refused(view: str) -> None:
     torch.testing.assert_close(out, torch.addmm(g * d, a, b.T), rtol=2e-2, atol=2e-1)
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="requires a Blackwell tcgen05 pair",
@@ -718,6 +870,50 @@ def test_gpu_column_major_residual_clips_the_last_tile(dtype: torch.dtype) -> No
     bound(a, b, r, out)
     expected = torch.addmm(r.float(), a.float(), b.float()).to(dtype)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0), reason="tcgen05 requires an sm_100 GPU")
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("view", "shape"),
+    [
+        *((view, (2048, 1024, 256)) for view in sorted(_illegal_aux_views(1, 1))),
+        ("base_and_pitch_off", (2048, 1024, 256)),
+        # partial tiles: CuTe gets the layouts at run time
+        ("inner_stride_2", (1512, 2096, 520)),
+        ("offset_base", (1512, 2096, 520)),
+    ],
+)
+def test_gpu_register_producer_reads_unaligned_rows(
+    view: str, shape: tuple[int, int, int]
+) -> None:
+    """The C-input warp on register reads of an operand whose rows are off
+    16 bytes or whose last dimension is not unit-stride (what the search
+    repair makes of a ``tma`` sample there) compiles and matches torch, as
+    an argument and as a module global, on whole and on partial tiles."""
+    torch.manual_seed(0)
+    m, n, k = shape
+    a = torch.randn(m, k, device=DEVICE, dtype=torch.float16)
+    b = torch.randn(k, n, device=DEVICE, dtype=torch.float16)
+    if view == "base_and_pitch_off":
+        # a base 8 bytes off and a row pitch of 2058 bytes
+        r = torch.randn(m, n + 5, device=DEVICE, dtype=torch.float16)[:, 4 : 4 + n]
+    else:
+        r = _illegal_aux_views(m, n, device=DEVICE, randn=True)[view]
+    expected = (torch.mm(a.float(), b.float()) + r.float()).to(torch.float16)
+    for kernel, args in (
+        (_residual_gemm, (a, b, r)),
+        # (no key of the binding describes a module global)
+        (_global_residual_gemm(r), (a, b)),
+    ):
+        bound = kernel._bind_isolated(args)  # type: ignore[attr-defined]
+        config = _producer_warp_tma()
+        bound.config_spec.normalize(config, _fix_invalid=True)
+        assert config[MODE] == TCGEN05_AUX_LOAD_MODE_SIMT
+        assert config["tcgen05_warp_spec_c_input_warps"] == 1
+        fn = bound.compile_config(helion.Config.from_dict(config), allow_print=False)
+        torch.testing.assert_close(fn(*args), expected, rtol=2e-2, atol=2e-1)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -761,6 +957,7 @@ def _batched_mask_epi_tma(
     return out
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
     reason="tcgen05 requires an sm_100 GPU",
@@ -805,6 +1002,7 @@ def test_gpu_batched_rank3_and_broadcast_mask_epi_tma_match_torch() -> None:
     torch.testing.assert_close(got2, ref2, rtol=1e-2, atol=2e-2)
 
 
+@pytest.mark.cuda
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="tcgen05 requires an sm_100 GPU",

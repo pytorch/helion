@@ -4656,6 +4656,7 @@ class CuteBackend(Backend):
                 "select_small_alloc_class as _cute_select_small_alloc_class"
             ),
             "_cute_aux_copy_layout": "from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout",
+            "_cute_aux_launch_copy_bits": "from helion._compiler.cute.aux_copy_layout import launch_row_copy_bits as _cute_aux_launch_copy_bits",
             "_cute_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "erf_exact_f32x2 as _cute_erf_exact_f32x2"

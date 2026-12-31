@@ -444,5 +444,9 @@ def test_aux_copy_of_a_column_major_input_takes_one_value() -> None:
         code = rank_two_multi_aux._bind_isolated((lhs, rhs, bias, scale)).to_code(
             _config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode="simt")
         )
-    copies = re.findall(r"_cute_aux_copy_layout\(.*, (16.*)\)\)", code)
-    assert sorted(copies) == ["16", "16, adjacent=False"]
+    copies = re.findall(r"cute\.size\(tcgen05_epi_tile\[1\]\), (.*)\)\)", code)
+    # (the row-major operand's width is read from its launch tile)
+    assert sorted(copies) == [
+        "16, 16",
+        "16, _cute_aux_launch_copy_bits(tcgen05_aux_gmem_tile_0, 16, 16)",
+    ]

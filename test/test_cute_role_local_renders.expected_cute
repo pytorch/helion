@@ -1825,6 +1825,7 @@ import cutlass
 import cutlass.cute as cute
 from helion.runtime import default_cute_launcher as _default_cute_launcher
 from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout
+from helion._compiler.cute.aux_copy_layout import launch_row_copy_bits as _cute_aux_launch_copy_bits
 import helion._compiler.cute._tcgen05_prologue_runtime as _helion_tc_pro
 
 _BLOCK_SIZE_0 = 256
@@ -2180,7 +2181,7 @@ def _helion__residual_matmul(a, b, out, residual, tma_atom_a, tma_tensor_a, tma_
             tcgen05_aux_gmem_tile_0 = cute.local_tile(tcgen05_aux_gmem_view_0, (128, 256), (tcgen05_aux_tile_m, tcgen05_aux_tile_n))
             tcgen05_aux_gmem_subtiles_0 = cute.flat_divide(tcgen05_aux_gmem_tile_0, tcgen05_epi_tile)
             tcgen05_aux_gmem_subtiles_grouped_0 = cute.group_modes(tcgen05_aux_gmem_subtiles_0, 2, cute.rank(tcgen05_aux_gmem_subtiles_0))
-            tcgen05_aux_copy_m_threads_0, tcgen05_aux_copy_n_threads_0, tcgen05_aux_copy_values_0 = cutlass.const_expr(_cute_aux_copy_layout(cute.size(tcgen05_epi_tile[0]), cute.size(tcgen05_epi_tile[1]), 16))
+            tcgen05_aux_copy_m_threads_0, tcgen05_aux_copy_n_threads_0, tcgen05_aux_copy_values_0 = cutlass.const_expr(_cute_aux_copy_layout(cute.size(tcgen05_epi_tile[0]), cute.size(tcgen05_epi_tile[1]), 16, _cute_aux_launch_copy_bits(tcgen05_aux_gmem_tile_0, 16, 128)))
             tcgen05_aux_tiled_copy_0 = cute.make_tiled_copy_tv(cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=tcgen05_aux_copy_values_0 * 16), cute.make_ordered_layout((tcgen05_aux_copy_m_threads_0, tcgen05_aux_copy_n_threads_0), order=(1, 0)), cute.make_layout((1, tcgen05_aux_copy_values_0)))
             tcgen05_aux_thr_copy_0 = tcgen05_aux_tiled_copy_0.get_slice(tcgen05_aux_lane_idx)
             tcgen05_aux_producer_subtile_count = cutlass.const_expr(cute.size(tcgen05_aux_gmem_subtiles_grouped_0.shape, mode=[2]))
@@ -2651,6 +2652,7 @@ import cutlass
 import cutlass.cute as cute
 from helion.runtime import default_cute_launcher as _default_cute_launcher
 from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout
+from helion._compiler.cute.aux_copy_layout import launch_row_copy_bits as _cute_aux_launch_copy_bits
 import helion._compiler.cute._tcgen05_prologue_runtime as _helion_tc_pro
 
 _BLOCK_SIZE_0 = 256
@@ -3243,7 +3245,7 @@ def _helion__residual_matmul(a, b, out, residual, tma_atom_a, tma_tensor_a, tma_
             tcgen05_aux_gmem_tile_0 = cute.local_tile(tcgen05_aux_gmem_view_0, (128, 256), (tcgen05_aux_tile_m, tcgen05_aux_tile_n))
             tcgen05_aux_gmem_subtiles_0 = cute.flat_divide(tcgen05_aux_gmem_tile_0, tcgen05_epi_tile)
             tcgen05_aux_gmem_subtiles_grouped_0 = cute.group_modes(tcgen05_aux_gmem_subtiles_0, 2, cute.rank(tcgen05_aux_gmem_subtiles_0))
-            tcgen05_aux_copy_m_threads_0, tcgen05_aux_copy_n_threads_0, tcgen05_aux_copy_values_0 = cutlass.const_expr(_cute_aux_copy_layout(cute.size(tcgen05_epi_tile[0]), cute.size(tcgen05_epi_tile[1]), 16))
+            tcgen05_aux_copy_m_threads_0, tcgen05_aux_copy_n_threads_0, tcgen05_aux_copy_values_0 = cutlass.const_expr(_cute_aux_copy_layout(cute.size(tcgen05_epi_tile[0]), cute.size(tcgen05_epi_tile[1]), 16, _cute_aux_launch_copy_bits(tcgen05_aux_gmem_tile_0, 16, 128)))
             tcgen05_aux_tiled_copy_0 = cute.make_tiled_copy_tv(cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=tcgen05_aux_copy_values_0 * 16), cute.make_ordered_layout((tcgen05_aux_copy_m_threads_0, tcgen05_aux_copy_n_threads_0), order=(1, 0)), cute.make_layout((1, tcgen05_aux_copy_values_0)))
             tcgen05_aux_thr_copy_0 = tcgen05_aux_tiled_copy_0.get_slice(tcgen05_aux_lane_idx)
             tcgen05_aux_producer_subtile_count = cutlass.const_expr(cute.size(tcgen05_aux_gmem_subtiles_grouped_0.shape, mode=[2]))
