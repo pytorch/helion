@@ -52,8 +52,10 @@ has them, modulo a packet (``addresses_are_traced``).
 
 One seed behind every other family (``postprocess_seed_configs``), for a kernel that has another
 one, and one of those that a search times first (``autotuner_lead_seeds``), as a search does not
-always time all seeds.  The older seeds stay in the list, and neither the code of a config nor
-the untuned config changes.
+always time all seeds.  The older seeds stay in the list, and the code of a config does not change.
+The kernel runs it without a search, where it would run the first seed of pointwise kernels
+(``CutePointwiseVecHeuristic.should_promote``).  That one took 1.0x to 5.5x as long at 14 shapes on
+a GB300, 214 us instead of 38.9 for 24 copies of 12288 rows of 384 bf16.
 """
 
 from __future__ import annotations

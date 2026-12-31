@@ -19,6 +19,7 @@ from torch.utils._sympy.functions import Max
 
 import helion
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.compile_environment import _holds_for_sizes
 from helion._compiler.type_info import NumericType
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
@@ -204,3 +205,13 @@ def test_equal_filtered_lists_do_not_unify_input_sizes() -> None:
         a, b = bound.fake_args
         assert isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor)
         assert not bound.env.known_equal(a.size(0), b.size(0))
+
+
+def test_a_relation_of_sizes_is_proved_by_the_difference_of_its_sides() -> None:
+    """What torch records about ``cos[t, :][None, None]`` holds no tile.  Two truth values,
+    as in ``(t.block_size > 64) != (t.block_size > 16)``, have no difference."""
+    tile, columns = (sympy.Symbol(name, integer=True) for name in ("tile", "columns"))
+    assert _holds_for_sizes(sympy.Ne(columns, tile * columns))
+    assert _holds_for_sizes(tile * columns >= columns)
+    assert not _holds_for_sizes(tile * columns >= 2 * tile + 1)
+    assert not _holds_for_sizes(sympy.Ne(tile > 64, tile > 16))

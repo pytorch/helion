@@ -2910,7 +2910,7 @@ def _persistent_vec_is_exact_aligned(
     # The rules that every tensor has its packets by come first, so that none is lost.
     more = _indexed_packets(
         state, strategy.block_index, tensor
-    ) or _cute_takes_proven_packets(state, tensor)
+    ) or _cute_takes_proven_packets(state.codegen, tensor)
     for plain in (True, False) if more else (True,):
         if _row_steps_over_packets(
             state, strategy, index_exprs, tensor, vec_width, plain=plain
@@ -9287,7 +9287,7 @@ def _cute_lane_index_facts(
         unsigned=not CompileEnvironment.current().index_dtype.is_signed,
         plain=True,
     )
-    if not _cute_takes_proven_packets(state, tensor):
+    if not _cute_takes_proven_packets(state.codegen, tensor):
         return plain
     single = _single_definitions(state)
     return dataclasses.replace(
@@ -10655,6 +10655,23 @@ def _masked_vector_row(
     )
 
 
+def _picks_its_row(state: CodegenState, strategy: object, tensor: torch.Tensor) -> bool:
+    """Whether ``strategy`` is a persistent row of packets that loads of ``tensor`` take
+    at the place an index names, ``x[idx[tile], :]``
+    (``CuteLaneState.picked_row_lanes``)."""
+    from ..reduction_strategy import PersistentReductionStrategy
+
+    if (
+        isinstance(strategy, PersistentReductionStrategy)
+        and strategy._synthetic_cute_lane_var
+        in state.device_function.cute_state.lanes.picked_row_lanes
+        and picks_rows_in_packets(state.codegen, tensor)
+    ):
+        note_proven_packet()
+        return True
+    return False
+
+
 def _rolled_vector_row(
     state: CodegenState, strategy: object, tensor: torch.Tensor
 ) -> bool:
@@ -10770,12 +10787,23 @@ def _noted_only_loaded(codegen: GenerateAST, tensor: torch.Tensor) -> bool:
     return only_loaded
 
 
-def _cute_takes_proven_packets(state: CodegenState, tensor: torch.Tensor) -> bool:
+def _cute_takes_proven_packets(codegen: GenerateAST, tensor: torch.Tensor) -> bool:
     """Whether loads of ``tensor`` take every packet that ``chunk_lanes`` proves: the
     kernel only loads it, and every launch has it where the trace has it."""
-    return _cute_only_loaded(state.codegen, tensor) and _cute_address_is_traced(
+    return _cute_only_loaded(codegen, tensor) and _cute_address_is_traced(
         CompileEnvironment.current(), tensor
     )
+
+
+def picks_rows_in_packets(codegen: GenerateAST, tensor: torch.Tensor) -> bool:
+    """Whether the rows of ``tensor`` that an index picks load in packets
+    (``CuteLaneState.picked_row_lanes``): the kernel only loads it, and every launch has
+    each row where the trace has it.  In ``table = x.new_ones((12, 128 + (n > 64)))`` the
+    first row is there (``_cute_takes_proven_packets``), and the others follow at a
+    distance that the key of the binding does not hold."""
+    from .promote_output_axis import traced_tensor_test
+
+    return _cute_takes_proven_packets(codegen, tensor) and traced_tensor_test()(tensor)
 
 
 def _cute_vector_load_ctx(
@@ -11129,9 +11157,9 @@ def _cute_vector_load_ctx(
     ):
         # The rolled integer-carrier protocol accepts a gathered row whose
         # coordinates and mask are already available above the V-loop. Its
-        # caller proves both invariants before placing the packet. Shifted
-        # lane coordinates and persistent gathered rows use the separate tile
-        # and branch-local protocols.
+        # caller proves both invariants before placing the packet; for the
+        # gathered row of a persistent strategy the branch-local vectorizer
+        # does. Shifted lane coordinates use the separate tile protocol.
         if (
             not lane_on_stride1
             or (
@@ -11140,6 +11168,7 @@ def _cute_vector_load_ctx(
                     isinstance(strategy, LoopedReductionStrategy)
                     and lane_axis_pos == len(index_exprs) - 1
                 )
+                and not _picks_its_row(state, strategy, tensor)
                 and not (
                     _masked_vector_row(state, strategy, tensor)
                     and _indexed_packets(

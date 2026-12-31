@@ -157,6 +157,11 @@ class CuteEnvState:
     # For an untuned gather, whether two of its threads may meet at one element
     # (``CutePointwiseMinBlocksHeuristic``). None for any other kernel.
     gather_lanes_may_meet: bool | None = None
+    # The tiles whose size the trace took as a number, as in ``t.block_size > 64``.
+    tiles_held_by_tracing: frozenset[int] = frozenset()
+    # Whether a pointwise kernel may run in another tile, and in packets, without a check
+    # of its results (``CutePointwiseVecHeuristic``).
+    pointwise_tile_is_free: bool = False
     # An unsigned pointer-table word is consumed numerically in this bind.
     uses_unsigned_member_values: bool = False
     # A member or virtual integer stack can change previously live indices.
@@ -1074,6 +1079,11 @@ class CuteLaneState:
     # The other lane loops of such rows, which load along the row through an index
     # (``cute_indexed_packets``): the same for the tensors that the kernel only loads.
     indexed_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The lane loops of persistent rows of packets that a load takes at the place an
+    # index names (``x[idx[tile], :]``), by lane variable: the lane's index variable.
+    # The packets of such a row load predicated: its bound (``idx[tile] < n``) is one
+    # value for the packet.  Only for the tensors of ``picks_rows_in_packets``.
+    picked_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
     # ``cute_vloop_sink`` shaped the code ahead of the sink (it kept the
     # vectorized grid axis on thread x, or respelled a flattened tile's index
     # for it); when no V-loop is sunk after all, codegen restarts with the

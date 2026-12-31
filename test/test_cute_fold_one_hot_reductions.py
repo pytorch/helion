@@ -509,10 +509,17 @@ def test_the_closed_form_does_not_claim_the_sums_schema() -> None:
 def test_folded_ce_backward_gets_no_strided_pointwise_tiles() -> None:
     """Without its reduction the kernel is pointwise, and its stride-1 dim is
     the row: the pointwise tile seeds, which vectorize a tiled axis, had only
-    the rows to tile (1024-row tiles, every thread walking whole rows)."""
+    the rows to tile (1024-row tiles, every thread walking whole rows). Its
+    seeds move packets along the columns of a few rows."""
     with cpu_render_target():
         bound = cpu_bind(_kernel(_ce_backward_fn), _ce_args(vocab=4096))
-    assert "cute_pointwise_vec" not in bound.config_spec.autotuner_heuristics
+    tiles = [
+        seed.config["block_sizes"]
+        for seed in bound.config_spec.compiler_seed_configs
+        if "block_sizes" in seed.config
+    ]
+    assert tiles
+    assert max(rows for (rows,) in tiles) <= 4
 
 
 def test_a_wide_transpose_keeps_its_strided_pointwise_tiles() -> None:

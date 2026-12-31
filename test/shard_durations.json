@@ -404,6 +404,7 @@
  "test/test_cute_persistent_uniform_branches.py": 10.8,
  "test/test_cute_phase_liveness.py": 90.7,
  "test/test_cute_phase_two_cta_regions_cuda.py": 55.7,
+ "test/test_cute_picked_row_loads.py": 11.0,
  "test/test_cute_picked_row_packets.py": 5.2,
  "test/test_cute_pipeline_inner_loads.py": 1.8,
  "test/test_cute_placeholder_barriers.py": 21.8,

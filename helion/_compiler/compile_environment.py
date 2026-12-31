@@ -780,20 +780,34 @@ def _holds_for_sizes(
     )
     if shifted is sympy.true:
         return True
-    try:
-        bound = bound_sympy(
-            typing.cast("sympy.Expr", shifted),
-            {
-                typing.cast("sympy.Symbol", symbol): ranges.get(
-                    typing.cast("sympy.Expr", symbol), ValueRanges(0, int_oo)
-                )
-                for symbol in shifted.free_symbols
-            },
-        )
-    except (KeyError, AttributeError, NotImplementedError):
-        # A function bound_sympy has no rule for proves nothing.
+
+    def proved(relation: sympy.Basic) -> bool:
+        try:
+            bound = bound_sympy(
+                typing.cast("sympy.Expr", relation),
+                {
+                    typing.cast("sympy.Symbol", symbol): ranges.get(
+                        typing.cast("sympy.Expr", symbol), ValueRanges(0, int_oo)
+                    )
+                    for symbol in relation.free_symbols
+                },
+            )
+        except (KeyError, AttributeError, NotImplementedError, TypeError):
+            # What bound_sympy has no rule for proves nothing.
+            return False
+        return bound.is_singleton() and bound.lower is sympy.true
+
+    if proved(shifted):
+        return True
+    # What torch records about the strides of ``row[tile, :][None, None]``,
+    # ``Ne(u3, u2*u3)`` and ``u2*u3 >= u3``: the ranges of the two sides overlap, and the
+    # one of their difference has no zero.  (``Ne(u2 > 64, u2 > 16)`` has none.)
+    if not isinstance(shifted, sympy.core.relational.Relational) or not all(
+        isinstance(side, sympy.Expr) for side in (shifted.lhs, shifted.rhs)
+    ):
         return False
-    return bound.is_singleton() and bound.lower is sympy.true
+    difference = sympy.Add(shifted.lhs, sympy.Mul(sympy.Integer(-1), shifted.rhs))
+    return proved(shifted.func(sympy.expand(difference), 0))
 
 
 # Where torch and Helion live: the guards their code records take a symbolic

@@ -315,7 +315,7 @@ def _callers_rows(a: torch.Tensor, partial: torch.Tensor) -> torch.Tensor:
 
 def _config(bound: BoundKernel, tail: str) -> helion.Config:
     with bound.env:
-        config = bound.env.config_spec.default_config()
+        config = bound.env.config_spec.autotune_reference_config()
     config.config[_KEY] = tail
     return config
 

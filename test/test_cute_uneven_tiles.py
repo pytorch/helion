@@ -100,7 +100,7 @@ def _bind(
 def _config(bound: BoundKernel[object], lanes: int, **knobs: object) -> helion.Config:
     axes = len(bound.config_spec.block_sizes)
     config = {
-        **bound.config_spec.default_config().config,
+        **bound.config_spec.autotune_reference_config().config,
         "block_sizes": [1] * (axes - 1) + [512 * lanes],
         "num_threads": [0] * (axes - 1) + [128],
         "cute_vector_widths": [1] * (axes - 1) + [lanes],

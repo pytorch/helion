@@ -514,7 +514,7 @@ def test_a_bound_that_the_kernel_computes_keeps_the_seeds() -> None:
 
 @pytest.mark.parametrize(
     "kernel",
-    [_largest, _moved, _outer, _outer_apart, _placed, _planes],
+    [_largest, _outer, _outer_apart, _placed, _planes],
     ids=lambda k: k.name,
 )
 def test_other_kernels_get_no_seeds_of_slices(kernel: helion.Kernel) -> None:
@@ -522,6 +522,16 @@ def test_other_kernels_get_no_seeds_of_slices(kernel: helion.Kernel) -> None:
     seeds = _seeds(cpu_bind(kernel, _args(kernel, (256, 64))))
     assert seeds
     assert all(set(seed.config["num_threads"][1:]) == {0} for seed in seeds)
+
+
+def test_planes_that_an_index_places_move_in_packets() -> None:
+    """The loads of the indices are contiguous too, along the other slice: they choose
+    no axis for the packets."""
+    seeds = _seeds(cpu_bind(_moved, _args(_moved, (256, 64))))
+    assert seeds
+    for seed in seeds:
+        assert seed.config["num_threads"][2] == 32
+        assert seed.config["cute_vector_widths"] == [1, 8, 1]
 
 
 @pytest.mark.parametrize(

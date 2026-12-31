@@ -1096,6 +1096,10 @@ def postprocess_seed_configs(
         configs.append(repeated_rows)
         env.config_spec.autotuner_heuristics.append(CuteRepeatedRowsHeuristic.name)
         env.config_spec.autotuner_lead_seeds.append(repeated_rows)
+        # Also what the kernel runs without a search, if elementwise kernels like it run
+        # their first seed then: 38.9 us instead of 214 for 24 copies of 12288 rows.
+        if CutePointwiseVecHeuristic.should_promote(env):
+            env.config_spec.compiler_default_config = repeated_rows
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks

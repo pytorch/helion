@@ -61,7 +61,7 @@ POINTWISE_MIN_BLOCKS = 10
 # adds no warps; past it (1185 CTAs on a 148-SM B200), the cap's 10 per SM
 # can fold a second wave into the first.
 POINTWISE_RESIDENT_CTAS = 8
-# What a kernel may do besides pointwise ops for ``_same_in_any_tile``: name
+# What a kernel may do besides pointwise ops for ``same_in_any_tile``: name
 # tensors, sizes and positions, load, store, and repeat one value.
 _SAME_IN_ANY_TILE = frozenset(
     {
@@ -78,6 +78,21 @@ _SAME_IN_ANY_TILE = frozenset(
         _rounded_ops._mul_rn,
     }
 )
+
+
+def _overloads(*operations: torch._ops.OpOverloadPacket) -> frozenset[object]:
+    return frozenset(getattr(op, name) for op in operations for name in op.overloads())
+
+
+_REMAINDERS = _overloads(torch.ops.aten.remainder)
+# Quotients that are rounded, and the remainders of those that are rounded to zero.
+_QUOTIENTS = _overloads(
+    torch.ops.aten.floor_divide,
+    torch.ops.aten.fmod,
+    torch.ops.prims.div,
+    torch.ops.prims.fmod,
+    torch.ops.prims.remainder,
+) | {torch.ops.aten.div.Scalar_mode, torch.ops.aten.div.Tensor_mode}
 
 
 def register_matmul_min_blocks_coverage(
@@ -198,7 +213,7 @@ class CutePointwiseMinBlocksHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         untuned = env.settings.autotune_effort == "none"
-        gather = untuned and _loads_addresses(env.config_spec)
+        gather = untuned and loads_addresses(env.config_spec)
         state = cute_env_state(env)
         if gather and state.gather_lanes_may_meet is None:
             # Ask while the kernel binds, with its arguments at hand. One over two
@@ -278,7 +293,7 @@ def _hinted_loads(config: Config) -> dict[str, object]:
     }
 
 
-def _same_in_any_tile(
+def same_in_any_tile(
     env: CompileEnvironment, device_ir: DeviceIR, host: HostFunction
 ) -> bool:
     """Whether another tile changes where a kernel computes its elements, and
@@ -327,7 +342,38 @@ def _same_in_any_tile(
         )
 
 
-def _loads_addresses(spec: ConfigSpec) -> bool:
+def divides_an_index(device_ir: DeviceIR) -> bool:
+    """Whether the kernel takes a rounded quotient of integers that it computes from the
+    index of a tile, or C's remainder: ``t.index // 8``, ``torch.fmod(-60 + t.index, 8)``.
+
+    A loop over the elements of a thread gets some of those wrong where the dividend or the
+    divisor is below zero (KNOWN_GAPS.md, ``cute-quotient-of-an-index-below-zero``), and a
+    config with one element per thread has no such loop.  The remainder of a division by a
+    positive constant that is rounded down, ``i % 8``, is right for any ``i``."""
+    indices: set[object] = set()
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            value = node.meta.get("val")
+            if node.target is tile_index:
+                indices.add(node)
+            elif (
+                indices.isdisjoint(node.all_input_nodes)
+                # (``t.index[:, None]`` is traced as a load as well.)
+                or (node.target is language_load and not is_tile_index_load(node))
+                or not isinstance(value, torch.Tensor)
+                or value.is_floating_point()
+            ):
+                continue
+            elif node.target in _QUOTIENTS or (
+                node.target in _REMAINDERS
+                and not (isinstance(node.args[1], int) and node.args[1] > 0)
+            ):
+                return True
+            indices.add(node)
+    return False
+
+
+def loads_addresses(spec: ConfigSpec) -> bool:
     """Whether the kernel is one pointwise loop with a load that waits for another
     load along the innermost axis, for its address, and moves single elements.
 
@@ -385,8 +431,9 @@ def unsearched_gather_default(
         # A range that ``hl.register_block_size`` sets, for a tile that the host
         # code can read, too.
         or any(block.registered_bounds is not None for block in spec.block_sizes)
-        or not _loads_addresses(spec)
-        or not _same_in_any_tile(env, device_ir, host)
+        or not loads_addresses(spec)
+        or not same_in_any_tile(env, device_ir, host)
+        or divides_an_index(device_ir)
         or not _accesses_arguments_alone(env, device_ir, host)
     ):
         return None

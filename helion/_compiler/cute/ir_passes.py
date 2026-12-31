@@ -1162,6 +1162,25 @@ def _runtime_owner_program(
         env.restore_codegen_facts(shape_facts)
 
 
+def record_held_tiles_pass(
+    func: HostFunction | None,
+    device_ir: DeviceIR,
+    analysis: DeviceIRAnalysis | None,
+) -> None:
+    """Record ``CuteEnvState.tiles_held_by_tracing``, ahead of the search for epilogues to
+    split, which asks whether each tile is even and so leaves a guard like the kernel's
+    own ones.  A trace that the PyTorch profiler watches leaves none at all
+    (``HostFunction._suppress_guards_if_profiler_enabled``), and may hold any tile."""
+    env = CompileEnvironment.current()
+    no_guards = torch.autograd.profiler._is_profiler_enabled
+    cute_env_state(env).tiles_held_by_tracing = frozenset(
+        block.block_id
+        for block in env.block_sizes
+        if block.is_tile
+        and (no_guards or env.block_size_constrained_by_tracing(block.block_id))
+    )
+
+
 # One entry per stage, in pipeline order; a stage runs its passes in order.
 _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     DeviceIRStage.BEFORE_RANDOM_OPS: (
@@ -1173,6 +1192,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING: (
         key_host_values_pass,
         promote_partitioned_outputs_pass,
+        record_held_tiles_pass,
     ),
     DeviceIRStage.AFTER_EPILOGUE_SUBTILE_DETECTION: (
         search_surface.detect_collective_knobs,

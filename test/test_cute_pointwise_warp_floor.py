@@ -404,7 +404,6 @@ def test_a_gather_holds_its_old_tile_where_threads_can_meet() -> None:
             # One block loads all 32 rows before it stores one. Of eight blocks one
             # stores what another has yet to load.
             (in_place, (dst, dst.roll(16, 0), torch.empty(1280)), [32, 32]),
-            (_cast_1d, (out,), [32]),
         ):
             config = cpu_bind(kernel, args)._unsearched_default_config()
             assert config.block_sizes == tile

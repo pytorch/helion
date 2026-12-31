@@ -953,15 +953,14 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
     from ..hoist_lane_invariant_reductions import _rmem_declaration
     from ..memory_ops import _cute_address_is_traced
     from ..memory_ops import note_proven_packet
+    from ..memory_ops import picks_rows_in_packets
     from ..packet_access import PERSISTENT_BRANCH_VEC_LOAD
     from ..persistent_branch_vec import vectorize_branch_local_persistent_fragments
 
     ctx = s.ctx
     indexed_lanes = _indexed_lanes(s)
-    predicated_lanes = {
-        **s.fn.cute_state.lanes.vector_row_lanes,
-        **s.fn.cute_state.lanes.unrolled_masked_row_lanes,
-    }
+    lanes = s.fn.cute_state.lanes
+    predicated_lanes = {**lanes.vector_row_lanes, **lanes.unrolled_masked_row_lanes}
     integer_tensors = frozenset(
         name
         for name, dtype in ctx.tensor_dtypes_str_skip.items()
@@ -984,7 +983,7 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
             integer_tables=integer_caches,
             comparisons=True,
         )
-        if predicated_lanes or indexed_lanes
+        if predicated_lanes or indexed_lanes or lanes.picked_row_lanes
         else ()
     )
     only_loaded = _only_loaded(s)
@@ -1013,6 +1012,12 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
             for name, tensor in only_loaded.items()
         },
         indexed_lanes=indexed_lanes,
+        picked_lanes=lanes.picked_row_lanes,
+        picked_tensors=frozenset(
+            name
+            for name, tensor in only_loaded.items()
+            if lanes.picked_row_lanes and picks_rows_in_packets(s.fn.codegen, tensor)
+        ),
     )
 
 

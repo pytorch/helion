@@ -3617,6 +3617,10 @@ class TestMisc(RefEagerTestBase, TestCase):
             # for 3 tiled dims + reduction_numel=128, giving 4^3*128 = 8K
             # (safe for 64KB shared memory with bf16).
             self.assertEqual(block_sizes, [4, 4, 4])
+        elif _get_backend() == "cute":
+            # The packets of CutePointwiseVecHeuristic: rows of one slab in a CTA.
+            self.assertIn("cute_pointwise_vec", config_spec.autotuner_heuristics)
+            self.assertEqual(block_sizes[:2], [1, 1])
         else:
             # A kernel that only streams a full head_dim slab per element is
             # pointwise; on the arches where the Triton pointwise seed is

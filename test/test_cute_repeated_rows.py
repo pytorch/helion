@@ -411,15 +411,21 @@ def test_the_seed_runs_in_packets(table_dtype: torch.dtype) -> None:
 
 
 @pytest.mark.parametrize(
-    ("kernel", "shape", "dtype", "plain_tiles"),
+    ("kernel", "shape", "dtype", "plain_tiles", "untuned"),
     [
-        (_rows_at_an_index, (12, 64, 512), BF16, False),
+        (_rows_at_an_index, (12, 64, 512), BF16, False, True),
         # Few enough older seeds for those of ``cute_tile_packets``.
-        (_rows_at_an_index, (8, 64, 1000), I32, True),
+        (_rows_at_an_index, (8, 64, 1000), I32, True, True),
+        # Few elements keep the default without packets.
+        (_rows_at_an_index, (8, 3, 256), BF16, False, False),
     ],
 )
-def test_the_older_seeds_and_the_untuned_config_stay(
-    kernel: helion.Kernel, shape: tuple[int, ...], dtype: torch.dtype, plain_tiles: bool
+def test_the_older_seeds_stay_and_the_untuned_config_is_this_one(
+    kernel: helion.Kernel,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    plain_tiles: bool,
+    untuned: bool,
 ) -> None:
     args = _args(kernel, shape, dtype, I32 if dtype == I32 else F32)
     spec = cpu_bind(kernel, args).config_spec
@@ -429,8 +435,12 @@ def test_the_older_seeds_and_the_untuned_config_stay(
     assert without.compiler_seed_configs
     assert bool(without.cute_tile_packet_seeds) == plain_tiles
     assert spec.compiler_seed_configs == [*without.compiler_seed_configs, seed]
-    assert spec.default_config() == without.default_config()
     assert not without.autotuner_lead_seeds
+    # Without it the kernel runs the first seed of pointwise kernels.
+    first = without.compiler_seed_configs[0]
+    assert without.compiler_default_config == (first if untuned else None)
+    assert spec.compiler_default_config == (seed if untuned else None)
+    assert (spec.default_config() == without.default_config()) == (not untuned)
 
 
 def test_a_kernel_without_another_seed_keeps_starting_from_its_default() -> None:
