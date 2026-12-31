@@ -1622,12 +1622,17 @@ class ConfigSpec:
         self.cute_register_run_blocks: dict[int, int] = {}
         self.cute_async_load_pipeline_enabled = False
         self.cute_bf16x2_recurrence_enabled = False
-        # Set by DeviceIR analysis: a reduction over a strided full slice
-        # beside a contiguous grid tile, the layout the strided-reduction seeds
-        # sink (``CuteStridedReductionHeuristic.strided_reduction``), so
+        # Set by DeviceIR analysis: a reduction of floats over a strided full
+        # slice beside a contiguous grid tile, the layout the strided-reduction
+        # seeds sink (``CuteStridedReductionHeuristic.strided_reduction``), so
         # ``cute_vloop_sink`` and ``cute_lane_unroll`` are tunable at every
         # extent.
         self.cute_strided_reduction_sites = False
+        # The same of integers.  It gets these seeds too, but its search varies
+        # neither knob: which kernels match depends on the types of the inputs and
+        # on what the wrapper makes of them, and ``autotune_multi`` compares the
+        # knobs that the searches of its inputs vary.
+        self.cute_strided_integer_sites = False
         self.cute_signed_bitfield_bf16_available = False
         # Set by DeviceIR analysis: the reductions whose ``reduction_loops``
         # slot may roll (is not pinned), and the persistent rows without a

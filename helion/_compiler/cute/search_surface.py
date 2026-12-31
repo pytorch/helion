@@ -741,9 +741,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .autotune.heuristics.cute import CuteStridedReductionHeuristic
     from .autotune.heuristics.cute import lane_rows_stay_in_registers
 
-    config_spec.cute_strided_reduction_sites = (
-        CuteStridedReductionHeuristic.strided_reduction(env, device_ir) is not None
-    )
+    match = CuteStridedReductionHeuristic.strided_reduction(env, device_ir)
+    floats = match is not None and match[2].dtype.is_floating_point
+    config_spec.cute_strided_reduction_sites = floats
+    config_spec.cute_strided_integer_sites = match is not None and not floats
     # Whether a row of this kernel may stay in registers on vector lanes: no
     # two of its memory accesses can need a thread barrier, which that
     # layout has no place for.

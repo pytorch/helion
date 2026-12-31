@@ -187,6 +187,11 @@ class CuteEnvState:
     # ``CuteBackend.autotune`` empties it), for the search that ends without
     # a config (``runtime_hooks.register_outgrown_reduction_extents``).
     searched_reduction_extents: list[Hashable] = dataclasses.field(default_factory=list)
+    # Whether the binding's search that runs, or ran last, is over several inputs
+    # (``runtime_hooks.begin_search``).  It launches the seeds of the first input
+    # on all of them, so it has none of a reduction of integers, which are known to
+    # be right only for an input that matches.
+    joint_search: bool = False
     # The online softmax rewrite made a guarded center loop-invariant.
     # Scale the difference only after subtracting that center.
     guarded_online_softmax: bool = False
