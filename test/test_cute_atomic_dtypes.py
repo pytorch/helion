@@ -145,7 +145,7 @@ def test_an_atomic_the_toolchain_lacks_is_refused_by_name(
     ("kernel", "dtype", "call"),
     [
         (_maxima, torch.uint32, "cute.arch.atomic_max("),
-        (_swaps, torch.int16, "cute.arch.atomic_cas("),
+        (_swaps, torch.int16, "_cute_atomic_cas_b16("),
         (_exchanges, torch.float64, "cute.arch.atomic_exch("),
     ],
 )

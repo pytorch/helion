@@ -82,6 +82,7 @@ from .exp2_fastmath import TEMPLATE_EXP2_META_KEY
 from .fixed_point_fold import HELPER_IMPORTS as FIXED_POINT_FOLD_IMPORTS
 from .fixed_point_sums import HELPER_IMPORTS as FIXED_POINT_SUM_IMPORTS
 from .gathered_launch import gathered_launch_compatible
+from .half_atomics import HELPER_IMPORTS as HALF_ATOMIC_IMPORTS
 from .lane_quotients import HELPER_IMPORTS as LANE_QUOTIENT_IMPORTS
 from .launch_shape import LaunchShapeFlags
 from .launch_shape import check_launch_shape
@@ -291,6 +292,9 @@ _CUTE_ARCH_PER_THREAD_CALLS = frozenset(
 _CUTE_PER_THREAD_HELPERS = frozenset(
     {
         "_cute_argreduce_index",
+        "_cute_atomic_add_bf16",
+        "_cute_atomic_add_f16",
+        "_cute_atomic_cas_b16",
         "_cute_atomic_max_float32",
         "_cute_atomic_min_float32",
         "_cute_constant_bits",
@@ -2465,7 +2469,9 @@ class CuteBackend(Backend):
         return render_checked_static_worklist(bound, config, render)
 
     @classmethod
-    def aot_runtime_imports(cls) -> tuple[str, tuple[str, ...]] | None:
+    def aot_runtime_imports(
+        cls,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...]] | None:
         # CompileEnvironment loads the backend registry before host_values can import it.
         from .host_values import STATIC_AOT_GUARD_IMPORT
 
@@ -2485,7 +2491,7 @@ class CuteBackend(Backend):
         for name in ("_cute_select_small_alloc_class", "_cute_tmem_store_atom"):
             if helper := imports.get(name):
                 helpers.append(helper)
-        return launcher, tuple(helpers)
+        return launcher, tuple(HALF_ATOMIC_IMPORTS.values()), tuple(helpers)
 
     @property
     def reads_aot_export_facts(self) -> bool:
@@ -5004,6 +5010,7 @@ class CuteBackend(Backend):
             **FIXED_POINT_FOLD_IMPORTS,
             **COMPENSATED_SUM_IMPORTS,
             **LANE_QUOTIENT_IMPORTS,
+            **HALF_ATOMIC_IMPORTS,
             "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",
             "_cute_atomic_min_float32": "from helion._compiler.cute.atomic_helpers import atomic_min_float32 as _cute_atomic_min_float32",

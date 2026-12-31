@@ -30,7 +30,8 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.cpu_only
 
-ELEMENT = "cute.arch.atomic_add("
+# ``cute.arch.atomic_add(``, or a helper for 16 bits: ``_cute_atomic_add_bf16(``
+ELEMENT = "atomic_add"
 PACKETS = {
     torch.bfloat16: "_cute_red_add_bf16_vec(",
     torch.float16: "_cute_red_add_f16_vec(",

@@ -185,7 +185,8 @@ def _cute_atomic_callee(cute_func: str, target_dtype_torch: torch.dtype) -> str:
     float32 ``atomic_max``/``atomic_min`` are routed through runtime helpers
     that emulate them with integer atomics (registered in
     ``CuteBackend.library_imports``). All other ops, and integer max/min, use
-    the native ``cute.arch.<func>`` directly.  A combination of operation
+    the native ``cute.arch.<func>`` directly; the finished kernel gets a helper
+    for those of 16-bit elements (``half_atomics.py``).  A combination of operation
     and dtype that has no atomic is refused here (``cute_atomic_refusal``).
     """
     refusal = cute_atomic_refusal(cute_func, target_dtype_torch)

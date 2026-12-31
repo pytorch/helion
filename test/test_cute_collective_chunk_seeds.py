@@ -97,7 +97,7 @@ def test_config_owned_chunks_keep_collective_geometry_through_seed_transfer(
     chosen = max(choices, key=operator.itemgetter(parameter))
     code = bound.to_code(chosen)
     assert code.count("tcgen05.CtaGroup.ONE") == 1
-    assert code.count("cute.arch.atomic_add(") == 1
+    assert code.count("_cute_atomic_add_f16(") == 1
     if k == 16384 and not direct_chunk:
         assert 64 in {seed[parameter] for seed in choices}
         assert any(seed.block_sizes[2] == 128 for seed in choices)

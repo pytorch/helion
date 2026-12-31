@@ -1216,9 +1216,12 @@ class Backend(abc.ABC):
         return None
 
     @classmethod
-    def aot_runtime_imports(cls) -> tuple[str, tuple[str, ...]] | None:
-        """The installed launcher and additional helpers allowed in an exact
-        static AOT variant of this backend, or None for a self-contained runtime.
+    def aot_runtime_imports(
+        cls,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...]] | None:
+        """The installed launcher, the helpers allowed in any AOT variant of this
+        backend and those allowed only in an exact static one, or None for a
+        self-contained runtime.
         """
         return None
 

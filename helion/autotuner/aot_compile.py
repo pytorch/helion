@@ -917,16 +917,17 @@ def generate_standalone_file(
         # A runtime-backed variant can retain its own device helpers. The
         # exact launcher import identifies the backend for this variant.
         native_variants = [
-            (launcher, helpers)
-            for launcher, helpers in backend_imports
-            if launcher in imports
+            variant for variant in backend_imports if variant[0] in imports
         ]
-        runtime_launchers = {launcher for launcher, _ in native_variants}
-        static_helpers = (
-            {helper for _, helpers in native_variants for helper in helpers}
-            if dispatch_keys is not None
-            else set()
-        )
+        runtime_launchers = {launcher for launcher, _, _ in native_variants}
+        allowed_helpers = {
+            helper
+            for _, helpers, static_helpers in native_variants
+            for helper in (
+                *helpers,
+                *(static_helpers if dispatch_keys is not None else ()),
+            )
+        }
         for imp in imports:
             if "helion" in imp and imports_helion(ast.parse(imp)):
                 if imp == "import helion.language as hl":
@@ -942,8 +943,8 @@ def generate_standalone_file(
                 # when a source parameter already owns its preferred name.
                 if (
                     imp in runtime_launchers
-                    or imp in static_helpers
-                    or (" as " in imp and imp.rstrip("_") in static_helpers)
+                    or imp in allowed_helpers
+                    or (" as " in imp and imp.rstrip("_") in allowed_helpers)
                 ):
                     all_imports.add(imp)
                     has_helion_deps = True

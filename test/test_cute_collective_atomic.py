@@ -10,6 +10,7 @@ from test.test_cute_collective_effects import _lower
 import helion
 from helion import exc
 from helion._compiler.cute.collective_matmul import _region_write_roots
+from helion._compiler.cute.half_atomics import HALF_ADD_HELPERS
 from helion._compiler.cute.state import cute_env_state
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_target
@@ -145,7 +146,7 @@ def test_split_k_collective_keeps_atomic_epilogue(compute: str) -> None:
         bound = kernel._bind_isolated(inputs)
         code = bound.to_code(_config(compute))
     assert "cute.gemm(" in code
-    assert code.count("cute.arch.atomic_add(") == 1
+    assert code.count("_cute_atomic_add_f16(") == 1
     assert "cpasync.CopyG2SOp(" in code or "cp_async_shared_global(" in code
 
 
@@ -158,6 +159,8 @@ def test_collective_atomic_tails_and_mutated_graphs(
 ) -> None:
     if compute == "tcgen05" and torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("requires SM100-family")
+    if dtype is torch.bfloat16 and torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("PTX has adds of bf16 from sm_90 on")
     torch.manual_seed(4317)
     # Odd K/N test scalar tails while padded row strides admit vector copies.
     x = (torch.randn((97, 536), device=CUDA_DEVICE, dtype=dtype) * 0.025)[:, :530]
@@ -174,7 +177,7 @@ def test_collective_atomic_tails_and_mutated_graphs(
     config = _config(compute)
     code = bound.to_code(config)
     assert "cute.gemm(" in code
-    assert code.count("cute.arch.atomic_add(") == 1
+    assert code.count(f"{HALF_ADD_HELPERS[dtype]}(") == 1
     bound.set_config(config)
 
     def run() -> torch.Tensor:
@@ -384,7 +387,8 @@ def test_split_k_vector_epilogue_packs_the_atomic_add(
         "cutlass.range(4, unroll=1)" if promoted else "cutlass.range(8, unroll=1)"
     ) in code
     # The guarded fallback keeps the scalar lane loop and its atomic.
-    assert code.count("cute.arch.atomic_add(") == 1
+    element = "cute.arch.atomic_add" if promoted else HALF_ADD_HELPERS[dtype]
+    assert code.count(f"{element}(") == 1
     assert ("return out.to(torch.float16)" in code) == promoted
     # The bias epilogue runs under its partition-zero branch inside the
     # per-lane value loop of the packet.
@@ -549,7 +553,10 @@ def test_packed_atomic_epilogue_respects_the_target_capability(
         bound = cpu_bind(kernel, (x, y), capability=capability)
         code = bound.to_code(config)
     assert ("_cute_red_add_" in code) == packed
-    assert "cute.arch.atomic_add(" in code
+    # (PTX has no add of bf16 below sm_90 at all)
+    half = dtype is torch.float16 or (dtype is torch.bfloat16 and packed)
+    element = HALF_ADD_HELPERS[dtype] if half else "cute.arch.atomic_add"
+    assert f"{element}(" in code
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

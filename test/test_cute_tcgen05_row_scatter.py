@@ -271,7 +271,7 @@ def test_row_scatter_planning_and_codegen_vectorized_and_scalar() -> None:
             (x50, w49, idx50, out49_bf16)
         ).to_code(cfg_1cta)
         assert "_cute_red_add_bf16_vec(" not in src_add49_bf16
-        assert "cute.arch.atomic_add(" in src_add49_bf16
+        assert "_cute_atomic_add_bf16(" in src_add49_bf16
         src_kv49 = _mm_kv_append._bind_isolated((x50, w49, idx50, cache49)).to_code(
             cfg_1cta
         )

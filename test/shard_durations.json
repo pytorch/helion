@@ -240,6 +240,7 @@
  "test/test_cute_grouped_worklist_cluster.py": 51.5,
  "test/test_cute_grouped_worklist_runtime.py": 4.0,
  "test/test_cute_guarded_lanes_cuda.py": 8.1,
+ "test/test_cute_half_atomics.py": 12.4,
  "test/test_cute_half_extremum_folds.py": 2.9,
  "test/test_cute_hoist_loop_invariant_recip.py": 3.5,
  "test/test_cute_hoist_transposed_vector_loads.py": 2.0,
