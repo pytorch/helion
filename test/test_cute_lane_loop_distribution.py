@@ -59,7 +59,10 @@ from helion._compiler.ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.cute import cute_reshape
 from helion._compiler.cute._ast_pass_utils import is_vloop
+from helion._compiler.cute.address_maps import _FLOOR_DIVIDE
+from helion._compiler.cute.address_maps import _MODULO
 from helion._compiler.cute.address_maps import AddressMaps
+from helion._compiler.cute.address_maps import _is_digit_of
 from helion._compiler.cute.address_maps import _tighter
 from helion._compiler.cute.address_maps import uniform_symbol
 from helion._compiler.cute.address_maps import whole_quantities
@@ -5240,6 +5243,106 @@ def test_what_the_parts_of_a_bounded_index_prove(
     assert items == (["stmt", "sync", "stmt"] if meet else ["stmt", "stmt"])
 
 
+@pytest.mark.parametrize(
+    ("stored", "loaded", "address", "meet"),
+    [
+        # Rows of 90 in a view of rows of 96: a row and a column are one index.
+        ("base + k", "base + k", "96 * (({e}) // 90) + ({e}) % 90", False),
+        (
+            "base + k",
+            "base + k",
+            "96 * (({e}) // 90) + _cute_python_mod({e}, 90)",
+            False,
+        ),
+        # Thread 0 stores the element 8 that thread 1 loads.
+        ("base + k + 1", "base + k", "96 * (({e}) // 90) + ({e}) % 90", True),
+        # Element 90 has the column of element 0, and element 45 has its row too.
+        ("base + k", "base + k", "({e}) % 90", True),
+        ("base + k", "base + k", "96 * (({e}) // 90) + ({e}) % 45", True),
+        # In eight bits thread 32 has the elements of thread 0, and in 32 bits so has
+        # thread 32 after a product with 2**24.
+        (
+            "cutlass.Int32(cutlass.Uint8(base + k))",
+            "cutlass.Int32(cutlass.Uint8(base + k))",
+            "96 * (({e}) // 90) + ({e}) % 90",
+            True,
+        ),
+        (
+            f"(base + k) * cutlass.Int32({2**24})",
+            f"(base + k) * cutlass.Int32({2**24})",
+            "96 * (({e}) // 90) + ({e}) % 90",
+            True,
+        ),
+        # The model has ``4 * tid`` for a quotient and ``base + k`` for the other one.  But
+        # their dividends wrap: thread 32 has the elements 128 and up, as thread 11 has
+        # from its 132 on, and those of thread 0.
+        *(
+            (index, index, "96 * (({e}) // 90) + ({e}) % 90", True)
+            for index in (
+                f"base + k + (tid * cutlass.Int32({2**26})) // cutlass.Int32({2**24})",
+                f"((base + k) * cutlass.Uint32({2**24})) // cutlass.Uint32({2**24})",
+            )
+        ),
+        # The model takes the multiple of 45 out of the dividend.  But in 32 bits it is
+        # ``8 * pas``: thread 0 has the elements of thread 1 in its second pass.
+        (
+            "base + k + pas * cutlass.Int32(45) * cutlass.Int32(668106024)",
+            "base + k + pas * cutlass.Int32(45) * cutlass.Int32(668106024)",
+            "96 * (({e}) // 45) + ({e}) % 45",
+            True,
+        ),
+        # The sum of two halves is one, and a half is zero as an integer: thread 0 stores
+        # the element 8 that thread 1 loads.
+        (
+            "base + k + cutlass.Int32(half + half) - 2 * cutlass.Int32(half)",
+            "base + k",
+            "96 * (({e}) // 90) + ({e}) % 90",
+            True,
+        ),
+    ],
+)
+def test_what_a_quotient_and_a_remainder_of_one_index_prove(
+    stored: str, loaded: str, address: str, meet: bool
+) -> None:
+    """64 threads store packets of eight elements each, under a guard of the first one:
+    ``base = 8 * tid`` is one quantity then, beside the ``k`` of a packet."""
+    loops = "if base < 500:\n    for pas in range(2):\n        for k in range(8):\n"
+    items = _root_items(
+        f"{loops}            {_pointer('x', address.format(e=stored))}.store(w)\n"
+        f"{loops}            v = {_pointer('x', address.format(e=loaded))}.load()\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\nbase = 8 * tid\n",
+        {0: 64},
+    )
+    assert items == (["stmt", "sync", "stmt"] if meet else ["stmt", "stmt"])
+
+
+@pytest.mark.parametrize("wraps", [True, False])
+def test_an_index_that_folds_in_the_proof_names_no_element(wraps: bool) -> None:
+    """The store has a guard on the dividend of its index, which is ``base + k`` for the
+    model.  But thread 32's product with 2**24 is 0 in 32 bits: it stores thread 0's
+    element."""
+    dividend, index = "base + k", "dividend"
+    if wraps:
+        dividend = f"cutlass.Uint32(base + k) * cutlass.Uint32({2**24})"
+        index = f"(dividend // cutlass.Uint32({2**24}))"
+    items = _root_items(
+        "for k in range(8):\n"
+        f"    dividend = {dividend}\n"
+        "    if dividend < 1000:\n"
+        f"        {_pointer('x', *_digits(index))}.store(w)\n"
+        "if base < 500:\n"
+        "    for k in range(8):\n"
+        f"        v = {_pointer('x', *_digits('(base + k)'))}.load()\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\nbase = 8 * tid\n",
+        {0: 64},
+    )
+    assert items == (["stmt", "sync", "stmt"] if wraps else ["stmt", "stmt"])
+
+
+def _digits(index: str) -> tuple[str, str, str]:
+    return f"{index} // 35", f"{index} // 7 % 5", f"{index} % 7"
+
+
 def test_the_parts_of_an_index_do_not_rest_on_a_name_set_twice() -> None:
     # Behind its loop ``k`` is 0 or 1, less than the 8 between two threads.  But it is
     # 8: thread 0 reads what thread 1 stores.
@@ -6132,6 +6235,93 @@ def test_mapped_lane_conflict_is_rejected(column: str, rejected: bool) -> None:
         return
     run()
     assert _kinds(column_loop.items) == ["stmt", "stmt"]  # pyrefly: ignore [bad-argument-type]
+
+
+# In 32 bits ``at + 15 * lane_1``, which is the fourth thread's after this one.
+_WRAPPED = "(at + lane_1 * cutlass.Int32(35) * cutlass.Int32(613566757))"
+# Not ``at + 4 * tid``: thread 32 has the offset 0 as thread 0.
+_FOLDED = f"(at + tid * cutlass.Int32({2**26}) // cutlass.Int32({2**24}))"
+
+
+@pytest.mark.parametrize(
+    ("indices", "rejected"),
+    [
+        pytest.param(["at // 35", "at // 7 % 5", "at % 7"], False, id="three"),
+        pytest.param(["at % 7", "at // 7 % 5", "at // 35"], False, id="reversed"),
+        pytest.param(
+            ["at // 315", "at // 63 % 5", "at // 9 % 7", "at % 9"], False, id="four"
+        ),
+        # The offsets 0 and 28, 5 and 33, or 0 and 35 name one element.
+        pytest.param(["at // 35", "at // 7 % 4", "at % 7"], True, id="less"),
+        pytest.param(["at // 35", "at // 6 % 5", "at % 7"], True, id="overlapping"),
+        pytest.param(["at // 36", "at // 7 % 5", "at % 7"], True, id="more"),
+        pytest.param(["at // 2 // 35", "at // 7 % 5", "at % 7"], True, id="other"),
+        # ``n`` may be zero or less.
+        pytest.param(["at // (7 * n)", "at // 7 % n", "at % 7"], True, id="unknown"),
+        *(
+            pytest.param(list(_digits(p)), True, id=name)
+            for name, p in (("wrapped", _WRAPPED), ("folded", _FOLDED))
+        ),
+    ],
+)
+def test_the_indices_of_a_flat_offset_name_one_element(
+    indices: list[str], rejected: bool
+) -> None:
+    # The lanes of a flattened tile over ``[3, 5, 7]`` update ``x`` in place.  Each has
+    # an offset ``at`` and an element of its own if all of the indices together
+    # determine the offset.
+    element = _pointer("x", *indices)
+    lanes = LanePlacement(
+        "lane_1", list(ast.parse(f"w = {element}.load()\n{element}.store(w)\n").body)
+    )
+    setup = (
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        "at = tid * 4 + cutlass.Int32(lane_1)\n"
+    )
+    scope = LaneScope(
+        "lane_1",
+        frozenset({"lane_1", "at"}),
+        frozenset(),
+        (),
+        frozenset({"lane_1"}),
+        tuple(ast.parse(setup).body),
+        "lane_1 == 0",
+        counts={"lane_1": 4},
+    )
+
+    def run() -> None:
+        add_thread_barriers(
+            [lanes],
+            [scope],
+            rename_groups={},
+            axis_sizes={0: 64},
+            definitions=list(scope.setup),
+            masks=frozenset(),
+        )
+
+    if rejected:
+        with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+            run()
+        return
+    run()
+    assert _kinds(lanes.items) == ["stmt", "stmt"]  # pyrefly: ignore [bad-argument-type]
+
+
+def test_a_digit_of_one_offset_beside_that_of_another() -> None:
+    p, q, n = sympy.symbols("p q n")
+    floor, modulo = _FLOOR_DIVIDE, _MODULO
+    whole = floor(p, sympy.Integer(35)), floor(q, sympy.Integer(35))
+
+    def digit(value: sympy.Expr, divisor: object, modulus: object) -> sympy.Expr:
+        return modulo(floor(value, sympy.sympify(divisor)), sympy.sympify(modulus))
+
+    assert _is_digit_of(digit(p, 7, 5), digit(q, 7, 5), *whole)
+    # ``p // 7 % 5 == q // 5 % 7`` says nothing of ``p // 7 == q // 5``.
+    assert not _is_digit_of(digit(p, 7, 5), digit(q, 5, 7), *whole)
+    assert not _is_digit_of(digit(p, 7, 5), digit(p, 7, 5), *whole)
+    assert not _is_digit_of(digit(p, -7, -5), digit(q, -7, -5), *whole)
+    symbolic = floor(p, 7 * n), floor(q, 7 * n)
+    assert not _is_digit_of(digit(p, 7, n), digit(q, 7, n), *symbolic)
 
 
 @pytest.mark.parametrize(
