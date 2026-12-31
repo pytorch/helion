@@ -238,7 +238,8 @@ def canonicalize_traced_graphs_pass(
     SM120 NVFP4, SM120 W4A8), affine-reduction factoring under ``fast_math`` and
     the half-precision atomic output promotion (a host-AST rewrite as well as a
     graph one).  The nested graphs' arguments follow the values the rewrites
-    replace (``_remap_node_args``).  Last, the conversions between fp32 and int64
+    replace (``_remap_node_args``).  Then a gather runs ahead of the stores that
+    change what it has loaded, and the conversions between fp32 and int64
     go through int32 where the values fit it."""
     from .bf16_kv_attention import expose_bf16_kv_attention
     from .block_scaled_dot import expose_scaled_dot
@@ -254,6 +255,7 @@ def canonicalize_traced_graphs_pass(
     from .narrow_int64_casts import narrow_int64_casts
     from .nvfp4_attention_sm120 import expose_nvfp4_attention_sm120
     from .nvfp4_sm120 import expose_nvfp4_sm120
+    from .order_gathers import order_gathers
     from .scaled_contraction import expose_scaled_contractions
     from .w4a8_sm120 import expose_w4a8_sm120
 
@@ -292,6 +294,7 @@ def canonicalize_traced_graphs_pass(
             replaced.update(factor_affine_reductions(graph_info.graph, fast_math=True))
     if replaced:
         _remap_node_args(device_ir, replaced)
+    order_gathers(device_ir)
     narrow_int64_casts(device_ir)
     promotions = (
         collect_cute_half_atomic_output_promotions(device_ir.graphs)
