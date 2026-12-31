@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ast
+from types import ModuleType
 
 import pytest
 import torch
 
 import helion
+from helion._compiler._dynamo.variables import _bound_memory_destinations
 from helion._compiler.cute.full_reduction_owner import requires_full_reduction_owner
 from helion._compiler.runtime_tensor_guards import (
     tensor_pairs_with_proven_disjoint_storage,
@@ -16,6 +18,85 @@ from helion._testing.tunable_fragments import load_host_function
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
+
+
+_selection = ModuleType("selection")
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_skipped_rebinding_keeps_possible_writes(monkeypatch, joined: bool) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def write(x, y, select: int, join: hl.constexpr):
+        picked = x.view_as(x)
+        if _selection.index:
+            picked = y
+        if join:
+            if select > 0:
+                target = picked
+            else:
+                target = torch.empty_like(x)
+        else:
+            target = picked
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            target[tile] = 1
+            out[tile] = x[tile]
+        return target, out
+
+    args = torch.zeros(8), torch.zeros(8), 1, joined
+    monkeypatch.setattr(_selection, "index", 0, raising=False)
+    with cpu_render_target():
+        bound = write.bind(args)
+        host = bound.host_function
+        env = bound.env
+        base = host.local_types["x"].fake_value
+        other = host.local_types["y"].fake_value
+        picked = host.local_types["target"].fake_value
+        # The later read of x shares the view's traced storage. Only the
+        # write can reach y, including through a subsequent host join.
+        assert env.tensor_storage_alternatives(base) == (base.untyped_storage(),)
+        assert env.tensor_storage_provenance(picked) is None
+        assert other.untyped_storage() in env.tensor_storage_alternatives(picked)
+        assert bound.written_arg_indices(args) == {0, 1}
+        entry = load_host_function(
+            bound, bound.config_spec.default_config(), lambda *args, **kwargs: None
+        )
+        assert entry(*args)[0].untyped_storage() == args[0].untyped_storage()
+        monkeypatch.setattr(_selection, "index", 1)
+        assert write.bind(args) is bound
+        assert entry(*args)[0] is args[1]
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_untraced_write_can_reach_another_argument(monkeypatch, capture: bool) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def write(x, y, indirect: hl.constexpr):
+        def captured(t):
+            return y
+
+        if indirect:
+            fn = captured if _selection.index else torch.clone
+            target = fn(x)
+        else:
+            target = x
+            if _selection.index:
+                target = y
+        for tile in hl.tile(x.size(0)):
+            target[tile] = 1
+        return target
+
+    args = torch.zeros(8), torch.zeros(8), capture
+    monkeypatch.setattr(_selection, "index", 0, raising=False)
+    with cpu_render_target():
+        bound = write.bind(args)
+        assert 1 in bound.written_arg_indices(args)
+        assert "y" in _bound_memory_destinations(bound).actual
+        entry = load_host_function(
+            bound, bound.config_spec.default_config(), lambda *args, **kwargs: None
+        )
+        monkeypatch.setattr(_selection, "index", 1)
+        assert write.bind(args) is bound
+        assert entry(*args) is args[1]
 
 
 def _host_join_full_votes(

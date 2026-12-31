@@ -82,7 +82,11 @@ def _tensor_facts(
     if env.tensor_input_source(tensor) is not None:
         if input_aligned(env, tensor, 16):
             alignment = 16
-    elif tensor in fresh and exact(tensor.storage_offset()) == 0:
+    elif (
+        tensor in fresh
+        and env.tensor_placement_is_known(tensor)
+        and exact(tensor.storage_offset()) == 0
+    ):
         alignment = 16
     else:
         return None

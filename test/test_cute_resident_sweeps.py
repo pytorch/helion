@@ -35,6 +35,9 @@ from helion import exc
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     _any_length_entries,
 )
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
+    _staged_rows,
+)
 from helion._compiler.cute.resident_reduction_runtime import _copy_elements
 from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_async
 from helion._compiler.cute.resident_reduction_runtime import _elements_as
@@ -743,6 +746,52 @@ def test_a_row_of_any_type_is_staged_in_the_copies_that_its_start_allows(
     # Read from the stage, an fp8 value is an unsigned byte too, for the DSL's compares.
     named = re.search(r"_load_vector\(resident_shared.*, 4, cutlass\.Uint8\)", code)
     assert bool(named) is (dtype is torch.float8_e4m3fn)
+
+
+@pytest.mark.parametrize("include_fixed", [False, True])
+def test_resident_packets_require_a_proven_wrapper_offset(include_fixed: bool) -> None:
+    @helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[exc.TensorOperationInWrapper],
+    )
+    def sums(x: torch.Tensor, both: hl.constexpr) -> tuple[torch.Tensor, torch.Tensor]:
+        storage = x.clone()
+        fixed = storage.as_strided((3, 5, 256), (1280, 256, 1), 0)
+        shifted = storage.as_strided((3, 5, 256), (1280, 256, 1), x.storage_offset())
+        norm = torch.empty([3, 5], dtype=torch.float32, device=x.device)
+        partial = torch.empty([3, 256], dtype=torch.float32, device=x.device)
+        for s in hl.tile(3):
+            acc = hl.zeros([s, 256], dtype=torch.float32)
+            for r in hl.tile(5):
+                row = shifted[s, r, :].float()
+                if both:
+                    row = row + fixed[s, r, :].float()
+                norm[s, r] = row.sum(-1)
+                acc = acc + row.sum(1)
+            partial[s, :] = acc
+        return norm, partial
+
+    # Both views start at zero in the trace. In the mixed case shifted
+    # starts two bytes into the clone. A saved pipeline for shifted alone
+    # must still compile even if this particular call happens to be aligned.
+    offset = 1 if include_fixed else 8
+    x = torch.empty(3 * 5 * 256 + 2 * offset, dtype=torch.bfloat16)[offset:]
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = sums.bind((x, include_fixed))
+        assert bound.host_function is not None
+        code = bound.to_code(_config(bound, 32, 4))
+        assert "resident_state" in code
+        assert staged_tensors(code) == ({"fixed"} if include_fixed else set())
+        assert "_cute_resident_load_vector(shifted," not in code
+        _, loop = _row_loop(code)
+        assert "shifted.iterator" in loop
+        assert "cute.arch.sync_threads()" in loop
+        with bound.env:
+            rows = _staged_rows(bound.env, bound.host_function.device_ir, 256)
+        # After the 2 KiB reserved for scratch, each staged row uses 512 bytes.
+        assert rows == ((_SMEM - 2048) // 512 if include_fixed else 0)
 
 
 # Each type that a staged row can have, at starts that take copies of 16, 8 and 4

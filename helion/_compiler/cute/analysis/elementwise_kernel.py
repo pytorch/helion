@@ -63,11 +63,8 @@ def slices_in_packets(env: CompileEnvironment, device_ir: DeviceIR) -> frozenset
     """The reduction blocks of the slices that a kernel can move in packets: a load or a
     store takes the slice along a dim whose elements are consecutive.
 
-    None in a kernel that accesses a tensor which a call can have at another residue
-    than the trace (``traced_base_test``), where the proof of a packet's base reads it.
-    The proof is wrong for some of these tensors (KNOWN_GAPS.md,
-    cute-packet-base-proof-places-views-on-the-stand-in and
-    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace)."""
+    This layout is limited to direct arguments and allocations in a
+    read-only wrapper (``traced_base_test``)."""
     from ..promote_output_axis import traced_base_test
 
     stays = traced_base_test(env)

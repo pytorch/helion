@@ -28,7 +28,7 @@ from .fragment_vector_io import load_register_packet
 from .fragment_vector_io import packet_lanes
 from .fragment_vector_io import static_int
 from .fragment_vector_io import static_strides
-from .memory_ops import tensor_has_specialized_base_alignment
+from .memory_ops import input_base_was_aligned
 from .register_loads import has_opaque_inline_asm
 from .row_carry_terms import empty_if
 
@@ -154,11 +154,9 @@ class SiblingPacketLoads:
                     or strides[0] % width
                     or columns is None
                     or columns % width
-                    # Prove the matrix pointer itself. Even a view of a fresh
-                    # allocation may use an offset computed by the host wrapper.
-                    or not tensor_has_specialized_base_alignment(
-                        env, fake, PACKET_BYTES
-                    )
+                    # Offer the packet on aligned inputs. The wrapper can
+                    # move one, so stage() checks the launched pointer.
+                    or not input_base_was_aligned(env, fake, PACKET_BYTES)
                 ):
                     continue
                 for node, lane in members:

@@ -725,13 +725,8 @@ def test_the_lead_seed_renders_its_layout() -> None:
 
 
 def test_a_transposed_store_into_a_wrapper_view_gets_no_seed() -> None:
-    """The base proof places a view that the wrapper takes of an argument
-    by the argument's stand-in, which starts its storage: 15 elements into
-    its storage and one more for the view, the transposed rows read as 32
-    bytes in and are 2 bytes into a packet (``KNOWN_GAPS.md``,
-    cute-packet-base-proof-places-views-on-the-stand-in).  No other seed
-    stores these rows as packets, so the kernel gets none from this family;
-    the same rows in an argument of their own keep the seed."""
+    """The input starts 30 bytes into storage and the view starts
+    two bytes in. Only the view's offset applies to the stores."""
     x = torch.empty(2048, 256, dtype=torch.bfloat16)
     buffer = torch.empty(256 * 2048 + 16, dtype=torch.bfloat16)[15:]
     assert buffer.as_strided((256, 2048), (2048, 1), 1).data_ptr() % 32 == 2

@@ -264,6 +264,12 @@ class CuteEnvState:
     # borrows this proof only until its wrapper emits the copy.
     # Ordinary input tensors still require their runtime cache-key proof.
     proven_tma_inputs: set[torch.Tensor] = dataclasses.field(default_factory=set)
+    # A copied row can check its pointer and strides at launch, but those
+    # checks do not establish the dtype of a wrapper allocation or its views.
+    variable_dtype_storages: frozenset[torch.UntypedStorage] = frozenset()
+    # An uncertain leading extent can change fill coverage without
+    # changing any stride or the alignment of a row.
+    variable_extents: frozenset[torch.Tensor] = frozenset()
     # Set by ``generate_ast`` while it regenerates a kernel whose
     # register-tile lane nesting the split-time lowering rejected
     # (``cute/register_tile_admission.py``); the persistent reduction

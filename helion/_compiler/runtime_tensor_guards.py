@@ -712,6 +712,12 @@ def _disjoint_matrix_specialization(
     )
 
 
+def _single_storage_origin(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
+    # A wrapper can trace a choice as a direct input or a view of one.
+    # Its entry span does not cover the other possible owners.
+    return len(env.tensor_storage_provenance(tensor) or ()) == 1
+
+
 def runtime_tensors_have_disjoint_storage(
     env: CompileEnvironment,
     left: torch.Tensor,
@@ -724,12 +730,10 @@ def runtime_tensors_have_disjoint_storage(
     A transform using this provisional fact must register the alias
     specialization before committing its rewrite.
     """
-    if not env.tensor_storage_provenance(left) or not env.tensor_storage_provenance(
-        right
-    ):
-        return False
     sources: list[Source] = []
     for tensor in (left, right):
+        if not _single_storage_origin(env, tensor):
+            return False
         source = env.tensor_storage_input_source(tensor)
         if source is None or source not in recordable or source in sources:
             return False
@@ -749,9 +753,7 @@ def runtime_tensors_are_proven_disjoint(
     allow_unbound: bool = False,
 ) -> bool:
     """Return a cache-specialized positive runtime storage-disjointness fact."""
-    if not env.tensor_storage_provenance(left) or not env.tensor_storage_provenance(
-        right
-    ):
+    if not _single_storage_origin(env, left) or not _single_storage_origin(env, right):
         return False
     left_source = env.tensor_input_source(left)
     right_source = env.tensor_input_source(right)
@@ -849,10 +851,9 @@ class _StorageQuery:
         )
         env = self.env
         valid = not (
-            isinstance(tensor, torch.Tensor)
-            and not env.tensor_storage_provenance(tensor)
+            isinstance(tensor, torch.Tensor) and not _single_storage_origin(env, tensor)
         ) and not any(
-            registered == source and not env.tensor_storage_provenance(value)
+            registered == source and not _single_storage_origin(env, value)
             for value, registered in env.input_sources.items()
         )
         self._valid[source] = valid

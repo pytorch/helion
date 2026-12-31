@@ -17,7 +17,8 @@ a time.  Here the lanes of such a row take the packets that a tile's lanes
 take, under the same guards and two more, if nothing reduces or scans along the
 row: a sum over it keeps its order of additions with its loop.  The arm tests
 the alignment of a pointer that the wrapper may have moved since the trace
-(``_moved_tensors``).  And where a packet of the row may cross the row's end,
+(``_moved_tensors``) and, for an unproved layout, the traced strides the
+packet relies on.  Where a packet of the row may cross the row's end,
 whose lanes then load their elements instead (``reduction_chunk_full_1``,
 ``CuteLaneState.whole_chunk_flags``), the arm is for the whole chunks.
 
@@ -220,6 +221,7 @@ from .scalar_integer import _integer_expression
 from .scalar_policy_loads import _MaskedAddressFacts
 from .scalar_recipe import PURE_HELPERS
 from .scalar_recipe import is_rounded_multiply
+from .state import cute_env_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1656,6 +1658,7 @@ class _Vectorizer:
         copied_rows: frozenset[str] = frozenset(),
         whole_chunk_flags: AbstractSet[str] = frozenset(),
         moved: frozenset[str] = frozenset(),
+        unplaced: frozenset[str] = frozenset(),
         fixed_bases: bool = False,
         rounded_products: bool = False,
         uneven_tiles: Mapping[str, UnevenTile] | None = None,
@@ -1664,6 +1667,7 @@ class _Vectorizer:
         self.copied_rows = copied_rows
         self.whole_chunk_flags = whole_chunk_flags
         self.moved = moved
+        self.unplaced = unplaced
         self.fixed_bases = fixed_bases
         self.uneven_tiles = dict(uneven_tiles or {})
         self._allow_partial_loads = False
@@ -2701,6 +2705,12 @@ class _Vectorizer:
                         memory_width * itemsize > 16
                         or site_width % memory_width
                         or device is None
+                        # For an unknown placement the copied row's fast
+                        # arm checks the launched address and strides below.
+                        # Still skip packets known to be misaligned.
+                        and not (
+                            copied_row and root in self.moved and root in self.unplaced
+                        )
                         and self.alignments.get(root, 1) % (memory_width * itemsize)
                     ):
                         raise _Decline
@@ -3146,6 +3156,17 @@ class _Vectorizer:
                 ast.parse(f"{root}.iterator.toint() % {size} == 0", mode="eval").body
                 for root, size in launched.items()
             )
+            if launched and self.unplaced:
+                # The lane step, row alignment and disjointness proofs
+                # all used these strides. A wrapper can change any of
+                # them while leaving the base pointer aligned.
+                alignment_guards.extend(
+                    ast.parse(
+                        f"{root}.layout.stride[{dim}] == {stride}", mode="eval"
+                    ).body
+                    for (root, dim), stride in self.strides.items()
+                    if root in launched and root in self.unplaced
+                )
 
             class Replace(ast.NodeTransformer):
                 def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -4165,6 +4186,7 @@ def vectorize_affine_tile_lanes(
     strides = device_function.proven_tensor_stride_values()
     packet_policies = device_function.cute_state.element_packet_policies
     alignments = {}
+    unplaced = set()
     dtypes = {}
     for arg in device_function.arguments:
         if not isinstance(arg, TensorArg) or arg.fake_value.dtype not in PACKET_DTYPES:
@@ -4177,6 +4199,15 @@ def vectorize_affine_tile_lanes(
         alignment = tensor_proven_base_alignment(env, tensor)
         if alignment is not None:
             alignments[arg.name] = alignment
+        elif (
+            copied_rows
+            and not env.tensor_placement_is_known(tensor)
+            and env.traced_strides_hold(tensor)
+            and tensor.untyped_storage()
+            not in cute_env_state(env).variable_dtype_storages
+        ):
+            # Only the copied-row arm checks the actual layout at launch.
+            unplaced.add(arg.name)
     # The kernel's rename groups, each name to the one its group becomes:
     # both passes below judge what a loop writes by variables.
     renames = {
@@ -4366,6 +4397,7 @@ def vectorize_affine_tile_lanes(
             else frozenset()
         ),
         moved=moved if copied_rows else frozenset(),
+        unplaced=frozenset(unplaced),
         fixed_bases=fixed_bases,
         rounded_products=rounded_products,
         uneven_tiles=uneven_tiles,

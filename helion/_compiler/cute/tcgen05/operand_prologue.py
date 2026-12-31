@@ -185,7 +185,7 @@ def prologue_register_budget(
 
 def _tensor_is_16b_aligned(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
     """Check 16-byte base pointer, row/column stride, and offset alignment for TMA."""
-    if tensor.ndim < 2:
+    if tensor.ndim < 2 or not env.tensor_placement_is_known(tensor):
         return False
     elem_bytes = tensor.element_size()
     if elem_bytes <= 0:
@@ -1954,6 +1954,8 @@ def _tensor_is_4b_aligned(env: CompileEnvironment, tensor: torch.Tensor) -> bool
     the active concrete example tensor's ``data_ptr() % 4 == 0`` check, matching
     ``_tensor_is_16b_aligned``.
     """
+    if not env.tensor_placement_is_known(tensor):
+        return False
     itemsize = tensor.dtype.itemsize
     for size, stride in zip(tensor.size(), tensor.stride(), strict=True):
         if size <= 1:

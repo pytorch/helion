@@ -504,15 +504,9 @@ def test_packets_need_a_tile_dim_of_more_than_one_element() -> None:
 
 
 def test_a_view_the_wrapper_takes_of_an_argument_gets_no_packet() -> None:
-    """The base proof places a view that the wrapper takes of an argument
-    by the argument's stand-in in the trace, at the start of its storage.
-    With the argument 4 bytes into its storage and the view at an absolute
-    20, the proof reads 24 bytes, a multiple of the 8-byte packet, where
-    the view is 4 bytes off one (``KNOWN_GAPS.md``,
-    cute-packet-base-proof-places-views-on-the-stand-in).  The 8-byte
-    packet seed would be the kernel's lead seed, and its loads of such a
-    slab, or its stores to such an output, misaligned: no packet is seeded
-    at such a view."""
+    """An absolute offset of 20 bytes is four bytes off an 8-byte
+    packet. The argument's four-byte displacement cannot cancel it,
+    for either the slab loads or the output stores."""
     x = torch.empty(2048 * 768 + 8)[1:]
     assert x.as_strided((2048, 764), (768, 1), 5).data_ptr() % 8 == 4
     _check_no_seed(cpu_bind(_viewed_column_sum, (x,)))

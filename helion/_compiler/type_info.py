@@ -837,6 +837,27 @@ def _called_on_proxies(
     return result
 
 
+# Native casts whose result can be the receiver at the same dtype.
+HOST_DTYPE_CASTS = frozenset(
+    {
+        "float",
+        "double",
+        "half",
+        "bfloat16",
+        "bool",
+        "byte",
+        "char",
+        "short",
+        "int",
+        "long",
+        "cfloat",
+        "cdouble",
+        "to",
+        "type_as",
+    }
+)
+
+
 def _register_native_host_allocation(
     fn: object, args: list[object], kwargs: dict[str, object], result: object
 ) -> None:
@@ -866,23 +887,7 @@ def _register_native_host_allocation(
             type(receiver) is FakeTensor
             and type(result) is FakeTensor
             and receiver.dtype != result.dtype
-            and fn.__name__
-            in {
-                "float",
-                "double",
-                "half",
-                "bfloat16",
-                "bool",
-                "byte",
-                "char",
-                "short",
-                "int",
-                "long",
-                "cfloat",
-                "cdouble",
-                "to",
-                "type_as",
-            }
+            and fn.__name__ in HOST_DTYPE_CASTS
         ):
             return
     _register_host_operator_allocation((receiver, args, kwargs), result)

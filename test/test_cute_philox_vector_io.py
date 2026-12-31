@@ -36,6 +36,7 @@ from helion._testing.cute_affine_vector_model import Tensor as _Tensor
 from helion._testing.cute_affine_vector_model import Uint32 as _Uint32
 from helion._testing.cute_affine_vector_model import vector_load as _vector_load
 from helion._testing.cute_affine_vector_model import vector_store as _vector_store
+from helion._testing.cute_affine_vector_model import vectorizer_env
 
 pytestmark = pytest.mark.cpu_only
 
@@ -168,11 +169,7 @@ def test_generated_philox_callback_preserves_float_and_induction_kinds():
                 float_scalar_names=frozenset({"limit", "p", "scale"}),
             ),
         )
-        env = SimpleNamespace(
-            input_sources=(),
-            backend=SimpleNamespace(dtype_str=lambda _: "cutlass.Float32"),
-            config_spec=SimpleNamespace(pointwise_facts=False),
-        )
+        env = vectorizer_env()
         with patch.object(CompileEnvironment, "current", return_value=env):
             _lower_philox_packets(state)
         text = ast.unparse(

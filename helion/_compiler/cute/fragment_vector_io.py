@@ -30,7 +30,7 @@ import sympy
 import torch
 from torch.fx import Node
 
-from .memory_ops import tensor_has_specialized_base_alignment
+from .memory_ops import input_base_was_aligned
 from .packet_loads import PACKET_DTYPES
 
 if TYPE_CHECKING:
@@ -53,7 +53,7 @@ def host_base_aligned(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
     offset = tensor.storage_offset()
     if not isinstance(offset, int) or (offset * tensor.dtype.itemsize) % PACKET_BYTES:
         return False
-    return tensor_has_specialized_base_alignment(
+    return input_base_was_aligned(
         env, tensor, PACKET_BYTES
     ) or env.tensor_storage_is_compiler_allocated(tensor)
 

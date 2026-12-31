@@ -35,6 +35,7 @@ from helion._testing.cute_affine_vector_model import execute as _execute
 from helion._testing.cute_affine_vector_model import rewrite as _rewrite
 from helion._testing.cute_affine_vector_model import vector_load as _model_vector_load
 from helion._testing.cute_affine_vector_model import vector_store as _model_vector_store
+from helion._testing.cute_affine_vector_model import vectorizer_env
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion.autotuner.config_generation import ConfigGeneration
@@ -172,11 +173,7 @@ def test_generated_caller_checks_abs_argument_and_module_bindings(binding: str) 
     source = _SOURCE.replace("result = value * 1.25 + 2", "result = abs(value)")
     module = ast.parse(source)
     function = module.body[0]
-    env = SimpleNamespace(
-        input_sources=(),
-        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
-        config_spec=SimpleNamespace(pointwise_facts=False),
-    )
+    env = vectorizer_env()
     with patch.object(CompileEnvironment, "current", return_value=env):
         function.body = vectorize_affine_tile_lanes(
             function.body, _generated_function(binding=binding), {}
@@ -206,11 +203,7 @@ def test_a_pointer_prefix_with_a_constexpr_float_keeps_its_source_guard(
             "if start == start and mask_1 else cutlass.Float32(0)",
         )
     )
-    env = SimpleNamespace(
-        input_sources=(),
-        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
-        config_spec=SimpleNamespace(pointwise_facts=pointwise),
-    )
+    env = vectorizer_env(pointwise=pointwise)
     device = _generated_function()
     device.arguments = [arg for arg in device.arguments if arg.name != "start"]
     device.arguments.append(ConstExprArg("start", "start"))
@@ -262,11 +255,7 @@ def test_literal_comparison_operands_keep_their_packets(
 ) -> None:
     source = _SOURCE.replace("if mask_1 else", f"if mask_1 and {comparison} else")
     assert comparison in source
-    env = SimpleNamespace(
-        input_sources=(),
-        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
-        config_spec=SimpleNamespace(pointwise_facts=False),
-    )
+    env = vectorizer_env()
     device = _generated_function()
     device.arguments.append(ConstExprArg("limit", host_value))
 
@@ -301,11 +290,7 @@ def test_promoted_host_float_keeps_its_type_in_packet_comparisons() -> None:
     with patch.object(HostFunction, "current", return_value=host):
         floats = _float_scalar_names(device)
     assert floats == {"limit"}
-    env = SimpleNamespace(
-        input_sources=(),
-        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
-        config_spec=SimpleNamespace(pointwise_facts=False),
-    )
+    env = vectorizer_env()
     source = _SOURCE.replace(
         "if mask_1 else", "if mask_1 and length * 0.5 < limit else"
     )
@@ -334,11 +319,7 @@ def test_pointwise_packet_pass_handles_synthetic_lanes_and_scalar_tails(
     )
     module = ast.parse(source)
     function = module.body[0]
-    env = SimpleNamespace(
-        input_sources=(),
-        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
-        config_spec=SimpleNamespace(pointwise_facts=True),
-    )
+    env = vectorizer_env(pointwise=True)
     packet_body = _PacketVectorizer.body
     changed = []
 
@@ -384,11 +365,7 @@ def test_a_value_carried_under_another_name_keeps_the_element_loop(
         )
         .replace("vec_lane_1", "synthetic_lane_1")
     )
-    env = SimpleNamespace(
-        input_sources=(),
-        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
-        config_spec=SimpleNamespace(pointwise_facts=pointwise),
-    )
+    env = vectorizer_env(pointwise=pointwise)
     for group, unchanged in (({"total_1": ["total"]}, True), ({}, False)):
         module = ast.parse(source)
         function = module.body[0]
@@ -1400,11 +1377,7 @@ def _vectorize_kernel(source: str, launch: LaunchExtents | None = None) -> ast.M
     module = ast.parse(source)
     function = module.body[0]
     assert isinstance(function, ast.FunctionDef)
-    env = SimpleNamespace(
-        input_sources=(),
-        backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
-        config_spec=SimpleNamespace(pointwise_facts=False),
-    )
+    env = vectorizer_env()
     with patch.object(CompileEnvironment, "current", return_value=env):
         function.body = vectorize_affine_tile_lanes(
             function.body, _generated_function(), {}, launch=launch

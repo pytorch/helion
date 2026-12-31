@@ -224,13 +224,16 @@ def proven_resident_tensor_alignments(fn: DeviceFunction) -> dict[str, int]:
 
     env = CompileEnvironment.current()
     constants = _guarded_metadata_constants(fn)
-    input_storages = {id(tensor.untyped_storage()) for tensor in env.input_sources}
     result = {}
     for argument in fn.arguments:
         if not isinstance(argument, TensorArg):
             continue
         tensor = argument.fake_value
-        if id(tensor.untyped_storage()) not in input_storages:
+        if not env.tensor_placement_is_known(tensor) or not env.traced_strides_hold(
+            tensor
+        ):
+            continue
+        if env.tensor_storage_is_compiler_allocated(tensor):
             offset = _resolved_integer(tensor.storage_offset(), constants)
             if offset is not None:
                 result[argument.name] = math.gcd(16, offset * tensor.element_size())
@@ -265,6 +268,7 @@ class ResidentPassContext:
     constexpr_values: Mapping[str, int] = dataclasses.field(default_factory=dict)
     tensor_size_names: frozenset[str] = frozenset()
     integer_parameters: frozenset[str] = frozenset()
+    unplaced_tensors: frozenset[str] = frozenset()
 
     @property
     def integer_names(self) -> frozenset[str]:
@@ -320,6 +324,7 @@ class ResidentPassContext:
         )
 
     def with_reduction_facts(self, fn: DeviceFunction) -> ResidentPassContext:
+        env = CompileEnvironment.current()
         _, integers = integer_address_parameter_kinds(
             fn, fn.arguments, self.constexpr_values
         )
@@ -338,6 +343,12 @@ class ResidentPassContext:
             tensor_strides=proven_resident_tensor_strides(fn),
             tensor_alignments=proven_resident_tensor_alignments(fn),
             tensor_extents=proven_resident_tensor_extents(fn),
+            unplaced_tensors=frozenset(
+                argument.name
+                for argument in fn.arguments
+                if isinstance(argument, TensorArg)
+                and not env.tensor_placement_is_known(argument.fake_value)
+            ),
         )
 
 
@@ -1959,14 +1970,21 @@ def _plan(
         )
         row = next((key for key in rows if fits([staged_loads[key]])), None)
         if row is None:
-            return None
-        taken = {row: staged_loads[row]}
-        for key in order:
-            if key not in taken and fits([*taken.values(), staged_loads[key]]):
-                taken[key] = staged_loads[key]
-        staged_loads = {
-            key: access for key, access in staged_loads.items() if key in taken
-        }
+            if read_roots.isdisjoint(context.unplaced_tensors) or not fits(()):
+                return None
+            # A saved pipeline may have staged a view by its traced offset.
+            # Without a proven row, load in the sweeps, including the row
+            # values whose register prefetch would have run with the stage.
+            staged_loads.clear()
+            row_loads.clear()
+        else:
+            taken = {row: staged_loads[row]}
+            for key in order:
+                if key not in taken and fits([*taken.values(), staged_loads[key]]):
+                    taken[key] = staged_loads[key]
+            staged_loads = {
+                key: access for key, access in staged_loads.items() if key in taken
+            }
     return _Plan(
         layout,
         lane_name,
@@ -3013,6 +3031,10 @@ def _emit(
             ),
             *row_values.advance(),
         ]
+    elif options.pipelined:
+        # The stage's barrier also orders overlapping row stores and
+        # retires the scratch of a deferred sum before the next group.
+        row_loop.body.insert(0, statement_from_string("cute.arch.sync_threads()"))
     live = _live_in([*plan.replay_prefix, *plan.suffix])
     suffix = [
         statement_from_string(f"{name} = {fragment}[{lane}]")

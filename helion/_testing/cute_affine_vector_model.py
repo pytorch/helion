@@ -23,6 +23,7 @@ from typing import Any
 from .._compiler.cute.affine_vector_io import _register_tensor_accesses
 from .._compiler.cute.affine_vector_io import _Vectorizer
 from .._compiler.cute.affine_vector_io import integer_element_load_names
+from .binding_state import with_binding_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -31,6 +32,18 @@ if TYPE_CHECKING:
 
     from .._compiler.cute.cache_policy_loads import CachePolicy
     from .._compiler.cute.state import UnevenTile
+
+
+def vectorizer_env(*, pointwise: bool = False) -> SimpleNamespace:
+    """Model the vectorizer's src and out as independent fp32 allocations."""
+    return with_binding_state(
+        SimpleNamespace(
+            input_sources={},
+            tensor_storage_is_compiler_allocated=lambda tensor: True,
+            backend=SimpleNamespace(dtype_str=lambda dtype: "cutlass.Float32"),
+            config_spec=SimpleNamespace(pointwise_facts=pointwise),
+        )
+    )
 
 
 class Float32(float):

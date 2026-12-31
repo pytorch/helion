@@ -208,6 +208,8 @@ class _BindingFacts:
         source = self.tensor_input_source(tensor)
         return None if source is None else (source, 0)
 
+    traced_tensor_alignment_owner = tensor_alignment_owner
+
     def tensor_storage_is_compiler_allocated(self, tensor: torch.Tensor) -> bool:
         return False
 

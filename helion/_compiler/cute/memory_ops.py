@@ -808,7 +808,14 @@ def tensor_has_specialized_tma_alignment(
     env: CompileEnvironment,
     tensor: torch.Tensor,
 ) -> bool:
-    """Read cache-key-backed base/outer-stride alignment for a TensorMap.
+    """Prove TensorMap alignment through the host wrapper."""
+    return env.tensor_placement_is_known(tensor) and input_had_tma_alignment(
+        env, tensor
+    )
+
+
+def input_had_tma_alignment(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
+    """Read TensorMap alignment on entry, for plans that recheck at launch.
 
     Use the immutable binding facts: code generation may run after the weakly
     held example inputs have expired. The dispatch cache checks these same
@@ -882,6 +889,16 @@ def tensor_has_specialized_base_alignment(
     strides, so a tensor whose traced strides are a dynamic graph's
     placeholders (``CompileEnvironment.traced_strides_hold``) proves nothing.
     """
+    return env.tensor_placement_is_known(tensor) and input_base_was_aligned(
+        env, tensor, alignment
+    )
+
+
+def input_base_was_aligned(
+    env: CompileEnvironment, tensor: torch.Tensor, alignment: int
+) -> bool:
+    """The argument's alignment on entry to the wrapper. Only a hint for
+    transfers that check the launched pointer independently."""
     if (
         alignment <= 0
         or _CUTE_ALIGNMENT_MAX_BYTES % alignment
@@ -904,29 +921,35 @@ def tensor_proven_base_alignment(
 ) -> int | None:
     """The widest of ``candidates`` (bytes, widest first) that ``tensor``'s
     data pointer is proven aligned to, or None: the residue of its offset
-    into storage no input owns (a fresh allocation, 16-byte aligned), or of
+    into a proven fresh allocation (16-byte aligned), or of
     its offset from an input viewing the same storage whose base alignment
     the cache key backs (``tensor_has_specialized_base_alignment``).
 
     ``input_aligned`` reads an input's base instead, for a caller ahead of
     the binding, which has not recorded the residues yet
     (``flat_gather_lane.base_aligned_for_seed``, as the seeds read it)."""
-    inputs = list(env.input_sources)
-    storage = id(tensor.untyped_storage())
-    owned = any(id(source.untyped_storage()) == storage for source in inputs)
+    if not env.tensor_placement_is_known(tensor) or not env.traced_strides_hold(tensor):
+        return None
+    if tensor in env.input_sources:
+        return next(
+            (width for width in candidates if input_aligned(env, tensor, width)), None
+        )
+    source = None
+    if not env.tensor_storage_is_compiler_allocated(tensor):
+        storage = tensor.untyped_storage()
+        inputs = [src for src in env.input_sources if src.untyped_storage() == storage]
+        # Different input objects can share fake storage without a keyed
+        # distance between them. A view needs one unambiguous owner.
+        if len(inputs) != 1:
+            return None
+        source = inputs[0]
     offset = tensor.storage_offset() * tensor.element_size()
+    if source is not None:
+        offset = offset - source.storage_offset() * source.element_size()
     for alignment in candidates:
-        if not owned and statically_known_true(offset % alignment == 0):
-            return alignment
-        if any(
-            id(source.untyped_storage()) == storage
-            and input_aligned(env, source, alignment)
-            and statically_known_true(
-                (offset - source.storage_offset() * source.element_size()) % alignment
-                == 0
-            )
-            for source in inputs
-        ):
+        if (
+            source is None or input_aligned(env, source, alignment)
+        ) and statically_known_true(offset % alignment == 0):
             return alignment
     return None
 
@@ -1119,7 +1142,7 @@ def cute_tensor_base_mod16(
     Reads only ``_bound_vec_alignment_signature`` and compiler-allocation facts,
     so the result is invariant after the example inputs are garbage-collected.
     """
-    if not env.traced_strides_hold(tensor):
+    if not env.tensor_placement_is_known(tensor) or not env.traced_strides_hold(tensor):
         return None
     owner = env.tensor_alignment_owner(tensor)
     if owner is not None:
@@ -1164,13 +1187,26 @@ def cute_tensor_base_is_aligned(
     residues).  ``symbolic_sizes`` also admits a view with symbolic sizes
     (``CompileEnvironment.tensor_alignment_owner``).
     """
+    return env.tensor_placement_is_known(tensor) and traced_base_is_aligned(
+        env, tensor, alignment, symbolic_sizes=symbolic_sizes
+    )
+
+
+def traced_base_is_aligned(
+    env: CompileEnvironment,
+    tensor: torch.Tensor,
+    alignment: int,
+    *,
+    symbolic_sizes: bool = False,
+) -> bool:
+    """Choose a packet width when the launcher independently checks the base."""
     if (
         alignment <= 0
         or _CUTE_ALIGNMENT_MAX_BYTES % alignment
         or not env.traced_strides_hold(tensor)
     ):
         return False
-    owner = env.tensor_alignment_owner(tensor, symbolic_sizes=symbolic_sizes)
+    owner = env.traced_tensor_alignment_owner(tensor, symbolic_sizes=symbolic_sizes)
     if owner is not None:
         if not env.input_residues_hold_modulo(alignment):
             return False
