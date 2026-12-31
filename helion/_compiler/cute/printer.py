@@ -20,11 +20,9 @@ from ..triton.printer import was_an_integer
 
 
 def cute_float_rounding(rounding: str, operand: str) -> str:
-    """The floor, the ceiling or the truncation (``rounding``: ``floor``,
-    ``ceil``, ``trunc``, the three modes of Inductor's
-    ``_print_rounding_to_int`` and ``cute.math``'s names) of ``operand``,
-    the text of a float scalar, as a Float64: ``cute.math`` on the float32
-    scalar widened first, exactly."""
+    """Round a scalar in Float64. Python's round takes ties to even."""
+    if rounding == "round":
+        rounding = "roundeven"
     return f"cute.math.{rounding}(cutlass.Float64({operand}))"
 
 

@@ -2181,7 +2181,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## float-arguments-read-as-fp32
 
 - Area: Python float kernel arguments used in device code, on Triton, CuTe
-  and Pallas.
+  and Pallas. On Triton and CuTe this includes runtime float arguments
+  used as `alpha` in `torch.add` or `value` in `addcmul` or `addcdiv`
+  with fp64 operands.
 - What is wrong: the launch passes a float argument as fp32. Triton types a
   Python float argument fp32; the CuTe launcher declares it
   `cutlass.Float32` (`helion/runtime/cute/arg_signature.py`); the host
@@ -2332,6 +2334,42 @@ inputs with two seeds, six element layouts and three loop layouts.
   PyTorch that keeps the truncation of a remainder both pin that the
   truncation is there).
 
+## integer-alpha-intermediate-overflow
+
+- Area: integer `torch.add` on Triton and CuTe when the compiler cannot
+  prove the range of a device intermediate or replay a loop carry and
+  falls back to Inductor.
+- What is wrong: intermediates can wrap and the final `alpha` conversion
+  has no range check. For int8 ones, tiles of 16 and
+  `torch.add(x[t], x[t], alpha=...)`, Triton's CPU interpreter with CUDA
+  metadata gives these results with runtime scalar arguments.
+
+  - `(t.begin * k) // (2**60 + 1)` with `k = 2**60` gives 1 instead of 16
+    at offset 16. The product wraps to zero before division.
+  - `(t.begin * k) // 2` with `k = 16` gives -127 at offset 16. The product
+    fits but eager rejects the final alpha of 128.
+  - Start `q = scale + t.begin` with `scale = 100.0`. In `hl.grid(2)` use
+    `alpha=math.floor(q)` then double `q`. At offset zero the second
+    iteration gives -55 where eager rejects 200.
+
+  CuTe generates the same unchecked narrowing for the two quotients.
+  It also does so for the loop carry on PyTorch 2.17. On versions that
+  retain `FloorToInt` on an integer symbol, including PyTorch 2.14, CuTe
+  rejects the loop carry during code generation. These CuTe results
+  describe the generated source only.
+- Since: reproduced on `origin/main` (f02994955) and the parent of the
+  symbolic scale lowering (6d59619e3).
+- Why deferred: exact quotients need wider integer arithmetic. A loop carry
+  needs its original precision from initialization through every update
+  (`float-arguments-read-as-fp32`). Checking only the final device value
+  can trap on valid inputs. With `k = 2**59`,
+  `(t.begin * k) // 2**56 - 128` at offset 16 computes -256 after wrapping
+  the product, yet narrowing recovers the correct alpha of zero.
+- Pinned by: `test_unchecked_integer_alpha` and
+  `test_unchecked_integer_alpha_from_a_loop_carry` in
+  `test/test_sixteen_bit_compound_ops.py`. The valid case is covered by
+  `test_add_keeps_a_previously_supported_integer_quotient`.
+
 ## int-quotient-divided-in-float32
 
 - Area: true division of two int scalars in device code and what reads it,
@@ -2420,8 +2458,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## float-sum-with-an-argument-adds-in-another-order
 
 - Area: a float sum of tunables that a device loop declares and of a scalar
-  argument of the kernel, on CuTe and Triton. Other backends were not
-  checked.
+  argument of the kernel, on CuTe and on Triton where the consumer is
+  narrower than fp64 or the graph does not expose the terms as constants
+  and kernel arguments. Other backends were not checked.
 - What is wrong: the code adds the terms in the order that SymPy prints
   them, and `h + h` as `2 * h`. Python adds from left to right.
 
@@ -2434,17 +2473,17 @@ inputs with two seeds, six element layouts and three loop layouts.
   ```
 
   For `m = 1` and an fp64 `x` of ones, Python has 0.09999999999999998.
-  CuTe stores 0.09999999999999987 on a GB300. Triton's code has the same
-  terms, with the tunables as fp32 (`triton-float-tunable-read-as-fp32-
-  beside-fp64`), and stores 0.10000000149011612. With a float argument the
-  terms come in the same order, and the argument itself is read as an fp32
-  (`float-arguments-read-as-fp32`).
+  CuTe stores 0.09999999999999987 on a GB300. Triton now replays this
+  sum in source order for an fp64 consumer. Where Triton still prints
+  the symbolic expression, it can both reorder the terms and read the
+  tunables in fp32 alongside a runtime argument. A float argument itself
+  still reaches the device in fp32 (`float-arguments-read-as-fp32`).
 - Since: on `main` when this entry was added.
-- Why deferred: only the launch knows the argument, so the code has to hold
-  the sum. To keep the order of the source it would have to be lowered from
-  the graph, operation by operation, in place of its expression, which
-  changes the text of every such number.
-- Pinned by: none.
+- Why deferred: replaying these sums for CuTe and narrower Triton
+  consumers would change the generated arithmetic and its precision.
+  When tracing folds terms away, the graph has already lost their order.
+- Pinned by: `test/test_triton_float_tunable_fp64.py` checks the corrected
+  fp64 sum with a runtime integer.
 
 ## float-sum-without-its-tunable-folded
 
@@ -3692,68 +3731,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   including those in `test_grid_sum_of_a_load_over_a_padded_range`.
 - Pinned by: none.
 
-## quotient-of-16-bit-tensors-read-before-it-is-rounded
-
-- Area: Triton backend, true division of two float16 tensors
-  (`GenerateASTFromInductor.truediv`) read by arithmetic, compares and
-  argreduces in the same kernel. CuTe renders the same statements and
-  was not run.
-- What is wrong: eager rounds the quotient to float16 before the next
-  operation. Triton's `/` computes in fp32, and only casting readers (a store,
-  `isnan`, `isinf`, `signbit`, `hl.full`) round it. With float16 `x` of 65504
-  and `y` of 0.5, on a B200 the first kernel gives True for eager's
-  False.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      q = x[tile, :] / y[tile, :]
-      out[tile, :] = torch.isfinite(q)
-  ```
-
-  With `out[tile, :] = q - q` it stores 0 for eager's NaN. The generated
-  code of the first kernel, then of the difference, has no cast of `v_0`.
-
-  ```python
-  v_0 = load / load_1
-  v_1 = tl_math.abs(v_0)
-  v_2 = tl.full([], float('inf'), tl.float16)
-  v_3 = v_1 != v_2
-  v_4 = v_0 == v_0
-  v_5 = v_4 & v_3
-  ```
-
-  ```python
-  v_0 = load / load_1
-  v_1 = v_0 - v_0
-  ```
-
-  In Triton's CPU interpreter `(x / y) * z` differs from eager in 1,063
-  of 4,096 random in-range elements by one unit in the last place, and
-  `torch.argmax` of two overflowing quotients gives 1 for 0.
-- Since: on `main` when this entry was added.
-  Three forms that do not compile on `main` (the first two fail in
-  Triton's compiler, the third raises when it is bound) compile now and
-  reach it too, each reading the fp32 quotient: `(x / y) // z`,
-  `torch.div(x / y, 0.3, rounding_mode="trunc")` and `(x / y) ** 2.5`
-  of float16 tensors. With 4,096 random elements in [7.5, 37.5],
-  [1.75, 8.75] and [0.375, 1.875], in Triton's CPU interpreter against
-  eager on the CPU, the first differs in 5 elements and the second in
-  6, where the same kernels on a quotient that was stored first and
-  loaded differ in 0 and in 2 (that kernel multiplies by the number's
-  reciprocal, as eager does on a CUDA device, and the reference is
-  eager on the CPU). The power was not run: the interpreter has no
-  `pow`. `torch.max` and `torch.min` over a dim of more than one
-  element did not compile on main at c6ac8d2f4 nor c0e91ae08; traced as
-  an argreduce and a second reduction, they compile now and their
-  indices reach it.
-- Why deferred: casting the quotient in `_rounded_result_dtype` adds a
-  cast to every Triton kernel that divides two 16-bit tensors and changes
-  last-bit results of working programs. Judging that takes measurements
-  of its own.
-- Pinned by: none;
-  `test/test_triton_narrow_floats.py::test_isinf_of_a_16_bit_quotient_equals_eager`
-  holds the cast of the float tests, which the entry excludes.
-
 ## 16-bit-sum-of-matmuls-rounded-on-the-way
 
 - Area: fp16 sums of matmuls. On Triton, Gluon and TileIR, each kernel that
@@ -3989,70 +3966,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   The mask is a change of FlyDSL's strategy that needs a ROCm GPU.
 - Pinned by: none.
 
-## scalar-keyword-not-a-python-number
-
-- Area: `torch.add` with `alpha=`, `torch.addcmul` and `torch.addcdiv`
-  with `value=` in a device loop, where the keyword is a tunable, a
-  host-computed value, a float argument or a block size. Triton and CuTe.
-- What is wrong: the kernel does not compile where eager computes the
-  result.
-
-  ```python
-  def kernel(x, y, s: float):        # or s = hl.register_tunable(...)
-      out = torch.empty_like(x)
-      for tile in hl.tile(x.size(0)):
-          out[tile] = torch.addcmul(x[tile], y[tile], y[tile], value=s)
-      return out
-  ```
-
-  Binding this kernel raises `InductorLoweringError` ("must be real
-  number, not TensorBox" on CuTe). `torch.addcdiv(..., value=s)` and
-  `torch.add(x[tile], y[tile], alpha=s)` with device tensors fail the
-  same way. Measured on a B200 with fp16 and bf16 tensors on CuTe for
-  all three, and for `torch.add` and `torch.addcmul` on Triton. The
-  failure is loud, and a literal such as `value=0.7` compiles and equals
-  eager.
-- Since: on `main` when this entry was added.
-- Why deferred: an earlier fix changed 30,602 of 61,440 elements of the
-  Pallas table. Judging that needs a TPU. Its Triton path also lost
-  subnormal products with the old libdevice launch options.
-- Pinned by: none.
-
-## int-config-constant-read-through-a-double
-
-- Area: an `int` config constant (a tunable or a host value computed
-  from one) that fp32 does not hold, read as a float in Triton's fills
-  and `torch.where`, and in `masked_fill` on Triton and CuTe.
-- What is wrong: eager converts the Python int directly in fp32, so
-  2**62 + 2**38 + 1 becomes 2**62 + 2**39. The kernel converts the int's
-  double, 2**62 + 2**38, which rounds to 2**62.
-
-  ```python
-  e = hl.register_tunable("big", EnumFragment((2**62 + 2**38 + 1, 5)))
-  for tile in hl.tile(x.size(0)):
-      u = x[tile]                              # x is fp32
-      out[0, tile] = torch.full_like(u, e)     # Triton
-      out[1, tile] = u.masked_fill(u > 0, e)   # Triton and CuTe
-  ```
-
-  Measured on a B200 with fp16, bf16 and fp32 tensors. On Triton both
-  lines hold 2**62, as do `hl.full` and both arms of `torch.where`. On
-  CuTe only the `masked_fill` line is wrong, because its decomposition
-  applies `float()` first. Ints that fp32 holds, or whose double rounds
-  as the integer does, equal eager on both backends.
-- Since: on `main` when this entry was added. There CuTe's fills, its
-  `torch.where`, its fp32 operators and its comparisons differ as well.
-- Why deferred: `tl.full` converts a `tl.constexpr` from the int's
-  double, so a fix needs a host statement and an extra kernel argument
-  per float dtype. For `masked_fill` it changes the traced graph of every
-  backend.
-- Pinned by: none.
-
 ## scalar-forms-that-differ-from-cuda-eager
 
-- Area: a Python number beside a float tensor in device code, six forms
+- Area: a Python number beside a float tensor in device code, five forms
   left in a generated scalar table against eager on a B200. CuTe, and
-  Triton in forms 4 and 6.
+  Triton in form 4.
 - What is wrong: the kernel's value is not CUDA eager's. (1)
   `torch.div(e, x)` at fp16 and bf16 divides the number's fp32 value,
   where eager divides its 16-bit value (45 cells). (2)
@@ -4062,18 +3980,13 @@ inputs with two seeds, six element layouts and three loop layouts.
   (4)
   `torch.div(x, e, rounding_mode="trunc")` with fp32 `x = 2147483904.0` and an
   int tunable of -5 gives -429496768.0 for CUDA's -429496800.0. (5) A float
-  kernel argument
-  reaches the kernel in fp32, so that `e` is 1.0 where eager rounds the
-  double once. (6) An int literal past fp32, where on CuTe
-  `x * (2**31 + 129)` is 6442451456.0 for 6442451968.0 at x = 3.0, and
-  on Triton `x * (2**62 + 2**38 + 1)` is 2**62 for 2**62 + 2**39. Forms
-  1 to 3 and 5 were not measured on Triton.
+  kernel argument reaches the kernel in fp32, so that `e` is 1.0 where eager
+  rounds the double once. Forms 1 to 3 and 5 were not measured on Triton.
 - Since: on `main` when this entry was added.
 - Why deferred: in forms 2, 4 and 5 CUDA eager, CPU eager and torch
-  2.14.1 disagree, so the target is a language decision. Forms 1, 3, 5
-  and 6 change shared lowering, launch signatures or the text of every
-  affected kernel. Form 1 would also affect unmeasured Triton and Pallas
-  cases.
+  2.14.1 disagree, so the target is a language decision. Forms 1, 3 and 5
+  change shared lowering, launch signatures or the text of every affected
+  kernel. Form 1 would also affect unmeasured Triton and Pallas cases.
 - Pinned by: none.
 
 ## float-power-by-a-half-of-the-device-loop
@@ -4109,30 +4022,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   assigns it again or behind a branch that assigned it; `test_pallas.py`
   holds the first one's values for -0.5.
 
-## ldexp-float-exponent-power-dtype
-
-- Area: Inductor's lowering of `torch.ldexp(x, n)` with a float `n` or an
-  integer `x`, on Pallas, Metal, and Triton with PyTorch 2.11 (Triton read
-  from the code, not run).
-- What is wrong: eager computes `x * pow(2.0, n)` with the power in the
-  dtype of `n`, a 16-bit power rounded, and the product in the promoted
-  dtype. The lowering computes both in the dtype of `x`, unrounded.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = torch.ldexp(x[tile], n[tile])
-  ```
-
-  Under the Pallas interpreter on the CPU with `x` of 0.5, an fp32 `x`
-  and an fp16 `n` of 16 give 32768 where eager returns inf. An fp16 `x`
-  with an fp32 `n`, and a bf16 `x` with an fp16 `n`, fail at run time
-  ("Invalid dtype for `swap`"), since eager's result is fp32.
-- Since: on `main` when this entry was added.
-- Why deferred: eager's rule changes the results and result dtypes of
-  kernels that compile today on Pallas and Metal. No TPU or MPS device
-  was at hand to compare with eager.
-- Pinned by: none.
-
 ## loop-scalar-exponent-out-of-range
 
 - Area: float power by a scalar value, the CuTe backend and the others
@@ -4164,38 +4053,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test/test_host_exponent_checks.py` holds that the host
   function has no check for a scalar computed in the device loop and none
   for a power under a branch or in a loop of a computed range.
-
-## triton-16-bit-truncating-division-by-a-number
-
-- Area: Triton backend on a device that is not CUDA (an XPU),
-  `torch.div(x, n, rounding_mode="trunc")` of a float16 or bfloat16
-  tensor by a Python number.
-- What is wrong: the generated code does not compile where it could run.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = torch.div(x[tile], 7, rounding_mode="trunc")
-  ```
-
-  Inductor lowers the quotient to a product with the reciprocal,
-  `GenerateASTFromInductor.mul` rounds it to the 16-bit dtype, and
-  `libdevice.trunc` takes only float32 and float64.
-
-  ```python
-  v_0 = tl.full([], 0.14285714285714285, tl.float32)
-  v_1 = tl.cast(load * v_0, tl.float16)
-  v_2 = libdevice.trunc(v_1)
-  ```
-
-  On a B200 this text was a `CompilationError` for every divisor tried.
-  CUDA now divides in float32 and rounds once
-  (`_truncates_a_host_scalar_division`). Other devices keep the text. It
-  was not run on an XPU.
-- Since: on `main` when this entry was added.
-- Why deferred: judging a fix takes an XPU. Eager's XPU kernel is not the
-  CUDA kernel, and leaving the product in float32 everywhere would turn
-  a refusal into a value nobody has compared with eager.
-- Pinned by: none.
 
 ## cute-operations-of-numbers-alone-are-pythons
 
@@ -4586,37 +4443,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_argmax_reduction_returns_the_first_of_equal_maxima` holds the
   same kernel on these rows to eager's indices.
 
-## pallas-16-bit-power-computed-on-16-bit-lanes
-
-- Area: the Pallas backend on a real TPU: `torch.pow` and `**` of a
-  float16 or bfloat16 tensor by a float exponent, which is a `pow` of
-  eager's table (no root, reciprocal or product). Pallas emits
-  `jnp.power` of the 16-bit operands, and the power is made on 16-bit
-  lanes; the rule that computes a 16-bit operation in fp32 and rounds it
-  once covers Triton and CuTe, not Pallas.
-- What is wrong: Pallas emits `jnp.power` on the 16-bit operands. Triton
-  and CuTe compute in fp32 and round once. With a bfloat16 `x` inside a
-  tile loop,
-
-  ```python
-  out[tile] = x[tile] ** 0.501
-  ```
-
-  gives 2**32 (4.295e9) at 2e19 in CI's TPU job, where the root is
-  4.47e9, a relative error of 3.76e-2. That matches a logarithm taken in
-  bfloat16. The interpreter is within 1e-2. The power by -0.4999 was not
-  reached, and float16 was not measured on a TPU.
-- Since: on `main` when this entry was added: the same `jnp.power` of
-  bfloat16 operands is rendered at upstream main `dc131531b`.
-- Why deferred: `create_fp16_to_fp32_fallback_lowering` skips Pallas by
-  choice (#2268), because the fp32 round trip doubles each element's VMEM
-  working set. Removing the exception changes code, timing and memory of
-  every 16-bit power, and only a TPU can judge it.
-- Pinned by: `test/test_pallas.py`,
-  `test_scalar_exponent_powers_follow_eagers_table`, whose two bfloat16
-  rows take a tolerance of 1e-1 on a real TPU and 1e-2 under the
-  interpreter.
-
 ## integer-operation-with-an-unsigned-index-is-typed-unsigned
 
 - Area: Triton, `index_dtype=torch.uint32` and `torch.uint64`, integer
@@ -4780,76 +4606,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `compute_symbolic_min_max` made `3 ** min(x.size(0), 1)` refused and
   `min(65536 * x.size(0), 1)` wrong at 65536 on Triton.
 - Pinned by: none.
-
-## triton-float-tunable-read-as-fp32-beside-fp64
-
-- Area: Triton, a float constant of the config (an `hl.register_tunable`
-  value or a float computed from one) beside an fp64 tensor, and a float
-  outside float32's normal numbers beside an fp32 tensor.
-- What is wrong: the kernel computes with the constant rounded to fp32
-  where eager uses the double.
-
-  ```python
-  e = hl.register_tunable("e", EnumFragment((0.1, 2.5)))
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] * e                 # x is fp64
-  ```
-
-  With `e` of 0.1, -7.0 gives -0.7000000104308128 for eager's
-  -0.7000000000000001. The generated code is
-
-  ```python
-  def _helion_k(x, out, e: tl.constexpr):
-      ...
-      v_0 = tl.cast(e, tl.float64)
-      v_1 = load * v_0
-  ```
-
-  and `tl.cast` types a Python float in float32's range as float32. A
-  float computed in the loop from a host tunable is copied to a name and
-  is float32 for every reader, fills too. A tunable of 1e-40 bound to a
-  name makes an fp32 product float64. Measured in Triton's CPU
-  interpreter, not on a device. CuTe is eager's.
-- Since: on `main` when this entry was added (reproduced at 1b187725a).
-- Why deferred: `to_dtype` sees only the operand's text and a float32
-  source dtype, the same for a config float, a float argument and an fp32
-  tensor. `tl.full([], x, tl.float64)` is refused for a tensor with a
-  dim. Telling them apart needs the graph, a change to every Triton
-  kernel's scalars.
-- Pinned by: `test/test_triton_float_tunable_fp64.py`
-  (`test_a_float_tunable_times_a_float64_tensor_is_float32s_number`)
-  holds, in Triton's CPU interpreter, that the product is with float32's
-  0.1 and that the fill of the same kernel is the double.
-
-## round-to-decimals-multiplies-by-a-reciprocal
-
-- Area: `torch.round(x, decimals=d)` of a float tensor in device code,
-  measured on Triton and CuTe. The decomposition is Inductor's and every
-  backend traces with it.
-- What is wrong: the kernel computes `round(x * 10**d) * (1.0 / 10**d)`
-  (`round_dec`) with Python float scales. Eager divides by the scale in
-  the tensor's dtype.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = torch.round(x[tile], decimals=2)
-  ```
-
-  Measured on a B200 against eager on the device, 1,024 values a cell,
-  four float dtypes by nine `d`. Triton and CuTe agree, and 18 of 36
-  cells are wrong. Elements are one unit in the last place off, such as
-  253 of 1,024 for float32 with `d` = 2 and 130 for float64. For float16
-  with `d` = 5, 8 or -5 eager gives a NaN in every element and the
-  kernel in one.
-- Since: on `main` when this entry was added.
-- Why deferred: the fix is a Helion decomposition of
-  `aten.round.decimals` that divides by the scale in the tensor's dtype.
-  It changes results of kernels that compile today, and for 16-bit
-  tensors must match eager on a device, not on the CPU. Judging it takes
-  device measurements on every backend.
-- Pinned by: none for the function. `test/test_in_place_methods.py`
-  (`test_rounding_to_decimals_in_place_is_refused`) holds that the in-place
-  method is not given this form.
 
 ## triton-function-of-a-constant-fill-is-the-compilers
 
@@ -12556,9 +12312,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   that the staged epilogue of a fused GEMM computes (3). A quotient whose
   node rounds it to an integer
   (`rounding_mode=`, `//`) and `torch.addcdiv`'s are `div.rn` as well
-  (`GenerateASTFromInductor.div_rn`), and a quotient of two 16-bit
-  tensors has an entry of its own
-  (`quotient-of-16-bit-tensors-read-before-it-is-rounded`).
+  (`GenerateASTFromInductor.div_rn`). A plain quotient with an fp16 or
+  bf16 result rounds to that dtype before its consumer uses it. The
+  fp32 division that precedes this rounding can still have the error
+  described here.
 - What is wrong: the `/` is `div.full.f32` (on CuTe the launcher's
   `-prec-div=0`), which is within 2 ulp and is not the IEEE quotient
   (`(n * c) / n` is not `c`), and which ptxas computes as a product with

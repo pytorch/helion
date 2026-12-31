@@ -44,6 +44,7 @@ from .spin_loops import pin_spin_loops_of
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
+    from collections.abc import Mapping
 
     from torch._inductor.ops_handler import OpsHandler
 
@@ -189,6 +190,14 @@ class TritonBackend(Backend):
     """Triton code generation backend."""
 
     _pre_inductor_squeeze = True
+    lowers_symbolic_scales = True
+
+    def decomp_table_overrides(
+        self, table: dict[torch._ops.OpOverload, Callable[..., object]]
+    ) -> None:
+        from ..device_ir import keep_integer_masked_fill
+
+        keep_integer_masked_fill(table)
 
     def gives_rolled_stores_loops(self) -> bool:
         return True
@@ -199,6 +208,20 @@ class TritonBackend(Backend):
             # get_null_value. Use the same bitcast as tensor constants.
             return self.inductor_op_overrides().constant(value, torch.float32)
         return super().scalar_literal_expr(value)
+
+    def exchanged_node_operands(
+        self,
+        cg: CodegenInterface,
+        node: torch.fx.Node,
+        operand_env: Mapping[torch.fx.Node, object],
+    ) -> dict[torch.fx.Node, ast.AST]:
+        from ..compile_environment import CompileEnvironment
+
+        if not CompileEnvironment.current().tunable_values:
+            return {}
+        from .overrides import config_float_operands
+
+        return config_float_operands(node, cg.device_function)
 
     @property
     def trace_scalar_combines(self) -> bool:
@@ -288,6 +311,11 @@ class TritonBackend(Backend):
     @property
     def float_floor_division(self) -> FloorDivision:
         return FloorDivision.EAGER_CUDA
+
+    @property
+    def lowers_ldexp_product(self) -> bool:
+        # Keep the existing support boundary in _power_that_is_not_eagers.
+        return not _compat.requires_torch_version("2.12")
 
     @property
     def refuses_bool_power_by_loop_bool(self) -> bool:
@@ -1062,6 +1090,10 @@ class TritonBackend(Backend):
     def device_error_stmt(self, message: str) -> str:
         return f"helion_triton_helpers.device_error({message!r})"
 
+    def double_from_bits(self, bits: str) -> str:
+        # Triton's launcher can specialize a small int to int32.
+        return f"tl.cast(tl.cast({bits}, tl.int64), tl.float64, bitcast=True)"
+
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
         return f"tl.cast({expr_str}, {dtype_str})"
 
@@ -1632,6 +1664,13 @@ class TritonBackend(Backend):
         # the dtype holds stays as it is written.
         from .overrides import stored_fp8_number
 
+        if (
+            type(value) is int
+            and dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and abs(value) > 2**24
+            and -(2**63) <= value < 2**64
+        ):
+            return f"tl.cast({value}, tl.float32)"
         if dtype.is_floating_point and value == 0 and math.copysign(1.0, value) < 0:
             return self.scalar_literal_expr(value)
         if dtype not in _FP8:
@@ -1677,6 +1716,31 @@ class TritonBackend(Backend):
         # of value, and is no conversion at all for some
         # (``TritonHandlerOpOverrides.to_dtype``).
         from .printer import scalar_float_type
+
+        # tl.full builds a floating constant from a Python int's double.
+        # tl.cast starts from the integer itself, as eager does, including
+        # the fp32 step of a conversion to a 16-bit float.
+        if (
+            isinstance(traced, torch.SymInt)
+            and not rounded
+            and dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            from ..compile_environment import CompileEnvironment
+
+            number = (
+                CompileEnvironment.current().config_value(
+                    traced, cg.device_function.config
+                )
+                if CompileEnvironment.has_current()
+                and CompileEnvironment.current().tunable_values
+                else None
+            )
+            if (
+                number is not None
+                and abs(number) > 2**24
+                and -(2**63) <= number < 2**64
+            ):
+                return self.cast_ast(value, torch.float32)
 
         if (
             isinstance(traced, torch.Tensor)

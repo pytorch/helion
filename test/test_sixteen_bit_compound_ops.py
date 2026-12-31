@@ -20,11 +20,15 @@ from contextlib import ExitStack
 import functools
 import math
 import re
+from typing import TYPE_CHECKING
 from typing import Any
+from unittest.mock import Mock
 
 from packaging.version import Version
 import pytest
+import sympy
 import torch
+from torch.utils._sympy.functions import FloorToInt
 
 import helion
 from helion import _compat
@@ -38,7 +42,15 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import cuda_metadata_trace
+from helion._testing.triton_codegen import compile_ttgir
+from helion._testing.triton_codegen import compiles_for_nvidia
+from helion._testing.triton_codegen import interpret_triton_selection
+from helion._testing.tunable_fragments import load_host_function
+from helion.autotuner import EnumFragment
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = [
     pytest.mark.cpu_only,
@@ -51,6 +63,21 @@ def _scaled_product(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
         out[tile] = torch.addcmul(x[tile], y[tile], z[tile], value=0.5)
+    return out
+
+
+def _symbolic_scales(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Tensor:
+    e = hl.register_tunable("e", EnumFragment((0.7, 1.0)))
+    h = e / 2
+    out = torch.empty([5, x.size(0)], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        a = x[tile]
+        b = y[tile]
+        out[0, tile] = torch.add(a, b, alpha=scale)
+        out[1, tile] = torch.addcmul(a, b, b, value=e)
+        out[2, tile] = torch.addcdiv(a, a, b, value=h)
+        out[3, tile] = torch.add(a, b, alpha=tile.block_size)
+        out[4, tile] = torch.addcmul(a, a, b, value=scale)
     return out
 
 
@@ -428,13 +455,19 @@ INTERPOLATIONS = (
     _interpolated_by_a_host_scalar,
 )
 HOST_SCALAR = (
+    _symbolic_scales,
     _host_scaled_difference,
     _host_scaled_number,
     _interpolated_by_a_host_scalar,
 )
 NAMES = {torch.float16: "float16", torch.bfloat16: "bfloat16"}
 NAME = r"\w+"
-CUTE_TYPES = {"float16": "Float16", "bfloat16": "BFloat16", "float32": "Float32"}
+CUTE_TYPES = {
+    "float16": "Float16",
+    "bfloat16": "BFloat16",
+    "float32": "Float32",
+    "float64": "Float64",
+}
 
 
 def _backend() -> str:
@@ -786,6 +819,690 @@ def test_a_scaled_difference_is_the_fma_of_a_scaled_sum() -> None:
         ), statements
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_symbolic_scales_compute_in_fp32(dtype: torch.dtype) -> None:
+    _, code = _bound(_symbolic_scales, dtype)
+    body = code.rsplit("def _helion_", 1)[1].split("\ndef ")[0]
+    assert len(_operations(_symbolic_scales, dtype)) == 5
+    assert all(computes_in_fp32(n) for n in _operations(_symbolic_scales, dtype))
+    for name in ("scale", r"_BLOCK_SIZE_0\w*"):
+        assert re.search(_conversion(name, "float32"), body), body
+    for name in ("e", "h"):
+        if _backend() == "triton":
+            assert f"tl.full([], {name}, tl.float32)" in body
+        elif name == "e":
+            assert "_cute_constant_bits(e, 'float32')" in body
+            assert "cutlass.Float32(e_fp32)" in body
+        else:
+            assert f"cutlass.Float32({name})" in body
+    # Each addcmul selects the fused product for a unit scale, and the
+    # fused scaling of the rounded product for all other scales.
+    assert len(re.findall(FMA[_backend()], body)) == 7, body
+    if helion.Settings().backend != "tileir":
+        assert body.count("mul.rn.f32") == 2, body
+        assert ("tl.div_rn(" if _backend() == "triton" else "NEAREST_EVEN") in body
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("interprets Triton source")
+def test_symbolic_scales_use_each_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bound, code = _bound(_symbolic_scales, torch.float64, cuda=False)
+    block = bound.config_spec.default_config()["block_sizes"][0]
+    x = torch.arange(64, dtype=torch.float64)
+    y = torch.full_like(x, 2)
+    s = 0.5
+    got = interpret_triton_selection(
+        code, (x, y, s), tmp_path / "scales.py", monkeypatch
+    )
+    # Powers of two make all products exact even in the interpreter,
+    # which implements fma with a separate product and sum.
+    expected = torch.stack(
+        [
+            torch.add(x, y, alpha=s),
+            torch.addcmul(x, y, y, value=0.7),
+            torch.addcdiv(x, x, y, value=0.35),
+            torch.add(x, y, alpha=block),
+            torch.addcmul(x, x, y, value=s),
+        ]
+    )
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8])
+def test_integer_alpha_is_checked_before_launch(dtype: torch.dtype) -> None:
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def apply(x, y, s: int):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = torch.add(x[tile], y[tile], alpha=s)
+        return out
+
+    x = torch.ones(16, dtype=dtype)
+    launch = Mock()
+    with cpu_target():
+        bound = cpu_bind(apply, (x, x, 1))
+        run = load_host_function(bound, bound.config_spec.default_config(), launch)
+    # Unsigned tensors accept negative integer scales down to -255.
+    low, high = (-128, 127) if dtype is torch.int8 else (-255, 255)
+    for scale in (low, high):
+        torch.add(x, x, alpha=scale)
+        run(x, x, scale)
+    assert launch.call_count == 2
+    for scale in (low - 1, high + 1):
+        with pytest.raises(RuntimeError, match="without overflow") as eager:
+            torch.add(x, x, alpha=scale)
+        with pytest.raises(RuntimeError, match=re.escape(str(eager.value))):
+            run(x, x, scale)
+    assert launch.call_count == 2
+    # The operation isn't reached on an empty grid.
+    run(x[:0], x[:0], high + 1)
+
+
+def test_tunable_alpha_is_checked_for_each_config() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            s = hl.register_tunable("s", EnumFragment((127, 128)))
+            out[tile] = torch.add(x[tile], x[tile], alpha=s)
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target():
+        bound = cpu_bind(apply, (x,))
+        config = bound.config_spec.default_config()
+        load_host_function(bound, config, launch)(x)
+        config.config["s"] = 128
+        invalid = load_host_function(bound, config, launch)
+    with pytest.raises(RuntimeError, match="int8_t without overflow"):
+        invalid(x)
+    launch.assert_called_once()
+
+
+def test_nested_alpha_checks_the_rounded_copy_of_a_tunable() -> None:
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def apply(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((1.0, 1.0 + 2**-30, math.inf)))
+            for _ in hl.grid(2):
+                alpha = math.ceil(e) + 126
+                for _ in hl.grid(2):
+                    out[t] = torch.add(x[t], x[t], alpha=alpha)
+        return out
+
+    # The inner graph captures an integer expression of the middle
+    # loop's copy of e. The two configs are indistinguishable in fp32.
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x,))
+        config = bound.config_spec.default_config()
+        load_host_function(bound, config, launch)(x)
+        config.config["e"] = 1.0 + 2**-30
+        invalid = load_host_function(bound, config, launch)
+        config.config["e"] = math.inf
+        nonfinite = load_host_function(bound, config, launch)
+    with pytest.raises(RuntimeError, match="int8_t without overflow"):
+        invalid(x)
+    launch.assert_called_once()
+    # The wrapper must guard the rounding itself on an empty grid.
+    nonfinite(x[:0])
+
+
+@pytest.mark.parametrize("shift", ["direct", "add", "divide", "later", "trunc"])
+def test_nested_scales_with_the_same_expression_keep_their_sources(shift: str) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, m: int, shift: hl.constexpr):
+        out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((1.0, 2.0)))
+            for _ in hl.grid(2):
+                a = math.ceil(e)
+                b = math.ceil((e + 1e18) - 1e18)
+                if shift == "later":
+                    b = b + 1
+                for _ in hl.grid(2):
+                    u = x[t]
+                    if shift == "trunc":
+                        out[0, t] = torch.addcmul(
+                            u, u, u, value=math.trunc(a * 1.5) + 0.5
+                        )
+                        out[1, t] = torch.addcmul(
+                            u, u, u, value=math.trunc(b * 1.5) + 0.5
+                        )
+                    elif shift == "later":
+                        out[0, t] = torch.addcmul(u, u, u, value=a // m)
+                        out[1, t] = torch.addcmul(u, u, u, value=(b - 1) // m)
+                    elif shift == "divide":
+                        out[0, t] = torch.addcmul(u, u, u, value=a // m)
+                        out[1, t] = torch.addcmul(u, u, u, value=b // m)
+                    else:
+                        out[0, t] = torch.addcmul(
+                            u, u, u, value=a + 1 if shift == "add" else a
+                        )
+                        out[1, t] = torch.addcmul(
+                            u, u, u, value=b + 1 if shift == "add" else b
+                        )
+        return out
+
+    # Only the second rounding gives zero. The two expressions can
+    # coincide at capture or only after arithmetic in the inner loop.
+    with (
+        cpu_target(),
+        cuda_metadata_trace(),
+        pytest.raises(exc.BackendUnsupported, match="unreplayable scale"),
+    ):
+        cpu_bind(apply, (torch.ones(16, dtype=torch.int8), 2, shift))
+
+
+def test_nested_truncated_scales_keep_their_operands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x):
+        out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((1.0, 2.0)))
+            n = math.ceil(e)
+            outer = math.trunc(n * 1.5) + 0.5
+            for _ in hl.grid(2):
+                u = x[t]
+                out[0, t] = torch.addcmul(u, u, u, value=outer)
+                out[1, t] = torch.addcmul(u, u, u, value=math.trunc(n * 1.5) + 0.5)
+                shifted = (n * 1.5 + 1e18) - 1e18
+                out[2, t] = torch.addcmul(u, u, u, value=math.trunc(shifted) + 0.5)
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x,))
+        config = bound.config_spec.default_config()
+        run = load_host_function(bound, config, launch)
+        code = bound.to_code(config)
+    run(x)
+    # SymPy cancels the shift. Only the last scale loses the product
+    # in Python, so it must not reuse either of the first two scales.
+    assert [v for v in launch.call_args.args if type(v) is int] == [1, 1, 0]
+    if helion.Settings().backend == "triton":
+        got = interpret_triton_selection(
+            code, (x,), tmp_path / "nested_trunc.py", monkeypatch
+        )
+        torch.testing.assert_close(got, torch.stack([2 * x, 2 * x, x]))
+
+
+def test_nested_scales_reuse_only_matching_outer_operands() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x):
+        out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((-0.3, 0.1)))
+            n = math.ceil(e + 0.1 + 2.2)
+            m = math.ceil(e + (0.1 + 2.2))
+            offset = math.floor(e)
+            first = (n + offset) * 1.5
+            second = (m + offset) * 1.5
+            for _ in hl.grid(2):
+                u = x[t]
+                out[0, t] = torch.addcmul(
+                    u, u, u, value=math.trunc((n + offset) * 1.5) + 0.5
+                )
+                out[1, t] = torch.addcmul(
+                    u, u, u, value=math.trunc((m + offset) * 1.5) + 0.5
+                )
+                out[2, t] = torch.addcmul(u, u, u, value=first)
+                out[3, t] = torch.addcmul(u, u, u, value=second)
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x,))
+        config = bound.config_spec.default_config()
+        load_host_function(bound, config, launch)(x)
+    # The child can replay offset. Only the parent graph knows which
+    # product uses ceil(2.0) and which uses ceil(2.0000000000000004).
+    assert [v for v in launch.call_args.args if type(v) is int] == [1, 3, 1, 3]
+
+
+def test_nested_scale_stays_independent_of_a_carried_float() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x):
+        out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((1.0, 2.0)))
+            n = math.ceil(e)
+            outer = n * -1.5 + 0.5
+            for _ in hl.grid(2):
+                u = x[t]
+                out[0, t] = torch.addcmul(u, u, u, value=n * -1.5 + 0.5)
+                out[1, t] = u * outer
+                outer = outer + 1.0
+        return out
+
+    x = torch.ones(16)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x,))
+        bound.to_code(bound.config_spec.default_config())
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_nested_scale_does_not_cancel_a_rounded_difference(copied: bool) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, copy: hl.constexpr):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            g = hl.register_tunable("g", EnumFragment((1.0, 2.0)))
+            e = hl.register_tunable("e", EnumFragment((2.0**55, 2.0)))
+            whole = math.ceil(e)
+            for _ in hl.grid(2):
+                u = x[t]
+                n = math.trunc(whole * 1.5)
+                value = n + (g - n)
+                if copy:
+                    value = value + 0.25
+                out[t] = torch.addcmul(u, u, u, value=value)
+        return out
+
+    # The double g - n rounds to -n. With the original operation order
+    # n + (g - n) is zero, even though its symbolic expression is g.
+    x = torch.ones(16, dtype=torch.float64)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, copied))
+        config = bound.config_spec.default_config()
+        launch = Mock()
+        run = load_host_function(bound, config, launch)
+    run(x, copied)
+    expected = 0.25 if copied else 0.0
+    bits = torch.tensor(expected, dtype=torch.float64).view(torch.int64).item()
+    assert [v for v in launch.call_args.args if type(v) is int] == [bits]
+
+
+def test_nested_truncation_can_still_name_a_local_tunable() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            g = hl.register_tunable("g", EnumFragment((0.2, 0.4)))
+            h = hl.register_tunable("h", EnumFragment((0.1, 0.7)))
+            whole = math.floor(h + g)
+            for _ in hl.grid(2):
+                n = math.trunc(whole * 1.5)
+                out[t] = x[t] * (n + (g - n))
+        return out
+
+    x = torch.ones(16, dtype=torch.float64)
+    with cpu_target():
+        bound = cpu_bind(apply, (x,))
+        bound.to_code(bound.config_spec.default_config())
+
+
+def test_nested_float_consumers_read_the_rounded_tunable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def apply(x):
+        out = torch.zeros([7, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((1.0, 1.0 + 2**-30)))
+            f = hl.register_tunable("f", EnumFragment((-2.0 + 2**-30, -2.0)))
+            outer = math.ceil(f)
+            for _ in hl.grid(2):
+                v = x[t].int()
+                out[0, t] = x[t] * outer
+                out[1, t] = torch.addcmul(v, v, v, value=outer)
+                n = math.ceil(e)
+                for _ in hl.grid(2):
+                    u = x[t].int()
+                    out[2, t] = x[t] * n
+                    out[3, t] = torch.addcmul(u, u, u, value=n)
+                    out[4, t] = n
+                    out[5, t] = torch.full_like(x[t], n)
+                    hl.atomic_add(out, [6, t], n)
+        return out
+
+    x = torch.arange(16, dtype=torch.float64)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x,))
+        config = bound.config_spec.default_config()
+        config.config["e"] = 1.0 + 2**-30
+        code = bound.to_code(config)
+    # The rounded declaration and the rounded copy both cross an integer
+    # boundary if read through fp32. Ordinary uses must agree with the scales.
+    for number in ("-1", "2"):
+        # TileIR names the integer on the line before the cast. Check
+        # that the same name supplies the operand, or the cast is direct.
+        direct = _conversion(number, "float64")
+        named = _conversion(r"(?P=literal)", "float64")
+        via_name = rf"(?m)^[ \t]*(?P<literal>\w+) = {number}\n\s+\w+ = {named}"
+        assert re.search(direct, code) or re.search(via_name, code), code
+    assert "libdevice.ceil(" not in code and "cute.math.ceil(" not in code, code
+    if helion.Settings().backend == "triton":
+        got = interpret_triton_selection(
+            code, (x,), tmp_path / "nested_product.py", monkeypatch
+        )
+        two = torch.full_like(x, 2)
+        expected = torch.stack([-x, x - x * x, x * 2, x + 2 * x * x, two, two, two * 4])
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("carry", [False, True])
+def test_nested_scale_needs_a_direct_invariant_tunable(carry: bool) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, carry: hl.constexpr):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((1.0, 2.0)))
+            q = e
+            for _ in hl.grid(2):
+                if carry:
+                    scale = math.ceil(q)
+                else:
+                    scale = math.ceil((e + 1e18) - 1e18)
+                for _ in hl.grid(2):
+                    u = x[t]
+                    out[t] = torch.addcmul(u, u, u, value=scale)
+                if carry:
+                    q = e + 1.0
+        return out
+
+    # The copy of q can disappear before lowering. The sum and
+    # difference simplify to e in SymPy but give zero in Python.
+    with (
+        cpu_target(),
+        cuda_metadata_trace(),
+        pytest.raises(exc.BackendUnsupported, match="unreplayable scale"),
+    ):
+        cpu_bind(apply, (torch.ones(16, dtype=torch.int8), carry))
+
+
+def test_configured_width_and_literal_alpha_are_checked_when_reached() -> None:
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def apply(x, literal: hl.constexpr):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            if literal:
+                out[tile] = torch.add(x[tile], x[tile], alpha=128)
+            else:
+                out[tile] = torch.add(x[tile], x[tile], alpha=tile.block_size)
+        return out
+
+    x = torch.ones(256, dtype=torch.int8)
+    with cpu_target():
+        for literal in (True, False):
+            bound = cpu_bind(apply, (x, literal))
+            config = bound.config_spec.default_config()
+            config.config["block_sizes"] = [128]
+            launch = Mock()
+            run = load_host_function(bound, config, launch)
+            with pytest.raises(RuntimeError, match="int8_t without overflow"):
+                run(x, literal)
+            launch.assert_not_called()
+            run(x[:0], literal)
+
+
+def test_xpu_scale_limits_follow_the_accumulator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from helion._compiler import inductor_lowering
+    from helion._compiler.inductor_lowering_extra import check_scale
+
+    def check_xpu(node, scalar, dtype):
+        # Model the device on the FX result during the scale check only.
+        original = node.meta["val"]
+        try:
+            node.meta["val"] = Mock(device=torch.device("xpu"))
+            check_scale(node, scalar, dtype)
+        finally:
+            node.meta["val"] = original
+
+    monkeypatch.setattr(inductor_lowering, "check_scale", check_xpu)
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, y, scale: float):
+        a = torch.empty_like(x)
+        b = torch.empty_like(y)
+        for tile in hl.tile(x.size(0)):
+            a[tile] = torch.add(x[tile], x[tile], alpha=scale)
+            b[tile] = torch.addcmul(y[tile], y[tile], y[tile], value=scale)
+        return a, b
+
+    x, y = torch.ones(16, dtype=torch.float16), torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, y, 1.0))
+        run = load_host_function(bound, bound.config_spec.default_config(), launch)
+    run(x, y, 1e5)
+    with pytest.raises(RuntimeError, match="int64_t without overflow"):
+        run(x, y, 2.0**63)
+    launch.assert_called_once()
+
+
+def test_cuda_addcmul_checks_its_accumulator_type() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            u = x[tile]
+            out[tile] = torch.addcmul(u, u, u, value=scale)
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, 1.0))
+        run = load_host_function(bound, bound.config_spec.default_config(), launch)
+    # CUDA converts the scale to acc_type (int64), even with int8 inputs.
+    run(x, 128.5)
+    with pytest.raises(RuntimeError, match="int64_t without overflow"):
+        run(x, 2.0**63)
+    launch.assert_called_once()
+
+
+def test_addcmul_copied_scale_expression() -> None:
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            q = scale
+            u = x[tile]
+            out[tile] = torch.addcmul(u, u, u, value=q * 2.0)
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, 1.0))
+        run = load_host_function(bound, bound.config_spec.default_config(), launch)
+    run(x, 128.5)
+    with pytest.raises(RuntimeError, match="int64_t without overflow"):
+        run(x, 2.0**62)
+    launch.assert_called_once()
+
+
+def test_addcmul_conditional_scale() -> None:
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def apply(x, scale: float, limit: int, divide: hl.constexpr):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            if tile.begin < limit:
+                u = x[tile]
+                if divide:
+                    out[tile] = torch.addcmul(u, u, u, value=1.0 / scale)
+                else:
+                    out[tile] = torch.addcmul(u, u, u, value=scale)
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    with cpu_target(), cuda_metadata_trace():
+        for divide in (False, True):
+            bound = cpu_bind(apply, (x, 1.0, 4, divide))
+            run = load_host_function(bound, bound.config_spec.default_config(), Mock())
+            invalid = 2.0**-63 if divide else 2.0**63
+            run(x, 128.5, 4, divide)
+            run(x, invalid, 0, divide)
+            run(x[:0], invalid, 4, divide)
+            if divide:
+                # Guard the division itself, too.
+                run(x[:0], 0.0, 4, divide)
+                run(x, 0.0, 0, divide)
+            with pytest.raises(RuntimeError, match="int64_t without overflow"):
+                run(x, invalid, 4, divide)
+
+
+def test_scale_in_a_computed_range() -> None:
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def apply(x, scale: int):
+        out = torch.zeros_like(x)
+        for tile in hl.tile(x.size(0), block_size=16):
+            q = scale
+            for _ in hl.grid(tile.begin):
+                out[tile] = torch.add(x[tile], x[tile], alpha=q * 2)
+        return out
+
+    x = torch.ones(32, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target():
+        bound = cpu_bind(apply, (x, 1))
+        run = load_host_function(bound, bound.config_spec.default_config(), launch)
+    # Only the second tile reaches the add.
+    run(x[:16], 64)
+    run(x, 63)
+    with pytest.raises(RuntimeError, match="int8_t without overflow"):
+        run(x[:17], 64)
+    assert launch.call_count == 2
+
+
+def test_scale_guard_under_a_tensor_condition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            u = x[tile]
+            if u.sum() > 0:
+                out[tile] = torch.addcmul(u, u, u, value=1.0 / scale)
+            else:
+                out[tile] = u
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, 1.0))
+        config = bound.config_spec.default_config()
+        code = bound.to_code(config)
+        run = load_host_function(bound, config, launch)
+    # Specialize on overflow alone. The device reports it only in the
+    # arm with the addcmul, so a valid untaken branch still works.
+    run(x, 1.0 / 16777217.9)
+    assert 16777217 in launch.call_args.args[4:]
+    assert launch.call_args.args[-1] is False
+    for invalid in (2.0**-63, 0.0):
+        run(-x, invalid)
+        assert launch.call_args.args[-1] is True
+    assert "if scale_overflow" in code
+    if _backend() == "triton":
+        assert "device_error('value cannot be converted to type int64_t" in code
+        if helion.Settings().backend == "triton" and compiles_for_nvidia((9, 0)):
+            for s in (1.0, 2.0**-63):
+                ir, _ = compile_ttgir(
+                    code, (x, s), tmp_path / "overflow.py", capability=(9, 0)
+                )
+                assert ("tt.assert" in ir) == (s == 2.0**-63), ir
+        for data, scale, expected in ((x, 1.0 / 16777217.9, x + 1), (-x, 0.0, -x)):
+            got = interpret_triton_selection(
+                code, (data, scale), tmp_path / "branch.py", monkeypatch
+            )
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    else:
+        assert "trap;" in code
+
+
+def test_addcmul_integer_scale_precision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, y, scale: float):
+        h = hl.register_tunable("h", EnumFragment((16777217.0, 1.0)))
+        out = torch.empty([6, x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((16777217.0, 1.0)))
+            u, v = x[tile], y[tile]
+            out[0, tile] = torch.addcmul(u, v, v, value=h)
+            out[1, tile] = torch.addcmul(u, v, v, value=e)
+            out[2, tile] = torch.addcmul(u, v, v, value=scale)
+            out[3, tile] = torch.addcmul(u, v, v, value=16777217.0)
+            q = scale
+            out[4, tile] = torch.addcmul(u, v, v, value=(q + 1e18) - 1e18)
+            out[5, tile] = torch.addcmul(u, v, v, value=(e + 1e18) - 1e18)
+        return out
+
+    x = torch.zeros(16, dtype=torch.int8)
+    y = torch.ones_like(x)
+    tunable = 16777217.0
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, y, tunable))
+        config = bound.config_spec.default_config()
+        run = load_host_function(bound, config, launch)
+        code = bound.to_code(config)
+    for scale in (tunable, -16777217.9):
+        args = (x, y, scale)
+        run(*args)
+        integers = [v for v in launch.call_args.args if type(v) is int]
+        assert int(scale) in integers
+        assert int(tunable) in integers
+        assert int((scale + 1e18) - 1e18) in integers
+        if helion.Settings().backend == "triton":
+            got = interpret_triton_selection(
+                code, args, tmp_path / "integer.py", monkeypatch
+            )
+            # CPU eager checks against the tensor dtype. Model CUDA's
+            # int64 accumulator, then wrap once to int8.
+            expected = torch.stack(
+                [
+                    torch.addcmul(x.long(), y.long(), y.long(), value=s).to(x.dtype)
+                    for s in (
+                        tunable,
+                        tunable,
+                        scale,
+                        tunable,
+                        (scale + 1e18) - 1e18,
+                        (tunable + 1e18) - 1e18,
+                    )
+                ]
+            )
+            torch.testing.assert_close(got, expected, rtol=0, atol=0, msg=code)
+
+
+def test_cuda_addcdiv_checks_finite_scales_in_float32() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            u = x[tile]
+            out[tile] = torch.addcdiv(u, u, u, value=scale)
+        return out
+
+    x = torch.ones(16, dtype=torch.float16)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, 1.0))
+        run = load_host_function(bound, bound.config_spec.default_config(), launch)
+    for scale in (65536.0, torch.finfo(torch.float32).max, math.inf, math.nan):
+        run(x, scale)
+    for scale in (-1e39, 1e39):
+        with pytest.raises(RuntimeError, match="float without overflow"):
+            run(x, scale)
+    assert launch.call_count == 4
+
+
 def test_an_int_scale_is_the_number_eager_reads() -> None:
     # Eager's opmath kernels read an int scalar once: 2**62 + 2**38 + 1 is
     # 2**62 + 2**39 in fp32, where its double, 2**62 + 2**38, lies in the
@@ -1005,3 +1722,554 @@ def test_a_kernel_traced_for_another_device_keeps_its_lowering() -> None:
     ]
     assert torch.ops.aten.full.default not in targets, targets
     assert torch.ops.aten.where.self not in targets, targets
+
+
+def test_copied_scale_keeps_rounding_under_abs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, scale: float, m: int):
+        out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((1 - 2**-30, 0.7)))
+            q = scale
+            u = x[tile]
+            out[0, tile] = torch.addcmul(u, u, u, value=abs((q + 1e18) - 1e18))
+            out[1, tile] = torch.addcmul(u, u, u, value=math.floor((q + 1e18) - 1e18))
+            out[2, tile] = torch.add(u, u, alpha=math.floor((q + 1e18) - 1e18))
+            out[3, tile] = torch.addcmul(u, u, u, value=math.floor(e * m))
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, 1.0, 2))
+        config = bound.config_spec.default_config()
+        code = bound.to_code(config)
+        run = load_host_function(bound, config, launch)
+    run(x, 1.0, 2)
+    integers = [v for v in launch.call_args.args[2:] if type(v) is int]
+    assert integers.count(0) == 3
+    assert 1 in integers
+    if helion.Settings().backend == "triton":
+        got = interpret_triton_selection(
+            code, (x, 1.0, 2), tmp_path / "copied.py", monkeypatch, libdevice=True
+        )
+        torch.testing.assert_close(got, torch.stack([x, x, x, x + 1]), rtol=0, atol=0)
+
+
+def test_unreached_rounding_of_nan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            u = x[t]
+            if u.sum() > 0:
+                a = torch.addcmul(u, u, u, value=math.floor(scale))
+                out[t] = torch.addcmul(a, u, u, value=round(scale))
+            else:
+                out[t] = u
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, 1.0))
+        config = bound.config_spec.default_config()
+        code = bound.to_code(config)
+        run = load_host_function(bound, config, launch)
+    # Only the device knows which branch will execute.
+    run(-x, math.nan)
+    assert [v for v in launch.call_args.args if type(v) is bool] == [True, True]
+    run(x, 1 - 2**-30)
+    assert [v for v in launch.call_args.args if type(v) is bool] == [False, False]
+    if helion.Settings().backend == "triton":
+        for data, scale, expected in ((-x, math.nan, -x), (x, 1 - 2**-30, x + 1)):
+            got = interpret_triton_selection(
+                code, (data, scale), tmp_path / "floor.py", monkeypatch, libdevice=True
+            )
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@skipIfTileIR("rounds in libdevice")
+def test_device_scale_rounds_ties_to_even(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=False)
+    def apply(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            # The tiles round 256.5 down and 257.5 up, then wrap into int8.
+            out[t] = torch.addcmul(u, u, u, value=round((t.begin // 8 + 513) / 2))
+        return out
+
+    x = torch.ones(32, dtype=torch.int8)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x,))
+        code = bound.to_code(bound.config_spec.default_config())
+    if _backend() == "cute":
+        assert "cute.math.roundeven(" in code
+    else:
+        got = interpret_triton_selection(
+            code, (x,), tmp_path / "ties.py", monkeypatch, libdevice=True
+        )
+        torch.testing.assert_close(got, torch.cat([x[:16], x[16:] + 2]))
+
+
+def test_integer_scale_checked_on_each_tile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, y):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=128):
+            out[t] = torch.add(x[t], y[t], alpha=t.begin)
+        return out
+
+    for dtype in (torch.int32, torch.int8):
+        x = torch.ones(256, dtype=dtype)
+        with cpu_target(), cuda_metadata_trace():
+            bound = cpu_bind(apply, (x, x))
+            code = bound.to_code(bound.config_spec.default_config())
+        if dtype is torch.int8:
+            assert "> 127" in code
+            assert ("trap;" if _backend() == "cute" else "device_error(") in code
+        if helion.Settings().backend == "triton":
+            from helion.runtime.triton import helpers
+
+            if dtype is torch.int8 and compiles_for_nvidia((9, 0)):
+                ir, _ = compile_ttgir(
+                    code, (x, x), tmp_path / "alpha.py", capability=(9, 0)
+                )
+                assert "tt.assert" in ir
+            # The interpreter cannot execute the fatal assertion itself.
+            error = Mock()
+            with monkeypatch.context() as mp:
+                mp.setattr(helpers, "device_error", error)
+                got = interpret_triton_selection(
+                    code, (x, x), tmp_path / "coordinate.py", mp
+                )
+            if dtype is torch.int8:
+                error.assert_called_once_with(
+                    "value cannot be converted to type int8_t without overflow"
+                )
+            else:
+                error.assert_not_called()
+                torch.testing.assert_close(got, torch.cat([x[:128], x[128:] + 128]))
+
+
+def test_floating_scale_checked_before_narrowing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, scale: float):
+        out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            out[0, t] = torch.addcmul(u, u, u, value=t.begin * 1e38)
+            out[1, t] = torch.add(u, u, alpha=t.begin + scale)
+        return out
+
+    x = torch.ones(32)
+    # Trace the CPU product so the interpreter can execute both tiles.
+    # CUDA emits inline assembly to round the product.
+    with cpu_target():
+        bound = cpu_bind(apply, (x, 1.0))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert _type_name("float64") in code
+    assert ("trap;" if _backend() == "cute" else "device_error(") in code
+    if helion.Settings().backend == "triton":
+        from helion.runtime.triton import helpers
+
+        if compiles_for_nvidia((9, 0)):
+            ir, _ = compile_ttgir(
+                code, (x, 1.0), tmp_path / "large.py", capability=(9, 0)
+            )
+            assert "tt.assert" in ir
+        error = Mock()
+        monkeypatch.setattr(helpers, "device_error", error)
+        # The literal product overflows only on the second tile. A
+        # finite runtime operand larger than fp32 must trip both tiles,
+        # even though the normal scalar ABI would turn it into infinity.
+        for scale, count in ((1.0, 1), (math.inf, 1), (math.nan, 1), (1e39, 3)):
+            error.reset_mock()
+            interpret_triton_selection(
+                code, (x, scale), tmp_path / "finite.py", monkeypatch
+            )
+            assert error.call_count == count
+            error.assert_called_with(
+                "value cannot be converted to type float without overflow"
+            )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_scale_arithmetic_uses_the_python_operand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, scale: float, k: int):
+        out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            out[0, t] = torch.add(
+                u, u, alpha=(scale - 1.0) * (t.begin + 1) * 1073741824
+            )
+            out[1, t] = torch.addcmul(u, u, u, value=t.begin**2)
+            out[2, t] = torch.addcdiv(u, u, u, value=(scale - 1.0) * 1073741824)
+            out[3, t] = torch.addcmul(u, u, u, value=k / 3)
+        return out
+
+    x = torch.ones(32, dtype=dtype)
+    k = 2**53 + 1
+    args = (x, 1 + 2**-30, k)
+    with cpu_target():
+        bound = cpu_bind(apply, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "scalar_bits" in code
+    if helion.Settings().backend == "triton":
+        if compiles_for_nvidia((9, 0)):
+            compile_ttgir(code, args, tmp_path / "scaled.py", capability=(9, 0))
+        got = interpret_triton_selection(
+            code, args, tmp_path / "scaled_math.py", monkeypatch
+        )
+        offsets = torch.arange(32, dtype=torch.int32) // 16 * 16
+        expected = torch.stack([x + (offsets + 1), x + offsets**2, x + 1, x + k / 3])
+        torch.testing.assert_close(got, expected, rtol=0, atol=0, msg=code)
+
+
+def test_device_integer_scale_overflows_before_wrapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def apply(x, scale: int):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            out[t] = torch.addcmul(u, u, u, value=t.begin * scale)
+        return out
+
+    x = torch.ones(32, dtype=torch.int8)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, 2))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert ("trap;" if _backend() == "cute" else "device_error(") in code
+    if helion.Settings().backend == "triton":
+        from helion.runtime.triton import helpers
+
+        if compiles_for_nvidia((9, 0)):
+            ir, _ = compile_ttgir(
+                code, (x, 2**60), tmp_path / "mul.py", capability=(9, 0)
+            )
+            assert "tt.assert" in ir
+        error = Mock()
+        monkeypatch.setattr(helpers, "device_error", error)
+        # A scale of 512 fits the accumulator and wraps in the result.
+        # The last product is 2**64, indistinguishable from 0 after wrapping.
+        for scale in (0, -1, 32, 2**60):
+            got = interpret_triton_selection(
+                code, (x, scale), tmp_path / "product.py", monkeypatch
+            )
+            if scale == 2**60:
+                error.assert_called_once_with(
+                    "value cannot be converted to type int64_t without overflow"
+                )
+            else:
+                error.assert_not_called()
+                expected = torch.cat([x[:16], (x[16:].long() + 16 * scale).to(x.dtype)])
+                torch.testing.assert_close(got, expected, rtol=0, atol=0)
+        from triton.runtime.errors import InterpreterError
+
+        with pytest.raises(InterpreterError, match="scale operand must fit int64"):
+            interpret_triton_selection(
+                code, (x, 2**63), tmp_path / "unsigned.py", monkeypatch
+            )
+
+
+def test_addcmul_refuses_a_scale_already_rounded_by_the_loop() -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            q = scale + t.begin
+            for _ in hl.grid(2):
+                u = x[t]
+                out[t] = torch.addcmul(u, u, u, value=q)
+                q = q * 2.0
+        return out
+
+    # The second iteration would see an infinity, hiding the finite
+    # Python scale that overflows fp32.
+    with (
+        cpu_target(),
+        cuda_metadata_trace(),
+        pytest.raises(exc.BackendUnsupported, match="loop-carried"),
+    ):
+        cpu_bind(apply, (torch.ones(16), 2.0**127))
+
+
+@pytest.mark.parametrize(
+    ("case", "k", "reason"),
+    [
+        ("power", 2, "overflow int64"),
+        ("shift", 2, "overflow int64"),
+        ("quotient", -(2**63), "overflow int64"),
+        ("product", 2**60, "overflow int64"),
+        ("captured", 2**60, "unreplayable"),
+        ("divide", 2**53 + 1, "dividing wide integers"),
+        ("rounded_divide", 2**53 + 1, "dividing wide integers"),
+    ],
+)
+def test_addcmul_refuses_unchecked_integer_steps(
+    case: str, k: int, reason: str
+) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, k: int, case: hl.constexpr):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            if case == "power":
+                s = t.begin**7
+            elif case == "shift":
+                s = (t.begin + 1) << 62
+            elif case == "quotient":
+                s = k // (t.begin - 1)
+            elif case == "divide":
+                # On tile zero float(k) / 3 loses 0.5.
+                s = k / (t.begin + 3)
+            elif case == "rounded_divide":
+                s = round(k / (t.begin + 3), 0)
+            else:
+                # At offset 16, the quotient fits (15), but the product
+                # would wrap to zero. An inner loop sees only the SymPy expression.
+                s = (t.begin * k) // (2**60 + 1)
+            if case == "captured":
+                for _ in hl.grid(2):
+                    out[t] = torch.addcmul(u, u, u, value=s)
+            else:
+                out[t] = torch.addcmul(u, u, u, value=s)
+        return out
+
+    dtype = torch.float64 if case in ("divide", "rounded_divide") else torch.int8
+    with (
+        cpu_target(),
+        cuda_metadata_trace(),
+        pytest.raises(exc.BackendUnsupported, match=reason),
+    ):
+        cpu_bind(apply, (torch.ones(528, dtype=dtype), k, case))
+
+
+def test_unreached_scale_with_decimal_rounding() -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            u = x[t]
+            if u.sum() > 0:
+                out[t] = torch.addcmul(u, u, u, value=round(1.0 / scale, 0))
+            else:
+                out[t] = u
+        return out
+
+    x = torch.ones(16, dtype=torch.int8)
+    launch = Mock()
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, (x, 1.0))
+        run = load_host_function(bound, bound.config_spec.default_config(), launch)
+    run(-x, 0.0)
+    assert any(arg is True for arg in launch.call_args.args)
+
+
+def test_decimal_scale_passes_the_rounded_double(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            u = x[t]
+            out[t] = torch.addcmul(u, u, u, value=round(scale, -1))
+        return out
+
+    x = torch.ones(16, dtype=torch.float64)
+    launch = Mock()
+    # The interpreter can execute the CPU product. CUDA uses inline assembly.
+    with cpu_target():
+        bound = cpu_bind(apply, (x, 17.0))
+        config = bound.config_spec.default_config()
+        code = bound.to_code(config)
+        run = load_host_function(bound, config, launch)
+    # Rounding the input to fp32 first would round up to 100_000_020.
+    scale = 100_000_013.0
+    rounded = round(scale, -1)
+    run(x, scale)
+    bits = torch.tensor(rounded, dtype=torch.float64).view(torch.int64).item()
+    assert bits in [arg for arg in launch.call_args.args if type(arg) is int]
+    if helion.Settings().backend == "triton":
+        got = interpret_triton_selection(
+            code, (x, scale), tmp_path / "decimal.py", monkeypatch
+        )
+        torch.testing.assert_close(got, x + rounded, rtol=0, atol=0)
+
+
+def test_add_checks_a_bounded_integer_quotient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            # The product provably fits int64. The second alpha is 128.
+            out[t] = torch.add(u, u, alpha=(t.begin * 16) // 2)
+        return out
+
+    x = torch.ones(32, dtype=torch.int8)
+    args = (x,)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "> 127" in code
+    if _backend() == "triton":
+        from helion.runtime.triton import helpers
+
+        error = Mock()
+        monkeypatch.setattr(helpers, "device_error", error)
+        interpret_triton_selection(code, args, tmp_path / "quotient.py", monkeypatch)
+        error.assert_called_once_with(
+            "value cannot be converted to type int8_t without overflow"
+        )
+
+
+def test_add_keeps_a_previously_supported_integer_quotient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, k: int, m: int):
+        out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            out[0, t] = torch.add(u, u, alpha=(t.begin * k) // (2**60 + 1))
+            out[1, t] = torch.add(u, u, alpha=(t.begin * m) // 2**56 - 128)
+        return out
+
+    x = torch.ones(32, dtype=torch.int8)
+    args = (x, 2**58, 2**59)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    # The second product at offset 16 wraps to -2**63. Narrowing -256
+    # recovers the valid alpha of zero, but checking -256 would trap.
+    if _backend() == "cute":
+        assert "trap;" not in code
+    elif helion.Settings().backend == "triton":
+        from helion.runtime.triton import helpers
+
+        error = Mock()
+        monkeypatch.setattr(helpers, "device_error", error)
+        got = interpret_triton_selection(code, args, tmp_path / "alpha.py", monkeypatch)
+        error.assert_not_called()
+        expected = torch.tensor([[1, 4], [-127, 1]], dtype=x.dtype)
+        torch.testing.assert_close(got, expected.repeat_interleave(16, dim=1))
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("rounds in libdevice")
+def test_add_replays_rounded_tunable_in_integer_alpha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, m: int):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=16):
+            e = hl.register_tunable("e", EnumFragment((1 - 2**-30, 0.7)))
+            u = x[t]
+            out[t] = torch.add(u, u, alpha=math.floor(e * m) + t.begin)
+        return out
+
+    x = torch.ones(32, dtype=torch.int8)
+    args = (x, 2)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    # The nested floor needs double precision even on the Inductor path.
+    got = interpret_triton_selection(
+        code, args, tmp_path / "rounded_alpha.py", monkeypatch, libdevice=True
+    )
+    torch.testing.assert_close(got, torch.cat([x[:16] + 1, x[16:] + 17]))
+
+
+def test_unchecked_integer_alpha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # KNOWN_GAPS.md, integer-alpha-intermediate-overflow. Keep the
+    # quotient cases independent of support for rounding a loop carry.
+    @helion.kernel(static_shapes=True)
+    def apply(x, k: int, m: int):
+        out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            out[0, t] = torch.add(u, u, alpha=(t.begin * k) // (2**60 + 1))
+            out[1, t] = torch.add(u, u, alpha=(t.begin * m) // 2)
+        return out
+
+    x = torch.ones(32, dtype=torch.int8)
+    args = (x, 2**60, 16)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert ("trap;" if _backend() == "cute" else "device_error(") not in code
+    if _backend() == "cute":
+        assert code.count("cutlass.Int8(floordiv") == 2
+    elif helion.Settings().backend == "triton":
+        got = interpret_triton_selection(
+            code, args, tmp_path / "unchecked_alpha.py", monkeypatch
+        )
+        # The first quotient should be 15 on tile two. Eager rejects
+        # alpha 128 in row two.
+        expected = torch.tensor([[1, 1], [1, -127]], dtype=x.dtype)
+        torch.testing.assert_close(got, expected.repeat_interleave(16, dim=1))
+
+
+def test_unchecked_integer_alpha_from_a_loop_carry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True)
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=16):
+            u = x[t]
+            q = scale + t.begin
+            for _ in hl.grid(2):
+                out[t] = torch.add(u, u, alpha=math.floor(q))
+                q = q * 2.0
+        return out
+
+    x = torch.ones(32, dtype=torch.int8)
+    args = (x, 100.0)
+    with cpu_target(), cuda_metadata_trace():
+        bound = cpu_bind(apply, args)
+        # The fallback uses the scalar printer. When torch keeps the
+        # floor of an integer symbol, CuTe refuses this runtime rounding
+        # to avoid introducing a floor of the fp32 argument.
+        if _backend() == "cute" and isinstance(
+            FloorToInt(sympy.Symbol("n", integer=True)), FloorToInt
+        ):
+            with pytest.raises(
+                exc.BackendUnsupported, match=r"'cute'.*scalar expression FloorToInt\("
+            ):
+                bound.to_code(bound.config_spec.default_config())
+            return
+        code = bound.to_code(bound.config_spec.default_config())
+    assert ("trap;" if _backend() == "cute" else "device_error(") not in code
+    if _backend() == "cute":
+        assert "cute.math.floor(" in code and "cutlass.Int8(floor)" in code
+    elif helion.Settings().backend == "triton":
+        got = interpret_triton_selection(
+            code, args, tmp_path / "carried_alpha.py", monkeypatch, libdevice=True
+        )
+        # Eager rejects alphas 200 and 232 on the second iteration.
+        expected = torch.tensor([-55, -23], dtype=x.dtype)
+        torch.testing.assert_close(got, expected.repeat_interleave(16))

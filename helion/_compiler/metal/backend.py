@@ -1155,6 +1155,10 @@ class MetalBackend(Backend):
         return FloorDivision.EAGER
 
     @property
+    def lowers_ldexp_product(self) -> bool:
+        return True
+
+    @property
     def masks_dots_after_planning(self) -> bool:
         return True
 

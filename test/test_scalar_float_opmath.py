@@ -14,6 +14,8 @@ Static literals and the ``alpha=`` keyword must also preserve the result's
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 import helion
@@ -23,7 +25,32 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
+from helion._testing import skipIfTileIR
+from helion.autotuner import EnumFragment
 import helion.language as hl
+
+
+@helion.kernel(autotune_effort="none")
+def config_scalar_conversions(
+    x: torch.Tensor, y: torch.Tensor, s: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    e = hl.register_tunable("e", EnumFragment((0.1, 2.5)))
+    h = e + 0.2
+    n = hl.register_tunable("big", EnumFragment((2**62 + 2**38 + 1, 5)))
+    m = n + 1
+    out = torch.empty([7, x.size(0)], dtype=x.dtype, device=x.device)
+    wide = torch.empty_like(x, dtype=torch.float64)
+    for tile in hl.tile(x.size(0)):
+        a, b = x[tile], y[tile]
+        out[0, tile] = torch.full_like(a, n)
+        out[1, tile] = a.masked_fill(a > 0, m)
+        out[2, tile] = a * (2**31 + 129)
+        out[3, tile] = a * (2**62 + 2**38 + 1)
+        out[4, tile] = torch.add(a, b, alpha=e)
+        out[5, tile] = torch.addcmul(a, b, b, value=h)
+        out[6, tile] = torch.addcdiv(a, a, b, value=s)
+        wide[tile] = a.double() * h
+    return out, wide
 
 
 @helion.kernel(autotune_effort="none")
@@ -152,6 +179,76 @@ def _scalar_arith_reference(x: torch.Tensor, scale: float) -> torch.Tensor:
 
 @onlyBackends(["triton", "cute"])
 class TestScalarFloatOpmath(TestCase):
+    def test_boolean_add_with_a_runtime_scale(self) -> None:
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def combine(x, y, scale: int):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.add(x[tile], y[tile], alpha=scale)
+            return out
+
+        x = torch.tensor([False, True, False, True], device=DEVICE)
+        y = torch.tensor([False, False, True, True], device=DEVICE)
+        for scale in (2, 0, -1):
+            torch.testing.assert_close(
+                combine(x, y, scale), torch.add(x, y, alpha=scale)
+            )
+
+    @skipIfRefEager("checks compiled lowering, CUDA eager lacks boolean addcmul")
+    def test_boolean_addcmul_with_a_runtime_scale(self) -> None:
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def combine(x, y, z, scale: int):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = torch.addcmul(x[t], y[t], z[t], value=scale)
+            return out
+
+        x = torch.tensor([False, False, False, True], device=DEVICE)
+        y = torch.tensor([True, True, False, False], device=DEVICE)
+        z = torch.tensor([False, True, True, False], device=DEVICE)
+        for scale in (2, 0, -1):
+            expected = x | (bool(scale) & y & z)
+            torch.testing.assert_close(combine(x, y, z, scale), expected)
+
+    @onlyBackends(["triton"])
+    def test_atomic_double_operands(self) -> None:
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def update(x):
+            e = hl.register_tunable("e", EnumFragment((0.1, 2.5)))
+            for tile in hl.tile(x.size(1)):
+                hl.atomic_xchg(x, [0, tile], e)
+                hl.atomic_cas(x, [1, tile], e, 0.3)
+                hl.atomic_add(x, [2, tile], e + 0.2)
+            return x
+
+        x = torch.zeros((3, 16), dtype=torch.float64, device=DEVICE)
+        x[1].fill_(0.1)
+        expected = torch.tensor([0.1, 0.3, 0.1 + 0.2], device=DEVICE, dtype=x.dtype)
+        torch.testing.assert_close(
+            update(x), expected[:, None].expand_as(x), atol=0, rtol=0
+        )
+
+    def test_config_scalar_conversions(self) -> None:
+        x = torch.arange(64, device=DEVICE, dtype=torch.float32)
+        y = torch.full_like(x, 2)
+        y[0] = 1e-20  # addcmul must retain a subnormal product here.
+        n = 2**62 + 2**38 + 1
+        h = 0.1 + 0.2
+        out, wide = config_scalar_conversions(x, y, 0.5)
+        expected = torch.stack(
+            [
+                torch.full_like(x, n),
+                x.masked_fill(x > 0, n + 1),
+                x * (2**31 + 129),
+                x * n,
+                torch.add(x, y, alpha=0.1),
+                torch.addcmul(x, y, y, value=h),
+                torch.addcdiv(x, x, y, value=0.5),
+            ]
+        )
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(wide, x.double() * h, rtol=0, atol=0)
+
     @onlyBackends(["triton"])
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_integer_fill_preserves_python_scalar_conversion(self) -> None:
@@ -288,3 +385,45 @@ class TestScalarFloatOpmath(TestCase):
                 _, out = code_and_output(reciprocal_then_mul, (x, w))
                 expected = torch.stack([torch.reciprocal(x) * w, 7.3 / x])
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@onlyBackends(["triton"])
+@skipIfTileIR("calls libdevice")
+@skipIfRefEager("reads a selected config")
+def test_rounding_a_tunable_times_a_runtime_integer():
+    @helion.kernel(
+        static_shapes=False,
+        autotune_effort="none",
+        config=helion.Config(block_sizes=[16], e=0.7),
+    )
+    def apply(x, m: int):
+        out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+        for tile in hl.tile(x.size(0)):
+            e = hl.register_tunable("e", EnumFragment((0.7, 0.1)))
+            u = x[tile]
+            out[0, tile] = u * math.floor(e * m)
+            out[1, tile] = u * math.ceil(e * m)
+            out[2, tile] = u * math.trunc(e * m)
+        return out
+
+    x = torch.ones(16, dtype=torch.float64, device=DEVICE)
+    for m in (10, -10, 10**7 + 1):
+        expect = torch.stack(
+            [x * op(0.7 * m) for op in (math.floor, math.ceil, math.trunc)]
+        )
+        torch.testing.assert_close(apply(x, m), expect, atol=0, rtol=0)
+
+
+@onlyBackends(["cute"])
+@skipIfRefEager("checks fragment lowering")
+def test_fragment_takes_a_runtime_integer_scale_before_fp32_conversion():
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def apply(x, scale: float):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=1):
+            u = x[t, :, :]
+            out[t, :, :] = torch.addcmul(u, u, u, value=scale)
+        return out
+
+    x = torch.ones((3, 16, 16), dtype=torch.int32, device=DEVICE)
+    torch.testing.assert_close(apply(x, 16777217.0), torch.full_like(x, 16777218))

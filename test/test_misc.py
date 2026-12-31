@@ -131,6 +131,29 @@ def _negated_int16_extremum_keeps_32768() -> bool:
 
 @onlyBackends(["triton", "cute"])
 class TestMisc(RefEagerTestBase, TestCase):
+    @onlyOn(["cuda", "xpu"])
+    @skipIfTileIR("TileIR does not lower libdevice.nearbyint")
+    def test_round_decimal_places_uses_the_input_dtype(self):
+        @helion.kernel(autotune_effort="none")
+        def rounded(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for t in hl.tile(x.size(0)):
+                v = x[t]
+                out[0, t] = torch.round(v, decimals=2)
+                out[1, t] = torch.round(v, decimals=-1)
+                out[2, t] = v.round(decimals=5)
+                out[3, t] = torch.round(v, decimals=-5)
+            return out
+
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            # Exercise ties, a scale overflowing fp16, and negative zeros.
+            x = torch.arange(-512, 512, dtype=dtype, device=DEVICE) / 16
+            x[:4] = torch.tensor(
+                [-0.0, 26.53125, 326, -326], device=DEVICE, dtype=dtype
+            )
+            expected = torch.stack([torch.round(x, decimals=d) for d in (2, -1, 5, -5)])
+            self._assert_eagers_bits(rounded(x), expected)
+
     def test_inplace_op_keeps_mutated_dtype(self):
         """``half.mul_(float)`` lowers as the functional ``aten.mul`` but rounds to
         the mutated tensor's dtype before the next op, as the in-place op does."""

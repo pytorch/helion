@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
 import functools
 import math
 import operator
@@ -45,7 +46,10 @@ from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._prims_common import is_integer_dtype
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.utils._python_dispatch import _disable_current_modes
+from torch.utils._sympy.symbol import SymT
+from torch.utils._sympy.symbol import symbol_is_type
 
+from .. import _compat
 from .. import exc
 from .backend import FloorDivision
 from .host_function import HostFunction
@@ -56,6 +60,7 @@ from .variable_origin import ScalarArithmeticOrigin
 if TYPE_CHECKING:
     from ..runtime.config import Config
     from .backend import Backend
+    from .device_function import DeviceFunction
     from .device_ir import GraphInfo
     from .device_ir import NodeArgsGraphInfo
 
@@ -132,6 +137,8 @@ def number_in_dtype(value: float, dtype: torch.dtype) -> float:
 
 def create_fp16_to_fp32_fallback_lowering(
     original_op: Callable[..., object],
+    *,
+    include_pallas: bool = False,
 ) -> Callable[..., object]:
     """Create a lowering that computes an fp16/bfloat16 result in fp32.
 
@@ -157,9 +164,11 @@ def create_fp16_to_fp32_fallback_lowering(
     def fp32_fallback_lowering(*args: object) -> object:
         from .compile_environment import CompileEnvironment
 
-        if (
-            not CompileEnvironment.has_current()
-            or CompileEnvironment.current().backend_name == "pallas"
+        # Pallas normally keeps the narrower lanes to save VMEM. A power
+        # needs the wider intermediate even there: rounding log2(2e19) in
+        # bf16 before multiplying by 0.5 costs almost 4% in the result.
+        if not CompileEnvironment.has_current() or (
+            not include_pallas and CompileEnvironment.current().backend_name == "pallas"
         ):
             return original_op(*args)
         # Eager promotion: a 0-d operand (a symbolic float) or a Python
@@ -251,6 +260,7 @@ FP32_FALLBACK_OPS_UNARY = [
     torch.ops.aten.tanh.default,
     torch.ops.aten.trunc.default,
 ]
+_TENSOR_EXPONENT_POWERS = [torch.ops.aten.pow.Scalar, torch.ops.aten.pow.Tensor_Tensor]
 FP32_FALLBACK_OPS_BINARY = [
     torch.ops.aten.atan2.default,
     torch.ops.aten.copysign.Scalar,
@@ -258,8 +268,7 @@ FP32_FALLBACK_OPS_BINARY = [
     torch.ops.aten.fmod.Scalar,
     torch.ops.aten.fmod.Tensor,
     torch.ops.aten.hypot.default,
-    torch.ops.aten.pow.Scalar,
-    torch.ops.aten.pow.Tensor_Tensor,
+    *_TENSOR_EXPONENT_POWERS,
     torch.ops.aten.remainder.Scalar,
     torch.ops.aten.remainder.Scalar_Tensor,
     torch.ops.aten.remainder.Tensor,
@@ -496,7 +505,9 @@ def patch_inductor_lowerings() -> Generator[None, Any, Any]:
                         raise KeyError(f"no Inductor lowering registered for {op!r}")
                     existing = _patch_entries.get(op)
                     previous = current if existing is None else existing[0]
-                    installed = create_fp16_to_fp32_fallback_lowering(current)
+                    installed = create_fp16_to_fp32_fallback_lowering(
+                        current, include_pallas=op in _TENSOR_EXPONENT_POWERS
+                    )
                     _patch_entries[op] = (previous, installed)
                     _patch_table[op] = installed
             except Exception:
@@ -818,6 +829,46 @@ def host_number_read_in(value: object, dtype: torch.dtype) -> float:
         return scalar.to(dtype).item()
 
 
+@register_inductor_lowering(
+    torch.ops.aten.round.decimals,
+    type_promotion_kind=None,
+    lowering_dict=inductor_lowering_dispatch,
+)
+def round_decimals(x: TensorBox, *, decimals: int = 0) -> TensorBox:
+    """Scale in the operand dtype, round to even, undo the scale.
+
+    CUDA and XPU eager convert the positive power of ten to the input dtype.
+    A multiply by the reciprocal can round differently from division,
+    in particular for a scale that overflows the input dtype.
+    """
+    dtype = x.get_dtype()
+    narrow = dtype in _SIXTEEN_BIT_FLOATS
+    work = torch.float32 if narrow else dtype
+    power = abs(decimals)
+    # The CPU and MPS kernels keep the scale and all intermediates
+    # in the computation dtype. CUDA and XPU's RoundDecimalsFunctor
+    # use scalar_t for the scale and the input to the rounding step.
+    device = x.get_device()
+    narrow_scale = narrow and device is not None and device.type in ("cuda", "xpu")
+    scale = host_number_read_in(
+        10.0**power if power <= 308 else math.inf, dtype if narrow_scale else work
+    )
+
+    def inner(value: object) -> object:
+        factor = ops.constant(scale, work)
+        scaled = ops.div_rn(value, factor) if decimals < 0 else ops.mul(value, factor)
+        if narrow_scale:
+            scaled = ops.to_dtype(
+                ops.to_dtype(scaled, dtype, src_dtype=work, use_compute_types=False),
+                work,
+                src_dtype=dtype,
+            )
+        rounded = ops.round(scaled)
+        return ops.mul(rounded, factor) if decimals < 0 else ops.div_rn(rounded, factor)
+
+    return to_dtype(make_pointwise(inner)(to_dtype(x, work)), dtype)
+
+
 def int_past_a_double(value: object) -> bool:
     """Whether ``value`` is an integer scalar that a double does not hold:
     the one a constant built from ``float(value)`` can read differently
@@ -827,6 +878,68 @@ def int_past_a_double(value: object) -> bool:
         and _integer_scalar_dtype(value) is not None
         and float(value) != value
     )
+
+
+def scaled_add(
+    target: object,
+    args: tuple[object, ...],
+    scale: TensorBox,
+    dtype: torch.dtype,
+) -> TensorBox:
+    """Lower add, addcmul or addcdiv with a scalar input for alpha/value.
+
+    Inductor builds a constant from the keyword. Here it is a load, cast
+    directly to the computation dtype, independent of tensor promotion.
+    As in CUDA's DeviceAddCmulCdiv.cuh a unit scale fuses the product
+    itself. Otherwise round it first, then fuse the scaling with the sum.
+    """
+    work = torch.float32 if dtype in _SIXTEEN_BIT_FLOATS else dtype
+    cuda = _on_cuda(*args)
+    device = scale.get_device()
+    integer_accumulator = cuda or device is not None and device.type == "xpu"
+    operands = [
+        to_dtype(to_dtype(arg, dtype), work)
+        for arg in args
+        if isinstance(arg, TensorBox)
+    ]
+
+    def inner(*values: object) -> object:
+        a, *factors, scalar = values
+        src = scale.get_dtype()
+        if integer_accumulator and is_integer_dtype(work) and src.is_floating_point:
+            # CUDA and XPU addcmul truncates a floating value to int64 before the
+            # integer arithmetic wraps in the output dtype.
+            scalar = ops.to_dtype(scalar, torch.int64, src_dtype=src)
+            src = torch.int64
+        factor = ops.to_dtype(scalar, work, src_dtype=src)
+        if not factors:
+            other = args[1]
+            assert isinstance(other, (int, float))
+            b = ops.constant(other, work)
+        else:
+            b = factors[0]
+        if work is torch.bool:
+            if len(factors) == 2:
+                b = ops.logical_and(b, factors[1])
+            return ops.logical_or(a, ops.logical_and(factor, b))
+        if not work.is_floating_point:
+            if len(factors) == 2:
+                b = ops.mul(b, factors[1])
+            return ops.add(a, ops.mul(factor, b))
+        if target is torch.ops.aten.add.Tensor:
+            return ops.fma(b, factor, a)
+        c = factors[1]
+        if target is torch.ops.aten.addcdiv.default:
+            return ops.fma(factor, ops.div_rn(b, c), a)
+        product = ops.mul_rn(b, c) if cuda else ops.mul(b, c)
+        return ops.where(
+            ops.eq(factor, ops.constant(1, work)),
+            ops.fma(b, c, a),
+            ops.fma(factor, product, a),
+        )
+
+    result = make_pointwise(inner)(*broadcast_tensors(*operands, scale))
+    return to_dtype(result, dtype)
 
 
 def wrapped_by_eagers_sub(alpha: object) -> bool:
@@ -1040,13 +1153,43 @@ def div_mode(a: object, b: object, rounding_mode: str | None = None) -> TensorBo
     from .compile_environment import CompileEnvironment
 
     backend = CompileEnvironment.current().backend
+    if rounding_mode == "trunc":
+        a, b = _truncating_operands_as_eager_reads(a, b)
+        if (
+            backend.uses_triton_compiler
+            and isinstance(a, TensorBox)
+            and isinstance(b, (int, float))
+            and a.get_dtype() in _SIXTEEN_BIT_FLOATS
+            and not _on_cuda(a)
+        ):
+            # Keep the intermediate in fp32 through libdevice.trunc,
+            # which has no 16-bit overload. XPU used a reciprocal until
+            # torch-xpu-ops#5940 (PyTorch 2.16), then switched to CPU's
+            # direct division. The reciprocal loses a unit for 41 / 41.
+            divisor = float(b)
+
+            def truncate(value: object) -> object:
+                if (
+                    CompileEnvironment.current().device.type == "xpu"
+                    and not _compat.requires_torch_version("2.16")
+                ):
+                    reciprocal = (
+                        1.0 / divisor if divisor else math.copysign(math.inf, divisor)
+                    )
+                    return ops.trunc(
+                        ops.mul_rn(value, ops.constant(reciprocal, torch.float32))
+                    )
+                return ops.trunc(
+                    ops.div_rn(value, ops.constant(divisor, torch.float32))
+                )
+
+            quotient = make_pointwise(truncate)(to_dtype(a, torch.float32))
+            return to_dtype(quotient, a.get_dtype())
     if (
         rounding_mode != "floor"
         or (is_integer_type(a) and is_integer_type(b))
         or backend.float_floor_division is FloorDivision.INDUCTOR
     ):
-        if rounding_mode == "trunc":
-            a, b = _truncating_operands_as_eager_reads(a, b)
         return inductor_div_mode(a, b, rounding_mode=rounding_mode)
     return _floor_divide_float(a, b, backend)
 
@@ -1182,12 +1325,12 @@ def _fp32_power(lowering: Callable[..., object], a: object, b: object) -> Tensor
     """``lowering(a, b)``, a ``pow``.  A 16-bit one is computed in fp32 from
     its operands in the dtype (a number or a host scalar rounded to it, as
     eager's kernels read a scalar) and rounded once."""
-    result = create_fp16_to_fp32_fallback_lowering(lowering)(a, b)
+    result = create_fp16_to_fp32_fallback_lowering(lowering, include_pallas=True)(a, b)
     assert isinstance(result, TensorBox)
     return result
 
 
-# The names eager's error gives the types an exponent is converted to.
+# The names eager's error gives the types a scalar is converted to.
 _CONVERTED_TYPE_NAMES = {
     torch.float16: "c10::Half",
     torch.bfloat16: "c10::BFloat16",
@@ -1294,6 +1437,51 @@ def carried_by_its_loop(info: NodeArgsGraphInfo, outer: torch.fx.Node) -> bool:
         ):
             return True
     return False
+
+
+def value_before_copies(
+    node: torch.fx.Node, device_function: DeviceFunction | None = None
+) -> torch.fx.Node | None:
+    """The node whose value ``node`` reads: itself, or, for an argument of a
+    loop's or a branch's graph (a placeholder, and the copy that
+    ``_new_var`` makes of one), the node of the enclosing graph that is
+    passed in.  None where the loop that runs the graph assigns the name
+    again: inside that loop it is the value that the loop carries
+    (``carried_by_its_loop``).  A branch's graph, and a loop that only
+    reads the name, read the value ahead of them, whatever a later
+    statement assigns.  None also for an argument of a graph that is none
+    of ``device_function``'s or of a combine function: the helper receives
+    many elements and does not name a single input. During
+    lowering use the traced graphs, before there is a device function."""
+    from ..language import _tracing_ops
+    from .device_ir import DeviceIR
+    from .device_ir import HelperFunctionGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+
+    while True:
+        if node.target is _tracing_ops._new_var:
+            (copied,) = node.args
+            assert isinstance(copied, torch.fx.Node)
+            node = copied
+        elif node.op == "placeholder":
+            graphs = (
+                DeviceIR.current().graphs
+                if device_function is None
+                else device_function.graph_infos()
+            )
+            info = next(
+                (info for info in graphs if info.graph is node.graph),
+                None,
+            )
+            if not isinstance(info, NodeArgsGraphInfo) or isinstance(
+                info, HelperFunctionGraphInfo
+            ):
+                return None
+            node = info.placeholder_to_outer_arg(node)
+            if carried_by_its_loop(info, node):
+                return None
+        else:
+            return node
 
 
 def reads_a_carried_value(node: object, graph_infos: Sequence[GraphInfo]) -> bool:
@@ -1855,6 +2043,13 @@ _BOOL_WITH_UINT64 = (
 # ``node.meta`` key: the checks of host scalars that the node asks the host
 # function to make before the launch (``HostScalarCheck``).
 HOST_SCALAR_CHECKS = "host_scalar_checks"
+# A scale whose overflow must be reported at the use, because only the
+# device knows whether the operation executes.
+DEVICE_SCALE_CHECK = "device_scale_check"
+# A scale whose value itself depends on the running program.
+DEVICE_SCALE = "device_scale"
+# A device alpha that only the original Inductor lowering can take.
+INDUCTOR_ALPHA = "inductor_alpha"
 # ``node.meta`` key: the scalar of an integer power that is a host value
 # and has no check, a base (``n ** x``, a bool's too) or a bool exponent: a
 # ``HostScalarCheck`` of it without a condition, which gets the sizes of the
@@ -1875,6 +2070,255 @@ def _refuse_power_without_a_kernel(dtype: torch.dtype) -> None:
         )
 
 
+_SCALE_OPERATIONS: dict[object, str] = {
+    operator.add: "({} + {})",
+    operator.sub: "({} - {})",
+    operator.mul: "({} * {})",
+    operator.truediv: "({} / {})",
+    operator.floordiv: "({} // {})",
+    operator.mod: "({} % {})",
+    operator.pow: "({} ** {})",
+    operator.and_: "({} & {})",
+    operator.or_: "({} | {})",
+    operator.xor: "({} ^ {})",
+    operator.lshift: "({} << {})",
+    operator.rshift: "({} >> {})",
+    operator.neg: "(-{})",
+    operator.pos: "(+{})",
+    operator.abs: "abs",
+    math.floor: "floor",
+    math.ceil: "ceil",
+    math.trunc: "trunc",
+    round: "round",
+    torch.sym_float: "({} * 1.0)",
+}
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class ScaleExpression:
+    """A scale computed on scalar operands, in FX order. SymPy may have
+    combined the constants and cancelled a rounding step."""
+
+    target: object
+    operands: tuple[ScaleExpression | sympy.Expr | int | float, ...]
+    floating: bool
+
+    @property
+    def operation(self) -> str:
+        return _SCALE_OPERATIONS[self.target]
+
+    @property
+    def rounding(self) -> bool:
+        return self.target in (math.ceil, math.floor, math.trunc) or (
+            self.target is round and len(self.operands) == 1
+        )
+
+    @functools.cached_property
+    def free_symbols(self) -> set[sympy.Basic]:
+        return {
+            symbol
+            for arg in self.operands
+            if isinstance(arg, (sympy.Expr, ScaleExpression))
+            for symbol in arg.free_symbols
+        }
+
+
+def scalar_operation_args(node: torch.fx.Node) -> tuple[object, ...]:
+    # SymFloat traces round(x) as round(x, None). Keep round(x, n)
+    # distinct: it returns a float, even when n is zero.
+    if node.target is round and node.args[1:] == (None,):
+        return node.args[:1]
+    return node.args
+
+
+def scale_expression(
+    source: torch.fx.Node, *, tunable_floats: set[sympy.Basic] | None = None
+) -> ScaleExpression | sympy.Expr | None:
+    """Follow copies inside the arithmetic as well as copies of the result.
+
+    During tracing the parent graph is incomplete. Only replay integer
+    arithmetic on direct roundings of tunables or their invariant copies.
+    """
+    from ..language import _tracing_ops
+    from ..language.tunable_ops import _get_tunable
+    from .device_ir import _traced_expr
+
+    @functools.cache
+    def read(node: torch.fx.Node) -> ScaleExpression | sympy.Expr | None:
+        if tunable_floats is not None:
+            value = node.meta.get("val")
+            if node.target in (_get_tunable, _tracing_ops._new_var) and isinstance(
+                value, torch.SymFloat
+            ):
+                if value._sympy_() in tunable_floats:
+                    state = HostFunction.current().compiler_state
+                    return _traced_expr(state.float_source(value))
+                return None
+            if not isinstance(value, torch.SymInt) or node.target not in (
+                math.ceil,
+                math.floor,
+                math.trunc,
+                round,
+                operator.add,
+                operator.sub,
+                operator.mul,
+                operator.neg,
+            ):
+                return None
+            original = node
+        else:
+            original = value_before_copies(node)
+            if original is None or original.target is _tracing_ops._phi:
+                return None
+        # Keep the printer's proof of a dynamic power. Preserve both
+        # operands of decimal rounding for host replay and range checks.
+        operands = scalar_operation_args(original)
+        if original.target in _SCALE_OPERATIONS and (
+            original.target is not operator.pow
+            or (isinstance(original.args[1], int) and original.args[1] >= 0)
+        ):
+            args = []
+            for value in operands:
+                if isinstance(value, torch.fx.Node):
+                    value = read(value)
+                    if value is None:
+                        return None
+                elif not isinstance(value, (int, float)):
+                    return None
+                args.append(value)
+            return ScaleExpression(
+                original.target,
+                tuple(args),
+                isinstance(original.meta["val"], (float, torch.SymFloat)),
+            )
+        expr = _traced_expr(original)
+        if expr is None:
+            return None
+        host = HostFunction.current()
+        if original.target is _tracing_ops._get_symnode and not isinstance(
+            expr, (sympy.Symbol, sympy.Number)
+        ):
+            # Nested graphs capture integers by expression. We have lost
+            # the FX steps, including which copy of a carry they read.
+            info = host.expr_to_origin.get(expr)
+            if info is None or not info.origin.is_host():
+                return original.meta.get(_tracing_ops.TUNABLE_INTEGER)
+        resolved = host.compiler_state.float_source_expr(expr)
+        assert isinstance(resolved, sympy.Expr)
+        return resolved
+
+    return read(source)
+
+
+def _check_device_scale_arithmetic(root: ScaleExpression, dtype: torch.dtype) -> None:
+    """Bound integer steps in FX order, before SymPy can cancel them.
+
+    Only the final conversion can report eager's overflow. A wider
+    intermediate can feed a perfectly valid quotient, so trapping on it
+    would also be wrong. Never use a runtime argument's hint.
+    """
+    from .compile_environment import CompileEnvironment
+    from .device_ir import DeviceIR
+    from .variable_origin import TensorSizeOrigin
+    from .variable_origin import TileBeginOrigin
+
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
+    noncanonical = DeviceIR.current().noncanonical_task_origin_block_ids
+    checked = (operator.add, operator.sub, operator.mul, operator.neg, operator.abs)
+
+    @functools.cache
+    def bound(arg: ScaleExpression | sympy.Expr | float) -> int | None:
+        # An upper bound on the magnitude of an integer, or None for floats.
+        if isinstance(arg, float):
+            return None
+        if isinstance(arg, (int, sympy.Integer)):
+            if not -(2**63) <= int(arg) < 2**63:
+                raise env.backend.unsupported("an integer scale operand outside int64")
+            return abs(int(arg))
+        if isinstance(arg, sympy.Symbol):
+            if symbol_is_type(arg, (SymT.FLOAT, SymT.UNBACKED_FLOAT)):
+                return None
+            info = origins.get(arg)
+            if (
+                info is not None
+                and isinstance(info.origin, TileBeginOrigin)
+                and info.origin.block_id not in noncanonical
+            ):
+                extent = env.block_sizes[info.origin.block_id].size
+                if isinstance(extent, int):
+                    return abs(extent)
+                if isinstance(extent, torch.SymInt):
+                    info = origins.get(extent._sympy_())
+            # _resolve_index_widths bounds input sizes by the index dtype.
+            if (
+                info is not None
+                and isinstance(info.origin, TensorSizeOrigin)
+                and info.fake_value in env.input_sources
+                and not env.wide_empty_grid
+            ):
+                return torch.iinfo(env.index_dtype).max
+            return 2**63
+        if not isinstance(arg, ScaleExpression):
+            raise env.backend.unsupported("an unproved expression in a device scale")
+
+        a = bound(arg.operands[0])
+        b = bound(arg.operands[1]) if len(arg.operands) == 2 else None
+        op = arg.target
+        if op is round and len(arg.operands) > 1:
+            # A unary device round cannot reproduce Python round(x, n).
+            # Arguments have already been checked, including wide division.
+            raise env.backend.unsupported("decimal rounding in a device scale")
+        if arg.floating:
+            # Python rounds an integer quotient once. Widening each
+            # operand first is exact only up to 2**53.
+            if (
+                op is operator.truediv
+                and a is not None
+                and b is not None
+                and max(a, b) > 2**53
+            ):
+                raise env.backend.unsupported("a device scale dividing wide integers")
+            return None
+        if arg is root and (arg.rounding or is_integer_dtype(dtype) and op in checked):
+            # These operations already have exact checks at the point of use.
+            return None
+
+        if a is not None:
+            if op in (operator.add, operator.sub, operator.mul):
+                assert b is not None
+                a = a * b if op is operator.mul else a + b
+            elif op in (operator.pow, operator.lshift, operator.rshift):
+                n = arg.operands[1]
+                if not isinstance(n, int) or not 0 <= n < 64:
+                    raise env.backend.unsupported(
+                        "an unbounded power or shift in a device scale"
+                    )
+                if op is operator.pow:
+                    a = a**n
+                elif op is operator.lshift:
+                    a <<= n
+            elif op in (operator.and_, operator.or_, operator.xor):
+                return 2**63
+            elif op is operator.mod and a < 2**63:
+                return b
+            # A right shift, //, abs or a change of sign cannot increase
+            # the magnitude. Exclude INT64_MIN, including MIN // -1.
+            if a < 2**63:
+                return a
+        raise env.backend.unsupported(
+            "a device scale whose arithmetic may overflow int64"
+        )
+
+    bound(root)
+
+
+class DeviceScale(NamedTuple):
+    dtype: torch.dtype
+    message: str
+    expression: ScaleExpression | None
+
+
 class HostScalarCheck(NamedTuple):
     """A check that eager makes on a scalar operand when an op is called.
     Device code cannot raise, so the host function does, before the launch:
@@ -1889,13 +2333,135 @@ class HostScalarCheck(NamedTuple):
     branch of the device loop, or in a loop whose range the device loop
     computes, the host function cannot tell: the check is dropped there, or,
     with a ``refusal``, the kernel is refused with it as what the backend
-    does not support."""
+    does not support. A scale can instead signal overflow on the device,
+    at the operation itself (``DEVICE_SCALE_CHECK``)."""
 
-    scalar: sympy.Expr
+    scalar: sympy.Expr | ScaleExpression
     failure: str
     message: str
     refusal: str = ""
     reached: tuple[sympy.Expr, ...] = ()
+    scale_dtype: torch.dtype | None = None
+
+
+def check_scale(node: torch.fx.Node, scalar: object, dtype: torch.dtype) -> None:
+    """Check alpha or value in the dtype that eager converts it to.
+
+    Only record checks on the original graph. The host raises when it
+    knows the operation will be reached, otherwise the device checks it.
+    """
+    from .compile_environment import CompileEnvironment
+    from .device_ir import DeviceIR
+    from .device_ir import tls
+    from .variable_origin import BlockSizeOrigin
+
+    if dtype is torch.bool or not getattr(tls, "device_irs", None):
+        return
+    # Both CUDA and XPU convert alpha to opmath_t and value to
+    # acc_type_device. CPU add checks alpha in the tensor dtype.
+    accelerator = node.meta["val"].device.type in ("cuda", "xpu")
+    if dtype in _SIXTEEN_BIT_FLOATS and (
+        accelerator or node.target is not torch.ops.aten.add.Tensor
+    ):
+        dtype = torch.float32
+    elif (
+        accelerator
+        and node.target is not torch.ops.aten.add.Tensor
+        and is_integer_dtype(dtype)
+    ):
+        dtype = torch.int64
+
+    value = scalar
+    expr = None
+
+    name = _CONVERTED_TYPE_NAMES.get(dtype, str(dtype))
+    message = f"value cannot be converted to type {name} without overflow"
+
+    if isinstance(scalar, torch.fx.Node):
+        value = scalar.meta.get("val")
+        if isinstance(
+            value, (torch.SymInt, torch.SymFloat)
+        ) and not reads_a_carried_value(scalar, DeviceIR.current().graphs):
+            expr = scale_expression(scalar)
+        if dtype is torch.float64 and isinstance(expr, sympy.Expr):
+            return
+        host = HostFunction.current()
+        env = CompileEnvironment.current()
+        if expr is None or not all(
+            symbol in env.tunable_symbols
+            or host.is_host_scalar_expr(symbol)
+            or (
+                (info := host.expr_to_origin.get(symbol)) is not None
+                and isinstance(info.origin, BlockSizeOrigin)
+            )
+            for symbol in expr.free_symbols
+        ):
+            try:
+                if expr is None:
+                    # A carry can already be infinite or wrapped before
+                    # the operation first sees it.
+                    raise env.backend.unsupported(
+                        "a loop-carried or unreplayable scale"
+                    )
+                if isinstance(expr, ScaleExpression):
+                    _check_device_scale_arithmetic(expr, dtype)
+            except exc.BackendUnsupported:
+                # Inductor accepts some symbolic alpha operands, including
+                # integer add. Keep those kernels on their original path.
+                # Its addcmul and addcdiv require a constant value.
+                if node.target is not torch.ops.aten.add.Tensor:
+                    raise
+                # Checking a wrapped intermediate's result can trap on a
+                # valid alpha. Recording a DeviceScale would also bypass
+                # the backend's fp64 replay of rounded tunables.
+                node.meta[INDUCTOR_ALPHA] = True
+                return
+            node.meta[DEVICE_SCALE] = DeviceScale(
+                dtype, message, expr if isinstance(expr, ScaleExpression) else None
+            )
+            return
+    elif dtype is torch.float64 or type(value) not in (int, float):
+        return
+
+    if is_integer_dtype(dtype):
+        bounds = torch.iinfo(dtype)
+        low, upper = bounds.min, bounds.max + 1
+        # c10 permits negative integers of the same magnitude to wrap
+        # into an unsigned destination, including -255 for uint8.
+        if not dtype.is_signed and isinstance(value, (int, torch.SymInt)):
+            low = -bounds.max
+        if isinstance(value, (int, float)) and low <= value < upper:
+            return
+        # The exclusive bound remains exact even for a float beside int64.
+        failure = f"not ({low} <= ({{scalar}}) < {upper})"
+    elif dtype is torch.float64:
+        # The double itself fits. The expression can still fail, e.g.
+        # floor(NaN) in a branch that only the device can evaluate.
+        failure = "False"
+    elif dtype.is_floating_point:
+        limit = torch.finfo(dtype).max
+        if (
+            isinstance(value, torch.SymInt)
+            and limit >= 2**64
+            and not isinstance(expr, ScaleExpression)
+        ):
+            return
+        if isinstance(value, (int, float)) and (
+            not math.isfinite(value) or abs(value) <= limit
+        ):
+            return
+        # A float infinity or NaN converts without overflow.
+        failure = (
+            f"{limit!r} < ({{scalar}}) < 1e309 or -1e309 < ({{scalar}}) < {-limit!r}"
+        )
+    else:
+        return
+    if expr is None:
+        # Even a bad literal is harmless inside an empty loop.
+        expr, failure = sympy.Integer(0), "True"
+    node.meta[HOST_SCALAR_CHECKS] = [
+        HostScalarCheck(expr, failure, message, scale_dtype=dtype)
+    ]
 
 
 def check_scalar_operand(node: torch.fx.Node) -> None:
@@ -2256,7 +2822,7 @@ def _integer_power(a: object, b: TensorBox, dtype: torch.dtype) -> TensorBox:
 
 
 @register_inductor_lowering(
-    [torch.ops.aten.pow.Tensor_Tensor, torch.ops.aten.pow.Scalar],
+    _TENSOR_EXPONENT_POWERS,
     type_promotion_kind=None,
     lowering_dict=inductor_lowering_dispatch,
 )

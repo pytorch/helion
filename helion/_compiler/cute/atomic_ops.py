@@ -2566,7 +2566,9 @@ def _atomic_value(state: CodegenState, position: int) -> object:
     (``DeviceFunction.float_rounding_expr``)."""
     target = state.proxy_arg(0)
     if isinstance(target, torch.Tensor) and target.dtype.is_floating_point:
-        text = state.device_function.float_rounding_expr(state.proxy_arg(position))
+        text = state.device_function.float_rounding_expr(
+            state.proxy_arg(position), state.ast_args[position]
+        )
         if text is not None:
             return expr_from_string(text)
     return state.ast_args[position]

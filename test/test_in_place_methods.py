@@ -536,9 +536,7 @@ class TestInPlaceMethods(TestCase):
 
     @skipIfRefEager("binds a kernel")
     def test_rounding_to_decimals_in_place_is_refused(self) -> None:
-        # ``torch.round(x, decimals=d)`` is Inductor's decomposition, which
-        # multiplies by a reciprocal where eager divides: the method is not
-        # given that form.
+        # Helion installs a lowering for the functional overload only.
         with self.assertRaisesRegex(
             helion.exc.InductorLoweringError,
             r"aten\.round_\.decimals calls the operation's eager kernel",
@@ -557,7 +555,7 @@ class TestInPlaceMethods(TestCase):
             self.assertIn(overload, decomposed)
         # The functional overload of the same name is another operation
         # (``aten.polygamma`` takes its arguments in the other order), or
-        # departs from eager (``aten.round.decimals``).
+        # has no automatic in-place decomposition (``aten.round.decimals``).
         self.assertNotIn(torch.ops.aten.polygamma_.default, decomposed)
         self.assertNotIn(torch.ops.aten.round_.decimals, decomposed)
         # A method that Inductor lowers keeps its way, as its functional

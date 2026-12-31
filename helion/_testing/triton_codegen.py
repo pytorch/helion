@@ -263,8 +263,8 @@ def use_triton_cpu_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(JITFunction, "run", run)
 
 
-# The libdevice functions the interpreter runs, each with numpy's function of
-# the same name (a predicate's result becomes the int32 libdevice returns).
+# The libdevice functions the interpreter runs with NumPy. The result
+# is converted to the return type of the CUDA declaration below.
 _INTERPRETED_LIBDEVICE = (
     "copysign",
     "floor",
@@ -272,6 +272,8 @@ _INTERPRETED_LIBDEVICE = (
     "isinf",
     "isnan",
     "ldexp",
+    "llrint",
+    "nearbyint",
     "signbit",
     "trunc",
 )
@@ -302,7 +304,9 @@ def _interpret_libdevice(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _INTERPRETED_LIBDEVICE:
         # ``__nv_fmodf`` and ``__nv_fmod``, ``__nv_isinff`` and ``__nv_isinfd``.
         for symbol in (f"__nv_{name}f", f"__nv_{name}", f"__nv_{name}d"):
-            symbols[symbol] = getattr(np, name)
+            symbols[symbol] = (
+                np.rint if name in ("llrint", "nearbyint") else getattr(np, name)
+            )
         monkeypatch.setattr(
             libdevice,
             name,

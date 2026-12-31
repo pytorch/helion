@@ -6686,7 +6686,7 @@ def is_raw_e4m3fn_load_value(node: object, device_function: DeviceFunction) -> b
     ``Float8E4M3FN(row)`` would convert the number, 0x01 to 0x38, and
     NVVM has no such conversion.
     """
-    from .handler_ops import _value_read
+    from ..inductor_lowering_extra import value_before_copies
 
     while isinstance(node, torch.fx.Node):
         if node.target is load:
@@ -6698,7 +6698,7 @@ def is_raw_e4m3fn_load_value(node: object, device_function: DeviceFunction) -> b
         # A read-only capture of x[t, :] still holds a Uint8. Emit
         # row.bitcast(Uint8), including through a no-op full slice.
         if node.op == "placeholder":
-            source = _value_read(node, device_function)
+            source = value_before_copies(node, device_function)
             if source is not None:
                 node = source
                 continue
@@ -6839,7 +6839,9 @@ def _(state: CodegenState) -> ast.AST:
     # itself; ``DeviceFunction.float_rounding_expr``).
     float_rounding: ast.AST | None = None
     if isinstance(tensor, torch.Tensor) and tensor.dtype.is_floating_point:
-        rounding_text = state.device_function.float_rounding_expr(state.proxy_arg(2))
+        rounding_text = state.device_function.float_rounding_expr(
+            state.proxy_arg(2), raw_value
+        )
         if rounding_text is not None:
             float_rounding = expr_from_string(rounding_text)
             raw_value = float_rounding

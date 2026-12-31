@@ -9,6 +9,7 @@ same eager timing as before.
 from __future__ import annotations
 
 import ast
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -100,6 +101,18 @@ def _sync_after_acquire(state: CodegenState, atomic: ast.AST) -> ast.AST:
     return old
 
 
+def _float_operand(
+    state: CodegenState, dtype: torch.dtype, pos: int, value: ast.AST
+) -> ast.AST:
+    # A Python float would go through fp32 on its way to a double.
+    # A rounded float expression needs no intermediate integer.
+    proxy = state.proxy_arg(pos)
+    if dtype == torch.float64 and type(proxy) is float and math.isfinite(proxy):
+        return expr_from_string("tl.full([], {x}, tl.float64)", x=value)
+    text = state.device_function.float_rounding_expr(proxy, value)
+    return expr_from_string(text) if text is not None else value
+
+
 def _codegen_common(
     op: str, state: CodegenState, value_exprs: list[ast.AST]
 ) -> ast.AST:
@@ -116,12 +129,8 @@ def _codegen_common(
         raise exc.AtomicOnDeviceTensor(op)
 
     device_fn = state.device_function
-    # One rounding of float scalars for a float tensor: the float rounding,
-    # with no integer in between.
     if target.dtype.is_floating_point:
-        text = device_fn.float_rounding_expr(state.proxy_arg(2))
-        if text is not None:
-            value_exprs = [expr_from_string(text)]
+        value_exprs = [_float_operand(state, target.dtype, 2, value_exprs[0])]
     _sync_before(state, target)
     fx_node = state.fx_node
     epilogue_subtile_group_id = (
@@ -255,15 +264,9 @@ def _(state: CodegenState) -> ast.AST:
         offset = expr_from_string(f"{{offset}} + {zeros}", offset=offset)
 
     exp_ast, val_ast = _to_ast_values([exp_expr, val_expr])
-    # One rounding of float scalars for a float tensor: the float rounding,
-    # with no integer in between, as the other atomics' value.
     if target.dtype.is_floating_point:
-        exp_text = device_fn.float_rounding_expr(state.proxy_arg(2))
-        if exp_text is not None:
-            exp_ast = expr_from_string(exp_text)
-        val_text = device_fn.float_rounding_expr(state.proxy_arg(3))
-        if val_text is not None:
-            val_ast = expr_from_string(val_text)
+        exp_ast = _float_operand(state, target.dtype, 2, exp_ast)
+        val_ast = _float_operand(state, target.dtype, 3, val_ast)
     # Triton's CAS neither broadcasts nor converts cmp and val to the
     # pointer's block and element type (a value computed in float32 for a
     # float16 target is not converted either), so make them match.

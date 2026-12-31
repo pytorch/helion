@@ -42,7 +42,7 @@ def fill_value_ast(
     if dtype.is_floating_point:
         # One rounding of float scalars to an integer is the float rounding
         # for a float dtype, with no integer in between.
-        text = cg.device_function.float_rounding_expr(traced)
+        text = cg.device_function.float_rounding_expr(traced, value)
         if text is not None:
             return backend.filled_scalar_expr(
                 cg, expr_from_string(text), traced, dtype, rounded=True

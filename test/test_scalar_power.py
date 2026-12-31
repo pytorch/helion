@@ -176,6 +176,14 @@ def _ldexp_by_one(x: torch.Tensor, n: torch.Tensor, out: torch.Tensor) -> torch.
     return out
 
 
+def _ldexp_by_element(
+    x: torch.Tensor, n: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.ldexp(x[tile], n[0])
+    return out
+
+
 def _tensor_exponent(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
@@ -918,7 +926,44 @@ def test_triton_keeps_what_an_older_inductor_compiled(cpu_codegen: None) -> None
     x = torch.empty(64)
     with patch.object(_compat, "requires_torch_version", older):
         assert _libdevice_pow("v", "p") in _triton(_host_exponent, x, 1.5)
-        assert _libdevice_pow("v_1", "v_0") in _triton(_ldexp, x, x, x)
+        assert _triton(_ldexp, x, x, x) == [
+            _libdevice_pow("full", "w"),
+            "v * v_0",
+        ]
+        half = torch.empty_like(x, dtype=torch.float16)
+        assert _triton(_ldexp, x, half, x) == [
+            "tl.cast(full, tl.float32)",
+            "tl.cast(w, tl.float32)",
+            _libdevice_pow("v_0", "v_1"),
+            "tl.cast(v_2, tl.float16)",
+            "tl.cast(v_3, tl.float32)",
+            "v * v_4",
+        ]
+        # A dimensioned exponent keeps its own precision even for a
+        # double product. An element promotes with the double base first.
+        double = torch.empty_like(x, dtype=torch.float64)
+        assert _triton(_ldexp, double, x, double) == [
+            _libdevice_pow("full", "w"),
+            "tl.cast(v_0, tl.float64)",
+            "v * v_1",
+        ]
+        element = _triton_code(_ldexp_by_element, double, x, double)
+        assert "libdevice.pow(tl.cast(full, tl.float64)" in element
+
+
+@skipUnlessBackends(["metal"])
+def test_metal_ldexp_rounds_a_half_power_before_an_fp32_product() -> None:
+    x = torch.empty(64)
+    n = torch.empty_like(x, dtype=torch.float16)
+    bound = cpu_bind(_kernel(_ldexp, "metal"), (x, n, torch.empty_like(x)))
+    code = bound.to_code(bound.config_spec.default_config())
+    assert re.search(
+        r"(\w+) = metal\.pow\(.*\)\n"
+        r"\s+(\w+) = static_cast\(half, \1\)\n"
+        r"\s+(\w+) = static_cast\(float, \2\)\n"
+        r"\s+\w+ = v \* \3\n",
+        code,
+    ), code
 
 
 @skipUnlessBackends(["triton"])

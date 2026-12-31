@@ -357,6 +357,10 @@ class PallasBackend(Backend):
         return None
 
     @property
+    def lowers_ldexp_product(self) -> bool:
+        return True
+
+    @property
     def pad_factory_tensors_to_power_of_2(self) -> bool:
         return False
 
@@ -632,8 +636,30 @@ class PallasBackend(Backend):
 
     def inductor_op_overrides(self) -> InductorOpOverrides:
         from torch._inductor.codegen.pallas import PallasKernelOverrides
+        from torch._inductor.virtualized import V
 
-        return PallasKernelOverrides()
+        from ..compile_environment import CompileEnvironment
+
+        class PallasOverrides(PallasKernelOverrides):
+            @staticmethod
+            def truediv(a: str, b: str) -> str:
+                # GenerateASTFromInductor sends div_rn through truediv
+                # on backends without a rounded division instruction.
+                # The CPU interpreter runs under XLA. Prevent its
+                # simplifier from undoing the decimal division by
+                # multiplying by the rounded reciprocal of the scale.
+                # XLA can hoist 1/scale out of the vector division
+                # even when the scalar scale is behind a barrier.
+                # Broadcast first so the divisor is a vector too.
+                if (
+                    CompileEnvironment.current().settings.pallas_interpret
+                    and V.current_node is not None
+                    and V.current_node.target is torch.ops.aten.round.decimals
+                ):
+                    return f"({a} / lax.optimization_barrier(jnp.full_like({a}, {b})))"
+                return PallasKernelOverrides.truediv(a, b)
+
+        return PallasOverrides()
 
     def pointwise_result_ast(self, node: torch.fx.Node, result: ast.AST) -> ast.AST:
         # Inductor folds these powers to a scalar one without reading the
@@ -645,9 +671,17 @@ class PallasBackend(Backend):
             literal, expected = node.args[0], 1
         else:
             return result
-        if not isinstance(literal, (int, float)) or literal != expected:
+        if not isinstance(literal, (int, float)):
             return result
         from ..device_function import DeviceFunction
+        from ..inductor_lowering_extra import host_number_read_in
+
+        dtype = node.meta["val"].dtype
+        if literal != expected and not (
+            dtype in (torch.float16, torch.bfloat16)
+            and host_number_read_in(literal, dtype) == expected
+        ):
+            return result
 
         shape = DeviceFunction.current().tile_strategy.shape_str(
             list(node.meta["val"].shape)
@@ -783,17 +817,16 @@ class PallasBackend(Backend):
         threads_in_group: int | None = None,
         dtype: torch.dtype | None = None,
     ) -> str:
+        if reduction_type == "sum" and dtype is not None and dtype.is_floating_point:
+            # A constant fill can fold to a product, dropping eager's +0.0
+            # identity. Keep the sum in its accumulator dtype through the
+            # zero check. Otherwise jnp.sum narrows it first and Mosaic
+            # cannot compare a scalar bf16. The caller casts the result.
+            return self.float_sum_with_identity(
+                f"jnp.sum({input_name}, axis={dim}, dtype={self.dtype_str(dtype)})"
+            )
         if reduction_type in {"sum", "max", "min", "prod"}:
-            value = f"jnp.{reduction_type}({input_name}, axis={dim})"
-            # The reduction of a constant fill can fold to a product,
-            # dropping eager's +0.0 start value for a fill of -0.0.
-            if (
-                reduction_type == "sum"
-                and dtype is not None
-                and dtype.is_floating_point
-            ):
-                return self.float_sum_with_identity(value)
-            return value
+            return f"jnp.{reduction_type}({input_name}, axis={dim})"
         raise exc.BackendUnsupported(self.name, f"reduction {reduction_type!r}")
 
     def is_indexed_reduction(self, reduction_type: str) -> bool:

@@ -11,10 +11,13 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
+import sympy
 import torch
+from torch.utils._sympy.functions import CeilToInt
 from torch.utils._sympy.functions import TruncToInt
 
 import helion
+from helion import exc
 from helion._compiler.backend_registry import get_backend
 from helion._compiler.device_function import DeviceFunction
 from helion._compiler.inductor_lowering import APIFuncLowering
@@ -501,24 +504,30 @@ def test_two_orders_of_one_sum_keep_their_numbers():
 
 @helion.kernel(autotune_effort="none")
 def an_integer_that_a_nested_loop_reads(x):
-    out = torch.empty([2, *x.shape], dtype=x.dtype, device=x.device)
+    out = torch.empty([4, *x.shape], dtype=x.dtype, device=x.device)
     for row in hl.tile(x.size(0)):
         h = hl.register_tunable("value", EnumFragment((-0.3, 0.1)))
         whole = math.ceil(h + 0.1 + 2.2)
         outer = whole + 0.5
+        shifted = math.floor(-h - 0.1 - 2.2) + 1
+        product = shifted * -1.25
         for column in hl.tile(x.size(1)):
             out[0, row, column] = x[row, column] * (whole + 0.5)
             out[1, row, column] = x[row, column] * outer
+            out[2, row, column] = x[row, column] * (shifted * -1.25)
+            out[3, row, column] = x[row, column] * product
     return out
 
 
 @onlyBackends(["triton", "cute"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_a_sum_of_an_integer_from_outside_has_the_outer_number():
-    # The nested loop has the integer as an expression, which rounds up to 3.
+    # Combining the constants first would give 3 and -3. Check a capture
+    # of the rounded integer itself and one with further integer arithmetic.
     assert math.ceil(-0.3 + 0.1 + 2.2) == 2
+    assert math.floor(0.3 - 0.1 - 2.2) == -2
     actual = _double_factors(an_integer_that_a_nested_loop_reads, value=-0.3)
-    assert actual == [(2.5).hex()] * 2
+    assert actual == [(2.5).hex()] * 2 + [(1.25).hex()] * 2
 
 
 @helion.kernel(autotune_effort="none")
@@ -612,8 +621,19 @@ def test_a_nested_loop_adds_what_the_loop_around_it_has_rounded():
             a_sum_of_an_integer_that_changes_with_the_loop,
             (torch.empty(5, 7).double(),),
         )
+        # Older torch keeps the rounding of an integer symbol. CuTe
+        # refuses the runtime rounding there. Folding the initial value
+        # would incorrectly bypass that refusal on a loop carry.
+        if matchesBackends(["cute"]) and isinstance(
+            CeilToInt(sympy.Symbol("n", integer=True)), CeilToInt
+        ):
+            with pytest.raises(
+                exc.BackendUnsupported, match=r"'cute'.*scalar expression CeilToInt\("
+            ):
+                bound.to_code(bound.config_spec.default_config())
+            return
         code = bound.to_code(bound.config_spec.default_config())
-    assert "ceil(" in code and "1.5" not in code, code
+    assert ".ceil(" in code and "1.5" not in code, code
 
 
 @helion.kernel(autotune_effort="none")

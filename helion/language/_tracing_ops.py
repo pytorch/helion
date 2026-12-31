@@ -67,6 +67,9 @@ def _get_symnode(debug_name: str) -> int:
 # The value a ``_get_symnode`` capture prints when its traced value stays for
 # a shape (``resolve_reduction_sizes``): the one computed from the extents.
 EXTENT_VALUE = "helion_extent_value"
+# An integer captured from a parent graph, expressed in the original
+# tunables after checking its FX operands before dead code elimination.
+TUNABLE_INTEGER = "helion_tunable_integer"
 
 
 def symnode_value(node: torch.fx.Node) -> object:
@@ -93,6 +96,22 @@ def _(state: CodegenState) -> ast.AST:
     # It has config provenance, but no replayable host origin. Preserve its
     # selected value and Python type instead of inventing a runtime argument.
     if origin_info is None:
+        if (
+            state.fx_node is not None
+            and TUNABLE_INTEGER in state.fx_node.meta
+            and val is state.fake_value
+        ):
+            from .._compiler.inductor_lowering import config_scalar_value
+
+            number = config_scalar_value(
+                state.fx_node, state.config, state.device_function.graph_infos()
+            )
+            if isinstance(number, int):
+                # Rebuilding the rounding for a float consumer could read
+                # the tunable in fp32 or name a dead copy in the parent.
+                literal = create(ast.Constant, value=number)
+                state.device_function.replayed_roundings.add(literal)
+                return literal
         resolved = host.resolve_tunable_expr(sym_expr, state.config)
         if isinstance(resolved, (int, float, bool)):
             return expr_from_string(
