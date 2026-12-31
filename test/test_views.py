@@ -21,6 +21,7 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import output_only
 from helion._testing import skipIfCute
+from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfPallas
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
@@ -1308,6 +1309,64 @@ class TestViews(RefEagerTestBase, TestCase):
         code, result = code_and_output(test_stack_non_power_of_2_kernel, (a, b, c))
         expected = torch.stack([a, b, c], dim=1)
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
+
+    @skipIfTileIR("a view keeps the order of the lanes there (KNOWN_GAPS.md)")
+    @skipIfCute("CuTe refuses a reshape of six stacked rows")
+    @xfailIfPallas("torch.stack not supported on pallas")
+    def test_a_view_keeps_the_order_of_padded_elements(self):
+        # Six rows are held in eight lanes, and ``[2, 3]`` in 2 x 4, so the fourth row
+        # belongs in lane 4.
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([5, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0), block_size=4):
+                a, b, c = x[tile, 0], x[tile, 1], x[tile, 2]
+                d, e, f = x[tile, 3], x[tile, 4], x[tile, 5]
+                rows = torch.stack([a, b, c, d, e, f])
+                split = rows.reshape(2, 3, tile)
+                merged = split.transpose(0, 1).reshape(6, tile)
+                out[0, tile] = split.sum(0).amax(0)
+                out[1, tile] = split.amax(1).sum(0)
+                out[2, tile] = merged.sum(0) + merged.reshape(2, 3, tile).amax(1).sum(0)
+                out[3, tile] = x[tile, hl.arange(6)].reshape(tile, 2, 3).sum(1).amax(1)
+                large = (rows > 5).reshape(2, 3, tile)
+                out[4, tile] = large.any(0).sum(0).to(x.dtype)
+            return out
+
+        x = (torch.arange(8 * 6, dtype=torch.float32, device=DEVICE) * 7 % 23).view(
+            8, 6
+        )
+        _, result = code_and_output(fn, (x,))
+        split = x.view(8, 2, 3)
+        merged = split.transpose(1, 2).reshape(8, 2, 3)
+        summed = split.sum(1).amax(1)
+        both = x[:, :6].sum(1) + merged.amax(2).sum(1)
+        large = (split > 5).any(1).sum(1).float()
+        expected = [summed, split.amax(2).sum(1), both, summed, large]
+        torch.testing.assert_close(result, torch.stack(expected), rtol=0, atol=0)
+
+    @onlyBackends(["triton"])
+    @skipIfNotCUDA()
+    @skipIfTileIR("implicit tile-dependency lowering is unavailable on TileIR")
+    @skipIfRefEager("reads the generated source")
+    def test_a_view_in_a_root_loop_that_waits_keeps_its_lanes(self):
+        # KNOWN_GAPS.md, view-in-root-loops-that-wait-for-each-other
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            twice, out = torch.empty_like(x), x.new_empty([x.size(0)])
+            for tile in hl.tile(x.size(0), block_size=4):
+                twice[tile, :] = x[tile, :] * 2
+            for tile in hl.tile(x.size(0), block_size=4):
+                rows = twice[tile, hl.arange(6)].reshape(tile, 2, 3)
+                out[tile] = rows.amax(2).sum(1)
+            return out
+
+        x = torch.zeros(4, 8, device=DEVICE)
+        x[:, [0, 3]] = 1
+        code, result = code_and_output(fn, (x,))
+        assert "tl.split(" not in code
+        # Wrong: the largest of either half are 2 and 2.
+        torch.testing.assert_close(result, torch.full_like(result, 2))
 
     @skipIfRefEager("ref eager does not support lifted variable")
     def test_view_blocksize_constexpr(self):

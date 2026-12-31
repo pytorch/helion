@@ -1742,6 +1742,8 @@ class CompileEnvironment:
 
         # TODO(hinriksnaer): tracing flag, not env config. move to CompilerState?
         self.has_barrier: bool = False
+        # Whether views put the elements of literal dims in order (``order_of_views``).
+        self.views_in_order: bool = False
         # Device code keeps ``torch.max`` or ``torch.min`` over a dim of more
         # than one element once its dead code is removed
         # (``_note_extrema_with_index`` in ``device_ir.py``), which no backend

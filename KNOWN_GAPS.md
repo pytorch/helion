@@ -2898,6 +2898,104 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_or_of_numbers_is_not_handed_on_as_a_bool` the refusals that
   Pallas's `or` of two bools relies on.
 
+## view-of-a-slice-in-the-order-of-its-lanes
+
+- Area: Triton, a kernel with a view that splits or merges dims where a full
+  slice stands behind the first of them, a tile is neither the first dim of
+  both shapes nor the last dim of both, one of them has a part of it that is
+  no half, quarter and so on (`tile.block_size // 3`), or that have more
+  than 128 lanes together. All views of such a kernel, and of every kernel
+  on TileIR.
+- What is wrong: Triton holds a dim in a power of two of lanes, and the
+  view keeps the order of the lanes, not that of the elements:
+
+  ```python
+  for tile in hl.tile(x.size(0), block_size=4):
+      a = x[tile, :]  # 12 columns
+      rows = torch.stack([a, y[tile, :]], 2).reshape(tile, 2, a.size(1))
+      out[tile] = rows.amax(2).sum(1)
+  ```
+
+  With zeros but for a 1 in column 6 of `x`, `out` is 0 at the default
+  config, eager's is 1. Sixteen columns fill their lanes, but in chunks a
+  row holds elements of the other: with 0 to 15 in `x` and 16 to 31 in `y`,
+  `reduction_loops=[8]` gives 58, eager 54. 75 pairs of a 1 and a 0,
+  viewed as `[tile, 2, 75]`, 2 x 128 lanes, have the sums 64 and 11,
+  eager's are 38 and 37 (H100, main 433d97cfd). With six columns of which
+  only the last holds a 1, `[tile, 6]` viewed as `[3, 2 * tile.block_size]`,
+  `amax(0)`, then as `[2, tile]`, `sum(0)`, gives 0, 1, 0, 0 for the rows
+  of a tile, eager 0, 2, 0, 2 (Triton's CPU interpreter, same commit).
+- Since: present on `main` when listed.
+- Why deferred: literal dims are split into single lanes and joined in the
+  other order. By hand on an H100, 128 lanes of 1,024 rows took 1.8 s to
+  compile that way and 2.5 s in the old order, and of 8,192 rows 59 s and
+  56 s. The lanes of a slice are too many for that, or not known before
+  the launch. Its elements would have to be gathered through shared
+  memory, which a long row does not fit into, and its loop would have to
+  load what the view holds, not the slice. A tile between the dims, or one
+  that changes ends, would have to be split, too. One view in the other
+  order alone would be worse: `rows` viewed back as `[tile, a.size(1), 2]`
+  is right on `main`, as neither view moves an element. TileIR keeps its
+  code because nothing has run the splits there yet.
+- Pinned by: `test_all_views_of_a_kernel_or_none_put_the_elements_in_order`
+  in `test/test_triton_view_order.py`.
+
+## view-in-root-loops-that-wait-for-each-other
+
+- Area: Triton, a kernel with a view that splits or merges literal dims
+  where a root loop reads what another one wrote, or with `hl.barrier()`, a
+  remote barrier or a remote copy that waits for what it receives.
+- What is wrong: Triton holds six elements in eight lanes and `[2, 3]` in
+  2 x 4, and all views of such a kernel keep the order of the lanes:
+
+  ```python
+  for tile in hl.tile(x.size(0), block_size=4):
+      twice[tile, :] = x[tile, :] * 2
+  for tile in hl.tile(x.size(0), block_size=4):
+      rows = twice[tile, hl.arange(6)].reshape(tile, 2, 3)
+      out[tile] = rows.amax(2).sum(1)
+  ```
+
+  With ones in columns 0 and 3 of `x` and zeros elsewhere, `out` is 2,
+  eager's is 4, also with `hl.barrier()` between the loops (H100, default
+  config, main 433d97cfd). The view is right in root loops that do not wait.
+- Since: present on `main` when listed.
+- Why deferred: such a launch needs all of its programs on the GPU at once,
+  and the splits that put the elements in order take registers. With them, 1
+  of 410 configs of random kernels that are right on `main` was refused, as
+  2,432 programs did not fit (GB300, `cross_loop_pipeline`; its partial sums
+  are cast to int32). Whether they fit is known only after the kernel is
+  compiled. Against that, 404 configs that are wrong or fail on `main` were
+  right.
+- Pinned by: `test_a_view_in_a_root_loop_that_waits_keeps_its_lanes` in
+  `test/test_views.py` and `test_root_loops_that_wait_keep_the_order_of_the_lanes`
+  in `test/test_triton_view_order.py`.
+
+## sums-of-a-split-row-times-an-infinite-factor
+
+- Area: Triton, rows that a view splits or merges and that are only added
+  up, with a factor or a divisor from a tensor or an argument between the
+  sums: `(rows.sum(2) * w[tile][:, None]).sum(1)`.
+- What is wrong: the view keeps the order of the lanes there on purpose, so
+  the partial sums are of other rows than in eager. All together they are
+  the same, but not where a product between the sums is infinite. With six
+  rows as `[tile, 2, 3]`, times inf or over 0:
+
+  | Rows | Partial sums | Result | Eager |
+  |---|---|---|---|
+  | 1, 0, 0, 1, 0, 0 | 2 and 0 | NaN | 1 and 1: inf |
+  | 3, 0, 0, -1, 1, 0 | 2 and 1 | inf | 3 and 0: NaN |
+
+  Finite values can overflow in the same way: rows `a, a, 0, 2a, -4a, 0`
+  times `a = 2**63` give NaN, eager's is 0 (Triton's CPU interpreter, main
+  433d97cfd).
+- Since: present on `main` when listed.
+- Why deferred: what the tensor holds is not known, and kernels whose
+  products between the sums are finite are right as they are. With the
+  splits that put the elements in order, those with a factor per row ran at
+  0.65x to 1.63x (H100).
+- Pinned by: none.
+
 ## symbolic-bool-number-taken-at-a-hint
 
 - Area: scalar tracing, every backend. A Python conversion of a symbolic
