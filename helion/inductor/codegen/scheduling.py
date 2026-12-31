@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from copy import copy
 import dataclasses
 import functools
 import itertools
@@ -533,6 +534,24 @@ def define_partials_graph(splits: int, r: int) -> str:
     return graph.name
 
 
+def with_merged_loops(nodes: Sequence[BaseSchedulerNode]) -> BaseSchedulerNode:
+    """The kernel of `nodes` as it is generated: after the fusion, Scheduler.merge_loops()
+    merges the loops of each of them."""
+    merged = []
+    for node in nodes:
+        if (
+            config.loop_ordering_after_fusion
+            and isinstance(node, SchedulerNode)
+            and not node.is_template()
+        ):
+            node = copy(node)
+            node.merge_loops()
+        merged.append(node)
+    if len(merged) == 1:
+        return merged[0]
+    return FusedSchedulerNode(merged[0].scheduler, merged)
+
+
 class HelionScheduling(SIMDScheduling):
     """Inductor's CUDA scheduling for cuda_backend "helion", as HalideScheduling
     is for "halide", and the MPS device's under helion.backend "metal"
@@ -830,7 +849,47 @@ class HelionScheduling(SIMDScheduling):
         ):
             return False
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):
-            return super().can_fuse(node1, node2)
+            return super().can_fuse(node1, node2) and self._fits_dots(node1, node2)
+
+    def _fits_dots(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+        """Whether a pointwise node over the outputs of a dot has loops that split into
+        the tiles of their kernel. Inductor compares p = x @ b and
+        p.view(129, 256) * c.t() by the number of their outputs alone. For b of
+        [2, 76, 128] the kernel has
+
+            for tile_z, tile_y, tile_x in hl.tile([2, 129, 128]):
+
+        and no index of the 129 rows of the view: "CantSplit: 129 not divisible by 2".
+        p.view(129, 256) * d fits for d of [129, 256]. Its loops over consecutive
+        elements of p and of d become one when Scheduler.merge_loops() runs, after the
+        fusion."""
+        nodes = [*node1.get_nodes(), *node2.get_nodes()]
+        dot = next(
+            (
+                node
+                for node in nodes
+                # A @helion.kernel in the compiled function has a TemplateBuffer.
+                if isinstance(node.node, ComputedBuffer) and node.is_native_matmul()
+            ),
+            None,
+        )
+        if dot is None:
+            return True
+        numel, k = cast("tuple[sympy.Expr, sympy.Expr]", dot.group[1])
+        readers, others = [], []
+        for node in nodes:
+            reads = isinstance(node, SchedulerNode) and node.group[1] == (numel, 1)
+            (readers if reads else others).append(node)
+        if not readers:
+            return True
+        # Without the readers: one that does not fit makes get_tiling_and_scores() keep
+        # a merged M * N loop, in which the dot has no tile_y.
+        tiles = self.select_tiling(with_merged_loops(others).get_nodes(), numel, k)
+        return all(
+            HelionKernel.is_compatible(tiles.values(), node.get_ranges(), k)
+            for node in with_merged_loops(readers).get_nodes()
+            if isinstance(node, SchedulerNode)
+        )
 
     def _pair_takes(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
         """Whether a mixed pair can take `node2` beside `node1`, one of its two sides.

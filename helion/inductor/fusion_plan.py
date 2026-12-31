@@ -63,6 +63,7 @@ from .choices import save_unfused_reindexes
 from .codegen.scheduling import GroupForeach
 from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import foreach_groups
+from .codegen.scheduling import with_merged_loops
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .mix_order import in_order
 from .mix_order import join_sums_over_x
@@ -359,24 +360,6 @@ def _mixed_launches(
         yield _moved(readers)
 
 
-def _with_merged_loops(nodes: Sequence[BaseSchedulerNode]) -> BaseSchedulerNode:
-    """The kernel of `nodes` as it is generated: after the fusion, Scheduler.merge_loops()
-    merges the loops of each of them."""
-    merged = []
-    for node in nodes:
-        if (
-            inductor_config.loop_ordering_after_fusion
-            and isinstance(node, SchedulerNode)
-            and not node.is_template()
-        ):
-            node = copy(node)
-            node.merge_loops()
-        merged.append(node)
-    if len(merged) == 1:
-        return merged[0]
-    return FusedSchedulerNode(merged[0].scheduler, merged)
-
-
 def _means(
     group: BaseSchedulerNode, nodes: Sequence[BaseSchedulerNode]
 ) -> dict[str, _Mean]:
@@ -398,7 +381,7 @@ def _means(
     scheduling = group.scheduler.get_backend(group.get_device())
     if not isinstance(scheduling, HelionScheduling):
         return {}
-    kernel = _with_merged_loops(nodes)
+    kernel = with_merged_loops(nodes)
     analysis = (
         kernel.get_coalesce_analysis()
         if inductor_config.triton.coalesce_tiling_analysis

@@ -2941,6 +2941,54 @@ class TestIndependentMatmul(TestCase):
         else:
             self.assertNotIn("torch.amax(", "".join(sources))
 
+    def test_a_view_that_the_tiles_of_a_product_do_not_fit(self):
+        # The kernel of x @ b, for b of [2, 76, 128], has the tiles [2, 129, 128]. They
+        # have no index of 129 rows of 256.
+        def view(x, b, c, d):
+            return (x @ b).view(129, 256) * c.t()
+
+        # Beside a reader that fits, which the kernel of both products keeps.
+        def shared(x, b, c, d):
+            y = x * 0.5
+            p, q = y @ b, y @ (b + 1)
+            return p + q, p.view(129, 256) * c.t()
+
+        # The loops of this product merge into one over all outputs, and only a reader
+        # that splits into [2, 129, 128] keeps that off its kernel.
+        def equal_rows(x, b, c, d):
+            p = x[:1, :1].expand(2, 129, -1) @ b[:1, :, :1].expand(2, -1, 128)
+            return p.view(129, 256) * c.t()
+
+        # By rows, p.view(129, 256) and d have consecutive elements in one order. One
+        # loop over all of them splits into any tiles.
+        def in_order(x, b, c, d):
+            return (x @ b).view(129, 256) * d
+
+        # Both matrices of x multiply one w, so that the merged loops of the product are
+        # [258, 128]. The view has a tile of 2 rows for each of the 129.
+        def one_matrix(x, b, c, d):
+            return torch.bmm(x, b[:1].expand(2, -1, -1)).view(129, 256) * c.t()
+
+        args = list(
+            starmap(cuda_tensor, ((2, 129, 76), (2, 76, 128), (256, 129), (129, 256)))
+        )
+        # Before the check neither backend compiled the first three. They write kernels
+        # of their own from the same tiles, so each has all the programs.
+        for backend in ("cute", "triton"):
+            for fn, grid, tiles in (
+                (view, "[2, 129, 128]", "[129, 256]"),
+                (shared, "[2, 129, 128]", "[129, 256]"),
+                (equal_rows, "[2, 129, 128]", "[129, 256]"),
+                (in_order, "[2, 129, 128]", None),
+                (one_matrix, "[258, 128]", None),
+            ):
+                with self.subTest(backend=backend, fn=fn.__name__):
+                    dot, *rest = helion_sources(fn, *args, backend=backend)
+                    self.assertIn(f"hl.tile({grid})", dot)
+                    self.assertEqual(len(rest), tiles is not None)
+                    for source in rest:
+                        self.assertIn(f"hl.tile({tiles})", source)
+
     def test_distinct_weight_views(self):
         def fn(x, w):
             return x @ w[:4096].t(), x @ w[4096:].t()

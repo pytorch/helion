@@ -4473,6 +4473,33 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             )
 
     @needs_native_matmul
+    def test_a_view_that_the_tiles_of_a_product_do_not_fit(self):
+        def view(x, b, c):
+            return (x @ b).view(129, 256) * c.t()
+
+        def shared(x, b, c):
+            y = x * 0.5
+            p, q = y @ b, y @ (b + 1)
+            return p + q, p.view(129, 256) * c.t()
+
+        def equal_rows(x, b, c):
+            p = x[:1, :1].expand(2, 129, -1) @ b[:1, :, :1].expand(2, -1, 128)
+            return p.view(129, 256) * c.t()
+
+        def one_matrix(x, b, c):
+            return torch.bmm(x, b[:1].expand(2, -1, -1)).view(129, 256) * c.t()
+
+        # Even integers, so that the products of x * 0.5 are exact.
+        x, b, c = (
+            2 * torch.randint(-4, 5, size, device=DEVICE).float()
+            for size in ((2, 129, 76), (2, 76, 128), (256, 129))
+        )
+        for backend in ("cute", "triton"):
+            for fn in (view, shared, equal_rows, one_matrix):
+                with self.subTest(backend=backend, fn=fn.__name__):
+                    self.compile(fn, x, b, c, backend=backend, tol=0)
+
+    @needs_native_matmul
     def test_one_row_beside_a_reduction(self):
         def centered(x, v):
             return x @ (v - v.mean(-1, keepdim=True)).mT
