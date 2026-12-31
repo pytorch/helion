@@ -8224,7 +8224,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         override's request for persistence (``_override_persistence``) or
         a layout that holds a wide row in registers (``_wide_persistent_rows``).
         With the latter flag off, CuTe can also count fixed tile threads
-        that leave too few threads for a single otherwise persistent row.
+        that leave too few threads for a single otherwise persistent row.  A
+        refusal of a row inside the lanes of another slice
+        (``Backend.refuses_a_row_inside_lanes``) rolls every row.
         Retry only if a persistent slot becomes a chunk. Cache a successful
         retry and warn; otherwise propagate the original refusal if nothing
         rolled, or the retry's own error if it failed.
@@ -8235,7 +8237,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         except (exc.BackendUnsupported, exc.InvalidConfig) as refusal:
             spec = self.env.config_spec
             rolled = spec.normalized_config(
-                config, _override_persistence=False, _wide_persistent_rows=False
+                config,
+                _override_persistence=False,
+                _wide_persistent_rows=False,
+                _rows_inside_lanes=not self.env.backend.refuses_a_row_inside_lanes(
+                    refusal
+                ),
             )
             # The slots the config keeps persistent and the rolled form rolls.
             slots = [

@@ -3077,6 +3077,7 @@ class ConfigSpec:
         _cute_register_tiles: bool = True,
         _override_persistence: bool = True,
         _wide_persistent_rows: bool = True,
+        _rows_inside_lanes: bool = True,
     ) -> helion.Config:
         """Return a normalized copy without mutating the requested config."""
         values = config.config if isinstance(config, helion.Config) else config
@@ -3089,6 +3090,7 @@ class ConfigSpec:
             _cute_register_tiles=_cute_register_tiles,
             _override_persistence=_override_persistence,
             _wide_persistent_rows=_wide_persistent_rows,
+            _rows_inside_lanes=_rows_inside_lanes,
         )
         return normalized
 
@@ -3376,6 +3378,7 @@ class ConfigSpec:
         _cute_register_tiles: bool = True,
         _override_persistence: bool = True,
         _wide_persistent_rows: bool = True,
+        _rows_inside_lanes: bool = True,
     ) -> None:
         """Normalize the config to match the block_sizes and validate the config.
 
@@ -3405,6 +3408,11 @@ class ConfigSpec:
                 for a single rollable row that would otherwise stay
                 persistent. ``BoundKernel.render_rolled_fallback`` requests
                 this normalization after the backend refuses a render.
+            _rows_inside_lanes: If False, every persistent reduction that is
+                not pinned and has a chunk in the search space normalizes to
+                chunks, as the same function requests where the backend
+                refuses one inside the lanes of another slice
+                (``Backend.refuses_a_row_inside_lanes``).
         """
         if isinstance(config, helion.Config):
             self.normalize(
@@ -3413,6 +3421,7 @@ class ConfigSpec:
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=_override_persistence,
                 _wide_persistent_rows=_wide_persistent_rows,
+                _rows_inside_lanes=_rows_inside_lanes,
             )
             return
         if not _override_persistence or not any(
@@ -3424,6 +3433,7 @@ class ConfigSpec:
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=False,
                 _wide_persistent_rows=_wide_persistent_rows,
+                _rows_inside_lanes=_rows_inside_lanes,
             )
             return
         given = {key: _copy_config_structure(value) for key, value in config.items()}
@@ -3434,6 +3444,7 @@ class ConfigSpec:
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=True,
                 _wide_persistent_rows=_wide_persistent_rows,
+                _rows_inside_lanes=_rows_inside_lanes,
             )
         except InvalidConfig as refusal:
             # Rolled as without the override, the config may hold; if it does
@@ -3446,6 +3457,7 @@ class ConfigSpec:
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=False,
                 _wide_persistent_rows=_wide_persistent_rows,
+                _rows_inside_lanes=_rows_inside_lanes,
             )
             self.warn_override_persistence_refused(refusal)
 
@@ -3515,10 +3527,13 @@ class ConfigSpec:
         _cute_register_tiles: bool,
         _override_persistence: bool,
         _wide_persistent_rows: bool,
+        _rows_inside_lanes: bool,
     ) -> None:
         """``normalize`` of a config's values, keeping the reductions the
-        override marks persistent where ``_override_persistence``, and those
-        the backend holds wide in registers where ``_wide_persistent_rows``."""
+        override marks persistent where ``_override_persistence``, those
+        the backend holds wide in registers where ``_wide_persistent_rows``,
+        and those inside the lanes of another slice where
+        ``_rows_inside_lanes``."""
         surface = self.search_surface
         surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
 
@@ -3632,6 +3647,7 @@ class ConfigSpec:
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=_override_persistence,
                 _wide_persistent_rows=_wide_persistent_rows,
+                _rows_inside_lanes=_rows_inside_lanes,
             )
 
         def strict(config: dict[str, object]) -> dict[str, object] | None:
@@ -3668,6 +3684,7 @@ class ConfigSpec:
         _cute_register_tiles: bool,
         _override_persistence: bool,
         _wide_persistent_rows: bool,
+        _rows_inside_lanes: bool,
     ) -> None:
         """The rest of ``_normalize_values``, with the sequences normalized."""
         surface = self.search_surface
@@ -3754,6 +3771,7 @@ class ConfigSpec:
             register_tiles=_cute_register_tiles,
             override_persistence=_override_persistence,
             wide_persistent_rows=_wide_persistent_rows,
+            rows_inside_lanes=_rows_inside_lanes,
         )
 
         # Disable range_* configs for static ranges
@@ -4948,15 +4966,16 @@ class ConfigSpec:
     ) -> None:
         """Warn once per binding that the refused persistent rows in ``slots``
         rendered in chunks instead. The retry may have dropped a wide
-        register layout or counted fixed tile threads beside the row.
+        register layout, counted fixed tile threads beside the row, or taken
+        the row out of the lanes of another one.
         """
         if self._wide_row_refusal_warned:
             return
         self._wide_row_refusal_warned = True
         lines = str(refusal).strip().splitlines()
         log.warning(
-            "The %s backend refused a config that keeps %s persistent past "
-            "its reduction threads (%s); such a config rolls them into chunks",
+            "The %s backend refused a config that keeps %s persistent (%s); "
+            "such a config rolls them into chunks",
             self.backend_name,
             ", ".join(f"reduction_loops[{i}]" for i in slots),
             lines[0] if lines else type(refusal).__name__,

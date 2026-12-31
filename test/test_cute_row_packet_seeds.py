@@ -2679,9 +2679,7 @@ def _loop_on_a_row_beside_the_reduced_one() -> BoundKernel:
 
 def _two_reduced_blocks(bound: BoundKernel) -> BoundKernel:
     # The loop's row, block 1, is reduced, and so is block 2: the row's
-    # first half, or the 64-wide rows of ``y``.  The lowering refuses the
-    # seeds' layout beside a second reduced block, at 8 rows of sub-warp
-    # threads and at 2 and 4 warp rows alike.
+    # first half, or the 64-wide rows of ``y``.
     assert _reduced_blocks(bound) == {1, 2}
     assert _loop_blocks(bound) == [1]
     return bound
@@ -2908,10 +2906,10 @@ def _outer_tile_axis_above_its_floor() -> BoundKernel:
     return bound
 
 
-# 33 cases, one per way a kernel fails the plan or, with an outer tile axis
-# above its floor, every family of it: the argmax row, the pinned loop, the
-# half row reduced beside the row and the stepped row twice, as the sub-warp
-# rows and the floored warp rows read the plan for different row lengths.
+# 30 cases, one per way a kernel fails the plan or, with an outer tile axis
+# above its floor, every family of it: the argmax row, the pinned loop and the
+# stepped row twice, as the sub-warp rows and the floored warp rows read the
+# plan for different row lengths.
 @pytest.mark.parametrize(
     "declined",
     [
@@ -2923,9 +2921,6 @@ def _outer_tile_axis_above_its_floor() -> BoundKernel:
         _no_tile_axis,
         _loop_that_nothing_reduces,
         _loop_on_a_row_beside_the_reduced_one,
-        _half_row_reduced_beside_the_row,
-        _half_row_reduced_above_the_occupancy_floor,
-        _rows_of_a_second_tensor_reduced,
         _no_reduction_loop,
         _argmax_row,
         _argmax_row_above_the_occupancy_floor,
@@ -2958,6 +2953,27 @@ def test_kernels_without_a_packet_row_get_no_seed(
     for heuristic in ROW_HEURISTICS:
         assert _seeds(heuristic, bound) == []
         assert heuristic.name not in bound.config_spec.autotuner_heuristics
+
+
+@pytest.mark.parametrize(
+    "shared",
+    [
+        _half_row_reduced_beside_the_row,
+        _half_row_reduced_above_the_occupancy_floor,
+        _rows_of_a_second_tensor_reduced,
+    ],
+    ids=lambda case: case.__name__.strip("_").replace("_", " "),
+)
+def test_a_second_row_on_the_same_threads_leaves_the_seeds(
+    shared: Callable[[], BoundKernel],
+) -> None:
+    """Block 2 indexes the thread axis of block 1."""
+    bound = shared()
+    seeds = [seed for heuristic in ROW_HEURISTICS for seed in _seeds(heuristic, bound)]
+    for seed in seeds[:1] + seeds[-1:]:
+        code = bound.to_code(seed)
+        assert "thread_idx()[1]" in code and "thread_idx()[2]" not in code
+    assert len(seeds) >= 2
 
 
 @functools.cache

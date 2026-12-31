@@ -3,8 +3,9 @@
 their reduction loop, and kernels with a block size that is no tile axis of
 the rows.
 
-Plain functions, which ``test/test_cute_row_seed_gates.py`` and
-``test/test_cute_row_packet_seeds.py`` bind with the settings they need.
+Plain functions, which ``test/test_cute_row_seed_gates.py``,
+``test/test_cute_row_packet_seeds.py`` and
+``test/test_cute_rows_on_shared_threads.py`` bind with the settings they need.
 """
 
 from __future__ import annotations
@@ -90,6 +91,33 @@ def rows_over_two_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         other = y[tile, :].to(torch.float32).sum(-1, keepdim=True)
         out[tile, :] = (row / (total + other)).to(out.dtype)
     return out
+
+
+def row_norm_beside_an_argmax(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row normalization of ``x`` and where the row of ``y``, of another width, has its
+    largest element: an argmax combines within a warp, on threads of its own."""
+    out = torch.empty_like(x)
+    largest = torch.empty(y.size(0), dtype=torch.int64, device=y.device)
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :].to(torch.float32)
+        out[tile, :] = (row / row.sum(-1, keepdim=True)).to(out.dtype)
+        largest[tile] = torch.argmax(y[tile, :].to(torch.float32), dim=-1)
+    return out, largest
+
+
+def row_sum_then_half_row_sum_in_a_second_loop(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sums of the rows and of their first halves, in a root loop each."""
+    total = torch.empty(x.size(0), dtype=torch.float32, device=x.device)
+    first = torch.empty_like(total)
+    for tile in hl.tile(x.size(0)):
+        total[tile] = x[tile, :].to(torch.float32).sum(-1)
+    for tile in hl.tile(x.size(0)):
+        first[tile] = x[tile, : x.size(1) // 2].to(torch.float32).sum(-1)
+    return total, first
 
 
 def row_norm_then_tiled_columns(

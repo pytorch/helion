@@ -1,7 +1,7 @@
 """The gate of the CuTe row heuristics (``_row_tile_groups``): they seed
 layouts of the row of the kernel's reduction loop, so they decline a kernel
-that reduces a second block, whose row layouts the lowering refuses, and a
-kernel with a block size that is no tile axis of the rows."""
+that reduces a second block on threads of its own, and a kernel with a block
+size that is no tile axis of the rows."""
 
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ from helion._compiler.cute.autotune.heuristics.cute import CuteSegmentRootRowHeu
 from helion._compiler.cute.autotune.heuristics.cute import _is_sole_row_reduction
 from helion._compiler.cute.autotune.heuristics.cute import _row_tile_axes
 from helion._compiler.cute.autotune.heuristics.cute import _row_tile_groups
+from helion._compiler.cute.autotune.heuristics.cute import _rows_beside
+from helion._compiler.cute.autotune.heuristics.cute import with_packets_beside
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_row_seed_kernels import first_elements_then_row_norm
@@ -45,6 +47,7 @@ from helion._testing.cute_row_seed_kernels import row_and_half_norms_over_two_ti
 from helion._testing.cute_row_seed_kernels import (
     row_norm_beside_a_loop_sharing_a_block_size,
 )
+from helion._testing.cute_row_seed_kernels import row_norm_beside_an_argmax
 from helion._testing.cute_row_seed_kernels import row_norm_beside_doubled_rows
 from helion._testing.cute_row_seed_kernels import (
     row_norm_over_two_tiles_then_doubled_rows,
@@ -54,6 +57,9 @@ from helion._testing.cute_row_seed_kernels import row_norm_then_grid_row_norm
 from helion._testing.cute_row_seed_kernels import row_norm_then_tiled_columns
 from helion._testing.cute_row_seed_kernels import row_norm_then_tiled_doubled_rows
 from helion._testing.cute_row_seed_kernels import row_norm_with_running_mean
+from helion._testing.cute_row_seed_kernels import (
+    row_sum_then_half_row_sum_in_a_second_loop,
+)
 from helion._testing.cute_row_seed_kernels import rows_over_two_sums
 from helion._testing.cute_row_seed_kernels import softmax_rows
 from helion._testing.cute_row_seed_kernels import softmax_rows_inner_block_size_first
@@ -356,142 +362,130 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
     assert "block=(32, 2, 1)" in code
 
 
-# Without the gate each row heuristic emits ``emitted`` seeds for the kernel,
-# ``refused`` of which the search cannot compile.  The counts are the gate's
-# reason, pinned as an alarm: when the lowering learns one of these layouts
-# beside a second reduced block, its count drops here and the gate, which
-# would then withhold a seed that compiles, is due for another look.
-# ``knob`` says whether the loads-first rows, which need one tile axis and a
-# row store, keep their knob.  A row shorter than the loads-first chunk gets
-# a second seed there, its one-trip chunk (``get_seed_configs``).
+# A second row that the kernel reduces runs on the threads of the first
+# (``_rows_beside``), so the layouts of the one row fit.  ``fired`` are the
+# heuristics that take the kernel.
 @pytest.mark.parametrize(
-    ("kernel", "shapes", "row", "reduced", "knob", "ungated"),
+    ("kernel", "shapes", "groups", "fired"),
     [
         pytest.param(
             row_and_half_norms,
             [(2048, 256)],
-            1,
-            {1, 2},
-            True,
-            {
-                "cute_reduction_tile": (4, 1),
-                "cute_rolled_row_ladder": (1, 0),
-                "cute_rolled_row_loads_first": (2, 1),
-            },
+            [[0]],
+            [
+                "cute_reduction_tile",
+                "cute_rolled_row_ladder",
+                "cute_rolled_row_loads_first",
+            ],
             id="half row beside the row",
         ),
         pytest.param(
             half_then_row_norms,
-            [(2048, 256)],
-            1,
-            {1, 2},
-            True,
-            {
-                "cute_reduction_tile": (1, 0),
-                "cute_rolled_row_ladder": (1, 0),
-                "cute_rolled_row_loads_first": (2, 1),
-            },
+            [(4096, 4096)],
+            [[0]],
+            [
+                "cute_reduction_tile",
+                "cute_rolled_row_ladder",
+                "cute_rolled_row_loads_first",
+            ],
             id="half row reduced first",
         ),
         pytest.param(
             rows_over_two_sums,
             [(2048, 256), (2048, 64)],
-            1,
-            {1, 2},
-            True,
-            {
-                "cute_reduction_tile": (4, 3),
-                "cute_rolled_row_ladder": (1, 1),
-                "cute_rolled_row_loads_first": (2, 2),
-            },
+            [[0]],
+            [
+                "cute_reduction_tile",
+                "cute_rolled_row_ladder",
+                "cute_rolled_row_loads_first",
+            ],
             id="rows of a second tensor",
         ),
         pytest.param(
             row_and_half_norms_over_two_tiles,
             [(64, 8, 256)],
-            2,
-            {2, 3},
-            False,
-            {"cute_reduction_tile": (4, 1)},
+            [[0, 1]],
+            ["cute_reduction_tile"],
             id="half row beside the row, two tile axes",
         ),
         pytest.param(
-            # The narrow chunk and the wide chunk, which leave every thread
-            # count to the backend, render at this width.
             row_and_half_norms,
             [(4, 65536)],
-            1,
-            {1, 2},
-            True,
-            {
-                "cute_reduction_tile": (3, 0),
-                "cute_reduction_wide_chunk": (1, 0),
-                "cute_rolled_row_ladder": (1, 0),
-                "cute_rolled_cluster_ladder": (1, 0),
-                # Six register seeds, three gmem seeds, and each one's
-                # independent-reduction twin.
-                "cute_masked_rolled_cluster": (18, 0),
-                "cute_rolled_row_loads_first": (1, 0),
-            },
+            [[0]],
+            [heuristic.name for heuristic in ROW_HEURISTICS],
             id="half row beside a wide row",
         ),
     ],
 )
-def test_second_reduced_block_gets_no_row_layout(
-    monkeypatch: pytest.MonkeyPatch,
+def test_rows_on_shared_threads_get_the_row_layouts(
     kernel: Callable[..., object],
     shapes: list[tuple[int, ...]],
-    row: int,
-    reduced: set[int],
-    knob: bool,
-    ungated: dict[str, tuple[int, int]],
+    groups: list[list[int]],
+    fired: list[str],
 ) -> None:
     bound = _bound(kernel, *shapes)
     spec = bound.config_spec
     env, device_ir = bound.env, bound.host_function.device_ir
     fact = spec.reduction_kernel_fact
     assert fact is not None
-    # One reduction loop, on ``row``; the other reduced block has none.
-    assert [loop.block_id for loop in spec.reduction_loops] == [row]
-    assert {descriptor.block_id for descriptor in fact.reductions} == reduced
-    assert _row_tile_groups(env, device_ir) is None
-    assert not _is_sole_row_reduction(env, device_ir)
+    # One reduction loop; the other reduced block has none.
+    (row,) = (loop.block_id for loop in spec.reduction_loops)
+    (beside,) = {descriptor.block_id for descriptor in fact.reductions} - {row}
+    assert _rows_beside(env, device_ir, row) == [beside]
+    assert _row_tile_groups(env, device_ir) == groups
+    assert _fired(bound) == fired
+    widths = spec.cute_vector_widths
+    packets = []
+    for seed in spec.compiler_seed_configs:
+        listed = seed.config.get("cute_vector_widths")
+        if listed:
+            packets.append(
+                tuple(widths.config_get(listed, b, 1) for b in (row, beside))
+            )
+    # The row's packets go to the other row too, up to the 8 elements of 16
+    # bytes (16 are a packet of 32).
+    assert any(on_row > 1 for on_row, _ in packets)
+    for on_row, on_beside in packets:
+        assert on_beside >= min(on_row, 2)
+        assert on_beside <= 8
+    # The first seed of each heuristic, and its last.
+    for heuristic in ROW_HEURISTICS:
+        seeds = _seeds(heuristic, bound)
+        for seed in with_packets_beside(env, device_ir, seeds[:1] + seeds[1:][-1:]):
+            assert seed in spec.compiler_seed_configs
+            assert _refusal(bound, seed) is None
+
+
+# A second reduced block that needs threads of its own.
+@pytest.mark.parametrize(
+    ("kernel", "shapes"),
+    [
+        pytest.param(
+            row_norm_beside_an_argmax,
+            [(2048, 256), (2048, 64)],
+            id="argmax of a second row",
+        ),
+        pytest.param(
+            row_sum_then_half_row_sum_in_a_second_loop,
+            [(2048, 256)],
+            id="half row in a root loop of its own",
+        ),
+    ],
+)
+def test_second_block_on_its_own_threads_gets_no_row_layout(
+    kernel: Callable[..., object], shapes: list[tuple[int, ...]]
+) -> None:
+    bound = _bound(kernel, *shapes)
+    spec = bound.config_spec
+    env, device_ir = bound.env, bound.host_function.device_ir
+    fact = spec.reduction_kernel_fact
+    assert fact is not None
+    assert len({descriptor.block_id for descriptor in fact.reductions}) == 2
+    for loop in spec.reduction_loops:
+        assert _rows_beside(env, device_ir, loop.block_id) is None
+        assert _row_tile_groups(env, device_ir, loop.block_id) is None
     for heuristic in LAYOUT_HEURISTICS:
         assert _seeds(heuristic, bound) == []
-    assert CuteReductionTileHeuristic.warp_rows_seed_configs(env, device_ir) == []
-    kept = [UNROLL_KNOB] if knob else []
-    assert _seeds(CuteRolledRowLoadsFirstHeuristic, bound) == kept
-    assert _fired(bound) == [CuteRolledRowLoadsFirstHeuristic.name] * knob
-    emitted = _ungated(monkeypatch, bound)
-    assert {
-        name: (
-            len(seeds),
-            sum(_refusal(bound, seed) is not None for seed in seeds),
-        )
-        for name, seeds in emitted.items()
-    } == ungated
-
-
-def test_kernel_with_a_second_reduced_block_keeps_seeds_that_render(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bound = _bound(row_and_half_norms, (2048, 256))
-    seeds = _ungated(monkeypatch, bound)["cute_reduction_tile"]
-    # Without the gate: the narrow chunk, the one-vector row, which the lowering
-    # does not take, and the warp rows at 2 and 4 rows per CTA.
-    assert [seed.config["block_sizes"] for seed in seeds] == [[1], [1], [2], [4]]
-    assert [_refusal(bound, seed) is None for seed in seeds] == [
-        True,
-        False,
-        True,
-        True,
-    ]
-    # The seeds the kernel keeps render: the loads-first knob, and the seeds
-    # of a heuristic that lays out no row.
-    kept = bound.config_spec.compiler_seed_configs
-    assert kept[0] == UNROLL_KNOB
-    assert len(kept) > 1
-    assert [_refusal(bound, seed) for seed in kept] == [None] * len(kept)
 
 
 def test_masked_cluster_seeds_fill_every_reload_slot() -> None:
@@ -523,7 +517,11 @@ def test_masked_cluster_seeds_fill_every_reload_slot() -> None:
 @pytest.mark.parametrize(
     ("kernel", "shapes"),
     [
-        pytest.param(row_and_half_norms, [(2048, 256)], id="second reduced block"),
+        pytest.param(
+            row_norm_beside_an_argmax,
+            [(2048, 256), (2048, 64)],
+            id="second block on its own threads",
+        ),
         pytest.param(
             grid_row_norm_then_tiled_columns,
             [(2048, 256), (2048, 16)],

@@ -19,6 +19,7 @@ import contextlib
 from copy import deepcopy
 import functools
 from functools import partial
+from itertools import combinations
 from itertools import zip_longest
 import logging
 import math
@@ -957,6 +958,99 @@ def _is_row_reduction_over_tiles(env: CompileEnvironment) -> bool:
     )
 
 
+def _rows_beside(
+    env: CompileEnvironment, device_ir: DeviceIR, row: int
+) -> list[int] | None:
+    """The other blocks that the kernel reduces, when each can run on the threads of
+    ``row`` (a half row ``x[tile, :half]`` beside the whole row, the rows of a second
+    tensor of another width), else ``None``.
+
+    The emitter decides it for each config
+    (``CutePersistentReductionEmitter._reduction_axis_partner``); this is what it asks
+    of the kernel: torch reductions of one root loop, outside of branches, of which no
+    value carries two of the blocks, one over ``row`` among them, and none an argmin or
+    argmax."""
+    spec = env.config_spec
+    fact = spec.reduction_kernel_fact
+    reductions = fact.reductions if fact is not None else ()
+    reduced = {descriptor.block_id for descriptor in reductions}
+    others = sorted(reduced - {row})
+    if not others:
+        return others
+    # Imported here: device_ir imports the backends while it is initialized.
+    from ....device_ir import IfGraphInfo
+
+    if (
+        row not in reduced
+        or len(device_ir.grid_block_ids) != 1
+        or spec.matmul_facts
+        or spec.cute_user_reduce_block_ids
+        or spec.cute_scanned_block_ids
+        or spec.cute_indexed_reduction_block_ids
+        or any(isinstance(graph, IfGraphInfo) for graph in device_ir.graphs)
+    ):
+        return None
+    # The lowering imports the language, which imports the heuristics.
+    from ...reduction_emitter import _cute_blocks_share_a_value
+
+    host_function = device_ir.host_function
+    assert host_function is not None
+    # Its check reads the host function's symbol origins, which codegen has current and
+    # the seed hooks do not.
+    with host_function:
+        if any(
+            _cute_blocks_share_a_value(env, first, second)
+            for first, second in combinations([row, *others], 2)
+        ):
+            return None
+    return others
+
+
+def with_packets_beside(
+    env: CompileEnvironment, device_ir: DeviceIR, seeds: Sequence[Config]
+) -> list[Config]:
+    """``seeds``, those that give the row of the kernel's reduction loop packets with
+    packets as wide for the rows reduced on its threads (``_rows_beside``), up to 16
+    bytes of the type loaded along each.
+
+    The row families spell the packets of the one row they lay out.  The other walked
+    its elements one at a time beside it: an RMSNorm over 4096 bf16 elements and one
+    over their first half took 17.0 us in the best seed, and 11.5 with packets of 8 on
+    both (4096 rows, GB300)."""
+    spec = env.config_spec
+    widths = spec.cute_vector_widths
+    if len(spec.reduction_loops) != 1:
+        return list(seeds)
+    row = spec.reduction_loops[0].block_id
+    beside = {
+        block_id: _cute_tile_seed_vec_width_for_dtype(
+            _cute_tile_inner_block_dtype(env, device_ir, block_id)
+        )
+        for block_id in _rows_beside(env, device_ir, row) or ()
+        if block_id in widths.valid_block_ids()
+    }
+    if not beside or row not in widths.valid_block_ids():
+        return list(seeds)
+
+    def widened(seed: Config) -> Config:
+        listed = seed.config.get("cute_vector_widths")
+        if not isinstance(listed, list) or len(listed) != len(widths):
+            return seed
+        packet = listed[widths.block_id_to_index(row)]
+        if not isinstance(packet, int) or packet <= 1:
+            return seed
+        new = list(listed)
+        for block_id, widest in beside.items():
+            index = widths.block_id_to_index(block_id)
+            choices = widths[index]._fragment(spec).choices
+            width = min(packet, widest)
+            if new[index] in (1, None) and width in choices:
+                new[index] = width
+        return Config.from_dict(deepcopy(seed.config) | {"cute_vector_widths": new})
+
+    return [widened(seed) for seed in seeds]
+
+
 def _row_tile_groups(
     env: CompileEnvironment, device_ir: DeviceIR, row: int | None = None
 ) -> list[list[int]] | None:
@@ -971,13 +1065,13 @@ def _row_tile_groups(
     block sizes and reduction loops, which two kinds of kernel pass whose
     rows the layouts do not fit:
 
-    * A kernel that reduces a second block (a half row ``x[tile, :half]``
-      beside the whole row, the rows of a second tensor of another width).
-      A graph rolls one reduction dim
+    * A kernel that reduces a second block which cannot run on the threads of
+      the row (``_rows_beside``): in a root loop of its own, in a branch,
+      over an argmax.  A graph rolls one reduction dim
       (``DeviceIR.register_rollable_reductions``), so the second block has no
-      loop and stays persistent beside the row, where the lowering takes only
-      a part of the row layouts: it has no schedule for some reductions nested
-      in the row's lanes.  None was timed there.
+      loop and stays persistent beside the row.  On an axis of its own it
+      gets the threads that the row's layout leaves it, often one, which
+      every thread of the row repeats.
     * A kernel with a block size that is no tile axis of the rows: an
       ``hl.tile`` device loop nested in the row loop, the tile of a root
       loop that neither reduces nor sweeps the rows, a registered block size
@@ -1002,7 +1096,7 @@ def _row_tile_groups(
     reductions = fact.reductions if fact is not None else ()
     if row is None:
         row = spec.reduction_loops[0].block_id
-    if grid is None or any(descriptor.block_id != row for descriptor in reductions):
+    if grid is None or _rows_beside(env, device_ir, row) is None:
         return None
     block_sizes = spec.block_sizes.valid_block_ids()
     if any(
@@ -1048,8 +1142,9 @@ def _row_tile_axes(
 
 
 def _is_sole_row_reduction(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-    """Whether the kernel's reduction loop walks the one block it reduces,
-    in rows that every block size tiles (``_row_tile_groups``)."""
+    """Whether the kernel's reduction loop walks rows that every block size
+    tiles, and no other reduction needs threads of its own
+    (``_row_tile_groups``)."""
     return _row_tile_groups(env, device_ir) is not None
 
 
@@ -10281,7 +10376,10 @@ class CuteRolledClusterLadderHeuristic(AutotunerHeuristic):
             return False
         spec = env.config_spec
         rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
-        return rl_spec.size_hint >= 4 * cls._SLICE_TARGET
+        return (
+            rl_spec.size_hint >= 4 * cls._SLICE_TARGET
+            and _cluster_takes_the_rows_beside(env, device_ir, rl_spec.block_id)
+        )
 
     @classmethod
     def get_seed_config(
@@ -10395,6 +10493,18 @@ def _rolled_online_pair_seedable(
     return False
 
 
+def _cluster_takes_the_rows_beside(
+    env: CompileEnvironment, device_ir: DeviceIR, row: int
+) -> bool:
+    """Whether a kernel that splits ``row`` over a cluster can reduce the rows beside it
+    (``_rows_beside``).  A row that is not stored has one CTA of its cluster write its
+    result.  A second row's result would be one CTA's to write too, which the lowering
+    refuses."""
+    return not _rolled_scalar_row_output(
+        _rolled_row_sweeps(device_ir)
+    ) or not _rows_beside(env, device_ir, row)
+
+
 class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
     """Vectorized cluster seeds for static row reductions with a padded tail.
 
@@ -10482,6 +10592,8 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
         row_block = spec.block_sizes[0].block_id
         sweeps = _rolled_row_sweeps(device_ir)
         scalar_row = _rolled_scalar_row_output(sweeps)
+        if not _cluster_takes_the_rows_beside(env, device_ir, reduction.block_id):
+            return []
         online_pair = _rolled_online_pair_seedable(env, sweeps)
 
         def make_seed(

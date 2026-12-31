@@ -96,6 +96,7 @@ from .markers import _literal_lane_loop_extent
 from .markers import _static_lane_loop_extent
 from .owner_guards import _atomic_pointer_and_value
 from .owner_guards import _bound_names
+from .owner_guards import _guard_loop_stores
 from .owner_guards import _guard_stmt_with_owner
 from .owner_guards import _has_impure_inline_asm
 from .owner_guards import _has_observable_memory_write
@@ -1936,13 +1937,26 @@ def _split_one_lane_loop(
             else:
                 lane_invariant_tail.append(s)
             continue
+        # A consumer that is a loop with stores of its own, the sweep of a row
+        # rolled into chunks, guards each of them (``_guard_loop_stores``).
+        nest = (
+            None
+            if i in varying_indices
+            else _guard_loop_stores(
+                s,
+                markers,
+                marker_dependencies,
+                thread_axes_before.get(id(s), thread_axis_names),
+                scalar_defs_before.get(id(s), {}),
+            )
+        )
         # Thread-private carry hand-backs (``next.append(v)``) from
         # ``_lane_carry_nest`` that read a lane reduction stay in the consume
         # pass; they touch no shared memory and run once per lane without an
         # owner guard.
         owner_exprs = (
             []
-            if phase2_indices[i] in consume_carry_indices
+            if nest is not None or phase2_indices[i] in consume_carry_indices
             else _lane_reduction_owner_exprs_for_statement(
                 s,
                 markers,
@@ -1951,6 +1965,7 @@ def _split_one_lane_loop(
                 scalar_defs_before.get(id(s), {}),
             )
         )
+        s = s if nest is None else nest
         if (
             phase2_indices[i] in hoisted_indices
             and i not in varying_indices
@@ -3661,18 +3676,24 @@ def _split_dependent_lane_reductions(
         lane_varying_stmt = idx in varying_indices
         if (lane_varying_stmt and idx not in keep_indices) or idx in once_indices:
             continue
-        owner_exprs = (
-            []
-            if id(stmt) in hand_backs
-            else _lane_reduction_owner_exprs_for_statement(
+        hand_back = id(stmt) in hand_backs
+        facts = (
+            markers,
+            marker_dependencies,
+            thread_axes_before.get(id(stmt), thread_axis_names),
+            scalar_defs_before.get(id(stmt), {}),
+        )
+        nest = None if lane_varying_stmt else _guard_loop_stores(stmt, *facts)
+        cloned = (
+            deep_clone(nest)
+            if nest is not None
+            else _guard_stmt_with_owner(
                 stmt,
-                markers,
-                marker_dependencies,
-                thread_axes_before.get(id(stmt), thread_axis_names),
-                scalar_defs_before.get(id(stmt), {}),
+                []
+                if hand_back
+                else _lane_reduction_owner_exprs_for_statement(stmt, *facts),
             )
         )
-        cloned = _guard_stmt_with_owner(stmt, owner_exprs)
         if lane_varying_stmt:
             varying.append(cloned)
             last[1].append(stmt)
@@ -5547,13 +5568,17 @@ def _rereduce_restored_lane_markers(
         body, thread_axis_names, scalar_definitions, rename_groups
     )
     for stmt in tail:
-        owner_exprs = _lane_reduction_owner_exprs_for_statement(
-            stmt,
+        facts = (
             markers,
             marker_dependencies,
             thread_axes_before.get(id(stmt), thread_axis_names),
             scalar_defs_before.get(id(stmt), {}),
         )
+        nest = _guard_loop_stores(stmt, *facts)
+        if nest is not None:
+            result.append(nest)
+            continue
+        owner_exprs = _lane_reduction_owner_exprs_for_statement(stmt, *facts)
         if owner_exprs:
             predicate = " and ".join(f"({owner_expr})" for owner_expr in owner_exprs)
             stmt = _guard_stmt_with_owner(stmt, [predicate])
