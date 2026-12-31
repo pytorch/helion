@@ -55,6 +55,7 @@ from .attention_plan import FlexKvWalk
 from .attention_plan import FlexRegion
 from .attention_plan import flash_head_dims_supported
 from .attention_plan import flash_pair_head_dims_supported
+from .attention_plan import integer_cast_keeps_value
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -226,13 +227,16 @@ class FlexMatch:
 
     plan: AttentionScorePlan
     b_block_id: int
-    h_block_id: int
+    # None for the collapsed envelope (``collapsed``): its batch-head axis
+    # is the one root block ``b_block_id``.
+    h_block_id: int | None
     q_block_id: int
     kv_block_id: int
     # The first nest in program order walks the full list, the second the
-    # partial (masked) list.
-    full_nest: FlexNest
-    part_nest: FlexNest
+    # partial (masked) list. None for the collapsed envelope, whose one
+    # static KV loop is ``kv_block_id``'s.
+    full_nest: FlexNest | None
+    part_nest: FlexNest | None
     q_name: str
     k_name: str
     v_name: str
@@ -264,6 +268,13 @@ class FlexMatch:
     k_strides: tuple[int, ...]
     v_strides: tuple[int, ...]
     o_strides: tuple[int, ...]
+    # The collapsed envelope (``collapsed_flex_match``): a two-axis root grid
+    # ``(tile_b, tile_m)`` over contiguous ``[B*H, S, D]`` operands and one
+    # static KV loop, its stage captured as the plan's regions and its KV
+    # walk derived from the mask region (``FlexKvWalk.derived``). ``batch``
+    # is the collapsed batch-head count and ``heads`` is 1, so the regions'
+    # ``b`` coordinate is the batch-head index and ``h`` is 0.
+    collapsed: bool = False
 
     @property
     def operand_strides(self) -> tuple[tuple[int, ...], ...] | None:
@@ -280,6 +291,8 @@ class FlexMatch:
 
     @property
     def loop_block_ids(self) -> tuple[int, ...]:
+        if self.full_nest is None or self.part_nest is None:
+            return (self.kv_block_id,)
         ids: list[int] = []
         for nest in (self.full_nest, self.part_nest):
             for block_id in (nest.outer_block_id, nest.inner_block_id):
@@ -289,6 +302,7 @@ class FlexMatch:
 
     @property
     def graph_ids(self) -> tuple[int, int, int, int]:
+        assert self.full_nest is not None and self.part_nest is not None
         return (
             self.full_nest.outer_graph_id,
             self.full_nest.inner_graph_id,
@@ -964,6 +978,17 @@ def _match_flex_envelope(
     if host_function is None:
         host_function = HostFunction.current()
     graphs = tuple(graphs)
+    if len(root_grid_ids) == 2:
+        # The collapsed envelope: one static KV loop under a pointwise stage.
+        from .collapsed_flex_match import match_collapsed_flex_envelope
+
+        return match_collapsed_flex_envelope(
+            graphs,
+            root_grid_ids,
+            env=env,
+            host_function=host_function,
+            reasons=reasons,
+        )
     if len(root_grid_ids) != 3:
         if reasons is not None:
             reasons.append("flex: the root grid must have three axes (b, h, m)")
@@ -1798,6 +1823,21 @@ class _RegionBuilder:
             if target is creation_ops.full and len(node.args) < 2:
                 self.fail("flex: malformed hl.full in a region")
                 return False
+            if (target in _FULL_TARGETS or target is creation_ops.full) and not (
+                len(node.args) >= 2 and isinstance(node.args[1], (bool, int, float))
+            ):
+                # The value of a fill is not collected (``_region_inputs``):
+                # a host scalar there would be no input of the region.
+                self.fail("flex: a fill whose value is not a literal")
+                return False
+            if target is _aten.scalar_tensor.default and not (
+                node.args and isinstance(node.args[0], (bool, int, float))
+            ):
+                # ``torch.where`` and ``masked_fill`` wrap a scalar operand in
+                # ``scalar_tensor``, which the hook and the host predicate
+                # render as a typed literal: a host scalar there is none.
+                self.fail("flex: a scalar_tensor whose value is not a literal")
+                return False
             if node.kwargs and target not in (
                 _aten.scalar_tensor.default,
                 _aten.full.default,
@@ -1910,7 +1950,19 @@ class _RegionBuilder:
                         )
                     break
         elif target is _prims.convert_element_type.default:
-            affine = inputs[0].affine if inputs else None
+            source = node.args[0]
+            source_value = (
+                source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+            )
+            value = node.meta.get("val")
+            # (A conversion that can wrap is no affine form of its source.)
+            if (
+                inputs
+                and isinstance(source_value, torch.Tensor)
+                and isinstance(value, torch.Tensor)
+                and integer_cast_keeps_value(source_value.dtype, value.dtype)
+            ):
+                affine = inputs[0].affine
         return _Dep(deps, affine)
 
     def classify_load(self, load: torch.fx.Node) -> str:
@@ -1921,9 +1973,10 @@ class _RegionBuilder:
         all_deps = frozenset().union(*(d.deps for d in index_deps))
         if "value" in all_deps or "score" in all_deps:
             return "value"
-        last = index_deps[-1]
         if "kv" not in all_deps:
+            # (A rank-0 table has no index at all.)
             return "row_uniform" if "q" in all_deps else "head"
+        last = index_deps[-1]
         if "kv" not in last.deps or last.affine is None:
             return "general"
         if last.affine[1] == 1.0:
@@ -2005,11 +2058,24 @@ class _RegionBuilder:
                 name = _host_tensor_name(tensor)
                 assert name is not None
                 new_indices: list[Argument] = []
-                for index in indices:
+                table = tensor.meta.get("val")
+                for dim, index in enumerate(indices):
                     if isinstance(index, torch.fx.Node):
                         new_indices.append(transform(index))
-                    else:
-                        new_indices.append(index)  # pyrefly: ignore[bad-argument-type]
+                        continue
+                    if (
+                        isinstance(index, int)
+                        and not isinstance(index, bool)
+                        and isinstance(table, torch.Tensor)
+                        and dim < table.ndim
+                        # (The size ``aux_buffers`` takes for the table.)
+                        and -int(table.shape[dim]) <= index < 0
+                    ):
+                        # A negative literal counts from the end of its
+                        # dimension, as in the kernel's statement; the hook
+                        # and the host predicate read the region's index.
+                        index += int(table.shape[dim])
+                    new_indices.append(index)  # pyrefly: ignore[bad-argument-type]
                 copied = graph.call_function(
                     memory_ops.load,
                     (placeholders[f"aux:{name}"], new_indices, None, None),

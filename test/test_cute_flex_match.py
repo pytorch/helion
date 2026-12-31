@@ -583,6 +583,28 @@ def test_declines_reduction_inside_score_mod() -> None:
     assert reasons == ["flex: region has non-pointwise op aten.amax.default"]
 
 
+def test_declines_a_scalar_tensor_of_a_host_scalar() -> None:
+    """``torch.where`` wraps a scalar operand in ``scalar_tensor``, which the
+    hook renders as a typed literal: with a closure float there the match
+    held and the render raised ``non-constant fill value host_scalar_0``."""
+    q, k, v = _qkv()
+    floor = -3.0
+
+    def floored(score: Any, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> Any:
+        return torch.where(q_idx - kv_idx <= 64, score, floor)
+
+    block_mask = create_block_mask(
+        _causal, None, None, 1024, 1024, BLOCK_SIZE=128, device=_CPU
+    )
+    bound = _bind(_flex_kernel(), _flex_args(q, k, v, floored, block_mask), flex=True)
+    reasons: list[str] = []
+    assert _match(bound, reasons) is None
+    assert reasons == ["flex: a scalar_tensor whose value is not a literal"]
+    with _as_sm100_flex(flex=True):
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "'kind': 'helion_flash'" not in code
+
+
 def test_declines_full_body_with_a_different_score_region(
     tmp_path: pathlib.Path,
 ) -> None:

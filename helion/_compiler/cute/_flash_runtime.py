@@ -1439,6 +1439,43 @@ def exp2_approx_f16x2_to_f32(
 # ===========================================================================
 
 _fma_packed_f32x2 = partial(cute.arch.fma_packed_f32x2, rnd="rn")
+
+
+def centred_exponent_pair(
+    x0: object,
+    x1: object,
+    scale: Float32,
+    minus_max_scale: Float32,
+    centre_first: bool,
+) -> tuple[Float32, Float32]:
+    """The exp2 arguments of two scores of one row: the scores times the
+    softmax multiplier, minus the scaled row max.
+
+    One FMA by default: ``fma(x, scale, minus_max_scale)`` with
+    ``minus_max_scale = -(row_max * scale)``.  The product inside the FMA
+    is exact and the subtracted ``row_max * scale`` was rounded, so the
+    row's largest score sits at that rounding error instead of 0: nothing
+    at a softmax's scores, hundreds of base-2 exponents at a scaled max of
+    billions, where the row's probabilities flush or overflow
+    (``KNOWN_GAPS.md``, cute-flash-exponent-centring-at-large-scores).
+
+    ``centre_first`` (``AttentionScorePlan.centre_before_scale``; a
+    trace-time constant) subtracts before it scales: ``(x - row_max) *
+    scale`` with ``minus_max_scale = -row_max``, unscaled.  The largest
+    score is at exactly 0 at any magnitude, as in a kernel that subtracts
+    its row max from the scaled scores, and every other exponent is the
+    difference of two raw scores scaled once, for one more packed
+    operation per pair."""
+    if centre_first:
+        d0, d1 = cute.arch.add_packed_f32x2(
+            (x0, x1), (minus_max_scale, minus_max_scale), rnd="rn"
+        )
+        return cute.arch.mul_packed_f32x2((d0, d1), (scale, scale), rnd="rn")
+    return cute.arch.fma_packed_f32x2(
+        (x0, x1), (scale, scale), (minus_max_scale, minus_max_scale)
+    )
+
+
 _sub_packed_f32x2 = partial(
     cute.arch.calc_packed_f32x2_op,
     src_c=None,
@@ -1591,6 +1628,7 @@ def exp2_split_inplace(
     minus_max_scale: Float32,
     e2e_freq: int,
     e2e_res: int,
+    centre_first: bool = False,
 ) -> None:
     """FA4-style per-pair exp2 pipe-split applied in place on the S fragment.
 
@@ -1603,15 +1641,15 @@ def exp2_split_inplace(
 
     ``e2e_freq`` and ``e2e_res`` are Python-level constants resolved at codegen
     time, so the per-pair conditional becomes a static branch during DSL trace
-    (no runtime overhead for the gate itself).
+    (no runtime overhead for the gate itself).  ``centre_first``:
+    ``minus_max_scale`` is the negative row max, unscaled
+    (``centred_exponent_pair``).
     """
     n = cute.size(tLDrS)
     last_pair_idx = n // 2 - 1
     for i in range(0, n, 2):
-        r0, r1 = cute.arch.fma_packed_f32x2(
-            (tLDrS[i], tLDrS[i + 1]),
-            (scale, scale),
-            (minus_max_scale, minus_max_scale),
+        r0, r1 = centred_exponent_pair(
+            tLDrS[i], tLDrS[i + 1], scale, minus_max_scale, centre_first
         )
         tLDrS[i] = r0
         tLDrS[i + 1] = r1
@@ -2091,6 +2129,46 @@ def rcp_approx_ftz_or_zero(row_sum: Float32) -> Float32:
     """
     return Float32(
         cutlass.select_(row_sum == Float32(0.0), Float32(0.0), rcp_approx_ftz(row_sum))
+    )
+
+
+def sentinel_row_sum(
+    row_sum: Float32, row_max_log2: Float32, start_max: float, start_sum: float
+) -> Float32:
+    """The row sum a plan whose kernel starts its running max at a finite
+    sentinel publishes to its normalizer
+    (``AttentionScorePlan.sentinel_start``: ``start_max`` in log2 units,
+    ``start_sum`` > 0; the kernel's accumulator starts at 0).
+
+    The bodies start every row from ``(-inf, 0, 0)``.  The first score above
+    the sentinel wipes the kernel's start (``alpha = exp2(start_max - m)`` is
+    exactly 0), so a row whose max is above it has the body's own sum.  A
+    row that sees no score above the sentinel keeps the kernel's start: at
+    a max below it every probability the kernel computes is 0 and it stores
+    ``0 / start_sum``, published here as a row sum of exactly 0 (the
+    normalizer maps it to a 0 output row, ``rcp_approx_ftz_or_zero``; a row
+    with no visible key, max ``-inf``, is the same case); at a max equal to
+    it the kernel's sum is the body's plus ``start_sum``.  A NaN max keeps
+    the body's sum.
+
+    The body accumulates ``P @ V`` on the scores below the sentinel too,
+    where the kernel adds nothing, and the normalizer multiplies that
+    accumulator by 0 (or, once a later score rises above the sentinel, the
+    rescale does).  The product is the kernel's 0 while the accumulator is
+    finite.  fp16 values keep it finite; bf16 values near the fp32 limit
+    could overflow it, so a bf16 kernel gets a sentinel plan only when no
+    finite score of its stage can lie below the sentinel
+    (``collapsed_flex_match``).
+    """
+    start = Float32(start_max)
+    return Float32(
+        cutlass.select_(
+            row_max_log2 < start,
+            Float32(0.0),
+            cutlass.select_(
+                row_max_log2 == start, row_sum + Float32(start_sum), row_sum
+            ),
+        )
     )
 
 
@@ -2587,6 +2665,7 @@ def fa4_disc_exp_convert_store(
     n_block: object = None,
     loc: object = None,
     ip: object = None,
+    centre_first: bool = False,
 ) -> Float32:
     """CHUNKED-t2r PASS 2 (exp + convert + r2t-store, FUSED with row-sum + the
     staged-P MMA handshake). For each P-store chunk ci: t2r 32 S cols into a small
@@ -2638,6 +2717,7 @@ def fa4_disc_exp_convert_store(
             pair_batch,
             emu_batch,
             degree2=degree2,
+            centre_first=centre_first,
         )
         _disc_chunk_convert_store(frg, tiled_st, tSTtS, tSTcS, ci, io_dtype)
         p_sum = p_sum + _disc_chunk_rowsum(frg)
@@ -2848,6 +2928,7 @@ def _disc_chunk_exp(
     degree2: bool = False,
     degree1: bool = False,
     f16x2_xu: bool = False,
+    centre_first: bool = False,
 ) -> None:
     """In-place packed scale-subtract then exp2(pipe-split) over ONE 32-elem chunk.
 
@@ -2855,17 +2936,17 @@ def _disc_chunk_exp(
     e2e_frg_limit=1 guard (the row's last chunk is forced to the hardware XU).
     ``e2e_offset`` shifts the residue phase for the two softmax stages.
     Verbatim from the serial ``fa4_disc_exp_convert_store`` body; factored out so the
-    serial and software-pipelined pass2 share the SAME per-chunk numerics."""
+    serial and software-pipelined pass2 share the SAME per-chunk numerics.
+    ``centre_first``: ``minus_max_scale`` is the negative row max, unscaled
+    (``centred_exponent_pair``)."""
     assert not (degree1 and degree2)
     nf = cute.size(frg)
     if pair_batch == 1:
         # Preserve the established instruction order for every caller that does
         # not explicitly opt into cross-pair scheduling.
         for i in range(0, nf, 2):
-            r0, r1 = cute.arch.fma_packed_f32x2(
-                (frg[i], frg[i + 1]),
-                (scale, scale),
-                (minus_max_scale, minus_max_scale),
+            r0, r1 = centred_exponent_pair(
+                frg[i], frg[i + 1], scale, minus_max_scale, centre_first
             )
             use_xu = ((i + e2e_offset) % e2e_freq) < (e2e_freq - e2e_res) or last_frag
             if use_xu:
@@ -2887,10 +2968,8 @@ def _disc_chunk_exp(
         scaled = []
         for pair in range(pair_batch):
             i = batch_start + 2 * pair
-            r0, r1 = cute.arch.fma_packed_f32x2(
-                (frg[i], frg[i + 1]),
-                (scale, scale),
-                (minus_max_scale, minus_max_scale),
+            r0, r1 = centred_exponent_pair(
+                frg[i], frg[i + 1], scale, minus_max_scale, centre_first
             )
             use_xu = ((i + e2e_offset) % e2e_freq) < (e2e_freq - e2e_res) or last_frag
             scaled.append((i, r0, r1, use_xu))
@@ -3006,6 +3085,7 @@ def fa4_disc_exp_convert_store_rep32(
     n_block: object = None,
     loc: object = None,
     ip: object = None,
+    centre_first: bool = False,
 ) -> Float32:
     """PASS2 variant for Rep32 P stores.
 
@@ -3034,6 +3114,7 @@ def fa4_disc_exp_convert_store_rep32(
             False,
             pair_batch,
             emu_batch,
+            centre_first=centre_first,
         )
         pchunk0 = cute.make_tensor(
             cute.recast_ptr(pchunk.iterator, dtype=io_dtype), frg.layout
@@ -3053,6 +3134,7 @@ def fa4_disc_exp_convert_store_rep32(
             ci >= p_store_chunks - 1,
             pair_batch,
             emu_batch,
+            centre_first=centre_first,
         )
         pchunk1 = cute.make_tensor(
             cute.recast_ptr(pchunk.iterator + half_f32, dtype=io_dtype), frg.layout
@@ -3101,6 +3183,7 @@ def fa4_disc_exp_convert_store_rep32_split(
     causal: bool = False,
     m_block: object = None,
     n_block: object = None,
+    centre_first: bool = False,
 ) -> Float32:
     """Rep32 P store while preserving the 3/4 staged-P release.
 
@@ -3130,6 +3213,7 @@ def fa4_disc_exp_convert_store_rep32_split(
             False,
             pair_batch,
             emu_batch,
+            centre_first=centre_first,
         )
         _disc_chunk_exp(
             frg1,
@@ -3141,6 +3225,7 @@ def fa4_disc_exp_convert_store_rep32_split(
             ld_ci1 >= ld_chunks - 1,
             pair_batch,
             emu_batch,
+            centre_first=centre_first,
         )
         _disc_chunk_pair_convert_store(
             frg0, frg1, tiled_st32, tST32tS, tST32cS, pair_ci, io_dtype
@@ -3161,6 +3246,7 @@ def fa4_disc_exp_convert_store_rep32_split(
             ld_ci >= ld_chunks - 1,
             pair_batch,
             emu_batch,
+            centre_first=centre_first,
         )
         _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ld_ci, io_dtype)
         p_sum = p_sum + _disc_chunk_rowsum(frg)
@@ -3182,6 +3268,7 @@ def fa4_disc_exp_convert_store_rep32_split(
             ci >= ld_chunks - 1,
             pair_batch,
             emu_batch,
+            centre_first=centre_first,
         )
         _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ci, io_dtype)
         p_sum = p_sum + _disc_chunk_rowsum(frg)
@@ -3217,6 +3304,7 @@ def fa4_disc_exp_convert_store_rep32_pipe(
     causal: bool = False,
     m_block: object = None,
     n_block: object = None,
+    centre_first: bool = False,
 ) -> Float32:
     """Software-pipelined PASS2 over paired load chunks (Rep32, or Rep16 S-loads
     paired into the Rep16 P-store).
@@ -3266,6 +3354,7 @@ def fa4_disc_exp_convert_store_rep32_pipe(
                 ld_ci >= ld_chunks - 1,
                 pair_batch,
                 emu_batch,
+                centre_first=centre_first,
             )
             pchunk_half = cute.make_tensor(
                 cute.recast_ptr(pchunk.iterator + half * half_f32, dtype=io_dtype),
@@ -3307,6 +3396,7 @@ def fa4_disc_exp_convert_store_resident_rep32(
     emu_batch: int = 1,
     degree2: bool = False,
     degree1: bool = False,
+    centre_first: bool = False,
 ) -> Float32:
     """Rep32 PASS2 over the score chunks PASS1 left resident in registers
     (``cute_flash_s_resident``) without the split P arrival (with it the
@@ -3337,6 +3427,7 @@ def fa4_disc_exp_convert_store_resident_rep32(
                 emu_batch,
                 degree2,
                 degree1,
+                centre_first=centre_first,
             )
             pchunk_half = cute.make_tensor(
                 cute.recast_ptr(pchunk.iterator + half * half_f32, dtype=io_dtype),
@@ -3374,6 +3465,7 @@ def fa4_disc_resident_chunk16(
     emu_batch: int = 1,
     degree2: bool = False,
     degree1: bool = False,
+    centre_first: bool = False,
 ) -> Float32:
     """One chunk of the Rep16 resident PASS2 (``cute_flash_s_resident`` with
     Rep16 P stores): the exp, the convert and in-place store, the row-sum
@@ -3397,6 +3489,7 @@ def fa4_disc_resident_chunk16(
         emu_batch,
         degree2,
         degree1,
+        centre_first=centre_first,
     )
     _disc_chunk_convert_store(frg, tiled_st, tSTtS, tSTcS, ci, io_dtype)
     p_sum = _disc_chunk_rowsum(frg)
@@ -3432,6 +3525,7 @@ def fa4_disc_resident_pair32(
     emu_batch: int = 1,
     degree2: bool = False,
     degree1: bool = False,
+    centre_first: bool = False,
 ) -> Float32:
     """One chunk pair of the mixed Rep32/Rep16 resident PASS2
     (``cute_flash_s_resident`` with Rep32 P stores and the split P arrival):
@@ -3452,6 +3546,7 @@ def fa4_disc_resident_pair32(
         emu_batch,
         degree2,
         degree1,
+        centre_first=centre_first,
     )
     _disc_chunk_exp(
         frg1,
@@ -3465,6 +3560,7 @@ def fa4_disc_resident_pair32(
         emu_batch,
         degree2,
         degree1,
+        centre_first=centre_first,
     )
     _disc_chunk_pair_convert_store(
         frg0, frg1, tiled_st32, tST32tS, tST32cS, pair_ci, io_dtype
@@ -3489,6 +3585,7 @@ def fa4_disc_resident_chunk16_store(
     emu_batch: int = 1,
     degree2: bool = False,
     degree1: bool = False,
+    centre_first: bool = False,
 ) -> Float32:
     """One Rep16-stored chunk of the mixed resident PASS2 (the odd chunk at
     the 3/4 split and the chunks past it): the exp, the convert and store
@@ -3506,6 +3603,7 @@ def fa4_disc_resident_chunk16_store(
         emu_batch,
         degree2,
         degree1,
+        centre_first=centre_first,
     )
     _disc_chunk_convert_store(frg, tiled_st16, tST16tS, tST16cS, ci, io_dtype)
     return _disc_chunk_rowsum(frg)
@@ -4876,6 +4974,7 @@ def fa4_disc_exp_convert_store_pipe(
     causal: bool = False,
     m_block: object = None,
     n_block: object = None,
+    centre_first: bool = False,
 ) -> Float32:
     """SOFTWARE-PIPELINED chunked-t2r PASS 2 (the L1 lever). Same numerics + staged-P
     handshake + zero-spill peak (ONE chunk + a bounded pipeline window) as the serial
@@ -4945,6 +5044,7 @@ def fa4_disc_exp_convert_store_pipe(
             degree2,
             degree1,
             f16x2_xu,
+            centre_first=centre_first,
         )
         _disc_chunk_convert_store(cur, tiled_st, tSTtS, tSTcS, ci, io_dtype)
         p_sum = p_sum + _disc_chunk_rowsum(cur)

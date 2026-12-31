@@ -74,6 +74,7 @@ from torch.fx.traceback import preserve_node_meta
 
 from ... import exc
 from ...language import _tracing_ops
+from ...language import creation_ops
 from ...language import memory_ops
 from ...language import view_ops
 from ..ast_extension import expr_from_string
@@ -83,6 +84,8 @@ from ..source_location import SourceLocation
 from ._ast_pass_utils import rename_names
 from .attention_plan import FlexAuxBuffer
 from .attention_plan import FlexRegion
+from .attention_plan import integer_cast_keeps_value
+from .dtypes import cute_cast_text
 from .flex_coop_layout import COOP_WIDTHS
 from .flex_coop_layout import coop_pitch
 from .math_templates import float_literal
@@ -211,9 +214,10 @@ _SHAPE_OP_TARGETS = frozenset(
         torch.ops.prims.broadcast_in_dim.default,
     }
 )
-_LITERAL_TARGETS = frozenset(
-    {torch.ops.aten.scalar_tensor.default, torch.ops.aten.full.default}
-)
+# (``hl.full`` among them: the region builder takes it, with its shape
+# dropped like ``aten.full``'s.)
+_FILL_TARGETS = frozenset({torch.ops.aten.full.default, creation_ops.full})
+_LITERAL_TARGETS = frozenset({torch.ops.aten.scalar_tensor.default, *_FILL_TARGETS})
 _WHERE_TARGETS = frozenset(
     {
         torch.ops.aten.where.self,
@@ -294,6 +298,23 @@ _COMPARE_OPERATORS = {
 _INT_DTYPES = frozenset(
     {torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64}
 )
+# The values of each integer dtype: arithmetic of the kernel's that leaves
+# them wraps.
+_INT_RANGES: dict[torch.dtype, tuple[int, int]] = {
+    torch.int8: (-(1 << 7), (1 << 7) - 1),
+    torch.uint8: (0, (1 << 8) - 1),
+    torch.int16: (-(1 << 15), (1 << 15) - 1),
+    torch.int32: (-(1 << 31), (1 << 31) - 1),
+    torch.int64: (-(1 << 63), (1 << 63) - 1),
+}
+_INT32_RANGE = _INT_RANGES[torch.int32]
+# The exclusive bound taken for a coordinate root the caller gave none for
+# (the fact queries of a plan whose query length is not known yet): a
+# coordinate is an ``Int32`` element index of the launch, far below this.
+_COORD_BOUND_DEFAULT = 1 << 30
+_CLAMP_MIN_TARGET = torch.ops.aten.clamp_min.default
+_CLAMP_MAX_TARGET = torch.ops.aten.clamp_max.default
+_CLAMP_TARGET = torch.ops.aten.clamp.default
 
 _VECTOR_BYTES = 16
 # Lanes of one window vector (``load_window``): a lane-affine gather
@@ -400,6 +421,11 @@ class _NodeInfo:
     role: str
     deps: frozenset[str]
     affine: _Affine | None
+    # Integer nodes: ``[lo, hi]`` holding the value the kernel computes
+    # wherever the hook evaluates the node (``_Analyzer._int_range``; the
+    # node's dtype range when nothing narrower is known, so a wrap of the
+    # kernel's own arithmetic is inside it).
+    irange: tuple[int, int] | None = None
     # Placement class after demotion.
     cls: int = _ITEM
     demoted: bool = False
@@ -452,12 +478,17 @@ class _Lin:
     """A lane-linear integer of one chunk: ``coef * j + sum(k * term) + const``
     over the lane index ``j`` (``kv_idx = cbase + j``); ``terms`` are rendered
     lane-uniform ``Int32`` expressions, ``cls`` the placement class of the
-    uniform part."""
+    uniform part.  ``[lo, hi]`` holds the uniform part (the terms and the
+    constant) as an exact integer, over every chunk the hook runs on: the
+    form is integer algebra, and whether its value fits the ``Int32`` it is
+    rendered in is read from there (``uniform_expr`` / ``wide_expr``)."""
 
     coef: int
     # ``(expression, multiplier, placement class)`` per uniform term.
     terms: tuple[tuple[str, int, int], ...]
     const: int
+    lo: int
+    hi: int
 
     @property
     def cls(self) -> int:
@@ -465,30 +496,80 @@ class _Lin:
 
     @staticmethod
     def constant(value: int) -> _Lin:
-        return _Lin(0, (), value)
+        return _Lin(0, (), value, value, value)
 
     @staticmethod
-    def term(expr: str, cls: int, coef: int = 0) -> _Lin:
-        return _Lin(coef, ((expr, 1, cls),), 0)
+    def term(expr: str, cls: int, lo: int, hi: int, coef: int = 0) -> _Lin:
+        """One uniform ``Int32`` term with values in ``[lo, hi]``."""
+        return _Lin(coef, ((expr, 1, cls),), 0, lo, hi)
 
     def add(self, other: _Lin, sign: int = 1) -> _Lin:
         terms = {key: (value, cls) for key, value, cls in self.terms}
         for key, value, cls in other.terms:
             terms[key] = (terms.get(key, (0, cls))[0] + sign * value, cls)
+        other_lo, other_hi = (
+            (other.lo, other.hi) if sign > 0 else (-other.hi, -other.lo)
+        )
         return _Lin(
             self.coef + sign * other.coef,
             tuple(sorted((k, v, c) for k, (v, c) in terms.items() if v != 0)),
             self.const + sign * other.const,
+            self.lo + other_lo,
+            self.hi + other_hi,
         )
 
     def scale(self, factor: int) -> _Lin:
         if factor == 0:
             return _Lin.constant(0)
+        bounds = (self.lo * factor, self.hi * factor)
         return _Lin(
             self.coef * factor,
             tuple((k, v * factor, c) for k, v, c in self.terms),
             self.const * factor,
+            min(bounds),
+            max(bounds),
         )
+
+    def uniform(self) -> _Lin:
+        """The uniform part alone (without ``coef * j``)."""
+        return dataclasses.replace(self, coef=0)
+
+    def value_range(self, width: int) -> tuple[int, int]:
+        """``[lo, hi]`` of the whole form over the ``width`` lanes."""
+        lane = self.coef * (width - 1)
+        return self.lo + min(0, lane), self.hi + max(0, lane)
+
+    def fits_int32(self) -> bool:
+        """Whether the uniform part is an ``Int32`` value (``uniform_expr``
+        then computes it: a partial sum may wrap, the total does not)."""
+        return _INT32_RANGE[0] <= self.lo and self.hi <= _INT32_RANGE[1]
+
+    def wide_expr(self) -> str | None:
+        """The uniform part as an ``Int64`` expression of its ``Int32`` terms,
+        for a form that can leave ``Int32`` (a bound read from a table minus
+        the chunk base: ``INT32_MAX`` as "no bound" plus one, ``INT32_MIN``
+        negated); ``None`` when a partial sum could leave ``Int64`` too."""
+        magnitude = abs(self.const) + sum(
+            abs(value) << 31 for _key, value, _cls in self.terms
+        )
+        if magnitude >= 1 << 62:
+            return None
+        parts: list[tuple[str, str]] = []
+        for key, value, _cls in self.terms:
+            term = f"cutlass.Int64({key})"
+            if abs(value) != 1:
+                term = f"{term} * cutlass.Int64({abs(value)})"
+            parts.append(("-" if value < 0 else "+", term))
+        if self.const or not parts:
+            parts.append(
+                ("-" if self.const < 0 else "+", f"cutlass.Int64({abs(self.const)})")
+            )
+        sign, expr = parts[0]
+        if sign == "-":
+            expr = f"-{expr}"
+        for sign, term in parts[1:]:
+            expr = f"{expr} {sign} {term}"
+        return expr
 
     def uniform_expr(self) -> str:
         """The uniform part (without ``coef * j``) as an ``Int32`` expression."""
@@ -541,22 +622,28 @@ def _int_constant(value: object) -> int | None:
     if isinstance(value, int):
         return value
     if isinstance(value, Node) and value.target in _LITERAL_TARGETS:
-        literal = (
-            value.args[-1]
-            if value.target is torch.ops.aten.full.default
-            else (value.args[0])
-        )
-        dtype = _node_dtype(value)
-        if isinstance(literal, int) and not isinstance(literal, bool):
-            return literal
-        if (
-            isinstance(literal, float)
-            and dtype is not None
-            and _is_int_dtype(dtype)
-            and float(literal).is_integer()
-        ):
-            return int(literal)
+        # (A fill's value follows its shape; ``hl.full`` may name a dtype
+        # after it.)
+        literal = value.args[1] if value.target in _FILL_TARGETS else value.args[0]
+        # The node's value is the literal in its dtype: 257 in bf16 is 256
+        # and 300 in int8 is 44.  An integer dtype wraps it; a float is no
+        # integer constant of the index analysis.
+        return wrapped_int_literal(literal, _node_dtype(value))
     return None
+
+
+def wrapped_int_literal(literal: object, dtype: torch.dtype | None) -> int | None:
+    """The value of an integer ``literal`` written into a tensor of the
+    integer ``dtype``, which wraps it (300 in int8 is 44); None for a
+    literal that is no integer or a dtype that is none."""
+    if dtype not in _INT_RANGES or isinstance(literal, bool):
+        return None
+    if isinstance(literal, float) and float(literal).is_integer():
+        literal = int(literal)
+    if not isinstance(literal, int):
+        return None
+    lo, hi = _INT_RANGES[dtype]
+    return (literal - lo) % (hi - lo + 1) + lo
 
 
 def _floordiv_operands(node: Node) -> tuple[Node, object] | None:
@@ -608,7 +695,9 @@ class _Analyzer:
                 f"{self.num_scalars} host scalars)"
             )
         for slot, node in enumerate(placeholders):
-            nodes[node] = self._placeholder(slot)
+            info = self._placeholder(slot)
+            info.irange = self._int_range(node, nodes, info)
+            nodes[node] = info
         for node in region.graph.nodes:
             if node.op == "placeholder":
                 continue
@@ -616,7 +705,9 @@ class _Analyzer:
                 continue
             if node.op != "call_function":
                 raise _unsupported(f"unexpected {node.op} node {node.name}")
-            nodes[node] = self._call(node, nodes)
+            info = self._call(node, nodes)
+            info.irange = self._int_range(node, nodes, info)
+            nodes[node] = info
         for info in nodes.values():
             info.cls = _class_of(info.deps)
         return _RegionInfo(tag, region, nodes, placeholders, region.output)
@@ -662,6 +753,129 @@ class _Analyzer:
             return _Affine.constant(constant)
         return None
 
+    def _coord_interval(self, affine: _Affine) -> tuple[int, int] | None:
+        """``[lo, hi]`` of an affine form over the coordinate bounds
+        (``_COORD_BOUND_DEFAULT`` for a root without one)."""
+        return affine.interval(
+            {
+                root: self.bounds.get(root, _COORD_BOUND_DEFAULT)
+                for root, _coef in affine.coeffs
+            }
+        )
+
+    def _kept_affine(
+        self, affine: _Affine | None, dtype: torch.dtype | None
+    ) -> _Affine | None:
+        """``affine`` when it is the value of a node of ``dtype``: the form
+        is exact integer algebra, the kernel's add, subtract or multiply
+        wraps where the result leaves its dtype (``kv_idx + 2**31 - 128`` is
+        negative from key 128 on), and the hook computes the form in
+        ``Int32``.  So it stands only while its interval over the coordinate
+        bounds lies in the dtype and in int32; otherwise the node keeps its
+        element-wise value, which wraps as the kernel's does."""
+        if affine is None or dtype is None or dtype not in _INT_RANGES:
+            return None
+        interval = self._coord_interval(affine)
+        if interval is None:
+            return None
+        lo = max(_INT_RANGES[dtype][0], _INT32_RANGE[0])
+        hi = min(_INT_RANGES[dtype][1], _INT32_RANGE[1])
+        return affine if lo <= interval[0] and interval[1] <= hi else None
+
+    def _int_range(
+        self, node: Node, nodes: dict[Node, _NodeInfo], info: _NodeInfo
+    ) -> tuple[int, int] | None:
+        """``[lo, hi]`` holding the integer the kernel computes at ``node``
+        (``None`` for other dtypes): the affine form's interval, else
+        interval arithmetic over the operands for the operations below,
+        else the dtype's range.  A result that can leave the dtype wraps in
+        the kernel, so it is the dtype's range too."""
+        dtype = _node_dtype(node)
+        if dtype is None or dtype not in _INT_RANGES:
+            return None
+        full = _INT_RANGES[dtype]
+        if info.role in ("b", "h", "q", "kv"):
+            return 0, self.bounds.get(info.role, _COORD_BOUND_DEFAULT) - 1
+        if info.affine is not None:
+            interval = self._coord_interval(info.affine)
+            if interval is not None:
+                return interval
+        if node.op != "call_function":
+            return full
+
+        def operand(value: object) -> tuple[int, int] | None:
+            if isinstance(value, Node):
+                other = nodes.get(value)
+                return None if other is None else other.irange
+            constant = _int_constant(value)
+            return None if constant is None else (constant, constant)
+
+        target = node.target
+        args = node.args
+        result: tuple[int, int] | None = None
+        if target in _SHAPE_OP_TARGETS or (
+            target is torch.ops.prims.convert_element_type.default
+        ):
+            result = operand(args[0])
+        elif (target in _ADD_TARGETS or target in _SUB_TARGETS) and (
+            node.kwargs.get("alpha", 1) == 1 and len(args) >= 2
+        ):
+            left, right = operand(args[0]), operand(args[1])
+            if left is not None and right is not None:
+                if target in _SUB_TARGETS:
+                    right = (-right[1], -right[0])
+                result = (left[0] + right[0], left[1] + right[1])
+        elif target in _MUL_TARGETS and len(args) >= 2:
+            left, right = operand(args[0]), operand(args[1])
+            if left is not None and right is not None:
+                products = [a * b for a in left for b in right]
+                result = (min(products), max(products))
+        elif target is torch.ops.aten.neg.default:
+            inner = operand(args[0])
+            if inner is not None:
+                result = (-inner[1], -inner[0])
+        elif target is _ABS_TARGET:
+            inner = operand(args[0])
+            if inner is not None:
+                low = 0 if inner[0] <= 0 <= inner[1] else min(map(abs, inner))
+                result = (low, max(map(abs, inner)))
+        elif (operands := _floordiv_operands(node)) is not None:
+            inner = operand(operands[0])
+            divisor = _int_constant(operands[1])
+            if inner is not None and divisor is not None and divisor > 0:
+                result = (inner[0] // divisor, inner[1] // divisor)
+        elif target in _REMAINDER_TARGETS:
+            modulus = _int_constant(args[1])
+            if modulus is not None and modulus > 0:
+                result = (0, modulus - 1)
+        elif target in (_CLAMP_MIN_TARGET, _CLAMP_MAX_TARGET, _CLAMP_TARGET):
+            result = operand(args[0])
+            limits: list[object] = [None, None]
+            if target is _CLAMP_MIN_TARGET:
+                limits[0] = args[1]
+            elif target is _CLAMP_MAX_TARGET:
+                limits[1] = args[1]
+            else:
+                limits[0] = args[1] if len(args) > 1 else node.kwargs.get("min")
+                limits[1] = args[2] if len(args) > 2 else node.kwargs.get("max")
+            for index, limit in enumerate(limits):
+                if limit is None or result is None:
+                    continue
+                bound = _int_constant(limit)
+                if bound is None:
+                    result = None
+                elif index == 0:
+                    result = (max(result[0], bound), max(result[1], bound))
+                else:
+                    result = (min(result[0], bound), min(result[1], bound))
+        elif target in _WHERE_TARGETS and len(args) >= 3:
+            left, right = operand(args[1]), operand(args[2])
+            if left is not None and right is not None:
+                result = (min(left[0], right[0]), max(left[1], right[1]))
+        if result is None or result[0] < full[0] or result[1] > full[1]:
+            return full
+        return result
+
     def _call(self, node: Node, nodes: dict[Node, _NodeInfo]) -> _NodeInfo:
         target = node.target
         dtype = _node_dtype(node)
@@ -683,6 +897,8 @@ class _Analyzer:
         if target in _LITERAL_TARGETS:
             constant = _int_constant(node)
             affine = _Affine.constant(constant) if constant is not None else None
+            if dtype in _INT_RANGES:
+                affine = self._kept_affine(affine, dtype)
             return _NodeInfo("literal", frozenset(), affine)
         if target is memory_ops.load:
             return self._load(node, nodes)
@@ -693,7 +909,10 @@ class _Analyzer:
             c = _int_constant(divisor)
             x_affine = nodes[x].affine
             if c is not None and c > 0 and x_affine is not None:
-                if x_affine.is_kv_plus_const():
+                # (The forms below write the divisor as an ``Int32`` literal,
+                # which the DSL wraps: an int64 ``// (2**32 + 128)`` would
+                # divide by 128.)
+                if x_affine.is_kv_plus_const() and c < 1 << 31:
                     if c % 128 == 0 and x_affine.const % 128 == 0:
                         return _NodeInfo("kvdiv", frozenset({_T_KVT}), None, divisor=c)
                     if (
@@ -729,8 +948,12 @@ class _Analyzer:
             return _NodeInfo("where", deps, None)
         if target is torch.ops.prims.convert_element_type.default:
             source = node.args[0]
+            # (A conversion that can wrap is no affine form of its source.)
             affine = (
-                nodes[source].affine if isinstance(source, Node) and is_int else None
+                nodes[source].affine
+                if isinstance(source, Node)
+                and integer_cast_keeps_value(_node_dtype(source), dtype)
+                else None
             )
             return _NodeInfo("convert", deps, affine)
         affine: _Affine | None = None
@@ -750,7 +973,7 @@ class _Analyzer:
         elif is_int and target is torch.ops.aten.neg.default:
             inner = self._affine_of(node.args[0], nodes)
             affine = inner.scale(-1) if inner is not None else None
-        return _NodeInfo("pointwise", deps, affine)
+        return _NodeInfo("pointwise", deps, self._kept_affine(affine, dtype))
 
     def _spans(self) -> tuple[tuple[int, int, frozenset[str]], ...]:
         """``(span, class, deps)`` of the lane spans a ``kv_idx + c`` form can
@@ -767,6 +990,12 @@ class _Analyzer:
         op = _COMPARE_OPERATORS[cast("Any", node.target)]
         if op in ("eq", "ne") or len(node.args) < 2:
             return None
+        if any(
+            isinstance(arg, Node) and _node_dtype(arg) is torch.int64
+            for arg in node.args[:2]
+        ):
+            # (The hoisted comparison is of ``Int32`` values.)
+            return None
         left = self._affine_of(node.args[0], nodes)
         right = self._affine_of(node.args[1], nodes)
         if left is None or right is None:
@@ -777,6 +1006,10 @@ class _Analyzer:
         c = d.const
         if d.coeffs[0][1] == -1:
             c, op = -c, _FLIP_COMPARE[op]
+        # The hoisted value is ``base + c`` in ``Int32`` for every tile or
+        # chunk base up to the last key: it must not wrap.
+        if c < -(1 << 31) or c + self.bounds.get("kv", 1 << 30) >= 1 << 31:
+            return None
         # ``base + j + c <op> 0`` over ``j in [0, span)``: ``lt`` / ``ge``
         # split at ``j = -c - base``, ``le`` / ``gt`` at ``j = 1 - c - base``;
         # with ``base`` a multiple of the span the lanes agree when the
@@ -795,7 +1028,8 @@ class _Analyzer:
         offset (no wrap inside the span)."""
         x = node.args[0]
         m = _int_constant(node.args[1])
-        if not isinstance(x, Node) or m is None or m <= 0:
+        # (``m`` is written as an ``Int32`` literal, which the DSL wraps.)
+        if not isinstance(x, Node) or m is None or not 0 < m < 1 << 31:
             return None
         x_affine = nodes[x].affine
         if x_affine is None or not x_affine.is_kv_plus_const():
@@ -1389,9 +1623,7 @@ class _HookEmitter:
     def _literal(self, node: Node) -> str:
         dtype = _node_dtype(node)
         assert dtype is not None
-        value = (
-            node.args[1] if node.target is torch.ops.aten.full.default else node.args[0]
-        )
+        value = node.args[1] if node.target in _FILL_TARGETS else node.args[0]
         if not isinstance(value, (bool, int, float)):
             raise _unsupported(f"{node.name}: non-constant fill value {value!r}")
         return f"{self.dtype_str(dtype)}({_py_literal(value)})"
@@ -1448,7 +1680,9 @@ class _HookEmitter:
 
     def _tanh(self, info: _RegionInfo, node: Node, meta: _NodeInfo, name: str) -> None:
         dtype = _node_dtype(node)
-        if dtype is not torch.float32:
+        if dtype is not torch.float32 or self.plan.kernel_math:
+            # (``kernel_math``: the backend's own ``tanh``, not the exp2
+            # identity below, which is 0 for an argument of ``2**-30``.)
             self._pointwise(info, node, meta, name)
             return
         approx = "True" if self.env.settings.fast_math else "False"
@@ -1484,7 +1718,10 @@ class _HookEmitter:
         elif dtype is torch.bool and source_dtype is not torch.bool:
             expr = f"({x} != {self.dtype_str(source_dtype)}(0))"
         else:
-            expr = f"{t}({x})"
+            # The conversion of the kernel's own statements, which is
+            # eager's where the DSL's direct one is not (a float to uint8,
+            # a signed integer to a wider unsigned type).
+            expr = cute_cast_text(x, t, source_dtype)
         self.emit(meta.cls, f"{name} = {expr}")
 
     def _span_base(self, meta: _NodeInfo) -> str:
@@ -1544,6 +1781,16 @@ class _HookEmitter:
     # chain (``lane_bit``), which ptxas turns into R2P + predicated selects.
     # Anything else keeps its per-element value; a connective with one word
     # operand and one per-element operand reads the word's lane bit.
+    #
+    # The kernel compares ``Int32`` values, which the element-wise form
+    # computes as written, wraps included.  A lane-linear form (``_Lin``) is
+    # integer algebra instead, so it stands for a node of the kernel only
+    # where that node cannot wrap (``lane_linear``), and what the algebra
+    # derives from two such forms (their difference, a bound plus one, a
+    # bound times a block size) is rendered in ``Int32`` only while its
+    # range fits and in ``Int64`` otherwise (``lane_limit`` /
+    # ``uniform_compare``): ``kv_idx <= end[q]`` with ``end = INT32_MAX``
+    # as "no bound" has the lane limit ``2**31 - cbase``.
 
     def full_word(self) -> str:
         width = self.chunk_cols
@@ -1591,27 +1838,49 @@ class _HookEmitter:
         expr = f"{self.word_expr(tag, a)} {op} {self.word_expr(tag, b)}"
         return _Word(self.new_word(tag, cls, expr), None, cls)
 
-    def below_word(self, tag: str, limit: _Lin) -> _Word:
+    def lane_limit(self, limit: _Lin, width: int) -> str | None:
+        """The lane-uniform ``limit`` as the argument of
+        ``_cute_flex_lane_below(.., width)``: its ``Int32`` value, or, where
+        it can leave ``Int32``, its ``Int64`` value clamped to ``[0, width]``
+        (all a lane limit says); ``None`` when neither computes it."""
+        if limit.fits_int32():
+            return limit.uniform_expr()
+        wide = limit.wide_expr()
+        return None if wide is None else f"_cute_flex_lane_limit({wide}, {width})"
+
+    def uniform_compare(self, d: _Lin, op: str) -> str | None:
+        """The lane-uniform ``d <op> 0`` as a Boolean expression."""
+        if d.fits_int32():
+            return f"operator.{op}({d.uniform_expr()}, cutlass.Int32(0))"
+        wide = d.wide_expr()
+        return None if wide is None else f"operator.{op}({wide}, cutlass.Int64(0))"
+
+    def below_word(self, tag: str, limit: _Lin) -> _Word | None:
         """Lanes ``j < limit`` (``limit`` lane-uniform)."""
-        expr = f"_cute_flex_lane_below({limit.uniform_expr()}, {self.chunk_cols})"
+        bound = self.lane_limit(limit, self.chunk_cols)
+        if bound is None:
+            return None
+        expr = f"_cute_flex_lane_below({bound}, {self.chunk_cols})"
         return _Word(self.new_word(tag, limit.cls, expr), None, limit.cls)
 
-    def interval_word(self, tag: str, op: str, limit: _Lin) -> _Word:
+    def interval_word(self, tag: str, op: str, limit: _Lin) -> _Word | None:
         """Lanes ``j <op> limit`` (``limit`` lane-uniform)."""
-        if op == "lt":
-            return self.below_word(tag, limit)
+        if op in ("lt", "ge"):
+            below = self.below_word(tag, limit)
+            if below is None:
+                return None
+            return below if op == "lt" else self.word_not(tag, below)
+        above = self.below_word(tag, limit.add(_Lin.constant(1)))
+        if above is None:
+            return None
         if op == "le":
-            return self.below_word(tag, limit.add(_Lin.constant(1)))
-        if op == "ge":
-            return self.word_not(tag, self.below_word(tag, limit))
+            return above
         if op == "gt":
-            return self.word_not(tag, self.below_word(tag, limit.add(_Lin.constant(1))))
-        equal = self.word_binary(
-            tag,
-            "&",
-            self.below_word(tag, limit.add(_Lin.constant(1))),
-            self.word_not(tag, self.below_word(tag, limit)),
-        )
+            return self.word_not(tag, above)
+        below = self.below_word(tag, limit)
+        if below is None:
+            return None
+        equal = self.word_binary(tag, "&", above, self.word_not(tag, below))
         if op == "eq":
             return equal
         assert op == "ne"
@@ -1621,40 +1890,74 @@ class _HookEmitter:
         """Word of ``left <op> right`` for lane-linear operands."""
         d = left.add(right, -1)
         if d.coef == 0:
-            return _Word(
-                None, f"operator.{op}({d.uniform_expr()}, cutlass.Int32(0))", d.cls
-            )
+            uniform = self.uniform_compare(d, op)
+            return None if uniform is None else _Word(None, uniform, d.cls)
         if d.coef not in (1, -1):
             return None
         if d.coef == -1:
             d, op = d.scale(-1), _FLIP_COMPARE[op]
         # ``j + u <op> 0``  <=>  ``j <op> -u``
-        return self.interval_word(tag, op, dataclasses.replace(d, coef=0).scale(-1))
+        return self.interval_word(tag, op, d.uniform().scale(-1))
+
+    def _kernel_value(self, lin: _Lin | None, dtype: torch.dtype) -> _Lin | None:
+        """``lin`` when it is the value of a node of ``dtype`` the kernel
+        computes by arithmetic: on every lane the form lies in the dtype, so
+        the kernel's add, subtract or multiply does not wrap there.  A form
+        with a term of unknown size (a table entry, a host scalar) can
+        wrap; its node keeps the element-wise value."""
+        if lin is None:
+            return None
+        lo, hi = lin.value_range(self.chunk_cols)
+        full = _INT_RANGES[dtype]
+        return lin if full[0] <= lo and hi <= full[1] else None
 
     def lane_linear(self, info: _RegionInfo, value: object) -> _Lin | None:
+        """The lane-linear form of an integer operand of the kernel, or
+        ``None``: a lane-free value is one opaque ``Int32`` term (computed
+        element-wise, as the kernel computes it), ``kv_idx`` and a
+        lane-affine remainder are the chunk's first lane plus ``j``, and
+        arithmetic on them stays linear while it cannot wrap
+        (``_kernel_value``)."""
+        constant = _int_constant(value)
+        if constant is not None and not -(1 << 31) <= constant < 1 << 31:
+            # (The words compare in Int32.)
+            return None
         if not isinstance(value, Node):
-            constant = _int_constant(value)
             return None if constant is None else _Lin.constant(constant)
         meta = info.nodes[value]
-        constant = _int_constant(value)
         if constant is not None and meta.role == "literal":
             return _Lin.constant(constant)
         dtype = _node_dtype(value)
         if dtype is None or not _is_int_dtype(dtype):
             return None
+        if dtype is torch.int64:
+            # The words compare in Int32: an int64 operand (a bound of
+            # ``2**32 + 64``) keeps the element-wise comparison.
+            return None
+        if meta.irange is None:
+            return None
+        lo, hi = meta.irange
         if _T_LANE not in meta.deps:
-            return _Lin.term(f"cutlass.Int32({self.value(info, value)})", meta.cls)
+            return _Lin.term(
+                f"cutlass.Int32({self.value(info, value)})", meta.cls, lo, hi
+            )
+        # ``kv_idx`` and ``(kv_idx + c) % m`` advance with the lane inside a
+        # chunk: the term is the chunk's first lane, ``width - 1`` below the
+        # value's upper bound.
+        first_hi = hi - (self.chunk_cols - 1)
         if meta.role == "kv":
-            return _Lin.term(self.root("cbase"), _CHUNK, coef=1)
+            return _Lin.term(self.root("cbase"), _CHUNK, lo, first_hi, coef=1)
         if meta.role == "alias":
             return self.lane_linear(info, value.args[0])
         if meta.role == "kvmod":
-            return _Lin.term(self._kvmod_lane0(info, value), _CHUNK, coef=1)
+            return _Lin.term(
+                self._kvmod_lane0(info, value), _CHUNK, 0, first_hi, coef=1
+            )
         if meta.role == "convert":
             source = value.args[0]
             assert isinstance(source, Node)
-            source_dtype = _node_dtype(source)
-            if source_dtype is None or not _is_int_dtype(source_dtype):
+            # (A conversion that can wrap is no linear form of its source.)
+            if not integer_cast_keeps_value(_node_dtype(source), dtype):
                 return None
             return self.lane_linear(info, source)
         target = value.target
@@ -1665,29 +1968,44 @@ class _HookEmitter:
             right = self.lane_linear(info, value.args[1])
             if left is None or right is None:
                 return None
-            return left.add(right, 1 if target in _ADD_TARGETS else -1)
+            return self._kernel_value(
+                left.add(right, 1 if target in _ADD_TARGETS else -1), dtype
+            )
         if target in _MUL_TARGETS:
             left = self.lane_linear(info, value.args[0])
             right = self.lane_linear(info, value.args[1])
             if left is None or right is None:
                 return None
             if right.coef == 0 and not right.terms:
-                return left.scale(right.const)
+                return self._kernel_value(left.scale(right.const), dtype)
             if left.coef == 0 and not left.terms:
-                return right.scale(left.const)
+                return self._kernel_value(right.scale(left.const), dtype)
             return None
         if target is torch.ops.aten.neg.default:
             inner = self.lane_linear(info, value.args[0])
-            return None if inner is None else inner.scale(-1)
+            return self._kernel_value(None if inner is None else inner.scale(-1), dtype)
         return None
 
     def abs_word(
         self, info: _RegionInfo, tag: str, inner: object, other: object, op: str
     ) -> _Word | None:
-        """``abs(inner) <op> other`` with ``other`` lane-uniform: two sides."""
+        """``abs(inner) <op> other`` with ``other`` lane-uniform: two sides.
+
+        The sides are those of the true absolute value.  The kernel's
+        ``abs`` of its dtype's most negative value wraps to that value, so
+        an operand that can hold it keeps the element-wise form; so does an
+        equality against a bound that can be negative (``abs(x) == -3``
+        holds nowhere, ``x == -3`` does)."""
         x = self.lane_linear(info, inner)
         y = self.lane_linear(info, other)
         if x is None or y is None or y.coef != 0:
+            return None
+        inner_dtype = _node_dtype(inner) if isinstance(inner, Node) else None
+        if inner_dtype is None or inner_dtype not in _INT_RANGES:
+            return None
+        if x.value_range(self.chunk_cols)[0] <= _INT_RANGES[inner_dtype][0]:
+            return None
+        if op in ("eq", "ne") and y.lo < 0:
             return None
         if op in ("lt", "le"):
             # |x| < y  <=>  x < y and x > -y
@@ -1757,6 +2075,11 @@ class _HookEmitter:
         lx = self.lane_linear(info, x)
         if lx is None or lx.coef not in (1, -1):
             return None
+        # The first lane's residue is computed in ``Int32`` below: exact
+        # when the uniform part is an ``Int32`` value, and for a power of
+        # two ``m`` in any case (a wrap is a multiple of ``m``).
+        if not lx.fits_int32() and m & (m - 1) != 0:
+            return None
         period_mask = (1 << m) - 1
         # Residues ``r in [0, m)`` with ``r <op> y``: a static word when ``y``
         # is a constant, else built from the period's ``below`` words.
@@ -1769,8 +2092,10 @@ class _HookEmitter:
             return None
         else:
             below = f"_cute_flex_lane_below({{}}, {m})"
-            y_expr = y.uniform_expr()
-            y1_expr = y.add(_Lin.constant(1)).uniform_expr()
+            y_expr = self.lane_limit(y, m)
+            y1_expr = self.lane_limit(y.add(_Lin.constant(1)), m)
+            if y_expr is None or y1_expr is None:
+                return None
             if op == "lt":
                 pattern = below.format(y_expr)
             elif op == "le":
@@ -1788,18 +2113,21 @@ class _HookEmitter:
                 )
         # The first lane's residue ``u0 = u % m``; terms that are multiples
         # of the chunk width (the chunk base) vanish when ``m`` divides it.
-        uniform = dataclasses.replace(lx, coef=0)
+        uniform = lx.uniform()
         if width % m == 0:
             cbase = self.root("cbase")
-            uniform = _Lin(
-                0, tuple(t for t in uniform.terms if t[0] != cbase), uniform.const
+            uniform = dataclasses.replace(
+                uniform, terms=tuple(t for t in uniform.terms if t[0] != cbase)
             )
         if lx.coef == -1:
             # Lanes hold ``u - j``: residue ``r`` sits at ``j = u0 - r``, the
             # reflected pattern rotated left.
             assert isinstance(pattern, int)
             pattern = sum(1 << ((-r) % m) for r in range(m) if pattern & (1 << r))
-        cls = uniform.cls
+        # (A pattern built from the bound is placed where the bound is
+        # computed: a tile-level bound beside an item-level residue would be
+        # read in the item prelude, ahead of its definition.)
+        cls = uniform.cls if isinstance(pattern, int) else max(uniform.cls, y.cls)
         if not uniform.terms:
             u0: int | str = uniform.const % m
         elif m & (m - 1) == 0:
@@ -2036,8 +2364,22 @@ class _HookEmitter:
                 # row index is cast once per item, not once per lane).
                 dim_cls = min(info.nodes[index].cls, load_cls)
                 index_expr = self.value(info, index)
-                self.emit(dim_cls, f"{index_var} = cutlass.Int32({index_expr})")
+                if info.nodes[index].role == "hs":
+                    # A host scalar that is negative counts from the end of
+                    # its dimension, as in the kernel's statement
+                    # (``indexing_strategy.scalar_index_from_the_end``).
+                    self.emit(dim_cls, f"{index_var}_s = cutlass.Int32({index_expr})")
+                    self.emit(
+                        dim_cls,
+                        f"{index_var} = cutlass.Int32(cutlass.select_("
+                        f"{index_var}_s < cutlass.Int32(0), "
+                        f"{index_var}_s + cutlass.Int32({size}), {index_var}_s))",
+                    )
+                else:
+                    self.emit(dim_cls, f"{index_var} = cutlass.Int32({index_expr})")
             else:
+                # (A negative literal was counted from the end when the
+                # region was built, ``flex_match._RegionBuilder``.)
                 constant = _int_constant(index)
                 assert constant is not None
                 index_expr = str(constant)
@@ -2136,7 +2478,16 @@ class _HookEmitter:
         vectors = width * stride * itemsize // _VECTOR_BYTES
         per_vector = _VECTOR_BYTES // itemsize
         coop = self.coop_entry(info, node, meta)
-        key = (meta.aux_index, width, stride, tuple(index_exprs), tuple(proven))
+        # (The run starts at ``gbase + affine.const``: ``t[kv_idx + 4]`` and
+        # ``t[kv_idx]`` read two runs.)
+        key = (
+            meta.aux_index,
+            width,
+            stride,
+            tuple(index_exprs),
+            affine.const,
+            tuple(proven),
+        )
         shared = self.runs.get(key)
         if shared is None and coop is not None:
             shared = self._coop_load(
@@ -2773,6 +3124,7 @@ def _load_chunk_regs(
             width,
             meta.run_stride,
             tuple(indices[:lane_dim]),
+            _lane_offset(info, indices[lane_dim]),
             meta.proven,
         )
         return key, -(-(chunk_cols * meta.run_stride * itemsize) // 4)
@@ -2872,6 +3224,29 @@ def _group_width(infos: Sequence[_RegionInfo]) -> int:
     return max(widths) if widths else 0
 
 
+def flex_load_index_facts(
+    plan: AttentionScorePlan,
+    region: FlexRegion,
+    coord_bounds: Sequence[int | None],
+) -> dict[Node, tuple[tuple[bool, bool], ...]]:
+    """Per table load of ``region`` and index dimension: whether the index
+    is proven inside the table over ``coord_bounds`` (the hook guards every
+    other dimension and reads 0 where the index is outside the table), and
+    whether the index varies with a coordinate.  What a host evaluation of
+    the region needs to give the hook's values (``flex_host_mask``)."""
+    info = _Analyzer(plan, 32, coord_bounds).analyze(region, "m")
+    facts: dict[Node, tuple[tuple[bool, bool], ...]] = {}
+    for node, meta in info.nodes.items():
+        if meta.role != "load":
+            continue
+        indices = cast("Sequence[object]", node.args[1])
+        facts[node] = tuple(
+            (proven, isinstance(index, Node) and bool(info.nodes[index].deps))
+            for index, proven in zip(indices, meta.proven, strict=True)
+        )
+    return facts
+
+
 def flex_prefetch_regs(
     plan: AttentionScorePlan, coord_bounds: Sequence[int | None] | None
 ) -> tuple[int, ...]:
@@ -2923,8 +3298,19 @@ def _coop_key(info: _RegionInfo, node: Node, meta: _NodeInfo) -> tuple[object, .
         meta.aux_index,
         meta.run_stride,
         tuple(indices[:lane_dim]),
+        _lane_offset(info, indices[lane_dim]),
         meta.proven,
     )
+
+
+def _lane_offset(info: _RegionInfo, index: object) -> int:
+    """The constant of a run's lane index (``kv_idx + c``): where the run
+    starts beside the group's first key, so part of what two loads have to
+    share to share a run."""
+    assert isinstance(index, Node)
+    affine = info.nodes[index].affine
+    assert affine is not None
+    return affine.const
 
 
 def _coop_runs(

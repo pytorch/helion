@@ -18,6 +18,10 @@ workspace and arrival counters (``cute_flash_kv_split``).
 
 from __future__ import annotations
 
+import functools
+import struct
+from typing import TYPE_CHECKING
+from typing import NamedTuple
 from typing import cast
 import weakref
 
@@ -26,6 +30,9 @@ from torch.utils.weak import WeakIdKeyDictionary
 
 from ..triton.launcher import stream_queue
 from .stream_capture import stream_capturing
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Cached per ``kv_num_blocks`` tensor behind the four tables' storage pointers
 # and version counters, for the very tensors it was built from
@@ -640,6 +647,7 @@ def flex_item_words(
     heads: int,
     num_pairs: int,
     num_kv: int,
+    guard: FlexDerivedGuard | None = None,
 ) -> torch.Tensor:
     """Per-item KV tile bitmasks of the flex list walk
     (``cute_flash_flex_item_words``).
@@ -656,18 +664,23 @@ def flex_item_words(
     index lists; every walking role reads its words instead of walking the
     lists (one load per word, no dependent chain).  Broadcast tables are
     expanded per ``(b, h)``.  Cached and rebuilt like ``flex_item_table``.
+
+    ``guard`` (a derived walk's, ``flex_derived_tables``): the words the
+    device reads are these while the guard's tensors hold what the tables
+    were derived from and the all-partial words otherwise, selected on the
+    device (``FlexDerivedGuard``).
     """
-    return _flex_item_tables(
-        part_cnt,
-        part_idx,
-        full_cnt,
-        full_idx,
-        q_block=q_block,
-        batch=batch,
-        heads=heads,
-        num_pairs=num_pairs,
-        num_kv=num_kv,
-    ).words
+    geometry = {
+        "q_block": q_block,
+        "batch": batch,
+        "heads": heads,
+        "num_pairs": num_pairs,
+        "num_kv": num_kv,
+    }
+    words = _flex_item_tables(part_cnt, part_idx, full_cnt, full_idx, **geometry).words
+    if guard is None:
+        return words
+    return torch.where(guard.stale, guard.fallback.item_words(**geometry), words)
 
 
 def flex_item_table(
@@ -697,7 +710,9 @@ def flex_item_table(
 
     Cached per ``part_cnt`` tensor and CUDA stream behind the four tables'
     pointers and version counters; rebuilt on every call under CUDA-graph
-    capture.
+    capture.  (A derived walk's guard, ``FlexDerivedGuard``, leaves the order
+    alone: any permutation of the items is a correct order, also for the
+    all-partial words a launch may read instead of these tables'.)
     """
     return _flex_item_tables(
         part_cnt,
@@ -812,6 +827,7 @@ def flex_item_flags(
     num_pairs: int,
     num_kv: int,
     group: int = 0,
+    guard: FlexDerivedGuard | None = None,
 ) -> int:
     """Host flags of the flex list walk's tables, a runtime kernel scalar
     (a plain ``int`` argument: no recompile, the compiled kernel branches
@@ -834,7 +850,40 @@ def flex_item_flags(
     renders that bind them).  0 under CUDA-graph capture and for inference
     tensors, without touching the tables (they are rebuilt on every call
     there, by the words and order arguments): the device loads the tables.
+
+    ``guard`` (a derived walk's): the host cannot know which words the
+    device will select, so the all-full bit is never set (the device loads
+    the words); the identity bit stands (the guard leaves the item order
+    alone).
     """
+    flags = _flex_item_flags(
+        part_cnt,
+        part_idx,
+        full_cnt,
+        full_idx,
+        q_block=q_block,
+        batch=batch,
+        heads=heads,
+        num_pairs=num_pairs,
+        num_kv=num_kv,
+        group=group,
+    )
+    return flags if guard is None else flags & FLEX_FLAG_IDENTITY_ORDER
+
+
+def _flex_item_flags(
+    part_cnt: torch.Tensor,
+    part_idx: torch.Tensor,
+    full_cnt: torch.Tensor,
+    full_idx: torch.Tensor,
+    *,
+    q_block: int,
+    batch: int,
+    heads: int,
+    num_pairs: int,
+    num_kv: int,
+    group: int,
+) -> int:
     tables = (part_cnt, part_idx, full_cnt, full_idx)
     hit = _flex_last_lookup(tables, (q_block, batch, heads, num_pairs, num_kv, group))
     if hit is not None:
@@ -855,3 +904,370 @@ def flex_item_flags(
         assert entry.flag_bits is not None
         entry.flags = _flex_flags_from_bits(entry.flag_bits)
     return entry.flags
+
+
+# The derived KV walk (``FlexKvWalk.derived``): BlockMask-format tables built
+# on the host from the kernel's mask predicate.  One entry per predicate
+# ``key``, geometry and CUDA stream, holding the tables of the last tensors
+# and scalars the predicate was evaluated on (``_FlexDerivedEntry``).  The
+# tables decide which KV tiles the kernel visits, so tables that no longer
+# describe the tensors would silently drop or admit keys.  Two things keep
+# that from happening: the identities, storage pointers and version
+# counters of the tensors decide on the host whether the tables are built
+# again, and a comparison of the tensors with the copies the tables were
+# built from decides on the device whether a launch reads them
+# (``FlexDerivedGuard``).  Per stream because an entry is published when
+# its build is enqueued: a launch on another stream could read tables the
+# first stream has not finished writing.  (A stream is its queue, as for the
+# item tables above: the launcher's ``stream_queue`` of the current stream
+# of the tensors' device, which is also the stream that is asked whether it
+# captures, ``stream_capturing``.)  An entry derived from tensors is
+# dropped when one of them dies (``_flex_derived_forget``).  An entry of the
+# coordinates alone has one answer per geometry and stays, since a
+# CUDA-graph capture may have recorded its tables; an entry of host scalars
+# (never recorded by a capture, which evaluates such a predicate itself)
+# is replaced when their values change.
+_FLEX_DERIVED_CACHE: dict[tuple[object, ...], _FlexDerivedEntry] = {}
+# Mask elements evaluated at once (the predicate's int32 temporaries are a
+# few times this many bytes times four).
+_FLEX_DERIVED_CHUNK_ELEMS = 1 << 24
+_FLEX_DERIVED_TILE = 128
+
+
+class _FlexDerivedFallback:
+    """The tables of one geometry that list every tile as partial (the walk
+    visits every tile and the mask hook decides every element from the
+    tensors as they are), with the item words built from them
+    (``flex_item_words``), one table per item geometry."""
+
+    __slots__ = ("tables", "words")
+
+    def __init__(
+        self, tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ) -> None:
+        self.tables = tables
+        self.words: dict[tuple[int, ...], torch.Tensor] = {}
+
+    def item_words(
+        self, *, q_block: int, batch: int, heads: int, num_pairs: int, num_kv: int
+    ) -> torch.Tensor:
+        key = (q_block, batch, heads, num_pairs, num_kv)
+        words = self.words.get(key)
+        if words is None:
+            _order, words, _bits = _build_flex_item_tables(
+                *self.tables,
+                q_block=q_block,
+                batch=batch,
+                heads=heads,
+                num_pairs=num_pairs,
+                num_kv=num_kv,
+            )
+            self.words[key] = words
+        return words
+
+
+class FlexDerivedGuard(NamedTuple):
+    """What one launch of a derived walk needs to read tables that were
+    built earlier: ``stale``, a 0-d boolean on the device that is true when
+    a tensor the mask predicate loads no longer holds what the tables were
+    derived from, and the all-partial tables to read then.
+
+    The tables are cached behind the tensors' version counters, which a
+    write through torch bumps.  Other writes do not: a CUDA-graph replay of
+    whatever produces the tensor, a store through its raw pointer, a store
+    by a Helion kernel.  So every launch that takes cached tables compares
+    the tensors with the copies taken when the tables were built, on the
+    device, in the launch's stream order, and hands the kernel
+    ``torch.where(stale, all-partial, cached)`` for each table that says
+    which tiles a row reads (``flex_item_words``, ``flex_guarded_table``;
+    the item order is only an order).  No value is read back to the host.
+    A launch whose tensors changed that
+    way is correct and slower (the hook runs on every tile), and stays so
+    until a write through torch, or
+    ``torch.autograd.graph.increment_version``, has the tables built again.
+    """
+
+    stale: torch.Tensor
+    fallback: _FlexDerivedFallback
+
+
+class _FlexDerivedEntry(NamedTuple):
+    """One cache entry of ``flex_derived_tables``: weak references to the
+    tensors the predicate loads, their ``(versions, pointers)``, the scalar
+    values, the tables, the tensors' contents when the tables were built
+    (``_flex_table_bytes``) and the all-partial tables (the last two None
+    without such tensors)."""
+
+    refs: tuple[weakref.ref, ...]
+    state: tuple[object, object]
+    scalars: tuple[object, ...]
+    tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    snapshot: torch.Tensor | None
+    fallback: _FlexDerivedFallback | None
+
+
+def _flex_derived_forget(geometry: tuple[object, ...], ref: weakref.ref) -> None:
+    """Drop the cache entry of ``geometry`` when ``ref``, a tensor it was
+    derived from, has died (a later entry of the same geometry, built from
+    other tensors, is left alone)."""
+    entry = _FLEX_DERIVED_CACHE.get(geometry)
+    if entry is not None and any(held is ref for held in entry.refs):
+        del _FLEX_DERIVED_CACHE[geometry]
+
+
+def _flex_table_bytes(
+    tables: tuple[torch.Tensor, ...], *, copy: bool = False
+) -> torch.Tensor:
+    """The contents of ``tables`` as one flat byte tensor: what a snapshot
+    holds (``copy``: a tensor of its own) and what a launch compares with
+    it (a view of a single unit-stride table, else a new tensor).  By
+    bytes, so a NaN entry equals itself and 0.0 differs from -0.0, and the
+    tables of one comparison need not share a dtype."""
+    flat = []
+    for table in tables:
+        elements = table.detach().reshape(-1)
+        # A dtype view needs a unit stride.  ``reshape`` gives one unless it
+        # returned a view of a strided, expanded or one-element table (which
+        # torch calls contiguous whatever its stride); such a view, and a
+        # view of the one table the caller wants a copy of, is copied.
+        if elements.stride(0) != 1 or (
+            copy
+            and len(tables) == 1
+            and elements.untyped_storage().data_ptr()
+            == table.untyped_storage().data_ptr()
+        ):
+            # (A plain ``clone`` keeps the strides of such a tensor.)
+            elements = elements.clone(memory_format=torch.contiguous_format)
+        flat.append(elements.view(torch.uint8))
+    return flat[0] if len(flat) == 1 else torch.cat(flat)
+
+
+def _flex_tables_changed(
+    tables: tuple[torch.Tensor, ...], snapshot: torch.Tensor
+) -> torch.Tensor:
+    """A 0-d boolean, true when ``tables`` no longer hold ``snapshot``
+    (device operations only: nothing is read back)."""
+    return torch.ne(_flex_table_bytes(tables), snapshot).any()
+
+
+def flex_guarded_table(
+    derived: tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, FlexDerivedGuard | None
+    ],
+    index: int,
+) -> torch.Tensor:
+    """Table ``index`` of a derived walk (``flex_derived_tables``) as the
+    device reads it: the all-partial table when the launch's guard finds
+    the walk's tensors changed.  For the renders whose device body reads
+    the four tables themselves (the register bitmasks,
+    ``cute_flash_flex_item_words=False``); the others read the item tables,
+    which take the guard."""
+    table, guard = derived[index], derived[4]
+    assert isinstance(table, torch.Tensor)
+    if guard is None:
+        return table
+    return torch.where(guard.stale, guard.fallback.tables[index], table)
+
+
+def _flex_tables_from_membership(
+    dense: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """BlockMask-format ``(Bm, 1, R)`` counts and ``(Bm, 1, R, num_kv)`` tile
+    ids (ascending, the members first) of a ``(Bm, R, num_kv)`` boolean
+    membership; static shapes only (legal inside a CUDA-graph capture)."""
+    count = dense.sum(dim=-1, dtype=torch.int32)
+    order = torch.argsort(dense.to(torch.int8), dim=-1, descending=True, stable=True)
+    return (
+        count.unsqueeze(1).contiguous(),
+        order.to(torch.int32).unsqueeze(1).contiguous(),
+    )
+
+
+def _build_flex_derived_tables(
+    mask_fn: Callable[..., torch.Tensor] | None,
+    aux: tuple[torch.Tensor, ...],
+    scalars: tuple[object, ...],
+    *,
+    q_seq: int,
+    kv_seq: int,
+    batch: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate the mask predicate over every (query row, key) pair, a few
+    query tiles at a time, and reduce it to tile membership: a 128 x 128
+    tile pair with no kept element is in neither list, one with every
+    element kept is in the full list and any other in the partial list (a
+    ragged last tile is never full).  ``mask_fn`` None (a predicate the host
+    cannot evaluate: it reads the scores, or holds a float) lists every
+    tile as partial."""
+    tile = _FLEX_DERIVED_TILE
+    rows = -(-q_seq // tile)
+    num_kv = -(-kv_seq // tile)
+    if mask_fn is None:
+        part = torch.ones((batch, rows, num_kv), dtype=torch.bool, device=device)
+        full = torch.zeros_like(part)
+    else:
+        part = torch.empty((batch, rows, num_kv), dtype=torch.bool, device=device)
+        full = torch.empty_like(part)
+        kv_idx = torch.arange(kv_seq, dtype=torch.int32, device=device).view(1, 1, -1)
+        h_idx = torch.zeros((1, 1, 1), dtype=torch.int32, device=device)
+        per_tile = tile * kv_seq
+        batch_step = max(1, min(batch, _FLEX_DERIVED_CHUNK_ELEMS // per_tile))
+        tile_step = max(1, _FLEX_DERIVED_CHUNK_ELEMS // (batch_step * per_tile))
+        for b0 in range(0, batch, batch_step):
+            b1 = min(batch, b0 + batch_step)
+            b_idx = torch.arange(b0, b1, dtype=torch.int32, device=device).view(
+                -1, 1, 1
+            )
+            for t0 in range(0, rows, tile_step):
+                t1 = min(rows, t0 + tile_step)
+                q_idx = torch.arange(
+                    t0 * tile, min(t1 * tile, q_seq), dtype=torch.int32, device=device
+                ).view(1, -1, 1)
+                keep = mask_fn(b_idx, h_idx, q_idx, kv_idx, *aux, *scalars)
+                if keep.dtype != torch.bool:
+                    keep = keep != 0
+                keep = torch.broadcast_to(keep, (b1 - b0, q_idx.shape[1], kv_seq))
+                pad_rows = (t1 - t0) * tile - q_idx.shape[1]
+                pad_cols = num_kv * tile - kv_seq
+                if pad_rows or pad_cols:
+                    keep = torch.nn.functional.pad(keep, (0, pad_cols, 0, pad_rows))
+                kept = keep.reshape(b1 - b0, t1 - t0, tile, num_kv, tile).sum(
+                    dim=(2, 4), dtype=torch.int32
+                )
+                part[b0:b1, t0:t1] = (kept > 0) & (kept < tile * tile)
+                full[b0:b1, t0:t1] = kept == tile * tile
+    return (
+        *_flex_tables_from_membership(part),
+        *_flex_tables_from_membership(full),
+    )
+
+
+def flex_derived_tables(
+    like: torch.Tensor,
+    mask_fn: Callable[..., torch.Tensor] | None,
+    aux: tuple[torch.Tensor, ...] = (),
+    scalars: tuple[object, ...] = (),
+    *,
+    key: str,
+    q_seq: int,
+    kv_seq: int,
+    batch: int,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, FlexDerivedGuard | None
+]:
+    """The BlockMask-format tables of a derived KV walk
+    (``FlexKvWalk.derived``): ``(partial count, partial index, full count,
+    full index, guard)`` with the ``(batch, 1, R)`` / ``(batch, 1, R,
+    num_kv)`` int32 geometry the list walk's host tables are built from
+    (``flex_item_table``, ``flex_item_words``, ``flex_item_flags``), 128-row
+    query blocks and 128-wide KV tiles.
+
+    ``mask_fn(b_idx, h_idx, q_idx, kv_idx, *aux, *scalars)`` is the kernel's
+    mask predicate as the generated module renders it (broadcast int32
+    coordinate tensors in, a boolean tensor out; None when the predicate
+    reads the scores or holds a float, which is left to the device hook);
+    ``aux`` are the host tensors it loads, ``scalars``
+    its host scalars and ``batch`` the batch-head count it distinguishes (1
+    when it does not read ``b``).  ``like`` gives the device.  ``key``
+    identifies the predicate across generated modules (the autotuner
+    compiles one per config).
+
+    The tables are exact: the predicate is evaluated over every (query row,
+    key) pair, like ``torch.nn.attention.flex_attention.create_block_mask``.
+    They are cached per predicate, geometry and CUDA stream, and built
+    again when ``aux`` holds another tensor, a tensor's version counter
+    moved (a write through torch) or a scalar has another value.  Tensors
+    without a version counter (inference tensors) build them on every call.
+
+    A cached entry is not trusted on those grounds alone.  ``guard``
+    (``FlexDerivedGuard``; None when the tables were built by this call or
+    the predicate loads no tensor) compares ``aux`` with the contents the
+    tables were derived from, on the device, and the kernel reads the
+    all-partial tables when they differ.  A write that leaves the version
+    counter alone (a CUDA-graph replay of the tensor's producer, a store
+    through its raw pointer or by a Helion kernel) therefore changes which
+    tables the next launch reads without the host reading anything back;
+    such a launch computes the kernel's statements on every tile, slower,
+    until the tables are built again (a write through torch, or
+    ``torch.autograd.graph.increment_version(tensor)``).  The comparison
+    costs a few device operations per launch over ``aux``.
+
+    Under a CUDA-graph capture a predicate that reads tensors or host
+    scalars is evaluated inside the capture and never cached: a replay
+    recomputes the tables from the tensors it reads (the scalars are the
+    capture's, like the kernel's own), in the graph's memory, and no later
+    launch can free tables a graph points to.  A predicate of the
+    coordinates alone has one answer per geometry; its entry is never
+    replaced, so a capture may record it.
+    """
+    device = like.device
+    capturing = False
+    stream: object = None
+    if like.is_cuda:
+        # The stream of the key is the one that is asked: the current stream
+        # of ``like``'s device, which need not be the thread's current
+        # device.  The key takes its queue, as the item tables' does.
+        index = device.index
+        stream = torch._C._cuda_getCurrentRawStream(index)
+        if stream:
+            capturing = stream_capturing(index, stream)
+            stream = stream_queue(stream)
+    geometry = (key, q_seq, kv_seq, batch, device, stream)
+    versions = _flex_table_versions(aux)
+    state = (versions, tuple(table.data_ptr() for table in aux))
+    # Floats by their bits: +0.0 and -0.0 compare equal and can give other
+    # masks (a division by the scalar), and a NaN is never equal to itself.
+    scalar_key = tuple(
+        struct.pack("d", scalar) if isinstance(scalar, float) else scalar
+        for scalar in scalars
+    )
+    cacheable = versions is not None and not (capturing and (aux or scalars))
+    if cacheable:
+        cached = _FLEX_DERIVED_CACHE.get(geometry)
+        if (
+            cached is not None
+            and cached.state == state
+            and cached.scalars == scalar_key
+            and all(ref() is table for ref, table in zip(cached.refs, aux, strict=True))
+        ):
+            if cached.fallback is None or cached.snapshot is None:
+                return (*cached.tables, None)
+            stale = _flex_tables_changed(aux, cached.snapshot)
+            return (*cached.tables, FlexDerivedGuard(stale, cached.fallback))
+
+    def build(
+        predicate: Callable[..., torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _build_flex_derived_tables(
+            predicate,
+            aux,
+            scalars,
+            q_seq=q_seq,
+            kv_seq=kv_seq,
+            batch=batch,
+            device=device,
+        )
+
+    # The copy first: on this stream it holds what the build below reads.
+    keep = cacheable and not capturing
+    snapshot = _flex_table_bytes(aux, copy=True) if keep and aux else None
+    built = build(mask_fn)
+    if keep:
+        # An entry is dropped with the first of its tensors (no later call
+        # can match it, and its tables, copy and all-partial tables are
+        # device memory).  An entry without tensors stays, one per
+        # predicate, geometry and stream: a CUDA graph may have recorded the
+        # tables of a predicate of the coordinates alone (and of the
+        # all-partial lists), and an entry of host scalars is replaced when
+        # they change.
+        forget = functools.partial(_flex_derived_forget, geometry)
+        _FLEX_DERIVED_CACHE[geometry] = _FlexDerivedEntry(
+            tuple(weakref.ref(table, forget) for table in aux),
+            state,
+            scalar_key,
+            built,
+            snapshot,
+            _FlexDerivedFallback(build(None)) if aux else None,
+        )
+    return (*built, None)
