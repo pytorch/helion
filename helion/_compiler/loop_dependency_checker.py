@@ -23,6 +23,7 @@ from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import index_ranges
 from .tile_dependency import kernel_evaluator
 from .tile_dependency import loop_carried
+from .utils import dim_subscripts
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -814,20 +815,9 @@ def intra_loop_raw_reread_block_ids(
     Such a loop cannot be warp-specialized: Triton's warp specialization
     distributes the body over partitions by data flow, and the CTA barrier
     Helion emits between the two accesses is split per partition."""
-    from .device_ir import ForLoopGraphInfo
-
-    regions: list[tuple[int, list[int], bool]] = [
-        (graph_id, block_ids, False)
-        for graph_id, block_ids in zip(root_graph_ids, grid_block_ids, strict=True)
-    ]
-    regions.extend(
-        (info.graph_id, info.block_ids, True)
-        for info in graphs
-        if isinstance(info, ForLoopGraphInfo)
-    )
     result: set[int] = set()
     proofs = _Proofs(graphs)
-    for graph_id, block_ids, loop in regions:
+    for graph_id, block_ids, loop in _loops(graphs, root_graph_ids, grid_block_ids):
         marker = _IntraLoopRawBarrierMarker(graphs, proofs, backend, mark=False)
         start = _Pending()
         if loop:
@@ -836,6 +826,59 @@ def intra_loop_raw_reread_block_ids(
             )
         marker.run_graph(graph_id, start)
         if marker.barriered:
+            result.update(block_ids)
+    return result
+
+
+def _loops(
+    graphs: Sequence[GraphInfo],
+    root_graph_ids: Sequence[int],
+    grid_block_ids: Sequence[Sequence[int]],
+) -> list[tuple[int, Sequence[int], bool]]:
+    """The graph and the block ids of each loop, and whether it is a loop of the
+    device: first the grid loops of the roots."""
+    from .device_ir import ForLoopGraphInfo
+
+    return [
+        *(
+            (graph_id, block_ids, False)
+            for graph_id, block_ids in zip(root_graph_ids, grid_block_ids, strict=True)
+        ),
+        *(
+            (info.graph_id, info.block_ids, True)
+            for info in graphs
+            if isinstance(info, ForLoopGraphInfo)
+        ),
+    ]
+
+
+def tile_dependent_block_ids(
+    graphs: Sequence[GraphInfo],
+    root_graph_ids: Sequence[int],
+    grid_block_ids: Sequence[Sequence[int]],
+) -> set[int]:
+    """Block ids of the loops, grid loops included, whose result may depend on which
+    of their elements share a tile: one may write what another reaches, as in
+
+        x[i, j] = hl.load(x, [rows[i, j], cols[i, j]])
+        x[i, 0] = x[i, 0] + 1
+
+    but not in ``x[i, j] = x[i, j] * 2``.  Two elements that one op stores to one
+    place count in a loop of the device, whose last tile wins.  Tiles of the grid
+    run in any order."""
+    result: set[int] = set()
+    proofs = _Proofs(graphs)
+    for graph_id, block_ids, in_order in _loops(graphs, root_graph_ids, grid_block_ids):
+        issued = graph_accesses(graphs, graph_id)
+        # Those of any tile of the loop, for each of its own.
+        others = issued.carried(tuple(block_ids), finished=True)
+        if any(
+            (in_order or (other.node, other.kind) != (access.node, access.kind))
+            and not _own_elements(other, access, block_ids, in_order=in_order)
+            and _meets(other, access, reads=True, proofs=proofs)
+            for other in others.accesses
+            for access in issued.accesses
+        ):
             result.update(block_ids)
     return result
 
@@ -1464,6 +1507,56 @@ def _meets(earlier: _Access, later: _Access, *, reads: bool, proofs: _Proofs) ->
     ):
         return False
     return not proofs.apart(earlier, later)
+
+
+def _own_elements(
+    first: _Access, second: _Access, block_ids: Sequence[int], *, in_order: bool
+) -> bool:
+    """Whether no two elements of the loop over ``block_ids`` reach one place through
+    the two accesses: they index one tensor, and each tile of the loop the same
+    dimension in both.
+
+    In a loop of the device (``in_order``) no two rows of the tensor may overlap,
+    either (``CompileEnvironment.rows_lie_apart``).  On the grid the tiles run at once,
+    so a store to rows that overlap has no defined result there in any tiles.
+
+    A dimension of one element counts only if it covers the tile's extent.  Else every
+    index of a longer tile reaches it.  A call with more elements in a dimension that
+    the loop loads from is bound on its own
+    (``CompileEnvironment.resolve_broadcast_dim``)."""
+    from .compile_environment import CompileEnvironment
+
+    target = target_tensor(first.node.args[0])
+    if (
+        not first.reach == second.reach == "indexed"
+        or target is None
+        or target is not target_tensor(second.node.args[0])
+    ):
+        return False
+    env = CompileEnvironment.current()
+    if in_order and not env.rows_lie_apart(target):
+        return False
+    tiles: dict[sympy.Basic, int] = {
+        env.block_sizes[block_id].symbol(): block_id for block_id in block_ids
+    }
+    sizes = target.size()
+
+    def tiled_dims(index: object) -> set[tuple[int, int]]:
+        if not isinstance(index, (list, tuple)):
+            return set()  # the flat offsets of a packed load
+        return {
+            (dim, block_id)
+            for dim, entry in dim_subscripts(len(sizes), index)
+            if isinstance(entry, Node)
+            and isinstance(value := entry.meta["val"], torch.SymInt)
+            and (block_id := tiles.get(value._sympy_())) is not None
+            and (
+                env.size_hint(sizes[dim]) != 1 or env.covers_tiles(sizes[dim], block_id)
+            )
+        }
+
+    shared = tiled_dims(first.node.args[1]) & tiled_dims(second.node.args[1])
+    return {block_id for _, block_id in shared} == {*block_ids}
 
 
 def _keeps_threads(

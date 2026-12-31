@@ -562,6 +562,19 @@ def tensor_input_sources(
     )
 
 
+def rows_overlap(sizes: typing.Sequence[int], strides: typing.Sequence[int]) -> bool:
+    """Whether two indices of a tensor of ``sizes`` and ``strides`` may name one
+    element: with its dims of more than one element ordered by stride, one's stride
+    does not pass the offsets that the ones below it reach."""
+    reach = 0
+    for stride, size in sorted(zip(strides, sizes, strict=True)):
+        if size > 1:
+            if stride <= reach:
+                return True
+            reach += stride * (size - 1)
+    return False
+
+
 def tensor_descriptor_layout_signature_from_strides(
     strides: typing.Sequence[int | torch.SymInt | sympy.Integer],
     element_size: int,
@@ -1290,6 +1303,9 @@ class CompileEnvironment:
         # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
         self.host_changed_tensor_storage = False
         self.host_written_tensors: set[torch.Tensor] = set()
+        # The storages of the tensors that the host code gives strides of its own
+        # (``rows_lie_apart``).
+        self.restrided_storages: set[torch.UntypedStorage] = set()
         # Whether the host code calls what the trace cannot see into
         # (``possibly_written_arg_indices``).
         self.host_calls_opaque_code = False
@@ -3221,6 +3237,52 @@ class CompileEnvironment:
                 return False
             reach = reach + (size - 1) * stride
         return True
+
+    def rows_lie_apart(self, tensor: torch.Tensor) -> bool:
+        """Whether two indices of ``tensor`` never name one element in the calls that
+        the binding serves: by a proof (``layout_is_non_overlapping``), or because it is
+        an argument, an allocation or a view of one, and none of these overlaps itself
+        in the call that made the binding.
+
+        With dynamic shapes the key leaves an argument's strides open, but it says
+        which arguments overlap themselves (``rows_overlap``): a call with such an
+        argument has a binding of its own.  A view overlaps itself in one call and not
+        in another only if the host code gives it strides, as
+        ``x.as_strided((8, 12), (x.size(0), 1))`` does (``restrided_storages``).
+
+        Inductor lowers a kernel from example inputs, with a stride of 1 for each that
+        the graph keeps open (``traced_strides_hold``).  They count as usual ones: a
+        graph holds an argument whose rows overlap densely, so what two rows share is
+        wrong there in any tiles."""
+        if self.layout_is_non_overlapping(tensor):
+            return True
+        storage = tensor.untyped_storage()
+        bases = [
+            base
+            for base in (*self.input_sources, *self._torch_laid_out_allocations)
+            if base.untyped_storage() == storage
+        ]
+        if (
+            not bases
+            or storage in self.restrided_storages
+            or not all(
+                _is_supported_tensor_input_source(self.input_sources[base])
+                for base in bases
+                if base in self.input_sources
+            )
+        ):
+            return False
+        if self._binds_inductor_lowering:
+            return not any(
+                type(stride) is int and stride == 0 for stride in tensor.stride()
+            )
+        return not any(
+            rows_overlap(
+                [self.size_hint(size) for size in value.size()],
+                [self.size_hint(stride) for stride in value.stride()],
+            )
+            for value in (tensor, *bases)
+        )
 
     def tensor_has_runtime_layout(self, tensor: torch.Tensor) -> bool:
         return tensor.untyped_storage() in self._runtime_layout_storages
@@ -6201,11 +6263,11 @@ class CompileEnvironment:
             specialized_strides=frozenset(self.specialized_strides),
         )
 
-    def restore_codegen_facts(self, facts: CodegenFacts) -> None:
+    def restore_codegen_facts(self, facts: CodegenFacts) -> bool:
         """Return the shape facts to ``facts``: the guards recorded since, and
         the sizes and strides they keyed (``resolve_broadcast_dim``'s size 1,
         ``is_singleton_size``), are forgotten.  Facts as they were are left
-        alone, the ShapeEnv's caches with them."""
+        alone, the ShapeEnv's caches with them.  Whether any were forgotten."""
         assert isinstance(self.shape_env, _GuardedShapeEnv)
         if not self.shape_env.learned_since(facts.guards) and (
             self.specialized_vars,
@@ -6218,12 +6280,13 @@ class CompileEnvironment:
             facts.keyed_size_equalities,
             facts.specialized_strides,
         ):
-            return
+            return False
         self.shape_env.restore_guard_state(facts.guards)
         self.specialized_vars = set(facts.specialized_vars)
         self.singleton_vars = set(facts.singleton_vars)
         self.keyed_size_equalities = set(facts.keyed_size_equalities)
         self.specialized_strides = set(facts.specialized_strides)
+        return True
 
     def is_singleton_size(self, size: int | torch.SymInt) -> bool:
         """Specialize input singletons without fixing configurable tile extents.
@@ -6287,12 +6350,21 @@ class CompileEnvironment:
             # is fixed by the config, not by the inputs: a guard would settle
             # it for whichever config compiled first.
             return
+        if not self.covers_tiles(size, block_id, offset):
+            bool(size == 1)
+
+    def covers_tiles(
+        self,
+        size: int | torch.SymInt,
+        block_id: int,
+        offset: int | torch.SymInt = 0,
+    ) -> bool:
+        """Whether a tensor dim of ``size`` provably covers the extent that block
+        ``block_id`` tiles, plus ``offset``."""
         extent = self.block_sizes[self.canonical_block_id(block_id)].size
-        if isinstance(extent, (int, torch.SymInt)) and self.known_nonnegative(
+        return isinstance(extent, (int, torch.SymInt)) and self.known_nonnegative(
             _to_sympy(size - extent - offset)
-        ):
-            return
-        bool(size == 1)
+        )
 
     def known_nonnegative(self, expression: sympy.Expr) -> bool:
         """Prove ``expression >= 0`` without adding a specialization guard."""

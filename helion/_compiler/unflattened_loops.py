@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import sympy
 import torch
 from torch.fx import Node
+from torch.utils._pytree import tree_leaves
 
 from ..language import atomic_ops
 from ..language import memory_ops
@@ -15,10 +16,15 @@ from ..language._tracing_ops import _for_loop
 from ..language._tracing_ops import _for_loop_step
 from ..language._tracing_ops import _if
 from ..language._tracing_ops import _while_loop
+from ..language.inline_triton_ops import inline_triton
+from ..language.inline_triton_ops import triton_kernel
 from ..language.reduce_ops import _reduce
 from ..language.scan_ops import _associative_scan
 from .compile_environment import CompileEnvironment
+from .compile_environment import FixedBlockSizeSource
+from .host_function import HostFunction
 from .inductor_lowering import ReductionLowering
+from .loop_dependency_checker import tile_dependent_block_ids
 from .tile_strategy import FlattenedTileStrategy
 
 if TYPE_CHECKING:
@@ -58,6 +64,9 @@ def pin_unflattened_loops(device_ir: DeviceIR) -> None:
     their targets once the graphs' lowerings are prepared, whichever
     lowering a backend gave them.  A tile whose ``tile.block_size`` the
     kernel reads as a value is pinned as well (``block_size_value_block_ids``).
+
+    So is a loop with a stated block that its result depends on
+    (``_pin_stated_tiles``).
     """
     env = CompileEnvironment.current()
     for block_id in block_size_value_block_ids(device_ir.graphs):
@@ -72,6 +81,83 @@ def pin_unflattened_loops(device_ir: DeviceIR) -> None:
                 env.block_sizes[lowering.block_index].pin_unflattened()
             for size in _extents_along(node, compacted):
                 env.pin_unflattened_along(size)
+    _pin_stated_tiles(device_ir)
+
+
+def _pin_stated_tiles(device_ir: DeviceIR) -> None:
+    """Pin unflattened each loop that the kernel states a block size of, a
+    ``block_size``, or one size or a minimum of ``hl.register_block_size``, if its
+    result may depend on which of its elements share a tile.  In
+
+        for i, j in hl.tile(x.size(), block_size=[None, 64]):
+            y[i, j] = x[i, j] + 1
+            x[i, j] = hl.load(y, [rows[i, j], cols[i, j]])
+
+    a tile holds whole rows of a 4096 x 60 ``x``.  Flattened, a tile of 64 elements
+    holds the end of one row and the start of the next.  It loaded what the tile
+    with the rest of the row had not stored yet."""
+    env = CompileEnvironment.current()
+    spec = env.config_spec
+    stated = {
+        block.block_id
+        for block in env.block_sizes
+        if isinstance(block.block_size_source, FixedBlockSizeSource)
+    } | {
+        block.block_id
+        for block in spec.block_sizes
+        if (bounds := block.registered_bounds) is not None
+        and (bounds[0] > 1 or block.only_size is not None)
+    }
+    stated &= {
+        block_id
+        for loop in (*spec.flatten_loops, *spec.cute_reflatten_candidates)
+        if not loop.pinned
+        for block_id in loop.block_ids
+    }
+    if not stated:
+        return
+    facts = env.codegen_facts()
+    # The walk reads the IR's task origins (index ranges).
+    with HostFunction.current().lent_device_ir(device_ir):
+        dependent = tile_dependent_block_ids(
+            device_ir.graphs, device_ir.root_ids, device_ir.grid_block_ids
+        )
+    if env.restore_codegen_facts(facts):
+        # A proof compared a specialized stride (``known_stride``), which fixes sizes to
+        # those of this call.  The code keeps them open, so the proof does not hold.
+        dependent = stated
+    for block_id in stated & (dependent | _grouped_block_ids(device_ir.graphs)):
+        env.block_sizes[block_id].pin_unflattened()
+
+
+def _grouped_block_ids(graphs: Sequence[GraphInfo]) -> set[int]:
+    """Block ids of the tiles whose elements an op takes together: an operand has a
+    dim of the block's extent and the result has none, as in
+    ``hl.reduce(torch.maximum, v)`` and ``v.reshape(32)`` of a 2 x 16 tile.  A
+    snippet may do so with each tile it is given."""
+    env = CompileEnvironment.current()
+
+    def tiled(tensors: list[torch.Tensor]) -> set[int]:
+        ids = (env.get_block_id(size) for t in tensors for size in t.size())
+        return {block_id for block_id in ids if block_id is not None}
+
+    def tensors(value: object) -> list[torch.Tensor]:
+        return [leaf for leaf in tree_leaves(value) if isinstance(leaf, torch.Tensor)]
+
+    grouped: set[int] = set()
+    for graph_info in graphs:
+        for node in graph_info.graph.nodes:
+            if node.op != "call_function" or node.target in _CONTROL_FLOW:
+                continue
+            result = tensors(node.meta.get("val"))
+            if node.target in (inline_triton, triton_kernel):
+                result = []
+            elif not result:
+                continue  # a store, or a size read off a tile
+            for operand in node.all_input_nodes:
+                if isinstance(value := operand.meta.get("val"), torch.Tensor):
+                    grouped |= tiled([value]) - tiled(result)
+    return grouped
 
 
 # The memory ops whose second argument is a subscript list (a prefetch, which

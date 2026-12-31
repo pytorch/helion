@@ -683,12 +683,29 @@ def _held_symbols(
     return held
 
 
-class _HostWrites(TorchDispatchMode):
-    """Collect actual mutable operands, including out= and Python wrappers."""
+# The ops that lay a tensor out by strides, or by steps, of the caller's.
+_RESTRIDES = frozenset(
+    {
+        torch.ops.aten.as_strided,
+        torch.ops.aten.as_strided_,
+        torch.ops.aten.empty_strided,
+        torch.ops.aten.new_empty_strided,
+        torch.ops.aten.set_,
+        torch.ops.aten.unfold,
+    }
+)
 
-    def __init__(self, written: set[torch.Tensor]) -> None:
+
+class _HostWrites(TorchDispatchMode):
+    """Collect actual mutable operands, including out= and Python wrappers, and the
+    storages of the tensors that a call restrides."""
+
+    def __init__(
+        self, written: set[torch.Tensor], restrided: set[torch.UntypedStorage]
+    ) -> None:
         super().__init__()
         self.written = written
+        self.restrided = restrided
 
     def __torch_dispatch__(
         self,
@@ -708,7 +725,10 @@ class _HostWrites(TorchDispatchMode):
                     self.written.update(
                         v for v in tree_leaves(value) if isinstance(v, torch.Tensor)
                     )
-        return func(*args, **(kwargs or {}))
+        result = func(*args, **(kwargs or {}))
+        if func.overloadpacket in _RESTRIDES and isinstance(result, torch.Tensor):
+            self.restrided.add(result.untyped_storage())
+        return result
 
 
 class _TensorsReadAsNumbers(TorchDispatchMode):
@@ -800,7 +820,7 @@ def _called_on_proxies(
     reads = _TensorsReadAsNumbers() if host_tensors else None
     with (
         reads or contextlib.nullcontext(),
-        _HostWrites(env.host_written_tensors)
+        _HostWrites(env.host_written_tensors, env.restrided_storages)
         if origin.is_host()
         else contextlib.nullcontext(),
     ):

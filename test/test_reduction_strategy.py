@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import operator
 import re
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
@@ -36,6 +38,7 @@ from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.exc import ReductionOnNonTile
 import helion.language as hl
+from helion.runtime.kernel import _overlaps_itself
 from helion.runtime.settings import _get_backend
 
 pytestmark = pytest.mark.cpu_only
@@ -681,6 +684,354 @@ def test_a_block_size_read_as_a_value_pins_flatten_loops(
             code, (x, lookup), tmp_path / "block_size.py", monkeypatch
         )
         torch.testing.assert_close(out, torch.full_like(x, gain))
+
+
+def _add_one_and_gather(x, y, rows, cols) -> None:
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[None, 16]):
+        y[tile_a, tile_b] = x[tile_a, tile_b] + 1
+        x[tile_a, tile_b] = hl.load(y, [rows[tile_a, tile_b], cols[tile_a, tile_b]])
+
+
+def _gather_with_a_registered_block(x, y, rows, cols) -> None:
+    block = hl.register_block_size(16, 32)
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[None, block]):
+        x[tile_a, tile_b] = hl.load(x, [rows[tile_a, tile_b], cols[tile_a, tile_b]])
+
+
+def _count_in_one_element_per_row(x, y, rows, cols) -> None:
+    count = y[:, :1]
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[1, 16]):
+        count[tile_a, tile_b] = count[tile_a, tile_b] + 1
+
+
+def _scatter_the_rows_in_order(x, y, rows, cols) -> None:
+    for tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile(x.size(), block_size=[1, 16]):
+            hl.store(y, [tile.index[:, None], cols[tile_a, tile_b]], x[tile_a, tile_b])
+
+
+def _scale_by_the_maximum_of_a_tile(x, y, rows, cols) -> None:
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[1, 16]):
+        value = x[tile_a, tile_b]
+        y[tile_a, tile_b] = value / hl.reduce(torch.maximum, value, other=0.0)
+
+
+def _double_rows_that_overlap(x, y, rows, cols) -> None:
+    overlapping = x.as_strided((8, 12), (8, 1))
+    for _tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile(overlapping.size(), block_size=[1, 16]):
+            overlapping[tile_a, tile_b] = overlapping[tile_a, tile_b] * 2
+
+
+def _double_each_row(x, y) -> None:
+    for _tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile([8, 12], block_size=[1, 16]):
+            x[tile_a, tile_b] = x[tile_a, tile_b] * 2
+
+
+def _scale_rows_of_one_registered_size(x, y, rows, cols) -> None:
+    row = hl.register_block_size(1, 1)
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[row, None]):
+        value = x[tile_a, tile_b]
+        y[tile_a, tile_b] = value / hl.reduce(torch.maximum, value, other=0.0)
+
+
+def _scale_by_the_sum_of_a_tile(x, y, rows, cols) -> None:
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[2, 16]):
+        value = x[tile_a, tile_b]
+        y[tile_a, tile_b] = value / value.reshape(32).sum(0)
+
+
+def _scale_by_the_maximum_in_a_snippet(x, y, rows, cols) -> None:
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[1, 16]):
+        value = x[tile_a, tile_b]
+        y[tile_a, tile_b] = hl.inline_triton(
+            "{0} / tl.max({0})", args=(value,), output_like=value
+        )
+
+
+def _double_in_place(x, y, rows, cols) -> None:
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[None, 16]):
+        x[tile_a, tile_b] = x[tile_a, tile_b] * 2
+
+
+def _store_two_shifted_views(x, y, rows, cols) -> None:
+    left, right = y[:, :-1], y[:, 1:]
+    for tile_a, tile_b in hl.tile(left.size(), block_size=[None, 16]):
+        left[tile_a, tile_b] = x[tile_a, tile_b]
+        right[tile_a, tile_b] = -x[tile_a, tile_b]
+
+
+def _scatter_the_rows(x, y, rows, cols) -> None:
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[None, 16]):
+        hl.store(y, [rows[tile_a, tile_b], cols[tile_a, tile_b]], x[tile_a, tile_b])
+
+
+def _gather_with_blocks_of_the_config(x, y, rows, cols) -> None:
+    block = hl.register_block_size(x.size(1))
+    for tile_a, tile_b in hl.tile(x.size(), block_size=[None, block]):
+        x[tile_a, tile_b] = hl.load(x, [rows[tile_a, tile_b], cols[tile_a, tile_b]])
+
+
+# A tile of 16 columns holds a row of 12. A flattened one would hold a row and 4
+# elements of the next.
+_ROWS = 1 + torch.arange(8 * 12, dtype=torch.float32).view(8, 12)
+_ZEROS = torch.zeros(8, 12)
+_SCALED_ROWS = _ROWS / _ROWS.amax(1, keepdim=True)
+# Rows of 12 elements that begin 8 apart, doubled one after the other
+_DOUBLED_ROWS = _ROWS.clone()
+for _row in _DOUBLED_ROWS.as_strided((8, 12), (8, 1)):
+    _row *= 2
+
+
+@pytest.mark.parametrize(
+    ("backend", "fn", "blocks", "expected"),
+    [
+        # Each way in which a result depends on a stated block, on each backend; a lane
+        # runs only the cases of its own backend.
+        *(
+            pytest.param(backend, *case, marks=skipUnlessBackends([backend]))
+            for backend in ("triton", "cute")
+            for case in (
+                (_add_one_and_gather, [1], ((_ROWS + 1).flip(1), _ROWS + 1)),
+                (_gather_with_a_registered_block, [16, 1], (_ROWS.flip(1), _ZEROS)),
+                (
+                    _count_in_one_element_per_row,
+                    [],
+                    (_ROWS, torch.cat([_ZEROS[:, :1] + 1, _ZEROS[:, 1:]], 1)),
+                ),
+                (
+                    _scatter_the_rows_in_order,
+                    [],
+                    (_ROWS, torch.cat([_ROWS[-1:].flip(1), _ZEROS[1:]])),
+                ),
+                (_double_rows_that_overlap, [], (_DOUBLED_ROWS, _ZEROS)),
+                (
+                    _store_two_shifted_views,
+                    [1],
+                    (_ROWS, torch.cat([_ROWS[:, :1], -_ROWS[:, :-1]], 1)),
+                ),
+                (_scale_by_the_maximum_of_a_tile, [], (_ROWS, _SCALED_ROWS)),
+                (_scale_rows_of_one_registered_size, [1, 16], (_ROWS, _SCALED_ROWS)),
+                (
+                    _scale_by_the_sum_of_a_tile,
+                    [],
+                    (
+                        _ROWS,
+                        _ROWS / _ROWS.view(4, 24).sum(1).repeat_interleave(2)[:, None],
+                    ),
+                ),
+                # Each element of the loop has its own elements of x.
+                (_double_in_place, [1], None),
+                # Two elements stored to one place are undefined in any tiles.
+                (_scatter_the_rows, [1], None),
+                # The kernel states no block size that its result could depend on.
+                (_gather_with_blocks_of_the_config, [16, 1], None),
+            )
+        ),
+        pytest.param(
+            "triton",
+            _scale_by_the_maximum_in_a_snippet,
+            [],
+            (_ROWS, _SCALED_ROWS),
+            marks=skipUnlessBackends(["triton"]),
+        ),
+    ],
+)
+@helion._testing.skipIfRefEager("requires compiler IR")
+def test_a_stated_block_that_the_result_depends_on_pins_flatten_loops(
+    backend: str,
+    fn: Callable[..., None],
+    blocks: list[int],
+    expected: tuple[torch.Tensor, torch.Tensor] | None,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    rows = torch.arange(8)[:, None].expand(8, 12).contiguous()
+    cols = torch.arange(11, -1, -1).expand(8, 12).contiguous()
+    args = (_ROWS.clone(), _ZEROS.clone(), rows, cols)
+    with cpu_target():
+        bound = cpu_bind(helion.kernel(fn, backend=backend, static_shapes=True), args)
+        pinned = [spec.pinned for spec in bound.config_spec.flatten_loops]
+        assert pinned == [expected is not None]
+        # (as a search saved it)
+        saved = json.dumps({"block_sizes": blocks, "flatten_loops": [True]})
+        config = bound.config_spec.normalized_config(helion.Config.from_json(saved))
+        assert config.flatten_loops == [expected is None]
+        code = bound.to_code(config)
+    if expected is not None and backend == "triton":
+        interpret_triton_selection(code, args, tmp_path / "kernel.py", monkeypatch)
+        torch.testing.assert_close(args[:2], expected, atol=0, rtol=0)
+
+
+def _add_to_columns(x, y) -> None:
+    for tile_a, tile_b in hl.tile(y.size(), block_size=[None, 16]):
+        x[tile_a, tile_b] = x[tile_a, tile_b] + y[tile_a, tile_b]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize(
+    ("columns", "of_y", "pinned"),
+    [
+        (12, 12, False),
+        # All elements of a row of y add to one place.
+        (1, 12, True),
+        # One element per row, in place
+        (1, 1, False),
+    ],
+)
+@helion._testing.skipIfRefEager("requires compiler IR")
+def test_the_columns_of_a_call_decide_if_a_stated_block_pins(
+    columns: int, of_y: int, pinned: bool
+) -> None:
+    x = torch.zeros(8, columns)
+    y = x if of_y == columns else torch.zeros(8, of_y)
+    kernel = helion.kernel(_add_to_columns, backend=_get_backend(), static_shapes=False)
+    with cpu_target():
+        bound = cpu_bind(kernel, (x, y))
+    assert [spec.pinned for spec in bound.config_spec.flatten_loops] == [pinned]
+
+
+def _double_each_row_of_a_view(x, y) -> None:
+    view = x.T[1:, ::2].T
+    for _tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile([4, 11], block_size=[1, 16]):
+            view[tile_a, tile_b] = view[tile_a, tile_b] * 2
+
+
+def _double_rows_laid_out_by_a_size(x, y) -> None:
+    rows = x.as_strided((8, 12), (x.size(1), 1))
+    for _tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile([8, 12], block_size=[1, 16]):
+            rows[tile_a, tile_b] = rows[tile_a, tile_b] * 2
+
+
+_GLOBAL_ROWS = torch.ones(160).as_strided((8, 12), (20, 1))
+
+
+def _double_global_rows(x, y) -> None:
+    for _tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile([8, 12], block_size=[1, 16]):
+            _GLOBAL_ROWS[tile_a, tile_b] = _GLOBAL_ROWS[tile_a, tile_b] * 2
+
+
+def _double_rows_of_one_argument(x, y) -> None:
+    rows = x if y.size(0) > 3 else y
+    for _tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile([8, 12], block_size=[1, 16]):
+            rows[tile_a, tile_b] = rows[tile_a, tile_b] * 2
+
+
+def _double_columns_of_a_size(x, y) -> None:
+    part = x[:, : y.size(1)]
+    for _tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile([8, part.size(1)], block_size=[1, 16]):
+            part[tile_a, tile_b] = part[tile_a, tile_b] * 2
+
+
+def _double_one_row_expanded(x, y) -> None:
+    rows = x[:1].expand(8, 12)
+    for _tile in hl.tile(1, block_size=1):
+        for tile_a, tile_b in hl.tile([8, 12], block_size=[1, 16]):
+            rows[tile_a, tile_b] = rows[tile_a, tile_b] * 2
+
+
+def _pins(
+    kernel: helion.Kernel, x: torch.Tensor, y: torch.Tensor | None = None
+) -> list[bool]:
+    with cpu_target():
+        bound = cpu_bind(kernel, (x, torch.zeros(8, 12) if y is None else y))
+    return [spec.pinned for spec in bound.config_spec.flatten_loops]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize("static_shapes", [True, False])
+@helion._testing.skipIfRefEager("requires compiler IR")
+def test_rows_that_overlap_pin_a_loop_of_the_device(static_shapes: bool) -> None:
+    settings = {"backend": _get_backend(), "static_shapes": static_shapes}
+    kernel = helion.kernel(_double_each_row, **settings)
+    # Rows of 12 elements that begin 20, 12 and 8 apart: only the last ones overlap.
+    calls = [torch.ones(160).as_strided((8, 12), (step, 1)) for step in (20, 12, 8)]
+    assert [_pins(kernel, x) for x in calls] == [[False], [False], [True]]
+    # Only that call has a key of its own: the configs saved for the others are found.
+    keys = [kernel._base_specialization_key((x, x)) for x in calls]
+    if not static_shapes:
+        assert keys[0] == keys[1] != keys[2]
+    # A tensor of another trace is not asked, which would guard its sizes there.
+    shape_env = ShapeEnv()
+    traced = FakeTensorMode(shape_env=shape_env).from_tensor(calls[2])
+    assert not _overlaps_itself(traced) and not shape_env.guards
+    # A view keeps the rows of its argument apart. One that the kernel lays out itself
+    # may overlap in a call with other sizes.
+    views = helion.kernel(_double_each_row_of_a_view, **settings)
+    assert _pins(views, calls[0]) == [False]
+    by_size = helion.kernel(_double_rows_laid_out_by_a_size, **settings)
+    assert _pins(by_size, torch.ones(8, 12)) == [not static_shapes]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize(
+    ("fn", "step", "columns"),
+    [
+        # A later call may find another tensor in the global, or take the other argument.
+        (_double_global_rows, 12, 12),
+        (_double_rows_of_one_argument, 12, 12),
+        # Rows that begin 8 apart overlap in a call with more than 8 columns.
+        (_double_columns_of_a_size, 8, 4),
+        # Each row is the first one.
+        (_double_one_row_expanded, 12, 12),
+    ],
+)
+@helion._testing.skipIfRefEager("requires compiler IR")
+def test_rows_that_may_overlap_in_another_call_pin(
+    fn: Callable[..., None], step: int, columns: int
+) -> None:
+    kernel = helion.kernel(fn, backend=_get_backend(), static_shapes=False)
+    x = torch.ones(160).as_strided((8, 12), (step, 1))
+    assert _pins(kernel, x, torch.zeros(8, columns)) == [True]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@helion._testing.skipIfRefEager("requires compiler IR")
+def test_a_stride_that_a_graph_keeps_open_pins_nothing() -> None:
+    # Inductor lowers a graph with dynamic shapes from an example whose open strides
+    # are all 1, as if every element of a column were one.
+    kernel = helion.kernel(
+        _double_each_row, backend=_get_backend(), static_shapes=False
+    )
+    example = torch.ones(80).as_strided((8, 12), (1, 1))
+    with CompileEnvironment.inductor_lowering_context():
+        assert _pins(kernel, example) == [False]
+
+
+def _add_a_column_and_store_another(x, y) -> None:
+    hl.specialize((x.stride(), y.stride()))
+    for tile_a, tile_b in hl.tile(y.size(), block_size=[None, 16]):
+        y[tile_a, tile_b] = y[tile_a, tile_b] + x[tile_a, 1][:, None]
+        x[tile_a, 0] = 3.0
+
+
+def _add_row_sums(x, y) -> None:
+    hl.specialize((x.stride(), y.stride()))
+    for tile_a, tile_b in hl.tile(y.size(), block_size=[None, 16]):
+        total = x[tile_a, :].sum(1, keepdim=True)
+        y[tile_a, tile_b] = total + y[tile_a, tile_b]
+
+
+@skipUnlessBackends(["cute"])
+@helion._testing.skipIfRefEager("requires compiler IR")
+def test_a_proof_of_a_stated_block_that_fixes_a_size_is_dropped() -> None:
+    # The known stride of 60 keeps the rows of x apart if they have 60 columns. Another
+    # call may have longer ones, so the pin does not rest on that.
+    args = (torch.zeros(256, 60), torch.zeros(256, 32))
+    for fn, slots in ((_add_a_column_and_store_another, [True]), (_add_row_sums, [])):
+        kernel = helion.kernel(fn, backend="cute", static_shapes=False)
+        with cpu_target():
+            bound = cpu_bind(kernel, args)
+            code = bound.to_code(bound.config_spec.default_config())
+        assert [spec.pinned for spec in bound.config_spec.flatten_loops] == slots
+    # Nor does the code of the second hold the 32 columns of this y.
+    assert "y_size_1" in code
 
 
 @skipUnlessBackends(["cute"])

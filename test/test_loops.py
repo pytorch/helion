@@ -1034,6 +1034,31 @@ class TestLoops(RefEagerTestBase, TestCase):
         code, result = code_and_output(silu_kernel, (x,))
         torch.testing.assert_close(result, torch.sigmoid(x) * x, rtol=1e-3, atol=1e-3)
 
+    @skipUnlessBackends(["triton", "cute"])
+    @skipIfRefEager("checks configs, which reference mode does not read")
+    def test_flatten_loops_asked_for_a_tile_that_gathers_from_itself(self):
+        # The block holds a row. A flattened tile of 64 elements held the end of one
+        # row and the start of the next, and loaded what the tile with the rest of the
+        # row had not stored yet.
+        @helion.kernel(static_shapes=True)
+        def add_one_and_gather(x, y, rows, cols):
+            for i, j in hl.tile(x.size(), block_size=[None, 64]):
+                y[i, j] = x[i, j] + 1
+                x[i, j] = hl.load(y, [rows[i, j], cols[i, j]])
+
+        source = torch.arange(4096 * 60, dtype=torch.float32, device=DEVICE)
+        source = source.view(4096, 60)
+        rows = torch.arange(4096, device=DEVICE)[:, None].expand(4096, 60)
+        cols = torch.arange(59, -1, -1, device=DEVICE).expand(4096, 60)
+        x, y = source.clone(), torch.zeros_like(source)
+        code_and_output(
+            add_one_and_gather,
+            (x, y, rows.contiguous(), cols.contiguous()),
+            block_sizes=[1],
+            flatten_loops=[True],
+        )
+        torch.testing.assert_close(x, (source + 1).flip(1), rtol=0, atol=0)
+
     def _run_flattened_in_guarded_buffers(
         self, fn: object, shape: tuple[int, int], **config: object
     ) -> None:
