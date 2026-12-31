@@ -49,6 +49,7 @@ from .register_snapshots import snapshot_logical_shape
 from .row_carry_terms import empty_if
 from .row_carry_terms import empty_loop
 from .scalar_fragment_assertion import check_host_subscripts
+from .scalar_fragment_assertion import feeds_assertion
 from .sibling_packet_loads import SiblingPacketLoads
 
 if TYPE_CHECKING:
@@ -759,7 +760,9 @@ class FragmentMemoryEmitter(FragmentContext):
                 self,
                 indices,
                 tensor.value.shape,
-                unmasked_read=not store and node.args[2] is None,
+                unmasked_read=not store
+                and node.args[2] is None
+                and feeds_assertion(self, node),
             )
         if store and node in self.direct_stores:
             # Written by the tf32 mma lanes of the dot it stores.

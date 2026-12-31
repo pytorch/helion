@@ -235,11 +235,13 @@ a literal such as `x[-1]`. The proof recognizes direct grid coordinates and
 tile origins, but not an arbitrary displacement such as `out[i + 1]`.
 A tensor index is made of `tile.index` and `hl.arange(n)`, whose ranges it knows,
 by arithmetic that keeps it in the dimension, such as `table[(tile.index + 1) % n]`.
-Unmasked reads also require proof that scalar and tensor indices stay below
-the dimension size.
-A tile slice must have a nonnegative origin. For an unmasked read, the entire
-logical interval must also fit the indexed dimension: clipping could change
-a reduction's result. Masked reads and stores do not require this upper bound.
+An unmasked read whose value an assertion may be computed from also requires
+proof that scalar and tensor indices stay below the dimension size
+(`feeds_assertion()`). The value of any other one is only stored, and is 0 for an
+index out of range.
+A tile slice must have a nonnegative origin. For a read that needs the proof, the
+entire logical interval must also fit the indexed dimension: clipping could change
+a reduction's result. Other reads and stores do not require this upper bound.
 Direct grid coordinates, tile origins and tile IDs use the loop's proved range.
 A checked fragment also requires statically proved Int32 grid and nested loop
 bounds, a positive step, and a representable final induction update. Tensor-loaded
