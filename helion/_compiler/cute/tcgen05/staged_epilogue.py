@@ -943,32 +943,35 @@ def codegen_tcgen05_staged_epilogue(
         bsg_sd = df.new_var("tcgen05_st_bSG_sD")
         bsg_gd = df.new_var("tcgen05_st_bSG_gD")
         c_buf = df.new_var("tcgen05_st_c_buf")
-        cta_m_tile = (
-            f"({m_off} // cutlass.Int32({cta_m}) + (cute.arch.block_idx()[0] & cutlass.Int32(1)))"
-            if lifecycle.is_two_cta
-            else f"({m_off} // cutlass.Int32({bm}))"
-        )
+        store_m_tile = f"({m_off} // cutlass.Int32({bm}))"
         if plan.head_block_id is not None and d_flat_head_dim0:
             store_n_tile = "cutlass.Int32(0)"
             store_m_tile = (
-                f"({h_off} * cutlass.Int32({plan.m_size // cta_m}) + {cta_m_tile})"
+                f"({h_off} * cutlass.Int32({plan.m_size // bm}) + {store_m_tile})"
             )
         elif plan.head_block_id is not None:
             h_factor = bn // logical_full_n if bn > logical_full_n else 1
             store_n_tile = (
                 f"({h_off}) // cutlass.Int32({h_factor})" if h_factor > 1 else h_off
             )
-            store_m_tile = cta_m_tile
         else:
             store_n_tile = (
                 f"({n_off} // cutlass.Int32({bn // 2}))"
                 if (plan.paired_even_odd and plan.n_block_id is not None)
                 else f"({n_off} // cutlass.Int32({bn}))"
             )
-            store_m_tile = cta_m_tile
+        body_lines.append(
+            f"{g_c} = cute.local_tile({tma_d_tensor}, ({bm}, {store_bn}), ({store_m_tile}, {store_n_tile}))"
+        )
+        if lifecycle.is_two_cta:
+            # This CTA's half of the tile of the pair. An output of up to cta_m
+            # rows is one tile of a CTA, and a dim of one tile has no stride: the
+            # second CTA would store its empty rows over those of the first.
+            body_lines.append(
+                f"{g_c} = cute.local_tile({g_c}, ({cta_m}, {store_bn}), (cute.arch.block_idx()[0] & cutlass.Int32(1), 0))"
+            )
         body_lines.extend(
             [
-                f"{g_c} = cute.local_tile({tma_d_tensor}, ({cta_m}, {store_bn}), ({store_m_tile}, {store_n_tile}))",
                 f"{tcgc} = cute.flat_divide({g_c}, {store_epi_tile_expr})",
                 f"{tcgc} = cute.group_modes({tcgc}, 2, cute.rank({tcgc}))",
                 (
