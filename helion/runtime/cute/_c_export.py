@@ -1579,12 +1579,14 @@ def _apart_sources(
         return []
     sources = specializations[_TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY].sources
     facts = cast(
-        "tuple[bool, ...]",
+        "tuple[bool | str, ...]",
         bound.env.bound_runtime_input_specialization_results[
             _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
         ],
     )
-    if not all(facts):
+    # (Two views of one storage that share no element overlap here:
+    # ``_with_apart`` tells the tensors of a launch apart by their storages.)
+    if any(fact is not True for fact in facts):
         raise NotImplementedError(
             "The C export of a kernel bound to overlapping tensor arguments "
             "is not supported; bind it to distinct tensors"

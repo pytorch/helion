@@ -11579,6 +11579,7 @@ def _cute_raw_barrier_hoist_loop(
     from ..device_function import tensor_pairs_with_proven_disjoint_storage
     from ..device_ir import ForLoopGraphInfo
     from ..device_ir import ReductionLoopGraphInfo
+    from ..host_function import HostFunction
     from ..loop_dependency_checker import _THROUGH_POINTERS
     from ..loop_dependency_checker import graph_accesses
     from ..tile_strategy import DeviceLoopState
@@ -11640,7 +11641,9 @@ def _cute_raw_barrier_hoist_loop(
             tensors_by_name[k] = t
             wnames.append(k)
         disjoint = tensor_pairs_with_proven_disjoint_storage(
-            CompileEnvironment.current(), tensors_by_name
+            CompileEnvironment.current(),
+            tensors_by_name,
+            views_of=HostFunction.current().device_ir,
         )
         for wn in wnames:
             for fn in fnames:

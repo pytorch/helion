@@ -747,7 +747,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # Whether a row of this kernel may stay in registers on vector lanes: no
     # two of its memory accesses can need a thread barrier, which that
     # layout has no place for.
-    config_spec.cute_register_lane_rows = lane_rows_stay_in_registers(env, device_ir)
+    config_spec.cute_accesses_need_no_order = lane_rows_stay_in_registers(
+        env, device_ir, views=False
+    )
+    config_spec.cute_accesses_of_views_need_no_order = (
+        config_spec.cute_accesses_need_no_order
+        or lane_rows_stay_in_registers(env, device_ir, views=True)
+    )
     config_spec.cute_local_grid_init_available = env.process_group_name is None
     config_spec.cute_signed_bitfield_bf16_available = (
         config_spec.target_device_capability in ((10, 0), (10, 7))

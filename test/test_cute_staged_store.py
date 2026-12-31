@@ -329,10 +329,16 @@ def test_a_second_output_declines() -> None:
 
 def test_an_output_that_may_alias_the_input_declines() -> None:
     buffer = torch.empty(256 * 4, dtype=torch.bfloat16)
-    flat, out = buffer[:256], buffer[256:].view(256, 3)
+    # The output begins with the input's last packet: no packet load moves above
+    # a store, no store waits for a flush.
+    flat, out = buffer[:256], buffer[248 : 248 + 768].view(256, 3)
     _declines(sliding_windows_into, (flat, out, 8, 16, 1), _TILE)
-    # Two arguments with storages of their own are proven apart (the bound
-    # kernel is keyed on it).
+    # Two arguments with storages of their own, or two views of one buffer that
+    # share no element, are proven apart (the bound kernel is keyed on it).
+    code = _code(
+        sliding_windows_into, (flat, buffer[256:].view(256, 3), 8, 16, 1), _TILE
+    )
+    assert _direct_stores(code) == 0
     apart = torch.empty(256, 3, dtype=torch.bfloat16)
     code = _code(sliding_windows_into, (flat, apart, 8, 16, 1), _TILE)
     assert _direct_stores(code) == 0
@@ -1535,25 +1541,25 @@ def test_the_register_tile_is_seeded_within_the_shared_memory_budget() -> None:
 
 
 @pytest.mark.parametrize(
-    ("out_offset", "shared_storage", "seeded"),
+    ("out_offset", "overlaps", "seeded"),
     [
         # The caller's output 16 bytes into its buffer, 6 bytes in (no packet
-        # may start a tile there), and inside the input's storage (not
+        # may start a tile there), and over the input's first elements (not
         # proven apart from the loads, so the stores cannot wait).
         (8, False, True),
         (3, False, False),
         (8, True, False),
     ],
-    ids=["aligned", "unaligned", "input_storage"],
+    ids=["aligned", "unaligned", "input_elements"],
 )
 def test_an_output_argument_is_seeded_where_it_stages(
-    out_offset: int, shared_storage: bool, seeded: bool
+    out_offset: int, overlaps: bool, seeded: bool
 ) -> None:
     elements, window = 1024, 9
     buffer = torch.empty(elements * (window + 1) + 16, dtype=torch.bfloat16)
     flat = (
-        buffer[elements * window + 16 :]
-        if shared_storage
+        buffer[elements * window : elements * (window + 1)]
+        if overlaps
         else torch.empty(elements, dtype=torch.bfloat16)
     )
     out = buffer[out_offset : out_offset + elements * window].view(elements, window)

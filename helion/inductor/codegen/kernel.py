@@ -3422,10 +3422,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 ...
                 in_out0[tile_x, :] = tmp2.to(torch.bfloat16)
             kernel(arg2_1, buf1, arg3_1, buf3)
-        CuTe must assume two parameters alias at any offset, and rejects each
-        config that reduces an rdim over fewer threads than its elements
-        ("synthetic-lane reduction would reorder a potentially aliasing
-        write"): with in1 and out0, only num_threads=[1, 512] (a thread per
+        CuTe must assume that two parameters which share elements alias at any
+        offset, and rejects each config that reduces an rdim over fewer threads
+        than its elements ("synthetic-lane reduction would reorder a potentially
+        aliasing write"): with in1 and out0, only num_threads=[1, 512] (a thread per
         element of the rdim of 512) compiles; with in_out0, also
         num_threads=[2, 32] (a warp per rdim), as Triton's kernel reduces it.
         """

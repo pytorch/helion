@@ -14,6 +14,7 @@ The GPU numerics of the warp rows are at the end of the module.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import patch
 
@@ -38,12 +39,19 @@ from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import 
     row_streams,
 )
 from helion._compiler.cute.target_facts import TargetFacts
+from helion._hardware import HardwareInfo
 from helion._testing import DEVICE
+from helion._testing import cpu_render_target
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion.autotuner import LFBOTreeSearch
+from helion.autotuner.aot_cache import AOTAutotuneCache
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.cpu_render(TargetFacts())]
 
@@ -722,13 +730,14 @@ def _center_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def test_arguments_on_one_buffer_roll_the_row_as_before() -> None:
-    # Two arguments can be views of one buffer.  The lane split proves no
-    # order between a read and a write of tensors that may share memory, so
-    # the row it would refuse rolls as before; on two buffers the same
-    # kernel keeps it in registers.
+def test_arguments_that_share_rows_roll_the_row_as_before() -> None:
+    # Two arguments can be views of one buffer that share rows.  The lane
+    # split proves no order between a read and a write of tensors that may
+    # share memory, so the row it would refuse rolls as before; on two
+    # buffers, or on views that share no element, the same kernel keeps it in
+    # registers.
     buffer = torch.empty((2048, 768))
-    shared = cpu_bind(_kernel(_center_into), (buffer[:1024], buffer[1024:]))
+    shared = cpu_bind(_kernel(_center_into), (buffer[:1024], buffer[1023:2047]))
     spec = shared.config_spec
     assert not spec.cute_register_lane_rows
     config = _row_layout(shared, 32)
@@ -736,13 +745,50 @@ def test_arguments_on_one_buffer_roll_the_row_as_before() -> None:
     assert spec.normalized_config(config) == config
     assert "for roffset_" in shared.to_code(config)
     assert not _warp_rows(shared)
-    apart = cpu_bind(
-        _kernel(_center_into), (torch.empty((1024, 768)), torch.empty((1024, 768)))
-    )
-    assert apart.config_spec.cute_register_lane_rows
-    config = _row_layout(apart, 32)
-    assert config.config["reduction_loops"] == [None]
-    assert "for roffset_" not in apart.to_code(config)
+    for args in (
+        (torch.empty((1024, 768)), torch.empty((1024, 768))),
+        (buffer[:1024], buffer[1024:]),
+    ):
+        apart = cpu_bind(_kernel(_center_into), args)
+        assert apart.config_spec.cute_register_lane_rows
+        config = _row_layout(apart, 32)
+        assert config.config["reduction_loops"] == [None]
+        assert "for roffset_" not in apart.to_code(config)
+
+
+def test_an_aot_cache_rolls_the_rows_of_views_that_share_no_element(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # An export without a structural policy asks no call which of its arguments
+    # share elements.  A cache of such exports can take a binding that is made.
+    buffer = torch.empty((2048, 768))
+    args = (buffer[:1024], buffer[1024:])
+    kernel = _kernel(_center_into)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path / "aot"))
+    hardware = HardwareInfo("cuda", "NVIDIA B200", "13.0", "sm100")
+    with (
+        cpu_render_target(),
+        patch("helion.autotuner.aot_cache.get_hardware_info", return_value=hardware),
+    ):
+        late = cpu_bind(kernel, args)
+        assert late.config_spec.cute_register_lane_rows
+        assert _warp_rows(late)
+        fields = late.config_spec.structural_fingerprint()
+        AOTAutotuneCache(LFBOTreeSearch(late, args))
+        # The kernel's own cache is known at the bind.
+        monkeypatch.setattr(kernel.settings, "autotune_cache", "AOTAutotuneCache")
+        early = cpu_bind(kernel, args)
+        assert early.config_spec.unversioned_aot_bundle
+        for bound in (late, early):
+            assert not bound.config_spec.cute_register_lane_rows
+            config = _row_layout(bound, 32)
+            assert config.config["reduction_loops"] != [None]
+            assert "for roffset_" in bound.to_code(config)
+            assert not _warp_rows(bound)
+            # The search of a binding that is taken goes on with its fields.
+            assert bound.config_spec.structural_fingerprint() == fields
+        seeds = [bound.config_spec.compiler_seed_configs for bound in (late, early)]
+        assert seeds[0] == seeds[1]
 
 
 def test_rows_whose_accesses_need_no_barrier_stay_in_registers() -> None:

@@ -1566,7 +1566,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         if source in host_function.tensor_to_origin:
             tensors[id(source)] = source
         apart = tensor_pairs_with_proven_disjoint_storage(
-            env, tensors, allow_unbound=True
+            env, tensors, allow_unbound=True, views_of=device_ir
         )
         if output is source or (
             id(source) in tensors and frozenset((id(output), id(source))) not in apart
@@ -2661,7 +2661,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             if source in host_function.tensor_to_origin:
                 tensors[id(source)] = source
             apart = tensor_pairs_with_proven_disjoint_storage(
-                env, tensors, allow_unbound=True
+                env, tensors, allow_unbound=True, views_of=device_ir
             )
             if output is source or (
                 id(source) in tensors

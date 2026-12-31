@@ -176,24 +176,84 @@ def _standalone_validate_alignment(
         )
 
 
+# A frozen copy of ``helion._compiler.runtime_tensor_guards.elements_lie_apart``
+# (this module stays Helion-free; a test keeps them equal).
+def _standalone_elements_lie_apart(left: torch.Tensor, right: torch.Tensor) -> bool:
+    itemsize = left.dtype.itemsize
+    if not left.numel() or not right.numel():
+        return True
+    if itemsize != right.dtype.itemsize:
+        return False
+    offset = right.data_ptr() - left.data_ptr()
+    if offset < 0:
+        left, right, offset = right, left, -offset
+    if offset % itemsize:
+        return False
+    offset //= itemsize
+    if offset > sum(
+        (size - 1) * stride
+        for size, stride in zip(left.shape, left.stride(), strict=True)
+    ):
+        return True
+    if left.ndim != right.ndim:
+        return False
+    # Per stride, the elements of each along it; stride 1 may be no dim's, as
+    # in ``x[::2]`` beside ``x[1::2]``.
+    extents: dict[int, tuple[int, int]] = {}
+    for n, s, m, t in zip(
+        left.shape, left.stride(), right.shape, right.stride(), strict=True
+    ):
+        if n == 1 and m == 1:
+            continue
+        stride = t if n == 1 else s
+        if (n > 1 and m > 1 and s != t) or stride == 0 or stride in extents:
+            return False
+        extents[stride] = n, m
+    extents.setdefault(1, (1, 1))
+    apart = False
+    steps = []
+    for stride in sorted(extents, reverse=True):
+        n, m = extents[stride]
+        start, offset = divmod(offset, stride)
+        apart = apart or start >= n
+        steps.append((stride, max(n, start + m)))
+    # The coordinates of both boxes name distinct addresses where each stride
+    # steps past all the ones below it.
+    reach = 0
+    for stride, extent in reversed(steps):
+        if stride <= reach:
+            return False
+        reach += stride * (extent - 1)
+    return apart
+
+
 def _standalone_validate_aliases(
-    args: Sequence[torch.Tensor], expected: tuple[bool, ...]
+    args: Sequence[torch.Tensor], expected: tuple[bool | str, ...]
 ) -> None:
+    """Raise unless each pair of tensors is as at the export: storages that lie
+    apart (True), two views of one that share no element ("elements"), or neither
+    (False).  Views that share no element are as good as the last."""
     spans = []
     for tensor in args:
         storage = tensor.untyped_storage()
         start = storage.data_ptr()
         spans.append((tensor.device, start, start + storage.nbytes()))
-    disjoint = tuple(
+    actual = tuple(
         left[1] == left[2]
         or right[1] == right[2]
         or left[0] != right[0]
         or left[2] <= right[1]
         or right[2] <= left[1]
+        or (_standalone_elements_lie_apart(args[index], args[other]) and "elements")
         for index, left in enumerate(spans)
-        for right in spans[index + 1 :]
+        for other, right in enumerate(spans[index + 1 :], index + 1)
     )
-    if disjoint != expected:
+    # Code for tensors that may meet keeps their order, which views that do not
+    # meet can take as well.
+    if any(
+        now != then and (then or now is True)
+        for now, then in zip(actual, expected, strict=True)
+    ):
         raise ValueError("Tensor aliasing does not match the exported CuTe workload")
 
 

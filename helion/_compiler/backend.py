@@ -3895,6 +3895,16 @@ class Backend(abc.ABC):
         """Return the host tensor expression used to construct a descriptor."""
         return host_str
 
+    # Whether the storage fact that keys a bound kernel also names the pairs of
+    # arguments that are views of one storage without a common element
+    # (``runtime_tensor_guards.ELEMENTS_APART``).
+    tells_views_apart: bool = False
+
+    def launches_keep_views_apart(self, env: CompileEnvironment) -> bool:
+        """Whether two arguments that the key names so (``tells_views_apart``)
+        share no element at any launch of the kernel's code."""
+        return False
+
     def tensors_proven_disjoint(
         self,
         env: CompileEnvironment,
