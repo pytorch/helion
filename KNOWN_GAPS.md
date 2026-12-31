@@ -11341,7 +11341,10 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: autotuner trace timer behind a sequence's work
   (`_kernel_trace_samples` with `work_events`), `flush` prelude regime,
-  CuTe candidates and `kernel` regime final windows on any backend.
+  CuTe candidates and `kernel` regime final windows on any backend. Not
+  behind a sequence that runs from a CUDA graph
+  (`KernelSequence(replayed=True)`), whose windows read replays between
+  CUDA events (`benchmarking._sequence_batches`).
 - What is wrong: a call is read from the start of the work's last kernel
   plus `D`, that kernel's median duration in the five closing runs. On a
   device the first calls of a window run that kernel faster, so they read

@@ -564,10 +564,15 @@ class KernelTimerProbeJob:
     # (``BenchmarkJob.l2_flush_sweep``): the trace must then split the sweep
     # off as well, a footprint learned apart from the flush's.
     l2_flush_sweep: bool = False
+    # The seconds the worker gives a job (``autotune_benchmark_timeout``):
+    # how long the work of a replayed sequence may be for windows of
+    # replays; ``None`` for the default's bound.
+    timeout_s: float | None = None
 
     def __call__(self) -> str | None:
         """``kernel_timer_unready_reason``, and behind a prelude
-        ``prelude_trace_unready_reason``: ``None`` when the worker traces."""
+        ``prelude_trace_unready_reason`` as a search asks it when it
+        chooses its timer: ``None`` when the worker traces."""
         with (
             capture_output(),
             l2_flush_sweep(self.l2_flush_sweep),
@@ -579,7 +584,12 @@ class KernelTimerProbeJob:
             if reason is None and self.prelude_path is not None:
                 prelude = load_prelude(self.prelude_path)
                 prelude.run()
-                reason = prelude_trace_unready_reason(prelude)
+                # (the search's one question: it also decides whether the
+                # work of a replayed sequence is short enough for windows
+                # of replays, which no window decides again)
+                reason = prelude_trace_unready_reason(
+                    prelude, settling=True, timeout_s=self.timeout_s
+                )
             return reason
 
 

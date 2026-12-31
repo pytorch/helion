@@ -9,8 +9,11 @@ Triton ports default to ``alone``, ``common.default_regime``): the search
 runs those kernels, at the configs they were just tuned to, between the L2
 flush and every timed call of a candidate, so the candidate finds its
 operands as the port's earlier kernels leave them and is timed alone from
-there. The port's first kernel is timed alone after a flush, which is how
-the port runs it. ``--regime alone`` times every kernel that way, as every
+there. The port's first kernel is timed alone after a flush, but for the
+kernel of a port of one kernel whose search takes a prelude without a step
+(``common._only_kernel_refusal``: a CuTe search in the default regimes),
+which is timed as the bench replays the port, from a CUDA graph of flushed
+calls. ``--regime alone`` times every kernel alone after a flush, as every
 autotune did before; the record names the regime and, per kernel, how its
 search was timed and why (``regime``, ``regimes``). The record is
 checked by rebuilding the kernels from those decorators and comparing their
@@ -175,8 +178,8 @@ def searched_regimes(
     """``regimes`` (``common.kernels_in_sequence``) with what each kernel's
     search says of itself: ``prelude_steps``, the earlier kernel calls its
     final selection ran between the flush and every timed call (0: it timed
-    the kernel alone; absent: no search ran, or none with a final
-    selection).
+    the kernel alone, or as the only kernel of the port's CUDA graph;
+    absent: no search ran, or none with a final selection).
 
     Every search is held to the kernel call it ran in (``port_call`` in its
     metrics, from ``common.searching_call``: the port's name for the kernel,

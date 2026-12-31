@@ -63,6 +63,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_codegen import codegen_skip_reason
 from helion.autotuner import benchmark_prelude
+from helion.autotuner import benchmark_provider
 from helion.autotuner import benchmarking
 import helion.language as hl
 import helion.runtime
@@ -3354,6 +3355,7 @@ def test_a_ports_later_kernels_are_tuned_behind_the_earlier_ones(
     port, seen, kernels = _sequenced_port(monkeypatch)
     x = torch.arange(12.0)
     regimes: dict[str, dict[str, object]] = {}
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
     with common.kernels_in_sequence(port, "port", regimes):
         assert port.partials is not kernels["partials"]
         (out,) = port.forward([x])
@@ -3363,7 +3365,9 @@ def test_a_ports_later_kernels_are_tuned_behind_the_earlier_ones(
     names = [name for name, _prelude in seen]
     assert names == ["partials", "column_sum", "column_sum", "scale"]
     preludes = [prelude for _name, prelude in seen]
-    # The port's first kernel call has nothing before it: timed alone.
+    # The port's first kernel call has nothing before it: timed alone
+    # (what follows it in the port is another kernel, not the next flush
+    # of a window of replays).
     assert preludes[0] is None
     # Every later call is given the calls before it, at the functions they
     # ran with, and its own arguments as views of what those calls made.
@@ -3385,9 +3389,14 @@ def test_a_ports_later_kernels_are_tuned_behind_the_earlier_ones(
         benchmark_prelude.PreludeOutput(1, 0, (), (), 0),
         benchmark_prelude.PreludeOutput(2, 0, (), (), 0),
     )
+    # The bench replays a port from one CUDA graph, and the preludes say so:
+    # a search's window replays the earlier calls and the candidate from one
+    # graph, so its reading holds the device's launch gap, not the host's.
+    assert first.replayed and last.replayed
     # Run as the benchmark worker runs it, the prelude hands the kernel
     # what the port handed it.
     loaded = last.loaded()
+    assert loaded.replayed and not loaded.empty
     loaded.run()
     assert torch.equal(loaded.timed(kernels["scale"].compiled)(), out)
     # The record says how each kernel's first call, the one that searches,
@@ -3422,6 +3431,130 @@ def test_a_ports_later_kernels_are_tuned_behind_the_earlier_ones(
         {"kernel": "scale", "regime": "port", "behind": 3}
     ]
     assert common.searching_call.get() is None
+    # With the timers' graphs turned off the sequence is one launched call
+    # by call, timed and keyed as before the word existed.
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "0")
+    seen.clear()
+    with common.kernels_in_sequence(port, "port", {}):
+        port.forward([x])
+    called = [prelude for _name, prelude in seen][3]
+    assert called is not None and not called.replayed
+    assert [step.fn for step in called.steps] == [step.fn for step in last.steps]
+
+
+def test_the_kernel_of_a_one_kernel_port_is_tuned_in_the_ports_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A port of one kernel is that kernel's call, which the bench replays
+    from a CUDA graph behind every flush: the kernel is given a prelude
+    without a step, behind which a search replays its candidates from a
+    graph of flushed calls, the port's ``cold_us``. With the timers' graphs
+    off, and under ``--regime alone``, it is timed alone."""
+    seen: list[tuple[str, benchmark_prelude.BenchmarkPrelude | None]] = []
+
+    def double(x: torch.Tensor) -> torch.Tensor:
+        return x * 2.0
+
+    kernel = _SequencedKernel(double, seen)
+    port = types.SimpleNamespace(double=kernel)
+    port.forward = lambda inputs: (port.double(inputs[0]),)
+    monkeypatch.setattr(common, "port_kernels", lambda module: {"double": kernel})
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    # (what the kernel's search says of a prelude: it takes one)
+    refusals: list[str | None] = [None]
+    monkeypatch.setattr(
+        common, "_only_kernel_refusal", lambda kernel, args: refusals[0]
+    )
+    x = torch.arange(6.0)
+    regimes: dict[str, dict[str, object]] = {}
+    with common.kernels_in_sequence(port, "port", regimes):
+        (out,) = port.forward([x])
+    assert torch.equal(out, x * 2.0)
+    ((name, prelude),) = seen
+    assert name == "double" and prelude is not None
+    assert prelude.steps == () and prelude.args == (x,)
+    assert prelude.replayed and prelude.loaded().empty
+    assert regimes == {
+        "double": {
+            "regime": "port",
+            "behind": [],
+            "reason": (
+                "the port's only kernel: no Helion kernel runs before it, "
+                "replayed from a CUDA graph as the bench replays the port"
+            ),
+        }
+    }
+    assert kernel.calls == [{"kernel": "double", "regime": "port", "behind": 0}]
+    for regime, graphs in (("port", "0"), ("alone", None)):
+        seen.clear()
+        if graphs is not None:
+            monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", graphs)
+        else:
+            monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH")
+        timed: dict[str, dict[str, object]] = {}
+        with common.kernels_in_sequence(port, regime, timed):
+            port.forward([x])
+        assert seen == [("double", None)]
+        assert timed["double"]["regime"] == "alone"
+        assert str(timed["double"]["reason"]).startswith("the port's first kernel")
+    # A search that takes no prelude (a job environment that times through
+    # graph replays, an L2 regime without a flush a call, a flash search)
+    # times the kernel alone as well, where the provider would refuse the
+    # prelude without a step and fail the port's autotune; the record has
+    # the reason.
+    refusals[0] = "a benchmark prelude cannot be timed through CUDA graph replays"
+    seen.clear()
+    timed = {}
+    with common.kernels_in_sequence(port, "port", timed):
+        port.forward([x])
+    assert seen == [("double", None)]
+    assert timed["double"] == {
+        "regime": "alone",
+        "behind": [],
+        "reason": (
+            "the port's first kernel call: nothing runs before it; its search "
+            "takes no prelude: a benchmark prelude cannot be timed through "
+            "CUDA graph replays"
+        ),
+    }
+
+
+def test_a_ports_only_kernel_takes_no_stepless_prelude_that_no_timer_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prelude without a step changes a search's timer only where the
+    search reads its candidates from replays: not a Triton search, which
+    reads them between CUDA events behind a prelude or not, and not under
+    the prelude's cycle regime, whose timer captures the prelude's work."""
+    held: list[str | None] = [None]
+    monkeypatch.setattr(
+        benchmark_provider,
+        "benchmark_prelude_unsupported",
+        lambda settings, spec, bound: held[0],
+    )
+    # (the harness asks the backend itself: ``helion.inductor``, whose
+    # sequences ask the same, does not import on the older torch of some
+    # jobs, where a one-kernel port is tuned as well)
+    for name in ("helion.inductor", "helion.inductor.kernel_sequence"):
+        monkeypatch.setitem(sys.modules, name, None)
+
+    def kernel(short_below_us: float | None, regime: str) -> object:
+        backend = types.SimpleNamespace(
+            autotune_short_kernel_below_us=lambda spec: short_below_us
+        )
+        bound = types.SimpleNamespace(
+            config_spec=types.SimpleNamespace(backend=backend),
+            settings=types.SimpleNamespace(autotune_prelude_regime=regime),
+        )
+        return types.SimpleNamespace(bind=lambda args: bound)
+
+    assert common._only_kernel_refusal(kernel(64.0, "flush"), ()) is None
+    refused = common._only_kernel_refusal(kernel(None, "flush"), ())
+    assert refused is not None and "between CUDA events" in refused
+    refused = common._only_kernel_refusal(kernel(64.0, "cycle"), ())
+    assert refused is not None and "cycle regime" in refused
+    held[0] = "held"
+    assert common._only_kernel_refusal(kernel(64.0, "flush"), ()) == "held"
 
 
 def test_the_regime_alone_tunes_every_kernel_alone(
@@ -4313,11 +4446,11 @@ def test_the_report_says_how_the_runs_kernels_were_tuned() -> None:
     text = "\n".join(report.tuning_regime_lines(found))
     assert "## Tuning regime" in text
     assert (
-        "- cute: 1 record(s) `alone`, 2 record(s) `port`. Kernels: 1 tuned behind"
-        in text
+        "- cute: 1 record(s) `alone`, 2 record(s) `port`. Kernels: 1 tuned in "
+        "their port's sequence" in text
     )
     assert "2 in records that name no regime (tuned alone)" in text
-    assert "- triton: 1 record(s) `alone`. Kernels: 0 tuned behind" in text
+    assert "- triton: 1 record(s) `alone`. Kernels: 0 tuned in their port" in text
     assert "- p2__s__cute.b: no prelude: a view" in text
     assert "triton.b" not in text
     assert report.tuning_regime_lines(report.tuning_regimes([])) == []
@@ -4329,11 +4462,17 @@ def test_a_run_plan_reuses_a_several_kernel_record_only_in_its_regime(
     monkeypatch.setattr(common, "activity_issue", lambda record, reuse: None)
 
     def reason(
-        kernels: int, regime: str | None, tuned: str | None = None
+        kernels: int,
+        regime: str | None,
+        tuned: str | None = None,
+        only: str | None = None,
     ) -> str | None:
         record: dict[str, object] = {"kernels": dict.fromkeys(range(kernels))}
         if tuned is not None:
             record["regime"] = tuned
+        if only is not None:
+            # (how the search of a one-kernel record's kernel was timed)
+            record["regimes"] = {"0": {"regime": only, "behind": []}}
         return plan_run.triton_reuse(
             Path("unused"),
             record,
@@ -4349,8 +4488,13 @@ def test_a_run_plan_reuses_a_several_kernel_record_only_in_its_regime(
     assert reason(2, "port", tuned="port") == unchecked
     assert reason(2, "alone") == unchecked
     assert reason(2, "alone", tuned="port") == "tuned in the regime 'port', not 'alone'"
-    # A port with one kernel is tuned alone in every regime.
+    # A Triton port's only kernel is tuned alone in every regime (a Triton
+    # search reads its candidates between CUDA events behind a prelude or
+    # not), so its record stands for any.
     assert reason(1, "port") == unchecked
+    assert reason(1, "port", tuned="port") == unchecked
+    assert reason(1, "alone") == unchecked
+    assert reason(1, None, only="alone") == unchecked
     # Unnamed, the run's Triton autotunes run in Triton's default regime,
     # alone: the records of earlier runs stand.
     assert reason(2, None) == unchecked

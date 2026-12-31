@@ -36,14 +36,33 @@ builds preludes for a harness that runs kernels one after another::
             output = kernel(*args)  # searches here on its first call
         sequence.record(compiled_function_of(kernel), args, output)
 
+A harness that runs its sequence as replays of one CUDA graph says so
+(``KernelSequence(replayed=True)``). A window behind its work then replays
+a graph of flushed calls of the work and the candidate and one of the work
+alone, between CUDA events, and reads what the candidate adds to the
+sequence's time on the device (``benchmarking.KernelSequenceWork``), so the
+launch gap in it is the device's, as in the sequence. Launched from the
+host in turn, a candidate behind work that the device finishes before the
+host has queued the candidate reads the host's launch path as well, tens of
+microseconds that differ from call to call: a 2 to 5 us kernel of a
+better-benchmark port read 40 to 65 us that way, and its search could not
+rank its configs. The first kernel of such a sequence has a prelude too,
+one without a step: behind it a window replays a graph of flushed calls of
+the candidate and one of the flushes, which is how the harness's replay
+runs a sequence of that kernel alone. A harness names that prelude
+(``timed_behind``) for a kernel that is its sequence's only call; ahead of
+other kernels the next flush of such a window stands where the kernel's
+successor runs (``benchmarking.KernelSequenceWork``).
+
 The arguments are the ones a compiled function takes, as the search of the
 call has them (``Kernel.normalize_args``: positional, with the defaults
 filled in): the worker calls the steps' functions and every candidate on
 them, and a search refuses a prelude whose timed call is not its own
 (``BenchmarkPrelude.mismatch``).
 
-Without a prelude (none named, or one with no steps) nothing changes: no
-code of this module runs in a timer.
+Without a prelude (none named, or one with no steps of a sequence that is
+launched call by call) nothing changes: no code of this module runs in a
+timer.
 
 A search with a prelude takes every reading in its benchmark worker, as a
 search that reads its candidates from the CUDA activity trace does: the
@@ -246,9 +265,16 @@ class LoadedPrelude(KernelSequenceWork):
         self,
         steps: Sequence[tuple[Callable[..., object], Sequence[object]]],
         args: Sequence[object],
+        *,
+        replayed: bool = False,
     ) -> None:
         self._steps = list(steps)
         self._args = list(args)
+        # (``KernelSequenceWork.replayed``: the sequence's, ``KernelSequence``)
+        self.replayed = replayed
+        # (``KernelSequenceWork.empty``: the prelude of a sequence's first
+        # kernel)
+        self.empty = not self._steps
         # The outputs of the latest run stay alive until the next one has
         # made its own, so a run never writes where the timed call still
         # reads.
@@ -295,6 +321,7 @@ class LoadedPrelude(KernelSequenceWork):
                 for (fn, _args), step_args in zip(self._steps, steps, strict=True)
             ],
             list(cast("Sequence[object]", args)),
+            replayed=self.replayed,
         )
 
 
@@ -499,14 +526,22 @@ class BenchmarkPrelude:
     """The work a search's candidates are timed behind: ``steps``, and the
     timed call's arguments ``args`` (``PreludeOutput`` where a step produces
     one; the other arguments are the caller's tensors, which the steps'
-    arguments may alias, as in the sequence)."""
+    arguments may alias, as in the sequence). ``replayed`` says that the
+    sequence runs as replays of one CUDA graph (``KernelSequence``): a
+    window behind the work then replays the work and the candidate from
+    CUDA graphs (``benchmarking.KernelSequenceWork``)."""
 
     steps: tuple[PreludeStep, ...]
     args: tuple[object, ...]
+    replayed: bool = False
 
     def loaded(self) -> LoadedPrelude:
         """The prelude as this process runs it (the steps' own functions)."""
-        return LoadedPrelude([(step.fn, step.args) for step in self.steps], self.args)
+        return LoadedPrelude(
+            [(step.fn, step.args) for step in self.steps],
+            self.args,
+            replayed=self.replayed,
+        )
 
     def mismatch(self, args: Sequence[object]) -> str | None:
         """How the timed call's arguments differ from ``args``, the arguments
@@ -560,7 +595,9 @@ class BenchmarkPrelude:
         that share a buffer differ from two that do not. A search timed behind the same work in
         another process (the same kernels before it, at the same configs,
         on the same buffers) finds the winner it cached
-        (``local_cache._search_policy_hash``)."""
+        (``local_cache._search_policy_hash``). A sequence that runs from a
+        CUDA graph (``replayed``) is read by another timer than one launched
+        call by call, so its work has another identity."""
         storages: dict[int, int] = {}
         unknown: list[str] = []
 
@@ -624,6 +661,10 @@ class BenchmarkPrelude:
                 )
             )
         parts.append(layout(self.args))
+        if self.replayed:
+            # (named only here: a sequence launched call by call keeps the
+            # fingerprint, and the cached winners, it had)
+            parts.append("replayed")
         if unknown:
             return None
         return hashlib.sha256(repr(parts).encode()).hexdigest()
@@ -658,6 +699,7 @@ class BenchmarkPrelude:
                     "functions": specs,
                     "args": trees if portable is None else portable,
                     "has_search_args": has_search_args,
+                    "replayed": self.replayed,
                 },
                 path,
             )
@@ -698,6 +740,7 @@ def read_prelude_and_args(
             for fn, args in zip(functions, trees[1:], strict=True)
         ),
         tuple(trees[0]),
+        replayed=bool(payload.get("replayed", False)),
     )
     return prelude, search_args
 
@@ -725,9 +768,20 @@ class KernelSequence:
     the later calls never see), so the sequence stops making preludes
     there. The sequence keeps the outputs alive: an address is one tensor
     for as long as it is used. Arguments are given as a compiled function
-    takes them (module docstring)."""
+    takes them (module docstring).
 
-    def __init__(self) -> None:
+    ``replayed`` says that the harness runs the sequence as replays of one
+    CUDA graph, as better-benchmark's bench replays a port: its preludes
+    say so, and a window behind their work replays the work and the
+    candidate from CUDA graphs instead of launching them from the host
+    (``benchmarking.KernelSequenceWork``). The prelude of such a
+    sequence's first kernel has no step, and a search behind it replays
+    the candidate from a CUDA graph too, which is how the harness runs a
+    kernel that is the sequence's only call; a kernel that is searched
+    without a prelude is timed alone, from the trace or between events."""
+
+    def __init__(self, *, replayed: bool = False) -> None:
+        self._replayed = replayed
         self._steps: list[PreludeStep] = []
         # storage address -> (step, leaf, the output tensor)
         self._produced: dict[int, tuple[int, int, torch.Tensor]] = {}
@@ -809,7 +863,11 @@ class KernelSequence:
         cannot be replayed or an argument has no stand-in."""
         if self._unreplayable is not None:
             raise PreludeUnsupported(self._unreplayable)
-        return BenchmarkPrelude(tuple(self._steps), self._stand_ins(args, given=False))
+        return BenchmarkPrelude(
+            tuple(self._steps),
+            self._stand_ins(args, given=False),
+            replayed=self._replayed,
+        )
 
     def record(
         self, fn: Callable[..., object], args: Sequence[object], output: object
@@ -837,8 +895,13 @@ _active: contextvars.ContextVar[BenchmarkPrelude | None] = contextvars.ContextVa
 def timed_behind(prelude: BenchmarkPrelude | None) -> Iterator[None]:
     """Time the candidates of every search started inside the block behind
     ``prelude`` (module docstring). None, or a prelude without steps, names
-    nothing: searches inside time their candidates alone, as outside."""
-    if prelude is not None and not prelude.steps:
+    nothing: searches inside time their candidates alone, as outside. A
+    prelude without steps of a sequence that runs from a CUDA graph
+    (``replayed``) does name one: the sequence's first kernel, whose
+    candidates are then replayed from a CUDA graph as later kernels'
+    are (``benchmarking.KernelSequenceWork.empty``; for a harness to
+    name where that kernel is the sequence's only call)."""
+    if prelude is not None and not prelude.steps and not prelude.replayed:
         prelude = None
     token = _active.set(prelude)
     try:

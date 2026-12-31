@@ -244,7 +244,9 @@ session.  A CuTe search that kept CUDA events for its candidates, because
 its kernel is long against a step of the event clock (64 us or more in the
 benchmark worker), ranks its finalists per flushed call between CUDA events
 as well, each window read by the central mean of its event times, unless
-the environment names an L2 regime; see `HELION_AUTOTUNE_TARGET_REGIME`.)
+the environment names an L2 regime or the search's best reading has come
+under that bound by the time it selects (its finalists are then read from
+the trace, as above); see `HELION_AUTOTUNE_TARGET_REGIME`.)
 This adds roughly 60-150 s
 to every full-effort autotune on every backend (the search's own 50-200 ms
 windows mis-rank finalists by 3-6% on power-limited GPUs such as B200, and

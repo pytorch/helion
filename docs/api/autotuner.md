@@ -194,7 +194,16 @@ activity trace (`HeuristicPolicy.sequence_moves`). A reading there runs from whe
 kernel before the candidate ends when it runs alone (its start plus its duration
 without the candidate behind it), so it holds the gap between the two launches and any
 delay of that kernel the candidate causes, and what a config does about its launch
-shows in it. Such a search tries these changes
+shows in it. (A harness whose sequence runs as replays of one CUDA graph says so,
+`KernelSequence(replayed=True)`, and the reading is then the difference, between CUDA
+events, of a graph of flushed replays of those kernels with the candidate and one
+without it: what the candidate adds on the device, where behind kernels that the device
+finishes before the host has queued the candidate a launch from the host adds the
+host's own time, and where the kernels of a replayed graph run longer under a trace,
+by more in some captures than in others. A kernel that is such a sequence's only call
+can be read the same way, behind no kernel: flushed replays of the candidate less the
+flushes.)
+Such a search tries these changes
 ahead of all others: on CuTe, the incumbent launched as a programmatic dependent
 (`cute_pdl`), while the incumbent reads under 100 us. (A search keeps `cute_pdl` off
 for a threaded resident or reload reduction sequence, so for an incumbent that is one

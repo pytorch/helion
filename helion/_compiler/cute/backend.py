@@ -4119,6 +4119,25 @@ class CuteBackend(Backend):
         # (``base_search._FINAL_REBENCHMARK_MAX_SPREAD_DEFAULT``).
         return 1.25
 
+    def autotune_path_restart_rounds(self) -> int:
+        # A SIMT kernel's first population is its compiler seeds and a
+        # hundred random configs, and the paths of its five best members end
+        # by generation 2 to 10 of 20: which layouts a search times is its
+        # draw's, and two cold searches of one kernel end in layouts the
+        # other never timed (the last kernels of four better-benchmark
+        # BatchNorm ports: 3.7 to 4.9 us, 6.0 to 7.4, 20.1 to 26.5, 48.1 to
+        # 51.5).  Two more rounds use the generations that are left.
+        # Paired cold searches on a GB300 (one seed with and without the
+        # rounds, behind the port's earlier kernels; the picks then timed
+        # side by side in one process): an InstanceNorm-ReLU reflection pad
+        # 3.87, 4.14 and 4.73 us without the rounds and 3.47, 3.94 and 3.26
+        # with them (four searches of earlier campaigns: 3.82 to 4.96), a
+        # BatchNorm-add-ReLU spatial mean 6.49 and 6.13 (six earlier
+        # searches: 6.09 to 7.02).  The first round found the pick's layout
+        # in two of the four and the second in the other two.  The searches
+        # took 961 to 999 s for 430 to 642 and 1591 s for 834.
+        return 2
+
     def config_spec_extension(self) -> BackendSearchSurface:
         # Imported here: the surface pulls the config spec and most of the
         # backend, which import this module first.

@@ -31,6 +31,7 @@ from helion._testing.cute_codegen import cpu_target
 from helion.autotuner import benchmark_job
 from helion.autotuner import benchmark_provider
 from helion.autotuner import benchmarking
+from helion.autotuner import pattern_search
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
@@ -468,6 +469,14 @@ def test_timed_behind_names_a_prelude_inside_its_block_only() -> None:
             assert active_prelude() is None
         with timed_behind(BenchmarkPrelude((), (1,))):
             assert active_prelude() is None
+        # The first kernel of a sequence that runs from a CUDA graph has a
+        # prelude without steps, which names it: its candidates are replayed
+        # from a graph as the later kernels' are.
+        first = BenchmarkPrelude((), (1,), replayed=True)
+        with timed_behind(first):
+            assert active_prelude() is first
+        assert first.loaded().empty and first.loaded().replayed
+        assert not prelude.loaded().empty
         assert active_prelude() is prelude
     assert active_prelude() is None
     with pytest.raises(RuntimeError, match="boom"), timed_behind(prelude):
@@ -955,6 +964,451 @@ def test_a_traced_window_behind_a_sequence_reads_from_the_end_of_its_work(
     assert behind.func is benchmarking._flush_then_prelude
 
 
+def test_a_window_behind_a_replayed_sequence_reads_between_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Behind the work of a sequence that runs from a CUDA graph
+    (``KernelSequenceWork.replayed``) a window is not traced: it captures a
+    graph of flushed batches of the work and the call and one of the work
+    alone, into one memory pool, replays the two in turn between CUDA
+    events, and reads the difference over a batch's calls, which is what
+    the call adds to the device's time of the sequence, the launch gap
+    behind the work included. Launched from the host in turn, as behind any
+    other sequence's work, a call behind work that the device finishes
+    before the host has queued the call reads the host's launch path as
+    well: here 50 us on top of a 7 us call, as a 2 to 5 us kernel of a
+    better-benchmark port read 40 to 65 us behind the port's earlier
+    kernels. A call that cannot be captured behind work that can has no
+    reading; work that is not replayed has no such reading at all, with the
+    reason for whoever asks; and a fault of the device during a capture is
+    no capture failure."""
+    pytest.importorskip("triton")
+    # (name, gap after the previous kernels' end in ns, negative under it,
+    # duration in ns)
+    log: list[tuple[str, int, int]] = []
+    # What the host adds between two launches it issues in turn, and what
+    # the device leaves between two kernels of a replayed graph.
+    host_gap, device_gap = 50_000, 100
+    # Where the device's queue ends, in ns: a launch outside a capture
+    # moves it, and an event reads it.
+    device = [0]
+    capturing: list[bool] = []
+
+    def issue(launches: list[tuple[str, int, int]]) -> None:
+        log.extend(launches)
+        if not capturing:
+            for _name, gap, nanoseconds in launches:
+                device[0] = max(device[0], device[0] + gap + nanoseconds)
+
+    def launch(name: str, nanoseconds: int) -> Callable[[], None]:
+        return lambda: issue([(name, host_gap, nanoseconds)])
+
+    def traced(run: Callable[[], None]) -> list[benchmarking._TraceEvent]:
+        log.clear()
+        run()
+        events, end = [], 0
+        for name, gap, nanoseconds in log:
+            start = end + gap
+            events.append(benchmarking._TraceEvent(name, start, start + nanoseconds))
+            end = max(end, start + nanoseconds)
+        return events
+
+    # (the function, its calls, the pool and the stream of each capture)
+    captures: list[tuple[object, int, object, object]] = []
+    # (captures to let pass first, the device's fault at the next one)
+    faults: list[tuple[int, BaseException]] = []
+
+    def replay_of(
+        fn: Callable[[], object] | None,
+        clear_cache: Callable[[], None] | None = None,
+        calls: int = 1,
+        *,
+        keep_outputs: bool = False,
+        pool: object = None,
+        stream: object = None,
+    ) -> Callable[[], None]:
+        """A capture records the launches of ``calls`` x [flush, ``fn``]
+        (one call of ``fn`` without a flush) and runs none; its replay
+        issues them ``device_gap`` apart (a kernel that starts under the
+        one before it keeps its overlap). A launch named ``syncing`` cannot
+        be captured."""
+        if faults:
+            ahead, fault = faults.pop()
+            if ahead:
+                faults.append((ahead - 1, fault))
+            else:
+                raise fault
+        mark = len(log)
+        capturing.append(True)
+        try:
+            for _ in range(calls):
+                if clear_cache is not None:
+                    clear_cache()
+                if fn is not None:
+                    fn()
+        finally:
+            capturing.pop()
+            launches = log[mark:]
+            del log[mark:]
+        if any(name == "syncing" for name, _gap, _ns in launches):
+            raise RuntimeError("the call synchronizes with the host")
+        captures.append((fn, calls, pool, stream))
+        return lambda: issue(
+            [
+                (name, min(gap, device_gap), nanoseconds)
+                for name, gap, nanoseconds in launches
+            ]
+        )
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            self.at = 0
+
+        def record(self) -> None:
+            self.at = device[0]
+
+        def elapsed_time(self, end: Event) -> float:
+            return (end.at - self.at) / 1e6
+
+    monkeypatch.setattr(benchmarking, "_kernel_timer_preconditions", lambda group: True)
+    monkeypatch.setattr(benchmarking, "_flush_trace", None)
+    monkeypatch.setattr(
+        benchmarking, "_trace_marker", launch(benchmarking._TRACE_MARKER, 1)
+    )
+    monkeypatch.setattr(benchmarking, "_cuda_kernel_events", traced)
+    monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    monkeypatch.setattr(benchmarking, "_make_cudagraph_replay", replay_of)
+    monkeypatch.setattr(benchmarking, "_make_batched_cudagraph_replay", replay_of)
+    monkeypatch.setattr(benchmarking, "_capture_stream", lambda: "stream")
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: "pool")
+    monkeypatch.setattr(
+        benchmarking, "_make_l2_cache_clearer", lambda: launch("flush", 40_000)
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    # (the worker's question times a replay of the work between events)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.delenv(benchmarking._BENCHMARK_CUDAGRAPH_ENV, raising=False)
+    # (the stand-in device's events step as a CUDA device's do, whatever
+    # this build's devices are)
+    monkeypatch.setattr(
+        benchmarking, "event_tick_us", lambda: benchmarking.CUDA_EVENT_TICK_US
+    )
+    timer = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    flush = launch("flush", 40_000)
+
+    class Work(benchmarking.KernelSequenceWork):
+        replayed = True
+
+        def __init__(self, *kernels: tuple[str, int, int]) -> None:
+            self.kernels = kernels or (
+                ("producer", host_gap, 3_000),
+                ("producer", host_gap, 2_000),
+            )
+
+        def run(self) -> None:
+            issue(list(self.kernels))
+
+    def window(
+        candidate: Callable[[], None], prelude: object, **kwargs: object
+    ) -> object:
+        return benchmarking._do_bench_kernel_durations(
+            candidate,
+            flush,
+            timer,
+            **{  # pyrefly: ignore[bad-argument-type]
+                "warmup": 1,
+                "rep": 50,
+                "quantiles": None,
+                "return_mode": "median",
+                "fixed_repetitions": None,
+                "prelude": prelude,
+                **kwargs,
+            },
+        )
+
+    work = Work()
+    candidate = launch("candidate", 7_000)
+    # The call's 7 us and the device's gap, not the host's 50 us.
+    assert window(candidate, work) == pytest.approx(0.0071)
+    # The work's events are learned once, from a replay of it. Each window
+    # captures a batch of two calls to size its batches by, then the batch
+    # of the work and the call and the batch of the work alone, all three
+    # into one pool on one stream, and keeps none. A [flush, work, call]
+    # takes 52.4 us here, so 64 calls a batch let three pairs fit 50 ms.
+    assert benchmarking._sequence_work_traces[work] == 2
+    assert [calls for _fn, calls, _pool, _stream in captures] == [1, 2, 64, 64]
+    assert captures[0][0] == work.run and captures[3][0] == work.run
+    assert captures[1][0] is captures[2][0] is not work.run
+    assert {capture[2:] for capture in captures[1:]} == {("pool", "stream")}
+    # The window: a replay of each graph for its first replay's costs, one
+    # pair of replays for the millisecond of warm-up, then seven pairs
+    # that are read, each the batch with the call and then the work alone.
+    batch = ["flush", "producer", "producer"]
+    with_call, alone = [*batch, "candidate"] * 64, batch * 64
+    assert [name for name, _gap, _ns in log[-9 * len(with_call + alone) :]] == (
+        with_call + alone
+    ) * 9
+    assert {gap for _name, gap, _ns in log[-len(alone) :]} == {device_gap}
+    assert window(launch("candidate", 9_000), work) == pytest.approx(0.0091)
+    assert len(captures) == 7 and captures[4][0] is not captures[1][0]
+    # A call that starts under the work's tail (a programmatic dependent)
+    # adds what it ends past the work: its overlap is in the reading.
+    dependent = lambda: issue([("candidate", -500, 7_000)])  # noqa: E731
+    assert window(dependent, work) == pytest.approx(0.0065)
+    # A window of a fixed count of calls (the retry of a config whose window
+    # timed out) sizes nothing: its batches hold that many calls, and one
+    # pair times them, without a warm-up (the call ran in the batch's first
+    # replay and in the pair).
+    long = Work(("producer", host_gap, 600_000))
+    taken = len(captures)
+    assert window(candidate, long, fixed_repetitions=3) == pytest.approx(0.0071)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [1, 3, 3]
+    assert sum(name == "candidate" for name, _gap, _ns in log) == 3 + 3
+    # More calls than a batch holds are whole pairs of the largest batch
+    # that divides them: 100 calls in two pairs of 50.
+    taken = len(captures)
+    timed = len(log)
+    assert window(candidate, long, fixed_repetitions=100) == pytest.approx(0.0071)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [50, 50]
+    assert sum(name == "candidate" for name, _gap, _ns in log[timed:]) == 50 + 100
+    # A sized window behind a sequence too long for three pairs of batches
+    # at the trace clock's step (647 us a call here: 12 calls would fit). A
+    # batch of the work alone says what the call adds, and a call this
+    # short still gets the calls that bring a sample's step to the trace
+    # clock's, 62 of the 1.95 us of a CUDA event, in fewer pairs: one for
+    # the warm-up and one that is read.
+    assert benchmarking._sequence_batch_min_calls() == 62
+    assert benchmarking._sequence_batch_min_calls(7.1) == 62
+    taken = len(captures)
+    timed = len(log)
+    assert window(candidate, long) == pytest.approx(0.0071)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [2, 2, 62, 62]
+    assert captures[taken + 1][0] == long.run
+    assert sum(name == "candidate" for name, _gap, _ns in log[timed:]) == (
+        2 * 2 + 62 + 2 * 62
+    )
+    # A long call needs no step that fine: one under 0.15% of what it adds
+    # is under the floor of a search's tie rule (five calls for 300 us,
+    # one for 5 ms), so it keeps the calls that fit, or those five.
+    assert benchmarking._SEQUENCE_STEP_SHARE * pattern_search._TIE_TICKS < (
+        pattern_search._TIE_FLOOR
+    )
+    assert benchmarking._sequence_batch_min_calls(300.1) == 5
+    assert benchmarking._sequence_batch_min_calls(5000.0) == 1
+    slow = launch("candidate", 300_000)
+    taken = len(captures)
+    assert window(slow, long) == pytest.approx(0.3001)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [2, 2, 8, 8]
+    longer = Work(("producer", host_gap, 3_000_000))
+    taken = len(captures)
+    assert window(slow, longer) == pytest.approx(0.3001)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [1, 2, 2, 5, 5]
+    # A call that outlasts both windows is timed once a batch; under the
+    # long-kernel probe the two first batches are its sample, and nothing
+    # more is captured or replayed.
+    slowest = launch("candidate", 60_000_000)
+    taken = len(captures)
+    timed = len(log)
+    assert window(slowest, work) == pytest.approx(60.0001)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [2, 2, 1, 1]
+    assert sum(name == "candidate" for name, _gap, _ns in log[timed:]) == 2 * 2 + 3
+    taken = len(captures)
+    timed = len(log)
+    assert window(slowest, work, probe_long_kernel=True) == pytest.approx(60.0001)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [2, 2]
+    assert sum(name == "candidate" for name, _gap, _ns in log[timed:]) == 2 * 2
+    # A search does not settle on windows of replays behind work of more
+    # than 25 ms a flushed replay: its worker's probe has a reason (the
+    # search then keeps CUDA events for every candidate, where a rule by
+    # candidate would refuse its fastest members and read the slower
+    # ones). The question is the search's, asked once: a window does not
+    # ask it again, so a worker that replaces the one that was asked, and
+    # reads the work a little longer, still times the candidates.
+    asked = Work(("producer", host_gap, 24_900_000))
+    assert benchmarking.prelude_trace_unready_reason(asked, settling=True) is None
+    replacement = Work(("producer", host_gap, 25_100_000))
+    assert benchmarking.prelude_trace_unready_reason(replacement) is None
+    for added in (7_000, 200_000, 700_000):
+        call = launch("candidate", added)
+        assert window(call, replacement, probe_long_kernel=True) == pytest.approx(
+            (added + 100) / 1e6
+        )
+    for nanoseconds in (25_100_000, 60_000_000, 250_000_000):
+        slowest_work = Work(("producer", host_gap, nanoseconds))
+        reason = benchmarking.prelude_trace_unready_reason(slowest_work, settling=True)
+        assert reason is not None and "too long for windows of replays" in reason
+        assert f"one replay of it takes {nanoseconds / 1e6:.1f} ms" in reason
+    # The bound follows the worker's timeout to a job, 25 ms of work per
+    # 30 s, which keeps the longest window near a third of the timeout: a
+    # worker with 5 s refuses work of 20 ms, whose windows of 62 calls a
+    # batch would outlast it, and one with 90 s takes work of 60 ms.
+    settle = benchmarking.prelude_trace_unready_reason
+    reason = settle(asked, settling=True, timeout_s=5.0)
+    assert reason is not None and "behind work of at most 4 ms" in reason
+    assert settle(asked, settling=True, timeout_s=30.0) is None
+    sixty = Work(("producer", host_gap, 60_000_000))
+    assert settle(sixty, settling=True, timeout_s=90.0) is None
+    # Behind work under that bound a short call has its 62 calls a batch,
+    # also where one [flush, work, call] outlasts the windows (its first
+    # batches read it too coarsely to stand for it).
+    slow_work = Work(("producer", host_gap, 20_000_000))
+    taken = len(captures)
+    assert window(candidate, slow_work, probe_long_kernel=True, rep=10) == (
+        pytest.approx(0.0071)
+    )
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [
+        1,
+        2,
+        2,
+        62,
+        62,
+    ]
+    # ... and a call that the first batches read finely enough has theirs.
+    long_call = launch("candidate", 700_000)
+    taken = len(captures)
+    assert window(long_call, slow_work, probe_long_kernel=True, rep=10) == (
+        pytest.approx(0.7001)
+    )
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [2, 2]
+    # Inside a block that sweeps behind every flush, a graph holds no
+    # flush: a batch is the flush (and the sweep) from the host ahead of
+    # every replay of a graph of one call, and reads the same.
+    monkeypatch.setattr(benchmarking, "_flush_sweep_trace", None)
+    taken = len(captures)
+    with benchmarking.l2_flush_sweep(True):
+        assert window(candidate, work) == pytest.approx(0.0071)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [1, 1, 1, 1]
+    assert {gap for name, gap, _ns in log if name == "flush"} == {host_gap}
+    assert {gap for name, gap, _ns in log if name == "candidate"} == {device_gap}
+    # A call that the work alone outlasts reads zero or less and is no
+    # reading: one that ends 2 us under the work's end.
+    under = lambda: issue([("candidate", -5_000, 3_000)])  # noqa: E731
+    assert window(under, work) == float("inf")
+    with pytest.raises(benchmarking.KernelTraceUnreadable, match="read zero or less"):
+        window(under, work, unreadable_reads_infinite=False)
+
+    # A sequence's first (or only) kernel runs behind work that is no call. Nothing
+    # is captured to learn that work's events, and the window's batches are
+    # the flushed calls and the flushes: the call's 7 us and the device's
+    # gap behind the flush, as a replay of the sequence runs it.
+    class First(Work):
+        empty = True
+
+        def run(self) -> None:
+            pass
+
+    first = First()
+    taken = len(captures)
+    assert window(candidate, first) == pytest.approx(0.0071)
+    assert benchmarking._sequence_work_traces[first] == 0
+    assert benchmarking.prelude_trace_unready_reason(first) is None
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [2, 64, 64]
+    assert [name for name, _gap, _ns in log[-64 * 3 :]] == (
+        ["flush", "candidate"] * 64 + ["flush"] * 64
+    )
+    # Where the flush is launched from the host (a block that sweeps), the
+    # batch without the call is the flushes alone: no graph of nothing.
+    taken = len(captures)
+    with benchmarking.l2_flush_sweep(True):
+        assert window(candidate, first) == pytest.approx(0.0071)
+    assert [calls for _fn, calls, _pool, _stream in captures[taken:]] == [1, 1]
+    # A reading of zero or less is none here either.
+    assert window(lambda: issue([("candidate", -5_000, 3_000)]), first) == float("inf")
+
+    # A call that cannot be captured behind work that replays has no reading:
+    # launched from the host it would read on another scale than its rivals.
+    syncing = launch("syncing", 7_000)
+    with pytest.raises(benchmarking.KernelTraceUnreadable, match="could not capture"):
+        window(syncing, work, unreadable_reads_infinite=False)
+    assert window(syncing, work) == float("inf")
+    # A fault of the device during a capture is not the capture's: an
+    # allocation that failed (PyTorch's, or the driver's at the graph's
+    # instantiation) and an error that leaves the context unusable
+    # propagate as themselves, for the job to fail by: from each of the
+    # window's three captures, and from the capture that learns the work's
+    # events.
+    for fault in (
+        torch.OutOfMemoryError("CUDA out of memory"),
+        RuntimeError("CUDA error: out of memory"),
+        RuntimeError("CUDA error: an illegal memory access was encountered"),
+    ):
+        for ahead in (0, 1, 2):
+            faults.append((ahead, fault))
+            with pytest.raises(type(fault), match="illegal memory|out of memory"):
+                window(candidate, work)
+            assert not faults
+        faults.append((0, fault))
+        with pytest.raises(type(fault), match="illegal memory|out of memory"):
+            benchmarking.prelude_trace_unready_reason(Work())
+
+    # Work that cannot be captured has no reading of this kind: not for the
+    # first window behind it, which asks the caller for CUDA events, and not
+    # for any later one, and the benchmark worker's question has the reason.
+    stuck = Work(("syncing", host_gap, 3_000))
+    taken = len(captures)
+    assert window(candidate, stuck) is None
+    reason = benchmarking.prelude_trace_unready_reason(stuck)
+    assert reason is not None and "does not replay from one here" in reason
+    assert "the call synchronizes with the host" in reason
+    assert window(candidate, stuck) is None
+    assert len(captures) == taken and stuck not in benchmarking._sequence_work_traces
+    # Neither has the work of a process without CUDA graphs, or with the
+    # timers' graphs turned off: no capture is tried.
+    monkeypatch.setattr(
+        benchmarking, "_cudagraph_unavailable_reason", lambda: "no graphs here"
+    )
+    assert window(candidate, work) is None
+    assert "no graphs here" in str(benchmarking.prelude_trace_unready_reason(work))
+    monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    monkeypatch.setenv(benchmarking._BENCHMARK_CUDAGRAPH_ENV, "0")
+    assert window(candidate, work) is None
+    assert "turns CUDA graph benchmarking off" in str(
+        benchmarking.prelude_trace_unready_reason(work)
+    )
+    monkeypatch.delenv(benchmarking._BENCHMARK_CUDAGRAPH_ENV)
+    assert window(candidate, work) == pytest.approx(0.0071)
+    # A sequence that is launched call by call is traced, whatever the
+    # process can capture: its reading holds the host's gap.
+    called = Work()
+    called.replayed = False
+    taken = len(captures)
+    assert window(
+        candidate, called, warmup=0, rep=1, fixed_repetitions=3
+    ) == pytest.approx(0.057)
+    assert len(captures) == taken
+    assert benchmarking.prelude_trace_unready_reason(called) is None
+
+
+def test_a_sequence_says_that_it_runs_from_a_graph(
+    kernels: types.ModuleType, tmp_path: Path
+) -> None:
+    """``KernelSequence(replayed=True)`` is a harness's word that it runs
+    the sequence as replays of one CUDA graph. Its preludes carry it to the
+    work the benchmark worker loads, which the trace timer asks, and to the
+    cache key: the readings are another timer's than those of a sequence
+    launched call by call, whose key stays what it was."""
+    x = torch.arange(12.0).reshape(3, 4)
+    preludes = {}
+    for replayed in (False, True):
+        sequence = KernelSequence(replayed=replayed)
+        scaled = kernels.scale(x, 2.0)
+        sequence.record(kernels.scale, (x, 2.0), scaled)
+        prelude = preludes[replayed] = sequence.prelude((scaled,))
+        assert prelude.replayed is replayed
+        loaded = prelude.loaded()
+        assert isinstance(loaded, benchmarking.KernelSequenceWork)
+        assert loaded.replayed is replayed and loaded.copy().replayed is replayed
+        path = str(tmp_path / f"prelude_{replayed}.pt")
+        prelude.save(path)
+        assert load_prelude(path).replayed is replayed
+    assert KernelSequence().prelude((x,)).replayed is False
+    called, replayed = (preludes[key].fingerprint() for key in (False, True))
+    assert called is not None and replayed is not None and called != replayed
+    # (the key of a sequence launched call by call does not name the word)
+    plain = BenchmarkPrelude(preludes[False].steps, preludes[False].args)
+    assert plain.fingerprint() == called
+
+
 def test_sequence_work_that_differs_from_run_to_run_has_no_trace_reading(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1234,21 +1688,37 @@ def test_the_workers_trace_probe_asks_about_the_prelude_too(
     before it moves its candidates there and before its final selection
     labels its windows ``kernel``. Behind a prelude the answer covers the
     prelude's work: a search whose prelude cannot be traced stays on CUDA
-    events instead of asking for windows that give no reading."""
+    events instead of asking for windows that give no reading. The probe
+    asks as the search that chooses its timer (``settling``: whether a
+    replayed sequence's work is short enough for windows of replays is
+    decided there, once)."""
     sequence, tensors = _sequence(kernels)
     path = str(tmp_path / "probed_prelude.pt")
     sequence.prelude((tensors["scaled"],)).save(path)
     asked: list[object] = []
+    settled: list[bool] = []
+
+    timeouts: list[float | None] = []
+
+    def reason(
+        prelude: object, *, settling: bool = False, timeout_s: float | None = None
+    ) -> str:
+        asked.append(prelude)
+        settled.append(settling)
+        timeouts.append(timeout_s)
+        return "its work differs"
+
     monkeypatch.setattr(benchmark_job, "kernel_timer_unready_reason", lambda: None)
-    monkeypatch.setattr(
-        benchmark_job,
-        "prelude_trace_unready_reason",
-        lambda prelude: asked.append(prelude) or "its work differs",
-    )
+    monkeypatch.setattr(benchmark_job, "prelude_trace_unready_reason", reason)
     assert benchmark_job.KernelTimerProbeJob()() is None
     assert not asked
     assert benchmark_job.KernelTimerProbeJob(prelude_path=path)() == "its work differs"
     assert asked == [load_prelude(path)] and asked[0].args is not None
+    assert settled == [True] and timeouts == [None]
+    probe = benchmark_job.KernelTimerProbeJob(prelude_path=path, timeout_s=5.0)
+    assert probe() == "its work differs"
+    assert timeouts == [None, 5.0]
+    del asked[1:]
     # (a worker that cannot trace at all says so first)
     monkeypatch.setattr(benchmark_job, "kernel_timer_unready_reason", lambda: "held")
     assert benchmark_job.KernelTimerProbeJob(prelude_path=path)() == "held"
@@ -1309,6 +1779,23 @@ def test_a_provider_takes_a_prelude_with_the_default_worker_and_regimes(
     provider = _provider(monkeypatch)
     monkeypatch.setenv("HELION_AUTOTUNE_FINAL_L2_FLUSH", "1")
     assert benchmarking.final_selection_l2_flush_mode("kernel") == "call"
+    provider._check_benchmark_prelude()
+
+
+def test_a_provider_refuses_a_prelude_without_a_step_in_the_cycle_regime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cycle timer captures the prelude's work, and a prelude without a
+    step (the only kernel of a sequence that runs from a CUDA graph) has
+    none: its capture would be an empty graph, and the reading one of
+    back-to-back calls.  With a step, or in the flush regime, it is taken."""
+    provider = _provider(monkeypatch, autotune_prelude_regime="cycle")
+    provider._check_benchmark_prelude()
+    provider._benchmark_prelude = BenchmarkPrelude((), (), replayed=True)
+    with pytest.raises(PreludeRefused, match="without a step"):
+        provider._check_benchmark_prelude()
+    provider = _provider(monkeypatch, autotune_prelude_regime="flush")
+    provider._benchmark_prelude = BenchmarkPrelude((), (), replayed=True)
     provider._check_benchmark_prelude()
 
 
