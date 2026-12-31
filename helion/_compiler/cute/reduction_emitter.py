@@ -125,6 +125,7 @@ from .reduction_coordinates import loads_indexed_packets
 from .reduction_coordinates import reduced_block_ids
 from .reduction_coordinates import rows_loaded_by_index
 from .reduction_coordinates import rows_loaded_under_a_mask
+from .reduction_coordinates import rows_picked_by_an_index
 from .reduction_lanes import WARP_THREADS
 from .reduction_lanes import fits_row_packets
 from .reduction_lanes import looped_reduction_lanes
@@ -614,6 +615,21 @@ def _block_loads_under_a_mask(fn: DeviceFunction, block_index: int) -> bool:
     env = CompileEnvironment.current()
     rows = rows_loaded_under_a_mask(fn.codegen.codegen_graphs)
     return env.canonical_block_id(block_index) in rows
+
+
+def _register_picked_row(
+    fn: DeviceFunction, block_index: int, lane_var: str, index_var: str
+) -> None:
+    """Name the lanes of the row ``block_index`` as packets of the rows that an index
+    picks (``CuteLaneState.picked_row_lanes``), if the kernel loads such rows from a
+    tensor that takes them (``picks_rows_in_packets``)."""
+    from .memory_ops import picks_rows_in_packets
+
+    row = CompileEnvironment.current().canonical_block_id(block_index)
+    if row in rows_picked_by_an_index(
+        fn.codegen.codegen_graphs, partial(picks_rows_in_packets, fn.codegen)
+    ):
+        fn.cute_state.lanes.picked_row_lanes[lane_var] = index_var
 
 
 def _loads_indexed_packets(fn: DeviceFunction, block_index: int) -> bool:
@@ -1753,6 +1769,9 @@ class CutePersistentReductionEmitter(
                     lanes.vector_row_lanes[lane_var] = strategy.index_var(block_index)
                 elif _loads_indexed_packets(fn, block_index):
                     lanes.indexed_row_lanes[lane_var] = strategy.index_var(block_index)
+                _register_picked_row(
+                    fn, block_index, lane_var, strategy.index_var(block_index)
+                )
         if (
             strategy._unpadded_extent
             # A resident row's lanes are its registers' (``_unpadded_lanes``).
@@ -1811,6 +1830,11 @@ class CutePersistentReductionEmitter(
         self._give_packets(
             numel, width, rounds, rounds * width * strategy._thread_count
         )
+        lane_var = strategy._synthetic_cute_lane_var
+        assert lane_var is not None
+        block_index = strategy.block_index
+        index_var = strategy.index_var(block_index)
+        _register_picked_row(strategy.fn, block_index, lane_var, index_var)
         return True
 
     def _give_packets(

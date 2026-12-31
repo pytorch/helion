@@ -400,6 +400,19 @@ class TestAOTStandaloneConfigs(RefEagerTestDisabled, TestCase):
         y = torch.randn(256, 512, device=DEVICE)
         bound = _aot_add_pair.bind((x, y))
         default = bound.config_spec.default_config()
+        reference = bound.config_spec.autotune_reference_config()
+        if bound.settings.backend == "cute" and default != reference:
+            # On a B200 or a GB300 it moves packets of 16 bytes. A file without dispatch keys
+            # launches its code for inputs at any address, so it takes no such code.
+            # (``aot_compile`` has a default without packets for such a file.)
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                self.assertRaisesRegex(ValueError, "unsupported Helion import"),
+            ):
+                generate_standalone_file(
+                    "_aot_add_pair", [bound.to_triton_code(default)], "", Path(tmp)
+                )
+            default = reference
         other = helion.Config(**{**dict(default), "block_sizes": [64, 16]})
         self.assertNotEqual(list(default["block_sizes"]), [64, 16])
         sources = [bound.to_triton_code(config) for config in (default, other)]

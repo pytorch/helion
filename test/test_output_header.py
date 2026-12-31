@@ -171,10 +171,9 @@ def test_a_parameter_named_like_a_library_helper_imports_no_helper(
     helper = "import store_u32_vec as _cute_store_u32_vec"
     with cpu_target():
         bound = cpu_bind(kernel, (torch.empty(1 << 14),))
-        elements = bound.to_code(bound.config_spec.default_config())
-        with_a_caller = bound.to_code(
-            bound.config_spec.default_config(), emit_repro_caller=True
-        )
+        single = bound.config_spec.autotune_reference_config()
+        elements = bound.to_code(single)
+        with_a_caller = bound.to_code(single, emit_repro_caller=True)
         packets = bound.to_code(
             helion.Config(block_sizes=[1024], num_threads=[128], cute_vector_widths=[8])
         )

@@ -455,7 +455,10 @@ def test_a_moved_config_is_pinned_by_the_decorator_its_kernel_formats(
         bound = scale.bind((torch.zeros(2048, 1024),))
         spec = bound.config_spec
         pick = spec.normalized_config(
-            {**spec.default_config().config, "cute_vector_widths": [4, 4]}
+            {
+                **spec.autotune_reference_config().config,
+                "cute_vector_widths": [4, 4],
+            }
         )
         searched = bound.format_kernel_decorator(pick, bound.settings)
         record = {"decorator": searched, "config": pick.to_json()}
@@ -1366,7 +1369,7 @@ def test_the_polish_of_a_two_kernel_port_end_to_end(
         common, "make_inputs", lambda *args, **kwargs: [x.clone(), y.clone()]
     )
     expected = ((x + y) * 2.0,)
-    # The searches' record: every kernel pinned to its default config at
+    # The searches' record: every kernel pinned to its reference config at
     # vectors of four elements, whose 16-byte packet stores take a policy.
     monkeypatch.setenv("HELION_AUTOTUNE_EFFORT", "none")
     default = common.load_port(_TWO_KERNEL_PORT, "cute")
@@ -1376,8 +1379,9 @@ def test_the_polish_of_a_two_kernel_port_end_to_end(
     store_choices = {}
     for name, kernel in common.port_kernels(default).items():
         bound = common._bound_kernel(name, kernel)
-        pick = bound.config_spec.normalized_config(
-            {**bound._config.config, "cute_vector_widths": [4, 4]}
+        spec = bound.config_spec
+        pick = spec.normalized_config(
+            {**spec.autotune_reference_config().config, "cute_vector_widths": [4, 4]}
         )
         decorators[name] = bound.format_kernel_decorator(pick, bound.settings)
         store_choices[name] = list(cute_store_policy_choices(bound.config_spec))

@@ -155,10 +155,13 @@ def accesses_traced_tensors(device_ir: DeviceIR) -> bool:
     )
 
 
-def addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+def addresses_are_traced(
+    env: CompileEnvironment, device_ir: DeviceIR, *, views: bool = False
+) -> bool:
     """Whether every launch has all tensors that the kernel loads, stores or updates at
     the addresses, modulo a packet, that the trace has them at (``traced_base_test``),
-    asked with the host function current.
+    asked with the host function current.  With ``views``, also the views that start where
+    their tensors do (``view_base_test``).
 
     Where a tensor starts that the wrapper places, ``buf.as_strided(size, stride, 5)`` or
     ``a.as_strided_(size, stride, a.storage_offset() // 4)``, the trace may not know
@@ -169,12 +172,14 @@ def addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     later has the seeds ranked again."""
     from ...lane_memory_order import unversioned_aot_holds_the_code
     from ...promote_output_axis import traced_base_test
+    from ...promote_output_axis import view_base_test
 
     accesses = host_tensor_accesses(device_ir, include_atomics=True)
-    return (
-        accesses is not None
-        and not unversioned_aot_holds_the_code(env)
-        and all(map(traced_base_test(env), accesses.tensors.values()))
+    if accesses is None or unversioned_aot_holds_the_code(env):
+        return False
+    tensors = accesses.tensors.values()
+    return all(map(traced_base_test(env), tensors)) or (
+        views and all(map(view_base_test(), tensors))
     )
 
 
@@ -462,6 +467,19 @@ def _never_equal(first: _Place, second: _Place) -> bool:
     return (other - constant) % step != 0
 
 
+def _one_after_the_other(first: slice, second: slice) -> bool:
+    """Whether one of two slices of a dimension ends before the other one begins, as
+    ``:half`` and ``half:`` do."""
+
+    def ends_before(left: slice, right: slice) -> bool:
+        stop, start = left.stop, right.start
+        if isinstance(stop, int) and isinstance(start, int):
+            return stop == start or 0 <= stop < start
+        return stop is not None and stop is start
+
+    return ends_before(first, second) or ends_before(second, first)
+
+
 def _lanes_meet(
     left: _Access, right: _Access, lanes: set[int], tiles: set[int]
 ) -> bool:
@@ -474,8 +492,13 @@ def _lanes_meet(
     alike: set[object] = set()
     sliced = False
     for first, second in zip(left.places, right.places, strict=True):
-        if isinstance(first, slice) or isinstance(second, slice):
+        if isinstance(first, slice) and isinstance(second, slice):
+            if _one_after_the_other(first, second):
+                return False
             sliced |= first != second
+            continue
+        if isinstance(first, slice) or isinstance(second, slice):
+            sliced = True
             continue
         if _never_equal(first, second):
             return False
@@ -500,7 +523,8 @@ def lanes_may_meet(
 
     * where their tensors are proven apart (``proven_apart``),
     * where the places along one dimension always differ, as in ``x[r, 0]`` and
-      ``x[r, 1]``, or in ``x[2 * i]`` and ``x[2 * i + 1]``,
+      ``x[r, 1]``, in ``x[2 * i]`` and ``x[2 * i + 1]``, or in ``x[r, :half]`` and
+      ``x[r, half:]``,
     * where both name the element of every tile's axis in the same way, as in
       ``x[r, c] = x[r, c] + 1``: a lane meets itself alone, in the order of the program.
 

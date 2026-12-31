@@ -73,6 +73,10 @@ _DTYPE_INFO = {
     "cutlass.Int32": ("cutlass.Uint32", 4, "_cute_store_u32_vec"),
     "cutlass.Uint32": ("cutlass.Uint32", 4, "_cute_store_u32_vec"),
 }
+# The dtypes that a persistent row loads and stores in packets.
+ROW_PACKET_DTYPES = frozenset(
+    dtype for dtype, name in _CUTE_VECTOR_UNROLL_DTYPES.items() if name in _DTYPE_INFO
+)
 # FP8 stores collect unconverted lanes, which their flush helper converts as
 # one packet; bool stores collect converted ``cutlass.Uint8`` lanes, which
 # ``_cute_store_u8_vec`` only packs.  FP8 loads keep their scalar path; a
@@ -1972,6 +1976,8 @@ class _BranchLocalPersistentVectorizer:
         integer_tensors: frozenset[str] = frozenset(),
         only_loaded: Mapping[str, bool] | None = None,
         indexed_lanes: Mapping[str, str] | None = None,
+        picked_lanes: Mapping[str, str] | None = None,
+        picked_tensors: frozenset[str] = frozenset(),
     ) -> None:
         self.name_counts = Counter(
             node.id
@@ -1999,6 +2005,10 @@ class _BranchLocalPersistentVectorizer:
         # any case, by lane variable: the lane's index.
         self.only_loaded = only_loaded or {}
         self.indexed_lanes = indexed_lanes or {}
+        # The lane loops of rows that an index picks, by lane variable: the lane's index.
+        # Their packets load predicated from these tensors alone.
+        self.picked_lanes = picked_lanes or {}
+        self.picked_tensors = picked_tensors
         # Packets hoisted earlier in the statement list being transformed,
         # by (block, width, dtype, address): the consume loop of a split
         # persistent reduction reads the packet its accumulate loop loaded.
@@ -2022,6 +2032,8 @@ class _BranchLocalPersistentVectorizer:
         indexed = self.indexed_lanes.get(lane_var)
         if indexed is not None:
             return indexed, False
+        if index is None and roots <= self.picked_tensors:
+            index = self.picked_lanes.get(lane_var)
         return index, not all(self.only_loaded[name] for name in roots)
 
     def _packet_chunks(self, lane_var: str, extent: int, width: object) -> int:
@@ -2936,6 +2948,8 @@ def vectorize_branch_local_persistent_fragments(
     integer_tensors: frozenset[str] = frozenset(),
     only_loaded: Mapping[str, bool] | None = None,
     indexed_lanes: Mapping[str, str] | None = None,
+    picked_lanes: Mapping[str, str] | None = None,
+    picked_tensors: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
     """Vectorize marked exact fragments and erase every unhandled marker.
 
@@ -2953,7 +2967,9 @@ def vectorize_branch_local_persistent_fragments(
     ``only_loaded`` maps each tensor that the kernel never writes to whether every
     launch has it at the residue of the trace.  Such a tensor takes packets under a
     user mask along the lanes, and in the lane loops of ``indexed_lanes`` (variable ->
-    index) wherever it is."""
+    index) wherever it is.  In those of ``picked_lanes`` (likewise) the packets of
+    ``picked_tensors`` load predicated, and any other tensor is loaded as in any other
+    loop."""
     if not any(
         isinstance(node, ast.Name) and node.id in (_LOAD_MARKER, _STORE_MARKER)
         for stmt in body
@@ -2975,6 +2991,8 @@ def vectorize_branch_local_persistent_fragments(
         integer_tensors,
         only_loaded,
         indexed_lanes,
+        picked_lanes,
+        picked_tensors,
     )
     transformed = vectorizer.transform_body(body)
     # Most kernels have no persistent-fragment load markers.  Avoid running an

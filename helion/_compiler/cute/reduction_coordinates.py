@@ -114,20 +114,43 @@ def rows_loaded_by_index(
     no lanes step through the scales of a product (``_holds_scales``).  With
     ``takes`` only the loads of the host tensors it accepts count."""
 
-    def counts(source: object) -> bool:
-        if takes is None:
-            return True
-        tensor = source.meta.get("val") if isinstance(source, Node) else None
-        return isinstance(tensor, torch.Tensor) and takes(tensor)
-
     return {
         block_id
         for info in graphs
         for node in info.graph.find_nodes(op="call_function", target=memory_ops.load)
-        if not _holds_scales(node) and counts(node.args[0])
+        if not _holds_scales(node) and (takes is None or _loads_from(node, takes))
         for index in filter(_places_elements, _subscript(node))
         for block_id in _rows_of(index)
     }
+
+
+def rows_picked_by_an_index(
+    graphs: Iterable[GraphInfo], takes: Callable[[torch.Tensor], bool]
+) -> set[int]:
+    """The blocks of the rows, by canonical id, that a load of a host tensor which
+    ``takes`` accepts spans at the place an index tensor names, one for each element of
+    the tile: ``x[idx[tile_y], :]``.  (A single index, ``x[idx[0], :]``, is a number to
+    the load, as ``tile_y.begin`` is.)"""
+    return {
+        block_id
+        for info in graphs
+        for node in info.graph.find_nodes(op="call_function", target=memory_ops.load)
+        if any(
+            _places_elements(index)
+            and cast("Node", index).meta["val"].ndim > 0
+            and not _rows_of(index)
+            for index in _subscript(node)
+        )
+        and _loads_from(node, takes)
+        for block_id in _rows_of(node)
+    }
+
+
+def _loads_from(node: Node, takes: Callable[[torch.Tensor], bool]) -> bool:
+    """Whether the load ``node`` reads a host tensor that ``takes`` accepts."""
+    source = node.args[0]
+    tensor = source.meta.get("val") if isinstance(source, Node) else None
+    return isinstance(tensor, torch.Tensor) and takes(tensor)
 
 
 def rows_loaded_under_a_mask(graphs: Iterable[GraphInfo]) -> set[int]:

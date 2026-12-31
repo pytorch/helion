@@ -720,6 +720,45 @@ def traced_base_test(env: CompileEnvironment) -> Callable[[torch.Tensor], bool]:
     )
 
 
+def view_base_test() -> Callable[[torch.Tensor], bool]:
+    """A test of whether a tensor starts where an argument of the wrapper or an allocation
+    of its own starts, in every launch, asked with the host function current.  The wrapper
+    may view them, ``x.view(-1)`` or ``out.t()``, and does no more than that and read them.
+    It takes no part of a tensor (``x[3:]``) and places none (``x.as_strided(...)``): a
+    trace with static shapes has such a place from its stand-ins."""
+    from ..host_function import HostFunction
+
+    env = CompileEnvironment.current()
+    host = HostFunction.current()
+    statements = read_only_host(host, integer_metadata_calls=True, allow_barrier=True)
+
+    def moves(node: ast.AST) -> bool:
+        if isinstance(node, ast.Subscript):
+            base = node.value
+            return not isinstance(base, ExtendedAST) or isinstance(
+                base._type_info, TensorType
+            )
+        if not isinstance(node, ast.Call):
+            return False
+        assert isinstance(node.func, ExtendedAST)
+        callee = node.func._type_info
+        return (
+            isinstance(callee, TensorAttributeType)
+            and callee.attr() == "as_strided"
+            or isinstance(callee, CallableType)
+            and callee.value is torch.as_strided
+        )
+
+    if statements is None or any(moves(node) for part in statements for node in part):
+        return lambda tensor: False
+    fresh = _fresh_tensors(host, integer_metadata_calls=True, allow_barrier=True)
+    return lambda tensor: (
+        tensor in fresh
+        or env.tensor_input_source(tensor) is not None
+        or env.tensor_alignment_owner(tensor) is not None
+    )
+
+
 def _fresh_tensors(
     host: HostFunction,
     *,

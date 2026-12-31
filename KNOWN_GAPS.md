@@ -12598,8 +12598,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-quotient-of-an-index-below-zero
 
 - Area: the CuTe backend with nvidia-cutlass-dsl 4.8.1 and 4.9.0, a floor
-  quotient or C's remainder of an int32 index plus an offset below zero, in
-  a loop over the elements of a thread that stays a loop.
+  quotient or C's remainder of an int32 index plus an offset below zero, or a
+  quotient or a remainder of an index by a divisor below zero, in a loop over
+  the elements of a thread that stays a loop.
 - What is wrong: some of the quotients of a sum below zero are one too low.
   In
 
@@ -12621,11 +12622,20 @@ inputs with two seeds, six element layouts and three loop layouts.
   `for lane in range(16): i = base + lane` it computes `(i + -60) // 8` as -8
   for i = 5, not -7: its PTX takes the remainder of the first lane and counts
   on from there, back to zero at 8, which holds from zero on only.
+
+  With a divisor below zero, indices from zero on are wrong as well. In
+  `for t in hl.tile(1, 8193): out[t] = torch.fmod(t.index, -8)` the first start
+  config has 1024 wrong elements for fp32 and 4608 for fp16 (GB300), and there
+  are such for `t.index // -8` and `(-61 + t.index) % -8`. Without a search the
+  elementwise kernels that take a quotient of an index run one element per
+  thread (`divides_an_index`), which is right.
 - Since: on `main` when the entry was added.
 - Why deferred: the defect is in the DSL. To print `x + -60` as `x - 60`
   does not help an offset that is below zero at the launch only, and a
   quotient of another form changes the code of every kernel that has one.
-- Pinned by: none.
+- Pinned by: none; for the default of elementwise kernels
+  `test/test_cute_pointwise_defaults.py`,
+  `test_quotients_of_indices_keep_single_elements`.
 
 ## cute-ptxas-lost-quotient
 

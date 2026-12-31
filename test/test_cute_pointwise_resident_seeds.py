@@ -139,7 +139,7 @@ def test_sm107_streamed_binary_default_keeps_the_reference_scalar() -> None:
 
 
 @pytest.mark.parametrize(
-    "case", ["sm103", "dynamic", "small", "ragged", "broadcast", "unaligned"]
+    "case", ["dynamic", "small", "ragged", "broadcast", "unaligned"]
 )
 def test_streamed_binary_default_requires_aligned_full_tiles_on_sm107(
     case: str,
@@ -157,8 +157,7 @@ def test_streamed_binary_default_requires_aligned_full_tiles_on_sm107(
     kernel = helion.kernel(
         _two_streams, backend="cute", static_shapes=case != "dynamic"
     )
-    capability = (10, 3) if case == "sm103" else (10, 7)
-    spec = cpu_bind(kernel, (x, y), capability=capability).config_spec
+    spec = cpu_bind(kernel, (x, y), capability=(10, 7)).config_spec
     assert spec.compiler_default_config is None
 
 

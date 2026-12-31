@@ -285,7 +285,7 @@ def test_a_pick_that_lowers_an_if_has_no_load_moves() -> None:
         bound = branchy.bind((x, torch.zeros(1024), torch.zeros(1024)))
         spec = bound.config_spec
         pick = spec.normalized_config(
-            {**spec.default_config().config, "block_sizes": [8, 32]}
+            {**spec.autotune_reference_config().config, "block_sizes": [8, 32]}
         )
         hints = polish.bound_hints("branchy", bound, pick)
         assert bound.host_function is not None
@@ -347,7 +347,7 @@ def test_a_store_policy_is_a_move_where_the_picks_normalization_keeps_it() -> No
     with cpu_render_target():
         bound = scale.bind((torch.zeros(2048, 1024),))
         spec = bound.config_spec
-        scalar = spec.default_config()
+        scalar = spec.autotune_reference_config()
         assert scalar.config["cute_vector_widths"] == [1, 1]
         # vectors of four elements: 16-byte packets, which the policy names
         packets = spec.normalized_config(
