@@ -2552,6 +2552,9 @@ def _hoist_transposed_vector_loads(s: _KernelDefState) -> None:
             ctx.env.config_spec.target_device_capability
         ),
         wide_packets=hint_wide_packets(ctx.config.cute_wide_packet_hints),
+        integer_names=_integer_parameter_names(ctx),
+        float_names=ctx.float_scalar_names,
+        rename_groups=renamed,
         new_var=ctx.new_var,
     )
 
