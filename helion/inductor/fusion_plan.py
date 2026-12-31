@@ -9,6 +9,10 @@ fewest bytes, if it improves on Inductor's (Traffic.improves_on()): by more than
 hundredth of the bytes or by a launch, with no more launches, and with no mean and
 variance taken out of a loop over the rows.
 
+Sums over x can also run in the loop of a sum over r (mix_order). One more run shows which
+loops can form. Then each is tried by itself in the plan as it is by then: only the
+kernels that have some of its nodes fuse again. It stays if it pays (_Cost.pays()).
+
 Only for kernels that are searched. Without a search the time of a kernel depends on
 the backend's default at least as much as on its loads and stores."""
 
@@ -31,15 +35,19 @@ from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.custom_graph_pass import CustomSchedulerPass
 from torch._inductor.custom_graph_pass import get_hash_for_files
+from torch._inductor.dependencies import Dep
 from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.scheduler import BaseSchedulerNode
+from torch._inductor.scheduler import ForeachKernelSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
 from torch._inductor.scheduler import FusedSchedulerNode
 from torch._inductor.scheduler import GroupedSchedulerNode
 from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import NopKernelSchedulerNode
 from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.scheduler import refresh_group_node_dependencies
 from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -53,6 +61,10 @@ from .codegen.scheduling import GroupForeach
 from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import foreach_groups
 from .codegen.tiling import UNROLLED_RDIM_MAX
+from .mix_order import in_order
+from .mix_order import join_sums_over_x
+from .mix_order import loop_term
+from .mix_order import sums_over_x
 from .support import mix_order_split
 
 if TYPE_CHECKING:
@@ -91,25 +103,43 @@ class SchedulerState:
             node = pending.pop()
             if id(node) not in members:
                 members[id(node)] = node
+                members |= {id(buf): buf for buf in node.get_outputs()}
                 pending += getattr(node, "snodes", ())
-        members |= {id(buf): buf for buf in scheduler.name_to_buf.values()}
-        self.attributes = [
-            (member, {name: _copied(value) for name, value in vars(member).items()})
-            for member in members.values()
-        ]
-        self.put_back_reindexes = save_unfused_reindexes(members.values())
+        self.attributes = {
+            key: (
+                member,
+                {name: _copied(value) for name, value in vars(member).items()},
+            )
+            for key, member in members.items()
+        }
+        self.put_back_reindex = save_unfused_reindexes(members.values())
 
     def restore(self) -> list[BaseSchedulerNode]:
-        for member, attributes in self.attributes:
+        self._put_back(self.attributes)
+        self.scheduler.nodes = list(self.nodes)
+        return list(self.nodes)
+
+    def take_apart(
+        self, kernels: Iterable[BaseSchedulerNode]
+    ) -> list[BaseSchedulerNode]:
+        """The nodes of `kernels`, which the fusion made of this state, as they are here.
+        All other kernels stay."""
+        members = {node.get_name() for kernel in kernels for node in kernel.get_nodes()}
+        nodes = [node for node in self.nodes if node.get_name() in members]
+        self._put_back(map(id, nodes))
+        for node in nodes:
+            self.scheduler.name_to_fused_node[node.get_name()] = node
+        return nodes
+
+    def _put_back(self, members: Iterable[int]) -> None:
+        for member, attributes in map(self.attributes.__getitem__, members):
             state = vars(member)
             if member is not self.scheduler:
                 state.clear()
             state.update({name: _copied(value) for name, value in attributes.items()})
-        self.put_back_reindexes()
-        self.scheduler.nodes = list(self.nodes)
+            self.put_back_reindex(member)
         # Kept by node, whatever its loops are.
         SIMDScheduling.candidate_tilings.cache_clear()
-        return list(self.nodes)
 
 
 def _hint(expr: object) -> int:
@@ -186,8 +216,11 @@ class Traffic:
             saved >= 0
             and self.launches <= own.launches
             and (self.launches < own.launches or saved > 0.01 * total)
-            and all(itertools.starmap(self._keeps, own.means.items()))
+            and self.keeps_means_of(own)
         )
+
+    def keeps_means_of(self, own: Traffic) -> bool:
+        return all(itertools.starmap(self._keeps, own.means.items()))
 
     def _keeps(self, name: str, mean: _Mean) -> bool:
         """Whether node `name` stays in its loop, if `mean` of Inductor's plan has one."""
@@ -291,19 +324,6 @@ def _moved(
     return Traffic(num_bytes, 1, tuple(gathers))
 
 
-def _loop_term(node: SchedulerNode) -> SchedulerNode:
-    """The pointwise node that SIMDScheduling._codegen_mix_order_reduction() makes of
-    `node`, a sum over x, for the loop over [x, r]."""
-    term = copy(node)
-    term.node = copy(node.node)
-    term.cancel_reduction_split()
-    # In a body of its own: the next step changes the body in place.
-    term.apply_new_loop_order(range(len(term.get_ranges()[0])))
-    term.extract_pw_from_reduction()
-    term.swap_pw_red_dimension()
-    return term
-
-
 def _mixed_launches(
     pair: FusedMixOrderReductions, finished: set[str]
 ) -> Iterator[Traffic]:
@@ -321,7 +341,7 @@ def _mixed_launches(
     partials = row * (x // split)
     # One loop runs both, and stores float32 partials of each sum over x: a row for each
     # split of x.
-    loop = _moved(rows, [_loop_term(node) for node in sums])
+    loop = _moved(rows, [loop_term(node) for node in sums])
     yield loop + Traffic(partials * len(sums))
     for node in sums:
         if is_split(node):
@@ -427,6 +447,194 @@ def traffic(nodes: list[BaseSchedulerNode]) -> Traffic:
     return sum(_launches(groups), Traffic(launches=-joined))
 
 
+# What a loop that also sums over x has to save. It takes the rows of a split one after
+# another, and a second launch adds up what the splits leave. The bytes that it saves have
+# to pay for that. In a graph of Longformer's training, the backward of a LayerNorm and of
+# the dropout before it for 8192 rows of 768 values, the loop takes 17.5 us, and the kernel
+# that has each row by itself 13.3 (GB300). All that the loop saves is a load of 13 MB,
+# which takes 2.9 us.
+# More sums in a loop that is there anyway hardly cost time, but save little: fifteen
+# such programs that save 9 to 25 MiB ran at 0.97x to 1.18x, 1.02x in the geometric mean.
+# So one number holds for both. It is fitted to the times of 66 programs, not derived
+# (GB300, CuTe, quick searches). With it and MIN_SAVED_A_VALUE, 39 timed programs put more
+# sums into loops: 1.23x in the geometric mean, 0.93x at worst. The 44 that it sends back
+# ran at 0.98x, 0.83x to 1.18x.
+MIN_SAVED_IN_LOOP = 28 * 2**20
+
+# Under CuTe, a loop over rows of up to SHORT_ROW values has to save this many bytes for
+# each value, too, as it costs time for every value that it takes. For 262144 rows of 80
+# bf16 values the loop takes 38 us, and the two kernels in its place 25 (GB300). It saves
+# one load of these rows, 2 bytes a value.
+# Fitted as well. Of eleven programs with such rows that save MIN_SAVED_IN_LOOP, the three
+# that save 1.9 to 2.0 bytes a value ran at 0.76x to 0.84x, and the eight that save 3.7
+# to 11.8 at 1.00x to 1.80x. Longer rows need no such limit: eight programs that save
+# less than 3 run at 1.06x to 1.29x.
+SHORT_ROW = 128
+MIN_SAVED_A_VALUE = 3
+
+
+def _loops(kernels: Iterable[BaseSchedulerNode]) -> list[FusedMixOrderReductions]:
+    return [kernel for kernel in kernels if isinstance(kernel, FusedMixOrderReductions)]
+
+
+class _Cost(NamedTuple):
+    """Of some kernels of a plan. To be counted before their nodes fuse again."""
+
+    traffic: Traffic
+    # How many values their loops that also sum over x take in rows of up to SHORT_ROW
+    values: int
+
+    @classmethod
+    def of(cls, kernels: Sequence[BaseSchedulerNode]) -> _Cost:
+        sizes = [
+            map(_hint, MixOrderReduction.get_numel_rnumel(loop.node1))
+            for loop in _loops(kernels)
+        ]
+        values = sum(x * r for x, r in sizes if r <= SHORT_ROW)
+        return cls(sum(_launches(kernels), Traffic()), values)
+
+    def pays(self, old: _Cost) -> bool:
+        """Whether these kernels save enough in place of the `old` ones for the loop that
+        they have more, or for the sums over x that they add to one of them. As in any
+        other plan, they take no more launches, and no mean and variance leaves a loop over
+        the rows. (Not counted: loops of a list behind them that shared a launch, as of
+        torch._foreach_add, can need one each once they wait for other kernels.)"""
+        found = self.traffic.in_place_of(old.traffic)
+        price = MIN_SAVED_IN_LOOP
+        if config.backend == "cute":
+            price = max(price, MIN_SAVED_A_VALUE * (self.values - old.values))
+        return (
+            old.traffic.num_bytes - found.num_bytes >= price
+            and found.launches <= old.traffic.launches
+            and found.keeps_means_of(old.traffic)
+        )
+
+
+def _stores_out_of_order(loop: FusedMixOrderReductions) -> bool:
+    """Whether `loop` stores an array other than row after row: a value of [x, r] at
+    S * x + r, one for each row at S * x. For a y of [3000, 64, 256]
+        g = y * y.sum(-1, True)
+        return g, g.mT.contiguous(), g.permute(1, 0, 2).contiguous(), g.sum((0, 1))
+    it would store the second array by columns, and put the rows of the third elsewhere:
+        for tile_x in hl.tile(128):
+            out1[64*hl.arange(rdim) + 16384*(tile_x.index // 64) + ...] = tmp3
+            out2[3000*(tile_x.index % 64) + tile_x.index // 64 + ..., :] = tmp3
+    CuTe refuses most configs of such a loop, and a search can end without one, as with
+    the second array here. Where it found one (GB300), three programs with the second
+    array ran at 0.32x to 0.41x, as each value of a row goes to a packet of its own, and
+    five with the third at 0.57x to 1.29x.
+
+    Triton has the same rule, though it can cost speed there: three programs with the
+    second array ran at 1.39x to 1.46x in the loop, and two with the third at 0.78x and
+    1.09x."""
+    x, r = MixOrderReduction.get_numel_rnumel(loop.node1)
+    names = loop.get_operation_names()
+
+    def in_order(dep: Dep) -> bool:
+        # What only the loop reads is not stored, and may lie in any order.
+        if loop.scheduler.can_buffer_be_removed_through_fusion(dep.name, names):
+            return True
+        if not isinstance(dep, MemoryDep):
+            return False
+        # At a loaded index there is a rule of its own (choices.stores_at_loaded_index()).
+        # And on Triton an add is an atomic for each value in any kernel, also where all
+        # rows go to one, as in the gradient of an embedding with one entry.
+        if dep.is_indirect() or (dep.mode is not None and config.backend != "cute"):
+            return True
+        # One loop over all values, if nothing lies between two rows.
+        dep = dep.normalize()
+        steps = sympy.expand(dep.index).as_coefficients_dict()
+        # Else the index has a // or % of x.
+        return {term for term in steps if term.free_symbols} == {*dep.var_names} and (
+            dep.size == (x,)
+            or (
+                dep.size in ((sympy.Mul(x, r),), (x, r))
+                and steps[dep.var_names[-1]] == 1
+            )
+        )
+
+    return not all(
+        in_order(dep)
+        for node in loop.node1.get_nodes()
+        for dep in node.read_writes.writes
+    )
+
+
+def _wait_again(
+    kernels: Iterable[BaseSchedulerNode],
+    made: Iterable[BaseSchedulerNode],
+    waits: dict[str, OrderedSet[Dep]],
+) -> None:
+    """Let the updates in place in `kernels` wait for the nodes of `made` that read the
+    array before, as in `waits`, by the name of the update. Inductor drops that for a kernel
+    that the update needs anyway. Once that kernel is taken apart, the update may need only
+    a part of it."""
+    computed = {name for kernel in made for name in kernel.get_buffer_names()}
+    for kernel in kernels:
+        for node in kernel.get_nodes():
+            lost = OrderedSet(
+                dep for dep in waits.get(node.get_name(), ()) if dep.name in computed
+            )
+            if lost:
+                node.set_read_writes(node.read_writes.with_read(lost))
+                if isinstance(kernel, FusedSchedulerNode):
+                    refresh_group_node_dependencies(kernel)
+
+
+def _kernels_with(
+    names: Iterable[str], kernels: Sequence[BaseSchedulerNode]
+) -> list[BaseSchedulerNode]:
+    """Those of `kernels` that have one of the nodes `names`, or the last step of a split
+    sum in one of them: a loop finishes its sums itself."""
+    last = {*names}
+    found: set[str] = set()
+    held: list[BaseSchedulerNode] = []
+    while not last <= found:
+        found |= last
+        held = [k for k in kernels if not found.isdisjoint(k.get_operation_names())]
+        last = {
+            cast("BaseSchedulerNode", node.get_outputs()[0].users[0].node).get_name()
+            for kernel in held
+            for node in kernel.get_nodes()
+            if isinstance(node, SchedulerNode) and is_split(node)
+        }
+    return held
+
+
+def _fused(
+    scheduler: Scheduler,
+    nodes: list[BaseSchedulerNode],
+    order: ProducerOrder | None,
+    sums: Sequence[SchedulerNode] = (),
+) -> list[BaseSchedulerNode]:
+    """What `nodes` fuse to in one run, in which `sums` over x wait for a loop that can
+    run them."""
+    names = frozenset(node.get_name() for node in sums)
+    run = OrderedFusion(order, sums=names, waiting=bool(sums))
+    backends = _backends(scheduler)
+    for backend in backends:
+        backend.ordered_fusion = run
+    try:
+        nodes = scheduler.fuse_nodes(nodes)
+        if sums:
+            run.waiting, run.joining = False, True
+            nodes = join_sums_over_x(scheduler, nodes, sums)
+            run.joining = False
+            nodes = scheduler.fuse_nodes(nodes)
+    finally:
+        for backend in backends:
+            backend.ordered_fusion = None
+    for node in nodes:
+        # When Inductor drops a dependency of a kernel, it fills in all others again, also
+        # those on what the kernel computes itself, as y for y.sum(0) in the loop of y:
+        #     AssertionError: Topological sort failed!
+        computed = node.get_buffer_names()
+        node.unmet_dependencies = OrderedSet(
+            dep for dep in node.unmet_dependencies if dep.name not in computed
+        )
+    return nodes
+
+
 def _backends(scheduler: Scheduler) -> list[HelionScheduling]:
     return [
         backend
@@ -435,19 +643,8 @@ def _backends(scheduler: Scheduler) -> list[HelionScheduling]:
     ]
 
 
-def _has_orders(nodes: Sequence[BaseSchedulerNode]) -> bool:
-    """Whether a split sums what a pointwise node of the graph computes, and the order
-    of the fusion is what decides its kernels. Without a search it is not, and with
-    these options of Inductor the fusion times kernels of its own."""
-    if (
-        inductor_config.cuda_backend != "helion"
-        or config.autotune_effort == "none"
-        or inductor_config.max_autotune
-        or inductor_config.max_autotune_gemm
-        or inductor_config.benchmark_kernel
-        or inductor_config.benchmark_fusion
-    ):
-        return False
+def _splits_have_producers(nodes: Sequence[BaseSchedulerNode]) -> bool:
+    """Whether a split sums what a pointwise node of the graph computes."""
     members = [
         node
         for group in nodes
@@ -482,6 +679,31 @@ def _with_conditionals_as_in(
     # The fusion looks there for cycles.
     scheduler.compute_ancestors()
     return SchedulerState(scheduler, scheduler.nodes)
+
+
+def _has_orders(nodes: Sequence[BaseSchedulerNode]) -> bool:
+    """Whether there is another order to try, for the producers of a split or for sums
+    in the loop of another reduction (mix_order), and the order of the fusion is what
+    decides the kernels. Without a search it is not, and with these options of Inductor
+    the fusion times kernels of its own.
+
+    A graph with a list on the CPU, as of torch._foreach_add, that PyTorch's Triton backend
+    compiles (`cpu_backend`) keeps Inductor's plan. Such a list is one node by now, called
+    op3_op4. A new loop, and a graph with two conditionals, would need the ancestors of op3
+    and op4:
+        KeyError: 'op3'
+    The orders for the producers would not, but are left out with them."""
+    if (
+        any(isinstance(node, ForeachKernelSchedulerNode) for node in nodes)
+        or inductor_config.cuda_backend != "helion"
+        or config.autotune_effort == "none"
+        or inductor_config.max_autotune
+        or inductor_config.max_autotune_gemm
+        or inductor_config.benchmark_kernel
+        or inductor_config.benchmark_fusion
+    ):
+        return False
+    return _splits_have_producers(nodes) or bool(sums_over_x(nodes))
 
 
 class _FusionPass(CustomSchedulerPass):
@@ -528,7 +750,6 @@ class LeastTraffic(_FusionPass):
         unfused: SchedulerState,
         nodes: list[BaseSchedulerNode],
     ) -> list[BaseSchedulerNode]:
-        backends = _backends(scheduler)
         # Inductor does this after the pass. Its estimate for a conditional counts the
         # one before as loaded then, so that all plans need it to compare.
         scheduler.nodes = nodes
@@ -536,19 +757,65 @@ class LeastTraffic(_FusionPass):
         best = SchedulerState(scheduler, nodes)
         least = own = traffic(nodes)
         unfused = _with_conditionals_as_in(nodes, unfused)
-        for order in ProducerOrder:
-            before = unfused.restore()
-            for backend in backends:
-                backend.ordered_fusion = OrderedFusion(order)
-            try:
-                nodes = scheduler.fuse_nodes(before)
-            finally:
-                for backend in backends:
-                    backend.ordered_fusion = None
+        before = unfused.restore()
+        sums = sums_over_x(before)
+        for order in ProducerOrder if _splits_have_producers(before) else ():
+            nodes = _fused(scheduler, unfused.restore(), order)
             found = traffic(nodes).in_place_of(own)
             if found.improves_on(own) and found < least:
                 best, least = SchedulerState(scheduler, nodes), found
-        return best.restore()
+        if not sums:
+            return best.restore()
+        # Only to see which nodes a loop can have. The plan itself is no candidate, as it can
+        # lose a loop of Inductor's for no loop. For
+        #     return x.bfloat16(), x.amax(-1), x.sum(0)
+        # that loop has both reductions. While x.sum(0) waits, x.amax(-1) takes the cast,
+        # and x.sum(0) ends up alone. The plan counts fewer bytes, but of 22 such programs
+        # on a GB300 5 got slower, one from 255 to 367 us, and 17 faster.
+        # In a try, too, a sum over x can leave such a loop, but only for another loop
+        # that pays.
+        loops = [
+            (loop.get_operation_names(), [n for n in sums if n in loop.get_nodes()])
+            for loop in _loops(_fused(scheduler, unfused.restore(), None, sums))
+        ]
+        nodes = unfused.restore()
+        waits: dict[str, OrderedSet[Dep]] = {
+            node.get_name(): OrderedSet(
+                dep for dep in node.read_writes.reads if isinstance(dep, WeakDep)
+            )
+            for node in nodes
+        }
+        ancestors = {node.get_name(): node.ancestors for node in nodes}
+        nodes = best.restore()
+        for kernel in nodes:
+            # In Inductor's own plan these are from before the second conditional had to
+            # wait for the first. The kernel of y could then take the sum over r in
+            #     y = x * c
+            #     first, second = torch.cond(p, *fns, (y,)), torch.cond(p, *fns, (u,))
+            #     return first, second, y, (y + second).sum(1), y.sum(0)
+            # and would need `second`, which waits for `first`, which needs y:
+            #     RuntimeError: Cycle detected in memory planning graph
+            needed = OrderedSet.union(
+                *(ancestors[node.get_name()] for node in kernel.get_nodes())
+            )
+            kernel.ancestors |= needed - kernel.get_operation_names()
+        for names, joined in loops:
+            opened = _kernels_with(names, nodes)
+            # Without sums that waited it is a loop of Inductor's own. A user's Triton
+            # kernel that took a pointwise node stays as it is.
+            if not joined or any(kernel.is_extern() for kernel in opened):
+                continue
+            state, old = SchedulerState(scheduler, opened), _Cost.of(opened)
+            made = _fused(scheduler, unfused.take_apart(opened), None, joined)
+            if not _Cost.of(made).pays(old) or any(
+                map(_stores_out_of_order, _loops(made))
+            ):
+                state.restore()
+                continue
+            nodes = [kernel for kernel in nodes if kernel not in opened]
+            _wait_again(nodes, made, waits)
+            nodes += made
+        return in_order(scheduler, nodes)
 
 
 def register_fusion_plan() -> None:

@@ -1816,6 +1816,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         reduces over the x of each split."""
         if reduction_type not in ("sum", "prod"):
             raise AssertionError(f"a reduction over x of {reduction_type}")
+        # For y = x * x.sum(1, True); return y.sum(1), y.sum(0), this term is the last
+        # to use x.sum(1). remove_kernel_local_buffers() has to see that the term is in
+        # this kernel. Else the loop also stores x.sum(1), which nothing reads:
+        #     out0[tile_y, tile_x] = tmp1
+        self.store_buffer_names.add(name)
         value = self.as_tensor(value)
         self.saved_partial_accumulate.append(
             PartialAccumulate(name, reduction_type, value)

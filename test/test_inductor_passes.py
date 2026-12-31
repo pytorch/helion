@@ -2735,7 +2735,11 @@ class TestForeachLists(TestCase):
 
         images = [cuda_tensor(32, 56, 56, 64).permute(0, 3, 1, 2) for _ in range(2)]
         short = map(cuda_tensor, (64, 48, 32))
-        options = {"triton.mix_order_reduction": True}
+        options = {
+            "triton.mix_order_reduction": True,
+            # Not LeastTraffic, which has a plan that computes y in the loop of the sums.
+            "_post_fusion_custom_pass": GroupForeach(),
+        }
         first, *_ = self.sources(fn, *images, *short, **options)
         self.assertIn("for tile_x in hl.tile(6422528, block_size=block_x):", first)
         self.assertIn("for tile_x in hl.tile(64, block_size=block_x):", first)
