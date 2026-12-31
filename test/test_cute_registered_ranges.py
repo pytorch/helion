@@ -71,6 +71,25 @@ def _twice(
         out[tile] = x[tile] * 2
 
 
+def _largest_of_a_row(
+    x: torch.Tensor, out: torch.Tensor, low: hl.constexpr, high: hl.constexpr
+) -> None:
+    for row in hl.tile(x.size(0)):
+        best = hl.full([row], -(2**31), dtype=torch.int32)
+        block = hl.register_block_size(low, high)
+        for column in hl.tile(x.size(1), block_size=block):
+            best = torch.maximum(best, x[row, column].amax(-1))
+        out[row] = best
+
+
+def _largest_of_a_row_in_tiles_of_128(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        best = hl.full([row], -(2**31), dtype=torch.int32)
+        for column in hl.tile(x.size(1), block_size=128):
+            best = torch.maximum(best, x[row, column].amax(-1))
+        out[row] = best
+
+
 def _own_configs(
     fn: Callable[..., None],
     x: torch.Tensor,
@@ -154,3 +173,60 @@ def test_shapes_with_and_without_shorter_seeds_share_a_search_space() -> None:
             )
             fingerprints.append(bound.config_spec.structural_fingerprint())
     assert fingerprints[0] == fingerprints[1]
+
+
+def test_the_witness_of_an_integer_reduction_keeps_to_the_range() -> None:
+    """The option stays for each range, as ``autotune_multi()`` wants one search space
+    for all its shapes.  In a tile of 8 or 32 columns it does not change the code."""
+    kernel = helion.kernel(_largest_of_a_row, backend="cute", static_shapes=True)
+    args = (
+        torch.empty(256, 4096, dtype=torch.int32),
+        torch.empty(256, dtype=torch.int32),
+    )
+    key = "cute_integer_loop_reduction"
+    spaces = set()
+    for low, high, tile in (
+        (1, 256, 128),
+        (1, 64, 64),
+        (256, 256, 256),
+        (2048, 4096, 2048),
+        (1, 32, 32),
+        (1, 8, 8),
+    ):
+        with cpu_target():
+            bound = cpu_bind(kernel, (*args, low, high))
+            spec = bound.config_spec
+            (witness,) = (
+                witness
+                for group in spec.compiler_coverage_groups
+                if group.key == key
+                for witness in group.witnesses
+            )
+            off, on = (
+                [
+                    line
+                    for line in bound.to_code(
+                        helion.Config.from_dict(witness.carrier.config | {key: value})
+                    ).splitlines()
+                    if "source_hash" not in line
+                ]
+                for value in (False, True)
+            )
+        assert witness.carrier.block_sizes == [1, tile]
+        assert witness.carrier.num_threads == [1, min(tile, 1024)]
+        # A tile of 2,048 columns has two for each thread.
+        assert (off != on) is (32 < tile <= 1024)
+        spaces.add(spec.structural_fingerprint())
+    assert len(spaces) == 1
+
+
+def test_an_integer_reduction_over_fixed_tiles_binds() -> None:
+    # A fixed tile has no block in the config.
+    kernel = helion.kernel(_largest_of_a_row_in_tiles_of_128, backend="cute")
+    args = (
+        torch.empty(256, 4096, dtype=torch.int32),
+        torch.empty(256, dtype=torch.int32),
+    )
+    with cpu_target():
+        spec = cpu_bind(kernel, args).config_spec
+    assert spec.cute_integer_loop_reduction_available and len(spec.block_sizes) == 1

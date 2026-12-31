@@ -11,6 +11,7 @@ from .....autotuner.compiler_coverage import CoverageWitness
 from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from ...thread_budget import MAX_THREADS_PER_BLOCK
 
 if TYPE_CHECKING:
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
@@ -62,12 +63,21 @@ def register_integer_loop_reduction_coverage(
     ]
     if len(blocks) == 1 and all(len(item.block_ids) == 1 for item in spec.block_sizes):
         block = blocks[0]
+        tile = 128
+        for item in spec.block_sizes:
+            if item.block_id == block and item.registered_bounds is not None:
+                # A tile of one warp or less keeps the loop's own reductions
+                # (``defer_collective``).  The option stays, as ``autotune_multi``
+                # wants one search space for the ranges of all its shapes.
+                least, most = item.registered_bounds
+                tile = min(max(tile, least), most)
         requested = deepcopy(carrier.config)
         requested["block_sizes"] = [
-            128 if item.block_id == block else 1 for item in spec.block_sizes
+            tile if item.block_id == block else 1 for item in spec.block_sizes
         ]
+        threads = min(tile, MAX_THREADS_PER_BLOCK)
         requested["num_threads"] = [
-            128 if item.block_id == block else 1 for item in spec.num_threads
+            threads if item.block_id == block else 1 for item in spec.num_threads
         ]
         with suppress(InvalidConfig):
             _, carrier = previous.strict_config_pair(Config.from_dict(requested))
