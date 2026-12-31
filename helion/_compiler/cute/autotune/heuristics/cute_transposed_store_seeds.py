@@ -201,7 +201,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     kernel whose wrapper places none of its tensors (``addresses_are_traced``).
     Some layout changes get one or two more, and register transposes that need the
     same, behind the seeds of every other family (``CompilerSeeds.later_seeds``)
-    but those of plain tiles (``CuteTilePacketsHeuristic``).
+    but those of plain tiles (``CuteTilePacketsHeuristic``) and of repeated rows
+    (``CuteRepeatedRowsHeuristic``).
 
     A looped row reduction that stores its rows transposed
     (``rolled_transposed_stores``: ``out_t[:, tile_r]`` beside ``x[tile_r,

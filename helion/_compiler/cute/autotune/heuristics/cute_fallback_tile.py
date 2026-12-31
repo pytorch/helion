@@ -60,6 +60,44 @@ class _Access(NamedTuple):
         )
 
 
+def nest_extents(env: CompileEnvironment) -> dict[int, int] | None:
+    """The static extent of every tile axis (block id) of a kernel that is one
+    nest of tile loops, with a thread and a vector slot on every axis and
+    nothing else to lay out; ``None`` for any other kernel."""
+    spec = env.config_spec
+    ids = [item.block_id for item in spec.block_sizes]
+    grid = spec.kernel_grid_fact
+    if (
+        not ids
+        or grid is None
+        or len(grid.roots) != 1
+        # A tile loop inside the grid's, and a tile the search does not
+        # size.
+        or sorted(grid.roots[0].block_ids) != sorted(ids)
+        # A reduction loop and a slice walked beside the tiles have
+        # slots of their own, and a tensor-core kernel has none.
+        or set(spec.num_threads.valid_block_ids()) != set(ids)
+        or set(spec.cute_vector_widths.valid_block_ids()) != set(ids)
+    ):
+        return None
+    if len(ids) > 1 and (
+        not spec.supports_config_key("loop_orders")
+        or len(spec.loop_orders) != 1
+        or sorted(spec.loop_orders[0].block_ids) != sorted(ids)
+    ):
+        return None
+    extents: dict[int, int] = {}
+    for block_id in ids:
+        extent = _cute_static_block_extent(env, block_id)
+        # Thread counts the search surface pins take no seed.  Those it
+        # floors at a warp do (``CuteFallbackTileHeuristic.get_seed_configs``
+        # has their one case without a seed).
+        if extent is None or spec.search_surface.pins_thread_knobs(spec, block_id):
+            return None
+        extents[block_id] = extent
+    return extents
+
+
 class _TileNest(NamedTuple):
     """A nest of tile loops as the fallback seed lays it out."""
 
@@ -356,41 +394,13 @@ class CuteFallbackTileHeuristic(AutotunerHeuristic):
 
     @classmethod
     def _nest(cls, env: CompileEnvironment, device_ir: DeviceIR) -> _TileNest | None:
-        """The kernel as one nest of tile loops with static extents, a
-        thread and a vector slot on every axis, a load or a store along
-        every axis and nothing else to lay out; ``None`` for any other
-        kernel."""
+        """The kernel as one nest of tile loops (``nest_extents``) with a load
+        or a store along every axis; ``None`` for any other kernel."""
         spec = env.config_spec
-        ids = [item.block_id for item in spec.block_sizes]
-        grid = spec.kernel_grid_fact
-        if (
-            not ids
-            or grid is None
-            or len(grid.roots) != 1
-            # A tile loop inside the grid's, and a tile the search does not
-            # size.
-            or sorted(grid.roots[0].block_ids) != sorted(ids)
-            # A reduction loop and a slice walked beside the tiles have
-            # slots of their own, and a tensor-core kernel has none.
-            or set(spec.num_threads.valid_block_ids()) != set(ids)
-            or set(spec.cute_vector_widths.valid_block_ids()) != set(ids)
-        ):
+        extents = nest_extents(env)
+        if extents is None:
             return None
-        if len(ids) > 1 and (
-            not spec.supports_config_key("loop_orders")
-            or len(spec.loop_orders) != 1
-            or sorted(spec.loop_orders[0].block_ids) != sorted(ids)
-        ):
-            return None
-        extents: dict[int, int] = {}
-        for block_id in ids:
-            extent = _cute_static_block_extent(env, block_id)
-            # Thread counts the search surface pins take no seed.  Those it
-            # floors at a warp do (``get_seed_configs`` has their one case
-            # without a seed).
-            if extent is None or spec.search_surface.pins_thread_knobs(spec, block_id):
-                return None
-            extents[block_id] = extent
+        ids = list(extents)
         if _subscripts_add_an_axis(device_ir) or lanes_may_reorder(env, device_ir):
             return None
         over_tiles = _subscripts_over_tiles(env, device_ir)
@@ -447,6 +457,8 @@ class CuteFallbackTileHeuristic(AutotunerHeuristic):
         )
         # The axes in source order, as the loop has them: ``block_sizes``
         # lists a registered block ahead of the others.
+        grid = spec.kernel_grid_fact
+        assert grid is not None
         order = list(grid.roots[0].block_ids)
         if reference is not None:
             strides = {

@@ -6,9 +6,10 @@ is contiguous in memory.  How many threads share a tile, how wide the packets ar
 how many a thread moves differs from kernel to kernel, so each entry of ``_LAYOUTS`` is
 one seed.  A kernel that no other heuristic knows starts its search far from all of
 them, at one element per thread and turn, and one that a heuristic knows for one of its
-loops may have no config that suits the others.  The seeds stand behind all others, in a
-kernel that has fewer than ``ENOUGH_SEEDS`` of those, and leave the options and the
-values that a search draws from as they are (``ConfigSpec.cute_tile_packet_seeds``).
+loops may have no config that suits the others.  The seeds stand behind all others but that
+of ``cute_repeated_rows``, in a kernel that has fewer than ``ENOUGH_SEEDS`` of those, and
+leave the options and the values that a search draws from as they are
+(``ConfigSpec.cute_tile_packet_seeds``).
 A thread has several elements in them, so there are none where one of these may store
 what another one loads or stores (``lanes_may_meet``).  Their packets may be the only
 ones of a kernel, so there are none where a launch may have a tensor at another address
