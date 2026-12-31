@@ -1527,9 +1527,9 @@ class Backend(abc.ABC):
         """Whether a kernel that sums over a whole rdim, and so loads slices
         ``x[:, tile_x]`` of rows of ``columns`` elements, is about as fast there as
         one that loads ``x`` in flat tiles, for an ``x`` whose storage starts at a
-        multiple of 16 bytes.  helion.inductor computes what such a sum reads in
-        the kernel of the sum only where this holds for all tensors
-        (``choices.whole_sum_takes``).
+        multiple of 16 bytes.  helion.inductor computes what such a sum reads, and
+        updates a tensor in place, in the kernel of the sum only where this holds for
+        all tensors (``choices.joins_whole_sum``).
 
         The default is no.  Triton can load slices as fast.  But its search starts
         from tiles of a few columns that hold all rows, and after a quick one the

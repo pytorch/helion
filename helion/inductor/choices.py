@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import copy
 import dataclasses
 import enum
@@ -19,6 +20,7 @@ from torch._inductor.choices import Sortable
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.dependencies import Dep
 from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import BaseView
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FlexibleLayout
@@ -728,6 +730,73 @@ def loads_rows_fast(columns: int, buffers: Iterable[str]) -> bool:
     )
 
 
+def operations(nodes: Sequence[SchedulerNode]) -> Counter[str]:
+    """How often `nodes` compute what, without loads, stores, casts, constants and
+    reductions."""
+    ops = sum((node._body.op_counts for node in nodes), Counter())
+    for op in ("load", "store", "output", "constant", "to_dtype"):
+        del ops[op]
+    del ops["reduction"], ops["store_reduction"]
+    return ops
+
+
+def joins_whole_sum(
+    scheduler: Scheduler, pointwise: BaseSchedulerNode, reduction: SchedulerNode
+) -> bool:
+    """What whole_sum_takes() and whole_sum_updates() ask alike: a sum whose rdim is the
+    outermost dim in memory of all that it loads; loads and stores in `pointwise` and
+    nothing else that uses an index, all at one index; no other node that uses one of the
+    buffers of `pointwise`; slices that load as fast as flat tiles (loads_rows_fast())."""
+    if (
+        not isinstance(reduction.node, ComputedBuffer)
+        or reduction.node.get_reduction_type() != "sum"
+    ):
+        return False
+    loops = reduction._body
+    for load in loops.memory_usage[MemoryUsageType.LOAD]:
+        order = memory_order(
+            loops.indexing_exprs[load.index_name],
+            [*loops.iter_vars, *loops.reduce_vars],
+            loops.var_ranges,
+        )
+        # The rdim outermost, x within it, in as many loops as Inductor has.
+        reduced = [v in loops.reduce_vars for v in order or ()]
+        if True not in reduced or reduced != sorted(reduced, reverse=True):
+            return False
+    snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
+    # A tensor that `pointwise` writes and reads, x + v on its way to x, is none once its
+    # nodes are one kernel. Its rows may be padded.
+    within = {
+        entry.buffer_name
+        for sn in snodes
+        for entry in sn._body.memory_usage[MemoryUsageType.LOAD]
+    } & pointwise.get_buffer_names()
+    indices = {
+        sn._body.indexing_exprs[entry.index_name]
+        if kind in (MemoryUsageType.LOAD, MemoryUsageType.STORE)
+        else None
+        for sn in snodes
+        for kind, entries in sn._body.memory_usage.items()
+        for entry in entries
+        if entry.buffer_name not in within
+    }
+    # (a WeakDep names what an update in place has to wait for, no buffer of its own)
+    buffers = {
+        dep.name
+        for dep in pointwise.read_writes.reads_and_writes()
+        if not isinstance(dep, WeakDep)
+    }
+    elements = math.prod(int(loops.var_ranges[v]) for v in loops.iter_vars)
+    if None in indices or len(indices) != 1 or not loads_rows_fast(elements, buffers):
+        return False
+    return not any(
+        buffers & node.used_buffer_names()
+        for group in scheduler.nodes
+        for node in group.get_nodes()
+        if node not in (*snodes, reduction)
+    )
+
+
 def whole_sum_takes(
     scheduler: Scheduler, pointwise: BaseSchedulerNode, reduction: SchedulerNode
 ) -> bool:
@@ -764,50 +833,97 @@ def whole_sum_takes(
     (round_stores())."""
     loops = reduction._body
     loads = loops.memory_usage[MemoryUsageType.LOAD]
-    if (
-        not isinstance(reduction.node, ComputedBuffer)
-        or reduction.node.get_reduction_type() != "sum"
-        or not isinstance(pointwise, SchedulerNode)
-        or [load.buffer_name for load in loads] != [*pointwise.get_buffer_names()]
+    if not (
+        isinstance(pointwise, SchedulerNode)
+        and [load.buffer_name for load in loads] == [*pointwise.get_buffer_names()]
+        and joins_whole_sum(scheduler, pointwise, reduction)
     ):
         return False
-    (load,) = loads
-    # The rdim outermost in c, x within it, in as many loops as Inductor has.
-    order = memory_order(
-        loops.indexing_exprs[load.index_name],
-        [*loops.iter_vars, *loops.reduce_vars],
-        loops.var_ranges,
+    if config.autotune_effort != "none":
+        return True
+    device = cast("torch.device", reduction.get_device())
+    sms = DeviceProperties.create(device).multi_processor_count
+    reads = pointwise.used_buffer_names() - pointwise.get_buffer_names()
+    return (
+        math.prod(int(n) for n in loops.var_ranges.values())
+        >= WHOLE_SUM_DEFAULT_ELEMENTS * sms
+        and len(reads) <= WHOLE_SUM_DEFAULT_READS
     )
-    reduced = [v in loops.reduce_vars for v in order or ()]
-    if True not in reduced or reduced != sorted(reduced, reverse=True):
-        return False
-    elements = math.prod(int(loops.var_ranges[v]) for v in loops.iter_vars)
-    buffers = pointwise.used_buffer_names()
-    if config.autotune_effort == "none":
-        device = cast("torch.device", reduction.get_device())
-        sms = DeviceProperties.create(device).multi_processor_count
-        reads = len(buffers - pointwise.get_buffer_names())
-        rows = math.prod(int(loops.var_ranges[v]) for v in loops.reduce_vars)
-        if (
-            rows * elements < WHOLE_SUM_DEFAULT_ELEMENTS * sms
-            or reads > WHOLE_SUM_DEFAULT_READS
-        ):
-            return False
-    body = pointwise._body
-    indices = {
-        body.indexing_exprs[entry.index_name]
-        if kind in (MemoryUsageType.LOAD, MemoryUsageType.STORE)
-        else None
-        for kind, entries in body.memory_usage.items()
-        for entry in entries
-    }
-    if None in indices or len(indices) != 1 or not loads_rows_fast(elements, buffers):
-        return False
-    return not any(
-        buffers & node.used_buffer_names()
-        for node in scheduler.nodes
-        if node is not pointwise and node is not reduction
+
+
+def updates_fast(rdim: int, numel: int, device: torch.device) -> bool:
+    """Whether the kernel that sums `rdim` elements into each of `numel` can also store
+    them, in0[:, tile_x] = tmp2, for what an update of its own costs:
+    - Inductor would sum them in one kernel with split_reductions on, too
+      (Reduction.num_splits()). With it off one kernel also sums few columns, and has work
+      for few SMs: with 64 of them and 16384 rows in fp16 the two kernels take 12.4 us and
+      the one 47.9 us (GB300).
+    - Packets of 4 elements or more make up a row. With 9730 columns, 13 programs ran at
+      0.13x to 0.78x in one kernel, and with 9732 two at 1.07x and 1.18x."""
+    sms = DeviceProperties.create(device).multi_processor_count
+    whole = (
+        numel >= 2 * 32 * sms
+        or InductorChoices().reduction_split_factor(
+            device, rdim, numel, inner_reduction=False
+        )
+        == 1
     )
+    return whole and numel % 4 == 0
+
+
+def whole_sum_updates(
+    scheduler: Scheduler, pointwise: BaseSchedulerNode, reduction: SchedulerNode
+) -> bool:
+    """Whether a sum over its whole rdim in one kernel takes the update in place of what
+    it sums, which runs behind it. For x and v of [1, 4096, 128, 128] in bf16,
+
+        x.add_(v)
+        return x.view(4096, -1).float().sum(0)
+
+        for tile_x in hl.tile(16384):
+            tmp2 = in0[:, tile_x].to(torch.float32) + in1[:, tile_x].to(torch.float32)
+            in0[:, tile_x] = tmp2.to(torch.bfloat16)
+            out0[tile_x] = torch.sum(tmp2, -2)
+
+    computes x + v once. Inductor computes it in the kernel of the sum and in that of the
+    update, and loads x and v in both. The two may compute different values, x * 2 and
+    x * 3, of the same loads. Either way the sum adds up what it adds up in a kernel of
+    its own, x + v before it is rounded (whole_sum_takes() sums what c's buffer holds).
+
+    Only with CuTe and a search: untuned, the two kernels take 543 us and the one 3826 us
+    (GB300), though with 256 rows of 65536 values 38 us and 29 us. With Triton, tuned, they
+    take 198.7 us and 258.8 us for [8192, 16384]."""
+    if config.backend != "cute" or config.autotune_effort == "none":
+        return False
+    snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
+    written = pointwise.get_buffer_names()
+    outputs = pointwise.get_outputs()
+    updated = [name for buffer in outputs for name in buffer.get_mutations()]
+    loads, summed = (
+        {
+            entry.buffer_name
+            for node in nodes
+            for entry in node._body.memory_usage[MemoryUsageType.LOAD]
+        }
+        - written
+        for nodes in (snodes, [reduction])
+    )
+    if not (
+        len(updated) == 1
+        and updated[0] in summed
+        and not any(buffer.get_aliases() for buffer in outputs)
+        and loads == summed
+        and operations(snodes) == operations([reduction])
+        and joins_whole_sum(scheduler, pointwise, reduction)
+    ):
+        return False
+    # (joins_whole_sum() takes no dynamic size.)
+    loops = reduction._body
+    rdim, numel = (
+        math.prod(int(loops.var_ranges[var]) for var in names)
+        for names in (loops.reduce_vars, loops.iter_vars)
+    )
+    return updates_fast(rdim, numel, cast("torch.device", reduction.get_device()))
 
 
 def reindex_onto_reduction(
@@ -861,7 +977,9 @@ def reindex_onto_reduction(
     pointwise node that writes or reads the buffer once per element in some
     order of its loops, a reduction that reads it once per element. That is
     what makes the reindex a bijection between their iterations. A pointwise
-    node that mutates or aliases a buffer keeps its loops too.
+    node that mutates or aliases a buffer keeps its loops too, but for an update
+    behind the sum of what it updates (whole_sum_updates()), which may share its
+    kernel with what reads its result.
 
     A run of the fusion with an order for the splits (fusion_plan) keeps the
     new loops for the pair alone, from the scheduler's dependency check
@@ -878,7 +996,11 @@ def reindex_onto_reduction(
         return 0
     pointwise, reduction = (node2, node1) if node1.is_reduction() else (node1, node2)
     run = ordered_fusion(scheduler, node1, node2)
-    if run is not None and type(node2) is FusedSchedulerNode:
+    in_place = pointwise.has_aliasing_or_mutation()
+    if in_place:
+        # An update runs behind the sum, which others may have joined that read it.
+        reduction = next(sn for sn in reduction.get_nodes() if sn.is_reduction())
+    elif run is not None and type(node2) is FusedSchedulerNode:
         # For y = x * w; z = y.relu(), the splits of z.sum(0) and (z * x).sum(0)
         # can join each other before either can take z, which first waits for y.
         # The producers then take the loops of a split in the group, and the
@@ -897,13 +1019,13 @@ def reindex_onto_reduction(
         return 0
     if not all(isinstance(sn, SchedulerNode) for sn in pointwise.get_nodes()):
         return 0
-    # Only a reduction that depends on the pointwise node (reads its output,
+    # Otherwise only a reduction that depends on the pointwise node (reads its output,
     # directly or through other nodes, whose fusion the scheduler's cycle
     # check then decides) takes it. Two nodes that only read a common input
     # fuse horizontally, which Inductor decides on its own count of their
     # shared data (InductorChoices.can_fuse_horizontal()), 0 here: the
     # reindex would be rolled back.
-    if not pointwise.get_operation_names() & reduction.ancestors:
+    if not in_place and not pointwise.get_operation_names() & reduction.ancestors:
         return 0
     # Only the first kernel of a split takes the pointwise node (Inductor
     # marks it, _split_size, with config.triton.mix_order_reduction on, its
@@ -917,7 +1039,11 @@ def reindex_onto_reduction(
     # 25.3 us for the pointwise kernel and 5.0 us for the sums over y that
     # read its output back (GB300).
     whole = not is_split(reduction)
-    if whole and not whole_sum_takes(scheduler, pointwise, reduction):
+    if not (
+        whole_sum_updates(scheduler, pointwise, reduction)
+        if in_place
+        else not whole or whole_sum_takes(scheduler, pointwise, reduction)
+    ):
         return 0
     # The reindex sticks once the pair passes can_fuse(), which the scheduler
     # asks of every candidate pair before it picks one: a pointwise node that
@@ -939,9 +1065,7 @@ def reindex_onto_reduction(
             if run is None or V.graph.get_numel(dep.name) == pointwise.group[1][0]:
                 return 0
     snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
-    if pointwise.has_aliasing_or_mutation() or any(
-        sn._sizes != snodes[0]._sizes for sn in snodes
-    ):
+    if any(sn._sizes != snodes[0]._sizes for sn in snodes):
         return 0
     # A pointwise node that loads under a mask (a cat's inputs, a pad's
     # source: the masked subblocks of its body) keeps its loops. The q, k and
@@ -1030,7 +1154,7 @@ def reindex_onto_reduction(
             return restore()
         if to_reduction != sorted(to_reduction):
             sn.apply_new_loop_order(to_reduction)
-        if whole:
+        if whole and not in_place:
             # (In place: the reindex has traced a graph for this body alone.)
             round_stores(sn._body)
     inner_loop = shared_inner_loop(snodes, shared)
