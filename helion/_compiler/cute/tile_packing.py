@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 import sympy
 import torch
 
+from ... import exc
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 
@@ -29,7 +30,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from ...autotuner.config_spec import ConfigSpec
+    from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
+    from ..program_id import PIDInfo
 
 TILES_PER_BLOCK_CHOICES: tuple[int, ...] = (1, 2, 4, 8)
 
@@ -86,3 +89,38 @@ def packed_grid_block(
         if count % pack == 0:
             return block_id, pack
     return None
+
+
+def packed_pid(fn: DeviceFunction) -> PIDInfo | None:
+    """The program id of the grid axis whose tiles the launch packs, or None.
+
+    ``packed_grid_block`` says what a config asks for.  The tiles are packed
+    only where the grid's strategy gives the axis a thread axis of its own
+    and records it on the program id (``PIDInfo.pack``, ``pack_axis``): a
+    flattened grid, or a grid of one axis without an inner tile loop, keeps
+    one tile a CTA under the same config.
+    """
+    if fn.pid is None:
+        return None
+    for pid in fn.pid.pid_info:
+        if pid.pack > 1:
+            return pid
+    return None
+
+
+def refuse_packed_staging(fn: DeviceFunction, description: str) -> None:
+    """Refuse a staging buffer of one tile in a launch that packs tiles.
+
+    A lowering that stages a tile's elements in shared memory indexes the
+    buffer by the coordinates inside the tile.  The tiles that
+    ``cute_tiles_per_block`` packs into a CTA have the same coordinates, so
+    they would write the same slots and read each other's elements.  Called
+    where such a buffer is allocated.
+    """
+    if packed_pid(fn) is None:
+        return
+    raise exc.BackendUnsupported(
+        "cute",
+        f"{description} with cute_tiles_per_block above 1: the tiles of one "
+        "block would share its shared-memory staging buffer",
+    )

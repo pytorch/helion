@@ -68,6 +68,7 @@ from .literal_dims import check_literal_slot_dims
 from .scalar_lowering import scalar_lowering_context
 from .split_exchange import emitted_definitions
 from .split_exchange import tile_thread_limits
+from .tile_packing import refuse_packed_staging
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -1906,6 +1907,7 @@ def codegen_cute_reshape(ctx: LoweringContext, node: Node) -> object:
 
     dtype_str = _tile_smem_storage(input_val.dtype)
 
+    refuse_packed_staging(df, "a reshape that exchanges elements between threads")
     smem_ptr = df.new_var("reshape_smem_ptr")
     smem = df.new_var("reshape_smem")
     input_name = df.new_var("reshape_input")
@@ -2739,6 +2741,7 @@ def codegen_cute_rebound_exchange(
         numel *= extent
     storage = _tile_smem_storage(value_val.dtype)
     staged_value = _tile_smem_value(value_val.dtype, value)
+    refuse_packed_staging(df, description)
     smem_ptr = df.new_var("rebind_smem_ptr")
     smem = df.new_var("rebind_smem")
     staged = df.new_var("rebind_staged")

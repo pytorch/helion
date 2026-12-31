@@ -35,6 +35,7 @@ from .cute_reshape import _tile_smem_masks
 from .cute_reshape import _tile_smem_store
 from .cute_reshape import resolve_cute_shape_chain_value
 from .indexing import CuteShapeChainView
+from .tile_packing import refuse_packed_staging
 
 if TYPE_CHECKING:
     from ..aten_lowering import LoweringContext
@@ -434,6 +435,9 @@ def codegen_cute_tile_argreduce(
         )
         stored_valid = f"({backend.cast_expr('1', valid_dtype_str)} if {in_bounds} else {backend.cast_expr('0', valid_dtype_str)})"
 
+    refuse_packed_staging(
+        ctx.cg.device_function, "an argmax or argmin staged in shared memory"
+    )
     smem_ptr = ctx.cg.device_function.new_var("argreduce_smem_ptr")
     smem = ctx.cg.device_function.new_var("argreduce_smem")
     valid_smem_ptr = ctx.cg.device_function.new_var("argreduce_valid_smem_ptr")

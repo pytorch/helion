@@ -57,6 +57,7 @@ from .iota_utils import ATOMIC_RANGE_COPIES
 from .iota_utils import range_is_exact_in
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .thread_budget import refuse_row_of_ranks
+from .tile_packing import packed_pid
 from .warp_atomic import warp_atomic_candidate
 
 if TYPE_CHECKING:
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
 
     import sympy
 
+    from ..compile_environment import CompileEnvironment
     from ..device_function import DeviceFunction
     from ..device_ir import GraphInfo
     from ..host_function import SymbolOrigin
@@ -517,6 +519,7 @@ def _cute_atomic_predicates(
         # (``tile.begin``) still names the thread axis of its block as one
         # the atomic does not vary along.
         leader_axes |= _cute_leader_thread_axes(state, index)
+    _cute_refuse_packed_leader(state, leader_axes)
     setattr(
         atomic_expr,
         HELION_ATOMIC_UNIFORM_LANES_ATTR,
@@ -1299,8 +1302,15 @@ def _cute_atomic_indexed_blocks(
     """Resolved ids of the tile axes the atomic varies along; None when unknown.
 
     A ``BlockSizeOrigin`` index covers its tile axis, a gather index every
-    non-broadcast tile axis of its tensor and a slice the axis the pointer
-    lowering assigns it.
+    non-broadcast tile axis of its tensor (:func:`_cute_index_size_blocks`)
+    and a slice the axis the pointer lowering assigns it.  A slice with a
+    step counts only where that leaves no axis out: every dim of the index
+    tensors names its blocks, and the thread axis of one of the stepped
+    slices is its own (:func:`_cute_slice_axis_is_its_own`) or another
+    component already names an axis.  Counted beside nothing else on an
+    axis that another block shares, it would have the atomic refused where
+    every thread issues it rightly; left out beside a named axis, its own
+    would go to a leader that adds its first element alone.
     A tile-uniform index (a constant, a tile attribute, a host scalar,
     arithmetic on these, a 0-d tensor) covers
     nothing by itself; the atomic then varies along the tile axes of its
@@ -1313,6 +1323,7 @@ def _cute_atomic_indexed_blocks(
     env = CompileEnvironment.current()
     indexed_block_ids: set[int] = set()
     has_block_size_index = False
+    tensor_axes_known = True
     for idx in index:
         if isinstance(idx, torch.Tensor):
             # Every non-broadcast tensor-index dimension contributes, even
@@ -1320,16 +1331,20 @@ def _cute_atomic_indexed_blocks(
             # to the first dimension would collapse other logical contributions
             # to their leader threads.
             for size in idx.shape:
-                tensor_block_id = env.resolve_block_id(size)
-                if tensor_block_id is not None and state.fx_node is not None:
-                    has_block_size_index = True
-                    indexed_block_ids.add(
-                        env.resolve_codegen_block_id(
-                            tensor_block_id,
-                            state.codegen,
-                            state.fx_node.graph,
+                tensor_block_ids = _cute_index_size_blocks(env, size)
+                if tensor_block_ids is None:
+                    tensor_axes_known = False
+                    continue
+                for tensor_block_id in tensor_block_ids:
+                    if state.fx_node is not None:
+                        has_block_size_index = True
+                        indexed_block_ids.add(
+                            env.resolve_codegen_block_id(
+                                tensor_block_id,
+                                state.codegen,
+                                state.fx_node.graph,
+                            )
                         )
-                    )
             continue
         if not isinstance(idx, torch.SymInt):
             continue
@@ -1364,22 +1379,48 @@ def _cute_atomic_indexed_blocks(
         # tile dimensions. A slice indexes that axis; it is not a broadcast
         # atomic that should run only on the axis's leader thread.
         used_block_ids = _cute_tile_position_blocks(env, index)
+        stepped_block_ids: list[int] = []
         tensor_dim = 0
         for idx in index:
             if idx is None:
                 continue
-            if isinstance(idx, slice) and idx.step in (None, 1):
+            if isinstance(idx, slice) and (
+                idx.step is None or (isinstance(idx.step, int) and idx.step > 0)
+            ):
                 size = compute_slice_size(idx, target.shape[tensor_dim])
                 block_id = _cute_resolve_active_slice_block_id(
                     state, size, used_block_ids
                 )
                 if block_id is not None:
                     used_block_ids.add(block_id)
-                    indexed_block_ids.add(
-                        env.resolve_codegen_block_id(block_id, state.codegen, fx_graph)
-                    )
-                    has_block_size_index = True
+                    if idx.step in (None, 1):
+                        indexed_block_ids.add(
+                            env.resolve_codegen_block_id(
+                                block_id, state.codegen, fx_graph
+                            )
+                        )
+                        has_block_size_index = True
+                    else:
+                        stepped_block_ids.append(block_id)
             tensor_dim += 1
+        # Behind every other component, which say whether an axis is named,
+        # and together: once one of them counts an axis is named.
+        if (
+            stepped_block_ids
+            and tensor_axes_known
+            and (
+                has_block_size_index
+                or any(
+                    _cute_slice_axis_is_its_own(state, block_id)
+                    for block_id in stepped_block_ids
+                )
+            )
+        ):
+            has_block_size_index = True
+            indexed_block_ids.update(
+                env.resolve_codegen_block_id(block_id, state.codegen, fx_graph)
+                for block_id in stepped_block_ids
+            )
 
         for position in _cute_atomic_value_positions(state):
             value = state.proxy_arg(position)
@@ -1420,6 +1461,73 @@ def _cute_atomic_indexed_blocks(
     # applies each row's element to ``out[m]``.  Collapsing such an axis to
     # its leader thread kept the first row of every tile only.
     return indexed_block_ids | _cute_atomic_value_tile_blocks(state)
+
+
+def _cute_index_size_blocks(
+    env: CompileEnvironment, size: object
+) -> tuple[int, ...] | None:
+    """The blocks whose tile axes a dim of ``size`` of an index tensor runs
+    along: the size's own block, or each block of a size that is a product
+    of tile sizes (``x[row, col].reshape(-1)`` runs along both tiles).
+    No block for a dim of 1; ``None`` for a size that names no block."""
+    block_id = env.resolve_block_id(size)
+    if block_id is not None:
+        return (block_id,)
+    if not isinstance(size, torch.SymInt):
+        return () if size == 1 else None
+    expr = _symint_expr(size)
+    if expr is None or not expr.is_Mul:
+        return None
+    block_ids: list[int] = []
+    for factor in expr.args:
+        factor_block_id = env.get_block_id(factor) if factor.is_Symbol else None
+        if factor_block_id is None:
+            return None
+        block_ids.append(factor_block_id)
+    return tuple(block_ids)
+
+
+def _cute_slice_axis_is_its_own(state: CodegenState, block_id: int) -> bool:
+    """Whether the threads of the axis of ``block_id``, a slice's block, hold
+    no other block of an active loop, the blocks that share an axis by plan
+    aside: a persistent reduction beside its partner
+    (``_cute_axis_partner``), whose axis the leaders leave alone where the
+    atomic indexes either (``_cute_unindexed_leader_axes``)."""
+    from ..compile_environment import CompileEnvironment
+    from ..reduction_strategy import PersistentReductionStrategy
+
+    env = CompileEnvironment.current()
+    assert state.fx_node is not None
+    fx_graph = state.fx_node.graph
+
+    def resolved(candidate: int) -> int:
+        return env.resolve_codegen_block_id(candidate, state.codegen, fx_graph)
+
+    loop_states = _cute_loop_states(state)
+    shares_by_plan = {
+        resolved(loop_state.strategy.block_index)
+        for loop_state in loop_states
+        if isinstance(loop_state.strategy, PersistentReductionStrategy)
+        and loop_state.strategy._cute_axis_partner is not None
+    }
+    own = resolved(block_id)
+    if own in shares_by_plan:
+        return True
+    axes = {
+        axis
+        for loop_state in loop_states
+        for candidate, axis in loop_state.block_thread_axes.items()
+        if resolved(candidate) == own
+    }
+    for loop_state in loop_states:
+        for candidate, axis in loop_state.block_thread_axes.items():
+            other = resolved(candidate)
+            if axis not in axes or other == own or other in shares_by_plan:
+                continue
+            if _cute_block_thread_extent(loop_states, candidate, axis) == 1:
+                continue
+            return False
+    return True
 
 
 def _cute_atomic_value_tile_blocks(state: CodegenState) -> set[int]:
@@ -1636,6 +1744,26 @@ def _cute_block_thread_extent(
         and (size := loop_state.thread_axis_sizes.get(thread_axis)) is not None
     ]
     return min(sizes, default=None)
+
+
+def _cute_refuse_packed_leader(state: CodegenState, leader_axes: set[int]) -> None:
+    """Refuse an atomic that a leader of the packed grid axis would issue.
+
+    The threads of that axis hold tiles of their own
+    (``cute_tiles_per_block``, ``tile_packing.packed_pid``), so a leader's
+    guard on it issues the atomic for the first tile of each CTA and drops
+    it for the others: ``hl.atomic_add(count, [0], 1)`` in a loop over rows
+    packed two a CTA would add once where two rows each owe one.  Called
+    with the final leader axes of a site, wherever they came from.
+    """
+    packed = packed_pid(state.device_function)
+    if packed is not None and packed.pack_axis in leader_axes:
+        raise exc.BackendUnsupported(
+            "cute",
+            "an atomic that does not vary along the grid tile with "
+            "cute_tiles_per_block above 1: only the first tile of each block "
+            "would issue it",
+        )
 
 
 def _cute_leader_predicate(axes: set[int]) -> str | None:
@@ -2337,13 +2465,13 @@ def _codegen_tensor_index_loop_common_cute(
         HELION_ATOMIC_UNIFORM_LANES_ATTR,
         _cute_uniform_lane_vars(state, covered_block_ids),
     )
+    leader_axes = _cute_unindexed_leader_axes(state, covered_block_ids, atomic_expr)
+    _cute_refuse_packed_leader(state, leader_axes)
     predicate_terms = [
         predicate
         for predicate in (
             _cute_active_mask_predicate(state, covered_block_ids),
-            _cute_leader_predicate(
-                _cute_unindexed_leader_axes(state, covered_block_ids, atomic_expr)
-            ),
+            _cute_leader_predicate(leader_axes),
         )
         if predicate is not None
     ]
