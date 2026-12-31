@@ -42,7 +42,8 @@ Four choices make the image cheap to read:
   (or none) under which the warp's reads of every load touch the fewest
   shared-memory wavefronts.  A strip read takes the ``s`` that spreads eight
   packets of a warp over the banks, and the rows of a transposed block have a swizzle
-  of their own (``_emit``).  For scalar fills (``width == 1``), a
+  of their own (``_emit``), over the 16 bytes that the hardware reads: fills of 4 or 8
+  bytes keep each 16 together.  For scalar fills (``width == 1``), a
   padded row stride eliminates bank conflicts when the padded image fits the
   budget.
 * The warp.  A kernel without warp-level collectives computes nothing that
@@ -171,9 +172,9 @@ import torch
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ._ast_pass_utils import call_path_str
-from ._ast_pass_utils import is_constexpr_range
 from ._ast_pass_utils import is_cta_reduce_call
 from ._ast_pass_utils import is_name_assign
+from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import loop_target_names
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_stored_or_deleted
@@ -982,7 +983,8 @@ class _Plan:
     # were loaded under the same bounds, and a packet not loaded is zero.
     zero_outside: bool = False
     # The packets in a row of the image that the swizzle takes turns among, more
-    # than the row holds where a gap makes them a power of two.
+    # than the row holds where a gap makes them a power of two.  Where the hardware
+    # transposes the image: its reads of 16 bytes, whatever packets fill it.
     swizzle_chunks: int = 1
 
 
@@ -1057,6 +1059,19 @@ def _picks_a_register(loop: ast.For) -> bool:
     return isinstance(loop.target, ast.Name) and loop.target.id not in bound
 
 
+def _changed_names(loop: ast.For) -> set[str]:
+    """The names that ``loop`` binds and the lists that it fills, by ``cols.append(c)`` or
+    ``cols[i] = c``."""
+    changed = names_stored_or_deleted(loop)
+    changed.update(target.id for target in loop_target_names(loop))
+    for node in ast.walk(loop):
+        if (isinstance(node, ast.Attribute) and node.attr == "append") or (
+            isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load)
+        ):
+            changed.update(names_read(node.value))
+    return changed
+
+
 def _read_strip(
     body: Sequence[ast.stmt],
     sites: Sequence[ast.Assign | ast.Expr],
@@ -1111,17 +1126,28 @@ _BLOCK = 8
 def _packet_loops(
     body: Sequence[ast.stmt], sites: Sequence[ast.Assign | ast.Expr]
 ) -> Mapping[int, ast.For] | None:
-    """The innermost loop around each site, where each of them picks a register
-    (``_picks_a_register``) and is unrolled."""
+    """The loop that each site stands in, where each of them picks a register
+    (``_picks_a_register``) and is unrolled.
+
+    What replaces the loads of a loop is read ahead of it, in every run of the loop.  So
+    each run has to load: none of the loads may stand below a branch in the loop, and its
+    number of trips is a literal of at least 1.
+
+        for j in cutlass.range_constexpr(2):
+            turned = [_cute_ldsm_x4_trans_b16(image + ...)]  # j = 1: behind the image
+            for i in cutlass.range_constexpr(8):  # or range_constexpr(8 * (1 - j))
+                if j < 1:
+                    value = turned[i // 8][i % 8]
+    """
     loops: dict[int, ast.For] = {}
     for statement in body:
-        # (``ast.walk`` comes to a loop before it comes to the loops in it.)
         for loop in ast.walk(statement):
             if isinstance(loop, ast.For):
-                loops.update((id(node), loop) for node in ast.walk(loop))
+                loops.update((id(node), loop) for node in loop.body)
     around = {id(site): loops[id(site)] for site in sites if id(site) in loops}
     if len(around) < len(sites) or not all(
-        is_constexpr_range(loop) and _picks_a_register(loop) for loop in around.values()
+        loop_extent(loop, kinds=("constexpr",)) and _picks_a_register(loop)
+        for loop in around.values()
     ):
         return None
     return around
@@ -1162,7 +1188,9 @@ def _turned_reads(
         block[warps] = column - lane // 4
         target = cast("ast.Name", loops[id(loads[packet[0]].site)].target).id
         if (
-            [loads[k].loops[-1] for k in packet] != [(target, i) for i in range(count)]
+            # (No loops: the one around it is the image's, filled again in each trip.)
+            [loads[k].loops[-1:] for k in packet]
+            != [((target, i),) for i in range(count)]
             or np.any(block % _BLOCK)
             or any(
                 not np.array_equal(image_cols[k], block[warps] + lane // 4)
@@ -2096,26 +2124,28 @@ def _plan(
         _packet_loops(body, sites)
         if turns
         and swizzles
-        # (Packets of 16 bytes at most fill the image: these values have 2.)
-        and width == _BLOCK
+        and itemsize * _BLOCK == PACKET_BYTES
+        # Narrower packets fill the image of rows that end inside of 16 bytes, such as
+        # 140 bf16 values.  The hardware reads whole ones there.
+        and width > 1
+        and smem_stride % _BLOCK == 0
         # (Else the places of the lanes that read nothing are made up.)
         and not read_lanes_only
         else None
     )
 
+    if packet_loops is not None and any(
+        names_read(index) & _changed_names(packet_loops[site])
+        for site, terms in {id(load.site): load.terms for load in loads}.items()
+        for (index, _), role in zip(terms, site_roles[site], strict=True)
+        if role == "col"
+    ):
+        # A load whose column its own loop computes cannot name it ahead of that:
+        # ``cols.append(t // 4)``, then ``image + ... + cols[0]``.
+        packet_loops = None
+
     def turned_reads(linear: np.ndarray) -> tuple[Mapping[int, ast.For], int] | None:
-        turned = _turned_reads(packet_loops, loads, linear, image_rows, image_cols)
-        if turned is None or any(
-            names_read(index) & names_stored_or_deleted(turned[0][id(load.site)])
-            for load in loads
-            for (index, _), role in zip(
-                load.terms, site_roles[id(load.site)], strict=True
-            )
-            if role == "col"
-        ):
-            # A load whose column its own loop computes cannot name it ahead of that.
-            return None
-        return turned
+        return _turned_reads(packet_loops, loads, linear, image_rows, image_cols)
 
     # The thread axis order: the one whose warps' unstaged global accesses
     # touch the fewest 128-byte lines.  Of those that tie, the one of the images that
@@ -2225,7 +2255,8 @@ def _plan(
         # eight rows.
         packets = _BANKS * _BANK_BYTES // fill_bytes
         candidates = [max(0, packets.bit_length() - chunks.bit_length())]
-    elif width > 1 and chunks > 1 and swizzles:
+    elif width > 1 and chunks > 1 and swizzles and turned is None:
+        # (``ldmatrix ... .trans`` has a swizzle of its own, ``_emit``.)
         candidates += list(range(max(1, rows).bit_length()))
 
     def image(r: np.ndarray, c: np.ndarray, shift: int | None) -> np.ndarray:
@@ -2326,7 +2357,7 @@ def _plan(
         turned=turned,
         coalesced_run=coalesced_run,
         zero_outside=reductions and width > 1 and not read_lanes_only,
-        swizzle_chunks=chunks,
+        swizzle_chunks=chunks if turned is None else smem_stride // _BLOCK,
     )
 
 
@@ -2852,8 +2883,9 @@ def _emit(
             per_thread: bool = False,
         ) -> str:
             if _plan.turned is not None:
-                # The eight rows of a block that is read are ``c * count + 2 * t + b``
-                # for c < 4 and b < 2: each on a bank of packets of its own.
+                # The eight rows that are read at once are ``c * count + 2 * t + b`` for
+                # c < 4 and b < 2.  With four packets a row or more, each is on banks of
+                # its own.
                 count = _plan.turned[1]
                 return (
                     f"(({chunk}) ^ (((({row}) // {count}) % 4 | (({row}) & 1) << 2) "
@@ -2928,10 +2960,10 @@ def _emit(
                 reads = [f"{name} = []"]
                 for first in range(0, count, _BLOCK):
                     place = f"({block_row} + {first})"
-                    chunk = swizzled(place, f"({col} >> {log_width})")
+                    chunk = swizzled(place, f"({col} >> 3)")
                     reads.append(
                         f"{name}.append(_cute_ldsm_x4_trans_b16({stage} + "
-                        f"({place} * {plan.smem_stride} + {chunk} * {width})))"
+                        f"({place} * {plan.smem_stride} + {chunk} * {_BLOCK})))"
                     )
                 ahead_of_loops.append(
                     (loop, [statement_from_string(line) for line in reads])
@@ -3055,9 +3087,14 @@ def _emit(
                         kwargs=policy.load_kwargs,
                     )
                 load_stmt = statement_from_string(f"{packet} = {load}")
+                place = f"{swizzled(row_of, chunk_of)} * {width}"
+                if plan.turned is not None and (parts := _BLOCK // width) > 1:
+                    # The parts of 16 bytes that the hardware reads stay together.
+                    whole = swizzled(row_of, f"({chunk_of} // {parts})")
+                    place = f"{whole} * {_BLOCK} + {chunk_of} % {parts} * {width}"
                 store_stmt = statement_from_string(
                     f"cute.arch.store({stage} + ({row_of} * {plan.smem_stride} + "
-                    f"{swizzled(row_of, chunk_of)} * {width}), {packet})"
+                    f"{place}), {packet})"
                 )
                 if first + threads > packets:
                     if pending_stores:

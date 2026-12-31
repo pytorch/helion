@@ -10,6 +10,7 @@ import ast
 import functools
 import itertools
 import re
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import patch
@@ -140,22 +141,70 @@ def test_the_hardware_transposes_the_blocks_that_a_warp_reads(
     dtype: torch.dtype,
 ) -> None:
     # The last tile of y and of x is cut: the masks stay on the stores.
-    args = _transposed(y=56, x=88, dtype=dtype)
+    args = _transposed(y=120, x=88, dtype=dtype)
     code = _code(copy3d, args, _TURNED)
     body = code[code.index("sync_threads()") :]
     assert body.count("_cute_ldsm_x4_trans_b16(_cta_image +") == 1
     assert "= (_cta_image + (" not in body
-    # The eight rows of a block are on different banks: ``c * 8 + 2 * t + b`` for
-    # c < 4 and b < 2, on packet ``4 * b + c`` of a row.
-    assert " // 8 % 4 | " in body
+    # The eight rows that are read at once are on different banks: ``c * 8 + 2 * t + b``
+    # for c < 4 and b < 2, each on another packet of the eight in a row.
+    (read,) = re.findall(r"_trans_b16\((.*)\)\)\)", body)
+    assert " // 8 % 4 | " in read and " << 2) & 7)" in read
     # 16 values a thread are two blocks.
     wide = {
         "block_sizes": [1, 64, 64],
         "cute_vector_widths": [1, 1, 16],
     }
-    code = _code(copy3d, _transposed(y=56, x=96, dtype=dtype), {**_TURNED, **wide})
+    code = _code(copy3d, _transposed(y=120, x=96, dtype=dtype), {**_TURNED, **wide})
     assert code.count("_cute_ldsm_x4_trans_b16(_cta_image +") == 2
     assert " // 16 % 4 | " in code
+
+
+@pytest.mark.parametrize(("rows", "width"), [(56, 8), (60, 4), (58, 2)])
+def test_the_hardware_reads_an_image_that_narrower_packets_fill(
+    rows: int, width: int
+) -> None:
+    """Rows of 60 bf16 values take packets of 8 bytes and rows of 58 of 4.  They fill the
+    image so that 16 bytes of a row stay together, and a thread gets its 8 values."""
+    code = _code(copy3d, _transposed(y=rows, x=96), _TURNED)
+    fill, body = code.split("cute.arch.sync_threads()")[:2]
+    assert "= (_cta_image + (" not in body
+    stores = re.findall(r"arch\.store\(_cta_image \+ \((.*)\), _cta_image_packet", fill)
+    loads = re.findall(r"_if\(x\.iterator \+ \((.*)\), .* < \d+, ir\.", fill)
+    (read,) = re.findall(r"_trans_b16\(_cta_image \+ \((.*)\)\)\)", body)
+    assert len(stores) == len(loads) == 8 // width
+
+    def at(text: str, thread: int, **names: object) -> int:
+        names |= {"cutlass": SimpleNamespace(Int32=int), "_cta_image_thread": thread}
+        return eval(text, names)
+
+    # The row and the column of ``x`` whose value each element of the image holds, in
+    # the first of the tile's four passes along y.
+    image: dict[int, tuple[int, int]] = {}
+    for thread, (store, load) in itertools.product(
+        range(64), zip(stores, loads, strict=True)
+    ):
+        place, source = at(store, thread), at(load, thread, _cta_image_base=0)
+        for value in range(width):
+            assert place + value not in image
+            image[place + value] = divmod(source + value, rows)
+    assert sorted(image) == list(range(32 * 16))
+    for warp in range(2):
+        lanes = range(32 * warp, 32 * warp + 32)
+        # Threads of one packet of x are 4 apart: thread ``t`` has column ``t // 4``.
+        places = [
+            at(read, thread, indices_1=thread // 4, _cta_image_col=0)
+            for thread in lanes
+        ]
+        # What ``ldsm_x4_trans_b16`` gives lane ``4 * g + c``.
+        for g, c in itertools.product(range(8), range(4)):
+            got = [
+                image[places[8 * block + row] + g]
+                for block in range(4)
+                for row in (2 * c, 2 * c + 1)
+            ]
+            thread = lanes[4 * g + c]
+            assert got == [(8 * (thread % 4) + i, thread // 4) for i in range(8)]
 
 
 @pytest.mark.parametrize(
@@ -221,12 +270,15 @@ _cute_store_u16_vec(out.iterator + y_t * 64 + x_t * 8, packet)
     assert ("value = (_cta_image_" in code) is not turned
 
 
-def _staged_body(source: str, threads: tuple[int, int, int]) -> str:
+def _staged_body(source: str, threads: tuple[int, int, int], planes: int = 1) -> str:
     """``source``, a body that copies bf16 rows 64 elements apart from ``x``
     to ``out``, as ``stage_cta_loads`` leaves it."""
     body = ast.parse(source).body
     names = itertools.count()
-    tensors = {name: torch.empty(64, 64, dtype=torch.bfloat16) for name in ("x", "out")}
+    tensors = {
+        name: torch.empty(planes * 64, 64, dtype=torch.bfloat16)
+        for name in ("x", "out")
+    }
     assert staged_loads.stage_cta_loads(
         body,
         tensors=tensors,
@@ -294,6 +346,79 @@ for i in range(16):
     )
     assert "cute.arch.alloc_smem(cutlass.BFloat16, 256," in code
     assert "_cta_strip_" not in code
+
+
+@pytest.mark.parametrize("stride", [60, 64])
+def test_the_hardware_reads_no_block_in_a_trip_without_loads(stride: int) -> None:
+    """32 rows of 8 columns, which only the first of two trips loads: the loads are below
+    a branch in the packet's loop, or this loop has no trips.  The hardware's read stands
+    ahead of the loop, where the second trip would read behind the image."""
+    index = f"(8 * x_t + i) * {stride} + col"
+    ahead = """
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+y_t = cutlass.Int32(cute.arch.thread_idx()[1])
+for j in cutlass.range(2):
+    col = y_t + 8 * j
+    packet = []"""
+    store = "_cute_store_u16_vec(out.iterator + col * 64 + x_t * 8, packet)"
+    in_the_loop = f"""{ahead}
+    for i in cutlass.range_constexpr(8):
+        if j < 1:
+            value = (x.iterator + {index}).load()
+        else:
+            value = cutlass.BFloat16(0)
+        packet.append(value.bitcast(cutlass.Uint16))
+    {store}
+"""
+    around_the_loop = f"""{ahead}
+    if j < 1:
+        for i in cutlass.range_constexpr(8):
+            value = (x.iterator + {index}).load()
+            packet.append(value.bitcast(cutlass.Uint16))
+        {store}
+"""
+    no_trips = f"""
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+y_t = cutlass.Int32(cute.arch.thread_idx()[1])
+packet = []
+for j in cutlass.range_constexpr(2):
+    col = y_t + 8 * j
+    for i in cutlass.range_constexpr(8 * (1 - j)):
+        value = (x.iterator + {index}).load()
+        packet.append(value.bitcast(cutlass.Uint16))
+_cute_store_u16_vec(out.iterator + y_t * 64 + x_t * 8, packet)
+"""
+    for source, turned in (
+        (in_the_loop, False),
+        (around_the_loop, True),
+        (no_trips, False),
+    ):
+        code = _staged_body(source, (4, 8, 1))
+        assert "cute.arch.alloc_smem(cutlass.BFloat16, 256," in code
+        assert ("_cute_ldsm_x4_trans_b16(" in code) is turned
+
+
+@pytest.mark.parametrize("stride", [60, 64])
+def test_a_load_behind_a_packet_leaves_the_image_to_scalar_reads(stride: int) -> None:
+    """The image is filled again in each trip over z, and the second load stands directly
+    in this loop, which has no trips of its own for a packet."""
+    code = _staged_body(
+        f"""
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+y_t = cutlass.Int32(cute.arch.thread_idx()[1])
+for z in cutlass.range_constexpr(2):
+    packet = []
+    for i in cutlass.range_constexpr(8):
+        value = (x.iterator + z * 4096 + (x_t * 8 + i) * {stride} + y_t).load()
+        packet.append(value.bitcast(cutlass.Uint16))
+    first = (x.iterator + z * 4096 + x_t * 8 * {stride} + y_t).load()
+    _cute_store_u16_vec(out.iterator + z * 4096 + y_t * 64 + x_t * 8, packet)
+""",
+        (4, 8, 1),
+        planes=2,
+    )
+    assert "value = (_cta_image" in code and "first = (_cta_image" in code
+    assert "_cute_ldsm_x4_trans_b16(" not in code
 
 
 @pytest.mark.parametrize("stride", ["cutlass.Int32(8)", "operator.neg(8)"])

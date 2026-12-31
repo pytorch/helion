@@ -73,21 +73,28 @@ def test_strips_of_a_padded_batch_keep_their_masks(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.parametrize(
-    ("dtype", "shape", "crop", "tile"),
+    ("dtype", "shape", "crop", "tile", "turned"),
     [
-        (torch.bfloat16, (40, 100, 72), 0, 0),
+        # Packets of 8 bytes fill the image, or of 4.  The hardware turns it.
+        (torch.bfloat16, (40, 100, 72), 0, 0, True),
+        (torch.bfloat16, (40, 140, 64), 4, 1, True),
+        (torch.float16, (40, 74, 32), 0, 0, True),
         # y ends inside a packet of the image.
-        (torch.bfloat16, (40, 250, 24), 6, 1),
+        (torch.bfloat16, (40, 250, 24), 6, 1, True),
         # Rows that take no packets, of 2 and of 4 bytes a value.
-        (torch.bfloat16, (40, 96, 133), 0, 2),
-        (torch.int32, (40, 96, 133), 0, 0),
+        (torch.bfloat16, (40, 96, 133), 0, 2, False),
+        (torch.int32, (40, 96, 133), 0, 0, False),
         # ... from a source whose rows are no whole packets either.
-        (torch.bfloat16, (40, 91, 45), 6, 1),
-        (torch.float32, (40, 13, 133), 0, 2),
+        (torch.bfloat16, (40, 91, 45), 6, 1, False),
+        (torch.float32, (40, 13, 133), 0, 2, False),
     ],
 )
 def test_a_tile_through_shared_memory_copies_every_element(
-    dtype: torch.dtype, shape: tuple[int, int, int], crop: int, tile: int
+    dtype: torch.dtype,
+    shape: tuple[int, int, int],
+    crop: int,
+    tile: int,
+    turned: bool,
 ) -> None:
     z, y, x = shape
     source = torch.randint(-99, 99, (z, x, y + crop), device=DEVICE).to(dtype)
@@ -105,7 +112,10 @@ def test_a_tile_through_shared_memory_copies_every_element(
     ]
     # (the last three: ``_staged_tile_seeds``)
     seed = staged[-3:][tile]
-    helion.kernel(_copy, backend="cute", static_shapes=True, config=seed)(src, out)
+    kernel = helion.kernel(_copy, backend="cute", static_shapes=True, config=seed)
+    code = kernel.bind((src, out)).to_code(seed)
+    assert ("_trans_b16(_cta_image" in code) is turned
+    kernel(src, out)
     assert torch.equal(out, src)
     assert (storage[0] == 111).all()
     assert (storage[-1] == 111).all()

@@ -1012,9 +1012,10 @@ class Config(Mapping[str, object]):
                 on vector fills and optional thread relabeling and CTA
                 reordering so stores coalesce); a thread whose loads are one
                 aligned run of at most 64 bytes of an image row, of 1, 2, 4, 8,
-                ... packets a row, reads them as 16-byte packets, and one whose
-                loads are 8 or 16 values of 2 bytes in one column gets them from
-                the hardware's transpose of 8 by 8 values.  For
+                ... packets a row, reads them as 16-byte packets.  Where the
+                compiler proves that the threads of every warp read whole blocks
+                of 8 by 8 values of 2 bytes, in unrolled loops and from every
+                image of the kernel, the hardware may transpose them.  For
                 dual-layout kernels that also emit uncoalesced scalar stores to
                 a disjoint output tensor never read by the kernel (or when only
                 such stores qualify), each thread writes into a shared-memory
