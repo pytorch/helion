@@ -5772,6 +5772,34 @@ inputs with two seeds, six element layouts and three loop layouts.
   arguments are typed, and is no local correction.
 - Pinned by: none.
 
+## modules-of-one-name-are-found-by-name
+
+- Area: kernels and functions of two modules with one name, every backend
+  (`HostFunction.global_scope_origin` and `import_from_module`, the `import`
+  in generated code, `_function_key`, `_register_source_module`).
+- What is wrong: a program can load two files as `rows`, or one file twice.
+  `sys.modules` has the second module from then on, and code of the first one
+  is looked up there as well:
+  - A kernel of the first module raises an InternalError (`AssertionError`) when
+    it is bound. One that was bound before and compiles now reads the globals of
+    the second module, without an error.
+  - With `def shift(v): return v + BIAS` in both files, `kernel(x, first.shift)`
+    and `kernel(x, second.shift)` share a binding, which has the `BIAS` of the
+    first: the key of a function is its code object, and the two are equal.
+    `kernel(x, second.shift, first.shift)` has the `BIAS` of the second twice.
+  - `import pkg.rows` gives the attribute of the package. A second `pkg.rows`
+    that a program loads by its path reads the globals of the first one.
+  - A worker that runs the jobs of two kernels keeps the first file that it got
+    as `rows`.
+
+  All were reproduced on the CPU, the first three with CuTe and Triton.
+- Since: on `main` when the entry was added.
+- Why deferred: a kernel has to keep its module, and each later step has to take
+  it from there and not by its name: the `import` in the code, which
+  `torch.compile` and exported files load by themselves, the key that every
+  call with a function argument builds, and the files that a search ships.
+- Pinned by: none.
+
 ## function-argument-key-misses-baked-values
 
 - Area: keys of a function passed as a kernel argument (`_function_key`,

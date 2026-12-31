@@ -4,6 +4,7 @@ import ast
 import hashlib
 import inspect
 import sys
+from types import ModuleType
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -27,6 +28,7 @@ from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing.cute_codegen import _HostModules
 from helion._testing.cute_codegen import compile_reference
+from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_codegen import reference_host_function
 from helion._testing.cute_codegen import run_cpu_reference
 from helion._testing.cute_codegen import stage_sources as _sources
@@ -640,6 +642,44 @@ def test_general_pointwise_program_and_default_arguments() -> None:
     module = modules.load(source)
     compiled = getattr(module, bound.kernel.name)
     assert inspect.signature(compiled).parameters["scale"].default == 2
+
+
+_SCALES_IN_A_STAGE = """
+import helion
+import helion.language as hl
+import torch
+
+SCALE = 2
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def pair(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, columns = x.shape
+    middle = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for row in hl.tile(rows):
+        for column in hl.tile(columns):
+            middle[row, column] = x[row, column] + 1
+        for column in hl.tile(columns):
+            out[row, column] = middle[row, column] * SCALE
+    return out, middle
+"""
+
+
+def test_each_stage_reads_the_module_of_its_own_kernel(tmp_path: Path) -> None:
+    # The stages are modules of their own, which PyCodeCache finds by their text.
+    (tmp_path / "scales_in_a_stage.py").write_text(_SCALES_IN_A_STAGE)
+    for _ in range(2):
+        module = load_generated_module(tmp_path / "scales_in_a_stage.py")
+        bound = _bind(module.pair, torch.empty(13, 37))
+        with _cpu_target(), patch.object(bound.env.backend, "after_compile"):
+            wrapper = bound.compile_config(bound.config_spec.default_config())
+        stages = [
+            vars(value)["_source_module"]
+            for value in wrapper.__globals__.values()
+            if isinstance(value, ModuleType) and "_source_module" in vars(value)
+        ]
+        assert stages and all(stage is module for stage in stages)
 
 
 def test_dependent_launch_stages_leave_zero_fills_to_the_wrapper() -> None:
