@@ -2048,7 +2048,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         first reduction per lane, and its threads race on the buffer; and for
         one that reduces a value broadcast along a run or along the runs
         (broadcast_runs()), which would reach the rdim by a broadcast alone
-        (KNOWN_GAPS.md, reduction-over-a-broadcast-rdim). The kernel loops
+        (reduce_one_value()). The kernel loops
         over a run where it is not persistent: where
         should_use_persistent_reduction() says no (a run no factory's dim
         names, factory_names_rdim(), among others), or it is built with
@@ -5022,9 +5022,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         The second line makes 0.0 of -0.0, as a sum does. As a reduction,
             tmp1 = tmp0.reshape([tile_x, 1]).expand(tile_x, rdim)
             tmp2 = torch.sum(tmp1, -1)
-        the CuTe backend launches no threads for the rdim, but adds up the values of
-        32 threads, which belong to other rows (KNOWN_GAPS.md,
-        reduction-over-a-broadcast-rdim)."""
+        it would add up the same value on every thread of the rdim."""
         ops = V.ops
         value, *weight = values
         axes = tile_axes(value.shape)

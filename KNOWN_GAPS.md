@@ -7388,38 +7388,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   and `test_a_loop_the_walk_does_not_reach_stays_where_the_walk_leaves_it`);
   the forms above, none.
 
-## reduction-over-a-broadcast-rdim
-
-- Area: CuTe persistent reduction whose input is broadcast along the
-  rdim (`expand`), at the default config or with `num_threads` given for
-  the rdim.
-- What is wrong: the launch keeps no thread for the rdim, but the
-  reduction folds as many consecutive lanes as the rdim has elements, so
-  each row reduces its neighbours' values, as in
-
-  ```python
-  for tile_x in hl.tile(48):
-      rdim = hl.zeros([tile_x, 8]).size(1)
-      tmp0 = in0[tile_x]
-      tmp1 = tmp0.reshape([tile_x, 1]).expand(tile_x, rdim)
-      tmp2 = torch.amax(tmp1, -1)
-      out0[tile_x] = tmp2
-  ```
-
-  which launches `block=(1, 32, 1)` and reduces with
-  `warp_reduction_max(..., threads_in_group=8)`. 42 of the 48 outputs
-  were wrong on a GB300. `torch.sum` emits `warp_reduction_sum` the same
-  way.
-- Since: on `main` when the entry was added: the wrong outputs were
-  measured on a GB300 at an earlier base, and the kernel's generated CuTe
-  source (its launch and its warp reduce), re-rendered at 2f8739ca2: the
-  same code (2f8739ca2 is the stack's merge base on origin/main; CPU
-  render at the default config, CuTe DSL 4.8.1).
-- Why deferred: making the launch and the emitter agree changes launch
-  planning for every reduction strategy. Their generated code and timing
-  for working kernels need measurements of their own.
-- Pinned by: none.
-
 ## whole-kept-axis-passes-the-triton-tensor-limit
 
 - Area: Triton default chunk of a rollable axis that no sized reduction

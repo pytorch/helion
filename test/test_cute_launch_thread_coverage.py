@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from typing import TYPE_CHECKING
+from typing import Any
 
 import pytest
 import torch
@@ -941,3 +942,137 @@ def test_a_launch_must_run_whole_groups_of_a_shared_fold(
             _reject_launch_unfit_for_shared_reductions(statements, short)
     with pytest.raises(helion.exc.BackendUnsupported, match="2 groups of 128"):
         _reject_launch_unfit_for_shared_reductions(statements, (128, 4, 1))
+
+
+def _sums_of_one_value(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 2], dtype=x.dtype, device=x.device)
+    for i in hl.tile(x.size(0)):
+        value = x[i, 0][:, None]
+        out[i, 0] = value.expand(-1, 16).sum(-1)
+        out[i, 1] = value.expand(-1, 8).sum(-1)
+    return out
+
+
+def _maximum_of_one_value(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 1], dtype=x.dtype, device=x.device)
+    for i in hl.tile(x.size(0)):
+        out[i, 0] = x[i, 0][:, None].expand(-1, 8).amax(-1)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("kernel", "scales", "dtype"),
+    [
+        (_sums_of_one_value, [16, 8], torch.float32),
+        (_sums_of_one_value, [16, 8], torch.int32),
+        (_maximum_of_one_value, [1], torch.int32),
+    ],
+)
+def test_a_reduction_of_one_value_keeps_the_lanes_it_counts(
+    kernel: Callable[..., torch.Tensor], scales: list[int], dtype: torch.dtype
+) -> None:
+    """Every lane of these reductions holds the same value, so nothing in the kernel
+    names the axis of the threads but the reductions, which combine 16 and 8 lanes of a
+    warp.  The launch left the axis out, and the lanes held the values of other rows."""
+    # (The thread model runs no packets, which rows of two elements and the reference
+    # config keep out.)
+    x = torch.arange(1, 33, dtype=dtype).view(16, 2)
+    bound = helion.kernel(
+        kernel, backend="cute", static_shapes=True, autotune_effort="none"
+    )._bind_isolated((x,))
+    source = bound.to_code(bound.config_spec.autotune_reference_config())
+    result = execute_thread_program(source, (x,)).result
+    assert isinstance(result, torch.Tensor)
+    want = x[:, :1] * torch.tensor(scales)
+    torch.testing.assert_close(result, want, check_dtype=False)
+
+
+def _asm_summed(
+    x: torch.Tensor, width: hl.constexpr, is_pure: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for i in hl.tile(x.size(0)):
+        value = hl.inline_asm_elementwise(
+            "mov.b32 $0, $1;",
+            "=r,r",
+            [x[i, 0][:, None].expand(-1, width)],
+            dtype=torch.int32,
+            is_pure=is_pure,
+            pack=1,
+        )
+        out[i] = value.expand(-1, 8).sum(-1)
+    return out
+
+
+def _asm_beside_a_sum(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    copied = torch.empty([x.size(0), x.size(1)], dtype=x.dtype, device=x.device)
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for i in hl.tile(x.size(0)):
+        copied[i, :] = hl.inline_asm_elementwise(
+            "mov.b32 $0, $1;",
+            "=r,r",
+            [x[i, :]],
+            dtype=torch.int32,
+            is_pure=False,
+            pack=1,
+        )
+        out[i] = x[i, 0][:, None].expand(-1, 8).sum(-1)
+    return copied, out
+
+
+def test_an_impure_asm_runs_once_for_each_element_of_its_value() -> None:
+    """It did while the launch left out the lanes of a sum of one value, and the sum was
+    wrong.  A kernel is refused where the asm would run on each of the lanes that the
+    launch gets now: one value per row, or a row that one thread walks.  With a value
+    for each lane it still runs once for each."""
+
+    def launch(
+        function: Callable[..., object], *args: object, **options: object
+    ) -> tuple[int, int, int]:
+        kernel = helion.kernel(
+            function, backend="cute", static_shapes=True, autotune_effort="none"
+        )
+        bound = kernel._bind_isolated(args)
+        spec = bound.config_spec
+        config = {**spec.default_config().config, **options}
+        return _launch_shape(bound.to_code(spec.normalized_config(config)))
+
+    x = torch.arange(32, dtype=torch.int32)[:, None]
+    assert launch(_asm_summed, x, 1, True) == (8, 32, 1)
+    assert launch(_asm_summed, x, 8, False) == (8, 32, 1)
+    with pytest.raises(helion.exc.BackendUnsupported, match="inline asm"):
+        launch(_asm_summed, x, 1, False)
+    # One row per block: no statement names an axis, and the launch had the lanes.
+    row: dict[str, Any] = {"block_sizes": [1], "num_threads": [1, 8]}
+    assert launch(_asm_summed, x, 1, False, **row) == (8, 1, 1)
+    assert launch(_asm_summed, x, 8, False, **row) == (8, 1, 1)
+
+    pairs = torch.arange(64, dtype=torch.int32).view(32, 2)
+    # A pair on two lanes, beside the eight of the sum on an axis of their own, which all
+    # run the asm, as on every launch that has such lanes (``KNOWN_GAPS.md``,
+    # cute-impure-asm-repeats-on-threads-of-an-axis-it-does-not-index).
+    assert launch(_asm_beside_a_sum, pairs) == (2, 8, 32)
+    walked = {"num_threads": [16, 1, 8], "cute_vector_widths": [1, 1, 1]}
+    with pytest.raises(helion.exc.BackendUnsupported, match="inline asm"):
+        launch(_asm_beside_a_sum, pairs, **walked)
+
+
+def _checked_grid(x: torch.Tensor, step: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([x.size(0)], dtype=x.dtype, device=x.device)
+    for i in hl.grid(0, x.size(0), step):
+        out[i] = x[i, 0].expand(8).sum(-1)
+    return out
+
+
+def test_a_device_check_beside_a_reduction_of_one_value_is_no_impure_asm() -> None:
+    """The trap for a step of zero is an asm that every thread may run."""
+    x = torch.arange(1, 65, dtype=torch.int32).view(32, 2)
+    step = torch.tensor(1, dtype=torch.int32)
+    bound = helion.kernel(
+        _checked_grid, backend="cute", static_shapes=True, autotune_effort="none"
+    )._bind_isolated((x, step))
+    spec = bound.config_spec
+    config = {**spec.default_config().config, "pid_type": "persistent_blocked"}
+    source = bound.to_code(spec.normalized_config(config))
+    assert "trap;" in source
+    assert "threads_in_group=8" in source

@@ -24,6 +24,8 @@ from ... import exc
 from ..per_thread_planning import MAX_THREADS_PER_BLOCK
 from ..per_thread_planning import check_thread_limit
 from . import target_facts
+from ._ast_pass_utils import is_warp_reduction
+from .reduce_call import int_keyword
 from .simplify_proven_bounds import _axis_index
 from .state import cute_codegen_state
 from .state import cute_env_state
@@ -207,6 +209,16 @@ def refuse_row_of_ranks(cg: GenerateAST, strategy: TileStrategy, what: str) -> N
 def thread_idx_axis(node: ast.AST) -> int | None:
     """The axis of a ``cute.arch.thread_idx()[k]`` subscript, else ``None``."""
     return _axis_index(node, "thread_idx")
+
+
+def reduces_warp_lanes(node: ast.AST) -> bool:
+    """Whether ``node`` combines a value over more than one lane of a warp:
+    ``cute.arch.warp_reduction_sum(value, threads_in_group=8)``."""
+    return (
+        isinstance(node, ast.Call)
+        and is_warp_reduction(node)
+        and int_keyword(node, "threads_in_group") != 1
+    )
 
 
 def referenced_thread_axes(statements: Iterable[ast.AST]) -> list[int]:

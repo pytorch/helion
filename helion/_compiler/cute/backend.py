@@ -118,6 +118,7 @@ from .thread_budget import MAX_THREAD_BLOCK_DIMS
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .thread_budget import check_thread_block_dims
 from .thread_budget import linear_thread_index
+from .thread_budget import reduces_warp_lanes
 from .thread_budget import referenced_thread_axes
 from .thread_budget import thread_idx_axis
 
@@ -6725,6 +6726,7 @@ class CuteBackend(Backend):
         from ..host_function import HostFunction
         from ..program_id import L2GroupingProgramIDs
         from ..reduction_strategy import ReductionStrategy
+        from .asm_packets import refuse_asm_once_per_lane
         from .autotune.config_keys import CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY
         from .autotune.config_keys import _cute_chunk_recurrence_config_is_safe
         from .tcgen05.scheduler_pids import Tcgen05PersistentProgramIDs
@@ -6732,16 +6734,11 @@ class CuteBackend(Backend):
         device_function = DeviceFunction.current()
         codegen = device_function.codegen
         tile_strategy = device_function.tile_strategy
-        final_kernel_text = "\n".join(
-            ast.unparse(stmt)
-            for stmt in [*device_function.preamble, *device_function.body]
-        )
+        final_statements = [*device_function.preamble, *device_function.body]
+        final_kernel_text = "\n".join(ast.unparse(stmt) for stmt in final_statements)
+        final_nodes = [node for stmt in final_statements for node in ast.walk(stmt)]
         final_thread_axes = {
-            int(axis_text)
-            for axis_text in re.findall(
-                r"cute\.arch\.thread_idx\(\)\[(\d+)\]",
-                final_kernel_text,
-            )
+            axis for node in final_nodes if (axis := thread_idx_axis(node)) is not None
         }
 
         def launcher_args_with_compile_options(block_arg: str) -> list[str]:
@@ -7321,6 +7318,19 @@ class CuteBackend(Backend):
             raise self.unsupported(
                 "grid thread extents cannot fit the launch thread budget",
             )
+        if (
+            0 not in final_thread_axes
+            and dims[0] < recorded_dims[0]
+            and tcgen05_compact_dims is None
+            and not specialized_root_tcgen05
+            and any(map(reduces_warp_lanes, final_nodes))
+        ):
+            # The lanes of a warp that a reduction combines hold one value, so nothing
+            # in the kernel names their axis. Without it they are other rows.
+            refuse_asm_once_per_lane(
+                CompileEnvironment.current(), device_ir, tile_strategy, recorded_dims[0]
+            )
+            dims = (recorded_dims[0], *dims[1:])
         # Detect the silent-truncation case: codegen has already emitted
         # thread_idx[axis] references that assume a certain per-axis
         # extent (recorded in ``referenced_thread_block_dims``), but the

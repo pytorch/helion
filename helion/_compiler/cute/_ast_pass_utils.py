@@ -1173,10 +1173,13 @@ def is_cta_reduce_call(call: ast.Call) -> bool:
     reduction (``cute.arch.warp_reduction*``, emitted for a row reduced by
     at most 32 threads).  These are the reduces the relocation proofs accept
     with ``allow_reduction``."""
+    return call_path_str(call.func) in CTA_REDUCES or is_warp_reduction(call)
+
+
+def is_warp_reduction(call: ast.Call) -> bool:
+    """Whether ``call`` is the DSL's reduction over the lanes of a warp."""
     name = call_path_str(call.func)
-    return name is not None and (
-        name in CTA_REDUCES or name.startswith("cute.arch.warp_reduction")
-    )
+    return name is not None and name.startswith("cute.arch.warp_reduction")
 
 
 @dataclasses.dataclass
