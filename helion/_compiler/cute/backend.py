@@ -72,6 +72,7 @@ from .analysis.specialized_mma import _kernel_specialized_mma_plan
 from .analysis.specialized_mma import _specialized_mma_root_mn_block_ids
 from .attention_plan import flash_head_dims_supported
 from .cache_policy_loads import PACKET_LOAD_HELPERS
+from .compensated_sums import HELPER_IMPORTS as COMPENSATED_SUM_IMPORTS
 from .compile_options import TCGEN05_PERSISTENT_PTXAS_OPTIONS
 from .compile_options import config_compile_options
 from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
@@ -4972,6 +4973,7 @@ class CuteBackend(Backend):
             "_cute_half_packet_extremum_f32": "from helion._compiler.cute.device.half_extrema import half_packet_extremum_f32 as _cute_half_packet_extremum_f32",
             "_cute_copysign": "from helion._compiler.cute.copysign import copysign as _cute_copysign",
             **FIXED_POINT_SUM_IMPORTS,
+            **COMPENSATED_SUM_IMPORTS,
             **LANE_QUOTIENT_IMPORTS,
             "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",

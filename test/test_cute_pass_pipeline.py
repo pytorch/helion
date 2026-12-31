@@ -132,6 +132,9 @@ KERNEL_DEF_PASS_NAMES = [
     # Ahead of every pass that rewrites an element load: the fp64 deviation
     # sums of ``cute_fixed_point_sums``.
     "fixed_point_sums",
+    # Behind it: the fp64 sums of fp32 terms it left, in fp32 registers
+    # (``cute_compensated_sums``).
+    "compensated_sums",
     # By the shuffle folds' names, so ahead of the native warp reductions:
     # the quotient pairs of ``cute_lane_quotients``.
     "lane_quotients",

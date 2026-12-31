@@ -96,7 +96,7 @@ _BASE_VALID_KEYS = """
     cute_flash_topology
     cute_flash_uneven_kv_ring cute_flash_use_2cta cute_flash_wait_hint
     cute_flash_ws_k_stage_extra cute_flash_ws_loader_warp cute_flash_ws_mask_phases
-    cute_flash_ws_one_pass cute_fixed_point_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
+    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
@@ -336,7 +336,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_flash_topology
     cute_flash_uneven_kv_ring cute_flash_use_2cta cute_flash_wait_hint
     cute_flash_ws_k_stage_extra cute_flash_ws_loader_warp cute_flash_ws_mask_phases
-    cute_flash_ws_one_pass cute_fixed_point_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
+    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
@@ -527,7 +527,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_collective_recipe cute_collective_stages cute_collective_static_layouts
     cute_collective_tmem_a cute_collective_tmem_seed cute_compiler_pipeline cute_defer_tile_reduce cute_staged_indexed_rows cute_direct_indexed_packets cute_staged_projection_grid cute_phase_participation cute_ordered_column_pairs cute_indexed_row_epilogue cute_reuse_indexed_row_input cute_accumulate_stores
     cute_exact_div_form
-    cute_fixed_point_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot cute_fragment_atomic_aggregation
+    cute_fixed_point_sums cute_compensated_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma
     cute_gathered_page_direct_store cute_gathered_page_pipeline cute_gathered_page_stages
@@ -661,7 +661,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_flash_topology
     cute_flash_uneven_kv_ring cute_flash_use_2cta cute_flash_wait_hint
     cute_flash_ws_k_stage_extra cute_flash_ws_loader_warp cute_flash_ws_mask_phases
-    cute_flash_ws_one_pass cute_fixed_point_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
+    cute_flash_ws_one_pass cute_fixed_point_sums cute_compensated_sums cute_fmnmx_extrema cute_fold_valid_groups cute_fp32_dot
     cute_fragment_atomic_aggregation
     cute_fragment_atomic_consumer_fusion cute_fragment_batched_loads
     cute_fragment_bounded_gather cute_fragment_cta_topk cute_fragment_half_mma

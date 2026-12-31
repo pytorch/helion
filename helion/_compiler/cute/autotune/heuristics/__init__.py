@@ -1539,6 +1539,24 @@ def register_fixed_point_sums_coverage(
     )
 
 
+def register_compensated_sums_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_compensated_sums`` on the first compiler seeds.
+
+    The knob is off by default, so every seed renders as before.  The pass
+    takes the fp64 sums of fp32 terms that a thread keeps in scalar
+    accumulators through a loop, in three fp32 registers each, whatever the
+    lanes the thread walks a trip, so every seed with such a loop carries a
+    witness.  A witness is an extra candidate, measured like any other: it
+    loses where the fp64 unit takes two instructions a term in less time
+    than the fp32 units take thirteen.
+    """
+    if not env.config_spec.cute_compensated_sum_sites:
+        return
+    _register_knob_witnesses(
+        env, key="cute_compensated_sums", mechanism="cute.compensated_sums"
+    )
+
+
 def register_lane_quotients_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_lane_quotients`` on the first compiler seeds that fold
     every reduction across a thread group of one warp.
@@ -1912,6 +1930,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_pair_lane_math_coverage(env)
     register_idle_blocks_coverage(env)
     register_fixed_point_sums_coverage(env, device_ir)
+    register_compensated_sums_coverage(env)
     register_lane_quotients_coverage(env)
     register_uniform_lane_compares_coverage(env)
     if env.config_spec.cute_share_invariant_operand_fires is None:

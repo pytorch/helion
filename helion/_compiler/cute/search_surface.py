@@ -763,6 +763,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .analysis.indexed_row_phases import indexed_row_phases
     from .analysis.routed_row_schema import register_row_schema
     from .cached_gathers import has_loaded_index_gathers
+    from .compensated_sums import has_compensated_sum_sites
     from .early_sweep_loads import has_late_read_operands
     from .fixed_point_sums import has_fixed_point_sum_sites
     from .guarded_lanes import has_guarded_lane_sites
@@ -874,6 +875,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # An fp64 sum in a kernel that reads a bf16 or fp16 tensor: taking the
     # sums of such elements' deviations in integers is tunable.
     config_spec.cute_fixed_point_sum_sites = has_fixed_point_sum_sites(device_ir)
+
+    # An fp64 sum of widened fp32 or 16-bit terms: taking such sums in three
+    # fp32 registers is tunable.
+    config_spec.cute_compensated_sum_sites = has_compensated_sum_sites(device_ir)
 
     # Two fp64 divisions: taking a pair of them behind a reduction's fold by
     # one division is tunable.

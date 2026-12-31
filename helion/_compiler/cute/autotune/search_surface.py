@@ -6239,6 +6239,14 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_compensated_sums",
+        enabled=config_spec.cute_compensated_sum_sites,
+        requirement="an fp64 sum of widened fp32 or 16-bit terms",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_lane_quotients",
         enabled=config_spec.cute_lane_quotient_sites,
         requirement="two fp64 divisions",
@@ -8839,6 +8847,13 @@ def cute_flat_fields(
             # it exact, a few integer instructions an element for four
             # fp64 ones.
             fields["cute_fixed_point_sums"] = BooleanFragment()
+        if config_spec.cute_compensated_sum_sites:
+            # The fp64 sums of fp32 terms in three fp32 registers a thread:
+            # thirteen fp32 instructions a term for two fp64 ones.  The
+            # worst-case bound of a window of 1024 terms is fp64's, and
+            # there are inputs on which the fp64 statements are exact and
+            # the registers are not (``compensated_sums.py``).
+            fields["cute_compensated_sums"] = BooleanFragment()
         if config_spec.cute_lane_quotient_sites:
             # Two fp64 quotients of a reduction's thread group by one
             # division, in the two halves of the group's lanes; the same
