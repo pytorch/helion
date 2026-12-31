@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import functools
 import importlib.metadata
+import itertools
 import operator
 import os
 import pathlib
@@ -2988,6 +2989,62 @@ class TestIndependentMatmul(TestCase):
                     self.assertEqual(len(rest), tiles is not None)
                     for source in rest:
                         self.assertIn(f"hl.tile({tiles})", source)
+
+    def test_a_shared_matrix_before_a_batch_of_them(self):
+        # Inductor tiles the 258 x 128 outputs of y @ w.t(), the first product. In
+        # that grid y @ b would read in2[tile_y // 129, tile_r, tile_x].
+        def shared_first(x, w, b):
+            y = x * 0.5
+            return y @ w.t(), y @ b
+
+        def shared_last(x, w, b):
+            y = x * 0.5
+            return y @ b, y @ w.t()
+
+        def scaled(x, w, b):
+            y = x * 0.5
+            return y @ w.t(), y @ (b * 2)
+
+        def one_row(x, w, b):
+            # in2[tile_z, tile_x] is the same for each step of K.
+            y = x * 0.5
+            return y @ w.t(), y @ b[:, :1].expand(-1, 76, -1)
+
+        for fn, dtype in itertools.product(
+            (shared_first, shared_last, scaled, one_row),
+            (torch.float32, torch.bfloat16),
+        ):
+            with self.subTest(fn=fn.__name__, dtype=dtype):
+                # y keeps the order of x, whose columns are contiguous.
+                x = cuda_tensor(2 * 129 * 76, dtype=dtype)
+                x = x.as_strided((2, 129, 76), (9804, 1, 129))
+                w = cuda_tensor(128, 76, dtype=dtype)
+                (source,) = helion_sources(
+                    fn, x, w, cuda_tensor(2, 76, 128, dtype=dtype)
+                )
+                self.assertIn("hl.tile([2, 129, 128])", source)
+
+        # A node behind the first product has to fit the tiles of the batch.
+        def view(x, w, b, c):
+            y = x * 0.5
+            p = y @ w.t()
+            return p + y @ b, p.view(129, 256) * c.t()
+
+        x = cuda_tensor(2 * 129 * 76).as_strided((2, 129, 76), (9804, 1, 129))
+        w, b, c = cuda_tensor(128, 76), cuda_tensor(2, 76, 128), cuda_tensor(256, 129)
+        dots, after = helion_sources(view, x, w, b, c)
+        self.assertIn("hl.tile([2, 129, 128])", dots)
+        self.assertIn("hl.tile([129, 256])", after)
+
+        # With one matrix for all of x in both, an MMA tile spans rows of several.
+        def both_shared(x, w, v):
+            p, q = (torch.bmm(x, a.t().expand(3, -1, -1)) for a in (w, v))
+            return p, p + q
+
+        x = cuda_tensor(3, 257, 1920, dtype=torch.float16)
+        w, v = (cuda_tensor(15, 1920, dtype=x.dtype) for _ in range(2))
+        (source,) = helion_sources(both_shared, x, w, v)
+        self.assertIn("hl.tile([771, 15])", source)
 
     def test_distinct_weight_views(self):
         def fn(x, w):
