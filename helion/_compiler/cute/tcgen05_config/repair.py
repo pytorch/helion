@@ -706,7 +706,9 @@ def _validate_cta_group_config(
         # pair then has a stage budget (a failed attempt must not leave
         # the cluster behind).
         projected = copy.deepcopy(config)
-        if _project_pair128_search_config(state, projected):
+        if _project_pair128_search_config(state, projected) or _project_ragged_pair(
+            state, projected
+        ):
             # The search fixer canonicalizes the pair's surface after
             # this validator runs; price the stage budget on that
             # surface (a sampled strategy or layout knob is not what the
@@ -2932,6 +2934,74 @@ def _block_index_admits(state: CuteTcgen05Config, index: int, size: int) -> bool
     return spec.min_size <= size and fragment.low <= size <= fragment.high
 
 
+def _clipped_pair_supported(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether ``config`` runs a 16-bit product on a CTA pair that clips its edges.
+
+    The store of a pair drops the rows and columns past the output, and its loads
+    fill K up with zeros, so the pair takes any extents and any epilogue that a
+    single CTA takes. The families of ``_fix_cluster_m2_search_config`` name the
+    extents they were measured on, and would move the rest to one CTA."""
+    view = facts._matmul_config_view(state, config)
+    if (
+        view is None
+        or config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) != "two"
+        or config.get("tcgen05_cluster_m") != 2
+        or config.get("tcgen05_cluster_n", 1) != 1
+        or config.get("pid_type") == "flat"
+        or not surface.ragged_pair_searched(state)
+    ):
+        return False
+    blocks, m_index, n_index, k_index = view
+    m, n, k = state.matmul_compile_time_static_extents or (None, None, None)
+    bm, bn = blocks[m_index], blocks[n_index]
+    return (
+        isinstance(m, int)
+        and isinstance(n, int)
+        and isinstance(k, int)
+        and bm in (128, 256)
+        and bn in (64, 128, 256)
+        and blocks[k_index] == 64
+        and (m % 128 != 0 or n % 64 != 0 or k % 64 != 0)
+        and m > bm // 2
+        and n > bn // 2
+    )
+
+
+def _project_ragged_pair(state: CuteTcgen05Config, config: dict[str, object]) -> bool:
+    """Move the tile of a sampled CTA pair to the nearest of the tiles on which a pair
+    runs extents that no tile divides (``_clipped_pair_supported``).
+
+    Few samples have one of them. The others, such as [128, 16, 32] for outputs of
+    3000 x 64, would go back to one CTA."""
+    view = facts._matmul_config_view(state, config, writable=True)
+    extents = state.matmul_compile_time_static_extents
+    if (
+        view is None
+        or extents is None
+        or config.get("tcgen05_cluster_m") != 2
+        or not surface.ragged_pair_searched(state)
+    ):
+        return False
+    block_sizes, *indices = view
+    domains = (128, 256), (64, 128, 256), (64,)
+    for index, extent, domain in zip(indices, extents, domains, strict=True):
+        sampled = cast("int", block_sizes[index])
+        sizes = [
+            size
+            for size in domain
+            if _block_index_admits(state, index, size)
+            and extent is not None
+            and extent > size // 2
+        ]
+        if not sizes:
+            return False
+        block_sizes[index] = min(sizes, key=lambda size: abs(size - sampled))
+    config["pid_type"] = TCGEN05_TWO_CTA_SEED_PID_TYPE
+    return _clipped_pair_supported(state, config)
+
+
 def _k_tile_outside_kernel_bounds(state: CuteTcgen05Config, block_k: int) -> bool:
     """Whether a CTA-pair repair's ``block_k`` lies outside the kernel's K
     bounds: a plain kernel's K block-size range, or the range a user
@@ -4148,6 +4218,10 @@ def _fix_cluster_m2_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
     if not (state.search_enabled and config.get("tcgen05_cluster_m") == 2):
+        return
+    if _clipped_pair_supported(state, config):
+        # (no store of a pair is split into subtiles, see below)
+        config.pop("epilogue_subtile", None)
         return
     if config.get(SWAP_AB_KEY) is True and _dense_swap_ab_m64_two_cta_admissible(state):
         return
@@ -14662,7 +14736,7 @@ def _fix_search_config_body(
             # 256-row pairs are the families' own ``auto`` encoding).
             view = facts._matmul_config_view(state, config)
             explicit_pair = view is not None and view[0][view[1]] == 128
-        if explicit_pair:
+        if explicit_pair or _clipped_pair_supported(state, config):
             _apply_paired_pipeline_surface(state, config)
             _fix_cluster_m2_search_config(state, config)
             _clamp_l2_swizzle_size_to_shape(state, config)
