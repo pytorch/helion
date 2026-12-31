@@ -386,7 +386,7 @@ def _aot_chain(x: torch.Tensor) -> torch.Tensor:
 
 
 @onlyBackends(["triton", "cute"])
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 class TestAOTStandaloneConfigs(RefEagerTestDisabled, TestCase):
     def test_each_config_computes_with_its_block_sizes(self) -> None:
         """A config's module has its block sizes at module level
@@ -411,6 +411,7 @@ class TestAOTStandaloneConfigs(RefEagerTestDisabled, TestCase):
                 variant = vars(module)[f"__aot_add_pair_c{index}"]
                 torch.testing.assert_close(variant(x, y), x + y, atol=0, rtol=0)
 
+    @skipIfNotCUDA()
     @skipIfNotTriton("static/dynamic cross-loop pipelines are Triton-only codegen")
     @skipIfTileIR("implicit tile-dependency lowering is unavailable on TileIR")
     def test_each_config_calls_its_outlined_loop_helpers(self) -> None:

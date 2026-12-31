@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Sequence
 
+    from torch.overrides import TorchFunctionMode
+
 # Dispatch modes Helion pushes around host code (fake tensors and peer-view
 # capture while binding, its CPU codegen harness's CUDA guard), each with the
 # __torch_dispatch__ it had when registered: their Python changes no existing
@@ -30,6 +32,9 @@ HOST_DISPATCH_MODES: dict[type[TorchDispatchMode], object] = {
     FakeTensorMode: inspect.getattr_static(FakeTensorMode, "__torch_dispatch__")
 }
 _DEVICE_CONTEXT_HOOK = DeviceContext.__dict__["__torch_function__"]
+HOST_FUNCTION_MODES: dict[type[TorchFunctionMode], object] = {
+    DeviceContext: _DEVICE_CONTEXT_HOOK
+}
 
 
 def host_dispatch_mode(kind: type[TorchDispatchMode]) -> type[TorchDispatchMode]:
@@ -38,14 +43,23 @@ def host_dispatch_mode(kind: type[TorchDispatchMode]) -> type[TorchDispatchMode]
     return kind
 
 
+def host_function_mode(kind: type[TorchFunctionMode]) -> type[TorchFunctionMode]:
+    """Register ``kind`` in HOST_FUNCTION_MODES."""
+    HOST_FUNCTION_MODES[kind] = inspect.getattr_static(kind, "__torch_function__")
+    return kind
+
+
 def function_modes_trusted() -> bool:
-    """Whether every active torch function mode is a stock torch.device context:
-    its class keeps its import-time __torch_function__ and the instance holds
-    none of its own. Dynamo traces this: it keeps the function mode stack
-    symbolically (without torch.device contexts)."""
+    """Whether every active torch function mode is a stock torch.device context
+    or a registered harness function mode: its class keeps its import-time
+    __torch_function__ and the instance holds none of its own. Dynamo traces
+    this: it keeps the function mode stack symbolically (without torch.device
+    contexts)."""
     return (
         all(
-            type(mode := torch._C._get_function_stack_at(i)) is DeviceContext
+            (kind := type(mode := torch._C._get_function_stack_at(i)))
+            in HOST_FUNCTION_MODES
+            and kind.__dict__.get("__torch_function__") is HOST_FUNCTION_MODES[kind]
             and "__torch_function__" not in vars(mode)
             for i in range(torch._C._len_torch_function_stack())
         )
@@ -107,6 +121,14 @@ def _registered_dispatch(kind: type) -> object:
     )
 
 
+def _registered_function(kind: type) -> object:
+    """The ``__torch_function__`` that a class of HOST_FUNCTION_MODES was
+    registered with, None for any other class, looked up by identity."""
+    return next(
+        (hook for known, hook in HOST_FUNCTION_MODES.items() if known is kind), None
+    )
+
+
 def call_modes_held() -> bool:
     """Whether no torch mode around the caller of a bind can run Python of
     the caller's inside a host torch call: what a bind that reasons from the
@@ -115,8 +137,10 @@ def call_modes_held() -> bool:
     of host_modes_trusted, which asks a mode's class and ``__dict__`` by
     their own answers.
 
-    The pre-dispatch stack is empty; every function mode is a stock
-    torch.device context whose class keeps its import-time
+    The pre-dispatch stack is empty; every function mode is an instance of
+    exactly a class of HOST_FUNCTION_MODES (the stock torch.device context,
+    or a mode of Helion's CPU codegen harness, whose hook calls no method of
+    the instance), by identity, that keeps its registered
     ``__torch_function__`` and which holds none of its own
     (``_holds_none_of_its_own``); every dispatch mode is an instance of
     exactly a class of HOST_DISPATCH_MODES, by identity, that keeps its
@@ -140,9 +164,11 @@ def call_modes_held() -> bool:
     return (
         not _len_torch_dispatch_stack_pre_dispatch()
         and all(
-            type(mode := torch._C._get_function_stack_at(i)) is DeviceContext
+            (hook := _registered_function(kind := type(mode))) is not None
+            and inspect.getattr_static(kind, "__torch_function__") is hook
             and _holds_none_of_its_own(mode, "__torch_function__")
             for i in range(torch._C._len_torch_function_stack())
+            for mode in (torch._C._get_function_stack_at(i),)
         )
         and DeviceContext.__dict__.get("__torch_function__") is _DEVICE_CONTEXT_HOOK
         and all(
@@ -162,7 +188,7 @@ def launch_modes_held() -> bool:
     keeps in C++), no mode's Python can run inside a host torch call, and
     nothing more is read; with one active the question is
     ``call_modes_held`` itself, which lets a stock ``torch.device`` context
-    and Helion's own dispatch modes pass."""
+    and Helion's own function and dispatch modes pass."""
     return (
         not (
             torch._C._len_torch_function_stack()

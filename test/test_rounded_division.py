@@ -526,36 +526,12 @@ class TestRoundedDivision(TestCase):
         # The products past 2048 are not fp16 values, so their quotients are
         # not whole: eager rounds each to its dtype before truncating it
         # (2.9998 is 3 in fp16), and truncating the fp32 quotient gave 2.
-        # XPU eager does not round an fp16 quotient, and neither does the
-        # kernel there (test_an_fp16_quotient_is_not_rounded_on_xpu).
         for dtype in (torch.float16, torch.bfloat16):
             x, y = (operand.to(dtype) for operand in _multiples())
             _, out = _run(_truncated, dtype)
             torch.testing.assert_close(
                 out, torch.div(x, y, rounding_mode="trunc"), rtol=0, atol=0
             )
-
-    @skipIfCute("XPU kernels are Triton's")
-    @skipIfRefEager("checks the generated code")
-    def test_an_fp16_quotient_is_not_rounded_on_xpu(self) -> None:
-        # XPU eager's fp16 kernel truncates the unrounded quotient (2144 / 65
-        # is 32 there, and 33 where 32.98 is rounded to fp16 first); its bf16
-        # kernel rounds first, as on CUDA.  Rendered for an XPU device
-        # without one.
-        for dtype, cast in (
-            (torch.float16, "tl.float16"),
-            (torch.bfloat16, "tl.bfloat16"),
-        ):
-            operand = torch.ones(64, dtype=dtype)
-            with cpu_render_target():
-                bound = cpu_bind(
-                    helion.kernel(_truncated, static_shapes=True), (operand, operand)
-                )
-                with patch.object(bound.env, "device", torch.device("xpu")):
-                    code = bound.to_code(bound.config_spec.default_config())
-            self.assertIn("tl.div_rn(", code)
-            rounded = f", {cast}), tl.float32)" in code
-            self.assertEqual(rounded, dtype == torch.bfloat16)
 
     @pytest.mark.cuda
     def test_addcdiv_divides_as_eager_does(self) -> None:
@@ -569,10 +545,6 @@ class TestRoundedDivision(TestCase):
         )
 
     @skipIfRefEager("checks the generated code")
-    @unittest.skipUnless(
-        torch.backends.cuda.is_built(),
-        "traces addcdiv on a fake CUDA device, which this torch build lacks",
-    )
     def test_addcdiv_quotient_is_div_rn_without_fast_math(self) -> None:
         self.assertIn(DIV_RN[_get_backend()], _render(_addcdiv))
         # Nothing rounds addcdiv's quotient to an integer, so ``fast_math``

@@ -802,6 +802,10 @@ def patch_target_facts(
         "is_hip": ("helion._compat._is_hip",),
     }
     with contextlib.ExitStack() as stack:
+        if not torch.backends.cuda.is_built():
+            stack.enter_context(
+                patch("torch.cuda.memory.get_allocator_backend", return_value="native")
+            )
         for name, targets in seams.items():
             value = values[name]
             if isinstance(value, _Unset):

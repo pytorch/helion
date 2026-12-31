@@ -38,6 +38,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import is_cuda
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
@@ -1242,7 +1243,7 @@ class TestRenderAheadBookkeeping(TestCase):
 class TestRenderWorkers(TestCase):
     """What a forked worker renders, on either backend."""
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR renders in the parent")
     def test_forked_renders_match_the_parent(self) -> None:
         bound, _args = _make_bound()
@@ -1259,7 +1260,7 @@ class TestRenderWorkers(TestCase):
 
         self.assertFalse(render_all(bound, configs, timeout=120, each=check))
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR renders in the parent")
     def test_renders_succeed_while_another_thread_holds_the_bind_lock(self) -> None:
         bound, _args = _make_bound()
@@ -1272,7 +1273,7 @@ class TestRenderWorkers(TestCase):
             ["ok"] * len(configs),
         )
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR renders in the parent")
     def test_renders_succeed_while_another_thread_holds_the_compile_lock(
         self,

@@ -9,7 +9,9 @@ from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
 from helion._testing import code_and_output
+from helion._testing import is_cuda
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfTileIR
@@ -188,7 +190,7 @@ class TestCuteQuantizedOps(RefEagerTestDisabled, TestCase):
 
 @onlyBackends(["triton"])
 class TestTritonQuantizedOps(RefEagerTestDisabled, TestCase):
-    @unittest.skipIf(DEVICE.type != "cuda", "needs a CUDA or ROCm GPU")
+    @onlyOn(["cuda", "rocm", "xpu"])
     @skipIfTileIR("TileIR's plain decode is untested")
     @skipIfCudaCapabilityLessThan(
         (10, 0), reason="FP4/FP8 conversion instructions require Blackwell"
@@ -217,15 +219,15 @@ class TestTritonQuantizedOps(RefEagerTestDisabled, TestCase):
         _assert_same_bits(lo, _dequant_e2m1(raw_i32 & 0xF))
         _assert_same_bits(hi, _dequant_e2m1((raw_i32 >> 4) & 0xF))
         self.assertIn(" = load.to(tl.int16)", code)
-        if torch.version.hip is None:
+        if is_cuda():
             self.assertIn("[fp4_packed_", code)
             self.assertIn("=f,=f,h", code)
             self.assertIn("tl.inline_asm_elementwise", code)
         else:
-            # PTX does not lower on ROCm; the decode is plain arithmetic.
+            # PTX does not lower on ROCm or XPU; the decode is plain arithmetic.
             self.assertNotIn("tl.inline_asm_elementwise", code)
 
-    @unittest.skipIf(DEVICE.type != "cuda", "needs a CUDA or ROCm GPU")
+    @onlyOn(["cuda", "rocm", "xpu"])
     @skipIfTileIR("TileIR's plain decode is untested")
     @skipIfCudaCapabilityLessThan(
         (10, 0), reason="FP4 conversion instructions require Blackwell"
@@ -257,14 +259,14 @@ class TestTritonQuantizedOps(RefEagerTestDisabled, TestCase):
         expected = _dequant_e2m1(nibbles.reshape(32, 16)).to(torch.float16)
         _assert_same_bits(result, expected)
         self.assertIn("tl.pointer_type(tl.uint64)", code)
-        if torch.version.hip is None:
+        if is_cuda():
             self.assertIn("[fp4_qword_", code)
             self.assertIn("=h,=h", code)
         else:
             self.assertIn("fp4_qword_", code)
             self.assertNotIn("tl.inline_asm_elementwise", code)
 
-    @unittest.skipIf(DEVICE.type != "cuda", "needs a CUDA or ROCm GPU")
+    @onlyOn(["cuda", "rocm", "xpu"])
     @skipIfTileIR("TileIR's plain decode is untested")
     @skipIfCudaCapabilityLessThan(
         (10, 0), reason="Packed BF16 conversion requires Blackwell"
@@ -297,7 +299,7 @@ class TestTritonQuantizedOps(RefEagerTestDisabled, TestCase):
 
         _assert_same_bits(result, values.view(2, 16).to(torch.float16))
         self.assertIn("tl.pointer_type(tl.uint64)", code)
-        if torch.version.hip is None:
+        if is_cuda():
             self.assertIn("[bf16_qword_", code)
             self.assertIn("cvt.rn.f16.bf16", code)
         else:

@@ -18,6 +18,7 @@ from helion._testing import output_only
 from helion._testing import skipIfCute
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing import skipIfXPU
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
@@ -1179,6 +1180,9 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton"])
     @skipIfRefEager("checks the registered scan's generated padding operand")
+    @skipIfXPU(
+        "Triton-XPU cross-subgroup associative_scan (>16 lanes) loses -0.0 signbit"
+    )
     def test_registered_reverse_add_preserves_both_zero_signs(self):
         @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[4, 32]))
         def suffix(x):
