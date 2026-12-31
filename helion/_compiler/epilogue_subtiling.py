@@ -21,6 +21,7 @@ Splits the epilogue along a tile dimension by a power-of-two factor S.
 
 from __future__ import annotations
 
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import NamedTuple
@@ -38,6 +39,7 @@ from .fx_side_effects import is_impure_node
 from .indexing_strategy import is_block_size_index
 from .indexing_strategy import is_scalar_subscript
 from .indexing_strategy import subscript_tile_info
+from .indexing_strategy import subscript_value_dims
 from .inductor_lowering import APIFuncLowering
 
 if TYPE_CHECKING:
@@ -76,6 +78,7 @@ def apply_epilogue_subtiling(
     configured_block_sizes: dict[int, int | torch.SymInt],
     descriptor_output_nodes: set[torch.fx.Node],
     configured_extents: dict[int, int | None],
+    rolled: set[int],
 ) -> bool:
     """Apply epilogue subtiling to the graph in-place.
 
@@ -92,7 +95,12 @@ def apply_epilogue_subtiling(
     changed = False
 
     for candidate in _iter_eligible_epilogue_chains(
-        graph, env, split_factor, descriptor_output_nodes, configured_extents
+        graph,
+        env,
+        split_factor,
+        descriptor_output_nodes,
+        configured_extents,
+        rolled=rolled,
     ):
         _rewrite_chain(
             graph,
@@ -120,9 +128,8 @@ def has_epilogue_subtiling_candidate(
     (``_find_split_candidate``).  The tracing hint decides a tile some config
     may resize.  Under a config that subtiles, the stores take tensor
     descriptors (``ConfigSpec.fix_epilogue_subtile_store_indexing``), which
-    also split along a full slice the factor divides; the hint of its extent
-    decides, since a guard on an input's size would specialize the kernel to
-    it.
+    can split a full slice only at a static power-of-two extent.
+    Testing divisibility here must not guard an input size.
     """
     from ..language.memory_ops import store
 
@@ -166,6 +173,7 @@ def _iter_eligible_epilogue_chains(
     descriptor_output_nodes: set[torch.fx.Node] | None = None,
     configured_extents: dict[int, int | None] | None = None,
     slice_divides: Callable[[int | torch.SymInt], bool] | None = None,
+    rolled: set[int] | None = None,
 ) -> Iterator[EpilogueSubtilingCandidate]:
     """Yield eligible store/atomic + pointwise chains that can be split.
 
@@ -192,10 +200,32 @@ def _iter_eligible_epilogue_chains(
         if output_node.target is atomic_add and not env.backend.uses_triton_compiler:
             continue
 
+        if (
+            output_node.target is store
+            and (
+                output_node.args[3]
+                if len(output_node.args) > 3
+                else output_node.kwargs.get("extra_mask")
+            )
+            is not None
+        ):
+            # The mask belongs to the original store, not to a piece.
+            continue
         value_node = output_node.args[2]
-        if not isinstance(value_node, torch.fx.Node):
+        if not isinstance(value_node, torch.fx.Node) or not isinstance(
+            value_node.meta.get("val"), torch.Tensor
+        ):
             continue
 
+        value = value_node.meta["val"]
+        index = output_node.args[1]
+        if not isinstance(index, (list, tuple)):
+            continue
+        value_dims = subscript_value_dims(index)
+        if sum(map(len, value_dims)) != value.ndim:
+            # A lower-rank store broadcasts from the right. A piece
+            # does not have the descriptor's full value rank.
+            continue
         chain = trace_pointwise_chain(value_node)
         if chain is None:
             continue
@@ -210,22 +240,40 @@ def _iter_eligible_epilogue_chains(
         # dimension first instead of the tiled row dimension.
         static_slice_candidate = (
             _find_static_slice_split_candidate(
-                boundary_val,
+                value,
                 output_node,
+                value_dims,
                 slice_divides or (lambda size: bool(size % split_factor == 0)),
             )
             if output_node in descriptor_output_nodes
             else None
         )
         if static_slice_candidate is not None:
-            split_dim, output_split_dim, split_size = static_slice_candidate
-            if _slice_behind_scalar_entry(
-                output_node, output_split_dim
-            ) or _whole_operand_spans_slice(env, boundary, pointwise_nodes, split_dim):
-                # The walk read the slice against another dim of the value,
-                # or the slice split has no piece of that operand.  The store
-                # is not handed to the tile split instead: it stays whole.
+            value_dim, output_split_dim, split_size = static_slice_candidate
+            if _slice_behind_scalar_entry(output_node, output_split_dim):
                 continue
+            # The output slice names an axis of the stored value. A
+            # reduction or permute can move it along the chain.
+            size = value.size(value_dim)
+            extent = env.static_kernel_tensor_extent(size)
+            # A padded factory can have a literal width of 64 for a
+            # destination of 48. Pieces of 32 at offsets 0 and 24
+            # would overlap, including for atomic adds.
+            if (
+                not integer_power_of_two(extent)
+                or env.static_kernel_tensor_extent(split_size) != extent
+            ):
+                continue
+            slice_id = env.get_block_id(size)
+            if slice_id is not None and (
+                not env.block_sizes[slice_id].reduction
+                or (rolled is not None and slice_id in rolled)
+            ):
+                continue
+            axis = _slice_input_dim(env, boundary, pointwise_nodes, slice_id, value_dim)
+            if axis is None:
+                continue
+            split_dim = axis
             block_id = None
         else:
             split_candidate = _find_split_candidate(
@@ -240,8 +288,15 @@ def _iter_eligible_epilogue_chains(
             if not _chain_keeps_split_block(env, boundary, pointwise_nodes, block_id):
                 continue
             output_split_dim = _find_output_split_dim(env, output_node, block_id)
-        if output_split_dim is None:
-            continue
+            if output_split_dim is None:
+                continue
+            # A transpose moves the pieces too. They must land on
+            # exactly the axis the store offsets.
+            if (
+                tuple(_block_dims(env, value_node, block_id))
+                != value_dims[output_split_dim]
+            ):
+                continue
         yield EpilogueSubtilingCandidate(
             output_node=output_node,
             pointwise_nodes=pointwise_nodes,
@@ -312,16 +367,16 @@ def _rewrite_chain(
     block_id = candidate.block_id
     split_dim = candidate.split_dim
     boundary_val = boundary.meta["val"]
-    piece_shape_size = candidate.split_size // split_factor
-    # block_id=None means this candidate came from a static slice, so there is
-    # no configured Helion tile block size to query.
-    if block_id is None:
-        piece_shape_size = env.size_hint(piece_shape_size)
+    # The descriptor needs concrete offsets. Piece metadata has to use
+    # the very same symbolic extent as _reshape_and_split: the piece can
+    # meet a second read of the boundary in a later op.
+    piece_shape_size = boundary_val.size(split_dim) // split_factor
+    shape_block = env.get_block_id(boundary_val.size(split_dim))
     piece_block_size = (
         configured_block_sizes.get(block_id, boundary_val.size(split_dim))
         // split_factor
         if block_id is not None
-        else piece_shape_size
+        else env.size_hint(candidate.split_size // split_factor)
     )
 
     with graph.inserting_before(candidate.pointwise_nodes[0]):
@@ -353,9 +408,9 @@ def _rewrite_chain(
                     pw,
                     piece_idx,
                     node_pieces,
-                    split_dim,
                     piece_shape_size,
-                    block_id,
+                    shape_block,
+                    split_dim,
                 )
                 for piece_idx in range(split_factor)
             ]
@@ -385,9 +440,9 @@ def _clone_pointwise_piece(
     pointwise_node: torch.fx.Node,
     piece_idx: int,
     node_pieces: dict[torch.fx.Node, list[torch.fx.Node]],
-    split_dim: int,
     piece_shape_size: int | torch.SymInt,
     block_id: int | None,
+    split_dim: int,
 ) -> torch.fx.Node:
     def _remap(arg: torch.fx.Node) -> torch.fx.Node:
         split_nodes = node_pieces.get(arg)
@@ -406,8 +461,9 @@ def _clone_pointwise_piece(
                 [
                     piece_shape_size
                     if (
-                        (block_id is not None and env.get_block_id(size) == block_id)
-                        or (block_id is None and dim == split_dim)
+                        dim == split_dim
+                        if block_id is None
+                        else env.get_block_id(size) == block_id
                     )
                     else size
                     for dim, size in enumerate(orig_val.shape)
@@ -457,8 +513,8 @@ def _rewrite_output_node(
             new_subscript = [*subscript]
             if block_id is None:
                 # Static-slice split: rewrite ":" into concrete slice ranges.
-                offset = piece_idx * piece_shape_size
-                new_subscript[output_dim] = slice(offset, offset + piece_shape_size)
+                offset = piece_idx * piece_block_size
+                new_subscript[output_dim] = slice(offset, offset + piece_block_size)
             else:
                 base_index_node = subscript[output_dim]
                 assert isinstance(base_index_node, torch.fx.Node)
@@ -824,11 +880,9 @@ def _slice_behind_scalar_entry(output_node: torch.fx.Node, output_dim: int) -> b
     """Whether a scalar entry of the store's subscript, an FX node, stands
     ahead of position ``output_dim``.
 
-    ``_find_static_slice_split_candidate`` counts such an entry (a grid
-    index, ``tile.begin``, a 0-d index tensor) as a dim of the stored value,
-    which it does not make: a slice behind one is read against the next dim
-    of the value, and a split there would halve the value along one dim and
-    store the halves along another.
+    Keep these stores whole as before. Mapping the value dims now
+    accounts for scalar entries, but a split would also have to support
+    the resulting descriptor offsets.
     """
     subscript = output_node.args[1]
     assert isinstance(subscript, (list, tuple))
@@ -841,6 +895,7 @@ def _slice_behind_scalar_entry(output_node: torch.fx.Node, output_dim: int) -> b
 def _find_static_slice_split_candidate(
     value: torch.Tensor,
     output_node: torch.fx.Node,
+    value_dims: list[tuple[int, ...]],
     divides: Callable[[int | torch.SymInt], bool],
 ) -> tuple[int, int, int | torch.SymInt] | None:
     """Return value dim, subscript position, and size of a full-slice split
@@ -853,20 +908,17 @@ def _find_static_slice_split_candidate(
     target_val = (
         target_arg.meta.get("val") if isinstance(target_arg, torch.fx.Node) else None
     )
-    value_dim = 0
     tensor_dim = 0
     candidate: tuple[int, int, int | torch.SymInt] | None = None
     # Iterate in output-subscript order to keep tensor/value dims aligned, but
     # keep the last eligible slice so we still prefer the innermost split dim.
     for output_dim, subscript in enumerate(subscript_arg):
-        if isinstance(subscript, int):
+        if subscript is None:
+            continue
+        if not isinstance(subscript, slice):
             tensor_dim += 1
             continue
-        if value_dim >= value.dim():
-            break
-        if subscript is None:
-            value_dim += 1
-            continue
+        (value_dim,) = value_dims[output_dim]
 
         # Use the target tensor dimension for descriptor block shape.  The value
         # meta can be larger for full slices backed by reduction dimensions.
@@ -876,8 +928,7 @@ def _find_static_slice_split_candidate(
             else value.size(value_dim)
         )
         if (
-            isinstance(subscript, slice)
-            and subscript.start is None
+            subscript.start is None
             and subscript.stop is None
             and subscript.step in (None, 1)
             and divides(value.size(value_dim))
@@ -885,7 +936,6 @@ def _find_static_slice_split_candidate(
         ):
             candidate = (value_dim, output_dim, split_size)
         tensor_dim += 1
-        value_dim += 1
 
     return candidate
 
@@ -911,65 +961,140 @@ def _chain_keeps_split_block(
     Such an op's result has fewer dims of the block than its operand, the
     value ahead of it in the chain: a reduction's has the operand's dims
     without the reduced ones (``keepdim`` leaves them as 1), and a folded
-    dim has a product for its size.  An elementwise op keeps them.
+    dim has a product for its size. An elementwise op keeps them.
+    Views must also keep the same runs of elements, and an indexing
+    operation must not reach outside its piece.
     """
     previous = boundary
     for node in pointwise_nodes:
-        if _block_dims(env, node, block_id) < _block_dims(env, previous, block_id):
+        if len(_block_dims(env, node, block_id)) < len(
+            _block_dims(env, previous, block_id)
+        ):
+            return False
+        if not _op_keeps_axis(env, node, previous, block_id):
             return False
         previous = node
     return True
 
 
-def _block_dims(env: CompileEnvironment, node: torch.fx.Node, block_id: int) -> int:
-    """The number of dims of ``node``'s value that the tile ``block_id`` sizes."""
+def _block_dims(
+    env: CompileEnvironment, node: torch.fx.Node, block_id: int
+) -> list[int]:
+    """The axes of ``node`` that belong to a tile or full slice."""
     value = node.meta.get("val")
     if not isinstance(value, torch.Tensor):
-        return 0
-    return sum(env.get_block_id(size) == block_id for size in value.shape)
+        return []
+    return [
+        i for i, size in enumerate(value.shape) if env.get_block_id(size) == block_id
+    ]
 
 
-def _whole_operand_spans_slice(
+def _op_keeps_axis(
+    env: CompileEnvironment,
+    node: torch.fx.Node,
+    previous: torch.fx.Node,
+    block_id: int,
+) -> bool:
+    """Indices must stay within a piece and views must keep its runs of elements.
+
+    Equal tracing hints can leave the input shape on a view that requested
+    another order. Check the shape arguments too, in particular after a
+    transpose. Splitting a permute alone just moves the axis.
+    """
+    if node.target in (
+        torch.ops.aten.gather.default,
+        torch.ops.aten.slice.Tensor,
+        torch.ops.aten.select.int,
+    ):
+        dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
+        return (
+            isinstance(dim, int)
+            and env.get_block_id(previous.meta["val"].size(dim)) != block_id
+        )
+    if node.target not in (torch.ops.aten.view.default, torch.ops.aten.reshape.default):
+        return True
+    before = previous.meta["val"].shape
+    after = node.meta["val"].shape
+    src = _block_dims(env, previous, block_id)
+    dst = _block_dims(env, node, block_id)
+    if len(src) != 1 or len(dst) != 1:
+        return False
+    requested = node.args[1]
+    assert isinstance(requested, (list, tuple))
+    size = requested[dst[0]]
+    if isinstance(size, torch.fx.Node):
+        size = size.meta["val"]
+    if not isinstance(size, (int, torch.SymInt)):
+        return False
+    if type(size) is int:
+        if size != -1 and size != env.static_kernel_tensor_extent(before[src[0]]):
+            return False
+    elif env.get_block_id(size) != block_id:
+        return False
+    return env.known_equal(
+        math.prod(before[src[0] + 1 :]), math.prod(after[dst[0] + 1 :])
+    )
+
+
+def _slice_input_dim(
     env: CompileEnvironment,
     boundary: torch.fx.Node,
     pointwise_nodes: list[torch.fx.Node],
-    split_dim: int,
-) -> bool:
-    """Whether an elementwise op of the chain has an operand over the slice's
-    dim that a split along the slice leaves whole.
+    block_id: int | None,
+    value_dim: int,
+) -> int | None:
+    """Find the slice's unique axis at every op back to the chain head.
 
-    A split along a full slice halves the value ahead of the chain and gives
-    each node of the chain the halves (``_rewrite_chain``); an operand from
-    outside the chain stays as it is.  Where it spans the slice's dim, a half
-    meets all of it: ``x[:, tile] + y[:, tile]`` would add half of ``x`` to
-    all of ``y``, whatever the chain does with the sum.  An operand with one
-    element along the dim broadcasts over each half.
-
-    The chain's ops are judged up to the first that is not elementwise at the
-    head's rank: up to there the slice's dim is dim ``split_dim`` of every
-    value.  Behind a reduction or a view it may be another dim, which this
-    does not follow.
+    Each occurrence of the head gets its piece. Other operands stay
+    whole, so they must broadcast over the split axis, including after
+    a view or reduction has moved it.
     """
-    rank = boundary.meta["val"].ndim
+    previous = boundary
     halved = {boundary, *pointwise_nodes}
+    head = boundary.meta["val"]
+    if block_id is None:
+        # An accumulator can have a literal width, e.g. the full N
+        # of a matmul. Track it positionally through pointwise ops.
+        head_dims = [value_dim]
+    else:
+        head_dims = _block_dims(env, boundary, block_id)
+        if len(head_dims) != 1:
+            return None
     for node in pointwise_nodes:
         value = node.meta.get("val")
-        target = node.target
-        elementwise = target in _PYTHON_POINTWISE_TARGETS or (
-            isinstance(target, torch._ops.OpOverload)
-            and torch.Tag.pointwise in target.tags
-        )
-        if not (elementwise and isinstance(value, torch.Tensor) and value.ndim == rank):
-            break
+        if not isinstance(value, torch.Tensor):
+            return None
+        if block_id is None:
+            target = node.target
+            if not (
+                target in _PYTHON_POINTWISE_TARGETS
+                or (
+                    isinstance(target, torch._ops.OpOverload)
+                    and torch.Tag.pointwise in target.tags
+                )
+            ):
+                return None
+            axis = value_dim
+            if (
+                value.ndim != head.ndim
+                or axis >= value.ndim
+                or not env.known_equal(head.size(axis), value.size(axis))
+            ):
+                return None
+        else:
+            dims = _block_dims(env, node, block_id)
+            if len(dims) != 1 or not _op_keeps_axis(env, node, previous, block_id):
+                return None
+            (axis,) = dims
+        previous = node
         for operand in _tensor_input_nodes(node):
             if operand in halved:
                 continue
             operand_val = operand.meta["val"]
-            # Operands meet from the right, as they broadcast.
-            dim = split_dim - (rank - operand_val.ndim)
+            dim = axis - (value.ndim - operand_val.ndim)
             if dim >= 0 and not env.known_equal(operand_val.shape[dim], 1):
-                return True
-    return False
+                return None
+    return head_dims[0]
 
 
 def _find_split_dim_for_block(

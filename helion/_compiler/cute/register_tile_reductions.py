@@ -77,14 +77,16 @@ from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import ast_rename
+from ..compile_environment import CompileEnvironment
+from ..device_function import DeviceFunction
 from ..tile_strategy import _clone_lane_loop_with_body
+from . import target_facts
 from . import thread_budget
 from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import loop_extent
 from .fuse_two_pass_loads import _is_store_call
-from .hoist_lane_invariant_reductions import _CUTLASS_SCALAR_TYPES
 from .lane_loops.markers import _CUTE_UNIFORM_GLOBAL_NAMES
 from .lane_loops.markers import _dtype_ctor_from_identity
 from .lane_loops.markers import _grouped_two_stage_reduce_stmts
@@ -100,8 +102,10 @@ from .lane_loops.split import _contains_unduplicatable_op
 from .lane_loops.split import _lane_split_reorders_aliasing_memory
 from .persistent_branch_vec import _memory_load_calls
 from .reduce_call import shared_columns_elements
+from .reduce_call import shared_two_stage_elements
 from .register_tile_admission import RegisterTileOptions
 from .register_tile_admission import RegisterTileUnsupported
+from .smem_footprint import _CUTLASS_TYPE_BYTES
 from .thread_budget import CUTE_REGISTER_TILE_MAX_LIVE_VALUES
 
 if TYPE_CHECKING:
@@ -387,10 +391,19 @@ def _single_reduce_expr(marker: _LaneReduceMarker, acc: str) -> str:
     return acc
 
 
+# Keep the narrow identities a register tile already counted here.
+# The footprint table also gates transformations of other buffers.
+_IDENTITY_BYTES = {
+    **_CUTLASS_TYPE_BYTES,
+    "cutlass.Boolean": 1,
+    "cutlass.Float8E4M3FN": 1,
+}
+
+
 def _static_smem_bytes(marker: _LaneReduceMarker, elements: int) -> int:
     """Static shared memory a combine allocating ``elements`` slots takes."""
     ctor = _dtype_ctor_from_identity(marker.identity_expr)
-    itemsize = _CUTLASS_SCALAR_TYPES.get(ctor or "", 8)
+    itemsize = _IDENTITY_BYTES.get(ctor or "", 8)
     return elements * itemsize
 
 
@@ -494,9 +507,9 @@ def _finalize_marker(
                     f"{results}.append({marker.finalize_expr(reduced)})"
                 )
             )
-        # Every two-stage call stages ``pre`` partials per warp plus one
-        # result per sibling coordinate for each group.
-        slots = marker.group_count * marker.group_pre * (marker.group_span // 32 + 1)
+        slots = shared_two_stage_elements(
+            marker.group_pre, marker.group_span, marker.group_count
+        )
         return statements, _static_smem_bytes(marker, count * slots)
     elements = [
         marker.finalize_expr(_single_reduce_expr(marker, f"{acc_list}[{t}]"))
@@ -962,8 +975,21 @@ def lower_register_tile_lane_loop(
         )
         finalize[marker_level[leaf.index]].extend(statements)
         smem_bytes += allocated
-    if smem_bytes and smem_bytes > thread_budget.shared_memory_budget_bytes():
-        _reject(f"{smem_bytes} bytes of static shared memory exceed the budget")
+    if smem_bytes:
+        budget = thread_budget.shared_memory_budget_bytes()
+        # Respect the static allocation limit at admission so the
+        # emitter can still retry with a rolled lane loop.
+        env = CompileEnvironment.current()
+        budget = min(
+            budget,
+            target_facts.max_smem_per_block(
+                env.device, env.config_spec.target_device_capability
+            ),
+        )
+        if smem_bytes > budget:
+            _reject(f"{smem_bytes} bytes of static shared memory exceed the budget")
+        if DeviceFunction.has_current():
+            DeviceFunction.current().cute_state.lanes.register_tile_smem = True
 
     def emit_unit(unit: _Unit) -> list[ast.AST]:
         body = _emit_nest(nest, loop.body, select_unit(unit))

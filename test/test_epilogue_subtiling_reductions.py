@@ -139,6 +139,94 @@ def _doubled_through_a_flat_view(x: torch.Tensor, out: torch.Tensor) -> torch.Te
     return out
 
 
+def _regrouped(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m, n in hl.tile([x.size(0), x.size(1)]):
+        out[m, n] = x[m, n].transpose(0, 1).reshape(m, n) * 2.0
+    return out
+
+
+def _same_shape(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m, n in hl.tile([x.size(0), x.size(1)]):
+        out[m, n] = x[m, n].reshape(m, n) * 2.0
+    return out
+
+
+def _gated(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m in hl.tile(x.size(0), block_size=16):
+        v = x[m, :]
+        out[m, :] = torch.sigmoid(v) * v
+    return out
+
+
+def _transposed(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m in hl.tile(x.size(1), block_size=4):
+        out[m, :] = x[:, m].transpose(0, 1) * 2.0
+    return out
+
+
+def _sums_of_planes(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for n in hl.tile(x.size(2), block_size=16):
+        out[:, n] = x[:, :, n].sum(0)
+    return out
+
+
+def _sum_and_first(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m in hl.tile(x.size(0), block_size=4):
+        out[m, :] = x[m, :, :].sum(-1) + x[m, :, 0]
+    return out
+
+
+def _whole_transpose(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m, n in hl.tile([x.size(0), x.size(1)]):
+        out[m, n] = x[m, n].T * 2.0
+    return out
+
+
+def _full_columns(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], y[tile_k, :], acc=acc)
+        out[tile_m, :] = acc.to(out.dtype)
+    return out
+
+
+def _gather(x: torch.Tensor, bias: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m in hl.tile(x.size(1), block_size=16):
+        v = x[:, m]
+        out[m, :] = torch.gather(v + bias[None, m], 0, v).T
+    return out
+
+
+def _masked(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m in hl.tile(x.size(1), block_size=16):
+        hl.store(out, [m, slice(None)], x[:, m].T * 2.0, extra_mask=x[:, m].T > 0)
+    return out
+
+
+def _broadcast(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m in hl.tile(x.size(0), block_size=4):
+        hl.store(out, [m, slice(None), slice(None)], x[m, :, :].sum(0))
+    return out
+
+
+def _padded_atomic(out: torch.Tensor) -> torch.Tensor:
+    for m in hl.tile(out.size(0), block_size=16):
+        v = hl.full([16, 48], 1.0)
+        hl.atomic_add(out, [m, slice(None)], v * 2.0)
+    return out
+
+
+def _rolled(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for m in hl.tile(x.size(0)):
+        v = x[m, :]
+        out[m, :] = v - v.amax(-1, keepdim=True)
+    return out
+
+
 def _row_means_over_a_slice(x3: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     """A mean at the head of a chain whose store has a full slice."""
     for tile_m in hl.tile(x3.size(0), block_size=4):
@@ -304,6 +392,7 @@ def _rendered_with_descriptors(
     args: tuple[torch.Tensor, ...],
     path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    **overrides: object,
 ) -> tuple[bool, str, Callable[[], torch.Tensor]]:
     """Whether the kernel is offered the split, its code under a config
     that stores through tensor descriptors and names the split, and a
@@ -322,6 +411,7 @@ def _rendered_with_descriptors(
                 **bound.config_spec.default_config().config,
                 "indexing": "tensor_descriptor",
                 "epilogue_subtile": 2,
+                **overrides,
             }
         )
         config = helion.Config.from_json(saved)
@@ -336,6 +426,131 @@ def _rendered_with_descriptors(
         return result
 
     return bound.config_spec.epilogue_subtile_candidate_enabled, code, interpret
+
+
+def test_views_of_equal_sized_tiles(
+    cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The view requests (m, n) in both cases. After the transpose the
+    # column split is on the first axis, even when the extents match.
+    x = torch.arange(64 * 64, dtype=torch.float32).reshape(64, 64)
+    args = (x, torch.zeros_like(x))
+    saved = json.dumps({"block_sizes": [64, 64], "epilogue_subtile": 2})
+    out = _run_whole(_regrouped, args, tmp_path / "whole.py", monkeypatch, saved)
+    torch.testing.assert_close(out, x.T * 2.0)
+    out = _run_whole(_whole_transpose, args, tmp_path / "trans.py", monkeypatch, saved)
+    torch.testing.assert_close(out, x.T * 2.0)
+
+    bound = helion.kernel(_same_shape, backend="triton", static_shapes=True).bind(args)
+    code = bound.to_triton_code(helion.Config.from_json(saved))
+    assert code.count("tl.store(") == 2
+    result = interpret_triton_selection(code, args, tmp_path / "split.py", monkeypatch)
+    torch.testing.assert_close(result, x * 2.0)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "x", "expected", "stores"),
+    [
+        (_gated, _X3[0], _X3[0].sigmoid() * _X3[0], 2),
+        (_transposed, _X3[0], _X3[0].T * 2.0, 2),
+        (_sums_of_planes, _X3, _X3.sum(0), 2),
+        (_sum_and_first, _X3, _X3.sum(-1) + _X3[:, :, 0], 1),
+    ],
+    ids=["repeated_input", "permuted_slice", "moved_slice", "second_operand"],
+)
+def test_follow_the_slice_through_the_chain(
+    kernel: Callable[..., torch.Tensor],
+    x: torch.Tensor,
+    expected: torch.Tensor,
+    stores: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offered, code, interpret = _rendered_with_descriptors(
+        kernel, (x, torch.zeros_like(expected)), tmp_path / "k.py", monkeypatch
+    )
+    assert offered == (stores == 2)
+    assert code.count("out_desc.store(") == stores
+    torch.testing.assert_close(interpret(), expected)
+
+
+def test_full_slice_of_a_literal_width_accumulator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.empty((256, 1024), dtype=torch.float16)
+    y = torch.empty((1024, 64), dtype=x.dtype)
+    offered, code, _ = _rendered_with_descriptors(
+        _full_columns, (x, y), tmp_path / "mm.py", monkeypatch, block_sizes=[64, 32]
+    )
+    assert offered
+    assert code.count("out_desc.store(") == 2
+
+
+def test_gather_can_read_the_other_piece(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.zeros(64, 16, dtype=torch.int64)
+    x[32:] = 1
+    out = torch.full((16, 64), -1, dtype=x.dtype)
+    offered, code, interpret = _rendered_with_descriptors(
+        _gather, (x, x[0], out), tmp_path / "gather.py", monkeypatch
+    )
+    assert not offered
+    assert "tl.split(" not in code
+    torch.testing.assert_close(interpret(), torch.zeros_like(out))
+
+
+def test_padded_factory_width_cannot_split_a_descriptor_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = torch.zeros(16, 48)
+    offered, code, interpret = _rendered_with_descriptors(
+        _padded_atomic,
+        (out,),
+        tmp_path / "atomic.py",
+        monkeypatch,
+        atomic_indexing="tensor_descriptor",
+    )
+    assert not offered
+    assert "tl.split(" not in code
+    torch.testing.assert_close(interpret(), torch.full_like(out, 2.0))
+
+
+@pytest.mark.parametrize("case", ["padded", "mask", "broadcast", "rolled"])
+def test_whole_store_for_an_incompatible_split(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = {}
+    if case == "mask":
+        kernel = _masked
+        x = _X3[0]
+        expected = torch.relu(x.T) * 2.0
+    elif case == "padded":
+        kernel = _gated
+        x = _X3[0].T[:, :48].contiguous()
+        expected = x.sigmoid() * x
+    elif case == "broadcast":
+        kernel = _broadcast
+        x = _X3
+        expected = (
+            x.view(2, 4, 64, 16).sum(1, keepdim=True).expand(2, 4, 64, 16).reshape_as(x)
+        )
+    else:
+        kernel = _rolled
+        x = _X3.reshape(32, 256)
+        expected = x - x.amax(-1, keepdim=True)
+        config = {"block_sizes": [4], "reduction_loops": [32]}
+    offered, code, interpret = _rendered_with_descriptors(
+        kernel,
+        (x, torch.zeros(expected.shape)),
+        tmp_path / "k.py",
+        monkeypatch,
+        **config,
+    )
+    if case != "rolled":
+        assert not offered
+    assert "tl.split(" not in code
+    torch.testing.assert_close(interpret(), expected)
 
 
 def test_a_slice_behind_a_chain_without_a_value_ahead_of_it_is_not_split(
@@ -395,8 +610,7 @@ def test_a_slice_under_a_whole_operand_ahead_of_a_reduction_is_not_split(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The sum of the two operands is taken of a half of ``x3`` and all of
-    # ``y3`` whatever the chain does with it afterwards: the ops are judged
-    # up to the first that is not elementwise.
+    # ``y3`` whatever the chain does with it afterwards.
     y3 = torch.randn(8, 64, 16, generator=torch.Generator().manual_seed(6))
     offered, code, interpret = _rendered_with_descriptors(
         _row_sums_of_two_over_a_slice,

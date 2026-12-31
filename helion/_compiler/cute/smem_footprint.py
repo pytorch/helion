@@ -110,8 +110,8 @@ from ._ast_pass_utils import is_trace_time_test
 from ._ast_pass_utils import scalar_warp_combiner
 from .reduce_call import ReduceScope
 from .reduce_call import shared_columns_elements
-from .reduce_routing import use_interleaved_shared_reduce
-from .reduce_routing import use_serial_block_reduce
+from .reduce_call import shared_two_stage_elements
+from .register_tile_admission import RegisterTileUnsupported
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -680,21 +680,6 @@ def _sequence_lengths(statements: Iterable[ast.AST]) -> dict[str, int]:
         for name, length in lengths.items()
         if bindings.get(name) == 1 and name not in unknown
     }
-
-
-def _shared_two_stage_elements(pre: int, group_span: int, group_count: int) -> int:
-    """The elements of the buffer ``_cute_grouped_reduce_shared_two_stage``
-    allocates, by the form it routes the group shape to (the predicates it
-    shares with ``reduce_routing``): the serial form one slot per warp, the
-    interleaved block form (from 32 siblings) every thread's value plus the
-    results, the interleaved warp form and the two-stage form the per-warp
-    partials of every sibling plus the results."""
-    warps = group_span // 32
-    if use_serial_block_reduce(pre, group_span, group_count):
-        return warps
-    if use_interleaved_shared_reduce(pre, group_span) and pre >= 32:
-        return group_count * (group_span + pre)
-    return group_count * pre * (warps + 1)
 
 
 def _value_children(node: ast.AST, binds: set[str]) -> Iterator[ast.AST]:
@@ -1460,11 +1445,11 @@ class _Walk:
         if scope is ReduceScope.CLUSTER_ONLINE_PAIR:
             # The per-thread sum is block-reduced in an fp32 two-stage first.
             return _buffer(
-                "cutlass.Float32", _shared_two_stage_elements(1, group_span, 1)
+                "cutlass.Float32", shared_two_stage_elements(1, group_span, 1)
             )
         if scope in (ReduceScope.SHARED_TWO_STAGE, ReduceScope.BLOCK):
             element_type = identity_type(2)
-            elements = _shared_two_stage_elements(pre, group_span, group_count)
+            elements = shared_two_stage_elements(pre, group_span, group_count)
         elif scope is ReduceScope.SHARED_TREE:
             element_type = identity_type(2)
             num_threads = keyword("num_threads")
@@ -1640,6 +1625,8 @@ def check_smem_budget(
     definition: ast.FunctionDef,
     constexpr_values: Mapping[str, int],
     pid: ProgramIDs | None = None,
+    *,
+    register_tile_smem: bool = False,
 ) -> None:
     """Reject the kernel ``definition`` when the shared memory it certainly
     allocates (``kernel_smem_footprint(...).low``, with the stage of a
@@ -1673,10 +1660,14 @@ def check_smem_budget(
         else:
             capacity = optin
     if allocated > capacity:
-        raise exc.BackendUnsupported(
-            "cute",
+        reason = (
             f"a kernel allocating {allocated} bytes of shared memory, over the "
             f"{capacity}-byte per-block maximum (every traced allocation, each "
             "unrolled copy of a shared-memory reduce included, takes its own "
-            "buffer)",
+            "buffer)"
         )
+        if register_tile_smem:
+            # Each loop can fit in isolation even when their combined
+            # buffers exceed the block's limit.
+            raise RegisterTileUnsupported(reason)
+        raise exc.BackendUnsupported("cute", reason)

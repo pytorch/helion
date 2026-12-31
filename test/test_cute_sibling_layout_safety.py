@@ -490,11 +490,16 @@ def test_broadcast_count_uses_physical_row_stride(columns: int) -> None:
     assert actual == [expected] * (128 * 8)
 
 
-@pytest.mark.parametrize("shared_budget", (0, 20000))
+@pytest.mark.parametrize("shared_budget", (0, (1024 + 128) * 8 - 1))
 def test_unavailable_strided_reduce_storage_does_not_fall_back_to_wrong_warp(
     shared_budget: int,
 ) -> None:
-    # The count needs Int64 storage: 20,000 bytes would only fit the old Int32
-    # estimate. Never fall through to a consecutive-lane warp reduction.
+    # The count needs Int64 storage. Never fall through to a consecutive-lane
+    # warp reduction when the interleaved buffer falls short by one byte.
     with pytest.raises(helion.exc.BackendUnsupported, match="shared-memory budget"):
         _code(128, 16, "broadcast_count", shared_budget=shared_budget)
+
+
+def test_strided_reduce_budget_charges_the_interleaved_buffer() -> None:
+    code = _code(128, 16, "broadcast_count", shared_budget=20000)
+    assert _broadcast_counts(code, 16) == [[2] * 8] * (128 * 8)

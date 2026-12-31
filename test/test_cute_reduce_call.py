@@ -16,6 +16,7 @@ import pytest
 
 from helion._compiler.cute import reduce_call
 from helion._compiler.cute.backend import CuteBackend
+from helion._compiler.cute.lane_loops.markers import _LaneReduceMarker
 from helion._compiler.cute.reduce_call import CLUSTER_REDUCES
 from helion._compiler.cute.reduce_call import COLLECTIVE_REDUCES
 from helion._compiler.cute.reduce_call import CTA_REDUCES
@@ -27,8 +28,9 @@ from helion._compiler.cute.reduce_call import ONLINE_PAIR_REDUCES
 from helion._compiler.cute.reduce_call import ReduceCall
 from helion._compiler.cute.reduce_call import ReduceScope
 from helion._compiler.cute.reduce_call import runtime_lane_expr
+from helion._compiler.cute.register_tile_reductions import _finalize_marker
 
-# AST and table pins (no render, no device): they run on every backend row.
+pytestmark = pytest.mark.cpu_only
 
 WARP = "_cute_grouped_reduce_warp"
 TWO_STAGE = "_cute_grouped_reduce_shared_two_stage"
@@ -245,3 +247,36 @@ def test_runtime_lane_expr_is_the_flattened_thread_id() -> None:
         " * (cutlass.Int32(cute.arch.block_dim()[0]))"
         " * (cutlass.Int32(cute.arch.block_dim()[1]))"
     )
+
+
+@pytest.mark.parametrize(
+    ("pre", "span", "groups", "slots"),
+    [(1, 256, 1, 8), (1, 256, 2, 18), (4, 128, 2, 40), (512, 1024, 1, 1536)],
+)
+def test_each_register_tile_combine_uses_its_routed_buffer(
+    pre: int, span: int, groups: int, slots: int
+) -> None:
+    marker = _LaneReduceMarker(
+        result_var="result",
+        input_name="value",
+        reduction_type="max",
+        identity_expr="cutlass.Int64(0)",
+        threads_in_group=span // pre,
+        wrap_template="HELION_FINALIZED",
+        group_pre=pre,
+        group_span=span,
+        group_lane_expr="tid",
+        group_count=groups,
+    )
+    _, size = _finalize_marker(marker, "acc", "out", 3)
+    assert size == 3 * slots * 8
+    for name, width in (
+        ("Int8", 1),
+        ("Uint8", 1),
+        ("Int16", 2),
+        ("Boolean", 1),
+        ("Float8E4M3FN", 1),
+    ):
+        marker.identity_expr = f"cutlass.{name}(0)"
+        _, size = _finalize_marker(marker, "acc", "out", 3)
+        assert size == 3 * slots * width

@@ -1026,6 +1026,10 @@ class WarpReduction(NamedTuple):
 class CuteLaneState:
     """Lane loops, thread axes and the launch shape (``cute_state.lanes``)."""
 
+    # If the entire body exceeds its shared-memory budget, retry with
+    # rolled lanes only when a register tile contributed to the charge.
+    register_tile_smem: bool = False
+
     # Original schedule induction variables. Rewrite their Int64 ranges only
     # after the footprint and vector-tail passes have seen the logical loop.
     wide_pid_loops: set[str] = dataclasses.field(default_factory=set)

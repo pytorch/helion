@@ -180,8 +180,8 @@ def test_a_descriptor_store_with_a_slice_behind_a_scalar_stays_whole(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A store through tensor descriptors is split along a full slice.  The
-    # walk that finds the slice counts a scalar entry as a dim of the stored
-    # value, so it read a slice behind one against the next dim of the value:
+    # walk that found the slice used to count a scalar entry as a dim of
+    # the stored value, so it read the slice against the next value dim:
     # the split halved the value along one dim and stored the halves along
     # another, and 15,360 of the 16,384 elements of the first two stores were
     # wrong.  Such a store is not split.

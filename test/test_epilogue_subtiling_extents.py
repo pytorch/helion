@@ -276,12 +276,12 @@ def test_only_tiles_a_config_can_split_offer_the_split(
 
 
 @skipIfRefEager("ref eager mode builds no device IR to offer epilogue_subtile")
-def test_a_dynamic_full_slice_offers_the_split_by_its_hint(cpu_codegen: None) -> None:
+def test_a_dynamic_full_slice_needing_padding_stays_whole(cpu_codegen: None) -> None:
     # A guard that the factor divides the input's size would hold for this
     # bind only, and the kernel serves other sizes.
     x = torch.empty(64, 256)
     bound = scale_unit_rows_dynamic._bind_isolated((x, torch.empty_like(x)))
-    assert bound.config_spec.epilogue_subtile_candidate_enabled
+    assert not bound.config_spec.epilogue_subtile_candidate_enabled
     assert not any("Mod" in str(guard.expr) for guard in bound.env.shape_env.guards)
 
 

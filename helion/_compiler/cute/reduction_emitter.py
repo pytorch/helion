@@ -127,6 +127,7 @@ from .reduce_call import ReduceCall
 from .reduce_call import ReduceScope
 from .reduce_call import fits_a_warp_butterfly
 from .reduce_call import runtime_lane_expr
+from .reduce_call import shared_two_stage_elements
 from .reduction_coordinates import loads_indexed_packets
 from .reduction_coordinates import reduced_block_ids
 from .reduction_coordinates import rows_loaded_by_index
@@ -376,6 +377,10 @@ def _cute_blocks_share_a_value(
 CLUSTER_EXCHANGE_DTYPES = (torch.float32, torch.int32, torch.int64)
 
 
+def _cluster_receive_slots(group_span: int, cluster_n: int) -> int:
+    return (group_span // 32) * cluster_n
+
+
 def _cute_cluster_reduce_smem_vars(
     fn: DeviceFunction, group_span: int, cluster_n: int, dtype: torch.dtype
 ) -> tuple[str, str]:
@@ -387,7 +392,7 @@ def _cute_cluster_reduce_smem_vars(
     per-site cluster barrier costs ~10% of kernel time at cluster_n=16).
     """
     assert dtype in CLUSTER_EXCHANGE_DTYPES, dtype
-    slots = (group_span // 32) * cluster_n
+    slots = _cluster_receive_slots(group_span, cluster_n)
     buf_var = fn.new_var("_cluster_red_buf", dce=False)
     mbar_var = fn.new_var("_cluster_red_mbar", dce=False)
     fn.preamble.append(
@@ -5269,21 +5274,8 @@ class CuteBlockReductionEmitter(
                 return call
             smem_budget_bytes = thread_budget.shared_memory_budget_bytes()
             if group_span % 32 == 0:
-                warps_per_group = group_span // 32
-                partials_size = group_count * pre * warps_per_group
-                results_size = group_count * pre
-                if (
-                    _cute_reduction_smem_bytes(
-                        partials_size + results_size, value_dtype
-                    )
-                    > smem_budget_bytes
-                ):
-                    raise exc.BackendUnsupported(
-                        "cute", "strided reduction exceeds the shared-memory budget"
-                    )
-                if self._lane_reduce_cluster_n(state) > 1 and (
-                    pre != 1 or group_count != 1
-                ):
+                cluster_n = self._lane_reduce_cluster_n(state)
+                if cluster_n > 1 and (pre != 1 or group_count != 1):
                     # The cluster split covers the whole CTA; an
                     # interleaved / multi-group reduce cannot combine
                     # across the cluster and would silently drop the
@@ -5292,6 +5284,22 @@ class CuteBlockReductionEmitter(
                         "cute",
                         "cute_cluster_n > 1 requires a whole-CTA reduce "
                         "group (pre == 1 and group_count == 1)",
+                    )
+                if cluster_n > 1:
+                    # _cute_cluster_reduce_smem_vars allocates one slot
+                    # per warp per CTA and an Int64 barrier.
+                    required = (
+                        _cute_reduction_smem_bytes(
+                            _cluster_receive_slots(group_span, cluster_n), value_dtype
+                        )
+                        + 8
+                    )
+                else:
+                    slots = shared_two_stage_elements(pre, group_span, group_count)
+                    required = _cute_reduction_smem_bytes(slots, value_dtype)
+                if required > smem_budget_bytes:
+                    raise exc.BackendUnsupported(
+                        "cute", "strided reduction exceeds the shared-memory budget"
                     )
                 return self._strided_thread_reduction_expr_shared_two_stage(
                     state=state,
