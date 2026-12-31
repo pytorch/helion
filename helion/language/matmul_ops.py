@@ -64,7 +64,15 @@ def dot(
              If None, a new tensor is created with appropriate dtype based on inputs.
         out_dtype: Optional dtype that controls the output type of the multiplication prior
             to any accumulation. This maps directly to the Triton ``tl.dot`` ``out_dtype``
-            argument and overrides the default dtype below when provided.
+            argument and overrides the default dtype below when provided. Beside a
+            float16 acc, leave it out: Triton, Gluon and TileIR then add up in float32 in
+            the simplest kernels, such as
+            ``for k in hl.tile(K): acc = hl.dot(a[i, k], b[k, j], acc=acc)`` with two
+            float16 tensors ``a`` and ``b``. In others the sum can be rounded on the way,
+            and overflow before a result that float16 holds: for example where the
+            program gives K's tile a size, registers a tunable or a block size, or
+            multiplies two tiles of one tensor
+            (KNOWN_GAPS.md, 16-bit-sum-of-matmuls-rounded-on-the-way).
 
     Returns:
         Result of matrix multiplication. If acc is provided, returns acc + (mat1 @ mat2).
@@ -387,6 +395,12 @@ def _(
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
+    if acc is not None and acc.dtype == torch.float16 and out_dtype is None:
+        # In fp32, and rounded once. (cuBLAS can reject an fp32 product of fp16 factors:
+        # RefModeTorchFunctionMode._handle_mm_with_bias.)
+        with torch.autocast(mat1.device.type, enabled=False):
+            product = torch.matmul(mat1.float(), mat2.float())
+            return (acc.float() + product).to(acc.dtype)
     resolved_out_dtype = out_dtype or _compute_out_dtype(
         mat1.dtype, mat2.dtype, None if acc is None else acc.dtype
     )

@@ -856,7 +856,12 @@ def prefetch(
     ``index`` and ``extra_mask`` follow :func:`load` (tiles, integers,
     slices, ``hl.arange`` / integer-tensor gathers).  Nothing is returned and
     nothing is ordered: a prefetch neither waits for earlier stores nor makes
-    later loads see anything, so dropping it never changes a result.  Unlike
+    later loads see anything, so dropping it never changes a result.  (One
+    exception, on Triton, Gluon and TileIR: an fp16 sum of matmuls is added
+    up in fp32 only in kernels of one simple form.  A prefetch can take a
+    kernel out of that form, for example with a loop, a branch or a tunable
+    of its own, or by reading the sum or a factor: KNOWN_GAPS.md,
+    16-bit-sum-of-matmuls-rounded-on-the-way.)  Unlike
     :func:`load` it takes no ``indexing``, eviction-policy or cache-modifier
     config slot, so adding one leaves every load's tunables where they were.
     A bool in ``index``, which :func:`load` refuses, is read as the integer 0

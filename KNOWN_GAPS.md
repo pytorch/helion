@@ -3702,6 +3702,140 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_triton_narrow_floats.py::test_isinf_of_a_16_bit_quotient_equals_eager`
   holds the cast of the float tests, which the entry excludes.
 
+## 16-bit-sum-of-matmuls-rounded-on-the-way
+
+- Area: fp16 sums of matmuls. On Triton, Gluon and TileIR, each kernel that
+  `widen_accumulators` leaves as it is. On CuTe, a sum that a loop makes
+  in another way than by one matmul that adds to it, or over the part of K
+  that a tile of the grid spans.
+- What is wrong: eager adds a product up in fp32 and rounds the result
+  once. An fp16 sum that reaches 65520 becomes infinite and stays so, where
+  the terms to come would bring it back into range. Inside the range each
+  rounding can lose half a unit in the last place of the sum:
+
+  ```python
+  for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+      acc = hl.zeros([tile_m, tile_n], dtype=torch.float16)
+      for tile_k in hl.tile(a.size(1)):
+          acc = hl.dot(a[tile_m, tile_k], b[tile_k, tile_n], acc=acc) * 1
+      out[tile_m, tile_n] = acc
+  ```
+
+  Without the `* 1` this kernel is right. Triton adds up in fp16, or
+  rounds the product before the sum gets it, where a kernel has one of
+  these:
+  - A matmul that is not in a loop (`a[tile_m, :]`), or two matmuls.
+  - Another loop, or a branch.
+  - A loop over K that does more than add the matmul: `* 1`,
+    `acc + a[tile_m, tile_k] @ b[tile_k, tile_n]`, or a second reader of
+    the sum, of a load for a factor or of its tensor (`a @ a`). Attention
+    with an fp16 `acc` is of this kind, as its loop also sums the weights.
+  - A factor or a start that the program may have stored before it loads it,
+    by a store or an atomic of that tensor or of one that overlaps it,
+    through a device pointer, or by another Helion op with an effect, such as
+    `hl.inline_triton`, `hl.triton_kernel`, inline assembly or a remote
+    copy. (Of two arguments that overlap the pass knows what the binding
+    knows: `triton-gluon-overlap-across-storage-wrappers`.)
+  - A tile of K that the program gives a size (`block_size=64`), or a loop
+    over K with a bound that the program loads, or takes from a tile of the
+    grid whose size the config picks.
+  - A tunable or a block size that the program registers, for whatever use.
+  - A factor that is more than a loaded tile or its transpose, or a start
+    that is neither a constant nor such a tile.
+  - A tile that is loaded at an index in which the config has a part, such as
+    the `begin` of a tile whose size it picks.
+  - Factors of another dtype, or an `out_dtype`.
+
+  Measured on a B200 with fp16 tensors: `a` 64 x 128 of 256.0, `b` 128 x
+  64 zeros but for a first row of 256.0 and a last one of -256.0, K tiles
+  of 32 and 64 and the default config, so that every result is 0.0. Triton
+  gives infinities or NaN for every element that it stores, in each form of
+  the list (`block_size=64` with the -256.0 in row 63, and `a @ a` with an
+  `a` of 128 x 128 whose lower half is -256.0). CuTe does for `* 1`,
+  `acc + a @ b`, two matmuls, a second reader of the sum and a loop over the
+  part of K that a tile of the grid spans, and is right for the others that
+  it takes.
+- Since: on `main` when the entry was added, and there on Triton for every
+  fp16 accumulator.
+- Why deferred: each fix changes the speed or the results of kernels that
+  are right today.
+  - Triton has to wait for a sum that is converted in each pass: on a B200,
+    the best config of a GEMM of 2048 x 512 x 2048 ran at 0.68x to 0.72x of
+    its speed then, for a sum that the loop reads, for `* 1`, and for fixed
+    and registered tile sizes. With a matmul in the grid itself, 66 of 298
+    random configs were more than 3% slower with an fp32 sum, and the best
+    one of a kernel ran at 0.91x to 1.07x.
+  - Beside a second reader of a load, Triton 3.9 can give one of the
+    readers the values of another pass
+    (`triton-reads-another-pass-beside-an-fp32-sum`). Matmuls that share a
+    load are such readers.
+  - With a factor masked by `tile_k.index % 3 != 0`, ptxas gives wrong
+    sums at some configs. They were not the same ones for fp16 and fp32.
+  - Where the config decides how much of a sum a loop adds, an fp32 sum
+    would be rounded once for each part, and eager adds up all parts first.
+    From 65504, a part that adds 20 gives infinity then, and in fp16 two
+    tiles that add 10 each leave 65504, as eager does. An index computed
+    from `tile.begin` can decide it, a tunable or a registered block size
+    can in a branch of the wrapper, a stored factor can
+    (`a[tile_m, :] = b[tile_m, :] * tile_m.block_size`), and a start can
+    (`c[tile_m, tile_n] * tile_m.block_size`): to take a computed start or a
+    stored tile, the pass would have to follow it back through each op.
+  - A product of factors of another dtype would have to be added up in
+    place: the best config ran at 0.80x with bf16 factors in a loop (1024 x
+    1024 x 1024), and at 0.89x with fp32 factors outside of loops (4096 x
+    128 x 256).
+  - On CuTe the fold of the matmul keeps a running fp32 sum of its own
+    (`dot_acc`) beside the carried value, and carrying it through more than
+    one matmul changes the code of the tensor-core kernels as well.
+- Pinned by: `test_the_sums_that_keep_their_code`,
+  `test_a_factor_that_the_program_may_store_is_left` and
+  `test_other_dtypes_keep_their_code` in `test/test_wide_accumulators.py`,
+  for the code of each form on Triton.
+
+## triton-reads-another-pass-beside-an-fp32-sum
+
+- Area: Triton 3.9.0 on sm_90 and newer, a `tl.dot` that adds up in place
+  (its accumulator has the dtype of its result) in a pipelined loop which also
+  reads that sum, or a load for that `tl.dot`, for something else. The loop of
+  a persistent kernel over its programs is one too (`range_num_stages`). Not
+  the default config of the kernel below.
+- What is wrong: a `tl.dot` with an fp32 accumulator adds up in place and
+  runs on while the next passes start. Triton keeps a load for as many passes
+  as its first reader needs, so a later one, such as a second `tl.dot` that
+  the pass waits for, reads the elements of another pass. There is no error:
+
+  ```python
+  for n, d in hl.tile([a.size(0), b.size(1)]):
+      p = hl.zeros([n, d], dtype=torch.float32)
+      q = hl.zeros([n, d], dtype=torch.float32)
+      for k in hl.tile(a.size(1)):
+          p = hl.dot(a[n, k], b[k, d], acc=p)
+          q = q + ((a[n, k] + a2[n, k]) @ b[k, d]) * 2
+      out0[n, d] = p
+      out1[n, d] = q
+  ```
+
+  Measured on a GB300 with fp16 factors of small integers, 128 x 256 by 256 x
+  64: `out1` is wrong in 7,056 to 7,265 of 8,192 elements at each of 12
+  configs with `range_warp_specializes=[False, True]` (K tiles of 32 to 128, 2
+  and 3 stages, 4 and 8 warps), and right at the default one. Warp
+  specialization is not needed: of 800 random kernels with one to three such
+  sums at 5 configs each, 133 configs were wrong, 54 of them without it. On an
+  H100 `p` came out wrong at 3 stages and 8 warps where the loop also took
+  `b[k, d].amax(0)`, with fp32, and `torch.maximum(m, p)`, with fp16. So did
+  an fp16 `p = hl.dot(a[n, k] * b[k, d].amax(1)[None, :], b[k, d], acc=p)`
+  at 3 of 13 configs, where one `tl.dot` reads the load in two ways. A
+  prefetch whose index or mask reads the load counts as well: beside one, an
+  fp32 sum was wrong at 9 of 1,206 random configs on an H100.
+- Since: on `main` when the entry was added.
+- Why deferred: the error is in Triton's loop pipeliner
+  (triton-lang/triton#12757, and #12738 for a load that sm_90's wgmma shares).
+  A guard here has to find every second reader of a load behind Triton's own
+  merging of equal loads, and what it does then (no warp specialization, one
+  stage, or a load of its own) changes the code and the speed of attention
+  kernels, which are right today at the configs that the search finds.
+- Pinned by: none.
+
 ## sort-orders-padded-range-lanes
 
 - Area: Triton backend, `torch.sort`, `torch.argsort` and `torch.topk`

@@ -452,16 +452,24 @@ def graph_memory_access_storage_ids(
     return reads - {_THROUGH_POINTERS}, writes - {_THROUGH_POINTERS}
 
 
-def written_storage_ids(ir: DeviceIR) -> set[int]:
-    """The storages (by ``_storage_id``) that the device code may write in any
-    config, as far as its accesses tell. A tensor that the host code picks at run
-    time stands for each one that it may pick
-    (``CompileEnvironment.tensor_storage_alternatives``). What a device pointer
-    leads to is not known: a store to a stack tensor names the pointers and the
-    tensor that they are like, and writes neither."""
+def launch_storage_ids(tensor: torch.Tensor) -> set[int]:
+    """The storages (by ``_storage_id``) that ``tensor`` can have at a launch: one that
+    the host code picks at run time stands for each one that it may pick
+    (``CompileEnvironment.tensor_storage_alternatives``)."""
     from .compile_environment import CompileEnvironment
 
     env = CompileEnvironment.current()
+    return {
+        env.input_storage_aliases.get(id(storage), id(storage))
+        for storage in env.tensor_storage_alternatives(tensor)
+    }
+
+
+def written_storage_ids(ir: DeviceIR) -> set[int]:
+    """The storages (by ``_storage_id``) that the device code may write in any
+    config, as far as its accesses tell (``launch_storage_ids``). What a device
+    pointer leads to is not known: a store to a stack tensor names the pointers and
+    the tensor that they are like, and writes neither."""
     tensors: dict[int, torch.Tensor] = {}
     stored = {
         access.storage
@@ -474,9 +482,9 @@ def written_storage_ids(ir: DeviceIR) -> set[int]:
         )
     }
     return {
-        env.input_storage_aliases.get(id(storage), id(storage))
+        storage
         for written in stored - {_THROUGH_POINTERS}
-        for storage in env.tensor_storage_alternatives(tensors[written])
+        for storage in launch_storage_ids(tensors[written])
     }
 
 
