@@ -37,6 +37,8 @@ from typing import cast
 
 import cutlass
 from cutlass._mlir.dialects import arith
+from cutlass._mlir.dialects import cute as _cute_ir
+from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cutlass_dsl import if_generate
@@ -529,3 +531,61 @@ def init_pipeline_barriers_pair(
         loc=loc,
         ip=ip,
     )
+
+
+def _descriptor_type() -> object:
+    return cast("Any", _cute_ir).PtrType.get(
+        cast("Any", _cute_nvgpu_ir).TmaDescriptorTiledType.get(),
+        cute.AddressSpace.generic,
+        64,
+    )
+
+
+@dsl_user_op
+def descriptor_address(
+    atom: cute.CopyAtom, like: cute.CopyAtom, *, loc: object = None, ip: object = None
+) -> cutlass.Int64:
+    """The address of the descriptor of a TMA atom, for copies that name ``like``: the
+    two differ in the descriptor alone (``shared_tile_body``)."""
+    value, other = (cast("Any", item)._trait.value for item in (atom, like))
+    if str(value.type) != str(other.type):
+        raise TypeError(f"TMA atoms of unlike types: {value.type} and {other.type}")
+    dialect = cast("Any", _cute_nvgpu_ir)
+    copy = dialect.atom_make_exec_tma(value, loc=loc, ip=ip)
+    pointer = dialect.get_tma_desc_addr(_descriptor_type(), copy, loc=loc, ip=ip)
+    return pointer.toint(loc=loc, ip=ip)
+
+
+def _axes(shape: object, stride: object) -> list[tuple[object, object]]:
+    if isinstance(shape, tuple):
+        axes = zip(shape, cast("tuple[object, ...]", stride), strict=True)
+        return [leaf for axis in axes for leaf in _axes(*axis)]
+    return [(shape, stride)]
+
+
+def same_coordinates(tensor: cute.Tensor, *others: cute.Tensor) -> None:
+    """Refuse to compile if a tile has other coordinates in one of ``others`` than in
+    ``tensor``. They may differ in the number of tiles, and an axis of one tile needs no
+    stride."""
+    axes, *rest = (
+        _axes(item.layout.shape, item.layout.stride)
+        for item in cast("tuple[Any, ...]", (tensor, *others))
+    )
+    for other, there in zip(others, rest, strict=True):
+        if len(axes) != len(there) or any(
+            not (type(size) is int and size == 1) and str(step) != str(wanted)
+            for (size, step), (_, wanted) in zip(there, axes, strict=True)
+        ):
+            raise TypeError(f"TMA coordinates: {other.layout} beside {tensor.layout}")
+
+
+@dsl_user_op
+def descriptor_at(
+    address: cutlass.Int64, *, loc: object = None, ip: object = None
+) -> cute.Pointer:
+    """The descriptor at an address of ``descriptor_address``."""
+    value = cast("Any", address).ir_value(loc=loc, ip=ip)
+    dialect = cast("Any", _cute_ir)
+    aligned = dialect.ConstrainedIntType.get(64, value.type.width)
+    value = dialect.assume(aligned, value, loc=loc, ip=ip)
+    return dialect.inttoptr(_descriptor_type(), value, loc=loc, ip=ip)

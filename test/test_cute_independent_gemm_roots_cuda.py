@@ -664,6 +664,84 @@ def test_merged_linear_backward_matches_per_root_launches() -> None:
     _check_merged(bound, args, [dy32 @ w32, dy32.T @ x32])
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _three_products(
+    x0: torch.Tensor,
+    w0: torch.Tensor,
+    x1: torch.Tensor,
+    w1: torch.Tensor,
+    x2: torch.Tensor,
+    w2: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    y0 = torch.empty([x0.size(0), w0.size(0)], dtype=x0.dtype, device=x0.device)
+    y1 = torch.empty([x1.size(0), w1.size(0)], dtype=x1.dtype, device=x1.device)
+    y2 = torch.empty([x2.size(0), w2.size(0)], dtype=x2.dtype, device=x2.device)
+    for tile_m, tile_n in hl.tile([x0.size(0), w0.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x0.size(1)):
+            acc = torch.addmm(acc, x0[tile_m, tile_k], w0[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = torch.relu(acc).to(y0.dtype)
+    for tile_m, tile_n in hl.tile([x1.size(0), w1.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x1.size(1)):
+            acc = torch.addmm(acc, x1[tile_m, tile_k], w1[tile_n, tile_k].T)
+        y1[tile_m, tile_n] = torch.relu(acc).to(y1.dtype)
+    for tile_m, tile_n in hl.tile([x2.size(0), w2.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x2.size(1)):
+            acc = torch.addmm(acc, x2[tile_m, tile_k], w2[tile_n, tile_k].T)
+        y2[tile_m, tile_n] = torch.relu(acc).to(y2.dtype)
+    return y0, y1, y2
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@pytest.mark.parametrize("schedule", ["persistent_blocked", "persistent_clc"])
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        # Rows that end inside a tile, and a product of one tile.
+        ((308, 1024, 512), (64, 1024, 512), (640, 1024, 512)),
+        # Tiles along the columns in some products only, and K loops of 4 to 32 tiles.
+        ((1024, 64, 2048), (1024, 512, 256), (128, 200, 512)),
+    ],
+    ids=["rows", "columns_and_k"],
+)
+def test_products_with_unlike_ends_and_one_body_match_the_reference(
+    shapes: tuple[tuple[int, int, int], ...], schedule: str
+) -> None:
+    """Each tile picks the ends and the TMA descriptors of its product, and then runs one
+    code (test_products_with_unlike_ends_run_one_body)."""
+    # Other values for each schedule. The outputs of the kernel can lie where those of the
+    # last case did, and a tile that nothing stores must not find the right ones there.
+    generator = torch.Generator().manual_seed(len(schedule))
+    operands = [
+        (
+            torch.randint(-3, 4, (m, k), generator=generator),
+            torch.randint(-3, 4, (n, k), generator=generator),
+        )
+        for m, n, k in shapes
+    ]
+    operands = [tuple(t.to(DEVICE, torch.bfloat16) for t in pair) for pair in operands]
+    args = tuple(t for pair in operands for t in pair)
+    bound = _three_products._bind_isolated(args)
+    merged, _per_root = _merged_and_per_root(bound)
+    config = dict(merged.config)
+    config["tcgen05_region_pid_types"] = [schedule] * 3
+    bound.config_spec.normalize(config)
+    assert config["tcgen05_region_pid_types"] == [schedule] * 3
+    code = bound.to_code(helion.Config.from_dict(config))
+    assert "tma_desc_ptr=_helion_tc_pro.descriptor_at(tma_atom_a_at)" in code
+    outputs = bound.compile_config(helion.Config.from_dict(config), allow_print=False)(
+        *args
+    )
+    # Sums of a few products of whole numbers up to 3 are exact in fp32, and bf16 rounds
+    # them once.
+    for (x, w), actual in zip(operands, outputs, strict=True):
+        expected = torch.relu(x.double() @ w.double().T).to(torch.bfloat16)
+        assert torch.equal(actual, expected)
+
+
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((10, 0))
 def test_merged_attention_backward_matches_per_root_launches() -> None:

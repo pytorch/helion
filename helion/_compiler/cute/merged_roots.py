@@ -27,7 +27,9 @@ with one persistent kernel over the concatenated tile list:
 
   The pipeline states advance across roots, so the tiles of all roots stream
   through one AB ring and one accumulator ring, and the epilogue of one
-  root's tile overlaps the mainloop of the next root's.  The roots' tiles
+  root's tile overlaps the mainloop of the next root's.  Roots that run the
+  same code but for the ends of their tiles and their TMA descriptors have
+  one copy of it (``shared_tile_body``).  The roots' tiles
   come longest K first (a linear layer's wgrad, K = tokens, before its
   dgrad): the schedulers deal the tiles round-robin, and the last, partial
   wave then holds the cheapest ones.  On the CLC region schedule
@@ -94,11 +96,15 @@ from typing import cast
 from ... import exc
 from ..compile_environment import CompileEnvironment
 from .materialized_fission_codegen import drop_launch_count
+from .shared_tile_body import TileRoot
+from .shared_tile_body import shared_bodies
 from .tcgen05.merged_phase_sync import MERGED_SYNC_PLAN_KIND
 from .tcgen05.merged_phase_sync import resolved_sync_constants
 from .tcgen05.merged_phase_sync import validate_phase_deps
+from .tcgen05_prologue import PROLOGUE_RUNTIME_MODULE
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     from ..host_function import HostFunction
@@ -907,6 +913,7 @@ def _merge_role_block(
     role: int,
     order: Sequence[int],
     merged_tile: str,
+    stages: Sequence[_Stage],
 ) -> tuple[ast.If, list[int], int]:
     params_name = f"tcgen05_role_local_{role}_tile_sched_params"
     sched_name = f"tcgen05_role_local_{role}_tile_sched"
@@ -988,7 +995,15 @@ def _merge_role_block(
         )
     loop: list[ast.stmt] = [
         _unit_from(merged_tile, f"{work_name}.tile_idx[0]", cluster_m, virtual_pid),
-        *_unit_decode(merged_tile, order, counts, root_bodies),
+        *_unit_decode(
+            merged_tile,
+            order,
+            counts,
+            root_bodies,
+            _tile_roots(stages, renames, counts, planes, virtual_pid),
+            renames.fresh,
+            _runtime_name(stages),
+        ),
     ]
     loop.extend(ast.parse("\n".join(advance)).body)
     merged.append(
@@ -1004,6 +1019,66 @@ def _merge_role_block(
         )
     )
     return ast.If(test=blocks[0].test, body=merged, orelse=[]), counts, cluster_m
+
+
+def _tile_roots(
+    stages: Sequence[_Stage],
+    renames: _Renames,
+    counts: Sequence[int],
+    planes: Sequence[int],
+    virtual_pid: ast.expr,
+) -> list[TileRoot] | None:
+    """What the code of each root's tiles follows from beside its statements, or None if
+    a plan does not tell it, or a tile counts in Int64."""
+    if "cutlass.Int64(" in ast.unparse(virtual_pid) or not _runtime_name(stages):
+        return None
+    sizes = ("m_size", "n_size", "k_total_size")
+    apart = {*sizes, "kernel_args", *_PLAN_INDEX_KEYS, *_PLAN_INDEX_LIST_KEYS}
+    roots = []
+    for root, stage in enumerate(stages):
+        matmuls = [plan for plan in stage.plans if plan["kind"] == "tcgen05_ab_tma"]
+        if len(matmuls) != 1:
+            return None
+        m, n, k, bm, bn, bk = (
+            matmuls[0].get(key) for key in (*sizes, "bm", "bn", "bk")
+        )
+        if not all(type(value) is int for value in (m, n, k, bm, bn, bk)):
+            return None
+        roots.append(
+            TileRoot(
+                # Not the block sizes: every root has the same, by names of its own.
+                own={
+                    name: common
+                    for common, name in renames[root].items()
+                    if not _BLOCK_SIZE.match(common)
+                },
+                extents=cast(
+                    "tuple[int, int, int, int]", (m, n, k, counts[root] // planes[root])
+                ),
+                tile=cast("tuple[int, int, int, int]", (bm, bn, bk, 1)),
+                plans=repr(
+                    [
+                        sorted((k, v) for k, v in plan.items() if k not in apart)
+                        for plan in stage.plans
+                    ]
+                ),
+            )
+        )
+    return roots
+
+
+def _runtime_name(stages: Sequence[_Stage]) -> str:
+    """What the stage modules call ``_tcgen05_prologue_runtime``, which they import to
+    decode a tile, or ``""``."""
+    names = {
+        alias.asname or ""
+        for stage in stages
+        for stmt in stage.module.body
+        if isinstance(stmt, ast.Import)
+        for alias in stmt.names
+        if alias.name == PROLOGUE_RUNTIME_MODULE
+    }
+    return names.pop() if len(names) == 1 else ""
 
 
 def _split_unit_decode(
@@ -1071,6 +1146,9 @@ def _unit_decode(
     order: Sequence[int],
     counts: Sequence[int],
     root_bodies: Sequence[Sequence[ast.stmt]],
+    roots: Sequence[TileRoot] | None,
+    fresh: Callable[[str], str],
+    runtime: str,
 ) -> list[ast.stmt]:
     """Run merged work unit ``unit`` with the body of the root that owns it.
 
@@ -1085,29 +1163,48 @@ def _unit_decode(
         else:
             virtual_pid = unit - 512
             ...  # root 1's body
+
+    Roots whose bodies are the same but for the ends of their tiles and their TMA
+    descriptors run one (``shared_bodies``, with its ``fresh`` and ``runtime``), if
+    ``roots`` tells what they are.
     """
     starts = [0] * len(order)
     for position, root in enumerate(order[1:], start=1):
         starts[root] = starts[order[position - 1]] + counts[order[position - 1]]
-    chain: list[ast.stmt] = []
-    for position in reversed(range(len(order))):
-        root = order[position]
-        offset = f" - cutlass.Int32({starts[root]})" if starts[root] else ""
-        body = [
-            ast.parse(f"virtual_pid = {unit}{offset}").body[0],
+    ends = [start + count for start, count in zip(starts, counts, strict=True)]
+    offsets = [f" - cutlass.Int32({start})" if start else "" for start in starts]
+    codes: dict[tuple[int, ...], list[ast.stmt]] = {}
+    if roots is not None:
+        reads = [_read_before_assigned(body, {"virtual_pid"}) for body in root_bodies]
+        carried = set().union(*reads)
+        codes = shared_bodies(unit, starts, root_bodies, roots, carried, fresh, runtime)
+    shared = {root for group in codes for root in group}
+    codes |= {
+        (root,): [
+            ast.parse(f"virtual_pid = {unit}{offsets[root]}").body[0],
             *root_bodies[root],
         ]
-        if position == len(order) - 1:
-            chain = body
-        else:
-            end = starts[root] + counts[root]
-            chain = [
-                ast.If(
-                    test=ast.parse(f"{unit} < cutlass.Int32({end})", mode="eval").body,
-                    body=body,
-                    orelse=chain,
-                )
-            ]
+        for root in order
+        if root not in shared
+    }
+    groups = sorted(codes, key=lambda group: min(starts[root] for root in group))
+    chain: list[ast.stmt] = codes[groups[-1]]
+    for at in reversed(range(len(groups) - 1)):
+        group = groups[at]
+        end = max(ends[root] for root in group)
+        test = f"{unit} < cutlass.Int32({end})"
+        if any(starts[root] < end for other in groups[at + 1 :] for root in other):
+            # The tiles of another root lie between those of this group.
+            test = " or ".join(
+                f"({unit} >= cutlass.Int32({starts[root]}) "
+                f"and {unit} < cutlass.Int32({ends[root]}))"
+                for root in group
+            )
+        chain = [
+            ast.If(
+                test=ast.parse(test, mode="eval").body, body=codes[group], orelse=chain
+            )
+        ]
     return chain
 
 
@@ -1188,6 +1285,7 @@ def _merge_clc_role_block(
     cluster_m: int,
     merged_tile: str,
     planes: Sequence[int],
+    stages: Sequence[_Stage],
 ) -> ast.If:
     """A CLC role block over every root's units.
 
@@ -1264,6 +1362,9 @@ def _merge_clc_role_block(
             order,
             counts,
             [inner[lead : len(inner) - tail] for inner in inners],
+            _tile_roots(stages, renames, counts, planes, virtual_pid),
+            renames.fresh,
+            _runtime_name(stages),
         ),
         *inners[0][len(inners[0]) - tail :],
     ]
@@ -1491,6 +1592,7 @@ def merge_stage_sources(
                 cluster_m_clc,
                 merged_tile,
                 clc_planes,
+                stages,
             )
         else:
             block, counts, role_cluster_m = _merge_role_block(
@@ -1500,6 +1602,7 @@ def merge_stage_sources(
                 role,
                 order,
                 merged_tile,
+                stages,
             )
         # A role block runs on its warps only, like the body of an if: its
         # per-root copies stay local to it, and its assignments clear no

@@ -166,8 +166,11 @@ def test_the_merged_launch_is_seeded_at_the_width_that_fills_the_waves(
         code = bound.to_code(helion.Config(**seed))
     # one scheduler over every root's tiles: 148 units of 2-CTA clusters
     assert "PersistentTileSchedulerParams((296, 1, 1), (2, 1, 1))" in code
-    assert "tcgen05_merged_tile < cutlass.Int32(116)" in code
-    assert "tcgen05_merged_tile < cutlass.Int32(132)" in code
+    # the roots run one code, which counts from the first tile of each one,
+    # but for the epilogues with a bias row of their own
+    for start in (116, 132):
+        assert f"virtual_pid = tcgen05_merged_tile - cutlass.Int32({start})" in code
+        assert f"if tcgen05_merged_tile >= cutlass.Int32({start}):" in code
 
 
 def test_a_launch_the_power_of_two_tile_fills_keeps_it() -> None:
