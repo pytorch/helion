@@ -193,6 +193,8 @@ from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from ...ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from ...ast_read_writes import ReadWrites
+from ...program_id import PersistentPhase
+from ...program_id import selects_a_root_loop
 from .._ast_pass_utils import HELION_STORE_SLICE_LOOP_ATTR
 from .._ast_pass_utils import _backward_slice
 from .._ast_pass_utils import call_path_str
@@ -216,7 +218,8 @@ from .owner_guards import _lane_reduce_owner_expr
 from .owner_guards import _lane_reduction_owner_exprs_for_statement
 from .owner_guards import _statement_provenance_before
 from .statements import _BARRIER_CALL
-from .statements import HELION_BY_NEWER_RULES_ATTR
+from .statements import HELION_BARRIER_ROUND_ATTR
+from .statements import HELION_LATER_ROOT_ATTR
 from .statements import LOGGER_NAME
 from .statements import LanePlacement
 from .statements import LaneScope
@@ -281,6 +284,8 @@ def _rely(block: _Block, positions: Sequence[int]) -> bool:
     """
     if not positions:
         return False
+    if block.items is None:
+        return True  # A loop's wrapper has barriers of this pass alone.
     items = cast("list[ast.AST]", block.items)
     tagged = [
         position
@@ -473,6 +478,17 @@ class _Race(enum.Flag):
     NEWER = enum.auto()
 
 
+class _Round(enum.IntEnum):
+    """The rounds in which a body gets its barriers.  Each only adds to those before it."""
+
+    # By the older rules (``_Race``).
+    OLDER = 0
+    # By the newer ones.
+    NEWER = 1
+    # For the threads along an axis that a later root loop claims (``idle_threads.py``).
+    LATER = 2
+
+
 @dataclasses.dataclass
 class _Block:
     """One statement list of the emitted nest.
@@ -520,12 +536,14 @@ class _Block:
         last = self.items[-1] if self.items else None
         return isinstance(last, ast.If) and _find_lane_reduce_call(last) is not None
 
-    def insert(self, positions: Iterable[int], older: Collection[int]) -> None:
-        """Put a barrier at each of ``positions``; those not in ``older`` are of the newer rules."""
+    def insert(
+        self, positions: Iterable[int], older: Collection[int], asked: _Round
+    ) -> None:
+        """Put a barrier at each of ``positions``; those not in ``older`` are of the round ``asked``."""
         for position in sorted(positions, reverse=True):
             barrier = statement_from_string(f"{_BARRIER_CALL}()")
             if position not in older:
-                setattr(barrier, HELION_BY_NEWER_RULES_ATTR, True)
+                setattr(barrier, HELION_BARRIER_ROUND_ATTR, asked)
             if self.placement is not None:
                 self.placement.barriers[position] = barrier
             else:
@@ -654,6 +672,7 @@ def _leaves(
         wrapper = _Block(
             divergent,
             placement=item,
+            existing=set(item.barriers),
             count=len(scope.attached) + 1,
             iteration=outer,
             variables=frozenset({item.lane_var}) if outer else frozenset(),
@@ -988,6 +1007,7 @@ def add_thread_barriers(
     carries: Sequence[ast.AST] = (),
     waits: bool = False,
     tensor_dtypes: Mapping[str, torch.dtype] | None = None,
+    later_root: int | None = None,
 ) -> None:
     """Separate with block-wide barriers the tensor accesses threads could race on.
 
@@ -1130,6 +1150,10 @@ def add_thread_barriers(
     and only the older rules ask for barriers (``_Race``).  So two atomics get none, nor
     do two stores or a load behind them for the threads or lanes that make only one of
     the two.
+
+    ``later_root``: a run without it has given the nest its barriers for fewer axes, and
+    these stay where they are (``_Round.LATER``).  This one adds those for the axes that a
+    later loop claims, in the root loop at this place in the kernel.
     """
     unsized = {axis for axis, size in axis_sizes.items() if size is None}
     # With ``waits`` as the older rules take it, so that no nest is refused for it either.
@@ -3024,7 +3048,10 @@ def add_thread_barriers(
         if not tail.divergent and not separated(first, second, level):
             close_iteration(first, level, tail)
             wrap_placed = True
-    older_placed = {block: frozenset(positions) for block, positions in placed.items()}
+    older_placed = {
+        block: frozenset(positions) if later_root is None else frozenset[int]()
+        for block, positions in placed.items()
+    }
     for block in blocks:
         place(block.requests, block)
     for first, second, level, tail, sequential, tensors in wraps:
@@ -3171,7 +3198,12 @@ def add_thread_barriers(
         if any(placed[id(block)] for block in blocks) and (
             wrap_placed
             or not _defer_past_lane_reduces(
-                items, scopes, blocks, rewritten, rename_groups
+                items,
+                scopes,
+                blocks,
+                rewritten,
+                rename_groups,
+                later_root=later_root,
             )
         ):
             raise _unplaced_barrier(rewritten)
@@ -3179,10 +3211,26 @@ def add_thread_barriers(
     for block in blocks:
         for position in sorted(placed[id(block)]):
             log.debug("thread barrier placed %s", _describe(block, position))
-        block.insert(placed[id(block)], older_placed[id(block)])
+        block.insert(
+            placed[id(block)],
+            older_placed[id(block)],
+            _Round.NEWER if later_root is None else _Round.LATER,
+        )
 
 
 _UNIFORM_GT_MARKER = "_helion_uniform_gt"
+
+
+class LaterBarriersRefused(exc.Base):
+    """The kernel is refused with the barriers of ``idle_threads.LaterThreadAxes`` in the
+    root loops ``roots``.  ``generate_ast`` generates it again without those.
+
+    No ``BackendUnsupported``: a caller of the barrier pass could go on without any
+    barrier in the loop, as ``DeviceGridState.wrap_body`` does for a register tile."""
+
+    def __init__(self, detail: str, roots: Collection[int]) -> None:
+        super().__init__(detail)
+        self.roots = frozenset(roots)
 
 
 def _unplaced_barrier(markers: Iterable[str]) -> exc.BackendUnsupported:
@@ -3211,11 +3259,20 @@ def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
     visited in its body, after the barrier before the statement when it is
     marked too.  Marked statements in a row share one barrier when nothing
     between them may touch memory: the deferral marks no statement that
-    starts a pair of its own.  A statement that the older rules have marked
-    (``_Race``) gets its own behind one that only the newer rules have.  A
+    starts a pair of its own.  A statement that one round (``_Round``) has marked
+    gets its own behind one that only a later round has.  A
     mark anywhere else (inside a lane loop, under a branch a thread may skip
     other than in such a guard) is refused, as the barrier pass would have
-    refused it before."""
+    refused it before, or, if only the round for later axes has set it, as
+    ``LaterBarriersRefused`` for its root loop.
+
+    All threads take the branches alike that pick a root loop or guard a phase, too::
+
+        if pid_shared < 32:
+            ...  # the first root loop
+
+    But only marks of the round for later axes are visited there.  One of an older round
+    is refused, as it was before there was such a round."""
 
     def marked(node: ast.AST) -> bool:
         return any(
@@ -3255,34 +3312,41 @@ def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
             )
         )
 
-    def by_older_rules(stmt: ast.stmt) -> bool:
-        return any(
-            getattr(sub, HELION_BARRIER_BEFORE_ATTR, False)
-            and not getattr(sub, HELION_BY_NEWER_RULES_ATTR, False)
+    phase_guards = {
+        id(phase.guard)
+        for stmt in body
+        if isinstance(stmt, ast.For) and (phase := PersistentPhase.match(stmt))
+    }
+
+    def first_round(stmt: ast.stmt) -> int:
+        """The first round that has marked something in ``stmt``."""
+        return min(
+            getattr(sub, HELION_BARRIER_ROUND_ATTR, _Round.OLDER)
             for sub in ast.walk(stmt)
+            if getattr(sub, HELION_BARRIER_BEFORE_ATTR, False)
         )
 
     def visit(stmts: list[ast.stmt]) -> list[ast.stmt]:
         result: list[ast.stmt] = []
-        fenced = older_fenced = False
+        # The first round for whose statements a barrier fences what follows, if one does.
+        fence: int | None = None
         for stmt in stmts:
             if not marked(stmt):
                 # A barrier fences what follows until a statement that may
                 # touch memory (arithmetic on registers does not).
-                fenced = is_barrier(stmt) or (fenced and _registers_only(stmt))
-                older_fenced = is_barrier(stmt) or (
-                    older_fenced and _registers_only(stmt)
-                )
+                if is_barrier(stmt):
+                    asked = getattr(stmt, HELION_BARRIER_ROUND_ATTR, _Round.OLDER)
+                    fence = asked if asked == _Round.LATER else _Round.OLDER
+                elif not _registers_only(stmt):
+                    fence = None
                 result.append(stmt)
                 continue
-            # The barrier of a statement that the older rules have marked stays, also
-            # behind one that only the newer ones have (``add_thread_barriers``).
-            older = by_older_rules(stmt)
-            if older and not older_fenced:
-                fenced = False
+            # The barrier of a statement that a round has marked stays, also behind one
+            # that only a later round has (``_Round``).
+            asked = first_round(stmt)
             deeper = any(marked(child) for child in below(stmt))
             if own(stmt) or holder(stmt):
-                if not fenced:
+                if fence is None or fence > asked:
                     result.append(statement_from_string(f"{_BARRIER_CALL}()"))
                 # The fence holds past a marked simple statement, which starts
                 # no pair of its own, and past a guard of such statements and
@@ -3291,24 +3355,36 @@ def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
                     own(stmt)
                     and not isinstance(stmt, (ast.For, ast.While, ast.If, ast.With))
                 )
-                older_fenced = older and fenced
+                fence = asked if fenced else None
                 if holder(stmt) or not deeper:
                     result.append(stmt)
                     continue
             # Marks below the statement: a device loop's body and a
             # CTA-uniform branch's run on every thread.
-            fenced = older_fenced = False
+            fence = None
             if isinstance(stmt, ast.For) and not getattr(
                 stmt, HELION_LANE_LOOP_VAR_ATTR, None
             ):
                 stmt.body = visit(stmt.body)
-            elif isinstance(stmt, ast.If) and getattr(
-                stmt, HELION_BLOCK_UNIFORM_ATTR, False
+            elif isinstance(stmt, ast.If) and (
+                getattr(stmt, HELION_BLOCK_UNIFORM_ATTR, False)
+                or (
+                    asked == _Round.LATER
+                    and (selects_a_root_loop(stmt) or id(stmt) in phase_guards)
+                )
             ):
                 stmt.body = visit(stmt.body)
                 stmt.orelse = visit(stmt.orelse)
             else:
-                raise _unplaced_barrier({_HELION_LANE_REDUCE_MARKER})
+                refusal = _unplaced_barrier({_HELION_LANE_REDUCE_MARKER})
+                if asked != _Round.LATER:
+                    raise refusal
+                roots = {
+                    getattr(sub, HELION_LATER_ROOT_ATTR)
+                    for sub in ast.walk(stmt)
+                    if getattr(sub, HELION_BARRIER_BEFORE_ATTR, False)
+                }
+                raise LaterBarriersRefused(str(refusal), roots) from refusal
             result.append(stmt)
         return result
 
@@ -3340,6 +3416,8 @@ def _defer_past_lane_reduces(
     blocks: list[_Block],
     rewritten: set[str],
     rename_groups: Mapping[str, str],
+    *,
+    later_root: int | None = None,
 ) -> bool:
     """Defer the barriers a persistent lane nest needs past its reductions.
 
@@ -3409,8 +3487,7 @@ def _defer_past_lane_reduces(
         if isinstance(item, LanePlacement)
     }
     scope_names = {scope.lane_var: scope.names for scope in scopes}
-    marks: list[ast.AST] = []
-    older_marks: set[int] = set()
+    marks: dict[int, tuple[ast.AST, _Round]] = {}
     for block in blocks:
         separated = [*block.existing]
         pending = [
@@ -3466,13 +3543,19 @@ def _defer_past_lane_reduces(
             if after in seconds:
                 return False
             assert isinstance(second, ast.AST)
-            marks.append(second)
-            if (after, before) in block.older_requests:
-                older_marks.add(id(second))
-    for node in marks:
-        setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
-        if id(node) not in older_marks:
-            setattr(node, HELION_BY_NEWER_RULES_ATTR, True)
+            asked = _Round.NEWER
+            if later_root is not None:
+                asked = _Round.LATER
+            elif (after, before) in block.older_requests:
+                asked = _Round.OLDER
+            _, first_asked = marks.get(id(second), (second, asked))
+            marks[id(second)] = second, min(asked, first_asked)
+    for node, asked in marks.values():
+        # (What an earlier run has marked keeps its round.)
+        if not getattr(node, HELION_BARRIER_BEFORE_ATTR, False):
+            setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
+            setattr(node, HELION_BARRIER_ROUND_ATTR, asked)
+            setattr(node, HELION_LATER_ROOT_ATTR, later_root)
     return True
 
 

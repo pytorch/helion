@@ -17,6 +17,7 @@ import ast
 import math
 from typing import TYPE_CHECKING
 from typing import NamedTuple
+from typing import TypeGuard
 
 import torch
 
@@ -207,6 +208,19 @@ def refuse_row_of_ranks(cg: GenerateAST, strategy: TileStrategy, what: str) -> N
 def thread_idx_axis(node: ast.AST) -> int | None:
     """The axis of a ``cute.arch.thread_idx()[k]`` subscript, else ``None``."""
     return _axis_index(node, "thread_idx")
+
+
+def is_leader_test(node: ast.AST) -> TypeGuard[ast.Compare]:
+    """Whether ``node`` is ``cute.arch.thread_idx()[k] == 0``, which holds for the first
+    thread along the axis alone (``atomic_ops._cute_leader_predicate``)."""
+    return (
+        isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], ast.Eq)
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 0
+        and thread_idx_axis(node.left) is not None
+    )
 
 
 def referenced_thread_axes(statements: Iterable[ast.AST]) -> list[int]:

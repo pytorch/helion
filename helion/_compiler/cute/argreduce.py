@@ -271,12 +271,16 @@ def _argreduce_scan_ready_expr(
     return " and ".join(terms)
 
 
+# The key of one value, which each thread makes on its own: this and a digest.
+ORDERED_KEY_PREFIX = "_cute_argreduce_key_"
+
+
 def _import_ordered_key_helper(cg: GenerateAST) -> str:
     from ...runtime.cute import ordered_key
 
     # CuTe's persistent cache keys generated source, including import aliases.
     digest = hashlib.sha256(inspect.getsource(ordered_key).encode()).hexdigest()[:16]
-    encoder = f"_cute_argreduce_key_{digest}"
+    encoder = f"{ORDERED_KEY_PREFIX}{digest}"
     cg.module_statements.append(
         ast.ImportFrom(
             module="helion.runtime.cute.ordered_key",

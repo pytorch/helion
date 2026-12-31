@@ -599,6 +599,14 @@ _PERSISTENT_PHASE = "_helion_persistent_phase"
 _ROOT_DISPATCH_TEST = "_helion_root_dispatch_test"
 
 
+def selects_a_root_loop(statement: ast.AST) -> bool:
+    """Whether ``statement`` is a branch of ``ForEachProgramID.codegen_dispatch``.  All
+    threads of a block take it alike."""
+    return isinstance(statement, ast.If) and getattr(
+        statement, _ROOT_DISPATCH_TEST, None
+    ) == ast.dump(statement.test)
+
+
 @dataclasses.dataclass(frozen=True)
 class PersistentPhase:
     """The scheduler's original loop header, PID reconstruction and range guard.
@@ -742,7 +750,7 @@ class PersistentPhase:
                     and len(test.comparators) == 1
                     and isinstance(test.comparators[0], ast.Constant)
                     and type(test.comparators[0].value) is int
-                    and getattr(stmt, _ROOT_DISPATCH_TEST, None) == ast.dump(test)
+                    and selects_a_root_loop(stmt)
                 ):
                     ids.add(id(stmt))
                     visit(stmt.body)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 from typing import TYPE_CHECKING
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -29,13 +30,17 @@ from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
 from helion._compiler.cute.lane_loops import barriers
 from helion._compiler.cute.lane_loops.barriers import HELION_BARRIER_BEFORE_ATTR
+from helion._compiler.cute.lane_loops.barriers import LaterBarriersRefused
 from helion._compiler.cute.lane_loops.barriers import _Block
 from helion._compiler.cute.lane_loops.barriers import _defer_past_lane_reduces
 from helion._compiler.cute.lane_loops.barriers import insert_deferred_barriers
 from helion._compiler.cute.lane_loops.markers import _HELION_LANE_REDUCE_MARKER
-from helion._compiler.cute.lane_loops.statements import HELION_BY_NEWER_RULES_ATTR
+from helion._compiler.cute.lane_loops.statements import HELION_BARRIER_ROUND_ATTR
+from helion._compiler.cute.lane_loops.statements import HELION_LATER_ROOT_ATTR
 from helion._compiler.cute.lane_loops.statements import LanePlacement
 from helion._compiler.cute.lane_loops.statements import LaneScope
+from helion._compiler.program_id import _ROOT_DISPATCH_TEST
+from helion._compiler.program_id import PersistentPhase
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
@@ -466,9 +471,90 @@ def test_the_older_rules_keep_their_barrier_behind_one_of_the_newer_rules() -> N
     texts = [ast.unparse(node) for node in insert_deferred_barriers([first, second])]
     sync = "cute.arch.sync_threads()"
     assert texts == [sync, ast.unparse(first), ast.unparse(second)]
-    setattr(first, HELION_BY_NEWER_RULES_ATTR, True)
+    setattr(first, HELION_BARRIER_ROUND_ATTR, 1)
     texts = [ast.unparse(node) for node in insert_deferred_barriers([first, second])]
     assert texts == [sync, ast.unparse(first), sync, ast.unparse(second)]
+
+
+@pytest.mark.parametrize(
+    ("placed", "marked", "barriers"),
+    [(0, 0, 1), (1, 0, 1), (2, 0, 2), (2, 1, 2), (2, 2, 1)],
+)
+def test_a_barrier_for_a_later_axis_does_for_no_other_statement(
+    placed: int, marked: int, barriers: int
+) -> None:
+    """A barrier stands ahead of a statement that needs one.  If it is there for an axis
+    that a later root loop claims (round 2), and the statement needs one without that
+    axis too (rounds 0 and 1), the statement gets its own."""
+    sync = statement_from_string("cute.arch.sync_threads()")
+    store = statement_from_string("(a.iterator + 0).store(total)")
+    setattr(sync, HELION_BARRIER_ROUND_ATTR, placed)
+    setattr(store, HELION_BARRIER_ROUND_ATTR, marked)
+    setattr(store, HELION_BARRIER_BEFORE_ATTR, True)
+    texts = [ast.unparse(node) for node in insert_deferred_barriers([sync, store])]
+    assert texts == [ast.unparse(sync)] * barriers + [ast.unparse(store)]
+
+
+def _two_root_loops(
+    where: str, *, second_in_a_branch: bool = False, asked: int = 2
+) -> list[ast.stmt]:
+    """A store in each of two root loops waits for a barrier that round ``asked`` wants,
+    the second one in a branch that some threads skip or in none.  The loops stand one
+    behind the other, or as the two sides of a root selector, alone or in the loop of a
+    phase, as ``ForEachProgramID`` makes them: all threads of a block take one side."""
+    loops: list[list[ast.stmt]] = []
+    for root, tensor in enumerate("ab"):
+        store = statement_from_string(f"({tensor}.iterator + 0).store(total)")
+        setattr(store, HELION_BARRIER_BEFORE_ATTR, True)
+        setattr(store, HELION_BARRIER_ROUND_ATTR, asked)
+        setattr(store, HELION_LATER_ROOT_ATTR, root)
+        loops.append([store])
+    if second_in_a_branch:
+        branch = cast("ast.If", ast.parse("if v > 0:\n    c = load()").body[0])
+        branch.body.extend(loops[1])
+        loops[1] = [branch]
+    if where == "one behind the other":
+        return [*loops[0], *loops[1]]
+    selector = cast("ast.If", ast.parse("if pid_shared < 4:\n    pass").body[0])
+    selector.body, selector.orelse = loops
+    setattr(selector, _ROOT_DISPATCH_TEST, ast.dump(selector.test))
+    if where == "a root selector":
+        return [selector]
+    text = "for pid in range(0, 8, 1):\n    if pid >= 0 and pid < 8:\n        pass"
+    phase = cast("ast.For", ast.parse(text).body[0])
+    start = statement_from_string("pid_shared = pid")
+    cast("ast.If", phase.body[0]).body = [start, selector]
+    PersistentPhase.mark(phase, "0", "8", [], start)
+    return [phase]
+
+
+_PLACES = ("one behind the other", "a root selector", "a root selector in a phase")
+
+
+@pytest.mark.parametrize("where", _PLACES)
+def test_a_barrier_without_a_place_is_refused_for_its_own_root_loop(where: str) -> None:
+    """In the second root loop the barrier would stand in a branch that some threads
+    skip.  The first one can keep its own."""
+    with pytest.raises(LaterBarriersRefused) as refusal:
+        insert_deferred_barriers(_two_root_loops(where, second_in_a_branch=True))
+    assert refusal.value.roots == {1}
+
+
+@pytest.mark.parametrize("where", _PLACES[1:])
+def test_a_barrier_for_a_later_axis_stands_in_its_root_loop(where: str) -> None:
+    code = "\n".join(map(ast.unparse, insert_deferred_barriers(_two_root_loops(where))))
+    lines = [line.strip() for line in code.splitlines()]
+    for tensor in "ab":
+        store = lines.index(f"({tensor}.iterator + 0).store(total)")
+        assert lines[store - 1] == "cute.arch.sync_threads()", code
+
+
+@pytest.mark.parametrize("where", _PLACES[1:])
+def test_a_barrier_of_an_older_round_is_refused_below_a_root_selector(
+    where: str,
+) -> None:
+    with pytest.raises(helion.exc.BackendUnsupported):
+        insert_deferred_barriers(_two_root_loops(where, asked=0))
 
 
 @pytest.mark.parametrize("reduces", [False, True])

@@ -301,6 +301,14 @@ class CuteEnvState:
     # (``CuteRegeneration.run``).
     proven_packets_noted: int = 0
     proven_packets_disabled: bool = False
+    # The threads along the axes that a root loop needs barriers for, though a later
+    # loop claims them, by the loop's place in the kernel: set by ``generate_ast``
+    # while it regenerates the kernel (``idle_threads.LaterThreadAxes``).
+    later_thread_axes: dict[int, dict[int, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    # The root loops that were refused with these barriers, and go without them.
+    later_barriers_refused: frozenset[int] = frozenset()
     # Roots whose products over whole tiles stay in the scalar loop: set by
     # ``generate_ast`` while it regenerates a kernel in which the operand copies
     # of the tensor cores did not fit (``WholeTileProductsTooLarge``).
@@ -384,9 +392,11 @@ class CuteCodegenState:
     # (``CuteBackend.finalize_host_statements``).
     tma_l2_prefetches: list[ast.If] = dataclasses.field(default_factory=list)
     # The loops that threads run a different number of times, the branches that the tiles
-    # of a CTA take differently, and whether one more barrier can hang the kernel
+    # of a CTA take differently, and those of both that one more barrier can hang
     # (``loop_lengths.py``).
     divergent_calls: DivergentCalls | None = None
+    # ``loop_lengths._roots_that_hold``.
+    roots_that_hold: frozenset[int] | None = None
     # The carried folds planned for the device loops (``carried_fold_lowering``):
     # by the name their markers carry the fold's state in, by the nodes of
     # their loops' reductions and updates, and by the loops' instances.
@@ -413,6 +423,13 @@ class CuteCodegenState:
     synthetic_arange_axis_sizes: dict[int, int] = dataclasses.field(
         default_factory=dict
     )
+    # For each root loop, by its place in the kernel, the thread axes for which its body
+    # and those of the loops in it have barriers (``idle_threads.note_barriers``).
+    barrier_axes: dict[int, frozenset[int]] = dataclasses.field(default_factory=dict)
+    # The root loops whose own body is among these.  Not a register tile that stays as it
+    # is, with a reduction or because its barriers are refused
+    # (``DeviceGridState.wrap_body``).
+    barrier_roots: set[int] = dataclasses.field(default_factory=set)
     # Positional lane classes of the free ``hl.arange`` dims, the synthetic
     # axis keys when they cover the kernel (``cute/iota_utils.py``).
     free_arange_lanes: FreeArangeLanes | None = None

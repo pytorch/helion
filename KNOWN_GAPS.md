@@ -302,6 +302,65 @@ inputs with two seeds, six element layouts and three loop layouts.
   launch shape of every such kernel.
 - Pinned by: none.
 
+## cute-row-of-a-loop-between-two-over-one-registered-block
+
+- Area: CuTe backend, several root loops, `hl.register_block_size` ahead of
+  them, and a full slice, or an `hl.arange` whose length is no power of two, in
+  a loop ahead of a later loop over the registered block.
+- What is wrong: `TileStrategyDispatch._root_branches`
+  (`helion/_compiler/tile_dispatch.py`) gives a row to the root loop whose
+  block ids lie around the row's own. The registered block has a lower id
+  than all of them, so the range of the loop ahead of its own is empty, and
+  the row belongs to no loop. What counts the threads of the launch by the
+  root loops misses those of the row.
+
+  ```python
+  block = hl.register_block_size(2, 64)
+  for i in hl.tile(v.size(0)):
+      q[i] = v[i, :].sum(-1)
+  for z, y, x in hl.tile([5, 257, 101], block_size=[None, None, block]):
+      hl.atomic_add(out, [z, y, x], w[z, y, x])
+  ```
+
+  With `v` of 300 x 64 all 8 threads of the row's axis add: `out` holds
+  eight times `w` at the default config, in all of 20 launches on a B200.
+  A sum in tiles beside such a row adds up threads that are no neighbours.
+  With `v` of 4,096 x 32, over 98% of the values of `q` are wrong here at the
+  default config, in all of 20 launches on a B200:
+
+  ```python
+  block = hl.register_block_size(256)
+  for i in hl.tile(v.size(0)):
+      total = hl.zeros([i], dtype=torch.float32)
+      for k in hl.tile(v.size(1)):
+          total = total + v[i, k].sum(-1)
+      q[i] = total + v[i, :].amax(-1)
+  for i, j in hl.tile([4, 256], block_size=[None, block]):
+      x[i, j] = x[i, j] + 1
+  ```
+
+  And at `block_sizes=[4, 1, 4]` this kernel is launched with one of the 16
+  threads of a row, and never writes 120 of the 136 elements of `y`:
+
+  ```python
+  block = hl.register_block_size(96)
+  for i in hl.tile(96, block_size=block):
+      p[i] = p[i] * 2
+  for h in hl.tile(8):
+      c = hl.arange(17)
+      y[h, c] = x[h, c] + 1
+  for i, j in hl.tile([3, 32], block_size=[None, block]):
+      o[i, j] = m[i, j]
+  ```
+- Since: on `main` when this entry was added.
+- Why deferred: of 56,360 random configs on GB300s, a repair that takes the
+  loop of a row from the graphs (`_roots_using`) made 2,254 right, but it
+  refused 16 that are right today, three of them default configs. There a free
+  range had to move to an axis of its own, and then another loop's threads
+  shared the axis of a sum. That needs a rule for the axes of ranges first,
+  and a commit of its own.
+- Pinned by: none.
+
 ## cute-load-behind-per-lane-atomics-reads-early-lanes
 
 - Area: CuTe backend, a load after per-lane atomics on its tensor in a
@@ -10199,7 +10258,7 @@ inputs with two seeds, six element layouts and three loop layouts.
 - What is wrong: `wrap_body` refuses any other nest of lane loops in which a
   loop repeats an access that it must not, two lanes of a thread conflict, or
   a barrier has no place. It keeps this one as it is, and some of these
-  nests give wrong values. Two bodies of `for row in hl.tile(x.size(0)):`,
+  nests give wrong values. Three bodies of `for row in hl.tile(x.size(0)):`,
   with fp32 tensors and `static_shapes=True`:
 
   ```python
@@ -10212,6 +10271,18 @@ inputs with two seeds, six element layouts and three loop layouts.
   four elements in front. These 16 elements are wrong in the CPU thread model.
 
   ```python
+  out[row, :] = p[row][:, None] + y[row, :]
+  p[row] = g[row]
+  ```
+
+  In the same way both statements run here for one column after another, so
+  all columns but the first add the new `p[row]`. With `out` of 1,024 x 4,
+  `block_sizes=[32]`, `num_threads=[16, 1]` and `cute_vector_widths=[1, 2]`
+  these are 3,072 elements in all of 20 launches on a B200. This nest is not
+  even checked: `_tensors_lie_apart` takes the packet of `p` for a tensor that
+  may share its elements.
+
+  ```python
   out[row, 0:32] = x[row, 0:1] + 1
   out[row, :] = y[row, :]
   total[row] = z[row, :].sum(-1)
@@ -10221,17 +10292,19 @@ inputs with two seeds, six element layouts and three loop layouts.
   No barrier orders the two stores between the threads of a row. At 128 x 256
   and the default config up to 8 elements were wrong in 18 of 100 launches on
   an H100.
-- Since: on `main` when the entry was added (measured at a469dcf92).
-- Why deferred: the first kernel needs its loops the other way round, with the
-  rows outside, and the barrier ahead of its second load
-  (`mark_intra_loop_raw_barriers`) in front of the nest. Now that barrier is
-  pinned in every lane loop, so with the rows outside
-  (`cute_vector_widths=[1, 1, 1]`) the config is refused. A second try of this
+- Since: on `main` when the entry was added (measured at a469dcf92, the
+  second kernel at a9fcebf24).
+- Why deferred: the first two kernels need their loops the other way round,
+  with the rows outside, and the first one the barrier ahead of its second
+  load (`mark_intra_loop_raw_barriers`) in front of the nest. Now that barrier
+  is pinned in every lane loop, so with the rows outside
+  (`cute_vector_widths=[1, 1, 1]`) the config is refused. The second kernel is
+  right with them outside, in 20 launches on a B200. A second try of this
   kind in `wrap_body` was measured on a B200, on 1,936 pairs of a random kernel
   and a config: 51 of 79 wrong pairs became right. It also changed the code of
   46 pairs that are right today, and the packet load of one kernel had a
   misaligned address then. So it is a change of its own, with timings and a fix
-  for that load. In the second kernel the barrier belongs between two loops
+  for that load. In the third kernel the barrier belongs between two loops
   that only the later split makes. Refusing these nests refuses right values
   too, 28 of 3,180 such pairs on GB300s.
 - Pinned by: the `_a_front_from_its_row` cases of
@@ -10385,7 +10458,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   address a branch picks, a load behind two stores, two atomics that do not
   commute, a store beside an atomic, accesses along an axis that only
   the launch sizes, and the packets of a row that `reduction_loops` rolls
-  and several threads run. Behind a `while` loop or around one, two lanes of a
+  and several threads run. A root loop that has such a `while` or `for` loop or
+  such a sum in it, or beside it in one phase of a persistent launch, gets no
+  barrier for an axis that a later loop claims either (`end_idle_threads`).
+  Behind a `while` loop or around one, two lanes of a
   thread may also make two atomics in the wrong order. The races stay where
   no thread waits for another one, too, as here.
 
@@ -10533,6 +10609,61 @@ inputs with two seeds, six element layouts and three loop layouts.
   order takes a loop that all threads run as often as the longest
   (cute-two-updates-where-no-barrier-can-stand).
 - Pinned by: `test/test_cute_lane_loop_distribution.py::test_packets_of_a_row_in_a_while_loop_get_no_barrier`.
+
+## cute-later-thread-axis-without-a-place-for-a-barrier
+
+- Area: CuTe backend, a loop that updates a tensor ahead of a loop or a
+  free `hl.arange` that claims one more thread axis, with any `pid_type`
+  and number of root loops, default config: where no barrier for this axis
+  can stand in the loop, and its threads along the axis cannot leave it.
+  They cannot
+  - if they have work further down in the same tile;
+  - if the threads of a persistent loop wait for each other, in a barrier
+    or in a sum over a warp, and the loop takes an address or a branch from
+    an element that it stores with no barrier between, or accesses a tensor
+    in a form that the pass does not read (`_has_other_accesses`);
+  - if `_idle_axes` does not know that a call in the loop needs none of them
+    (`_PER_THREAD_CALLS`);
+  - if only the launch knows the block's size (a block size as an argument).
+
+  A register tile with its reduction gets no barriers either
+  (`DeviceGridState.wrap_body`), so it counts as such a loop. Neither does a
+  loop that one more barrier can hang
+  (cute-races-where-one-more-barrier-can-hang).
+
+  Where such threads store nothing, they can still load a wrong element.
+  In `v = n[i] + 1`, `n[i] = v`, `q[i] = p[v]` one that loads `n[i]`
+  behind the store of another thread gets a `v` that is one too many, and
+  `p[v]` can lie outside `p`. That is so on `main`, too.
+- What is wrong: the first loop needs barriers along the later axis, and
+  none can stand there. This program has no race:
+
+  ```python
+  for b in hl.tile(x.size(0), block_size=1):
+      for i in hl.tile(p.size(1)):
+          if g[b, i.begin] > 0:
+              t = w[b, i]
+              for r in hl.grid(16):
+                  t = t + w[r, i]
+              p[b, i] = p[b, i] + t
+      c = hl.arange(32)
+      x[b, c] = x[b, c] + 1
+  ```
+
+  With `block=(32, 32, 1)`, 32 threads run each `i`, and one that loads
+  `p[b, i]` after another one has stored it adds `t` twice. On a B200, with
+  `g` of ones, `p` of 512 x 256, 4,096 x 256 and 4,096 x 1,024 elements was
+  wrong in all of 100 launches each. The barrier would stand in a branch
+  that codegen cannot prove uniform. The threads can neither end nor skip
+  the whole tile, since `x[b, c]` needs them.
+- Since: on `main` when this entry was added.
+- Why deferred: refusing the kernel would refuse default configs that give
+  right values. `end_idle_threads`
+  (`helion/_compiler/cute/idle_threads.py`) takes root loops as a whole. To
+  keep threads out of a part of one takes a proof of what that part leaves
+  to the statements behind it, in variables and in shared memory.
+- Pinned by: `test_a_loop_without_a_place_for_a_barrier_stays_as_it_was`
+  (`test/test_cute_idle_threads.py`).
 
 ## cute-store-in-a-loop-of-a-length-per-thread
 
