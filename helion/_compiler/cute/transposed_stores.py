@@ -63,6 +63,7 @@ from ..compile_environment import _to_sympy
 from ..utils import dim_subscripts
 from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
+from .analysis.match_common import node_tensor
 from .indexing import _tile_index_block_id
 from .indexing import match_cute_flat_row_tile_index
 
@@ -1007,12 +1008,12 @@ def moves_values(device_ir: DeviceIR) -> bool:
 
 def staged_batched_store_sites(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     """Whether the kernel has the structure ``cute_staged_store`` is offered
-    on: a pointwise kernel with static shapes and one phase, one stored
-    tensor, which no access loads, and in a graph whose lanes the lowering
-    takes as packets a store of rank 3 or more with a tile of its own on
-    every dim (``_batched_blocks``), of a dtype the staged flush moves in
-    packets (bf16, fp16, fp32, int16, int32), beside a load over the same
-    tiles.
+    on: a pointwise kernel with static shapes and one phase, stored
+    tensors that no access loads and, in one graph whose lanes the lowering
+    takes as packets, for each of them a store of rank 3 or more with a tile
+    of its own on every dim (``_batched_blocks``), of a dtype the staged
+    flush moves in packets (bf16, fp16, fp32, int16, int32), beside a load
+    over the same tiles.
 
     The knob is for the layout changes among these kernels
     (``batched_layout_stores``: the load contiguous along one tile, the
@@ -1046,12 +1047,21 @@ def staged_batched_store_sites(env: CompileEnvironment, device_ir: DeviceIR) -> 
         return False
     if len(device_ir.phases) > 1:
         return False
-    stored = {fact.tensor_name for fact in spec.memory_op_facts if fact.kind == "store"}
-    loaded = {fact.tensor_name for fact in spec.memory_op_facts if fact.kind == "load"}
-    if len(stored) != 1 or stored & loaded:
+    stored: set[tuple[str | None, int]] = set()
+    loaded: set[str | None] = set()
+    for graph_info in device_ir.graphs:
+        for node in graph_info.graph.nodes:
+            for fact in node.meta.get(MEMORY_OP_FACT_META, ()):
+                if fact.kind == "load":
+                    loaded.add(fact.tensor_name)
+                else:
+                    stored.add((fact.tensor_name, id(node_tensor(node.args[0]))))
+    names = {name for name, _ in stored}
+    # (Nothing tells two tensors of one argument apart, such as ``ys[0]`` and ``ys[1]``.)
+    if not stored or len(names) < len(stored) or names & loaded:
         return False
     for graph_id in _packet_graph_ids(device_ir):
-        stores: set[frozenset[int]] = set()
+        stores: set[tuple[str | None, frozenset[int]]] = set()
         loads: set[frozenset[int]] = set()
         for node in device_ir.graphs[graph_id].graph.nodes:
             for fact in node.meta.get(MEMORY_OP_FACT_META, ()):
@@ -1061,8 +1071,8 @@ def staged_batched_store_sites(env: CompileEnvironment, device_ir: DeviceIR) -> 
                 if fact.kind == "load":
                     loads.add(frozenset(blocks))
                 elif fact.dtype in _CUTE_VECTOR_UNROLL_CARRIER:
-                    stores.add(frozenset(blocks))
-        if stores & loads:
+                    stores.add((fact.tensor_name, frozenset(blocks)))
+        if {name for name, blocks in stores if blocks in loads} == names:
             return True
     return False
 

@@ -18,11 +18,18 @@ store instruction, and each sector goes to L2 once.  (The flush order is the
 gain: the same image flushed by each thread's own packets is no faster than
 direct stores.)
 
-Soundness.  The pass replaces the kernel's stores into one tensor ``T`` only
-when it proves, for the generated body:
+Several outputs get an image each and share the barrier, here two::
+
+    (_cta_stage + ...).store(value)
+    (_cta_stage_1 + ...).store(other)
+    cute.arch.sync_threads()
+    ...  # the packets of ``_cta_stage``, then those of ``_cta_stage_1``
+
+Soundness.  The pass replaces the kernel's stores only when it proves, for the
+generated body and each tensor ``T`` that it stores into:
 
 * Effects.  Every write of the kernel is a scalar ``(T.iterator +
-  ...).store(value)`` statement into the one tensor argument ``T``, bare or
+  ...).store(value)`` statement into a tensor argument ``T``, bare or
   alone under an ``if``, and every other call is one the relocation proofs
   call pure or a load (``_is_proven_relocatable_call``), a packed call of
   paired lanes where its name is the generated module's and it reads no
@@ -49,8 +56,8 @@ when it proves, for the generated body:
   span's base, the staging test and the flush addresses.  The stores whose
   masks hold in the launch's
   first CTA must write each element of one span ``[lo, lo + L)`` exactly
-  once, ``L`` elements a multiple of the 16-byte packet and within the
-  planners' static shared-memory budget.
+  once, ``L`` elements a multiple of the 16-byte packet, and all images
+  together are within the planners' static shared-memory budget.
 * CTAs.  The symbols are evaluated for every CTA of the launch grid, which
   must be static (``PassContext.exact_grid``): a CTA stages when each of its
   masks has the truth it has in the first CTA (a comparison per symbol
@@ -59,7 +66,7 @@ when it proves, for the generated body:
   proven aligned (``cute_tensor_base_is_aligned``).  When every CTA stages,
   the stores that never run are dropped and the kernel has no direct stores
   left; otherwise each store keeps its direct form in the ``else`` of the
-  CTA-uniform test (a partial last tile).
+  CTA-uniform test (a partial last tile).  Tensors with the same test share it.
 
 The premises on the tensors' layout (the span of a CTA's stores, its start
 at every CTA, the range of the indexes) are one function, ``span_layout``,
@@ -70,9 +77,9 @@ so that a seed's layout does not pass where the proof declines.
 
 Anything else declines: dynamic shapes (no static grid or strides), an
 empty tensor (a grid without a CTA), an output view at an unaligned offset,
-an output that may alias an input, a rolled loop the proof cannot count,
-stores into several tensors, an index or a mask operand past 32 bits (an
-output of 2**31 elements).  The body is then left as it was, so the knob
+an output that may alias an input or another output, a rolled loop the proof
+cannot count, an index or a mask operand past 32 bits (an output of 2**31
+elements).  The body is then left as it was, so the knob
 is inert where the proof fails.
 
 The staged kernel computes the same values and writes the same elements;
@@ -107,6 +114,8 @@ from __future__ import annotations
 import ast
 import dataclasses
 from typing import TYPE_CHECKING
+from typing import NamedTuple
+from typing import TypeAlias
 from typing import cast
 
 import numpy as np
@@ -828,6 +837,10 @@ class _Spread:
     groups: Mapping[int, str]
 
 
+# A combination of CTA-uniform symbols and the range that it has to lie in.
+_Range: TypeAlias = "tuple[tuple[tuple[str, int], ...], int | None, int | None]"
+
+
 @dataclasses.dataclass(frozen=True)
 class _Plan:
     """What the proof found: the store statements to stage, the span they
@@ -844,8 +857,24 @@ class _Plan:
     symbols: tuple[tuple[str, int], ...]
     lo: int
     length: int
-    guard: tuple[tuple[tuple[tuple[str, int], ...], int | None, int | None], ...]
+    guard: tuple[_Range, ...]
     spread: _Spread | None
+
+    @property
+    def image(self) -> int:
+        """The elements of the image, gaps included."""
+        if self.spread is None:
+            return self.length
+        return self.length + self.spread.pad * ((self.length - 1) // self.spread.period)
+
+
+class _Image(NamedTuple):
+    """The names in the staged code: the image of a tensor, the tensor's element that
+    the image begins with, and the test of a CTA that stages it (None if all do)."""
+
+    stage: str
+    base: str
+    full: str | None
 
 
 def lane_pair_packets(
@@ -920,13 +949,12 @@ def effect_free_call(call: ast.Call, packets: frozenset[str] | None) -> bool:
 
 def _store_sites(
     body: Sequence[ast.stmt], tensors: Collection[str], parameters: Collection[str]
-) -> tuple[str, list[ast.Expr]]:
-    """The tensor the kernel writes and its store statements (the effects
-    proof of the module docstring), else ``_Decline``."""
-    sites: list[ast.Expr] = []
-    pointers: set[int] = set()
+) -> dict[str, list[ast.Expr]]:
+    """The tensors the kernel writes, each with its store statements (the
+    effects proof of the module docstring), else ``_Decline``."""
+    sites: dict[str, list[ast.Expr]] = {}
+    pointers: dict[str, set[int]] = {}
     loop_calls: set[int] = set()
-    target: str | None = None
     for statement in ast.walk(ast.Module(body=list(body), type_ignores=[])):
         if isinstance(
             statement,
@@ -948,14 +976,15 @@ def _store_sites(
         if name is None or not name.endswith(".iterator"):
             raise _Decline
         name = name.removesuffix(".iterator")
-        if name not in tensors or target not in (None, name):
+        if name not in tensors:
             raise _Decline
-        target = name
-        sites.append(statement)
-        pointers.update(id(node) for node in ast.walk(access.pointer))
-    if target is None:
+        sites.setdefault(name, []).append(statement)
+        pointers.setdefault(name, set()).update(
+            id(node) for node in ast.walk(access.pointer)
+        )
+    if not sites:
         raise _Decline
-    stores = {id(site.value) for site in sites}
+    stores = {id(site.value) for stored in sites.values() for site in stored}
     # Trace-time lists (the loads a lane unroll issues first): appending a
     # value to one touches no memory.
     trace_lists = {
@@ -986,8 +1015,8 @@ def _store_sites(
                     continue
                 if is_store_call(node) or not effect_free_call(node, packets):
                     raise _Decline
-            elif isinstance(node, ast.Name) and node.id == target:
-                if id(node) not in pointers:
+            elif isinstance(node, ast.Name) and node.id in sites:
+                if id(node) not in pointers[node.id]:
                     raise _Decline
             elif isinstance(node, ast.Attribute) and node.attr == "iterator":
                 if not (isinstance(node.value, ast.Name) and node.value.id in tensors):
@@ -995,7 +1024,7 @@ def _store_sites(
             elif isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
                 if isinstance(node.value, ast.Name) and node.value.id in tensors:
                     raise _Decline
-    return target, sites
+    return sites
 
 
 def grid_admitted(blocks: int) -> bool:
@@ -1070,7 +1099,9 @@ def _prove(
     thread_block_dims: tuple[int, int, int],
     block_grid_dims: tuple[int, int, int],
     smem_budget: int,
-) -> _Plan:
+) -> tuple[_Plan, list[tuple[_Instance, np.ndarray]]]:
+    """The plan of ``tensor``'s stores, without gaps in its image (``_with_gaps``), and
+    the store executions of the CTA that it is read from."""
     interpreter = _Interpreter(
         tensor=tensor,
         sites={id(site) for site in sites},
@@ -1201,11 +1232,8 @@ def _prove(
         for name in used
     ):
         raise _Decline
-    spread = _bank_spread(executions, shape, lo, length, itemsize, smem_budget)
-    if spread is not None:
-        generated(length + spread.pad * ((length - 1) // spread.period))
-    return _Plan(
-        spread=spread,
+    plan = _Plan(
+        spread=None,
         staged=tuple(staged.values()),
         skipped=tuple(site for site in sites if id(site) not in staged),
         first_site=first_site,
@@ -1220,6 +1248,23 @@ def _prove(
             if low is not None or high is not None
         ),
     )
+    return plan, executions
+
+
+def _with_gaps(
+    plan: _Plan,
+    executions: Sequence[tuple[_Instance, np.ndarray]],
+    itemsize: int,
+    smem_budget: int,
+) -> _Plan:
+    """``plan`` with the gaps in its image that lower the bank conflicts of its stores
+    ``executions`` (``_bank_spread``), if the image then fits in ``smem_budget``."""
+    shape = executions[0][1].shape
+    spread = _bank_spread(
+        executions, shape, plan.lo, plan.length, itemsize, smem_budget
+    )
+    gapped = dataclasses.replace(plan, spread=spread)
+    return gapped if _in_range(gapped.image, _INDEX_RANGE) else plan
 
 
 def _warp_words(positions: np.ndarray, live: np.ndarray, itemsize: int) -> np.ndarray:
@@ -1402,10 +1447,11 @@ def stage_cta_stores(
     dtype_str: Callable[[torch.dtype], str],
     smem_budget: int,
     new_var: Callable[[str], str],
+    apart_in_every_call: Callable[[Collection[torch.Tensor]], bool],
 ) -> bool:
     """Stage the stores of the kernel ``body`` (in place) when the proofs of
-    the module docstring hold; False, with ``body`` as it was, when one does
-    not.
+    the module docstring hold for every tensor that it stores into; False, with
+    ``body`` as it was, when one does not.
 
     ``tensors`` are the kernel's tensor arguments by name, ``parameters``
     the names of all its parameters (``lane_pair_packets``), ``base_aligned``
@@ -1413,7 +1459,9 @@ def stage_cta_stores(
     ``thread_block_dims`` the proven launch shape and ``block_grid_dims`` the
     proven static block grid (each None when unproven), ``index_type`` and
     ``dtype_str`` the backend's spellings of its index type and of a
-    tensor's element type.
+    tensor's element type, and ``apart_in_every_call`` whether the stores into
+    several tensors may change their order in every call of the code
+    (``lane_memory_order.stores_keep_apart_in_every_call``).
     """
     if thread_block_dims is None or block_grid_dims is None:
         return False
@@ -1421,12 +1469,10 @@ def stage_cta_stores(
     # image from, and nothing to stage.
     if not grid_admitted(int(np.prod(block_grid_dims))):
         return False
+    proven: dict[str, tuple[_Plan, list[tuple[_Instance, np.ndarray]]]] = {}
     try:
-        tensor, sites = _store_sites(body, tensors, parameters)
-        dtype = tensors[tensor].dtype
-        if dtype not in _CUTE_VECTOR_UNROLL_CARRIER or not base_aligned(
-            tensors[tensor]
-        ):
+        stores = _store_sites(body, tensors, parameters)
+        if not apart_in_every_call([tensors[tensor] for tensor in stores]):
             return False
         named = {
             node.id
@@ -1434,41 +1480,138 @@ def stage_cta_stores(
             for node in ast.walk(statement)
             if isinstance(node, ast.Name) and node.id in tensors
         }
-        if any(
-            frozenset((tensor, other)) not in proven_disjoint_tensor_pairs
-            for other in named - {tensor}
-        ):
-            return False
-        plan = _prove(
-            body,
-            tensor=tensor,
-            sites=sites,
-            itemsize=dtype.itemsize,
-            strides=proven_tensor_stride_values,
-            constexpr_values=constexpr_values,
-            thread_block_dims=thread_block_dims,
-            block_grid_dims=block_grid_dims,
-            smem_budget=smem_budget,
-        )
+        for tensor, sites in stores.items():
+            dtype = tensors[tensor].dtype
+            if dtype not in _CUTE_VECTOR_UNROLL_CARRIER or not base_aligned(
+                tensors[tensor]
+            ):
+                return False
+            if any(
+                frozenset((tensor, other)) not in proven_disjoint_tensor_pairs
+                for other in named - {tensor}
+            ):
+                return False
+            proven[tensor] = _prove(
+                body,
+                tensor=tensor,
+                sites=sites,
+                itemsize=dtype.itemsize,
+                strides=proven_tensor_stride_values,
+                constexpr_values=constexpr_values,
+                thread_block_dims=thread_block_dims,
+                block_grid_dims=block_grid_dims,
+                # (What the images so far leave of it.)
+                smem_budget=smem_budget,
+            )
+            smem_budget -= proven[tensor][0].image * dtype.itemsize
     except _Decline:
         return False
-    stage = new_var("_cta_stage")
-    base = new_var("_cta_stage_base")
-    full = new_var("_cta_stage_full") if plan.guard else None
-    carrier = _CUTE_VECTOR_UNROLL_CARRIER[dtype]
-    width = PACKET_BYTES // dtype.itemsize
-    element = dtype_str(dtype)
 
-    # The store statements: into the image at the element's offset in the
-    # span, and (a CTA that does not stage) through the address as before.
+    # The gaps take what the images of all tensors leave.
+    plans: dict[str, _Plan] = {}
+    for tensor, (plan, executions) in proven.items():
+        itemsize = tensors[tensor].dtype.itemsize
+        plans[tensor] = _with_gaps(
+            plan, executions, itemsize, smem_budget + plan.image * itemsize
+        )
+        smem_budget -= (plans[tensor].image - plan.image) * itemsize
+
+    # Each image is set up ahead of the first store into it, where its proof has the
+    # symbols that it reads.  Tensors with one test share it: the first of them asks.
+    images: dict[str, _Image] = {}
+    tests: dict[object, str] = {}
+    setups: list[tuple[int, list[str]]] = []
+    replacements: dict[int, ast.stmt] = {}
+    plans = dict(sorted(plans.items(), key=lambda item: item[1].first_site))
+    for tensor, plan in plans.items():
+        stage, base = new_var("_cta_stage"), new_var("_cta_stage_base")
+        allocation = (
+            f"cute.arch.alloc_smem({dtype_str(tensors[tensor].dtype)}, {plan.image}, "
+            f"alignment={PACKET_BYTES})"
+        )
+        setup = [
+            f"{stage} = {allocation}",
+            f"{base} = {_combination_source(plan.symbols, index_type, plan.lo)}",
+        ]
+        if plan.guard and plan.guard not in tests:
+            tests[plan.guard] = new_var("_cta_stage_full")
+            setup.append(
+                f"{tests[plan.guard]} = {_guard_source(plan.guard, index_type)}"
+            )
+        setups.append((plan.first_site, setup))
+        images[tensor] = _Image(stage, base, tests.get(plan.guard))
+        replacements |= _staged_statements(
+            tensor, plan, images[tensor], proven_tensor_stride_values, index_type
+        )
+    for statements in statement_lists(body):
+        statements[:] = [replacements.get(id(stmt), stmt) for stmt in statements]
+    # (From the last one on, so that the positions of the others stay.)
+    for position, setup in reversed(setups):
+        body[position:position] = [statement_from_string(line) for line in setup]
+
+    x, y, _ = thread_block_dims
+    tid = new_var("_cta_stage_thread")
+    linear = " + ".join(
+        f"cutlass.Int32(cute.arch.thread_idx()[{axis}]) * {scale}"
+        for axis, scale in enumerate((1, x, x * y))
+        if thread_block_dims[axis] > 1
+    )
+    flush: list[ast.stmt] = [
+        statement_from_string("cute.arch.sync_threads()"),
+        statement_from_string(f"{tid} = {linear or 'cutlass.Int32(0)'}"),
+    ]
+    # A test that all tensors share holds for the barrier as well.
+    used = {image.full for image in images.values()}
+    shared = used.pop() if len(used) == 1 else None
+    for tensor, plan in plans.items():
+        moves = _flush(
+            tensor,
+            plan,
+            images[tensor],
+            tensors[tensor].dtype,
+            tid,
+            int(np.prod(thread_block_dims)),
+            index_type,
+            new_var,
+        )
+        full = images[tensor].full
+        if full is not None and shared is None:
+            moves = [_if(full, moves, [])]
+        flush.extend(moves)
+    body.extend(flush if shared is None else [_if(shared, flush, [])])
+    return True
+
+
+def _guard_source(guard: Collection[_Range], index_type: str) -> str:
+    """The test of ``_Plan.guard`` as source."""
+    tests = []
+    for combination, low, high in guard:
+        value = _combination_source(combination, index_type)
+        if low is not None:
+            tests.append(f"({value} >= {low})")
+        if high is not None:
+            tests.append(f"({value} < {high})")
+    return " & ".join(tests)
+
+
+def _staged_statements(
+    tensor: str,
+    plan: _Plan,
+    image: _Image,
+    strides: Mapping[tuple[str, int], int],
+    index_type: str,
+) -> dict[int, ast.stmt]:
+    """What replaces the store statements into ``tensor``, by the ``id`` of each: a store
+    into the image at the element's offset in the span, and (a CTA that does not stage)
+    through the address as before."""
+    stage, base, full = image
     replacements: dict[int, ast.stmt] = {}
     for site in plan.staged:
         call = cast("ast.Call", site.value)
         terms = _pointer_terms(cast("ast.Attribute", call.func).value, tensor)
         assert terms is not None
         offset = " + ".join(
-            ast.unparse(_with_static_strides(term, proven_tensor_stride_values))
-            for term in terms
+            ast.unparse(_with_static_strides(term, strides)) for term in terms
         )
         gap = (
             ""
@@ -1485,46 +1628,26 @@ def stage_cta_stores(
     for site in plan.skipped if full is None else ():
         # No CTA runs this store: its mask never holds.
         replacements[id(site)] = ast.Pass()
-    for statements in statement_lists(body):
-        statements[:] = [replacements.get(id(stmt), stmt) for stmt in statements]
+    return replacements
 
-    image = plan.length
-    if plan.spread is not None:
-        image += plan.spread.pad * ((plan.length - 1) // plan.spread.period)
-    allocation = f"cute.arch.alloc_smem({element}, {image}, alignment={PACKET_BYTES})"
-    setup = [
-        f"{stage} = {allocation}",
-        f"{base} = {_combination_source(plan.symbols, index_type, plan.lo)}",
-    ]
-    if full is not None:
-        tests = []
-        for combination, low, high in plan.guard:
-            value = _combination_source(combination, index_type)
-            if low is not None:
-                tests.append(f"({value} >= {low})")
-            if high is not None:
-                tests.append(f"({value} < {high})")
-        setup.append(f"{full} = {' & '.join(tests)}")
-    body[plan.first_site : plan.first_site] = [
-        statement_from_string(line) for line in setup
-    ]
 
-    # The flush: thread ``t`` moves packets ``t``, ``t + T``, ..., so a warp
-    # writes 32 consecutive packets per store instruction.
-    x, y, _ = thread_block_dims
-    threads = int(np.prod(thread_block_dims))
+def _flush(
+    tensor: str,
+    plan: _Plan,
+    image: _Image,
+    dtype: torch.dtype,
+    tid: str,
+    threads: int,
+    index_type: str,
+    new_var: Callable[[str], str],
+) -> list[ast.stmt]:
+    """The packets of ``tensor``'s image: thread ``t`` of ``threads`` moves packets
+    ``t``, ``t + T``, ..., so a warp writes 32 consecutive packets per store
+    instruction."""
+    width = PACKET_BYTES // dtype.itemsize
+    vector = vector_type_source(width, _CUTE_VECTOR_UNROLL_CARRIER[dtype])
     packets = plan.length // width
-    tid = new_var("_cta_stage_thread")
-    linear = " + ".join(
-        f"cutlass.Int32(cute.arch.thread_idx()[{axis}]) * {scale}"
-        for axis, scale in enumerate((1, x, x * y))
-        if thread_block_dims[axis] > 1
-    )
-    flush: list[ast.stmt] = [
-        statement_from_string("cute.arch.sync_threads()"),
-        statement_from_string(f"{tid} = {linear or 'cutlass.Int32(0)'}"),
-    ]
-    vector = vector_type_source(width, carrier)
+    flush: list[ast.stmt] = []
     for first in range(0, packets, threads):
         packet = new_var("_cta_stage_packet")
         source = f"({tid} + {first})"
@@ -1538,10 +1661,11 @@ def stage_cta_stores(
             )
         moves = [
             statement_from_string(
-                f"{packet} = cute.arch.load({stage} + {source} * {width}, {vector})"
+                f"{packet} = cute.arch.load({image.stage} + {source} * {width}, "
+                f"{vector})"
             ),
             statement_from_string(
-                f"cute.arch.store({tensor}.iterator + ({base} + "
+                f"cute.arch.store({tensor}.iterator + ({image.base} + "
                 f"{index_type}(({tid} + {first}) * {width})), {packet})"
             ),
         ]
@@ -1550,8 +1674,7 @@ def stage_cta_stores(
             flush.append(_if(f"{tid} < {packets - first}", moves, []))
         else:
             flush.extend(moves)
-    body.extend(flush if full is None else [_if(full, flush, [])])
-    return True
+    return flush
 
 
 def _with_static_strides(

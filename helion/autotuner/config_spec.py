@@ -1772,8 +1772,8 @@ class ConfigSpec:
         # (``transposed_sum_sites``).
         self.cute_transposed_sum_sites = False
         # Set by DeviceIR analysis: a store of rank 3 or more, every dim a
-        # tile's, into the kernel's only stored tensor (which no access
-        # loads), of a dtype with 16-byte packets, beside a load over the
+        # tile's, into each stored tensor (none of which an access loads),
+        # of a dtype with 16-byte packets, beside a load over the
         # same tiles, in a pointwise kernel with static shapes: the
         # structure of a batched layout change, where the threads that read
         # whole cache lines scatter the stores, so ``cute_staged_store`` is

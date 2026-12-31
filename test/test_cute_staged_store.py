@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import math
+import re
 import textwrap
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ from helion._compiler.cute.autotune.heuristics import cute as heuristics
 from helion._compiler.cute.pair_lane_math import _LIBRARY_PAIRS
 from helion._compiler.cute.staged_stores import stage_cta_stores
 from helion._testing import cpu_render_target
+from helion._testing.cute_codegen import codes_not_held_to_the_storage_facts
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.unfold_kernels import register_tile_config
 from helion._testing.unfold_kernels import sliding_windows
@@ -324,8 +326,82 @@ def test_an_image_over_the_shared_memory_budget_declines() -> None:
     )
 
 
-def test_a_second_output_declines() -> None:
-    _declines(sliding_windows_and_copy, (_windows(), 3, 1), _TILE)
+def test_two_outputs_get_an_image_each_and_share_the_barrier() -> None:
+    code = _code(sliding_windows_and_copy, (_windows(), 3, 1), _TILE)
+    assert code.count("cute.arch.alloc_smem(cutlass.BFloat16, 192, alignment=16)") == 2
+    assert code.count("cute.arch.sync_threads()") == 1
+    staged, flush = code.split("cute.arch.sync_threads()")
+    for output, stage in (("out", "_cta_stage"), ("first", "_cta_stage_1")):
+        assert staged.count(f"({stage} + (") == 3
+        assert f"{output}.iterator" not in staged
+        assert flush.count(f"cute.arch.load({stage} + ") == 3
+        assert flush.count(f"cute.arch.store({output}.iterator + ") == 3
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _windows_and_negated_into(
+    flat: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+) -> None:
+    for tile_n, tile_k in hl.tile([128, 4]):
+        value = flat[tile_n.index[:, None] + 128 * tile_k.index[None, :]]
+        a[tile_n, 0, tile_k] = value
+        b[tile_n, 0, tile_k] = -value
+        b[tile_n, 1, tile_k] = -value
+        a[tile_n, 1, tile_k] = value
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _windows_and_negated(flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    a = torch.empty([128, 2, 4], dtype=flat.dtype, device=flat.device)
+    b = torch.empty([128, 2, 4], dtype=flat.dtype, device=flat.device)
+    for tile_n, tile_k in hl.tile([128, 4]):
+        value = flat[tile_n.index[:, None] + 128 * tile_k.index[None, :]]
+        a[tile_n, 0, tile_k] = value
+        b[tile_n, 0, tile_k] = -value
+        b[tile_n, 1, tile_k] = -value
+        a[tile_n, 1, tile_k] = value
+    return a, b
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["arguments", "allocations"])
+def test_code_that_asks_no_call_stages_only_outputs_of_its_own(own: bool) -> None:
+    # An ahead-of-time export without a policy and a captured graph ask no call whether
+    # its outputs are one tensor.  With ``f(flat, out, out)`` the last store of an element
+    # is ``a``'s, and a flush of ``b`` behind that of ``a`` would overwrite it.
+    flat = torch.empty(512, dtype=torch.bfloat16)
+    outputs = [torch.empty(128, 2, 4, dtype=torch.bfloat16) for _ in range(2)]
+    options = {
+        "block_sizes": [32, 4],
+        "num_threads": [32, 4],
+        "cute_staged_store": True,
+    }
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = (
+            _bound(_windows_and_negated, (flat,))
+            if own
+            else _bound(_windows_and_negated_into, (flat, *outputs))
+        )
+        config = bound.config_spec.normalized_config(helion.Config.from_dict(options))
+
+        def images() -> int:
+            return bound.to_code(config).count("cute.arch.alloc_smem(")
+
+        assert images() == 2
+        staged = {}
+        for served, entered in codes_not_held_to_the_storage_facts(bound).items():
+            with entered():
+                staged[served] = images()
+        bound.config_spec.unversioned_aot_owner = True
+        staged["a bundle that took the binding"] = images()
+    assert staged == dict.fromkeys(staged, 2 if own else 0)
+
+
+def test_images_that_exceed_the_budget_together_decline() -> None:
+    # 32 KiB of images for each output, of 48 KiB for both.
+    config = register_tile_config(threads=128, window_block=4, block_sizes=[4096, 4])
+    windows = (_windows(4, 64, 16), 4, 1)
+    assert "_cta_stage" in _code(sliding_windows, windows, config)
+    _declines(sliding_windows_and_copy, windows, config)
 
 
 def test_an_output_that_may_alias_the_input_declines() -> None:
@@ -383,6 +459,7 @@ def _stage(source: str, **overrides: Any) -> tuple[bool, str]:
         "dtype_str": lambda dtype: "cutlass.BFloat16",
         "smem_budget": 49152,
         "new_var": lambda name: f"{name}_{next(names)}",
+        "apart_in_every_call": lambda stored: True,
     }
     staged = stage_cta_stores(body, **{**arguments, **overrides})
     return staged, ast.unparse(ast.Module(body=body, type_ignores=[]))
@@ -699,6 +776,124 @@ def test_the_proof_declines(source: str, overrides: dict[str, Any]) -> None:
     staged, code = _stage(source, **overrides)
     assert not staged
     assert code == before
+
+
+_TWO_OUTPUTS = {
+    "tensors": {
+        "out": torch.empty(24, 2, dtype=torch.bfloat16),
+        "wide": torch.empty(24, 2),
+        "x": torch.empty(48, dtype=torch.bfloat16),
+    },
+    "parameters": {"out", "wide", "x"},
+    "proven_tensor_stride_values": {
+        ("out", 0): 2,
+        ("out", 1): 1,
+        ("wide", 0): 2,
+        ("wide", 1): 1,
+    },
+    "dtype_str": lambda dtype: "cutlass." + str(dtype).split(".")[1],
+}
+_APART = {frozenset(pair) for pair in (("out", "x"), ("wide", "x"), ("out", "wide"))}
+_WIDE_STORE = _STORE.replace("(out.", "(wide.").replace("cutlass.BFloat16", "")
+
+
+def test_the_proof_stages_two_outputs_of_different_types() -> None:
+    source = _ROWS.format(store=_STORE + "\n        " + _WIDE_STORE)
+    staged, code = _stage(source, proven_disjoint_tensor_pairs=_APART, **_TWO_OUTPUTS)
+    assert staged
+    assert "alloc_smem(cutlass.bfloat16, 8, alignment=16)" in code
+    assert "alloc_smem(cutlass.float32, 8, alignment=16)" in code
+    # 8 elements: one packet as bf16 and two as fp32, for 4 threads.
+    flush = code[code.index("sync_threads()") :]
+    assert "< 1:" in flush and "< 2:" in flush
+    assert flush.count("cute.arch.store(") == 2
+
+
+def test_outputs_with_the_same_partial_tiles_share_the_test() -> None:
+    # 22 rows in tiles of 4: the last block stages neither output.
+    mask = "if indices_0 < 22:\n            "
+    source = _ROWS.format(store=f"{mask}{_STORE}\n        {mask}{_WIDE_STORE}")
+    staged, code = _stage(source, proven_disjoint_tensor_pairs=_APART, **_TWO_OUTPUTS)
+    assert staged
+    (test,) = re.findall(r"^(_cta_stage_full_\d+) = ", code, re.MULTILINE)
+    # (two stores and what follows them, the barrier included)
+    assert code.count(f"if {test}:") == 3
+    assert code.index(f"\nif {test}:\n    cute.arch.sync_threads()") > 0
+
+
+def test_an_output_without_partial_tiles_flushes_in_every_block() -> None:
+    mask = "if indices_0 < 22:\n            "
+    source = _ROWS.format(store=f"{mask}{_STORE}\n        {_WIDE_STORE}")
+    staged, code = _stage(source, proven_disjoint_tensor_pairs=_APART, **_TWO_OUTPUTS)
+    assert staged
+    (test,) = re.findall(r"^(_cta_stage_full_\d+) = ", code, re.MULTILINE)
+    _, flush = code.split("\ncute.arch.sync_threads()\n")
+    narrow = flush.index(f"\nif {test}:\n")
+    assert narrow < flush.index("cute.arch.store(out.iterator")
+    assert re.search(r"^if _cta_stage_thread_\d+ < 2:$", flush, re.MULTILINE)
+
+
+@pytest.mark.parametrize(
+    ("budget", "offered", "images"),
+    [
+        pytest.param(95, [], None, id="too_little"),
+        pytest.param(96, [32, 64], [16, 16], id="the_images_alone"),
+        # The gap of the first image takes what the two leave.
+        pytest.param(112, [48, 64], [24, 16], id="one_gap"),
+        pytest.param(128, [64, 80], [24, 20], id="two_gaps"),
+    ],
+)
+def test_the_gaps_take_what_the_images_leave(
+    monkeypatch: pytest.MonkeyPatch,
+    budget: int,
+    offered: list[int],
+    images: list[int] | None,
+) -> None:
+    # The images need 32 and 64 bytes, and each would have a gap of one packet.
+    budgets = []
+
+    def spread(
+        executions: Any, shape: Any, lo: int, length: int, itemsize: int, budget: int
+    ) -> staged_stores._Spread | None:
+        budgets.append(budget)
+        if length * itemsize + 16 > budget:
+            return None
+        # A thread stores two elements, so four threads fill a period.
+        group = "cutlass.Int32(cute.arch.thread_idx()[0]) // 4"
+        groups = {id(instance.site): group for instance, _ in executions}
+        return staged_stores._Spread(8, 16 // itemsize, groups)
+
+    monkeypatch.setattr(staged_stores, "_bank_spread", spread)
+    source = _ROWS.format(store=_STORE + "\n        " + _WIDE_STORE)
+    overrides = {
+        "proven_disjoint_tensor_pairs": _APART,
+        "constexpr_values": {"_BLOCK_SIZE_0": 8},
+        "thread_block_dims": (8, 1, 1),
+        "block_grid_dims": (3, 1, 1),
+        **_TWO_OUTPUTS,
+    }
+    staged, code = _stage(source, smem_budget=budget, **overrides)
+    assert staged == (images is not None) and budgets == offered
+    sizes = re.findall(r"alloc_smem\([\w.]+, (\d+)", code)
+    assert [int(size) for size in sizes] == (images or [])
+
+
+@pytest.mark.parametrize("pair", [("out", "wide"), ("wide", "x")])
+def test_the_proof_declines_outputs_that_may_meet(pair: tuple[str, str]) -> None:
+    source = _ROWS.format(store=_STORE + "\n        " + _WIDE_STORE)
+    apart = _APART - {frozenset(pair)}
+    staged, code = _stage(source, proven_disjoint_tensor_pairs=apart, **_TWO_OUTPUTS)
+    assert not staged
+    assert "alloc_smem" not in code
+
+
+def test_the_proof_declines_one_output_that_reads_another() -> None:
+    # The second store would read ``out`` ahead of its flush.
+    load = "(out.iterator + cutlass.Int32(indices_0) * 2).load()"
+    source = _ROWS.format(
+        store=_STORE + "\n        " + _WIDE_STORE.replace("value", load)
+    )
+    assert not _stage(source, proven_disjoint_tensor_pairs=_APART, **_TWO_OUTPUTS)[0]
 
 
 def test_the_proof_guards_tiles_past_the_end() -> None:
@@ -1486,10 +1681,10 @@ def _windows_and_row_into(
 
 
 def test_no_register_tile_is_seeded_for_a_kernel_with_a_second_output() -> None:
-    """The staged store declines a kernel that writes two tensors, and the
-    register tile without it is the layout's slowest form: the seed asks
-    for one output, although only one store is along the gather's lane
-    tile."""
+    """The staged store declines this kernel, whose second output is stored in
+    packets already, and the register tile without it is the layout's slowest
+    form: the seed asks for one output, although only one store is along the
+    gather's lane tile."""
     flat = torch.empty(_FLAT, dtype=torch.bfloat16)
     out = torch.empty(_OUT, dtype=torch.bfloat16)
     row = torch.empty(_OUT[0], dtype=torch.bfloat16)

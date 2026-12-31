@@ -40,6 +40,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import multi_shape_fingerprint
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows_transposed
+from helion.autotuner.aot_cache import AOTAutotuneCache
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import ReductionLoopSpec
@@ -3779,10 +3780,126 @@ def test_the_staged_seed_opens_no_knob() -> None:
         ] == [1, 0, 0, 0, 0, 0, 0]
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_twice(
+    x: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    """One ``[N, C, S]`` tensor stored channels-last in two types."""
+    for tile_n, tile_s, tile_c in hl.tile(out.shape):
+        value = x[tile_n, tile_c, tile_s].permute(0, 2, 1)
+        out[tile_n, tile_s, tile_c] = value
+        other[tile_n, tile_s, tile_c] = value.to(other.dtype)
+
+
+@pytest.mark.parametrize(
+    ("other", "seeded"),
+    [
+        pytest.param(torch.empty(4, 64, 96, dtype=torch.bfloat16), True, id="bf16"),
+        pytest.param(torch.empty(4, 64, 96), True, id="fp32"),
+        # The second output is contiguous along the load's tile.
+        pytest.param(
+            torch.empty(4, 96, 64, dtype=torch.bfloat16).permute(0, 2, 1),
+            False,
+            id="in_the_layout_of_the_input",
+        ),
+        # Its rows begin 2 bytes into a packet.
+        pytest.param(
+            torch.empty(4 * 64 * 96 + 8, dtype=torch.bfloat16)[1:-7].view(4, 64, 96),
+            False,
+            id="off_a_packet",
+        ),
+    ],
+)
+def test_two_stores_of_one_layout_change_get_the_staged_seed(
+    other: torch.Tensor, seeded: bool
+) -> None:
+    args = (torch.empty(4, 96, 64), torch.empty(4, 64, 96), other)
+    with cpu_render_target():
+        bound = cpu_bind(_channels_last_twice, args)
+        assert bound.config_spec.cute_staged_batched_store_sites
+        seeds = _staged_seeds(bound)
+        assert len(seeds) == seeded
+        for seed in seeds:
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**seed))
+            )
+            assert code.count("cute.arch.alloc_smem(") == 2
+            assert code.count("cute.arch.sync_threads()") == 1
+            assert ".load()" not in code
+
+
+def test_an_export_plants_no_staged_seed_for_two_arguments() -> None:
+    args = (torch.empty(4, 96, 64), torch.empty(4, 64, 96), torch.empty(4, 64, 96))
+    with cpu_render_target():
+        bound = cpu_bind(_channels_last_twice, args)
+        assert len(_staged_seeds(bound)) == 1
+        host = bound.host_function
+        with bound.env, host:
+            heuristic = CuteTransposedStoreSeedsHeuristic
+            assert heuristic._staged_layout(bound.env, host.device_ir) is not None
+            bound.config_spec.unversioned_aot_owner = True
+            assert heuristic._staged_layout(bound.env, host.device_ir) is None
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_into_a_view(
+    x: torch.Tensor, out: torch.Tensor, others: torch.Tensor
+) -> None:
+    other = others[1:]
+    for tile_n, tile_s, tile_c in hl.tile(out.shape):
+        value = x[tile_n, tile_c, tile_s].permute(0, 2, 1)
+        out[tile_n, tile_s, tile_c] = value
+        other[tile_n, tile_s, tile_c] = value
+
+
+def test_a_cache_that_takes_the_binding_later_drops_that_seed() -> None:
+    # Only the staged seed rests on an address here: the others that do are planted for
+    # arguments and the kernel's own tensors, not for a view (``addresses_are_traced``).
+    args = (torch.empty(4, 96, 64), torch.empty(4, 64, 96), torch.empty(5, 64, 96))
+    with cpu_render_target():
+        bound = cpu_bind(_channels_last_into_a_view, args)
+        assert len(_staged_seeds(bound)) == 1
+        cache = object.__new__(AOTAutotuneCache)
+        cache.kernel = bound
+        cache._hold_to_exported_code(bound, args)
+        assert not _staged_seeds(bound)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_thrice(
+    x: torch.Tensor, out: torch.Tensor, others: list[torch.Tensor]
+) -> None:
+    for tile_n, tile_s, tile_c in hl.tile(out.shape):
+        value = x[tile_n, tile_c, tile_s].permute(0, 2, 1)
+        out[tile_n, tile_s, tile_c] = value
+        others[0][tile_n, tile_s, tile_c] = value * 2
+        others[1][tile_n, tile_s, tile_c] = value * 3
+
+
+def test_two_outputs_in_one_argument_are_no_site() -> None:
+    # Nothing tells the members of a list apart, so the pass would decline.
+    out, *others = (torch.empty(4, 64, 96) for _ in range(3))
+    with cpu_render_target():
+        bound = cpu_bind(_channels_last_thrice, (torch.empty(4, 96, 64), out, others))
+        assert not bound.config_spec.cute_staged_batched_store_sites
+
+
+def test_the_images_of_two_stores_share_the_seeds_budget() -> None:
+    # The seed's tile holds whole rows of the store: 32 x 128 elements here, 16 KiB of
+    # fp32 or 8 KiB of bf16. The images of all stores may take 24 KiB.
+    x = torch.empty(4, 128, 128)
+    fp32 = torch.empty(4, 128, 128)
+    with cpu_render_target():
+        assert len(_staged_seeds(cpu_bind(_channels_last_into, (x, fp32)))) == 1
+        for other, seeded in ((fp32.bfloat16(), True), (fp32.clone(), False)):
+            bound = cpu_bind(_channels_last_twice, (x, fp32, other))
+            assert len(_staged_seeds(bound)) == seeded
+
+
 def test_a_layout_change_beside_other_loads_gets_the_knob_without_the_seed() -> None:
     """Two loads stored channels-last, at a shape where one load gets the
     seed: the staged store can stage it, so the knob is offered, but the
-    seed is proven for a pure layout change, one load and one store.  The
+    seed is proven for a pure layout change, one load and its stores.  The
     sum of two loads computes; the selection between two loads moves values
     only and is declined for its second load."""
     x = torch.empty(4, 96, 64, dtype=torch.bfloat16)

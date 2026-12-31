@@ -1225,7 +1225,8 @@ class Config(Mapping[str, object]):
                 their elements into the image, meet at one barrier, and
                 flush it as 16-byte packets, each warp writing 32 consecutive
                 packets, so that every 32-byte sector of the output is sent
-                to L2 once however the threads' own elements lie in it.  For
+                to L2 once however the threads' own elements lie in it.
+                Several outputs get an image each and share the barrier.  For
                 a kernel whose loads are contiguous along one tile and whose
                 stores along another (an unfold or sliding window, ``out[n,
                 k] = x[n + c * k]``) this is what lets the loads be packets.
@@ -1234,18 +1235,19 @@ class Config(Mapping[str, object]):
                 policy whatever ``cute_store_policy`` says, so on a staged
                 kernel that option changes nothing.  Applied only where the
                 generated kernel is proven to write one contiguous,
-                16-byte-aligned span of a single output per block, each
-                element once, into a tensor no load can alias, at static
-                shapes; a block with a partial tile keeps its direct stores,
-                and where the proof fails the code is the knob-off code.
+                16-byte-aligned span of each output per block, each
+                element once, into a tensor that no load or other output can
+                alias, at static shapes; a block with a partial tile keeps
+                its direct stores, and where the proof fails for one output
+                the code is the knob-off code.
                 One barrier and ``tile elements x element size`` bytes of
-                shared memory per block, plus gaps of one to four packets
-                where the output's own layout would send a warp's stores to
-                one shared-memory bank (rows a multiple of 128 bytes apart):
-                at most 48 KiB, gaps included.  Off by default;
+                shared memory per block and output, plus gaps of one to four
+                packets where the output's own layout would send a warp's
+                stores to one shared-memory bank (rows a multiple of 128 bytes
+                apart): at most 48 KiB in total, gaps included.  Off by default;
                 offered to the autotuner on kernels with static shapes that
                 gather a flattened tensor along one tile and store along
-                another, and on pointwise kernels that store one tensor of
+                another, and on pointwise kernels that store tensors of
                 rank 3 or more, every dim a tile's, beside a load over the
                 same tiles (the structure of a layout change such as NCHW
                 to channels-last, which the knob is for; there the

@@ -18007,9 +18007,10 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             for site in sites
             if (source := node_tensor(site.gather.args[0])) is not None
         ]
-        # The staged store declines a kernel that stores into anything but
-        # the one output, and without it this layout is the slowest: no seed
-        # for such a kernel.
+        # Whether a block can stage another output, too, shows only once the
+        # config is rendered, and without the staged store this layout is the
+        # slowest: no seed for a kernel that stores into anything but the one
+        # output.
         if any(
             node.op == "call_function"
             and node.target is language_store
