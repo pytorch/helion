@@ -426,6 +426,7 @@ def _wide_row_seed(bound: Any) -> dict[str, object]:
     )
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_a_concatenation_gets_the_wide_row_cta_with_16_byte_packets() -> None:
     """24 + 24 bf16 channels: the wide-row seed takes 32 of the 48 as two
     32-byte packets per row, on two lane threads.  This seed keeps its rows
@@ -694,22 +695,15 @@ def test_parts_of_20_and_28_would_load_one_element_at_a_time() -> None:
     assert code.count(".load() if ") == 3
 
 
-def test_no_seed_for_a_load_behind_an_exact_gelu() -> None:
-    """The lowering emits the exact GELU as a call of a helper that it does
-    not prove free of effects, and loads no packet above it: the seed's
-    config would render the load behind the GELU one element at a time, so
-    the kernel gets no seed.  With the GELU behind both loads it gets the
-    seed, and both are packets."""
-    bound = _bind(_gelu_between_loads, (512, 24), (512, 24))
-    _assert_no_seed(bound)
-    code = _refused_seed_code(bound)
-    assert code.count("_cute_load_v16b_if(") == 1
-    assert code.count(".load() if ") == 1
-    behind = _bind(_gelu_behind_loads, (512, 24), (512, 24))
-    (seed,) = _masked_row_seeds(behind)
-    code = behind.to_code(helion.Config.from_dict(seed))
-    assert code.count("_cute_load_v16b_if(") == 2
-    assert ".load() if " not in code
+def test_a_load_behind_an_exact_gelu_is_a_packet() -> None:
+    """The lowering emits the exact GELU as a call of a helper, which has no
+    effect: a load behind it is a packet, as one ahead of it is."""
+    for kernel in (_gelu_between_loads, _gelu_behind_loads):
+        bound = _bind(kernel, (512, 24), (512, 24))
+        (seed,) = _masked_row_seeds(bound)
+        code = bound.to_code(helion.Config.from_dict(seed))
+        assert code.count("_cute_load_v16b_if(") == 2
+        assert ".load() if " not in code
 
 
 def test_no_seed_for_a_part_stored_in_every_other_column() -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import struct
 
+import numpy as np
 import pytest
 import torch
 
@@ -12,11 +13,242 @@ from helion.autotuner import PowerOfTwoFragment
 import helion.language as hl
 from helion.runtime.pallas.launcher import _LauncherFastPath
 from helion.runtime.pallas.launcher import _pallas_collect_outputs
+from helion.runtime.pallas.launcher import _pallas_fp16_projection_layout
+from helion.runtime.pallas.launcher import _pallas_grid_covers_output
+from helion.runtime.pallas.launcher import _pallas_grid_repeats_panel
 from helion.runtime.pallas.launcher import _pallas_invoke_and_return_fast
 from helion.runtime.pallas.launcher import default_pallas_launcher
 
 pytestmark = pytest.mark.cpu_only
 META_DEVICE = torch.device("meta")
+
+
+@onlyBackends(["pallas"])
+def test_fp16_projection_mosaic_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise both an output-only gather and an in-place scatter on CPU."""
+    import jax
+    from jax._src.pallas.mosaic.tpu_info import registry
+    from jax.experimental.pallas import tpu as pltpu
+    import jax.numpy as jnp
+
+    from helion.runtime.pallas import launcher
+
+    # Trace the actual TPU lowering. The interpreter permits FP16 arguments
+    # that Mosaic rejects even if every VMEM load uses an integer view.
+    monkeypatch.setenv("HELION_PALLAS_INTERPRET", "0")
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setitem(registry, "cpu", lambda: info)
+    monkeypatch.setattr(launcher, "_CACHED_VMEM_LIMIT_BYTES", None)
+
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[128, 128]),
+    )
+    def project(table, rows, dst):
+        out = torch.empty_like(table)
+        for m, n in hl.tile([rows.size(0) - 1, table.size(1)]):
+            index = rows[m]
+            out[m, n] = table[index, n]
+            dst[index, n] = table[m, n]
+        return out, dst
+
+    table = jax.ShapeDtypeStruct((128, 128), jnp.float16)
+    rows = jax.ShapeDtypeStruct((128,), jnp.int32)
+    trace = jax.jit(project.jax_fn).trace(table, rows, table)
+    lowered = trace.lower(lowering_platforms=("tpu",))
+    assert lowered.out_info == (table, table)
+    hlo = lowered.as_text()
+    (call,) = (line for line in hlo.splitlines() if "@tpu_custom_call(" in line)
+    assert call.count("tensor<64x128xi32>") == 4
+    assert "tensor<128xi32>" in call
+    # All reshapes and transposes operate on integer words. No BF16
+    # transfer can canonicalize a NaN or flush an FP16 bit pattern.
+    assert "xbf16>" not in hlo
+    assert hlo.count("stablehlo.bitcast_convert") == 8
+
+    # Direct loads of a resident table can require padding before packing.
+    # The padding itself must preserve all words, including NaN payloads.
+    partial = jax.ShapeDtypeStruct((129, 128), jnp.float16)
+    trace = jax.jit(project.jax_fn).trace(partial, rows, partial)
+    hlo = trace.lower(lowering_platforms=("tpu",)).as_text()
+    assert any(
+        "stablehlo.pad" in line and "129x128xi16" in line for line in hlo.splitlines()
+    )
+    assert not any(
+        "stablehlo.pad" in line and "xf16>" in line for line in hlo.splitlines()
+    )
+
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[8, 128]),
+    )
+    def project_windows(table, values, dst):
+        out = torch.empty_like(values)
+        for m, n in hl.tile(values.shape):
+            index = (m.index * 7 + 3) % table.size(0) - table.size(0)
+            out[m, n] = table[index, n]
+            dst[index, n] = values[m, n]
+        return out, dst
+
+    odd = jax.ShapeDtypeStruct((17, 128), jnp.float16)
+    values = jax.ShapeDtypeStruct((16, 128), jnp.float16)
+    trace = jax.jit(project_windows.jax_fn).trace(odd, values, odd)
+    lowered = trace.lower(lowering_platforms=("tpu",))
+    assert lowered.out_info == (values, odd)
+    hlo = lowered.as_text()
+    (call,) = (line for line in hlo.splitlines() if "@tpu_custom_call(" in line)
+    assert (
+        call.count("tensor<34x128xf8E8M0FNU>") == 3
+    )  # resident table and in-place dst
+    assert call.count("tensor<32x128xf8E8M0FNU>") == 2  # two windows of eight FP16 rows
+    assert "xbf16>" not in hlo
+    assert hlo.count("stablehlo.bitcast_convert") == 10
+
+
+@onlyBackends(["pallas"])
+def test_fp16_projection_torch_word_views(monkeypatch: pytest.MonkeyPatch) -> None:
+    from helion.runtime.pallas import launcher
+
+    def project(table, dst, out):
+        raise AssertionError("using a CPU stand-in for the TorchTPU callable")
+
+    # Emulate TorchTPU's writeback into a donated input and a fresh output.
+    def copy_words(table, dst):
+        assert table.dtype == dst.dtype == torch.int16
+        dst.copy_(table)
+        return dst, table.clone()
+
+    project._helion_fp16_projection_args = (0, 1, 2)
+    monkeypatch.setattr(launcher, "_pallas_build_callable", lambda *a, **kw: copy_words)
+    bits = torch.arange(16 * 128, dtype=torch.int32).short().reshape(16, 128)
+    bits[0] = bits[0] + 0x7F80
+    table = bits.view(torch.float16)
+    output = torch.empty_like(table, device=META_DEVICE, requires_grad=True)
+
+    def run(dst):
+        return default_pallas_launcher(
+            project,
+            (1,),
+            table,
+            dst,
+            output,
+            _output_indices=[1, 2],
+            _inplace_indices=[1],
+            _pallas_interpret=True,
+        )
+
+    dst = torch._neg_view(torch.zeros_like(table))
+    result = run(dst)
+    assert result.requires_grad and result.dtype == torch.float16
+    torch.testing.assert_close(result.view(torch.int16), bits)
+    torch.testing.assert_close(dst.resolve_neg().view(torch.int16), bits)
+    leaf = torch.zeros_like(table, requires_grad=True)
+    with pytest.raises(RuntimeError, match="leaf Variable"):
+        run(leaf)
+    assert not leaf.count_nonzero()
+
+
+@onlyBackends(["pallas"])
+def test_fp16_projection_layout_pairs_only_aligned_windows() -> None:
+    import jax
+    import jax.numpy as jnp
+
+    # Only the first tensor has whole pairs and an aligned DMA window.
+    # Keep the leading batch axis and the block indices unchanged.
+    shape = (3, 32, 128)
+    table = jax.ShapeDtypeStruct(shape, jnp.float16)
+    odd = jax.ShapeDtypeStruct((17, 128), jnp.float16)
+    coords = (None, 0, None)
+    specs = [((None, 16, 128), coords), ((None, 8, 128), coords), None]
+    layouts, packed = _pallas_fp16_projection_layout(
+        (table, 7, table, odd), (0, 2, 3), {0: 0, 2: 1, 3: 2}, specs
+    )
+    assert layouts[0] == jax.ShapeDtypeStruct((3, 16, 128), jnp.int32)
+    assert layouts[2] == jax.ShapeDtypeStruct((3, 64, 128), jnp.float8_e8m0fnu)
+    assert layouts[3] == jax.ShapeDtypeStruct((34, 128), jnp.float8_e8m0fnu)
+    assert packed == [((None, 8, 128), coords), ((None, 16, 128), coords), None]
+    assert specs == [((None, 16, 128), coords), ((None, 8, 128), coords), None]
+
+
+@onlyBackends(["pallas"])
+@pytest.mark.parametrize("count", [512, 513])
+def test_fp16_projection_jax_word_order(count: int) -> None:
+    import jax.numpy as jnp
+
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=False,
+        pallas_interpret=True,
+        config=helion.Config(block_sizes=[128, 128]),
+    )
+    def project(table, rows, dst):
+        out = torch.empty_like(table)
+        for m, n in hl.tile(table.shape):
+            index = rows[m]
+            out[m, n] = table[index, n]
+            dst[index, None, n] = table[m, None, n]
+        return out, dst
+
+    # Exercise every encoding across multiple windows for both packed
+    # layouts. The direct load pads a 513-row table to 640 rows for pl.ds.
+    # The gather must still wrap at 513, and both outputs use byte rows.
+    words = (
+        jnp.arange(count * 128, dtype=jnp.int32).astype(jnp.int16).reshape(count, 128)
+    )
+    rows = (jnp.arange(count, dtype=jnp.int32) * 37 + 13) % count - count
+    table = words.view(jnp.float16)
+    gathered, stored = project.jax_fn(table, rows, jnp.zeros_like(table))
+    assert gathered.dtype == stored.dtype == jnp.float16
+    # TPU v7 canonicalizes NaNs in words.view(float16) itself. Verify
+    # the input bitcast independently and require exact copies of every
+    # word it produced, including the device's actual NaN encodings.
+    original = np.asarray(words)
+    host_words = np.asarray(table).view(np.int16)
+    nan = np.isnan(original.view(np.float16))
+    np.testing.assert_array_equal(np.isnan(np.asarray(table)), nan)
+    np.testing.assert_array_equal(host_words[~nan], original[~nan])
+    if table.device.platform == "cpu":
+        np.testing.assert_array_equal(host_words, original)
+    input_words = table.view(jnp.int16)
+    np.testing.assert_array_equal(np.asarray(input_words), host_words)
+    host_rows = np.asarray(rows)
+    np.testing.assert_array_equal(
+        np.asarray(gathered).view(np.int16), host_words[host_rows], err_msg="gather"
+    )
+    np.testing.assert_array_equal(
+        np.asarray(stored).view(np.int16)[host_rows], host_words, err_msg="scatter"
+    )
+    assert jnp.array_equal(gathered.view(jnp.int16), input_words[rows])
+    assert jnp.array_equal(stored.view(jnp.int16)[rows], input_words)
+
+
+@onlyBackends(["pallas"])
+def test_fp16_projection_preserves_arithmetic_on_the_same_table() -> None:
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        pallas_interpret=True,
+        config=helion.Config(block_sizes=[128, 128]),
+    )
+    def gather_and_add(table, rows):
+        out = torch.empty_like(table)
+        sums = torch.empty_like(table)
+        for m, n in hl.tile(table.shape):
+            out[m, n] = table[rows[m], n]
+            sums[m, n] = table[m, n] + 1
+        return out, sums
+
+    # The projected output must preserve every FP16 encoding, including
+    # NaN payloads. The other load must still see the table as FP16 numbers.
+    words = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(128, 512)
+    table = words.view(torch.float16)
+    rows = torch.arange(127, -1, -1, dtype=torch.int32)
+    out, sums = gather_and_add(table, rows)
+    assert out.dtype == torch.float16
+    assert torch.equal(out.view(torch.int16), words[rows.long()])
+    torch.testing.assert_close(sums, table + 1, equal_nan=True, rtol=0, atol=0)
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
@@ -425,3 +657,26 @@ def test_padded_torch_result_uses_original_output_metadata():
     assert out.shape == original.shape
     assert out.stride() == original.stride()
     assert out.requires_grad
+
+
+@onlyBackends(["pallas"])
+def test_pallas_output_coverage_keeps_fully_streamed_outputs() -> None:
+    shape = (256, 384)
+    blocks = (128, 128)
+    assert _pallas_grid_covers_output((2, 3), shape, (blocks, (0, 1)))
+    assert not _pallas_grid_covers_output((2, 2), shape, (blocks, (0, 1)))
+    assert not _pallas_grid_covers_output((3,), shape, (blocks, (0, 0)))
+    flat = ((0, 1, 2), (0, 2, 3))
+    assert _pallas_grid_covers_output((6,), shape, (blocks, flat))
+    assert not _pallas_grid_covers_output((5,), shape, (blocks, flat))
+    assert not _pallas_grid_covers_output((6,), shape, (blocks, (flat[1], flat[1])))
+
+
+@onlyBackends(["pallas"])
+def test_wrapped_panel_collisions_keep_distinct_windows_streaming() -> None:
+    # The stride spans the extent in both cases, but only a multiple
+    # of the stride can separate a negative and a positive alias.
+    coord = ("grid", 0, -4, 2)
+    assert _pallas_grid_repeats_panel((4,), (4,), ((1,), (coord,)))
+    assert not _pallas_grid_repeats_panel((4,), (5,), ((1,), (coord,)))
+    assert not _pallas_grid_repeats_panel((4,), (4, 5), ((1, 1), (coord, coord)))

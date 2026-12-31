@@ -417,6 +417,21 @@ def _packet_flush_config() -> helion.Config:
     )
 
 
+def test_sm107_signed_field_is_an_optional_eight_lane_seed() -> None:
+    args = (torch.empty(4096, dtype=torch.int8),)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_high_nibble_to_bf16, args, capability=(10, 7))
+        spec = bound.config_spec
+        key = "cute_signed_bitfield_bf16"
+        assert not spec.default_config().get(key)
+        assert not spec.autotune_reference_config().get(key)
+        seeds = [seed for seed in spec.compiler_seed_configs if seed.get(key)]
+        assert seeds and all(seed.get("cute_vector_widths") == [8] for seed in seeds)
+        assert "_cute_signed_bitfield_to_bf16_packed(" in bound.to_code(seeds[0])
+        other = cpu_bind(_high_nibble_to_bf16, args, capability=(10, 3))
+        assert not other.config_spec.cute_signed_bitfield_bf16_available
+
+
 # A load whose lane coordinate is not at the store's position, 1: its only
 # coordinate, or the first of a column-major view (the shape is transposed).
 _OTHER_LANE_POSITIONS = [
@@ -463,8 +478,8 @@ def test_deferred_hoist_records_the_lane_position_of_its_own_load(
 def test_packet_flush_of_a_load_at_another_lane_position_matches_reference(
     kernel: helion.Kernel, shape: tuple[int, ...], transposed: bool
 ) -> None:
-    if torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("signed-byte BF16 packets are restricted to sm_100a")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 7)):
+        pytest.skip("signed-byte BF16 packets are restricted to sm_100a and sm_107a")
     # The flush converts the load's whole packet: its lanes are the store's.
     packed = torch.randint(-128, 128, shape, dtype=torch.int8, device=DEVICE)
     if transposed:

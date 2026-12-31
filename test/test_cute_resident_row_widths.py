@@ -685,10 +685,20 @@ def test_threads_that_tile_the_row_run_it_unpadded(
     assert "4096" not in code, code
 
 
-def test_threads_that_do_not_tile_the_row_are_refused() -> None:
-    bound = _bind("layer", 2560)
-    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
-        _render(bound, _layout(bound, threads=192, vec=4))
+@pytest.mark.parametrize("columns", [2560, 2500])
+def test_threads_that_do_not_tile_the_row_guard_their_last_vector(columns: int) -> None:
+    # 256 threads in 4-wide vectors: two whole steps of 1024 features, and
+    # one that only the first 128 (of 2560 features) or 113 (of 2500, which
+    # no whole lanes of the threads cover) have.  No lane is masked.
+    bound = _bind("layer", columns)
+    code = _render(bound, _layout(bound, threads=256, vec=4))
+    assert "block=(256, 1, 1)" in code, code
+    assert "_cute_resident_sums(resident_partials, 256)" in code, code
+    # Two chunks for every thread and the third under its guard, in each of
+    # the feature loops: two sweeps, the state's first values and its store.
+    assert code.count("in cutlass.range_constexpr(2, 3)") == 4, code
+    assert len(re.findall(rf"if resident_base\w* < {columns}:", code)) == 4, code
+    assert not re.search(r"\bmask_\d", code), code
 
 
 def test_the_local_tree_needs_a_power_of_two_of_lanes() -> None:
@@ -703,25 +713,28 @@ def test_the_local_tree_needs_a_power_of_two_of_lanes() -> None:
 
 def test_a_staged_row_is_whole_copies() -> None:
     # 2564 float16 elements end in half a 16-byte copy, which would stage
-    # past the row into the next slot: such a row runs unstaged only.
+    # past the row into the next slot: the row moves in 8-byte copies.  The
+    # slots start at a multiple of 16 bytes all the same.
     bound = _bind("layer", 2564, torch.float16)
-    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
-        _render(bound, _layout(bound, threads=4, vec=1))
-    code = _render(
-        bound, _layout(bound, threads=4, vec=1, cute_reduction_schedule="resident")
-    )
-    assert "_cute_resident_sums(resident_partials, 4)" in code, code
+    code = _render(bound, _layout(bound, threads=4, vec=1))
+    copies = re.findall(r"_cute_resident_copy_async\((\w+), .*, (\d+)\)", code)
+    # (one element of the row's own mean and scale)
+    assert {(tensor in ("mean", "rstd"), width) for tensor, width in copies} == {
+        (False, "4"),
+        (True, "1"),
+    }, code
+    assert f"cute.make_layout({2 * 2568})" in code, code
 
 
 def test_tiled_threads_are_the_whole_warps_nearest_256_and_512() -> None:
     assert _tiled_threads(7680) == [256, 512]
     assert _tiled_threads(15872) == [256, 512]
-    # 384 = 12 warps: 192 and 384 threads tile it, 256 and 512 do not.
-    assert _tiled_threads(384) == [192, 384]
+    # 384 = 12 warps: 192 threads tile it, 256 do not, and 384 have one value each.
+    assert _tiled_threads(384) == [192]
     # 3360 = 105 warps, whose divisors give 224 and 480 threads.
     assert _tiled_threads(3360) == [224, 480]
     # One count is the nearest to both; no whole warps tile 1000 features.
-    assert _tiled_threads(96) == [96]
+    assert _tiled_threads(96) == [32]
     assert _tiled_threads(1000) == []
 
 
@@ -891,8 +904,7 @@ def test_an_occupancy_twin_stages_the_rows_its_cta_runs() -> None:
 
 def test_a_row_past_the_stage_leads_with_an_unstaged_seed() -> None:
     # Two staged rows of 15872 fp32 features exceed the shared memory: the
-    # primary seed is unstaged, and its staged twin is the config the
-    # lowering refuses.
+    # primary seed is unstaged, and its staged twin stages one of the two inputs.
     bound = _bind("layer", 15872, rows=4096)
     assert _seeds(bound)[0] == (256, "resident", 1, False)
     primary = bound.config_spec.compiler_seed_configs[0]
@@ -901,15 +913,15 @@ def test_a_row_past_the_stage_leads_with_an_unstaged_seed() -> None:
     staged = helion.Config.from_dict(
         dict(primary.config) | {"cute_reduction_schedule": "pipelined"}
     )
-    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
-        _render(bound, staged)
+    copied = re.compile(r"_cute_resident_copy_async\((x|grad_out),")
+    assert set(copied.findall(_render(bound, staged))) == {"x"}
     # With the shared memory doubled (the plan's budget and the per-block
-    # maximum) the staged twin renders: the stage is what refuses it.
+    # maximum) it stages both.
     with cpu_render_target(
         smem_capacity_bytes=2 * _SMEM_BYTES,
         reduction_smem_budget_bytes=2 * _SMEM_BYTES,
     ):
-        assert "_cute_resident_copy_async" in bound.to_code(staged)
+        assert set(copied.findall(bound.to_code(staged))) == {"grad_out", "x"}
 
 
 def _reloads(bound: BoundKernel, mode: str) -> list[str]:
@@ -1133,12 +1145,35 @@ def test_rows_past_the_registers_seed_a_reloading_twin() -> None:
 def test_the_reloading_twins_follow_the_other_seeds(kind: str, columns: int) -> None:
     bound = _bind(kind, columns, rows=4096)
     old, new = _family_seeds(bound, reloads=False), _family_seeds(bound)
-    # The seeds of before keep their rank, and none of them reloads.
-    assert new[: len(old)] == old
+    # The seeds of before keep their rank, and none of them reloads.  (The same
+    # estimate tells which of them has registers for a weight of the block.)
+    once = "cute_reduction_repeated_loads"
+    for before, after in zip(old, new, strict=False):
+        assert before.config.keys() - {once} == after.config.keys() - {once}
+        assert all(
+            before.config[key] == after.config[key]
+            for key in before.config
+            if key != once
+        )
     reloads = [seed.config["cute_reduction_reloads"] for seed in new]
     assert all("gmem" not in modes for modes in reloads[: len(old)])
     assert reloads[len(old) :]
     assert all("gmem" in modes for modes in reloads[len(old) :])
+
+
+@pytest.mark.parametrize(("columns", "once"), [(4096, True), (32768, False)])
+def test_a_seed_holds_the_weight_only_in_registers_that_a_thread_has(
+    columns: int, once: bool
+) -> None:
+    # 4096 features over 256 threads: 16 values of each tensor.  32768 of them:
+    # 128, of which three already fill the registers.
+    held = [
+        seed.config.get("cute_reduction_repeated_loads")
+        for seed in _family_seeds(_bind("rms", columns, rows=4096))
+        if seed.config["cute_reduction_reloads"] == ["register"]
+        and max(seed.config["num_threads"]) == 256
+    ]
+    assert held and all((mode == "block") is once for mode in held)
 
 
 def _reference(kind: str, args: tuple[object, ...]) -> tuple[torch.Tensor, ...]:

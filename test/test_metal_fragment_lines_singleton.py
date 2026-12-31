@@ -109,6 +109,7 @@ def test_singleton_tile_store_keeps_register_lines_and_rejects_non_singleton() -
         render_msl(_non_singleton_extra_tile_store, (q, k, v), cfg)
 
 
+@pytest.mark.m5
 def test_guarded_vector_reads_zero_else_when_unit_stride_dim_unmasked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

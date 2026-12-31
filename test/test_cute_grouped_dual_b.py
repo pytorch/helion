@@ -996,8 +996,8 @@ def test_grouped_dual_b_guards_and_narrow_search_plan_cpu() -> None:
             assert not bk_u.config_spec.tcgen05.search_enabled
 
     # 6. Both 1-CTA and 2-CTA mailbox CLC SMEM account for fetch barriers +
-    #    responses (crossing a 128-byte A-ring alignment boundary for some
-    #    group_count), and codegen's SMEM check passes mailbox_clc=True.
+    #    responses, which ptxas lays out behind every aligned ring, whatever the
+    #    group_count, and codegen's SMEM check passes mailbox_clc=True.
     for cm in (1, 2):
         deltas = [
             tcgen05_grouped_worklist_smem_bytes(
@@ -1036,8 +1036,7 @@ def test_grouped_dual_b_guards_and_narrow_search_plan_cpu() -> None:
             )
             for gc in range(1, 16)
         ]
-        assert all(d >= 0 for d in deltas)
-        assert any(d == 128 for d in deltas)
+        assert deltas == [32 if cm == 1 else 64] * 15
 
     # Codegen passes mailbox_clc=plan.tcgen05_grouped_plan.mailbox_clc.
     with (

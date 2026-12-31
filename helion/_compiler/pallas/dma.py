@@ -10,6 +10,7 @@ from typing import Literal
 import torch
 
 from ...exc import InvalidConfig
+from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 
 if TYPE_CHECKING:
@@ -247,6 +248,23 @@ def emit_immediate_indirect_transfer(
     subscript = state.proxy_arg(1)
     assert isinstance(tensor, torch.Tensor)
     assert isinstance(subscript, (list, tuple))
+    if plan.spec.index_access is None and plan.access.kind is MemoryAccessKind.LOAD:
+        # A computed index in a padding lane need not be a valid address.
+        # The DMA still needs one member per lane for the shared wait.
+        index = subscript[0]
+        assert isinstance(index, torch.Tensor)
+        # Value masks can be deferred to a later consumer. The source
+        # address is needed now. A grouped DMA uses a rank-one index.
+        if (bid := plan.spec.index_block_id) is not None:
+            mask = state.codegen.mask_var(bid)
+            if mask is not None:
+                index_name = state.codegen.lift(
+                    pallas_codegen.select_by_mask(
+                        expr_from_string(index_name), mask, index.dtype
+                    ),
+                    dce=False,
+                    prefix="safe_index",
+                ).id
     parts, _ = pallas_codegen.index_parts(state, subscript, tensor)
     member_parts = [*parts]
     member_parts[0] = "{index}"

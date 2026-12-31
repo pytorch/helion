@@ -191,7 +191,7 @@ def _store_fresh_then_load(
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _atomic_arg_then_load(
-    x: torch.Tensor, a: torch.Tensor, y: torch.Tensor
+    x: torch.Tensor, a: torch.Tensor, y: torch.Tensor, b: torch.Tensor
 ) -> torch.Tensor:
     """An atomic on one input precedes the load of another input.
 
@@ -201,7 +201,6 @@ def _atomic_arg_then_load(
     atomic, so the hoist gate alone decides.
     """
     n = x.size(0)
-    b = torch.empty_like(x)
     for tile_n in hl.tile(n):
         hl.atomic_add(a, [tile_n], x[tile_n])
         c = y[tile_n]
@@ -513,20 +512,20 @@ def test_store_to_proven_disjoint_tensor_keeps_hoist() -> None:
 
 
 def test_atomic_on_runtime_proven_disjoint_input_keeps_hoist() -> None:
-    code = _code(_atomic_arg_then_load, _flat_args(3), _flat_config())
+    code = _code(_atomic_arg_then_load, _flat_args(4), _flat_config())
     assert "cute.arch.load(x.iterator" in code
     assert "cute.arch.load(y.iterator" in code
     assert "_cute_store_u32_vec(b.iterator" in code
-    body = _vloop_body(code)
-    assert body.index("cute.arch.atomic_add((a.iterator") < body.index(
-        "c = cutlass.Uint32(_tile_unroll_vec_0_1"
-    )
+    assert "c = cutlass.Uint32(_tile_unroll_vec_0_1" in _vloop_body(code)
+    # The lanes add behind the loads, in a packet too.
+    assert "_cute_red_add_f32_vec((a.iterator" in code
 
 
 def test_atomic_on_overlapping_view_keeps_load_in_vloop() -> None:
     x = torch.empty(1024, dtype=torch.float32)
     base = torch.empty(1280, dtype=torch.float32)
-    code = _code(_atomic_arg_then_load, (x, base[:1024], base[256:]), _flat_config())
+    args = (x, base[:1024], base[256:], torch.empty_like(x))
+    code = _code(_atomic_arg_then_load, args, _flat_config())
     # ``x`` is loaded before any effect; ``y`` overlaps the atomically
     # updated ``a`` and must read after its lane's atomic.
     assert "cute.arch.load(x.iterator" in code

@@ -4,6 +4,7 @@ import ast
 import collections
 import dataclasses
 import enum
+from itertools import pairwise
 from itertools import starmap
 import logging
 import math
@@ -15,6 +16,7 @@ from typing import NamedTuple
 from typing import cast
 
 import sympy
+from sympy.core.relational import Relational
 import torch
 from torch._inductor.utils import triton_type
 from torch._prims_common import compute_required_storage_length
@@ -27,6 +29,7 @@ from .._compat import fp8_block_ptr_padding_broken
 from .._compat import get_tensor_descriptor_fn_name
 from .._compat import tensor_descriptor_supports_dtype
 from .._utils import next_power_of_2
+from .ast_extension import ExtendedAST
 from .ast_extension import expr_from_string
 from .compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from .compile_environment import CompileEnvironment
@@ -38,10 +41,13 @@ from .compile_environment import warning
 from .device_function import DeviceFunction
 from .dtype_utils import cast_ast
 from .host_function import HostFunction
+from .host_function import SymbolOrigin
 from .loop_dependency_checker import RESTORES_ITSELF_META
 from .utils import compute_slice_size
+from .utils import dim_subscripts
 from .utils import refuse_bool_index_entry
 from .variable_origin import BlockSizeOrigin
+from .variable_origin import BlockSizeValueOrigin
 from .variable_origin import CollectionLengthOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import Origin
@@ -49,6 +55,7 @@ from .variable_origin import ReductionDimensionOrigin
 from .variable_origin import TensorSizeOrigin
 from .variable_origin import TileBeginOrigin
 from .variable_origin import TileCountOrigin
+from .variable_origin import TileEndOrigin
 from .variable_origin import TileExtentOrigin
 from .variable_origin import TileIdOrigin
 
@@ -95,13 +102,207 @@ def is_block_size_index(index: object) -> bool:
     return isinstance(index, torch.SymInt) and _block_size_origin(index) is not None
 
 
+def _index_width(block: int) -> sympy.Expr:
+    info = CompileEnvironment.current().block_sizes[block]
+    source = info.block_size_source
+    if isinstance(source, FixedBlockSizeSource) and isinstance(source.value, int):
+        return sympy.Integer(source.value)
+    return info.symbol()
+
+
+def _index_branch(node: ast.If, child: ExtendedAST) -> Relational | None:
+    """A direct integer test required to enter this arm, if known."""
+    from .type_info import SymBoolType
+    from .type_info import SymIntType
+
+    if child not in node.body and child not in node.orelse:
+        return None
+    assert isinstance(node.test, ExtendedAST)
+    test = node.test._type_info
+    if isinstance(test, SymIntType):
+        expr = sympy.Ne(test.value.node._expr, 0)
+    elif isinstance(test, SymBoolType):
+        expr = test.value.node._expr
+    else:
+        return None
+    if not isinstance(expr, Relational) or not all(
+        isinstance(arg, sympy.Integer)
+        or (isinstance(arg, sympy.Symbol) and arg.assumptions0.get("integer"))
+        for arg in expr.args
+    ):
+        return None
+    return expr if child in node.body else expr.negated
+
+
+def _index_loop_sizes(node: ast.For) -> Iterator[tuple[int, sympy.Expr]]:
+    """The signed extents the host can read, positive for a nonempty loop."""
+    from .device_ir import _traced_expr
+    from .type_info import GridIndexType
+    from .type_info import IterType
+    from .type_info import SequenceType
+    from .type_info import TileIndexType
+
+    env = CompileEnvironment.current()
+    host = HostFunction.current()
+    assert isinstance(node.iter, ExtendedAST)
+    iterator = node.iter._type_info
+    if not isinstance(iterator, IterType):
+        return
+    inner = iterator.inner
+    axes = inner.unpack() if isinstance(inner, SequenceType) else [inner]
+    for axis in axes:
+        if not isinstance(axis, (GridIndexType, TileIndexType)):
+            continue
+        block = axis.block_id
+        starts = env.loop_starts.get(block)
+        # A registered width can belong to loops with different bounds.
+        if not starts or len(starts) != 1:
+            continue
+        _, step = starts[0]
+        size = _traced_expr(env.block_sizes[block].size)
+        if (
+            isinstance(step, int)
+            and step != 0
+            and size is not None
+            and host.is_host_scalar_expr(size)
+        ):
+            yield block, size if step > 0 else -size
+
+
+def _block_size_index_reach() -> tuple[sympy.Expr, ...]:
+    """Sizes that must be positive for this access to execute.
+
+    Count only enclosing loop bodies. A load computing a loop bound or an
+    if's test executes even when the body does not. Unknown bounds and
+    predicates leave the check in force.
+    """
+    env = CompileEnvironment.current()
+    host = HostFunction.current()
+    sizes: dict[int, sympy.Expr] = {}
+    guards: list[sympy.Expr] = []
+    after_first: set[int] = set()
+    for node, child in pairwise(ExtendedAST.current()):
+        if isinstance(node, ast.For) and child in node.body:
+            sizes.update(_index_loop_sizes(node))
+        if not isinstance(node, ast.If):
+            continue
+        expr = _index_branch(node, child)
+        if expr is None:
+            continue
+        # A host comparison like width < n is another positive size,
+        # n - width. For width <= n the size is n - width + 1.
+        if all(
+            host.is_host_scalar_expr(s) or _block_size_origin(s) is not None
+            for s in expr.free_symbols
+        ):
+            if isinstance(expr, (sympy.Eq, sympy.Ne)):
+                # The operands are integers. Their squared difference
+                # is positive exactly when the operands differ. Keep
+                # this in host integer arithmetic, like loop sizes.
+                delta = sympy.Add(expr.lhs, sympy.Mul(-1, expr.rhs))
+                distance = sympy.Pow(delta, 2)
+                guards.append(
+                    distance
+                    if isinstance(expr, sympy.Ne)
+                    else sympy.Add(1, sympy.Mul(-1, distance))
+                )
+            elif isinstance(expr, (sympy.Gt, sympy.Ge, sympy.Lt, sympy.Le)):
+                inclusive = int(isinstance(expr, (sympy.Ge, sympy.Le)))
+                guards.append(sympy.Add(expr.gts, sympy.Mul(-1, expr.lts), inclusive))
+            continue
+        # If a direct comparison excludes the only tile, this arm
+        # requires a second tile. Never extrapolate to later tiles.
+        for symbol in expr.free_symbols:
+            origin = _symbol_origin(symbol)
+            if not isinstance(origin, GridOrigin) or origin.block_id not in sizes:
+                continue
+            block = origin.block_id
+            begin, _ = env.loop_starts[block][0]
+            if type(begin) is not int:
+                continue
+            if isinstance(origin, TileBeginOrigin):
+                only = sympy.Integer(begin)
+            elif isinstance(origin, TileEndOrigin):
+                only = sympy.Add(sizes[block], begin)
+            elif isinstance(origin, TileIdOrigin) and begin == 0:
+                only = sympy.Integer(0)
+            elif isinstance(origin, TileCountOrigin):
+                only = sympy.Integer(1)
+            else:
+                continue
+            values: dict[sympy.Basic, sympy.Basic] = {symbol: only}
+            width = env.block_sizes[block].symbol()
+            if width in expr.free_symbols:
+                # Even before configuration, a tile width is positive.
+                # In particular the first zero-based begin is below it.
+                values[width] = sympy.Dummy(integer=True, positive=True)
+            if expr.xreplace(values) is sympy.false:
+                after_first.add(block)
+    for block in after_first:
+        sizes[block] = sympy.Add(sizes[block], -_index_width(block))
+    return (*sizes.values(), *guards)
+
+
+def record_block_size_indices(index: list[object], shape: torch.Size) -> None:
+    """An explicit width selects one element, which must exist.
+
+    Record it before the tile itself becomes indistinguishable from a
+    block size, and before a fixed width becomes a plain integer.
+    """
+    env = CompileEnvironment.current()
+    for dim, key in dim_subscripts(len(shape), index):
+        if (
+            # Leave excess dimensions to the operation's rank diagnostic.
+            not 0 <= dim < len(shape)
+            or not isinstance(key, torch.SymInt)
+            or (origin := _block_size_origin(key)) is None
+        ):
+            continue
+        width = _index_width(origin.block_id)
+        extent = _to_sympy(shape[dim])
+        fixed = width.is_number and extent.is_number
+        if fixed and int(width) < int(extent):
+            continue
+        reached = _block_size_index_reach()
+        if any(size.is_number and int(size) <= 0 for size in reached):
+            continue
+        if fixed and all(size.is_number for size in reached):
+            raise exc.TypeInferenceError(
+                f"tile.block_size index {width} is outside dimension {dim} of size {extent}"
+            )
+        env.block_size_indices[origin.block_id, extent, reached] = None
+
+
+def scalar_block_size_index(index: torch.SymInt) -> int | torch.SymInt:
+    """Disambiguate a size used as an index before tiles become sizes.
+
+    FX interns symbolic arguments by SymNode. Give a configurable width a
+    separate scalar symbol only here, retaining the original symbol for
+    shapes and for the tile's own entry in the same subscript.
+    """
+    origin = _block_size_origin(index)
+    if origin is None:
+        return index
+    env = CompileEnvironment.current()
+    source = env.block_sizes[origin.block_id].block_size_source
+    if isinstance(source, FixedBlockSizeSource) and isinstance(source.value, int):
+        return source.value
+    value = env.cached_create_unbacked_symint(
+        ("block_size_index", origin.block_id), env.size_hint(index)
+    )
+    HostFunction.current().expr_to_origin[value._sympy_()] = SymbolOrigin(
+        BlockSizeValueOrigin(origin.block_id)
+    )
+    return value
+
+
 def block_scalar_origin(index: object) -> GridOrigin | None:
     """The origin of a scalar index that is one symbol of a loop's block.
 
     A SymInt subscript entry is one of three things:
 
-    - the block's own size symbol (``is_block_size_index``): the tile, which
-      ``tile.block_size`` returns as well.  It spans the tile's elements and
+    - the block's own size symbol (``is_block_size_index``): the tile.
+      It spans the tile's elements and
       adds a dim to the value.
     - another symbol of a block, whose origin this returns: ``tile.begin``
       (``TileBeginOrigin``), ``tile.end``, ``tile.id``, ``tile.count``, a
@@ -139,7 +340,7 @@ def unit_tile_scalar_origin(index: object) -> GridOrigin | None:
 # collections.  A loop's coordinates are not among them: see
 # ``_loop_starts_below_zero``.
 _NONNEGATIVE_ORIGINS = (
-    BlockSizeOrigin,
+    BlockSizeValueOrigin,
     ReductionDimensionOrigin,
     TensorSizeOrigin,
     CollectionLengthOrigin,
@@ -375,6 +576,10 @@ class _ContiguousIntegerTensorIndex(NamedTuple):
     """A one-dimensional step-one iota translated by scalar terms."""
 
     extent: int | torch.SymInt
+    # That of the iota itself: an int64 index can be an int32 iota that is widened.
+    iota_dtype: torch.dtype
+    # Whether scalars are added to an int32 iota ahead of that.
+    widens_a_sum: bool
     base_terms: tuple[tuple[int, object], ...]
     # For each term, the dtype of the index vector that the term is added to
     # or subtracted from. PyTorch computes in it: a 0-d tensor does not widen
@@ -1923,9 +2128,10 @@ def _contiguous_integer_tensor_index(
 
     from ..language import view_ops
 
-    index_dtype = index.dtype
+    index_dtype = iota_dtype = index.dtype
 
     def visit(value: object) -> tuple[tuple[int, object, torch.dtype], ...] | None:
+        nonlocal iota_dtype
         value = _unwrap_subgraph_placeholder(value)
         if not isinstance(value, torch.fx.Node):
             return None
@@ -1943,6 +2149,7 @@ def _contiguous_integer_tensor_index(
             if value.kwargs.get("step", 1) != 1:
                 return None
             start = value.kwargs.get("start", 0)
+            iota_dtype = dtype
             return () if start == 0 else ((1, start, dtype),)
         if value.target in (
             torch.ops.aten.add.Tensor,
@@ -1990,10 +2197,13 @@ def _contiguous_integer_tensor_index(
     extent = index.size(0)
     if terms is None or not isinstance(extent, (int, torch.SymInt)):
         return None
+    term_dtypes = tuple(dtype for _, _, dtype in terms)
     return _ContiguousIntegerTensorIndex(
         extent,
+        iota_dtype,
+        index_dtype == torch.int64 and torch.int32 in term_dtypes,
         tuple((sign, term) for sign, term, _ in terms),
-        tuple(dtype for _, _, dtype in terms),
+        term_dtypes,
     )
 
 
@@ -2177,13 +2387,33 @@ def _contiguous_integer_tensor_index_base(
     # dtype of the vector it is added to, as it does in the index: a wider
     # scalar wraps to it, and two int8 scalars beside an int32 range are
     # summed in int32 (Triton would add them in int8).
+    #
+    # The sum starts at the range's first element: 0, or in the rolled loop of
+    # its reduction dim the chunk that the iteration has. There each term is cast,
+    # as the index can wrap from one chunk to the next. With
+    # ``rows = hl.arange(x[:, t].size(0))``, part[rows - 32, t] is
+    #     index_0 = tl.cast(roffset_1, tl.int32) - tl.cast(32, tl.int32)
+    #     part_desc.load([index_0, offset_0])
+    # (``proves_multiple`` of the terms alone still answers for the sum: a chunk
+    # is a box, a power of two that is 16 bytes or more in the contiguous dim.)
+    # An int32 sum that is widened keeps the box that it has outside the loop,
+    # which is still wrong: part[(rows + 16).to(torch.int64), t] loads the rows of
+    # the first chunk in every pass. But it can wrap inside a chunk, and no box
+    # holds the rows then: (rows + 2147483636).to(torch.int64) - 2147483648 is
+    # below 0 in every row. The box of its second chunk would start at -4 and end
+    # at 3, and lanes 4 to 7 would read about 2**32 rows before the tensor.
     result: ast.AST = ast.Constant(value=0)
+    block = state.codegen.range_reduction_block(info.extent)
+    offset = "0" if block is None else state.codegen.offset_var(block)
+    rolled = offset != "0" and not info.widens_a_sum
+    if rolled:
+        result = cast_ast(expr_from_string(offset), info.iota_dtype)
     for (sign, value), dtype in zip(info.base_terms, info.term_dtypes, strict=True):
         term = scalar_ast(value)
         if term is None:
             return None
         fake = value.meta.get("val") if isinstance(value, torch.fx.Node) else None
-        if isinstance(fake, torch.Tensor) and fake.dtype != dtype:
+        if rolled or (isinstance(fake, torch.Tensor) and fake.dtype != dtype):
             term = cast_ast(term, dtype)
         result = expr_from_string(
             "({result} + {term})" if sign == 1 else "({result} - {term})",
@@ -3941,8 +4171,12 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         subscript: list[object],
         *,
         for_store: bool = False,
+        unswizzled: bool = False,
     ) -> bool:
-        """Check if tensor descriptor indexing is supported with additional requirements."""
+        """Check if tensor descriptor indexing is supported with additional
+        requirements.  ``unswizzled``: a load into an unswizzled shared tile (a
+        Gluon ring's block scales for ``tcgen05.cp``), whose rows form no
+        swizzle atom."""
         # First check the basic BlockedSubscriptIndexing requirements
         if not BlockedSubscriptIndexing.is_supported(
             state,
@@ -4056,9 +4290,13 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             order = [d for d in range(fake_tensor.ndim) if d != stride_one_dim]
             batch = idx in order[: fake_tensor.ndim - 2]
             # TMA itself constrains only the contiguous box dimension; a load's
-            # other tile dimension needs only a swizzle atom of rows.
+            # other tile dimension needs only a swizzle atom of rows (none
+            # unswizzled).
             outer_load = (
-                exceed and not for_store and idx != stride_one_dim and block_size >= 8
+                exceed
+                and not for_store
+                and idx != stride_one_dim
+                and (unswizzled or block_size >= 8)
             )
             return batch or outer_load or block_size * element_size >= 16
 
@@ -5532,6 +5770,14 @@ class SubscriptIndexing(NamedTuple):
         storage_offset = fake_value.storage_offset()
 
         if not isinstance(storage_offset, int):
+            return False
+        # A symbolic layout has no storage length to compare. Asking for one
+        # would guard ``numel == 0`` at the hints: at the placeholder sizes
+        # of an Inductor lowering, a tensor of ``m - n`` elements is empty,
+        # and the guard would make the trace take ``m`` for ``n``.
+        if not all(
+            isinstance(v, int) for v in (*fake_value.shape, *fake_value.stride())
+        ):
             return False
 
         try:

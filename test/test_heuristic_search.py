@@ -436,6 +436,21 @@ def bowl(values: list[object]) -> float:
     return cost
 
 
+def start_from(
+    search: HeuristicSearch,
+    users: Sequence[list[object]],
+    winners: Sequence[list[object]],
+) -> None:
+    """Gives ``search`` the user's seeds, and what earlier searches returned."""
+    generation = cast("ScriptedGeneration", search.config_gen)
+    generation.user_seed_flat_config_pairs = lambda configs, log_func=None: [
+        (generation.flatten(config), config) for config in configs
+    ]
+    asked = tuple(generation.unflatten(values) for values in users)
+    search._autotune_seed_configs = lambda: asked
+    search._earlier_winners = [generation.unflatten(values) for values in winners]
+
+
 @contextlib.contextmanager
 def repairing(
     failed: list[object],
@@ -725,6 +740,103 @@ class TestHeuristicSearch(unittest.TestCase):
             search.autotune()
         # more of them than ``seed_trials``: all three lead, then the stages
         self.assertEqual(run.timed[:3], user)
+
+    def test_an_earlier_winner_takes_no_other_configs_trial(self):
+        """The search times it behind its first batch.  All that it times without it
+        stays in the same order, up to ``max_trials`` configs."""
+        user, winner, older = flat(warps=1), flat(warps=2, b0=2), flat(warps=1, b0=1)
+        fastest = flat(b0=32, b1=16, warps=8, pid="xyz")
+        runs = []
+        for winners in ([], [winner, older], [fastest]):
+            with scripted(
+                bowl,
+                seeds=[flat(b0=1 << i) for i in range(6)],
+                max_trials=9,
+                seed_trials=3,
+            ) as (search, run):
+                start_from(search, [user], winners)
+                best = search.config_gen.flatten(search.autotune())
+            runs.append((run, best))
+        (alone, first_best), (beside, best), (_, given_best) = runs
+        size = alone.batch_sizes[0]
+        self.assertEqual(len(alone.timed), 9)
+        self.assertEqual(beside.batch_sizes[:3], [size, 1, 1])
+        self.assertEqual(
+            beside.timed, [*alone.timed[:size], winner, older, *alone.timed[size:]]
+        )
+        # It is where the search goes on from if it is faster.
+        self.assertEqual(best, first_best)
+        self.assertNotEqual(first_best, fastest)
+        self.assertEqual(given_best, fastest)
+
+    def test_an_earlier_winner_helps_to_choose_the_timer(self):
+        """A winner that the settled timer cannot read leaves the search."""
+        winner = flat(b0=32, b1=16, warps=8, pid="xyz")
+        for readable in (True, False):
+            with scripted(bowl, seeds=[flat(), flat(b0=2)], max_trials=6) as (
+                search,
+                run,
+            ):
+                start_from(search, [], [winner])
+                settled: list[bool] = []
+
+                def settle(
+                    members: list[PopulationMember],
+                    visited: object,
+                    stays: bool = readable,
+                    settled: list[bool] = settled,
+                ) -> None:
+                    if settled:
+                        return
+                    settled.append(True)
+                    given = members.pop()
+                    self.assertEqual(given.flat_values, winner)
+                    if stays:
+                        members.append(given)
+
+                with patch.object(search, "_settle_candidate_timer", settle):
+                    best = search.config_gen.flatten(search.autotune())
+            self.assertEqual(best == winner, readable)
+
+    def test_an_older_winner_contests_what_was_read_in_longer_windows(self):
+        """The choice of the timer reads the newest winner again. What is timed behind
+        it has a candidate's shorter window: an older winner, and a seed that takes the
+        place of a dropped one. The search went on from a slower one of these."""
+        newest, older = flat(b0=32), flat(b0=2)
+        dropped, later = flat(b0=16), flat(b0=4)
+        first = {repr(newest): 330.0, repr(older): 315.0, repr(later): 321.0}
+        again = {repr(newest): 330.0, repr(older): 346.0, repr(later): 355.0}
+        for users, winners, behind in (
+            ([], [newest, older], [older]),
+            ([flat(), dropped, later], [newest, older], [older, later]),
+            ([flat(), dropped, later], [newest], [later]),
+            ([flat(), newest, dropped, later], [newest], [later]),
+        ):
+            with (
+                self.subTest(users=users, behind=behind),
+                scripted(
+                    lambda values: first.get(repr(values), 400.0),
+                    reread=lambda values: again.get(repr(values), 400.0),
+                    filtered=lambda values: values == dropped,
+                    seeds=[flat()],
+                    max_trials=max(1, len(users) - 1),
+                    confirm_top=1,
+                ) as (search, run),
+            ):
+                start_from(search, users, winners)
+
+                def settle(
+                    _members: list[PopulationMember],
+                    _visited: object,
+                    search: HeuristicSearch = search,
+                ) -> None:
+                    search.traces_candidates = True
+
+                with patch.object(search, "_settle_candidate_timer", settle):
+                    best = search.config_gen.flatten(search.autotune())
+                self.assertEqual(run.timed, [flat(), newest, *behind])
+                self.assertEqual(run.rereads[0], [newest, *behind])
+                self.assertEqual(best, newest)
 
     def test_a_config_of_code_already_timed_is_that_kernels_candidate(self):
         """On a backend that drops source aliases, a config that generates
@@ -1883,15 +1995,18 @@ class TestHeuristicSearch(unittest.TestCase):
             leave=frozenset(key for key, _, _ in FIELDS),
         )
         readings = {8: 1.2, 2: 0.8}
-        for seeds, timed in (
+        for seeds, winners, timed in (
             (
                 [flat(warps=4), flat(warps=32), flat(warps=16)],
+                [],
                 [flat(warps=4), flat(warps=8), flat(warps=2)],
             ),
-            ([flat(warps=4), flat(warps=16)], [flat(warps=4), flat(warps=2)]),
+            ([flat(warps=4), flat(warps=16)], [], [flat(warps=4), flat(warps=2)]),
+            # (nor does an earlier winner with 16)
+            ([flat(warps=4)], [flat(warps=16)], [flat(warps=4), flat(warps=2)]),
         ):
             with (
-                self.subTest(seeds=seeds),
+                self.subTest(seeds=seeds, winners=winners),
                 scripted(
                     lambda values: readings.get(cast("int", values[WARPS]), 1.0),
                     seeds=seeds,
@@ -1904,6 +2019,7 @@ class TestHeuristicSearch(unittest.TestCase):
                     restart_batch=0,
                 ) as (search, run),
             ):
+                start_from(search, [], winners)
                 best = search.autotune()
                 self.assertEqual(run.timed, timed)
                 self.assertEqual(ScriptedGeneration(()).flatten(best), flat(warps=2))
@@ -3982,6 +4098,33 @@ class TestHeuristicSearch(unittest.TestCase):
             self.assertNotIn(failed, [list(m.flat_values) for m in search.population])
             self.assertEqual(search._timed, 3)
 
+    def test_an_earlier_winner_repairs_a_failed_config(self):
+        """It generates the code of a config of the first batch that failed, and runs.
+        That config is one more of its kernel, as where a later batch proves it."""
+        generation = ScriptedGeneration(())
+        failed, proves = flat(b0=64), flat(b0=32)
+        # (beside a seed that runs, and alone)
+        for seeds in ([flat(), failed], [failed]):
+            with (
+                self.subTest(seeds=seeds),
+                scripted(
+                    lambda values: math.inf if values == failed else bowl(values),
+                    seeds=seeds,
+                    collapse=True,
+                    max_trials=len(seeds),
+                    restart_batch=0,
+                ) as (search, run),
+                repairing(failed, proves),
+            ):
+                start_from(search, [], [proves])
+                search.autotune()
+                self.assertEqual(run.timed[: len(seeds) + 1], [*seeds, proves])
+                known = search._known.get(generation.unflatten(failed))
+                assert known is not None
+                self.assertEqual(list(known.flat_values), proves)
+                held = [list(m.flat_values) for m in search.population]
+                self.assertNotIn(failed, held)
+
     def test_a_known_config_that_leaves_with_its_repair_is_not_returned(self):
         """The batch that settles the timer can ask for a config that failed
         before, which the search knows, beside a new config that generates
@@ -5853,6 +5996,58 @@ class TestLayouts(unittest.TestCase):
                 self.assertNotIn("Layouts", run.batches)
                 self.assertEqual(geometry_steps(run), [])
                 self.assertEqual(best, start)
+
+    def test_an_earlier_winner_chose_no_geometry(self):
+        """A search whose own seeds do not run, or that has none, starts from the
+        default config or from the one that the kernel runs with untuned, and lays the
+        loops out, also where the winner of an earlier search runs.  That search may
+        have ended after a few configs."""
+        winner = loops(s0=1, t0=1, w0=1, s1=2)
+        start = loops(t0=0, w0=1, s1=16)
+        bad = [loops(s0=4, t0=4), loops(s0=2, t0=2)]
+        waiting = loops(s0=64, t0=0, w0=1, s1=16)
+
+        def cost(values: list[object]) -> float:
+            return math.inf if values in bad else 2.0 if values == winner else 1.0
+
+        for case, users, first, kwargs in (
+            ("no seeds", [], [start], {}),
+            ("seeds that fail", [], bad, {"seeds": bad}),
+            (
+                "seeds that the backend declines",
+                [],
+                bad,
+                {"seeds": bad, "declined": lambda values: values in bad},
+            ),
+            (
+                "the user's seeds, that fail, and a seed that waits",
+                bad,
+                bad,
+                {"seeds": [waiting], "seed_trials": 2},
+            ),
+        ):
+            timed = []
+            for winners in ([], [winner]):
+                with scripted(
+                    cost,
+                    fields=LOOP_FIELDS,
+                    policy=LOOP_POLICY,
+                    max_trials=12,
+                    restart_batch=0,
+                    **kwargs,
+                ) as (search, run):
+                    start_from(search, users, winners)
+                    search.autotune()
+                timed.append(run.timed)
+                with self.subTest(case=case, winners=winners):
+                    self.assertFalse(search._seed_ran)
+                    self.assertEqual(run.batch_sizes[0], len(first))
+                    self.assertIn("Layouts", run.batches)
+            alone, beside = timed
+            with self.subTest(case=case):
+                self.assertIn(start, alone)
+                self.assertEqual([v for v in beside if v != winner], alone)
+                self.assertEqual(beside.count(winner), 1)
 
     def test_a_seed_of_the_users_that_ran_chose_the_geometry_too(self):
         """A seed that ran chose the geometry the search starts from, the

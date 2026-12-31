@@ -792,14 +792,19 @@ class _Walk:
         # The ids of the ``alloc_smem`` calls an assignment binds to names,
         # directly or through views (``_view_source``): any other allocation
         # counts in ``high`` only.
-        self._named_allocations = {
-            id(source)
-            for statement in statements
-            for node in ast.walk(statement)
-            if isinstance(node, ast.Assign)
-            and all(isinstance(target, ast.Name) for target in node.targets)
-            and isinstance(source := _view_source(node.value), ast.Call)
-        }
+        self._named_allocations: set[int] = set()
+        # Whether a statement may return from the body it is in: asked of each
+        # statement only where the kernel, if it is given, holds a ``return``.
+        self.returns = not statements
+        for node in (n for statement in statements for n in ast.walk(statement)):
+            if isinstance(node, ast.Return):
+                self.returns = True
+            elif (
+                isinstance(node, ast.Assign)
+                and all(isinstance(target, ast.Name) for target in node.targets)
+                and isinstance(source := _view_source(node.value), ast.Call)
+            ):
+                self._named_allocations.add(id(source))
 
     @functools.cached_property
     def sequence_lengths(self) -> dict[str, int]:
@@ -823,7 +828,7 @@ class _Walk:
         on exit those the code from their first statement on does."""
         total = SmemFootprint()
         for node in reversed(list(nodes)):
-            if _may_return(node):
+            if self.returns and _may_return(node):
                 # The code after a statement that may return is not certainly
                 # traced, nor its reads certainly made.
                 total = total.uncertain()

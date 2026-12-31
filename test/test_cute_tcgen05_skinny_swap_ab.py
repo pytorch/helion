@@ -177,14 +177,14 @@ def _bf16_hl_dot_mm(
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def _bf16_hl_dot_no_acc(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _bf16_halved_hl_dot(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = x.size()
     _, n = b.size()
     out = torch.empty([m, n], dtype=x.dtype, device=x.device)
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
-            acc = acc + hl.dot(x[tile_m, tile_k], b[tile_k, tile_n])
+            acc = acc + 0.5 * hl.dot(x[tile_m, tile_k], b[tile_k, tile_n])
         out[tile_m, tile_n] = acc.to(x.dtype)
     return out
 
@@ -381,7 +381,7 @@ def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
             )
         )
         assert surface.dense_swap_ab_search_enabled(bf16_dot_bound.config_spec.tcgen05)
-        no_acc_bound = _bf16_hl_dot_no_acc._bind_isolated(
+        no_acc_bound = _bf16_halved_hl_dot._bind_isolated(
             (
                 torch.empty((16, 256), dtype=torch.bfloat16),
                 torch.empty((256, 256), dtype=torch.bfloat16).T,
@@ -655,7 +655,7 @@ def test_dense_swap_ab_codegen_structure() -> None:
         assert "'m_size': 4096, 'n_size': 1" in code
         assert "'lhs_tma_order': (1, 0), 'rhs_tma_order': (0, 1)" in code
         assert "'lhs_idx': 0, 'rhs_idx': 1" in code
-        assert "), b, x, out, bias, block=(32, 6, 1))" in code
+        assert "), b, x, out, bias, block=(32, 6, 1), " in code
         assert "block=(32, 6, 1)" in code
         assert "cute.select(out.layout, mode=[1, 0])" in code
         assert "stride=(1, 0)" in code
@@ -1101,3 +1101,40 @@ def test_simt_gemv_admission_codegen_and_roundtrip() -> None:
         assert (
             aux_cfg["block_sizes"][1] >= b_aux.config_spec.tcgen05.tcgen05_min_search_n
         )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _centered_tiles(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc - acc.mean(1)[:, None]).to(x.dtype)
+    return out
+
+
+def test_a_product_whose_rows_are_reduced_keeps_its_operands() -> None:
+    """Swapped, a tile holds the product's columns as its rows, and the epilogue would
+    reduce those: a row minus its mean came out wrong by up to 11, of values up to 4."""
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16, 256), dtype=torch.bfloat16)
+        b = torch.empty((128, 256), dtype=torch.bfloat16).T
+        bound = _centered_tiles._bind_isolated((x, b))
+        tcgen05 = bound.config_spec.tcgen05
+        assert tcgen05.staged_epilogue and not tcgen05.dense_swap_ab_eligible
+        assert not surface.dense_swap_ab_search_enabled(tcgen05)
+        swapped = bound.config_spec.default_config().config | {
+            "block_sizes": [8, 64],
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        with pytest.raises(exc.InvalidConfig, match="requires a proved swappable"):
+            bound.to_code(helion.Config.from_dict(swapped))
+        # The repair of a swapped config wrote the pinned 128 columns into it: "Too many
+        # values for config['block_sizes'], expected 2, got 3".
+        generation = ConfigGeneration(bound.config_spec)
+        random.seed(0)
+        for flat in generation.random_population_flat(20):
+            assert len(generation.unflatten(flat).block_sizes) == 2

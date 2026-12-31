@@ -4024,6 +4024,17 @@ class TestFinalSelection(TestCase):
             self.assertEqual(search._final_selection_shortlist_estimate(), 10)
             self.assertEqual(search._budget_reserve_seconds(), 25.0)
             self.assertGreater(one_column.estimated_seconds(10), 25.0)
+            # A quarter of 60 s is less than the smallest plan takes: no
+            # selection would run in it.
+            short = _make_search(
+                members, policy=policy, pinned=members[:1], budget_seconds=60
+            )
+            self.assertGreater(short._minimum_final_selection_seconds(), 15.0)
+            for pool, kept in ((False, 0.0), (True, 15.0)):
+                short.benchmark_provider = Mock(
+                    spec=LocalBenchmarkProvider, compiles_ahead=pool
+                )
+                self.assertEqual(short._budget_reserve_seconds(), kept)
         with patch.dict(os.environ, {"HELION_AUTOTUNE_FINAL_REBENCHMARK_TOP_K": "2"}):
             _clear_regime_envs()
             # 2 + 1 pinned + the incumbent shortlisted: the estimate (~35 s)

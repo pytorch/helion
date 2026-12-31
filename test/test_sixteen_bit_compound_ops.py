@@ -22,10 +22,12 @@ import math
 import re
 from typing import Any
 
+from packaging.version import Version
 import pytest
 import torch
 
 import helion
+from helion import _compat
 from helion import exc
 from helion._compiler import backend_registry
 from helion._compiler.inductor_lowering import PointwiseLowering
@@ -454,6 +456,15 @@ def _conversion(value: str, dtype: str) -> str:
     return rf"tl\.cast\({value}, tl\.{dtype}\)"
 
 
+def _negation(value: str) -> str:
+    """A pattern for the lane backend's floating-point negation of ``value``."""
+    # Before Triton 3.8 unary minus was 0 - x, so preserving the sign
+    # change at +0.0 requires multiplying by -1.0.
+    if _backend() == "triton" and _compat.get_triton_version().release < (3, 8):
+        return rf"{value} \* -1\.0"
+    return rf"-{value}"
+
+
 @functools.cache
 def _bound(fn: Any, dtype: torch.dtype, cuda: bool = True) -> Any:
     """``fn`` bound on the CPU for the lane's backend; ``cuda`` traces the
@@ -702,6 +713,23 @@ def test_an_interpolation_broadcasts_its_operands() -> None:
             assert call.group(3).startswith("where"), body
 
 
+@pytest.fixture(
+    params=[
+        pytest.param(None, id="installed"),
+        pytest.param("3.7.2", marks=skipUnlessBackends(["triton"])),
+    ]
+)
+def scaled_difference_triton_version(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if request.param is not None:
+        version = Version(request.param)
+        monkeypatch.setattr(_compat, "get_triton_version", lambda: version)
+        # Bypass the cache because its key omits the Triton version.
+        monkeypatch.setitem(globals(), "_bound", _bound.__wrapped__)
+
+
+@pytest.mark.usefixtures("scaled_difference_triton_version")
 def test_a_scaled_difference_is_the_fma_of_a_scaled_sum() -> None:
     # torch.sub(x, y, alpha=0.3) is x + (-0.3) * y, eager's fma; Inductor
     # lowers it to a product and a difference.
@@ -719,7 +747,10 @@ def test_a_scaled_difference_is_the_fma_of_a_scaled_sum() -> None:
     statements = _statements(_host_scaled_difference, torch.float32)
     factor, scale, base = _fused(statements).groups()
     assert (factor, base) == ("load_1", "load"), statements
-    assert f"{scale} = -scale" in statements, statements
+    negated_scale = _negation("scale")
+    assert any(
+        re.fullmatch(rf"{scale} = {negated_scale}", line) for line in statements
+    ), statements
     # With a Python number for the subtrahend too: nothing is folded when the
     # kernel is traced, so it is the fma, not a product and a sum.
     _fused(_statements(_host_scaled_number, torch.float32))
@@ -727,10 +758,11 @@ def test_a_scaled_difference_is_the_fma_of_a_scaled_sum() -> None:
     # wraps at the minimum of its type.
     statements = _statements(_integer_scaled_difference, torch.float32)
     _, scale, _ = _fused(statements).groups()
+    negated_conversion = _negation(r"\(?(\w+)\)?")
     (converted,) = (
         match.group(1)
         for line in statements
-        if (match := re.fullmatch(rf"{scale} = -\(?(\w+)\)?", line))
+        if (match := re.fullmatch(rf"{scale} = {negated_conversion}", line))
     )
     assert any(
         re.fullmatch(rf"{converted} = {_conversion('count', 'float32')}", line)
@@ -741,7 +773,7 @@ def test_a_scaled_difference_is_the_fma_of_a_scaled_sum() -> None:
     # the device compiler may or may not fuse.
     for fn, scale in (
         (_scaled_difference, r"\w+ = .*-0\.3\b.*"),
-        (_host_scaled_difference, r"\w+ = -scale"),
+        (_host_scaled_difference, rf"\w+ = {negated_scale}"),
     ):
         statements = _statements(fn, torch.bfloat16)
         factor, scaled_by, base = _fused(statements).groups()
@@ -901,6 +933,7 @@ def test_the_product_of_a_scaled_product_is_an_fp32_product() -> None:
     assert sum(bool(re.search(fused, line)) for line in statements) == 1, statements
 
 
+@pytest.mark.usefixtures("scaled_difference_triton_version")
 def test_a_host_scalar_is_not_rounded_to_the_dtype() -> None:
     # torch.sub(x, y, alpha=scale) of bf16 tensors: eager scales by the fp32
     # scalar; the lowering converted it to bf16 first.  It is the fma of the
@@ -910,7 +943,9 @@ def test_a_host_scalar_is_not_rounded_to_the_dtype() -> None:
         re.search(_conversion("scale", "bfloat16"), line) for line in statements
     )
     _, scale, _ = _fused(statements).groups()
-    assert f"{scale} = -scale" in statements, statements
+    assert any(
+        re.fullmatch(rf"{scale} = {_negation('scale')}", line) for line in statements
+    ), statements
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

@@ -33,6 +33,8 @@ from helion import exc
 from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.cache_hint_forms import L2_EVICT_FIRST_POLICY
+from helion._compiler.cute.pair_lane_math import _LIBRARY_PAIRS
+from helion._compiler.cute.pair_lane_math import EXP_PAIR_HELPER
 from helion._compiler.cute.row_lookahead import stage_row_lookahead
 from helion._compiler.cute.row_lookahead_config import row_lookahead_config_refusal
 from helion._compiler.cute.target_facts import GB300
@@ -272,6 +274,19 @@ def test_a_trip_whose_next_index_is_the_largest_int32_stages() -> None:
         )
     )
     assert "if cutlass.Int32(v) + cutlass.Int32(2) < cutlass.Int32(2147483647):" in code
+
+
+def test_the_packed_calls_of_paired_lanes_write_no_memory() -> None:
+    # ``pair_lane_math`` runs before this pass, and by default: a kernel whose
+    # scalar lanes stage has to stage with paired ones.
+    lanes = "(cutlass.Float32(a[0]), cutlass.Float32(a[1]))"
+    for pair in (
+        *(f"y, y_b = {helper}{lanes}" for helper in _LIBRARY_PAIRS.values()),
+        f"y, y_b, scale, scale_b = {EXP_PAIR_HELPER}{lanes}",
+    ):
+        code, _ = _stage(_replace("        acc =", f"        {pair}\n        acc ="))
+        assert pair in code
+        assert "_cute_row_slot_copy16(" in code
 
 
 _LOAD = "a = cute.arch.load("

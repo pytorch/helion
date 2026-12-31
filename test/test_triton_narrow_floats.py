@@ -28,12 +28,15 @@ or float64 value as well.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import math
 import os
 import re
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
+import numpy as np
 from packaging.version import Version
 import pytest
 import torch
@@ -56,6 +59,8 @@ from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import load_generated_module
+from helion._testing.triton_codegen import interpret_triton_kernel
 from helion._testing.triton_codegen import interpret_triton_selection
 from helion.autotuner import EnumFragment
 import helion.language as hl
@@ -311,23 +316,6 @@ def _store_integers(out: torch.Tensor) -> torch.Tensor:
         out[3, tile] = -448
         out[4, tile] = True
     return out
-
-
-@helion.kernel(static_shapes=True, autotune_effort="none")
-def _store_negative_zero(out: torch.Tensor) -> torch.Tensor:
-    for tile in hl.tile(out.size(0)):
-        out[tile] = -0.0
-    return out
-
-
-@functools.cache
-def _keeps_the_sign_of_a_written_zero() -> bool:
-    """Whether the installed Triton stores -0.0 for a -0.0 that a kernel
-    writes, in a float32 tensor.  One that builds a constant that equals 0
-    without its sign stores +0.0, in every float dtype (KNOWN_GAPS.md,
-    ``written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8``)."""
-    out = _store_negative_zero(torch.ones(64, device=DEVICE))
-    return bool(torch.signbit(out).all())
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
@@ -1140,6 +1128,315 @@ def test_wider_floats_are_compared_as_before(dtype: torch.dtype) -> None:
     )
 
 
+@_READS_CODE
+@pytest.mark.cpu_render
+def test_interpreted_bfloat16_comparisons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every pair, including opposite zeros, equal NaN words, and in a
+    # mixed comparison a value between two consecutive bf16 numbers.
+    tiny = 2.0**-133
+    numbers = [-math.inf, -2, -1, -tiny, -0.0, 0.0, tiny, 1, math.inf, math.nan]
+    values = torch.tensor(numbers, dtype=torch.bfloat16)
+    x = values.expand(values.numel(), -1).contiguous()
+    y = x.T.contiguous()
+    for other in (y, y.float() + 2.0**-10):
+        args = (x, other, _flags(x, 6))
+        actual = interpret_triton_selection(
+            _code(_compare_each, *args),
+            args,
+            tmp_path / f"{other.dtype}.py",
+            monkeypatch,
+        )
+        expected = [getattr(torch, op)(x, other) for op in _COMPARES]
+        assert isinstance(actual, torch.Tensor)
+        assert torch.equal(actual, torch.stack(expected))
+
+
+@_READS_CODE
+@pytest.mark.cpu_render
+def test_interpreted_bfloat16_widening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the default launcher under TRITON_INTERPRET. Each bf16 word
+    occupies the high half of an fp32 word, even for subnormals and NaNs."""
+    from triton.runtime.interpreter import interpreter_builder
+
+    x = _every_value(torch.bfloat16).flatten()
+    out = torch.empty((2, x.numel()), dtype=torch.float32)
+    path = tmp_path / "widen.py"
+    path.write_text(_code(_convert, x, out))
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    cast = interpreter_builder.cast_impl
+    got = load_generated_module(path)._convert(x, out)
+    assert interpreter_builder.cast_impl == cast
+    expected = x.view(torch.int16).int() << 16
+    assert torch.equal(got.view(torch.int32), expected.expand_as(got))
+
+
+@_READS_CODE
+@pytest.mark.cpu_render
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.bool, torch.int32, torch.uint64, torch.float16, torch.float64],
+    ids=_case_id,
+)
+def test_interpreted_bfloat16_cast_and_store(
+    dtype: torch.dtype, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both an explicit cast and an implicit store must convert the number."""
+    if dtype == torch.uint64:
+        values = [0, 1, 255, 257, 259, 2**63, 3 * 2**62, 2**64 - 1]
+    elif dtype.is_floating_point:
+        values = [-0.0, 1, -1.5, 1 + 2**-8, -259, 2.0**-133, math.inf, -math.inf]
+    else:
+        values = [0, 1, -1, 257, -259, 65535, -(2**31), 2**31 - 1]
+    x = torch.tensor(values, dtype=dtype)
+    out = torch.empty(2, x.numel(), dtype=torch.bfloat16)
+    got = interpret_triton_selection(
+        _code(_convert, x, out), (x, out), tmp_path / "to_bf16.py", monkeypatch
+    )
+    assert isinstance(got, torch.Tensor)
+    assert torch.equal(
+        got.view(torch.int16), x.bfloat16().view(torch.int16).expand_as(got)
+    )
+
+
+def test_interpreted_bfloat16_direct_casts() -> None:
+    """Some frontends route bf16 through fp32 before calling the builder.
+    Exercise direct casts too, including the signed and unsigned paths."""
+    import triton.language as tl
+    from triton.runtime.interpreter import TensorHandle
+    from triton.runtime.interpreter import interpreter_builder as builder
+
+    from helion.runtime.triton.launcher import _interpret_bfloat16
+
+    x = torch.tensor([-0.0, 1.5, -2.75, 0.125, 255], dtype=torch.bfloat16)
+    src = TensorHandle(x.view(torch.uint16).numpy(), tl.bfloat16)
+    # No unsigned number stands for -2.75: NumPy's cast gives 0 for it on Arm, and
+    # torch's wraps.
+    positive = x[x >= 0]
+    with _interpret_bfloat16():
+        for ty, dtype in (
+            (tl.int1, torch.bool),
+            (tl.int32, torch.int32),
+            (tl.uint8, torch.uint8),
+            (tl.float16, torch.float16),
+            (tl.float64, torch.float64),
+        ):
+            own = positive if dtype == torch.uint8 else x
+            words = TensorHandle(own.view(torch.uint16).numpy(), tl.bfloat16)
+            got = builder.cast_impl(words, ty)
+            assert got.dtype == ty
+            assert torch.equal(torch.from_numpy(got.data), own.to(dtype))
+        bits = builder.create_bitcast(src, tl.uint16)
+        assert torch.equal(torch.from_numpy(bits.data), x.view(torch.uint16))
+
+        # Direct Triton casts round once. Some eager versions round large
+        # integers through fp32, landing exactly on a bf16 midpoint instead.
+        # Walk away from zero across the first midpoint past each base.
+        for ty, dtype, base, half, delta in (
+            (tl.int32, torch.int32, -(2**24), -(2**16), -1),
+            (tl.uint64, torch.uint64, 2**63, 2**55, 1),
+            (tl.float64, torch.float64, 1.0, 2.0**-8, 2.0**-40),
+        ):
+            mid = base + half
+            values = torch.tensor([mid - delta, mid, mid + delta], dtype=dtype)
+            words = builder.cast_impl(TensorHandle(values.numpy(), ty), tl.bfloat16)
+            expected = [base, base, base + 2 * half]
+            assert (
+                torch.from_numpy(words.data).view(torch.bfloat16).tolist() == expected
+            )
+
+
+def test_interpreted_bfloat16_rounding() -> None:
+    """Newer builders route both conversions through cast_impl with a mode."""
+    import triton.language as tl
+    from triton.runtime.interpreter import TensorHandle
+    from triton.runtime.interpreter import _ir
+    from triton.runtime.interpreter import interpreter_builder as builder
+
+    from helion.runtime.triton.launcher import _interpret_bfloat16
+
+    # Halfway between adjacent bf16 values, with an odd low bit below the tie.
+    x = np.array([1 + 3 * 2**-8, -1 - 3 * 2**-8], dtype=np.float32)
+    src = TensorHandle(x, tl.float32)
+    with _interpret_bfloat16():
+        nearest = builder.create_fp_trunc(src, tl.bfloat16)
+        truncated = builder.create_fp_to_fp(src, tl.bfloat16, _ir.ROUNDING_MODE.RTZ)
+    assert nearest.dtype == truncated.dtype == tl.bfloat16
+    assert nearest.data.tolist() == [0x3F82, 0xBF82]
+    assert truncated.data.tolist() == [0x3F81, 0xBF81]
+
+
+def test_interpreted_bfloat16_builder_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise TileIR's extra arguments even on Triton with the older API."""
+    import triton.language as tl
+    from triton.runtime.interpreter import TensorHandle
+    from triton.runtime.interpreter import _ir
+    from triton.runtime.interpreter import interpreter_builder as builder
+
+    from helion.runtime.triton.launcher import _interpret_bfloat16
+
+    binary, cast, fma = Mock(), Mock(), Mock()
+    monkeypatch.setattr(builder, "binary_op", binary)
+    monkeypatch.setattr(builder, "cast_impl", cast)
+    monkeypatch.setattr(builder, "create_fma", fma)
+    x = TensorHandle(np.array([-1.0, 1 + 3 * 2**-8], dtype=np.float32), tl.float32)
+    with _interpret_bfloat16():
+        a = builder.cast_impl(x, tl.bfloat16, _ir.ROUNDING_MODE.RTNE)
+        assert a.data.tolist() == [0xBF80, 0x3F82]
+        pred = builder.binary_op(a, builder.get_bf16(0), np.less, tl.int1)
+        assert pred.dtype == tl.int1
+        assert pred.data.tolist() == [True, False]
+        binary.assert_not_called()
+        cast.assert_not_called()
+
+        # Non-bf16 comparisons and casts still need the original builder's
+        # result type and rounding. RTZ must never take our nearest-even path.
+        assert (
+            builder.binary_op(x, x, np.equal, ret_type=tl.int1) is binary.return_value
+        )
+        binary.assert_called_once_with(x, x, np.equal, tl.int1)
+        for dst, mode in (
+            (tl.float16, _ir.ROUNDING_MODE.RTNE),
+            (tl.bfloat16, _ir.ROUNDING_MODE.RTZ),
+        ):
+            assert builder.cast_impl(x, dst, rounding_mode=mode) is cast.return_value
+            cast.assert_called_with(x, dst, mode)
+
+        # An fp8 byte encodes a float. Only Triton knows how to decode it.
+        fp8 = TensorHandle(np.array([0x38], dtype=np.uint8), tl.float8e4nv)
+        assert builder.cast_impl(fp8, tl.bfloat16) is cast.return_value
+        cast.assert_called_with(fp8, tl.bfloat16)
+        assert (
+            builder.cast_impl(a, tl.float8e4nv, _ir.ROUNDING_MODE.RTNE)
+            is cast.return_value
+        )
+        cast.assert_called_with(a, tl.float8e4nv, _ir.ROUNDING_MODE.RTNE)
+
+        # Newer Triton passes the mode to create_fma even by default.
+        one, zero = builder.get_bf16(1), builder.get_bf16(0)
+        assert builder.create_fma(a, one, zero, "rn").data.tolist() == a.data.tolist()
+        fma.assert_not_called()
+        assert builder.create_fma(x, x, x) is fma.return_value
+        fma.assert_called_once_with(x, x, x)
+        # Our bf16 product rounds to nearest: another mode is Triton's.
+        for operand, mode in ((x, "rn"), (a, "rz")):
+            assert builder.create_fma(operand, operand, operand, mode) is (
+                fma.return_value
+            )
+            fma.assert_called_with(operand, operand, operand, mode)
+
+
+def test_interpreted_bfloat16_arithmetic() -> None:
+    """Check physical bf16 operands without the compiler's fp32 load promotion."""
+    import triton.language as tl
+    from triton.runtime.interpreter import TensorHandle
+    from triton.runtime.interpreter import interpreter_builder as builder
+
+    from helion.runtime.triton.launcher import _interpret_bfloat16
+
+    x = torch.tensor([-2, 1, -0.0, 2.0**-133, -3, 1.5], dtype=torch.bfloat16)
+    y = torch.tensor([1, 2.0**-8, -0.0, 2, -4, -2], dtype=torch.bfloat16)
+    a = TensorHandle(x.view(torch.uint16).numpy(), tl.bfloat16)
+    b = TensorHandle(y.view(torch.uint16).numpy(), tl.bfloat16)
+    with _interpret_bfloat16():
+        for result, expected in (
+            # Triton 3.8+ delegates create_fneg to this operation. The
+            # 3.7 interpreter also has unary_op but lacks create_fneg.
+            (builder.unary_op(a, np.negative), -x),
+            (builder.create_fadd(a, b), x + y),
+            (builder.create_fsub(a, b), x - y),
+            (builder.create_fmul(a, b), x * y),
+            (builder.create_maximumf(a, b), torch.maximum(x, y)),
+        ):
+            assert result.dtype == tl.bfloat16
+            assert torch.equal(
+                torch.from_numpy(result.data), expected.view(torch.uint16)
+            )
+
+
+def test_interpreted_bfloat16_fma_and_dot() -> None:
+    """The same bf16 operands give a bf16 fma and an fp32 dot."""
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def products(x, y, fused, acc):
+        i = tl.arange(0, 16)
+        offsets = i[:, None] * 16 + i[None, :]
+        a = tl.load(x + offsets)
+        b = tl.load(y + offsets)
+        tl.store(fused + offsets, tl.fma(a, b, a))
+        tl.store(acc + offsets, tl.dot(a, b, tl.load(acc + offsets)))
+
+    x = torch.ones(16, 16, dtype=torch.bfloat16)
+    y = torch.ones_like(x)
+    # Cancellation exposes any rounding of the product before the add.
+    x[0, 0] = -1.5
+    y[0, 0] = -1 - 2**-7
+    fused = torch.empty_like(x)
+    acc = torch.zeros(16, 16, dtype=torch.float32)
+    acc[0, 0] = 2**-10
+    expected = x.float() @ y.float() + acc
+    interpret_triton_kernel(products, (1,), x, y, fused, acc)
+    assert torch.equal(fused, (x.float() * y.float() + x.float()).bfloat16())
+    assert torch.equal(acc, expected)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_interpreted_bfloat16_constant_scope(
+    monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    """Check constants in both host modes, including cleanup on error."""
+    from triton.runtime.interpreter import InterpreterBuilder
+    from triton.runtime.interpreter import interpreter_builder as builder
+
+    from helion.runtime.triton.launcher import _interpret_bfloat16
+
+    if missing:
+        monkeypatch.delattr(InterpreterBuilder, "get_bf16", raising=False)
+    constant = getattr(builder, "get_bf16", None)
+    cast, binary, unary = builder.cast_impl, builder.binary_op, builder.unary_op
+    fma, dot = builder.create_fma, builder.create_dot
+
+    def check(flush: bool) -> None:
+        if not torch.set_flush_denormal(flush) and flush:
+            return
+        with pytest.raises(RuntimeError, match="launch failed"), _interpret_bfloat16():
+            # Even and odd ties, exponent carry, zero sign and subnormals.
+            values = [1 + 2**-8, 1 + 3 * 2**-8, 2 - 2**-8, -0.0, 2**-133, -3 * 2**-133]
+            words = [builder.get_bf16(value).data.item() for value in values]
+            assert words == [0x3F80, 0x3F82, 0x4000, 0x8000, 1, 0x8003]
+            # Halving a subnormal puts the product halfway between -1
+            # and -2 units of the least subnormal.
+            product = builder.create_fmul(
+                builder.get_bf16(-3 * 2**-133), builder.get_bf16(0.5)
+            )
+            assert product.data.item() == 0x8002
+            # A tiny negative addend breaks a midpoint tie even when the
+            # sum in fp64 would be indistinguishable from the product.
+            result = builder.create_fma(
+                builder.get_bf16(1.5),
+                builder.get_bf16(1 + 2**-7),
+                builder.get_bf16(-(2**-133)),
+            )
+            assert result.data.item() == 0x3FC1
+            raise RuntimeError("launch failed")
+        assert getattr(builder, "get_bf16", None) == constant
+        assert (builder.cast_impl, builder.binary_op) == (cast, binary)
+        assert builder.unary_op == unary
+        assert (builder.create_fma, builder.create_dot) == (fma, dot)
+
+    # The worker's denormal setting ends with its thread.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for flush in (False, True):
+            worker.submit(check, flush).result()
+
+
 def _converted(source: torch.dtype, target: torch.dtype) -> list[str]:
     """What the two stores of ``_convert`` store for a tensor of ``source``
     and an output of ``target``."""
@@ -1287,11 +1584,7 @@ def test_a_float_written_for_an_fp8_tensor_is_rounded_once(dtype: torch.dtype) -
     writes within the dtype's finite values is written as the value that
     the installed eager stores for it: rounded once, but under a PyTorch
     that converts a float64 through fp32 itself (``_EAGER_ROUNDS_ONCE``).
-    A negative zero among those values is written by the backend's literal,
-    its bits, where the number is not a zero: -1e-100, which the dtype
-    rounds to -0.0.  The written -0.0 stays as it is written, as every
-    other written -0.0 does (KNOWN_GAPS.md,
-    ``written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8``)."""
+    Both literal and rounded negative zeros use the sign bit."""
     out = torch.zeros(9 * 64, dtype=torch.uint8).view(dtype).reshape(9, 64)
     code = _code(_store_floats, out)
     expected = out.clone()
@@ -1304,8 +1597,7 @@ def test_a_float_written_for_an_fp8_tensor_is_rounded_once(dtype: torch.dtype) -
     stores = re.findall(r"^\s*tl\.store\(.+\)$", code, re.MULTILINE)
     assert len(stores) == len(_WRITTEN_FLOATS)
     by_its_bits = _negative_zero_by_its_bits()
-    assert re.search(r", -0\.0, \w+\)$", stores[6])
-    assert [row for row, text in enumerate(stores) if by_its_bits in text] == [8]
+    assert [row for row, text in enumerate(stores) if by_its_bits in text] == [6, 8]
     # Through fp32 the two numbers beside a tie of this dtype are the tie,
     # which is rounded to its even neighbour, and the others are the same.
     singles = torch.tensor(_WRITTEN_FLOATS, dtype=torch.float32)
@@ -1672,6 +1964,7 @@ def test_which_conversions_of_an_fp8_dtype_the_backend_writes() -> None:
 
 def _filled(code: str) -> list[str]:
     """The numbers of the fp8 fills of the code, as they are written."""
+    code = _negative_zeros_as_numbers(code)
     return re.findall(
         r"= tl\.full\(\[.*?\], (-?[\w.]+), tl\.float8e\w+\)$", code, re.MULTILINE
     )
@@ -1864,39 +2157,14 @@ def test_a_16_bit_quotient_that_fills_a_tile_of_another_dtype_is_rounded_first(
 @_READS_CODE
 @pytest.mark.cpu_render
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
-def test_a_fill_that_the_dtype_rounds_to_negative_zero_is_refused(
-    dtype: torch.dtype,
-) -> None:
-    """A sum over lanes that all hold -0.0 is -0.0 under Triton where
-    eager's is +0.0 (KNOWN_GAPS.md,
-    ``sum-of-negative-zeros-is-negative-zero``).  A fill with a negative
-    number that the fp8 dtype rounds to -0.0 and fp32 does not (-1e-9) did
-    not compile; written as the dtype's value it would reach that sum, so
-    it is refused by name."""
+def test_a_fill_that_the_dtype_rounds_to_negative_zero(dtype: torch.dtype) -> None:
+    """Even if only the fp8 conversion underflows, write the sign bit."""
     x = torch.zeros(64, dtype=torch.uint8).view(dtype)
-    refusal = f"a fill of a {dtype} tensor with -1e-09, which the dtype rounds to -0.0"
-    with pytest.raises(helion.exc.BackendUnsupported, match=re.escape(refusal)):
-        _code(_fill_rounded_to_negative_zero, x, x.clone())
-
-
-@_READS_CODE
-@pytest.mark.cpu_render
-@pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
-def test_a_fill_that_fp32_rounds_to_negative_zero_stays_as_it_is_written(
-    dtype: torch.dtype,
-) -> None:
-    """Triton makes the constant of a fill from the number's fp32 value: a
-    fill of an fp8 tile with a negative number that fp32 rounds to -0.0
-    (-1e-100, -1e-46) compiled and held -0.0, which is eager's value.  The
-    number stays as it is written."""
-    x = torch.zeros(64, dtype=torch.uint8).view(dtype)
+    assert _filled(_code(_fill_rounded_to_negative_zero, x, x.clone())) == ["-0.0"]
     out = torch.zeros(3 * 64, dtype=torch.uint8).view(dtype).reshape(3, 64)
     flags = torch.zeros(64, dtype=torch.bool)
     code = _code(_fill_rounded_by_fp32_to_negative_zero, x, flags, out)
-    fills = re.findall(
-        r"= tl\.full\(\[.*?\], (\S+), tl\.float8e\w+\)$", code, re.MULTILINE
-    )
-    assert fills == ["-1e-100", "-1e-46", "-1e-100"]
+    assert _filled(code) == ["-0.0"] * 3
 
 
 @_READS_CODE
@@ -2045,12 +2313,8 @@ def test_which_fills_the_backend_writes_another_number_for() -> None:
     which the other backends inherit, always.  A number past the dtype,
     as it is written, is refused; ``float8_e4m3fn`` has no infinity.
 
-    A negative number that the fp8 dtype rounds to -0.0 stays as it is
-    written where fp32 rounds it to -0.0 too (-1e-100, -1e-46): Triton
-    makes the constant from the fp32 value, and filled -0.0 with it before.
-    Where fp32 holds another value (-1e-45, the smallest fp32 value; -1e-9)
-    it is refused: Triton did not compile it.  -0.0 itself stays as it is
-    written, for every dtype."""
+    Write a negative zero by its bits, including when it results from
+    rounding the number to the target dtype."""
     e4m3, e5m2 = _FP8
     backend = TritonBackend()
     assert backend.filled_number_expr(0.3, e4m3) == "0.3125"
@@ -2067,16 +2331,9 @@ def test_which_fills_the_backend_writes_another_number_for() -> None:
         (-57344.0, e5m2),
         (float("inf"), e5m2),
         (-float("inf"), e5m2),
-        (-0.0, e4m3),
-        (-0.0, e5m2),
-        (-1e-100, e4m3),
-        (-1e-100, e5m2),
-        (-1e-46, e4m3),
-        (-1e-46, e5m2),
         (449.0, torch.float16),
         (0.3, torch.float16),
         (0.3, torch.float32),
-        (-0.0, torch.float32),
         (-1e-100, torch.float32),
         (17, torch.int32),
     ]:
@@ -2094,14 +2351,22 @@ def test_which_fills_the_backend_writes_another_number_for() -> None:
     assert backend.filled_number_expr(1e-9, e4m3) == "0.0"
     assert backend.filled_number_expr(1e-100, e4m3) == "0.0"
     for value, dtype in [
+        (-0.0, e4m3),
+        (-0.0, e5m2),
+        (-0.0, torch.float32),
+        (-1e-100, e4m3),
+        (-1e-100, e5m2),
+        (-1e-46, e4m3),
+        (-1e-46, e5m2),
         (-1e-9, e4m3),
         (-1e-9, e5m2),
         (-0.0005, e4m3),
         (-1e-45, e4m3),
         (-1e-45, e5m2),
     ]:
-        with pytest.raises(helion.exc.BackendUnsupported, match="rounds to -0.0"):
-            backend.filled_number_expr(value, dtype)
+        assert backend.filled_number_expr(value, dtype) == backend.scalar_literal_expr(
+            -0.0
+        )
     for value, dtype in [
         (449.0, e4m3),
         (449, e4m3),
@@ -2521,20 +2786,12 @@ def test_a_float_stored_into_an_fp8_tensor_equals_eager(dtype: torch.dtype) -> N
     assignment of each to a row.  Triton's conversion of the number through
     fp32 stored the tie's even neighbour for those.  The bytes are compared,
     so the sign of the two negative zeros is: -1e-100, which the dtype
-    rounds to -0.0, is eager's byte under every Triton; the written -0.0 is
-    what the installed Triton stores for a written -0.0, which a control
-    kernel tells."""
+    rounds to -0.0, and the written -0.0."""
     _skip_without_fp8e4nv(dtype)
     expected = _bytes_as(dtype, (9, 64))
     for row, number in enumerate(_WRITTEN_FLOATS):
         expected[row, :] = number
     assert expected.view(torch.uint8)[[6, 8]].eq(0x80).all()
-    # KNOWN_GAPS.md,
-    # written-negative-zero-is-positive-zero-under-triton-3-7-and-3-8: the
-    # written -0.0 keeps the text that it has on `main`, and a Triton that
-    # builds a constant equal to 0 without its sign stores +0.0 for it.
-    if not _keeps_the_sign_of_a_written_zero():
-        expected[_WRITTEN_FLOATS.index(-0.0), :] = 0.0
     result = _store_floats(_bytes_as(dtype, (9, 64)))
     assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
@@ -2610,6 +2867,8 @@ def test_a_fill_that_fp32_rounds_to_negative_zero_equals_eager(
         x, flags, _bytes_as(dtype, (3, 256))
     )
     assert torch.equal(result.view(torch.uint8), filled)
+    tiny = _fill_rounded_to_negative_zero(x, _bytes_as(dtype, (256,)))
+    assert tiny.view(torch.uint8).eq(0x80).all()
 
 
 @pytest.mark.cuda
@@ -3013,9 +3272,8 @@ def test_a_written_nan_stored_by_a_kernel_named_float_is_eagers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The store of a written NaN writes the NaN by its bits, with no name
-    that a kernel's own could shadow: the generated module defines the
-    kernel under its name, here ``float`` (KNOWN_GAPS.md,
-    kernel-named-like-a-builtin-breaks-its-generated-code).  Run in Triton's
+    that a kernel's own could shadow. The generated module exports the
+    kernel under its name, here ``float``. Run in Triton's
     CPU interpreter, the store writes eager's positive NaN."""
 
     @helion.kernel(static_shapes=True, autotune_effort="none")

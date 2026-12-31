@@ -168,8 +168,8 @@ def two_pass_softmax(x: torch.Tensor) -> torch.Tensor:
 
 
 def running_int_sums(x: torch.Tensor) -> torch.Tensor:
-    """An integer reduction: ``hoist_warp_reduce`` leaves it per element
-    inside the V-loop, a form the lane fold does not model."""
+    """An integer reduction, whose grouped reduce takes the conversion of
+    each element to int64."""
     m, n = x.size()
     out = torch.empty([m], dtype=torch.int64, device=x.device)
     for tile_m in hl.tile(m):
@@ -526,19 +526,18 @@ def test_more_lanes_than_the_unroll_bound_are_rejected(_cpu_only) -> None:
 
 
 @skipIfRefEager("generates code")
-def test_integer_reduction_left_per_element_is_rejected(_cpu_only) -> None:
-    """``hoist_warp_reduce`` does not V-fold integer inputs, so the reduce
-    stays inside the ``range_constexpr(V)`` loop of every lane: not a form
-    the fold models (the per-lane form would be kept), so a multi-packet
-    config is rejected while the one-packet config compiles."""
+def test_integer_reduction_folds_across_the_lanes(_cpu_only) -> None:
+    """Four packets for each thread fold into one int64 sum and one reduce,
+    and so does one packet."""
     bound = _bind(running_int_sums, dtype=torch.int32)
-    with pytest.raises(
-        exc.BackendUnsupported, match="not a plain assignment of the lane body"
-    ):
-        bound.to_code(_config(2048, 128, 4))
+    loop = _device_loop_body(bound.to_code(_config(2048, 128, 4)))
+    assert loop.count(REDUCE) == 1
+    assert "_fold_parts_" in loop
+    assert "= cutlass.Int64(0)" in loop
     code = bound.to_code(_config(512, 128, 4))
     assert "_fold_parts_" not in code
     assert "for lane_1 in range(1):" in code
+    assert _device_loop_body(code).count(REDUCE) == 1
 
 
 @skipIfRefEager("generates code")

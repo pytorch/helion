@@ -7,7 +7,7 @@ multiply by the mask does that only for finite values (``0 * nan`` and
 ``0 * inf`` are NaN), so each test has a NaN or an infinity in an excluded
 element, in the input or in the stored value, and compares with eager
 PyTorch.  The store through an index tensor also keeps the row that a lane
-past its tile's range names, where no inner loop stages its target.
+past its tile's range names, including when an inner loop stages its target.
 """
 
 from __future__ import annotations
@@ -181,30 +181,158 @@ class TestPallasMaskSelect(TestCase):
                 self.assertIn("lane_values", code)
 
     def test_store_through_an_index_tensor_in_an_inner_loop(self) -> None:
-        """127 of the target's 128 rows are named, and row 0 only by the
-        padding lane.  Under ``unroll`` no loop stages the target: the lane
-        is masked and row 0 keeps its 7.  A ``fori_loop`` stages the target
-        through a scratch that nothing fills (KNOWN_GAPS.md,
-        pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows), so
-        the lanes are left as they are there
-        (pallas-index-tensor-store-writes-its-padding-lanes): a target of
-        zeros keeps the result that the padding lane's 0 gives it.  A fix
-        of the staging changes the second half of this test."""
-        idx = torch.arange(1, 128, dtype=torch.int32, device=DEVICE)
-        x = 1.0 + torch.arange(127.0 * 4, device=DEVICE).reshape(127, 4)
-        for fill, loop_type, masked in (
-            (7.0, "unroll", True),
-            (0.0, "fori_loop", False),
-        ):
-            with self.subTest(loop_type=loop_type):
-                target = torch.full((128, 4), fill, device=DEVICE)
-                expected = target.clone()
-                expected[idx.long()] = x
-                code, out = code_and_output(
-                    scatter_under_an_inner_tile,
-                    (target, idx, x),
-                    block_sizes=[128, 128],
-                    pallas_loop_type=loop_type,
-                )
-                torch.testing.assert_close(out, expected)
-                self.assertEqual("lane_rows" in code, masked)
+        """Padded lanes name no row and unnamed rows retain the input."""
+        for rows, start, step in [(128, 1, 1), (256, 0, 2)]:
+            idx = torch.arange(start, rows, step, dtype=torch.int32)
+            x = 1.0 + torch.arange(idx.numel() * 4, dtype=torch.float32).reshape(-1, 4)
+            for loop_type in ("unroll", "fori_loop", "emit_pipeline"):
+                with self.subTest(loop_type=loop_type, rows=rows):
+                    target = torch.full((rows, 4), 7.0, device=DEVICE)
+                    expected = torch.full((rows, 4), 7.0)
+                    expected[idx.long()] = x
+                    code, out = code_and_output(
+                        scatter_under_an_inner_tile,
+                        (target, idx.to(DEVICE), x.to(DEVICE)),
+                        block_sizes=[128, 128],
+                        pallas_loop_type=loop_type,
+                    )
+                    torch.testing.assert_close(out.cpu(), expected)
+                    if rows == 128:
+                        self.assertIn("lane_rows", code)
+
+    def test_staged_scatter_into_a_scalar_panel(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scatter(
+            out: torch.Tensor, idx: torch.Tensor, panels: torch.Tensor, x: torch.Tensor
+        ) -> torch.Tensor:
+            for _g in hl.grid(1):
+                for row in hl.tile(idx.size(0)):
+                    out[idx[row], panels[row.begin], :, :] = x[row, :, :]
+            return out
+
+        target = torch.full((32, 2, 8, 128), 7.0, device=DEVICE)
+        indices = torch.arange(32, dtype=torch.int32, device=DEVICE)
+        panels = torch.ones(32, dtype=torch.int32, device=DEVICE)
+        values = torch.ones((32, 8, 128), device=DEVICE)
+        _, result = code_and_output(
+            scatter,
+            (target, indices, panels, values),
+            block_sizes=[16],
+            pallas_loop_type="fori_loop",
+        )
+        expected = torch.full((32, 2, 8, 128), 7.0)
+        expected[:, 1] = 1
+        torch.testing.assert_close(result.cpu(), expected)
+
+    def test_scatter_into_a_clamped_symbolic_window(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=False)
+        def scatter(
+            out: torch.Tensor, idx: torch.Tensor, x: torch.Tensor
+        ) -> torch.Tensor:
+            for col in hl.tile(out.size(1)):
+                for row in hl.tile(idx.size(0)):
+                    out[idx[row], col] = x[row, col]
+            return out
+
+        target = torch.full((128, 4), 7.0, device=DEVICE)
+        indices = torch.arange(128, dtype=torch.int32, device=DEVICE)
+        values = torch.ones_like(target)
+        _, result = code_and_output(
+            scatter,
+            (target, indices, values),
+            block_sizes=[128, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        torch.testing.assert_close(result, values)
+
+    def test_scatter_into_a_bounded_slice(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scatter(
+            out: torch.Tensor, idx: torch.Tensor, x: torch.Tensor
+        ) -> torch.Tensor:
+            for _g in hl.grid(1):
+                for row in hl.tile(idx.size(0)):
+                    out[idx[row], 128:256] = x[row, :]
+            return out
+
+        target = torch.full((128, 256), 7.0, device=DEVICE)
+        indices = torch.arange(128, dtype=torch.int32, device=DEVICE)
+        values = torch.ones((128, 128), device=DEVICE)
+        _, result = code_and_output(
+            scatter,
+            (target, indices, values),
+            block_sizes=[128],
+            pallas_loop_type="fori_loop",
+        )
+        torch.testing.assert_close(result[:, :128], torch.full_like(values, 7))
+        torch.testing.assert_close(result[:, 128:], values)
+
+    def test_bounded_load_uses_the_selected_columns(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def read(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty((128, 128), dtype=x.dtype, device=x.device)
+            for _g in hl.grid(1):
+                for row in hl.tile(128):
+                    out[row, :] = x[row, 128:256]
+            return out
+
+        x = torch.arange(128 * 256, device=DEVICE, dtype=torch.float32).reshape(
+            128, 256
+        )
+        for mode in ("fori_loop", "emit_pipeline"):
+            code, result = code_and_output(
+                read, (x,), block_sizes=[128], pallas_loop_type=mode
+            )
+            torch.testing.assert_close(result, x[:, 128:])
+            if mode == "emit_pipeline":
+                self.assertIn("in_specs=", code)
+
+    def test_conditional_writes_to_other_operands(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(
+            x: torch.Tensor, out: torch.Tensor, y: torch.Tensor, flag: int
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tm in hl.tile(out.size(0)):
+                for tn in hl.tile(out.size(1)):
+                    v = x[tm, tn]
+                    if flag > 0:
+                        y[tm, tn, None] = out[tm, tn, None] * 2
+                        out[tm, tn] = v
+            return out, y
+
+        x = torch.ones((128, 256), device=DEVICE)
+        _, (updated, old) = code_and_output(
+            update,
+            (x, torch.full_like(x, 7), torch.zeros_like(x), 1),
+            block_sizes=[128, 128],
+            pallas_loop_type="emit_pipeline",
+        )
+        torch.testing.assert_close(updated, x)
+        torch.testing.assert_close(old, torch.full_like(x, 14))
+
+    def test_symbolic_full_slice_beside_padded_loop(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=False)
+        def copy(
+            x: torch.Tensor, explicit: hl.constexpr
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            a, b = torch.empty_like(x), torch.empty_like(x)
+            for _g in hl.grid(1):
+                for col in hl.tile(x.size(1)):
+                    if explicit:
+                        a[:, col] = x[0:, col]
+                    else:
+                        a[:, col] = x[:, col]
+                for row in hl.tile(x.size(0)):
+                    b[row, :] = x[row, :]
+            return a, b
+
+        x = torch.randn(384, 128, device=DEVICE)
+        for explicit in (False, True):
+            _, (a, b) = code_and_output(
+                copy,
+                (x, explicit),
+                block_sizes=[128, 256],
+                pallas_loop_type="fori_loop",
+            )
+            torch.testing.assert_close(a, x)
+            torch.testing.assert_close(b, x)

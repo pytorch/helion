@@ -178,10 +178,9 @@ def _gathered_code(
         return cpu_bind(kernel, args).to_code(_config(chunk, threads, vec))
 
 
-# The scatter is refused before the lanes are looked at: its store through
-# ``idx`` races between the threads sharing the tile axis, inside the sweep
-# the reduction pass rewrites, where no barrier can order them.
-_REFUSALS = {"scatter": "threads sharing a tile axis race on a tensor"}
+# The scatter takes no chunks.  The sum and both stores are in one loop of 129 lanes
+# on each of 32 threads, and its lanes meet on the elements that ``idx`` names.
+_REFUSALS = {"scatter": "across the lanes of one lane loop"}
 
 
 # Nine cases: each kernel pairs a gather with another access of the row (a

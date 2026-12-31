@@ -608,6 +608,7 @@ def _graph_used_block_ids(
     from .device_ir import control_flow_child_graph_ids
     from .host_function import HostFunction
     from .indexing_strategy import is_block_size_index
+    from .literal_dims import tile_reductions
     from .loop_dependency_checker import memory_write_target
 
     env = CompileEnvironment.current()
@@ -661,6 +662,13 @@ def _graph_used_block_ids(
             used.add(block_id)
 
     graphs = fn.codegen.codegen_graphs
+    # ``x[tile_m, tile_n].reshape([16, tile_n]).sum(0)`` observes ``tile_m``
+    # though the 16 rows of the value name no block.
+    used.update(
+        candidate_block_ids.intersection(
+            tile for tile, _extent in tile_reductions(graphs).values()
+        )
+    )
     graph_by_id = {graph_info.graph_id: graph_info for graph_info in graphs}
     pending = list(_iter_loop_graphs(device_ir, graphs, block_ids))
     visited: set[int] = set()

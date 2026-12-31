@@ -360,7 +360,7 @@ class BlockReductionEmitter(ReductionEmitter["BlockReductionStrategy"]):
         state: CodegenState,
         input_name: str,
         reduction_type: str,
-        fake_output: torch.Tensor,
+        acc_dtype: torch.dtype,
         default: float | bool,
     ) -> str | None:
         """The resident sequence-reduction marker, when the config asks for it."""
@@ -1742,7 +1742,7 @@ class BlockReductionStrategy(ReductionStrategy):
             emitter is not None
             and (
                 sequence_expr := emitter.emit_sequence_reduction(
-                    state, input_name, reduction_type, fake_output, default
+                    state, input_name, reduction_type, acc_dtype, default
                 )
             )
             is not None

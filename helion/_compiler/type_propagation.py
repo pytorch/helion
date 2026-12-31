@@ -9,8 +9,10 @@ import dataclasses
 import functools
 import inspect
 import itertools
+import sys
 import types
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import NoReturn
 from typing import Protocol
 from typing import cast
@@ -39,7 +41,7 @@ from .compile_environment import warning
 from .fragment_comparison import guard_fragment_comparison
 from .fragment_comparison import guard_fragment_sequence_equality
 from .fragment_membership import guard_fragment_membership
-from .host_range import materialize_range_reads
+from .host_range import materialize_host_reads
 from .host_range import observe_shape_only_arange
 from .host_range import range_scalar_needs_observation
 from .host_range import shape_only_range_calls
@@ -87,6 +89,7 @@ from .variable_origin import GlobalOrigin
 from .variable_origin import NameOrigin
 from .variable_origin import Origin
 from .variable_origin import SourceOrigin
+from .variable_origin import TensorStorageOffsetOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -153,10 +156,14 @@ class GlobalScope(Scope):
 class LocalScope(Scope):
     parent: Scope
     variables: dict[str, TypeInfo] = dataclasses.field(default_factory=dict)
+    # Only a function boundary hides a name before its first assignment.
+    local_names: frozenset[str] = frozenset()
 
     def get(self, name: str) -> TypeInfo:
         if name in self.variables:
             return self.variables[name]
+        if name in self.local_names:
+            raise exc.UndefinedVariable(name)
         return self.parent.get(name)
 
     def maybe_get(self, name: str) -> TypeInfo | None:
@@ -202,7 +209,7 @@ class LocalScope(Scope):
         self.variables.update(other.variables)
 
     def clone(self) -> LocalScope:
-        return LocalScope(parent=self.parent, variables=dict(self.variables))
+        return LocalScope(self.parent, dict(self.variables), self.local_names)
 
     def extract_locals(self) -> dict[str, TypeInfo]:
         if isinstance(self.parent, LocalScope):
@@ -295,11 +302,23 @@ def _grid_is_literal_one(call_node: object, fn: object) -> bool:
     return len(args) == 1 and isinstance(args[0], ast.Constant) and args[0].value == 1
 
 
+class _LocalRead(NameOrigin):
+    """A last resort so a missing outer origin gets a useful diagnostic."""
+
+    def depth(self) -> int:
+        # Prefer the key of the materialized collection, regardless
+        # of how many nested containers surround the field.
+        return sys.maxsize
+
+
 class TypePropagation(ast.NodeVisitor):
     def __init__(self, func: HostFunction, scope: LocalScope) -> None:
         super().__init__()
         self.func = func
         self.scope = scope
+        scope.local_names = func.definition.function_locals.get(
+            (func.name, func.location.lineno or 0), frozenset()
+        )
         self.device_loop_depth = 0
         # The target of the assignment of a number that is being typed.
         self._number_assignment_target: ast.Subscript | None = None
@@ -309,8 +328,9 @@ class TypePropagation(ast.NodeVisitor):
         self.range_results: dict[int, TypeInfo] = {}
         self.range_shapes: dict[int, SequenceType] = {}
         self.range_symbols: set[sympy.Basic] = set()
-        self.range_reads: dict[ast.AST, str] = {}
-        self.range_names: set[str] = set()
+        self.host_reads: dict[ast.AST, tuple[str, int | None]] = {}
+        self.host_read_names: set[str] = set()
+        self.untraced_host_unpack = False
         # Stack of (is_hl_grid, ast id, literal-one-extent) for enclosing
         # device loops, used by the nested-loop collapse diagnostic below.
         self.device_loop_stack: list[tuple[bool, int, bool]] = []
@@ -697,7 +717,7 @@ class TypePropagation(ast.NodeVisitor):
             try:
                 unpacked = SequenceType(
                     self.origin(),
-                    rhs.unpack(),
+                    self._unpack(rhs),
                     contents_exact=not isinstance(rhs, CollectionType)
                     or rhs.contents_exact,
                 )
@@ -707,11 +727,29 @@ class TypePropagation(ast.NodeVisitor):
                 ) from None
             return self._assign(lhs.value, unpacked)
         if isinstance(lhs, (ast.Tuple, ast.List)):
+            if isinstance(rhs, SequenceType) and rhs.record_choices:
+                targets = lhs.elts
+                star = next(
+                    (
+                        i
+                        for i, elt in enumerate(targets)
+                        if isinstance(elt, ast.Starred)
+                    ),
+                    None,
+                )
+                fields = rhs.unpack_record(len(targets), star, self.origin())
+                for target, field in zip(targets, fields, strict=True):
+                    if isinstance(target, ast.Starred):
+                        target = target.value
+                    if isinstance(target, ast.Name):
+                        field.populate_symbol_origins(NameOrigin(target.id))
+                    self._assign(target, field)
+                return None
             # pyrefly: ignore [bad-assignment]
             lhs = lhs.elts
             elements: list[TypeInfo]
             try:
-                elements = rhs.unpack()
+                elements = self._unpack(rhs)
             except NotImplementedError:
                 if isinstance(rhs, TileIndexType):
                     raise exc.FailedToUnpackTile from None
@@ -763,6 +801,10 @@ class TypePropagation(ast.NodeVisitor):
         if isinstance(lhs, ast.Subscript):
             # TODO(jansel): test different types of subscript
             lhs_base_type = self.visit(lhs.value)
+            if not self.device_loop_depth and isinstance(lhs_base_type, TensorType):
+                CompileEnvironment.current().host_written_tensors.add(
+                    lhs_base_type.fake_value
+                )
             # An assignment of a number gives the region's shape to no result
             # and compares it with no value: the checks of that shape at bind
             # leave its subscript to the lowering (``CompileEnvironment.
@@ -847,6 +889,13 @@ class TypePropagation(ast.NodeVisitor):
         # Otherwise, return StringType for unknown strings
         return StringType(origin=self.origin())
 
+    def _unpack(self, value: TypeInfo) -> list[TypeInfo]:
+        if not self.device_loop_depth and _has_untraced_host_protocol(
+            value, nested=False
+        ):
+            self.untraced_host_unpack = True
+        return value.unpack()
+
     def _list_or_tuple(self, node: ast.List | ast.Tuple) -> TypeInfo:
         elements = []
         contents_exact = True
@@ -856,7 +905,7 @@ class TypePropagation(ast.NodeVisitor):
                 if isinstance(to_unpack, CollectionType):
                     contents_exact &= to_unpack.contents_exact
                 try:
-                    elements.extend(to_unpack.unpack())
+                    elements.extend(self._unpack(to_unpack))
                 except NotImplementedError:
                     raise exc.TypeInferenceError(
                         f"Failed to unpack starred assignment: {to_unpack!s}"
@@ -1031,10 +1080,45 @@ class TypePropagation(ast.NodeVisitor):
             f"{type(node.op).__name__} not supported on {left!s} and {right!s}"
         )
 
+    def _type_skipped_expression(self, node: ast.expr) -> None:
+        # A later static iteration might reach this expression. Keep
+        # its annotations, but let neither a walrus nor an unbound read
+        # in a skipped expression affect the current path.
+        with (
+            self.swap_scope(self.scope.clone()),
+            contextlib.suppress(exc.UndefinedVariable),
+        ):
+            self.visit(node)
+
     def visit_BoolOp(self, node: ast.BoolOp) -> TypeInfo:
         values = [self.visit(node.values[0])]
-        for value in node.values[1:]:
-            # Everything after first node is conditionally executed
+        for i, value in enumerate(node.values[1:], 1):
+            try:
+                stop = values[-1].truth_value() == isinstance(node.op, ast.Or)
+            except NotImplementedError:
+                stop = False
+            if stop:
+                # A later static iteration may reach this entire suffix.
+                # Keep the normal per-operand joins in the copy: if a
+                # mutable global changes, any operand may be the last
+                # one executed, even when two writes cancel each other.
+                skipped = self.scope.clone()
+                with (
+                    self.swap_scope(skipped),
+                    contextlib.suppress(exc.UndefinedVariable),
+                ):
+                    for tail in node.values[i:]:
+                        self.push_scope()
+                        self.visit(tail)
+                        self.pop_scope_merge()
+                # Only bindings that already existed can reach the host
+                # via this skipped path, including enclosing block locals.
+                if not self.device_loop_depth:
+                    prior = self.scope.extract_locals()
+                    for name, info in skipped.variables.items():
+                        if name in prior and self.scope.maybe_get(name) is not None:
+                            self.scope.set(name, info)
+                break
             self.push_scope()
             values.append(self.visit(value))
             self.pop_scope_merge()
@@ -1133,6 +1217,39 @@ class TypePropagation(ast.NodeVisitor):
             )
         return False
 
+    def _capture_host_read(
+        self, node: ast.expr, *, rank: int | None = None
+    ) -> NameOrigin:
+        if node not in self.host_reads:
+            if not self.host_read_names:
+                code = self.func.fn.__code__
+                self.host_read_names.update(
+                    (
+                        *code.co_names,
+                        *code.co_varnames,
+                        *code.co_freevars,
+                        *code.co_cellvars,
+                    )
+                )
+            name = f"_helion_range_value_{len(self.host_reads)}"
+            while name in self.host_read_names:
+                name += "_"
+            self.host_read_names.add(name)
+            # The value's rank at this statement can differ from its
+            # final rank after subsequent host metadata mutations.
+            self.host_reads[node] = (name, rank)
+        name, first_rank = self.host_reads[node]
+        if rank is not None and first_rank is not None and rank != first_rank:
+            raise exc.TracedArgNotSupported(
+                "a computed host expression with different ranks at the same source location"
+            )
+        if any(
+            isinstance(scope, (ast.DictComp, ast.ListComp, ast.GeneratorExp))
+            for scope in ExtendedAST.current()
+        ):
+            return _LocalRead(name)
+        return NameOrigin(name)
+
     def _runtime_range_dimension(
         self, node: ast.expr, result: TypeInfo, element: int | None
     ) -> TypeInfo:
@@ -1144,23 +1261,7 @@ class TypePropagation(ast.NodeVisitor):
             return result
         raw = result.proxy()
         assert isinstance(raw, (int, torch.SymInt))
-        if node not in self.range_reads:
-            if not self.range_names:
-                code = self.func.fn.__code__
-                self.range_names.update(
-                    (
-                        *code.co_names,
-                        *code.co_varnames,
-                        *code.co_freevars,
-                        *code.co_cellvars,
-                    )
-                )
-            name = f"_helion_range_value_{len(self.range_reads)}"
-            while name in self.range_names:
-                name += "_"
-            self.range_names.add(name)
-            self.range_reads[node] = name
-        base = NameOrigin(self.range_reads[node])
+        base = self._capture_host_read(node)
         origin = base if element is None else GetItemOrigin(base, element)
         env = CompileEnvironment.current()
         scalar = SymIntType(origin, env.create_unbacked_symint(env.size_hint(raw)))
@@ -1309,10 +1410,164 @@ class TypePropagation(ast.NodeVisitor):
             for item in (*args, *kwargs.values())
         ):
             self.observed_range_sites.add(node)
+        # A comparison can choose a different shape on the next call.
+        # Only tensor results can use an example here: their rank is
+        # checked and the launch observes the actual layout below.
+        selected_shape = False
+        reshape_input: torch.Tensor | None = None
+        if (
+            not self.device_loop_depth
+            and "out" not in kwargs
+            and any(
+                isinstance(arg, SequenceType) and not arg.contents_exact
+                for arg in (*args, *kwargs.values())
+            )
+        ):
+            methods = (
+                "new_tensor",
+                "new_empty",
+                "new_zeros",
+                "new_ones",
+                "new_full",
+                "view",
+                "reshape",
+                "expand",
+                "repeat",
+                "permute",
+            )
+            position = None
+            if isinstance(func, TensorAttributeType) and func.attr() in methods:
+                position = 0
+                if func.attr() == "reshape":
+                    reshape_input = func.tensor.fake_value
+            elif isinstance(func, CallableType):
+                fn = func.value
+                if any(
+                    fn is factory
+                    for factory in (
+                        torch.empty,
+                        torch.zeros,
+                        torch.ones,
+                        torch.full,
+                        torch.rand,
+                        torch.randn,
+                        torch.empty_strided,
+                    )
+                ):
+                    position = 0
+                elif (
+                    fn is torch.reshape
+                    or fn is torch.permute
+                    or any(fn is getattr(torch.Tensor, name) for name in methods)
+                ):
+                    position = 1
+                    if fn is torch.reshape or fn is torch.Tensor.reshape:
+                        receiver = (
+                            args[0]
+                            if args
+                            else next(
+                                (
+                                    kwargs[name]
+                                    for name in ("input", "x", "x1", "a")
+                                    if name in kwargs
+                                ),
+                                None,
+                            )
+                        )
+                        if isinstance(receiver, TensorType):
+                            reshape_input = receiver.fake_value
+                elif (
+                    isinstance(fn, types.BuiltinFunctionType)
+                    and isinstance(fn.__self__, torch.Tensor)
+                    and fn.__name__ in methods
+                ):
+                    position = 0
+                    if fn.__name__ == "reshape":
+                        reshape_input = fn.__self__
+            if isinstance(func, CallableType) and (
+                func.value is language_module.tile or func.value is language_module.grid
+            ):
+                # The grid consumes each coordinate separately. Observe the
+                # selected record once, before reading any of its fields.
+                def observe(site: ast.expr, arg: SequenceType) -> SequenceType:
+                    sample = arg.shape_sample
+                    if sample is None:
+                        raise exc.TracedArgNotSupported(
+                            "a runtime-selected grid without a fixed rank"
+                        )
+                    self._capture_host_read(site, rank=len(sample.element_types))
+                    observed = SequenceType(
+                        self.origin(),
+                        tuple(
+                            self._runtime_range_dimension(site, item, dim)
+                            for dim, item in enumerate(sample.element_types)
+                        ),
+                    )
+                    # The grid validator and code generator read the AST
+                    # argument's metadata independently of this call.
+                    assert isinstance(site, ExtendedAST)
+                    site._type_info = observed
+                    return observed
+
+                for pos, arg in enumerate(args):
+                    if isinstance(arg, SequenceType) and arg.record_choices:
+                        if len(args) != len(node.args):
+                            raise exc.TracedArgNotSupported(
+                                "a runtime-selected grid without a fixed rank"
+                            )
+                        args[pos] = observe(node.args[pos], arg)
+                for kw in node.keywords:
+                    if kw.arg in ("step", "block_size"):
+                        step = kwargs[kw.arg]
+                        if isinstance(step, SequenceType) and step.record_choices:
+                            kwargs[kw.arg] = observe(kw.value, step)
+            if position is not None:
+                key = next(
+                    (
+                        name
+                        for name in ("shape", "dims", "repeats", "data")
+                        if name in kwargs
+                    ),
+                    "size",
+                )
+                shape = args[position] if len(args) > position else kwargs.get(key)
+                if isinstance(shape, SequenceType) and not shape.contents_exact:
+                    # Slicing, sorting or iterating a selected record can
+                    # erase its alternatives. The fields then give only
+                    # a sample. Read the result's actual geometry below.
+                    sample = shape.shape_sample
+                    if sample is None and not shape.record_choices:
+                        sample = SequenceType(self.origin(), shape.element_types)
+                    if sample is not None:
+                        selected_shape = True
+                        if len(args) > position:
+                            args[position] = sample
+                        else:
+                            kwargs[key] = sample
         if isinstance(func, NestedFunctionType):
             result = self._call_nested_function(func, args, kwargs)  # pyrefly: ignore [bad-argument-type]
         else:
             result = func.propagate_call(tuple(args), kwargs, self.origin())  # pyrefly: ignore [bad-argument-type]
+        if not self.device_loop_depth and isinstance(result, TensorType):
+            owners = self._selected_call_owners(node)
+            if (
+                owners is None
+                and isinstance(func, NestedFunctionType)
+                and isinstance(result.origin, NameOrigin)
+                and result.origin.name in self.func.compiler_state.selected_results
+            ):
+                # Observe the nested result in the caller's scope. Its
+                # storage already links to the inner call's operands.
+                owners = []
+            if owners is not None:
+                result = self._runtime_tensor_result(
+                    node, result, base=None, selected_owners=owners
+                )
+            elif selected_shape:
+                # A reshape that copied for the sample shape may be a view at
+                # launch. The other supported calls always allocate or always
+                # alias, so their sample already identifies the storage owner.
+                result = self._runtime_tensor_result(node, result, base=reshape_input)
         if (
             approximate_expansion
             and not isinstance(result, CollectionType)
@@ -1340,13 +1595,17 @@ class TypePropagation(ast.NodeVisitor):
             and args[0].length_projection_safe
             and not args[0].contents_exact
             and isinstance(result, SymIntType)
-            and (collection_origin := self._host_collection_origin(node.args[0]))
-            is not None
         ):
             # A loop bound can consume len(vals) before any local assignment
             # gives its fresh symbol a name. Read the existing host collection;
             # never rerun its comprehension or producing helper.
-            result.populate_symbol_origins(CollectionLengthOrigin(collection_origin))
+            collection_origin = self._host_collection_origin(node.args[0])
+            if collection_origin is not None:
+                result.populate_symbol_origins(
+                    CollectionLengthOrigin(collection_origin)
+                )
+            elif isinstance(args[0], SequenceType) and args[0].record_choices:
+                result.populate_symbol_origins(self._capture_host_read(node))
         if (
             self.range_shapes
             and not self.device_loop_depth
@@ -1409,6 +1668,10 @@ class TypePropagation(ast.NodeVisitor):
             )
         effective_return = func.find_effective_return()
         self.push_scope()
+        assert isinstance(func_node, ExtendedAST)
+        self.scope.local_names = self.func.definition.function_locals.get(
+            (func_node.name, func_node._location.lineno or 0), frozenset()
+        )
         for param, arg_type in zip(params.args, args, strict=True):
             self.scope.set(param.arg, arg_type)
         try:
@@ -1430,16 +1693,17 @@ class TypePropagation(ast.NodeVisitor):
 
     def visit_IfExp(self, node: ast.IfExp) -> TypeInfo:
         test = self.visit(node.test)
-        body = self.visit(node.body)
-        orelse = self.visit(node.orelse)
         try:
-            truth_val = test.truth_value()
-            if truth_val:
-                return body
-            return orelse
+            truth = test.truth_value()
         except NotImplementedError:
-            pass
-        return body.merge(orelse)
+            return self.visit(node.body).merge(self.visit(node.orelse))
+        # Registration order determines the positions in saved configs.
+        if truth:
+            body = self.visit(node.body)
+            self._type_skipped_expression(node.orelse)
+            return body
+        self._type_skipped_expression(node.body)
+        return self.visit(node.orelse)
 
     def visit_Attribute(self, node: ast.Attribute) -> TypeInfo:
         value = self.visit(node.value)
@@ -1490,22 +1754,39 @@ class TypePropagation(ast.NodeVisitor):
         return None
 
     @functools.cached_property
-    def _host_index_bindings(self) -> tuple[set[str], dict[str, ast.expr]]:
+    def _host_index_bindings(
+        self,
+    ) -> tuple[set[str], dict[str, ast.expr], dict[str, ast.expr | ast.arg | None]]:
+        return self._host_bindings()
+
+    def _host_bindings(
+        self, *, prune_constexpr: bool = False
+    ) -> tuple[set[str], dict[str, ast.expr], dict[str, ast.expr | ast.arg | None]]:
         # A traced representative of a branch, comparison or mutable list
         # does not determine whether Python will index by an int, bool, tuple
         # or sequence on the next call. Inspect immutable source bindings.
         stores: Counter[str] = Counter()
+        assignments: list[ast.Assign] = []
+        axis_sources: dict[str, ast.expr | ast.arg | None] = {}
         pending: list[ast.AST] = list(self.func.body)
         while pending:
             node = pending.pop()
-            if (
-                isinstance(node, ast.AnnAssign)
-                and isinstance(node.target, ast.Name)
-                and node.value is None
-            ):
-                # A local declaration, including one of a parameter, does
-                # not assign the name or evaluate its annotation.
-                continue
+            if prune_constexpr and isinstance(node, ast.If):
+                truth = self._fixed_host_test(node.test)
+                if truth is not None:
+                    pending.extend(node.body if truth else node.orelse)
+                    continue
+            if isinstance(node, ast.Assign):
+                assignments.append(node)
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        axis_sources[target.id] = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.value is None:
+                    # A local declaration, including one of a parameter, does
+                    # not assign the name or evaluate its annotation.
+                    continue
+                axis_sources[node.target.id] = node.value
             pending.extend(ast.iter_child_nodes(node))
             if isinstance(node, ast.Name) and isinstance(
                 node.ctx, (ast.Store, ast.Del)
@@ -1514,6 +1795,7 @@ class TypePropagation(ast.NodeVisitor):
             elif isinstance(node, ast.arg):
                 # An inlined nested function can shadow the outer name.
                 stores[node.arg] += 1
+                axis_sources[node.arg] = node
             elif isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.ExceptHandler)):
                 if (bound_name := node.name) is not None:
                     stores[bound_name] += 1
@@ -1531,49 +1813,60 @@ class TypePropagation(ast.NodeVisitor):
             and stores[target.id] == 1
             and target.id not in parameters
         }
-        return parameters.difference(stores), definitions
-
-    @functools.cached_property
-    def _initial_tensor_index(self) -> ast.expr | None:
-        # A native squeeze can be a no-op on the trace and change rank on
-        # reuse. Only trust an input tensor at the first direct host lookup.
-        body = self.func.body
-        for i, stmt in enumerate(body):
-            if (
-                i == 0
-                and isinstance(stmt, ast.Expr)
-                and isinstance(stmt.value, ast.Constant)
-                and isinstance(stmt.value.value, str)
+        # Keep simple parallel assignments of size expressions, e.g.
+        # batch, n = x.size(0), x.size(1). Unpacked shape entries
+        # are individual integer dimensions as well.
+        for stmt in assignments:
+            if not (
+                len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], (ast.Tuple, ast.List))
             ):
                 continue
-            if (
-                isinstance(stmt, ast.Assign)
-                and all(isinstance(target, ast.Name) for target in stmt.targets)
-                or isinstance(stmt, ast.AnnAssign)
-                and isinstance(stmt.target, ast.Name)
-            ):
-                value = stmt.value
+            targets = stmt.targets[0].elts
+            if any(isinstance(t, ast.Starred) for t in targets):
+                continue
+            rhs = stmt.value
+            if isinstance(rhs, (ast.Tuple, ast.List)) and len(rhs.elts) == len(targets):
+                values = rhs.elts
+            elif isinstance(rhs, ast.Attribute) and rhs.attr == "shape":
+                values = [
+                    ast.Subscript(
+                        value=rhs, slice=ast.Constant(value=i), ctx=ast.Load()
+                    )
+                    for i in range(len(targets))
+                ]
             else:
-                return None
-            if (
-                value is None
-                or isinstance(value, (ast.Constant, ast.Name))
-                or self._signed_index_literal(value) is not None
-            ):
                 continue
-            if not isinstance(value, ast.Subscript) or not isinstance(
-                value.value, ast.Name
+            # Starred operands can shift the position of an axis literal.
+            positional = not any(isinstance(item, ast.Starred) for item in values)
+            for name, expr in zip(targets, values, strict=True):
+                if (
+                    isinstance(name, ast.Name)
+                    and stores[name.id] == 1
+                    and name.id not in parameters
+                ):
+                    definitions[name.id] = expr
+                    if positional:
+                        axis_sources[name.id] = expr
+        # An axis literal can come from inside a nested helper too. Only
+        # follow a name if no other binding can have supplied its value.
+        for name, count in stores.items():
+            if count != 1 or name in parameters or name not in axis_sources:
+                axis_sources[name] = None
+        return parameters.difference(stores), definitions, axis_sources
+
+    @staticmethod
+    def _nested_argument(param: ast.arg) -> ast.expr | None:
+        for call in reversed(ExtendedAST.current()):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ExtendedAST)
+                and isinstance(fn := call.func._type_info, NestedFunctionType)
+                and param in (params := fn.func_node.args.args)
+                and len(call.args) == len(params)
+                and not any(isinstance(arg, ast.Starred) for arg in call.args)
             ):
-                return None
-            # Static loop unrolling can reuse the same AST object before
-            # and after a call. Every occurrence must name this first use.
-            if any(
-                node is value.slice
-                for later in body[i + 1 :]
-                for node in ast.walk(later)
-            ):
-                return None
-            return value.slice
+                return call.args[params.index(param)]
         return None
 
     @staticmethod
@@ -1589,23 +1882,22 @@ class TypePropagation(ast.NodeVisitor):
         )
 
     def _literal_integer_choice(self, index: ast.expr) -> bool:
-        definition = (
-            self._host_index_bindings[1].get(index.id)
-            if isinstance(index, ast.Name)
-            else None
-        )
-        return isinstance(definition, ast.IfExp) and all(
-            self._signed_index_literal(arm) is not None
-            for arm in (definition.body, definition.orelse)
-        )
+        if isinstance(index, ast.Name):
+            index = self._host_index_bindings[1].get(index.id, index)
+        if not isinstance(index, ast.IfExp):
+            return False
+        left, right = index.body, index.orelse
+        if isinstance(left, ast.Tuple) and isinstance(right, ast.Tuple):
+            if len(left.elts) != len(right.elts):
+                return False
+            entries = [*left.elts, *right.elts]
+        else:
+            entries = [left, right]
+        return all(self._signed_index_literal(entry) is not None for entry in entries)
 
     def _basic_host_subscript(self, index: ast.expr) -> bool:
-        if isinstance(index, ast.Tuple):
-            # Written tuples already expand in place, validating the number
-            # of consumed axes and the position of ellipses on all backends.
-            return False
-
-        original_index = index
+        if isinstance(index, ast.Constant) and type(index.value) is bool:
+            return True
 
         def argument(expr: ast.expr) -> TypeInfo | None:
             if isinstance(expr, ast.Name) and expr.id in self._host_index_bindings[0]:
@@ -1620,17 +1912,40 @@ class TypePropagation(ast.NodeVisitor):
         def stable_tensor(value: TypeInfo | None) -> bool:
             env = CompileEnvironment.current()
             return (
-                original_index is self._initial_tensor_index
-                and isinstance(value, TensorType)
+                isinstance(value, TensorType)
+                and not env.host_changed_tensor_storage
                 and not env.tensor_has_runtime_layout(value.fake_value)
                 and env.tensor_storage_provenance(value.fake_value) is not None
             )
+
+        def integer_tensor(value: TensorType) -> bool:
+            # Even a no-op squeeze_ on the sample can change rank on reuse.
+            # Unpacking a structural proxy can also hide a user __iter__.
+            tensor = value.fake_value
+            return (
+                stable_tensor(value)
+                and not self.untraced_host_unpack
+                and not CompileEnvironment.current().tensor_may_have_host_write(tensor)
+                and tensor.ndim > 0
+                and tensor.dtype in (torch.int32, torch.int64)
+            )
+
+        resolving: set[str] = set()
 
         def integer(expr: ast.expr) -> bool:
             if isinstance(expr, ast.Constant):
                 return type(expr.value) is int
             if isinstance(expr, ast.Name):
-                return int_value(argument(expr))
+                definition = self._host_index_bindings[1].get(expr.id)
+                if definition is None:
+                    return int_value(argument(expr))
+                if expr.id in resolving:
+                    return False
+                resolving.add(expr.id)
+                try:
+                    return integer(definition)
+                finally:
+                    resolving.remove(expr.id)
             if isinstance(expr, ast.UnaryOp) and isinstance(
                 expr.op, (ast.UAdd, ast.USub)
             ):
@@ -1639,6 +1954,21 @@ class TypePropagation(ast.NodeVisitor):
                 expr.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)
             ):
                 return integer(expr.left) and integer(expr.right)
+            if isinstance(expr, ast.Call) and not expr.keywords:
+                if (
+                    isinstance(expr.func, ExtendedAST)
+                    and isinstance(expr.func._type_info, CallableType)
+                    and expr.func._type_info.value is len
+                    and len(expr.args) == 1
+                ):
+                    return stable_tensor(argument(expr.args[0]))
+                if isinstance(expr.func, ast.Attribute) and stable_tensor(
+                    argument(expr.func.value)
+                ):
+                    if expr.func.attr == "numel":
+                        return not expr.args
+                    if expr.func.attr == "size" and len(expr.args) == 1:
+                        return self._signed_index_literal(expr.args[0]) is not None
             if (
                 isinstance(expr, ast.Subscript)
                 and (position := self._signed_index_literal(expr.slice)) is not None
@@ -1663,6 +1993,47 @@ class TypePropagation(ast.NodeVisitor):
                 )
             return False
 
+        def axis_source(expr: ast.expr | None) -> ast.expr | None:
+            sources = self._host_index_bindings[2]
+            seen: set[str] = set()
+            while isinstance(expr, ast.Name) and expr.id in sources:
+                if expr.id in seen:
+                    return None
+                seen.add(expr.id)
+                source = sources[expr.id]
+                expr = (
+                    self._nested_argument(source)
+                    if isinstance(source, ast.arg)
+                    else source
+                )
+            return expr
+
+        def fixed_axis(expr: ast.expr) -> bool:
+            # A helper or lookup can produce None for just the sample. Follow
+            # aliases back to a literal, a kernel argument or torch.newaxis.
+            if not (
+                isinstance(expr, ExtendedAST)
+                and isinstance(info := expr._type_info, LiteralType)
+                and (info.value is None or info.value is ...)
+            ):
+                return False
+            source = axis_source(expr)
+            if isinstance(source, ast.Attribute) and source.attr == "newaxis":
+                base = axis_source(source.value)
+                return (
+                    isinstance(base, ast.Name)
+                    and isinstance(base, ExtendedAST)
+                    and isinstance(module := base._type_info, LiteralType)
+                    and module.value is torch
+                    and module.origin.is_global()
+                )
+            return (
+                isinstance(source, ast.Constant)
+                and source.value is info.value
+                or isinstance(source, ast.Name)
+                and argument(source) is not None
+            )
+
         def scalar(expr: ast.expr) -> bool:
             return (
                 integer(expr)
@@ -1681,45 +2052,58 @@ class TypePropagation(ast.NodeVisitor):
             else:
                 member = argument(index)
                 if isinstance(member, TensorType):
-                    return (
-                        stable_tensor(member)
-                        and member.fake_value.ndim > 0
-                        and member.fake_value.dtype in (torch.int32, torch.int64)
-                    )
+                    return integer_tensor(member)
+        if (
+            isinstance(index, ast.Call)
+            and isinstance(index.func, ExtendedAST)
+            and isinstance(index.func._type_info, CallableType)
+            and index.func._type_info.value is slice
+        ):
+            # A builtin slice of known integer bounds has the same
+            # geometry as its colon spelling, including symbolic bounds.
+            return not index.keywords and all(
+                integer(arg) or isinstance(arg, ast.Constant) and arg.value is None
+                for arg in index.args
+            )
         if isinstance(index, ast.Tuple):
-            return all(scalar(part) for part in index.elts)
+
+            def fixed_entry(part: ast.expr) -> bool:
+                if isinstance(part, ast.Slice):
+                    return True
+                if isinstance(part, ast.List):
+                    return all(integer(item) for item in part.elts)
+                if isinstance(part, ast.Call):
+                    return self._basic_host_subscript(part)
+                info = argument(part)
+                if isinstance(info, TensorType):
+                    return integer_tensor(info)
+                return scalar(part)
+
+            unknown = [part for part in index.elts if not fixed_entry(part)]
+            if not unknown:
+                return True
+            # Keep observing the view if a slice next to a fixed axis
+            # can change independently, e.g. x[:helper(n), torch.newaxis].
+            return all(fixed_axis(part) for part in unknown) and all(
+                bound is None or scalar(bound) or fixed_axis(bound)
+                for part in index.elts
+                if isinstance(part, ast.Slice)
+                for bound in (part.lower, part.upper, part.step)
+            )
         if isinstance(index, ast.List):
             return all(integer(part) for part in index.elts)
         return scalar(index)
 
     def visit_Subscript(self, node: ast.Subscript) -> TypeInfo:
         value_type = self.visit(node.value)
-        integer_choice = (
-            isinstance(value_type, TensorType)
-            and self.device_loop_depth == 0
-            and self._literal_integer_choice(node.slice)
-        )
-        # What the code after type propagation can rely on.  In device code
-        # a tensor subscript is in normal form: `...` is written out as
-        # slices and every dim of the tensor has an entry, which the device
-        # lowering wants.  In host code, where PyTorch runs the statement, a
-        # tuple is put in normal form only when the syntax says which dims
-        # its entries index: a tuple of slices and literals
-        # (``_literal_index``), which the backends' passes over host code
-        # read by counting.  A tuple with any other entry stays as written,
-        # whole: the value of a name or of a call decides which dims it
-        # indexes, and this rewrite does not evaluate or drop code.  A lone
-        # key stays as written where ``_basic_host_subscript`` or a choice
-        # between two integers shows what Python indexes by.  (A
-        # StackTensorType's subscript is not rewritten at all: expanding its
-        # `...` is not supported yet.)
+        # Only the device lowering needs one entry per input dimension.
+        # Host passes also count written tuples of literal indices. Keep
+        # every other host key intact: adding a slice to a computed tuple
+        # nests it, changing a basic selection into advanced indexing.
         if isinstance(value_type, TensorType) and (
             self.device_loop_depth
-            or (
-                _literal_index(node.slice)
-                if isinstance(node.slice, ast.Tuple)
-                else not (integer_choice or self._basic_host_subscript(node.slice))
-            )
+            or isinstance(node.slice, ast.Tuple)
+            and _literal_index(node.slice)
         ):
             if isinstance(node.slice, ast.Tuple) and any(
                 isinstance(entry, ast.Starred) for entry in node.slice.elts
@@ -1728,18 +2112,75 @@ class TypePropagation(ast.NodeVisitor):
                 # The lowering takes none, and the count below would take
                 # it for the index of one dim.
                 raise exc.StatementNotSupported("Starred")
-            self._expand_ellipsis_in_subscript(node, value_type.fake_value.ndim)
-            self._pad_trailing_dims(node, value_type.fake_value.ndim)
-        slice_type = self.visit(node.slice)
+            ndim = value_type.fake_value.ndim
+            if isinstance(node.slice, ast.Tuple):
+                slice_type = self._visit_tensor_index_tuple(node.slice, ndim)
+            else:
+                self._pad_trailing_dims(node, ndim)
+                slice_type = self.visit(node.slice)
+        else:
+            slice_type = self.visit(node.slice)
         with (
             CompileEnvironment.current().subscript_that_nothing_compares()
             if node is self._number_assignment_target
             else contextlib.nullcontext()
         ):
-            if integer_choice and isinstance(value_type, TensorType):
-                result = value_type.propagate_getitem(
-                    slice_type, self.origin(), sample_integer_row=True
+            if (
+                not self.device_loop_depth
+                and isinstance(value_type, TensorType)
+                and not isinstance(node.slice, ast.Slice)
+                and (
+                    not isinstance(node.slice, ast.Tuple)
+                    or not _literal_index(node.slice)
                 )
+            ):
+                choice = self._literal_integer_choice(node.slice)
+                if (
+                    choice
+                    and isinstance(node.slice, ast.IfExp)
+                    and (
+                        isinstance(slice_type, SymIntType)
+                        or isinstance(slice_type, SequenceType)
+                        and any(
+                            isinstance(item, SymIntType)
+                            for item in slice_type.element_types
+                        )
+                    )
+                ):
+                    # A view's storage offset can reach a root header
+                    # without any assignment giving the choice a name.
+                    slice_type.populate_symbol_origins(
+                        self._capture_host_read(node.slice)
+                    )
+                computed = not choice and not self._basic_host_subscript(node.slice)
+                # Observe computed results even when the example consumes
+                # all dimensions. Preserve PyTorch's check of a full-rank
+                # scalar key, including the data-dependent item() diagnostic.
+                sample = choice or (
+                    computed
+                    and (
+                        isinstance(slice_type, SequenceType)
+                        or isinstance(slice_type, SymIntType)
+                        and any(
+                            isinstance(
+                                scope, (ast.DictComp, ast.ListComp, ast.GeneratorExp)
+                            )
+                            for scope in ExtendedAST.current()
+                        )
+                        or self._index_dimensions(slice_type, host=True)
+                        < value_type.fake_value.ndim
+                    )
+                )
+                result = value_type.propagate_getitem(
+                    slice_type, self.origin(), sample_index=sample
+                )
+                if computed and isinstance(node.ctx, ast.Load):
+                    assert isinstance(result, TensorType)
+                    # An advanced-indexing copy in the sample can be a
+                    # basic-indexing view of the same tensor at launch.
+                    result = self._runtime_tensor_result(
+                        node, result, base=value_type.fake_value
+                    )
             else:
                 result = value_type.propagate_getitem(slice_type, self.origin())
         if (
@@ -1748,16 +2189,392 @@ class TypePropagation(ast.NodeVisitor):
             and not value_type.contents_exact
             and isinstance(slice_type, LiteralType)
             and isinstance(slice_type.value, (int, str))
-            and (collection_origin := self._host_collection_origin(node.value))
-            is not None
         ):
-            result.populate_symbol_origins(
-                GetItemOrigin(collection_origin, slice_type.value)
-            )
+            collection_origin = self._host_collection_origin(node.value)
+            if collection_origin is not None:
+                result.populate_symbol_origins(
+                    GetItemOrigin(collection_origin, slice_type.value)
+                )
+            elif isinstance(value_type, SequenceType) and value_type.record_choices:
+                result.populate_symbol_origins(self._capture_host_read(node))
         return result
 
-    def _expand_ellipsis_in_subscript(self, node: ast.Subscript, ndim: int) -> None:
-        """Expand ellipsis to full-dim slices, idempotent."""
+    def _fixed_host_literal(self, expr: ast.expr) -> LiteralType | None:
+        # A literal type alone does not suffice: storage_offset() and mutable
+        # module attributes can also have a concrete value during binding.
+        if not (
+            isinstance(expr, ExtendedAST)
+            and isinstance(info := expr._type_info, LiteralType)
+            and type(info.value) in (bool, int, float, str, type(None))
+        ):
+            return None
+        # Follow only unconditional facts here. Pruning branches using a
+        # predicate cannot be part of proving that same predicate fixed.
+        parameters, _, sources = self._host_index_bindings
+        pending: list[ast.AST] = [expr]
+        visited = set()
+        while pending:
+            node = pending.pop()
+            if node in visited or not isinstance(node, ast.expr):
+                continue
+            visited.add(node)
+            if isinstance(node, ast.Name):
+                if (
+                    node.id in parameters
+                    and node.id in self.func.constexpr_args
+                    and type(self.func.constexpr_args[node.id])
+                    in (bool, int, float, str, type(None))
+                ):
+                    continue
+                source = sources.get(node.id)
+                if isinstance(source, ast.arg):
+                    source = self._nested_argument(source)
+                if source is None:
+                    return None
+                pending.append(source)
+            elif isinstance(
+                node,
+                (
+                    ast.Constant,
+                    ast.UnaryOp,
+                    ast.BinOp,
+                    ast.Compare,
+                    ast.BoolOp,
+                    ast.IfExp,
+                ),
+            ):
+                pending.extend(ast.iter_child_nodes(node))
+            else:
+                return None
+        return info
+
+    def _fixed_host_test(self, test: ast.expr) -> bool | None:
+        literal = self._fixed_host_literal(test)
+        return None if literal is None else bool(literal.value)
+
+    def _fixed_host_item(self, node: ast.Subscript) -> ast.expr | None:
+        key = self._fixed_host_literal(node.slice)
+        if key is None:
+            return None
+        container = node.value
+        if isinstance(container, ast.Name):
+            # A saved list or dict can change without rebinding its name.
+            source = self._host_index_bindings[2].get(container.id)
+            if not isinstance(source, ast.Tuple):
+                return None
+            container = source
+        if isinstance(container, (ast.Tuple, ast.List)):
+            if (
+                isinstance(key.value, int)
+                and not any(isinstance(item, ast.Starred) for item in container.elts)
+                and -len(container.elts) <= key.value < len(container.elts)
+            ):
+                return container.elts[key.value]
+        elif isinstance(container, ast.Dict):
+            # A later entry wins. A computed key or ** expansion could
+            # overwrite an otherwise fixed entry on the next launch.
+            for field, value in zip(
+                reversed(container.keys), reversed(container.values), strict=True
+            ):
+                if field is None or (name := self._fixed_host_literal(field)) is None:
+                    return None
+                if name.value == key.value:
+                    return value
+        return None
+
+    def _host_call_source(self, name: str) -> ast.expr | None:
+        source = self._host_index_bindings[2][name]
+        if source is None:
+            # Both arms of an if statement can assign to the same name.
+            # Only now are the enclosing tests typed.
+            source = self._host_bindings(prune_constexpr=True)[2].get(name)
+        return self._nested_argument(source) if isinstance(source, ast.arg) else source
+
+    def _host_callee_kind(
+        self, callee: ast.expr
+    ) -> Literal["direct", "lookup", "selected"]:
+        """Follow aliases and constexpr choices to the expression called at launch."""
+        lookup = False
+        seen: set[str] = set()
+        while True:
+            if isinstance(callee, ast.Attribute):
+                # Direct tensor methods propagate their receiver's layout.
+                # A saved method can itself capture a selected receiver.
+                if (
+                    not seen
+                    and not lookup
+                    and isinstance(callee.value, ExtendedAST)
+                    and isinstance(callee.value._type_info, TensorType)
+                ):
+                    return "direct"
+                callee = callee.value
+            elif isinstance(callee, ast.Name):
+                assert isinstance(callee, ExtendedAST)
+                info = callee._type_info
+                if (
+                    isinstance(info, NestedFunctionType)
+                    and info.func_node.name == callee.id
+                ):
+                    return "direct"
+                if callee.id not in self._host_index_bindings[2]:
+                    # A local alias of a user module attribute reads it again
+                    # at launch. Framework imports have a fixed GlobalOrigin.
+                    if (
+                        (seen or lookup)
+                        and info is not None
+                        and isinstance(info.origin, AttributeOrigin)
+                    ):
+                        return "selected"
+                    return "lookup" if lookup else "direct"
+                source = self._host_call_source(callee.id)
+                if source is None or callee.id in seen:
+                    return "selected"
+                seen.add(callee.id)
+                callee = source
+            elif (
+                isinstance(callee, ast.IfExp)
+                and (truth := self._fixed_host_test(callee.test)) is not None
+            ):
+                callee = callee.body if truth else callee.orelse
+            elif isinstance(callee, ast.Subscript):
+                item = self._fixed_host_item(callee)
+                if item is None:
+                    return "selected"
+                lookup = True
+                callee = item
+            elif (
+                isinstance(callee, ast.Call)
+                and isinstance(callee.func, ast.Name)
+                and callee.func.id not in self._host_index_bindings[2]
+                and isinstance(callee.func, ExtendedAST)
+                and isinstance(fn := callee.func._type_info, CallableType)
+                and isinstance(fn.origin, BuiltinOrigin)
+                and fn.value is getattr
+                and len(callee.args) == 2
+                and (field := self._fixed_host_literal(callee.args[1])) is not None
+                and isinstance(field.value, str)
+            ):
+                lookup = True
+                callee = callee.args[0]
+            else:
+                return "selected"
+
+    @staticmethod
+    def _host_operand_tensors(node: ast.AST) -> list[torch.Tensor]:
+        owners: list[torch.Tensor] = []
+
+        def note(item: TypeInfo) -> None:
+            if isinstance(item, TensorType):
+                owners.append(item.fake_value)
+            elif isinstance(item, TensorAttributeType):
+                owners.append(item.tensor.fake_value)
+            elif (
+                isinstance(item, CallableType)
+                and isinstance(
+                    item.value,
+                    (
+                        types.BuiltinMethodType,
+                        types.MethodType,
+                        types.MethodWrapperType,
+                    ),
+                )
+                and isinstance(item.value.__self__, torch.Tensor)
+            ):
+                owners.append(item.value.__self__)
+
+        if isinstance(node, ExtendedAST) and node._type_info is not None:
+            node._type_info.tree_map(note)
+        return owners
+
+    @staticmethod
+    def _numeric_literal(arm: ast.expr) -> bool:
+        while isinstance(arm, ast.UnaryOp) and isinstance(arm.op, (ast.USub, ast.UAdd)):
+            arm = arm.operand
+        return isinstance(arm, ast.Constant) and type(arm.value) in (int, float, bool)
+
+    def _selected_call_owners(self, call: ast.Call) -> list[torch.Tensor] | None:
+        """Collect tensor operands and bound receivers without replaying the call."""
+        kind = self._host_callee_kind(call.func)
+        if kind == "direct":
+            return None
+        # Even a fixed lookup can apply a view to a runtime choice of inputs.
+        selected = kind == "selected"
+        env = CompileEnvironment.current()
+        owners: list[torch.Tensor] = []
+        # Follow the same choices in operands and receivers. A test can
+        # choose a destination without itself supplying storage.
+        pending: list[ast.AST] = [call.func, *call.args, *call.keywords]
+        visited = set()
+        while pending:
+            node = pending.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            info = node._type_info if isinstance(node, ExtendedAST) else None
+            if isinstance(node, ast.IfExp):
+                # A sampled scalar can hide a tensor in a skipped arm.
+                # Only skip the walk for two literal fill values.
+                if self._numeric_literal(node.body) and self._numeric_literal(
+                    node.orelse
+                ):
+                    continue
+                truth = self._fixed_host_test(node.test)
+                if truth is None:
+                    selected = True
+                if truth is not False:
+                    pending.append(node.body)
+                if truth is not True:
+                    pending.append(node.orelse)
+                continue
+            results = self._host_operand_tensors(node)
+            owners.extend(results)
+            if isinstance(node, ast.Name) and node.id in self._host_index_bindings[2]:
+                source = self._host_call_source(node.id)
+                if source is None:
+                    # An untyped assignment can hide a bound method.
+                    selected = True
+                    owners.extend(env.input_sources)
+                else:
+                    pending.append(source)
+            elif (
+                isinstance(node, (ast.Attribute, ast.Subscript))
+                and isinstance(info, TensorType)
+                and isinstance(node.value, ExtendedAST)
+                and isinstance(node.value._type_info, TensorType)
+            ):
+                # Tensor views already propagate the receiver's layout.
+                pending.append(node.value)
+            elif isinstance(node, ast.Subscript):
+                item = self._fixed_host_item(node)
+                if item is None and isinstance(info, TensorType):
+                    selected = True
+                pending.append(item or node.value)
+            elif isinstance(node, ast.Call) and results:
+                # A call can return several views (e.g. split). Follow
+                # operands sharing any result storage, stopping only at
+                # proven fresh allocations.
+                fresh = all(
+                    env.tensor_storage_is_compiler_allocated(t) for t in results
+                )
+                storages = {t.untyped_storage() for t in results}
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, (ast.Starred, ast.keyword)):
+                        child = child.value
+                    if not fresh or any(
+                        t.untyped_storage() in storages
+                        for t in self._host_operand_tensors(child)
+                    ):
+                        pending.append(child)
+            elif isinstance(info, (CallableType, TensorAttributeType)) or isinstance(
+                node, (ast.Starred, ast.keyword, ast.Tuple, ast.List, ast.Dict)
+            ):
+                pending.extend(ast.iter_child_nodes(node))
+        return owners if selected else None
+
+    def _runtime_tensor_result(
+        self,
+        node: ast.expr,
+        result: TensorType,
+        *,
+        base: torch.Tensor | None,
+        selected_owners: list[torch.Tensor] | None = None,
+    ) -> TensorType:
+        # A helper, container or mutation can change which axes an index
+        # consumes, even with static input shapes. Observe the actual view
+        # or copy once, including in a root header. The wrapper checks its
+        # rank before using any of this binding's metadata.
+        env = CompileEnvironment.current()
+        tensor = result.fake_value
+        origin = self._capture_host_read(node, rank=tensor.ndim)
+        if selected_owners is not None:
+            self.func.compiler_state.selected_results.add(origin.name)
+        selected = env.host_subscript_tensor(
+            node,
+            tensor,
+            base=tensor if base is None else base,
+            selected_owners=selected_owners,
+            repeated=isinstance(origin, _LocalRead),
+        )
+        offset = selected.storage_offset()
+        assert isinstance(offset, torch.SymInt)
+        SymIntType(origin, offset).populate_symbol_origins(
+            TensorStorageOffsetOrigin(origin)
+        )
+        runtime = TensorType(origin, selected)
+        runtime.populate_symbol_origins(origin)
+        return runtime
+
+    @staticmethod
+    def _index_dimensions(key: TypeInfo, *, host: bool = False) -> int:
+        # A Python list of integers selects rows along one axis. Device
+        # lowering instead handles a list as a sequence of coordinates.
+        if host and isinstance(key, SequenceType) and key.python_type is list:
+            return 1
+        entries = key.element_types if isinstance(key, SequenceType) else [key]
+        return sum(
+            not (
+                isinstance(entry, LiteralType)
+                and entry.value is None
+                or host
+                and (
+                    isinstance(entry, SymBoolType)
+                    or isinstance(entry, LiteralType)
+                    and (entry.value is Ellipsis or type(entry.value) is bool)
+                )
+            )
+            for entry in entries
+        )
+
+    def _visit_tensor_index_tuple(self, sl: ast.Tuple, ndim: int) -> TypeInfo:
+        """Type each entry once, then fill the ellipsis or implicit suffix.
+
+        A device key like torch.newaxis (or a local alias of None) consumes
+        no input dim. Host tuples get here only for literal indices, where
+        a bool also inserts a dim. Device indexing rejects bools separately.
+        """
+        assert isinstance(sl, ExtendedAST)
+        ellipses = [
+            i
+            for i, elt in enumerate(sl.elts)
+            if isinstance(elt, ast.Constant) and elt.value is ...
+        ]
+        if len(ellipses) > 1:
+            raise exc.TypeInferenceError(
+                "an index can only have a single ellipsis (...)"
+            )
+        with sl:
+            entries = [self.visit(elt) for elt in sl.elts]
+            consumed = sum(
+                1
+                for entry in entries
+                if not (
+                    isinstance(entry, LiteralType)
+                    and (
+                        entry.value is None
+                        or entry.value is ...
+                        or (
+                            not self.device_loop_depth and isinstance(entry.value, bool)
+                        )
+                    )
+                )
+            )
+            missing = ndim - consumed
+            if ellipses and missing < 0:
+                raise exc.TypeInferenceError(
+                    f"too many indices for tensor of dimension {ndim}"
+                )
+            if ellipses or missing > 0:
+                start = ellipses[0] if ellipses else len(entries)
+                stop = start + len(ellipses)
+                slices = [
+                    create(ast.Slice, lower=None, upper=None, step=None)
+                    for _ in range(missing)
+                ]
+                sl.elts[start:stop] = slices
+                entries[start:stop] = [self.visit(elt) for elt in slices]
+            return sl.update_type_info(SequenceType(self.origin(), tuple(entries)))
+
+    def _pad_trailing_dims(self, node: ast.Subscript, ndim: int) -> None:
         sl = node.slice
         if isinstance(sl, ast.Constant) and sl.value is ...:
             slices = [
@@ -1765,94 +2582,15 @@ class TypePropagation(ast.NodeVisitor):
                 for _ in range(ndim)
             ]
             node.slice = create(ast.Tuple, elts=slices, ctx=create(ast.Load))
-            return
-        if not isinstance(sl, ast.Tuple):
-            return
-        ellipsis_indices = [
-            i
-            for i, elt in enumerate(sl.elts)
-            if isinstance(elt, ast.Constant) and elt.value is ...
-        ]
-        if not ellipsis_indices:
-            return
-        if len(ellipsis_indices) > 1:
-            raise exc.TypeInferenceError(
-                "an index can only have a single ellipsis (...)"
-            )
-        idx = ellipsis_indices[0]
-        dims_consumed = self._count_dims_in_subscript(sl.elts)
-        n_expand = ndim - dims_consumed
-        if n_expand < 0:
-            raise exc.TypeInferenceError(
-                f"too many indices for tensor of dimension {ndim}"
-            )
-        slices = [
-            create(ast.Slice, lower=None, upper=None, step=None)
-            for _ in range(n_expand)
-        ]
-        sl.elts[idx : idx + 1] = slices
-
-    def _pad_trailing_dims(self, node: ast.Subscript, ndim: int) -> None:
-        sl = node.slice
-        if isinstance(sl, ast.Tuple):
-            consumed = self._count_dims_in_subscript(sl.elts)
-            missing = ndim - consumed
-            if missing > 0:
-                sl.elts.extend(
-                    create(ast.Slice, lower=None, upper=None, step=None)
-                    for _ in range(missing)
-                )
         elif not isinstance(sl, ast.Slice):
             slice_type = self.visit(sl)
-            if isinstance(slice_type, SequenceType):
-                consumed = sum(
-                    1
-                    for t in slice_type.element_types
-                    if not (isinstance(t, LiteralType) and t.value is None)
-                )
-            elif isinstance(slice_type, LiteralType) and slice_type.value is None:
-                consumed = 0
-            else:
-                consumed = 1
-            missing = ndim - consumed
+            missing = ndim - self._index_dimensions(slice_type)
             if missing > 0:
                 elts = [sl] + [
                     create(ast.Slice, lower=None, upper=None, step=None)
                     for _ in range(missing)
                 ]
-                # In host code a lone key gets here only where
-                # ``_basic_host_subscript`` cannot show that Python indexes by
-                # it as this padding does; the plain ``ast.Load()`` stops the
-                # bind there (KNOWN_GAPS.md,
-                # host-subscript-short-of-the-tensors-rank-is-an-internal-error).
-                # A device subscript, also one in a function that host code
-                # defines, which the host code is walked through again, gets
-                # a node of the walk's kind.
-                node.slice = create(
-                    ast.Tuple,
-                    elts=elts,
-                    ctx=create(ast.Load) if self.device_loop_depth else ast.Load(),
-                )
-
-    def _count_dims_in_subscript(self, elts: list[ast.expr]) -> int:
-        """The dims that the entries of a subscript index: none for a
-        literal ``None`` or ``...``, one for any other.  A literal bool of
-        host code indexes none (PyTorch gives it a dim of its own in the
-        result).  Device code takes no bool entry: the subscript is refused
-        when it is typed, whatever this count says of it."""
-        host = self.device_loop_depth == 0
-        return sum(
-            1
-            for elt in elts
-            if not (
-                isinstance(elt, ast.Constant)
-                and (
-                    elt.value is ...
-                    or elt.value is None
-                    or (host and isinstance(elt.value, bool))
-                )
-            )
-        )
+                node.slice = create(ast.Tuple, elts=elts, ctx=create(ast.Load))
 
     def visit_Slice(self, node: ast.Slice) -> TypeInfo:
         lower = (
@@ -1914,7 +2652,7 @@ class TypePropagation(ast.NodeVisitor):
             if self.device_loop_depth == 0 and isinstance(
                 receiver._type_info, TensorType
             ):
-                CompileEnvironment.current().host_augmented_tensors.add(
+                CompileEnvironment.current().host_written_tensors.add(
                     receiver._type_info.fake_value
                 )
         except exc.TorchOpTracingError as e:
@@ -2318,7 +3056,7 @@ class TypePropagation(ast.NodeVisitor):
 
         # Try to determine exact result by unpacking iterable
         try:
-            iterable_elements = iter_type.unpack()
+            iterable_elements = self._unpack(iter_type)
             result_elements = []
 
             for element_type in iterable_elements:
@@ -2387,7 +3125,7 @@ class TypePropagation(ast.NodeVisitor):
 
         # Try to unpack the iterable
         try:
-            iterable_elements = iter_type.unpack()
+            iterable_elements = self._unpack(iter_type)
         except NotImplementedError:
             raise exc.StatementNotSupported(
                 "Dict comprehensions over non-unpackable iterables are not supported"
@@ -2763,5 +3501,5 @@ def propagate_types(func: HostFunction) -> None:
                 )
         _check_no_stmts_between_loops(func.body)
         _place_pdl_ops(func.body)
-        if prop.range_reads:
-            materialize_range_reads(func, prop.range_reads, prop.range_names)
+        if prop.host_reads:
+            materialize_host_reads(func, prop.host_reads, prop.host_read_names)

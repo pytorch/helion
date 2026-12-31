@@ -16,6 +16,9 @@ from .memory_access import memory_access_mask
 from .memory_access import memory_access_value
 from .memory_access import tensor_index_positions
 from .plan_tiling import ArbitraryIndexPattern
+from .plan_tiling import ArbitrarySlicePattern
+from .plan_tiling import NonePattern
+from .plan_tiling import TensorIndexPattern
 from .plan_tiling import TileBeginWithOffsetPattern
 from .plan_tiling import TilePattern
 
@@ -24,6 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ...runtime.config import Config
+    from ..device_function import DeviceBodyContext
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from .gather import GatherPlan
@@ -32,6 +36,7 @@ if TYPE_CHECKING:
 
 TENSORCORE_PLAN_META = "pallas_tensorcore_plan"
 DMA_ACCESS_CAPABLE_META = "pallas_dma_access_capable"
+PROJECTION_DTYPE_META = "pallas_projection_dtype"
 
 
 @dataclass(frozen=True)
@@ -845,13 +850,94 @@ def select_tensorcore_plan(
     )
 
 
+def _plan_fp16_projection(store: MemoryAccess) -> None:
+    """Carry an FP16 tile through a one-hot copy as raw 16-bit words.
+
+    Mosaic cannot load or store FP16 vectors. A projection moves bits, so
+    both ends can use integer views of their refs if the loaded tile goes
+    straight to the store. Never reinterpret a value used in arithmetic.
+    """
+    from ..host_function import HostFunction
+
+    value = store.value_node
+    if value is None or len(value.users) != 1:
+        return
+    load = value.meta.get(MEMORY_ACCESS_META)
+    if not isinstance(load, MemoryAccess) or load.kind is not MemoryAccessKind.LOAD:
+        return
+    if not (
+        isinstance(value.meta.get(TENSORCORE_PLAN_META), OneHotGatherPlan)
+        or isinstance(store.node.meta.get(TENSORCORE_PLAN_META), OneHotScatterPlan)
+    ):
+        return
+    # JAX's Ref.bitcast computes the second-minor extent even when the
+    # bit widths match. Keep rank-one refs on the ordinary path.
+    for access in (load, store):
+        if (
+            access.tensor.dtype != torch.float16
+            or access.tensor.ndim < 2
+            or access.tensor not in HostFunction.current().tensor_to_origin
+            or isinstance(access.node.meta.get(TENSORCORE_PLAN_META), DmaAccessPlan)
+            or memory_access_mask(access) is not None
+            or not all(
+                # A unit axis only reshapes the bits between load and store.
+                isinstance(p, (TilePattern, ArbitrarySlicePattern, NonePattern))
+                or (isinstance(p, TensorIndexPattern) and p.index_ndim > 0)
+                for p in access.patterns
+            )
+        ):
+            return
+    value.meta[PROJECTION_DTYPE_META] = torch.int16
+    store.node.meta[PROJECTION_DTYPE_META] = torch.int16
+
+
+def fp16_projection_args(ctx: DeviceBodyContext) -> tuple[int, ...]:
+    """Argument positions whose every access reinterprets an FP16 tile.
+
+    The argument dtype applies to the entire ref. A second load of the
+    same tensor for arithmetic must still see the original FP16 values.
+    Only change refs staged by the launcher, leaving explicit DMAs alone.
+    """
+    from ..device_function import PallasMemorySpace
+    from ..device_function import TensorArg
+
+    device = ctx.device_function
+    candidates = {
+        i: id(arg.fake_value)
+        for i, arg in enumerate(ctx.param_args)
+        if isinstance(arg, TensorArg)
+        and arg.fake_value.dtype == torch.float16
+        and device.pallas_memory_space.get(id(arg.fake_value)) == PallasMemorySpace.VMEM
+        and not device.is_pallas_remote_copy_operand(arg.fake_value)
+    }
+    if not candidates:
+        return ()
+
+    projected: set[int] = set()
+    ordinary: set[int] = set()
+    for graph_info in device.codegen.codegen_graphs:
+        for node in graph_info.graph.nodes:
+            access = node.meta.get(MEMORY_ACCESS_META)
+            if (
+                isinstance(access, MemoryAccess)
+                and access.tensor.dtype == torch.float16
+            ):
+                ids = projected if PROJECTION_DTYPE_META in node.meta else ordinary
+                ids.add(id(access.tensor))
+    eligible = projected - ordinary
+    return tuple(i for i, tid in candidates.items() if tid in eligible)
+
+
 def build_tensorcore_plans(graphs: list[GraphInfo], config: Config) -> None:
     """Select TensorCore plans after shared memory analysis."""
-    from .memory_access import MEMORY_ACCESS_META
-    from .memory_access import MemoryAccess
-
     for graph_info in graphs:
         for node in graph_info.graph.nodes:
             access = node.meta.get(MEMORY_ACCESS_META)
             if isinstance(access, MemoryAccess):
+                node.meta.pop(PROJECTION_DTYPE_META, None)
                 node.meta[TENSORCORE_PLAN_META] = select_tensorcore_plan(access, config)
+                if (
+                    access.kind is MemoryAccessKind.STORE
+                    and access.tensor.dtype == torch.float16
+                ):
+                    _plan_fp16_projection(access)

@@ -379,6 +379,7 @@ class TestFragmentLines(TestCase):
             ):
                 render_msl(kernel, (x, y), fragment_config([16, 16]))
 
+    @pytest.mark.m5
     def test_two_ranges(self) -> None:
         """Attention over two key ranges in turn (``two_range_attention``,
         both atoms): the second range's loop starts from the first's
@@ -485,6 +486,7 @@ class TestFragmentLines(TestCase):
         ):
             render_msl(row_sums_half, (x, y), fragment_config([16, 16]))
 
+    @pytest.mark.m5
     def test_partner_epilogue(self) -> None:
         """silu(g) * u over two groups of one layout, an MLP's gate and up
         projections: the epilogue's element loop over one group reads the
@@ -503,6 +505,7 @@ class TestFragmentLines(TestCase):
                 for acc in ("acc_g", "acc_u"):
                     self.assertRegex(msl, acc + slot)
 
+    @pytest.mark.m5
     def test_partner_held_values(self) -> None:
         """A value held over one accumulator's elements that reads its
         partner (``held_partner_sum``), and a loop over one accumulator that

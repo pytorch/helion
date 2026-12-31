@@ -18,13 +18,16 @@ from torch.utils._sympy.value_ranges import ValueRanges
 
 from ... import exc
 from ...language import _tracing_ops
+from ...language import memory_ops
 from ...language import tile_ops
 from ..ast_extension import statement_from_string
 from ..aten_lowering import Lowering
 from ..aten_lowering import LoweringContext
 from ..compile_environment import CompileEnvironment
 from ..device_ir import DeviceIR
+from ..device_ir import RootGraphInfo
 from ..device_ir import codegen_node_order
+from ..fx_side_effects import is_impure_node
 from ..host_function import HostFunction
 from ..program_id import L2GroupingProgramIDs
 from ..program_id import XYZProgramIDs
@@ -418,6 +421,73 @@ def checked_predicate_wide(ctx: FragmentContext, expr: sympy.Basic) -> bool:
     )
 
 
+def _coordinate_bounds(
+    ctx: FragmentContext, index: object
+) -> dict[Node, tuple[int, int]]:
+    """The least and the largest value of each ``tile.index`` and ``hl.arange(n)`` that
+    ``index`` is made of.  The lanes of a last tile behind the end of its loop take no
+    part in a read; a range has as many as the fragment gives its dim."""
+    result: dict[Node, tuple[int, int]] = {}
+    pending, seen = [index], set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, Node) or node in seen:
+            continue
+        seen.add(node)
+        if node.target is tile_ops.tile_index:
+            tile = cast("Node", node.args[0]).meta.get("val")
+            block = ctx.env.resolve_block_id(tile)
+            offset = None if block is None else ctx.offsets[block]
+            if offset is not None and (domain := ctx.checked_domains.get(offset)):
+                result[node] = domain.start, domain.stop - 1
+        elif node.target is torch.ops.prims.iota.default:
+            length = node.args[0]
+            count = ctx.static_extent(
+                length.meta["val"] if isinstance(length, Node) else length
+            )
+            start, step = node.kwargs.get("start", 0), node.kwargs.get("step", 1)
+            if count and isinstance(start, int) and isinstance(step, int):
+                ends = start, start + (count - 1) * step
+                result[node] = min(ends), max(ends)
+        else:
+            pending.extend(node.all_input_nodes)
+    return result
+
+
+def feeds_assertion(ctx: FragmentContext, load: Node) -> bool:
+    """Whether an assertion may be computed from the value of ``load``, also through
+    memory: a store writes it, and a load behind the store reads it back.
+
+    None is computed from ``in1``, for ``F.one_hot(y, 1000)`` beside ``c.gather(1, y)``:
+        tmp9 = in1[tmp8 + 1000 * hl.arange(rdim)]
+        out0[:] = tmp9
+        torch._assert_async(tmp10, "one_hot: Class values must be smaller ...")
+    A class of 1000 or more reads 0 there, as in a kernel without an assertion.
+
+    A loop, a branch or another side effect takes and reads anything."""
+    if not any(
+        isinstance(info, RootGraphInfo) and info.graph is load.graph
+        for info in ctx.graphs
+    ):
+        return True
+    taken: set[Node] = set()
+    reads = False
+    for node in reversed(load.graph.nodes):
+        if node.target is memory_ops.store:
+            feeds = reads
+        elif node.op == "output":
+            feeds = False
+        elif is_impure_node(node):
+            feeds = True
+            reads |= node.target is not torch.ops.aten._assert_async.msg
+        else:
+            feeds = node in taken
+            reads |= feeds and node.target is memory_ops.load
+        if feeds:
+            taken.update(node.all_input_nodes)
+    return load in taken
+
+
 def check_host_subscripts(
     ctx: FragmentContext,
     indices: list[object],
@@ -425,7 +495,8 @@ def check_host_subscripts(
     *,
     unmasked_read: bool,
 ) -> None:
-    """A checked unmasked read cannot replace clipping or an invalid index with zero."""
+    """The value that an assertion checks cannot be a zero for an invalid index, or for
+    the elements that clipping cuts off: ``unmasked_read`` (``feeds_assertion``)."""
     for axis, index in enumerate(i for i in indices if i is not None):
         size = shape[axis]
         value = index.meta.get("val") if isinstance(index, Node) else index
@@ -487,7 +558,7 @@ def check_host_subscripts(
             if unmasked_read:
                 bounds = integer_bounds(
                     index,
-                    captured_bounds={},
+                    captured_bounds=_coordinate_bounds(ctx, index),
                     symint_bounds=lambda n: checked_i32_grid_bounds(ctx, n),
                 )
                 if (

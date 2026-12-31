@@ -333,29 +333,18 @@ def entry_loaded_by_the_tile(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor
 
 
 @pytest.mark.parametrize(
-    ("fn", "idx", "pallas_declines"),
+    ("fn", "idx"),
     [
-        (rank_zero_entry, torch.tensor(1, dtype=torch.int32), None),
-        (
-            rank_zero_entry_under_a_name_of_the_loop,
-            torch.tensor(1, dtype=torch.int32),
-            None,
-        ),
-        # Pallas has no code for a float table read through a scalar index
-        # ahead of an index tensor.
-        (
-            entry_loaded_by_the_tile,
-            torch.tensor([3, 0, 2, 1], dtype=torch.int32),
-            (NotImplementedError, "a scalar index ahead of the index tensor"),
-        ),
+        (rank_zero_entry, torch.tensor(1, dtype=torch.int32)),
+        (rank_zero_entry_under_a_name_of_the_loop, torch.tensor(1, dtype=torch.int32)),
+        (entry_loaded_by_the_tile, torch.tensor([3, 0, 2, 1], dtype=torch.int32)),
     ],
 )
 def test_an_index_entry_that_is_loaded_keeps_its_code(
     fn: Callable[..., torch.Tensor],
     idx: torch.Tensor,
-    pallas_declines: tuple[type[Exception], str] | None,
 ) -> None:
-    _keeps_its_code(_bind(fn, _rows(), idx), pallas_declines)
+    _keeps_its_code(_bind(fn, _rows(), idx))
 
 
 def test_a_rank_zero_entry_under_a_name_has_the_code_of_the_tensor() -> None:

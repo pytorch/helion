@@ -9,8 +9,9 @@ a single JSON the dashboard's Pretuned tab renders with no client-side
 computation. Supports incremental updates via --existing-url.
 
 Scheduled runs (GitHub event == "schedule") are treated as the nightly trend;
-manual workflow_dispatch runs stay in per-kernel history for context but never
-drive the headline numbers.
+manual runs of the matrix stay in per-kernel history for context but never
+drive the headline numbers. Independent, authenticated feeds add optional
+M5 Max and RTX 5090 nightlies outside the GitHub runner fleet.
 """
 
 import argparse
@@ -28,6 +29,7 @@ import urllib.request
 import zipfile
 
 RETENTION_DAYS = 365
+EXTERNAL = {"m5-nightly-v1": "m5", "rtx5090-nightly-v1": "rtx5090"}
 
 
 def get_active_platforms(workflow_path):
@@ -196,6 +198,8 @@ def download_artifacts(repo, run_id, dest, platform_starts=None):
         if not name.startswith("pretuned-results-"):
             continue
         ps = name.removeprefix("pretuned-results-")
+        if ps in EXTERNAL.values():  # Independent feeds own these aliases.
+            continue
         start = (platform_starts or {}).get(ps)
         if ps in outcomes or (start and art["created_at"] < start):
             continue
@@ -247,11 +251,16 @@ def _checked_metrics(record):
     return clean
 
 
-def parse_run(run_dir, active_platforms=None, reported_platforms=None):
+def parse_run(run_dir, active_platforms=None, reported_platforms=None, *, external=None, local=False):
     """Parse pretuned-bench.json files in a run directory into kernel entries."""
     kernels = []
     for bench_dir in sorted(glob.glob(os.path.join(run_dir, "pretuned-results-*"))):
         platform_short = os.path.basename(bench_dir).replace("pretuned-results-", "")
+        # Ordinary dispatches and the two independent feeds cannot supply one
+        # another's data. Only the separate offline preview can mix sources.
+        owner = platform_short if platform_short in EXTERNAL.values() else None
+        if not local and owner != external:
+            continue
         if active_platforms and platform_short not in active_platforms:
             continue
         bench_file = os.path.join(bench_dir, "pretuned-bench.json")
@@ -359,7 +368,7 @@ def _same_report_attempt(previous, current, platform):
     return measured == target or (measured is None and target == 1)
 
 
-def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platforms=None):
+def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platforms=None, *, local=False):
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
         days=RETENTION_DAYS
     )
@@ -391,7 +400,10 @@ def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platfo
         reported[meta["run_id"]] = set()
         run_dir = run_cache_dir(cache_dir, meta)
         kernels = (
-            parse_run(run_dir, active_platforms, reported[meta["run_id"]])
+            parse_run(
+                run_dir, active_platforms, reported[meta["run_id"]],
+                external=EXTERNAL.get(meta.get("source")), local=local,
+            )
             if not meta.get("_reuse_published") and os.path.isdir(run_dir) and os.listdir(run_dir)
             else []
         )
@@ -603,7 +615,8 @@ def main():
     runs = fetch_runs(args.repo, args.workflow_name, RETENTION_DAYS, published)
     print(f"Found {len(runs)} runs in last {RETENTION_DAYS} days")
 
-    if not runs and existing.get("runs"):
+    # Do not let the external feed mask a failure of ordinary run discovery.
+    if not runs and any(r.get("source") not in EXTERNAL for r in existing.get("runs", [])):
         print(
             f"ERROR: fetch_runs returned 0 but existing data has "
             f"{len(existing['runs'])} runs. Likely a transient API failure; "
@@ -614,7 +627,8 @@ def main():
         except ValueError:
             # Validate legacy samples before deriving their status and aggregates.
             cached = [{**r, "_reuse_published": True} for r in existing["runs"]]
-            recovered = build_dashboard_data(".", cached, existing, active_platforms)
+            allowed = active_platforms.union(EXTERNAL.values()) if active_platforms else None
+            recovered = build_dashboard_data(".", cached, existing, allowed)
             encoded = json.dumps(recovered, indent=2, allow_nan=False)
         with open(args.output, "w") as f:
             f.write(encoded)
@@ -669,7 +683,22 @@ def main():
             # missing reports so even an older run is retried next time.
             ready.append({**r, "pending_reports": sorted(pending)})
 
-    data = build_dashboard_data(cache_dir, ready, existing, active_platforms)
+    # Preserve published history when a feed is disabled or GitHub is unavailable.
+    allowed = set(active_platforms) if active_platforms else None
+    for source, alias in EXTERNAL.items():
+        publisher = os.getenv(f"{alias.upper()}_PUBLISHER_ID", "")
+        if not publisher and not any(r.get("source") == source for r in existing.get("runs", [])):
+            continue
+        import m5_input
+        import nightly_source
+        import rtx5090_input
+
+        feed = {"m5": m5_input, "rtx5090": rtx5090_input}[alias]
+        reports = nightly_source.discover(feed, args.repo, publisher, existing, gh_api)
+        nightly_source.extend(feed, ready, existing, cache_dir, reports)
+        if allowed is not None:
+            allowed.add(alias)
+    data = build_dashboard_data(cache_dir, ready, existing, allowed)
     with open(args.output, "w") as f:
         json.dump(data, f, indent=2, allow_nan=False)
 

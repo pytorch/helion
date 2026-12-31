@@ -53,6 +53,7 @@ from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from .source_location import SyntheticLocation
 from .variable_origin import BlockSizeOrigin
+from .variable_origin import BlockSizeValueOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import Origin
 from .variable_origin import TensorSizeOrigin
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     from .tile_dispatch import TileStrategyDispatch
     from .triton.distributed_ops import InbandPoll
     from .triton.gluon_ring import RingLowering
+    from .triton.gluon_ring import SlotLayout
     from helion._compiler.pallas.dma import DmaResources
     from helion._compiler.pallas.ordered_carry import CarryBoundaryTile
     from helion._compiler.pallas.ordered_carry import CarryScratchKey
@@ -564,7 +566,13 @@ def constexpr_condition(
     env = CompileEnvironment.current()
     hf = HostFunction.current()
     subs: dict[sympy.Basic, sympy.Basic] = {}
-    for symbol in expr.free_symbols:
+    if tunables:
+        # A Boolean one has no value expression: ``Eq(u0, 1)`` stands for it.
+        for (name, _), value in env.tunable_values.items():
+            if isinstance(value, torch.SymBool):
+                for symbol in value._sympy_().free_symbols & expr.free_symbols:
+                    subs[symbol] = sympy.Integer(bool(config[name]))
+    for symbol in expr.free_symbols - subs.keys():
         if tunables and symbol in env.config_value_expressions:
             subs[symbol] = sympy.Integer(
                 env.config_value_expressions[symbol].evaluate(config)
@@ -717,6 +725,8 @@ class DeviceFunction:
         from .helper_function import HelperFunctionManager
 
         self.helper_manager = HelperFunctionManager()
+        self.reads_libdevice = False
+        self.reads_fast_libdevice = False
 
         from .tile_dispatch import TileStrategyDispatch
 
@@ -1314,6 +1324,15 @@ class DeviceFunction:
             return sym
         return None
 
+    def reads_a_variable(self, expr: sympy.Expr) -> bool:
+        """Whether a symbol of ``expr`` stands for a variable of the generated code, and
+        not for a number that the config selects."""
+        return any(
+            isinstance(name := self._symbol_source(symbol), str) and name.isidentifier()
+            for symbol in expr.free_symbols
+            if isinstance(symbol, sympy.Symbol)
+        )
+
     def sympy_expr(self, expr: sympy.Expr) -> str:
         if expr in self._device_grid_products:
             return self._device_grid_products[expr]
@@ -1415,10 +1434,11 @@ class DeviceFunction:
             and origin.fake_value is not None
         ):
             return self.tensor_stride(origin.fake_value, origin.origin.key).name
-        if isinstance(origin.origin, BlockSizeOrigin):
-            result = self.block_size_var(env.canonical_block_id(origin.origin.block_id))
-            assert result is not None
-            return result
+        if isinstance(origin.origin, BlockSizeValueOrigin):
+            return (
+                self.block_size_var(env.canonical_block_id(origin.origin.block_id))
+                or "1"
+            )
         if isinstance(origin.origin, GridOrigin):
             # Only the tile's begin is the loop offset.  The other tile edges
             # render as compound expressions (``tile.end`` clamps to the loop
@@ -1868,21 +1888,22 @@ class DeviceFunction:
         fake_value: torch.Tensor,
         block_size: list[int | torch.SymInt],
         *,
-        ring_swizzle: bool | None = None,
+        ring_swizzle: SlotLayout | None = None,
         force_host: bool = False,
         gather_rows: int = 0,
         dynamic_bounds: Mapping[int, ast.AST] | None = None,
     ) -> TensorDescriptorArg:
         """``ring_swizzle`` set: a Gluon host descriptor filling the ring's
-        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales;
+        slots (``gluon_ring.ring_descriptor``) in that layout;
         ``gather_rows``: a TMA gather's, its one-row box laid out for that many
         rows (``indexing_strategy._row_gather``)."""
         host_function = HostFunction.current()
         block_size_expr = ", ".join(map(self.literal_expr, block_size))
         # A gluon plain descriptor is the ring's swizzled one: one per box (an
-        # unswizzled scale slot keeps its own).
+        # unswizzled or padded slot keeps its own).
         gluon = CompileEnvironment.current().backend_name == "gluon"
-        swizzle = True if gluon and ring_swizzle is None else ring_swizzle
+        layout = None if ring_swizzle is None else ring_swizzle.value
+        swizzle = True if gluon and layout is None else layout
         use_host = (
             force_host
             or CompileEnvironment.current().backend.host_tensor_descriptors(self.config)
@@ -1980,7 +2001,7 @@ class DeviceFunction:
                     descriptor = f"{alias}("
                 else:
                     descriptor = "_helion_ring.ring_descriptor("
-                ring_layout = "" if ring_swizzle is None else f", {ring_swizzle}"
+                ring_layout = "" if layout is None else f", {layout!r}"
                 if gather_rows:
                     ring_layout += f", gather_rows={gather_rows}"
                 arg = TensorDescriptorArg(
@@ -2477,11 +2498,14 @@ class DeviceFunction:
         external input or another allocation. Synthetic host-join storage
         instead represents every branch's possible storage, all of which must
         prove disjointness. Two external inputs are disjoint only when their
-        current runtime storage spans do not overlap and that predicate is part
-        of the bound kernel cache key. The predicate compares whole storages,
-        so it also covers host-side views (``x.view(...)``) through the input whose
-        storage they share.  Origin type alone is insufficient: host-local
-        ``torch.empty``-family outputs commonly carry ``NameOrigin`` too.
+        current runtime storage spans do not overlap, or they are views that
+        share no element of one storage, and that predicate is part of the
+        bound kernel cache key. The storage spans also cover host-side views
+        (``x.view(...)``) through the input whose storage they share. The
+        elements do not, as ``x.as_strided(...)`` reaches past ``x``: beside
+        such a view ``x`` counts by its storage alone.  Origin type alone is
+        insufficient: host-local ``torch.empty``-family outputs commonly carry
+        ``NameOrigin`` too.
         """
         return tensor_pairs_with_proven_disjoint_storage(
             CompileEnvironment.current(),
@@ -2490,6 +2514,7 @@ class DeviceFunction:
                 for arg in self.arguments
                 if isinstance(arg, TensorArg)
             },
+            views_of=HostFunction.current().device_ir,
         )
 
     def proven_tensor_stride_values(self) -> dict[tuple[str, int], int]:
@@ -2683,10 +2708,41 @@ class DeviceFunction:
                 "runtime root grid argument does not fit signed Int64",
             )
 
+    def _check_block_size_indices(self) -> None:
+        env = CompileEnvironment.current()
+        for block, extent, reached in env.block_size_indices:
+            width = self.resolved_block_size(env.canonical_block_id(block))
+            if width is None:
+                width = 1
+            fixed = type(width) is int and extent.is_number
+            if fixed and int(width) < int(extent):
+                continue
+            # Substitute the configured widths in the loop sizes. Keep
+            # live extents as traced so the check reads each call's sizes.
+            widths = {
+                symbol: sympy.Integer(value)
+                for size in reached
+                for symbol in size.free_symbols
+                if (value := env.config_value(symbol, self.config)) is not None
+            }
+            reached = tuple(size.xreplace(widths) for size in reached)
+            if any(size.is_number and int(size) <= 0 for size in reached):
+                continue
+            if fixed and all(size.is_number for size in reached):
+                raise exc.InvalidConfig(
+                    f"tile.block_size index {width} is outside dimension of size {extent}"
+                )
+            self.host_scalar_check(
+                extent,
+                f"({self._format_constexpr_value(width)}) >= ({{scalar}})",
+                "tile.block_size index out of bounds",
+                reached,
+            )
+
     def codegen_function_call(self) -> ast.AST:
         self._check_marshaled_grid_bounds()
-        env = CompileEnvironment.current()
-        backend = env.backend
+        self._check_block_size_indices()
+        backend = CompileEnvironment.current().backend
 
         args: list[str] = []
         tensor_host_args: list[str] = []
@@ -2796,6 +2852,9 @@ class DeviceFunction:
                 break
             rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
 
+        # Even a plain tl_math.sin can lower to a CUDA libdevice
+        # function, with its denormal handling chosen at link time.
+        self.reads_libdevice = "libdevice" in rw.reads or "tl_math" in rw.reads
         # Drop unused args, but keep placeholder_args (fusion-injected tensor
         # pointers referenced only by placeholder strings, not the AST body).
         # sourceless_prologue_params are intentionally NOT exempted — they are
@@ -2934,6 +2993,14 @@ class DeviceFunction:
         )
         return helper_name, tuple(argument_names)
 
+    _combine_helpers: list[ast.stmt] | None = None
+
+    def combine_helpers(self) -> list[ast.stmt]:
+        """Lower reduction and scan combines once, including their imports."""
+        if self._combine_helpers is None:
+            self._combine_helpers = self.helper_manager.codegen_helper_functions()
+        return self._combine_helpers
+
     def codegen_helper_functions(self) -> list[ast.stmt]:
         """Generate helper function definitions at global scope."""
         existing_module_assignments = {
@@ -2948,7 +3015,7 @@ class DeviceFunction:
             for name, value in self.triton_outlined_helper_constexprs.items()
             if name not in existing_module_assignments
         ]
-        helpers.extend(self.helper_manager.codegen_helper_functions())
+        helpers.extend(self.combine_helpers())
         renames = self.variable_renames()
         argument_by_name = {argument.name: argument for argument in self.arguments}
         decorator = CompileEnvironment.current().backend.helper_decorator
@@ -2986,9 +3053,21 @@ class DeviceFunction:
         return helpers
 
     def flush_deferred_rdim_defs(self, codegen: GenerateAST) -> None:
-        """Add all deferred RDIM definitions to host statements."""
+        """Add all deferred RDIM definitions to host statements.
+
+        The loop of a tile makes the size of its block a constant of the kernel and
+        defines it. A root that one emitter lowers as a whole, as CuTe's computed
+        fragments, has no such loop: the sizes that only these definitions read are
+        defined ahead of them here.
+        """
         backend = CompileEnvironment.current().backend
         for var_name, expr in self.deferred_rdim_defs:
+            for block_id in find_block_size_symbols(expr)[0].values():
+                size_var = self.block_size_var(block_id)
+                size = self.resolved_block_size(block_id)
+                if not size_var or size is None or size_var in self._constexpr_args:
+                    continue
+                self.host_constexpr_def(size_var, self._format_constexpr_value(size))
             expr_str = HostFunction.current().sympy_expr(expr, self.config)
             stmt = statement_from_string(
                 f"{var_name} = {backend.dynamic_rdim_size_expr(expr_str)}"

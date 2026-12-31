@@ -68,7 +68,7 @@ otherwise re-run once per lane in a trailing lane loop (a two-pass kernel's
 row cache for its second device loop), unless an invariant it reads is
 redefined later in the body.  A reduction nested in control flow, a reduce
 that is not a recorded site, a side effect in the lane body, or a reduction
-other than ``sum`` / ``max`` / ``min`` rejects the config
+that no fold knows (``_FOLD_OPS``) rejects the config
 (``BackendUnsupported``) rather than keeping the per-lane form.
 
 Sites are recorded on every path that emits a cross-thread reduce inside a
@@ -110,6 +110,7 @@ from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import reparse_expr
 from .reduce_call import LANE_FOLD_REDUCES
+from .reduce_call import direct_reduction_op
 from .reduce_call import extremum_identity
 from .reduce_call import is_extremum_carrier
 
@@ -129,14 +130,15 @@ _DIRECT_REDUCES = {
     "cute.arch.warp_reduction_min": "min",
 }
 _DIRECT_GENERIC = "cute.arch.warp_reduction"
-_DIRECT_OP_FUNCS = {"_cute_nan_max": "max", "_cute_nan_min": "min"}
-_FOLD_OPS = frozenset({"sum", "max", "min"})
+_FOLD_OPS = frozenset({"sum", "max", "min", "prod", "any"})
 # The identity literal of each op (``hoist_warp_reduce`` writes the
 # per-lane accumulator's initialization as ``<dtype>(<literal>)``).
 _IDENTITY_LITERALS = {
     "sum": frozenset({"0", "0.0"}),
     "max": frozenset({"float('-inf')"}),
     "min": frozenset({"float('inf')"}),
+    "prod": frozenset({"1"}),
+    "any": frozenset({"0"}),
 }
 _PARTS_PREFIX = "_fold_parts_"
 _TREE_PREFIX = "_fold_tree_"
@@ -229,9 +231,9 @@ def _site_operation(call: ast.Call) -> tuple[str, ast.expr | None]:
         return op_node.value, call.args[2]
     if helper in _DIRECT_REDUCES:
         return _DIRECT_REDUCES[helper], None
-    op_fn = call.args[1] if len(call.args) > 1 else None
-    if isinstance(op_fn, ast.Name) and op_fn.id in _DIRECT_OP_FUNCS:
-        return _DIRECT_OP_FUNCS[op_fn.id], None
+    op = direct_reduction_op(call.args[1]) if len(call.args) > 1 else None
+    if op is not None:
+        return op, None
     raise _reject(f"{ast.unparse(call)} reduces with an op that has no lane fold")
 
 
@@ -275,7 +277,7 @@ def _reduced_dtype(op: str, dtype: str, reduce_input: ast.expr) -> str:
     to when ``dtype`` is that integer's extremum carrier
     (``reduce_call.is_extremum_carrier``: ``hoist_warp_reduce`` holds the
     maximum or minimum of an integer of at most 32 bits in a float)."""
-    if op != "sum" and isinstance(reduce_input, ast.Call):
+    if op in ("max", "min") and isinstance(reduce_input, ast.Call):
         converted = ast.unparse(reduce_input.func)
         if is_extremum_carrier(dtype, converted):
             return converted
@@ -287,7 +289,7 @@ def _is_identity(op: str, dtype: str, literal: str) -> bool:
     starts from: an integer extremum starts from the dtype's lowest or
     highest value (``reduce_call.extremum_identity``, as ``hoist_warp_reduce``
     writes it), anything else from ``_IDENTITY_LITERALS``."""
-    if op != "sum":
+    if op in ("max", "min"):
         identity = extremum_identity(dtype, op == "max")
         if identity is not None:
             return literal == identity
@@ -854,6 +856,10 @@ def _combine(op: str, dtype: str, a: str, b: str) -> str:
         if dtype == "cutlass.Float32":
             return f"cute.arch.fmin(({a}), ({b}), nan=True)"
         return f"cute.math.min(({a}), ({b}), propagate_nan=True)"
+    if op == "prod":
+        return f"({a}) * ({b})"
+    if op == "any":
+        return f"({a}) | ({b})"
     raise _reject(f"reduction {op!r} has no cross-lane combine")
 
 

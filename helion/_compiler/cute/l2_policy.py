@@ -97,6 +97,13 @@ _ASM_STORE_V4_U32 = "st.global.v4.u32 [$0], {$1,$2,$3,$4};"
 _ASM_STORE_V4_B32_STREAMING = "st.global.cs.v4.b32 [$0], {$1,$2,$3,$4};"
 
 
+def in_two_words(ptr: object, dtype: type[cutlass.Numeric]) -> bool:
+    """Whether an access that names its own width takes the element at ``ptr`` as
+    two words of 4 bytes: an ``int64`` at an address that the launch found to be a
+    multiple of 4 alone, where ``Pointer.load`` and ``Pointer.store`` split it too."""
+    return dtype in (cutlass.Int64, cutlass.Uint64) and ptr.alignment == 4
+
+
 @dsl_user_op
 def scalar_policy_load(
     ptr: object,
@@ -128,10 +135,16 @@ def scalar_policy_load(
     wide = dtype in (cutlass.Float64, cutlass.Int64, cutlass.Uint64)
     carrier = cutlass.Uint64 if wide else cutlass.Uint32
     address = ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    assembly = f"ld.global{suffix}.b{64 if wide else 32} $0, [$1];"
+    if in_two_words(ptr, dtype):
+        assembly = (
+            f"{{ .reg .b32 lo, hi; ld.global{suffix}.b32 lo, [$1]; "
+            f"ld.global{suffix}.b32 hi, [$1+4]; mov.b64 $0, {{lo, hi}}; }}"
+        )
     bits = llvm.inline_asm(
         carrier.mlir_type,
         [address],
-        f"ld.global{suffix}.b{64 if wide else 32} $0, [$1];",
+        assembly,
         "=l,l,~{memory}" if wide else "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -369,9 +382,14 @@ def _store_scalar(
 
     A pointer to another memory space, or to elements of another type
     (``cutlass.Boolean``, the packed sub-byte floats), takes the plain store:
-    the code ``ptr.store(value)`` was."""
+    the code ``ptr.store(value)`` was.  So does one to an ``int64`` at an address
+    that is a multiple of 4 alone (``in_two_words``)."""
     dtype = ptr.dtype
-    if dtype not in _SCALAR_STORE_TYPES or ptr.memspace != cute.AddressSpace.gmem:
+    if (
+        dtype not in _SCALAR_STORE_TYPES
+        or ptr.memspace != cute.AddressSpace.gmem
+        or in_two_words(ptr, dtype)
+    ):
         ptr.store(value, loc=loc, ip=ip)
         return
     if isinstance(value, cutlass.Numeric):

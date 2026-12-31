@@ -56,6 +56,8 @@ if TYPE_CHECKING:
 
 SEQUENCE_KEY = "cute_reduction_sequence"
 _MARKER = "_helion_sequence_reduce"
+_OPERATORS = {"sum": "+", "prod": "*", "any": "|"}
+_EXTREMA = frozenset({"max", "min"})
 _VECTOR_LOADS = frozenset({"cute.arch.load", *_CUTE_CACHE_LOAD_HELPER_NAMES})
 _GLOBALS = frozenset(
     {
@@ -67,6 +69,7 @@ _GLOBALS = frozenset(
         "float",
         "int",
         "abs",
+        "_cute_join_cast",
         *_CUTE_CACHE_LOAD_HELPER_NAMES,
         _MARKER,
     }
@@ -107,12 +110,11 @@ def sequence_reduction_expr(
     state: CodegenState,
     input_name: str,
     reduction_type: str,
-    fake_output: torch.Tensor,
+    acc_dtype: torch.dtype,
     default: float | bool,
 ) -> str | None:
     """Emit a distinct marker, never a heuristic match on emitted warp calls."""
     from torch._inductor.codegen.simd import constant_repr
-    from torch._prims_common import get_computation_dtype
 
     from ..compile_environment import CompileEnvironment
     from ..tile_strategy import DeviceLoopState
@@ -138,7 +140,7 @@ def sequence_reduction_expr(
             "cute", "sequence reduction needs one device lane axis"
         )
     loop = next(iter(candidates.values()))
-    if len(loop.block_ids) != 1 or reduction_type not in {"sum", "max", "min", "prod"}:
+    if len(loop.block_ids) != 1 or reduction_type not in {*_OPERATORS, *_EXTREMA}:
         raise exc.BackendUnsupported("cute", "unsupported sequence reduction region")
     lane_vars = [
         node
@@ -220,8 +222,7 @@ def sequence_reduction_expr(
     )
     fn.cute_state.lanes.resident_sequence_regions[id(loop.for_node)] = region
     identity = env.backend.cast_expr(
-        constant_repr(default),
-        env.backend.dtype_str(get_computation_dtype(fake_output.dtype)),
+        constant_repr(default), env.backend.dtype_str(acc_dtype)
     )
     return _lane_reduce_marker_expr(
         input_name, reduction_type, identity, min(threads, 32)
@@ -380,6 +381,7 @@ def _memory_roots(
                 path
                 in {
                     _MARKER,
+                    "_cute_join_cast",
                     "range",
                     "cutlass.range_constexpr",
                     "float",
@@ -622,11 +624,11 @@ def _combine(kind: str, left: str, right: str, chain_dtype: str | None = None) -
     reduction from shuffles; those keep the plain form, and so does fp32
     everywhere in this lowering.
     """
-    if kind in {"max", "min"}:
+    if kind in _EXTREMA:
         return nan_extremum_expr(
             kind, left, right, float32=False, chain_dtype=chain_dtype
         )
-    return f"({left}) {'+' if kind == 'sum' else '*'} ({right})"
+    return f"({left}) {_OPERATORS[kind]} ({right})"
 
 
 def _finalize(

@@ -1602,6 +1602,39 @@ def test_cp_async_a_pairs_m_subtiles_on_one_b_stage() -> None:
     ) in code
 
 
+def test_cp_async_a_second_subtile_starts_past_a_short_output() -> None:
+    bound = _bind(residual_gemm, *_x_transposed_args(100, 128))
+    config = helion.Config(
+        **{
+            **bound.config_spec.default_config().config,
+            "block_sizes": [256, 128, 64],
+            "tcgen05_ab_stages": 4,
+        }
+    )
+    code = bound.to_code(config)
+    # Rows 128 to 255 hold no output. Static extents of 100 rows make one tile
+    # of 128 whose stride is zero, so the second subtile passed for rows 0 to
+    # 127 and stored rows 128 to 227:
+    #     cute.local_tile(cute.make_identity_tensor((100, 128)), (128, 128), (1, 0))
+    # Its coordinates come from both halves of the tile and are compared with
+    # the 100 rows. An extent of cutlass.Int32(100) has stride zero as well with
+    # CuTe DSL 4.9.0.
+    assert "for _tcgen05_msub in cutlass.range(2, unroll_full=True):" in code
+    assert "cute.make_identity_tensor((256, 128))" in code
+    assert "cute.elem_less(_coord, (100, 128))" in code
+    assert "make_identity_tensor((cutlass.Int32(100)" not in code
+
+
+@pytest.mark.parametrize(("m", "block_m"), ((100, 128), (126, 128), (130, 256)))
+def test_cp_async_a_default_pairs_subtiles_only_past_128_rows(
+    m: int, block_m: int
+) -> None:
+    bound = _bind(bmm_into, *_batched_m_major_args(300, m, 64, 512))
+    config = bound.config_spec.default_config()
+    assert config.config["block_sizes"][:2] == [1, block_m]
+    assert "'a_cp_async': True" in bound.to_code(config)
+
+
 def test_cp_async_a_needs_a_16_byte_aligned_bound_base() -> None:
     # ``x[:, 1:1019].T`` starts 2 bytes into ``x``: the producer's 16-byte
     # copies cannot address it, so the host stages A as before (the fake
@@ -1840,25 +1873,52 @@ def _matmul_operator_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _dot_without_acc_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _halved_dot_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = a.size()
     _, n = b.size()
     out = torch.empty([m, n], dtype=torch.float32, device=a.device)
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
-            acc = acc + hl.dot(a[tile_m, tile_k], b[tile_k, tile_n])
+            acc = acc + 0.5 * hl.dot(a[tile_m, tile_k], b[tile_k, tile_n])
         out[tile_m, tile_n] = acc
     return out
 
 
 def test_dot_without_an_accumulator_keeps_staging_an_m_major_a() -> None:
     # ``hl.dot`` without ``acc=`` decodes to no MMA the producer's proof
-    # accepts, so the host stages A as before.
+    # accepts, so the host stages A as before. (A dot that is added as it is gets
+    # an accumulator: ``plain_products``.)
     a, b, _ = _x_transposed_args(1018, 128)
-    bound = _bind(_dot_without_acc_gemm, a, b)
+    bound = _bind(_halved_dot_gemm, a, b)
     assert not bound.config_spec.tcgen05.cp_async_a_unstaged
     assert _staging_statements(bound) != []
+
+
+@pytest.mark.parametrize(
+    ("rows", "inner", "columns"),
+    [
+        # B is small, and A takes it along where TMA loads both.
+        (500_000, 256, 42),
+        # B is copied for its own size.
+        (8192, 4096, 130),
+    ],
+)
+def test_a_dot_without_an_accumulator_keeps_the_rows_that_a_partial_tile_needs(
+    rows: int, inner: int, columns: int
+) -> None:
+    # No tcgen05 program takes this kernel. The warp MMAs do, but in rows of whole
+    # 16-byte packets they have no partial last tile, so that a copy of B left the
+    # kernel to plain loops.
+    a = torch.empty((rows, inner), device=CPU_DEVICE)
+    b = torch.empty((inner, columns), device=CPU_DEVICE)
+    with patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=True)):
+        bound = _bind(_halved_dot_gemm, a, b, dot_precision="tf32")
+        assert not _staging_statements(bound)
+        seeds = bound.config_spec.compiler_seed_configs
+        assert any(seed.config["cute_mma_dag"] != "off" for seed in seeds)
+        # The accumulator's sum is a tcgen05 GEMM, whose operands TMA loads.
+        assert _staging_statements(_bind(_ordinary_gemm, a, b, dot_precision="tf32"))
 
 
 def test_matmul_operator_keeps_staging_an_m_major_a() -> None:
@@ -2211,6 +2271,46 @@ class TestCuteCpAsyncOperandGpu(RefEagerTestDisabled, TestCase):
         # M=890: the last pair's second subtile (rows 896-1023) lies wholly
         # past M, as on 30522 rows.
         self._check(890, 890, 256)
+
+    def test_rows_behind_a_short_output_stay(self) -> None:
+        # M=100: the second subtile (rows 128-255) lies past the whole output.
+        # It stored rows 128-227, here into the rows behind the output.
+        for m in (2, 100, 126):
+            a = torch.randn(512, m, device=DEVICE, dtype=torch.bfloat16).T
+            b = torch.randn(512, 128, device=DEVICE, dtype=torch.bfloat16)
+            rows = torch.empty(256, 128, device=DEVICE, dtype=torch.bfloat16)
+            bound = _gemm_into.bind((a, b, rows[:m]))
+            default = bound.config_spec.default_config()
+            for block_m in (128, 256):
+                config = helion.Config(
+                    **{**default.config, "block_sizes": [block_m, 128, 64]}
+                )
+                self.assertIn("cp_async_mbarrier_arrive_noinc", bound.to_code(config))
+                bound.set_config(config)
+                rows.fill_(7.0)
+                bound(a, b, rows[:m])
+                torch.testing.assert_close(
+                    rows[:m].float(), a.float() @ b.float(), rtol=1e-2, atol=5e-2
+                )
+                self.assertTrue(bool((rows[m:] == 7.0).all()), f"{m} {block_m}")
+
+    def test_matrices_behind_a_short_one_keep_their_rows(self) -> None:
+        # 64 matrices of 4 rows. The second half of a 256-row tile, once the
+        # default here, stored rows 128 to 131: rows 0 to 3 of the matrix 32
+        # further on. Integers, so that each sum is exact.
+        a = torch.randint(-4, 5, (64, 256, 4), device=DEVICE).to(torch.bfloat16).mT
+        b = torch.randint(-4, 5, (64, 256, 1024), device=DEVICE).to(torch.bfloat16)
+        out = torch.empty(64, 4, 1024, device=DEVICE, dtype=torch.float32)
+        bound = _bmm_into.bind((a, b, out))
+        default = bound.config_spec.default_config()
+        for block_m in (128, 256):
+            block_sizes = [1, block_m, *default.config["block_sizes"][2:]]
+            config = helion.Config(**{**default.config, "block_sizes": block_sizes})
+            self.assertIn("cp_async_mbarrier_arrive_noinc", bound.to_code(config))
+            bound.set_config(config)
+            out.fill_(float("nan"))
+            bound(a, b, out)
+            self.assertTrue(torch.equal(out, a.float() @ b.float()), str(block_m))
 
     def test_paired_default_on_whole_tiles(self) -> None:
         # 30720 rows of 30722-wide storage: whole 256-row tiles fill the SMs,

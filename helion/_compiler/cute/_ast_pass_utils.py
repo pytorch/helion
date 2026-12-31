@@ -50,6 +50,9 @@ epilogue passes.
 from __future__ import annotations
 
 import ast
+import contextlib
+import contextvars
+import dataclasses
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import TypeGuard
@@ -82,6 +85,14 @@ _A = TypeVar("_A", bound=ast.AST)
 # ghost, and unrelated axes so ``owner_guards`` only exempts value-varying
 # sibling axes that the atomic logically covers.
 HELION_ATOMIC_INDEXED_AXES_ATTR = "_helion_atomic_indexed_axes"
+
+# A loop that copies a row into an array of the thread's own registers and writes
+# nothing else (``scan_ops.cute_reread``).  ``lane_loops.row_copies`` places it.
+HELION_ROW_COPY_ATTR = "_helion_row_copy"
+
+# The destination and a description of the broadcast slice pair walked
+# by this loop (memory_ops). The same threads own every iteration.
+HELION_STORE_SLICE_LOOP_ATTR = "_helion_store_slice_loop"
 
 
 # --------------------------------------------------------------------------
@@ -1168,6 +1179,30 @@ def is_cta_reduce_call(call: ast.Call) -> bool:
     )
 
 
+@dataclasses.dataclass
+class HelperDoubt:
+    """Whether calls of the ``DOUBTED_HELPERS`` have unknown effects for the generation
+    under way, and whether a proof has asked for one (``CuteRegeneration.run``)."""
+
+    held: bool = True
+    asked: bool = False
+
+
+HELPER_DOUBT: contextvars.ContextVar[HelperDoubt | None] = contextvars.ContextVar(
+    "helion_cute_helper_doubt", default=None
+)
+
+
+@contextlib.contextmanager
+def helpers_trusted() -> Iterator[None]:
+    """The ``DOUBTED_HELPERS`` are pure in here."""
+    token = HELPER_DOUBT.set(None)
+    try:
+        yield
+    finally:
+        HELPER_DOUBT.reset(token)
+
+
 def _is_proven_relocatable_call(
     call: ast.Call,
     *,
@@ -1179,6 +1214,7 @@ def _is_proven_relocatable_call(
     # ``names_read`` at module level), and the backend registry imports this
     # module through the CuTe backend, so bind these at call time.
     from ..compile_environment import CompileEnvironment
+    from .scalar_recipe import DOUBTED_HELPERS
     from .scalar_recipe import PURE_HELPERS
     from .scalar_recipe import is_rounded_multiply
 
@@ -1202,6 +1238,9 @@ def _is_proven_relocatable_call(
         # or not: declared purity alone does not exclude hidden memory
         # accesses or synchronization.
         return is_pure_inline_asm_call(call)
+    if name in DOUBTED_HELPERS and (doubt := HELPER_DOUBT.get()) and doubt.held:
+        doubt.asked = True
+        return False
     if name in _PURE_RELOCATABLE_NAMES or name in PURE_HELPERS:
         return True
     if name.startswith("cutlass."):

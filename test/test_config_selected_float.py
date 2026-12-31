@@ -456,6 +456,220 @@ def test_selected_nonzero_float_keeps_runtime_precision():
     )
 
 
+@helion.kernel(autotune_effort="none")
+def two_orders_of_one_sum(x):
+    out = torch.empty([8, *x.shape], dtype=x.dtype, device=x.device)
+    for row in hl.tile(x.size(0)):
+        h = hl.register_tunable("value", EnumFragment((-0.3, 0.1)))
+        zero = hl.register_tunable("zero", EnumFragment((-0.0, 1.0)))
+        out[0, row, :] = x[row, :] * (h + 0.1 + 2.2)
+        out[1, row, :] = x[row, :] * (h + (0.1 + 2.2))
+        out[2, row, :] = x[row, :] * (math.ceil(h + 0.1 + 2.2) + 0.5)
+        out[3, row, :] = x[row, :] * (math.ceil(h + (0.1 + 2.2)) + 0.5)
+        out[4, row, :] = x[row, :] * (h * 0.0 + zero)
+        out[5, row, :] = x[row, :] * ((-h) * 0.0 + zero)
+        for column in hl.tile(x.size(1)):
+            out[6, row, column] = x[row, column] * (h + (0.1 + 2.2))
+            out[7, row, column] = x[row, column] * (h + 0.1 + 2.2)
+    return out
+
+
+def _double_factors(kernel, **selected) -> list[str]:
+    """The numbers that the code multiplies the loaded elements by, as hex."""
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (torch.empty(5, 7).double(),))
+        config = bound.config_spec.default_config()
+        config.config.update(selected)
+        _source, expressions = render_scalar_operands(bound, config)
+        emitted = [(ast.unparse(expression), {}) for expression in expressions]
+        actual = _evaluate_device_scalars(
+            bound.settings.backend, emitted, dtype=torch.float64
+        )
+    return [value.hex() for value in actual]
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_two_orders_of_one_sum_keep_their_numbers():
+    # SymPy has one expression for both, and Python has two doubles.
+    first, second = -0.3 + 0.1 + 2.2, -0.3 + (0.1 + 2.2)
+    assert (first, second) == (2.0, 2.0000000000000004)
+    expected = [first, second, 2.5, 3.5, -0.0, 0.0, second, first]
+    actual = _double_factors(two_orders_of_one_sum, value=-0.3, zero=-0.0)
+    assert actual == [number.hex() for number in expected]
+
+
+@helion.kernel(autotune_effort="none")
+def an_integer_that_a_nested_loop_reads(x):
+    out = torch.empty([2, *x.shape], dtype=x.dtype, device=x.device)
+    for row in hl.tile(x.size(0)):
+        h = hl.register_tunable("value", EnumFragment((-0.3, 0.1)))
+        whole = math.ceil(h + 0.1 + 2.2)
+        outer = whole + 0.5
+        for column in hl.tile(x.size(1)):
+            out[0, row, column] = x[row, column] * (whole + 0.5)
+            out[1, row, column] = x[row, column] * outer
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_sum_of_an_integer_from_outside_has_the_outer_number():
+    # The nested loop has the integer as an expression, which rounds up to 3.
+    assert math.ceil(-0.3 + 0.1 + 2.2) == 2
+    actual = _double_factors(an_integer_that_a_nested_loop_reads, value=-0.3)
+    assert actual == [(2.5).hex()] * 2
+
+
+@helion.kernel(autotune_effort="none")
+def sums_of_an_integer_tunable_in_a_nested_loop(x):
+    out = torch.empty([2, *x.shape], dtype=x.dtype, device=x.device)
+    for row in hl.tile(x.size(0)):
+        h = hl.register_tunable("value", EnumFragment((-0.3, 0.1)))
+        g = hl.register_tunable("other", EnumFragment((-1.1, 0.2)))
+        whole = hl.register_tunable("whole", EnumFragment((2, 3)))
+        half = whole // 2
+        for column in hl.tile(x.size(1)):
+            out[0, row, column] = x[row, column] * (((g + whole) + h) + 0.1)
+            out[1, row, column] = x[row, column] * (((g + half) + h) + 0.4)
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_nested_loop_adds_an_integer_tunable_in_the_order_of_the_source():
+    # The text of an expression adds the constants first: 2.1 + g + h, or 2.1 + h + g.
+    h, g = -0.3, -1.1
+    first, second = ((g + 2) + h) + 0.1, ((g + 1) + h) + 0.4
+    assert first not in (2.1 + g + h, 2.1 + h + g)
+    assert second not in (1.4 + g + h, 1.4 + h + g)
+    actual = _double_factors(sums_of_an_integer_tunable_in_a_nested_loop, value=h)
+    assert actual == [first.hex(), second.hex()]
+
+
+@helion.kernel(autotune_effort="none")
+def sums_of_rounded_tunables_in_a_nested_loop(x):
+    out = torch.empty([2, *x.shape], dtype=x.dtype, device=x.device)
+    for row in hl.tile(x.size(0)):
+        g = hl.register_tunable("value", EnumFragment((0.4, 0.25)))
+        whole = hl.register_tunable("whole", EnumFragment((2, 11)))
+        rounded = math.ceil(g) + 5
+        part = math.ceil(whole / 3)
+        for column in hl.tile(x.size(1)):
+            out[0, row, column] = x[row, column] * ((g + rounded) + g)
+            out[1, row, column] = x[row, column] * ((g + part) + g)
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_nested_loop_adds_a_rounded_tunable_in_the_order_of_the_source():
+    # The text of the expressions is 2 * g + 6 and 2 * g + 1.
+    g = 0.4
+    first, second = (g + (math.ceil(g) + 5)) + g, (g + math.ceil(2 / 3)) + g
+    assert first != 2 * g + 6 and second != 2 * g + 1
+    actual = _double_factors(sums_of_rounded_tunables_in_a_nested_loop, value=g)
+    assert actual == [first.hex(), second.hex()]
+
+
+@helion.kernel(autotune_effort="none")
+def a_sum_of_a_tunable_rounded_in_a_middle_loop(x):
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        g = hl.register_tunable("value", EnumFragment((0.4, 0.25)))
+        for column in hl.tile(x.size(1)):
+            rounded = math.ceil(g) + 5
+            for _ in hl.grid(2):
+                out[row, column] = x[row, column] * ((g + rounded) + g)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def a_sum_of_an_integer_that_changes_with_the_loop(x):
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        g = hl.register_tunable("value", EnumFragment((0.4, 0.25)))
+        moved = g
+        for column in hl.grid(x.size(1)):
+            rounded = math.ceil(moved)
+            for _ in hl.grid(2):
+                out[row, column] = x[row, column] * (rounded + 0.5)
+            moved = moved + 1.0
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_nested_loop_adds_what_the_loop_around_it_has_rounded():
+    # The middle loop reads a copy of the tunable, with a symbol of its own.
+    first = (0.4 + (math.ceil(0.4) + 5)) + 0.4
+    assert first != 2 * 0.4 + 6
+    actual = _double_factors(a_sum_of_a_tunable_rounded_in_a_middle_loop, value=0.4)
+    assert actual == [first.hex()]
+    # Where a loop assigns the copy again, the integer has no one number.
+    with cpu_render_target():
+        bound = cpu_bind(
+            a_sum_of_an_integer_that_changes_with_the_loop,
+            (torch.empty(5, 7).double(),),
+        )
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "ceil(" in code and "1.5" not in code, code
+
+
+@helion.kernel(autotune_effort="none")
+def an_integer_of_a_sum_in_a_nested_loop(x):
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        h = hl.register_tunable("value", EnumFragment((0.1, 0.7)))
+        g = hl.register_tunable("other", EnumFragment((0.2, 0.4)))
+        whole = math.floor(h + g)
+        for _ in hl.grid(2):
+            out[row, :] = x[row, :] * (whole + (g - whole))
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_nested_loop_with_an_integer_of_a_sum_still_compiles():
+    # The sum has the expression of ``g``.  If it named that, the integer's text would
+    # be ``floor(h + (whole + (g - whole)))``, which the backends refuse.
+    actual = _double_factors(an_integer_of_a_sum_in_a_nested_loop, value=0.1)
+    assert actual == [(0.2).hex()]
+
+
+@helion.kernel(autotune_effort="none")
+def a_branch_assigns_two_steps_of_one_expression(x):
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        h = hl.register_tunable("value", EnumFragment((-0.3, 0.1)))
+        if row.block_size > 8:
+            factor = ((h + 2.0) + 1.0) - 1.0
+        else:
+            factor = h + 3.0
+        out[row, :] = x[row, :] * factor
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_branch_assigns_a_sum_whose_first_step_has_its_expression():
+    # The text of the sum's expression is the number of its first step, h + 2.0.
+    number = ((-0.3 + 2.0) + 1.0) - 1.0
+    assert (-0.3 + 2.0, number) == (1.7, 1.7000000000000002)
+    with cpu_render_target():
+        bound = cpu_bind(
+            a_branch_assigns_two_steps_of_one_expression,
+            (torch.empty(64, 7).double(),),
+        )
+        code = bound.to_code(helion.Config(block_sizes=[32], value=-0.3))
+    values = [
+        node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Constant) and isinstance(node.value, float)
+    ]
+    assert number in values and 1.7 not in values, code
+
+
 @onlyBackends(["triton", "cute"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_combined_selected_expressions_do_not_reuse_inner_alias():

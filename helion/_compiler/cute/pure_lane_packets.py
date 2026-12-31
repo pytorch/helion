@@ -1,8 +1,9 @@
 """Stage independent pointwise lanes between vector loads and vector stores.
 
 Keep the scalar program and its lane order unchanged. Only ordinary reads and
-one disjoint output store move across lanes. The existing affine vectorizer
-owns address reconstruction and its full-fragment/scalar-fallback selection.
+one store of elements that no other lane reads move across lanes. The existing
+affine vectorizer owns address reconstruction and its full-fragment/scalar-fallback
+selection.
 """
 
 from __future__ import annotations
@@ -292,6 +293,7 @@ class _PacketVectorizer(_Vectorizer):
         tensor_ranks: Mapping[str, int] | None = None,
         packet_policies: Mapping[str, CachePolicy | None] | None = None,
         renames: Mapping[str, str] | None = None,
+        fixed_bases: bool = False,
     ) -> None:
         super().__init__(
             body,
@@ -310,6 +312,7 @@ class _PacketVectorizer(_Vectorizer):
             tensor_ranks=tensor_ranks,
             packet_policies=packet_policies,
             renames=renames,
+            fixed_bases=fixed_bases,
         )
         self.read_counts = Counter(
             node.id

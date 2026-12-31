@@ -33,6 +33,7 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import lowering_input_nodes
+from .dtypes import cast_operand_text
 from .dtypes import cute_cast_text
 from .scalar_lowering import scalar_lowering_context
 
@@ -504,8 +505,9 @@ class RowFragmentEmitter:
             source = _tensor(row_fragment_tensor_inputs(node)[0])
             type_name = backend.dtype_str(output.dtype)
             if source is not None:
-                text = cute_cast_text("{value}", type_name, source.dtype)
-                if text != cute_cast_text("{value}", type_name):
+                value = cast_operand_text(result)
+                text = cute_cast_text(value, type_name, source.dtype)
+                if text != cute_cast_text(value, type_name):
                     return expr_from_string(text, value=result)
         return backend.cast_ast(result, output.dtype)
 

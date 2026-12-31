@@ -1312,7 +1312,7 @@ def test_the_installed_recorder_sees_binds_and_compiles() -> None:
     rendered for it; a compile that fails is no launch."""
     compiled: list[object] = []
 
-    def set_config(bound: BoundKernel, config: object) -> None:
+    def install_config(bound: BoundKernel, config: object, **kwargs: bool) -> None:
         bound.compile_config(config)
 
     def compile_config(bound: BoundKernel, config: object = None) -> None:
@@ -1328,7 +1328,7 @@ def test_the_installed_recorder_sees_binds_and_compiles() -> None:
     recorder = pretuned_codegen.Recorder(REPO_ROOT)
     args = (torch.zeros(64), torch.zeros(64), 0.5)
     with (
-        patch.object(BoundKernel, "set_config", set_config),
+        patch.object(BoundKernel, "_install_config", install_config),
         patch.object(BoundKernel, "compile_config", compile_config),
         patch.object(BoundKernel, "to_code", to_code),
         recorder.installed(),
@@ -1371,7 +1371,7 @@ def test_the_installed_recorder_sees_binds_and_compiles() -> None:
         {"function": [file, "_fixed_add"], **described, "config": 2},
     ]
     # Outside the context the hooks are gone.
-    assert BoundKernel.set_config is not set_config
+    assert BoundKernel._install_config is not install_config
     assert "recording" not in BoundKernel.__init__.__name__
 
 

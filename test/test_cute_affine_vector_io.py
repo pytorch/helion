@@ -318,13 +318,18 @@ def test_promoted_host_float_keeps_its_type_in_packet_comparisons() -> None:
     assert "_helion_affine_load" in ast.unparse(function)
 
 
+# Each lane stores the element that it has loaded, and no other lane touches it.
+_UPDATE_SOURCE = _SOURCE.replace("src.", "out.")
+
+
+@pytest.mark.parametrize("program", [_SOURCE, _UPDATE_SOURCE], ids=["copy", "update"])
 @pytest.mark.parametrize("start", [0, 1])
 def test_pointwise_packet_pass_handles_synthetic_lanes_and_scalar_tails(
-    start: int,
+    start: int, program: str
 ) -> None:
     # The packet pass requires a proved integer offset before speculating its
     # alignment check. An arbitrary runtime scalar cast keeps its old refusal.
-    source = _SOURCE.replace("vec_lane_1", "synthetic_lane_1").replace(
+    source = program.replace("vec_lane_1", "synthetic_lane_1").replace(
         "cutlass.Int32(start)", f"cutlass.Int32({start})"
     )
     module = ast.parse(source)
@@ -347,7 +352,7 @@ def test_pointwise_packet_pass_handles_synthetic_lanes_and_scalar_tails(
         patch.object(_PacketVectorizer, "body", track_packet_body),
     ):
         function.body = vectorize_affine_tile_lanes(
-            function.body, _generated_function(), {}
+            function.body, _generated_function(), {}, fixed_bases=True
         )
     assert max(changed) == 1
     expected, _ = _execute(ast.parse(source), start, 17)
@@ -622,6 +627,124 @@ def test_implicit_widening_does_not_hide_a_signed_mask_discontinuity() -> None:
     assert before["scalar_stores"] == after["scalar_stores"] == 8
     assert actual == expected
     assert after["vector_stores"] == 0
+
+
+# No lane is on, a part of one packet, whole packets, whole packets and a tail; at a
+# start that is no multiple of the packet every fragment stays scalar.
+@pytest.mark.parametrize(
+    ("start", "length"), [(0, 0), (0, 3), (0, 32), (4, 17), (1, 17)]
+)
+def test_an_update_in_place_has_packets(start: int, length: int) -> None:
+    tree, changed = _rewrite(_UPDATE_SOURCE)
+    assert changed == 1
+    expected, _ = _execute(ast.parse(_UPDATE_SOURCE), start, length)
+    actual, after = _execute(tree, start, length)
+    assert actual == expected
+    vectors = length // 4 if start % 4 == 0 else 0
+    assert after["vector_loads"] == after["vector_stores"] == vectors
+    assert after["scalar_loads"] == after["scalar_stores"] == length - 4 * vectors
+
+
+def test_an_update_of_a_tensor_that_may_have_moved_stays_scalar() -> None:
+    tree, changed = _rewrite(_UPDATE_SOURCE, fixed_bases=False)
+    assert changed == 0
+    assert ast.unparse(tree) == ast.unparse(ast.parse(_UPDATE_SOURCE))
+
+
+@pytest.mark.parametrize("shift", [1, 3, 4])
+def test_a_load_of_another_element_than_the_stored_one_stays_scalar(shift: int) -> None:
+    source = _UPDATE_SOURCE.replace(
+        "cutlass.Int32(address) * cutlass.Int32(out.layout.stride[0])).load()",
+        f"cutlass.Int32(address - {shift}) * cutlass.Int32(out.layout.stride[0])).load()",
+    )
+    # Lane l reads the element of lane l - 1 or l - 3, after that lane's store.
+    tree, changed = _rewrite(source)
+    assert changed == 0
+    assert ast.unparse(tree) == ast.unparse(ast.parse(source))
+
+
+@pytest.mark.parametrize(
+    ("update", "packets"),
+    [
+        # The second root loop of a kernel: its program id is another block's.
+        ("base = base - cutlass.Int32(4)", True),
+        (
+            "base = base - cutlass.Int32(4)\n        base = base + cutlass.Int32(8)",
+            True,
+        ),
+        # base was made of start, which is another number now.
+        ("start = cutlass.Int32(16)\n        base = base - cutlass.Int32(4)", False),
+    ],
+)
+def test_a_name_that_a_branch_updates_keeps_its_value(
+    update: str, packets: bool
+) -> None:
+    source = _SOURCE.replace("cutlass.Int32(start) +", "base +")
+    head, loop = source.split("    for tile_offset_1", 1)
+    loop = "    for tile_offset_1" + loop.rstrip("\n").replace("\n", "\n    ")
+    source = f"""{head}    base = cutlass.Int32(start)
+    if length < 0:
+        pass
+    else:
+        {update}
+    {loop}
+"""
+    tree, changed = _rewrite(source)
+    assert changed == packets
+    for start in (4, 5):
+        expected, _ = _execute(ast.parse(source), start, 17)
+        actual, after = _execute(tree, start, 17)
+        assert actual == expected
+        assert (after["vector_stores"] == 4) == (packets and start == 4)
+
+
+def test_a_large_definition_ahead_of_a_branch_stays_a_name() -> None:
+    # Each step doubles the terms. The first loop of the branch reads the last one
+    # twice, which is too much to be written out (_freeze_definition()). The second
+    # loop has packets all the same.
+    steps = "".join(f"    n_{i} = n_{i - 1} + n_{i - 1}\n" for i in range(1, 10))
+    source = f"""
+def kernel(src, out, start, length):
+    n_0 = cutlass.Int32(start)
+{steps}    if length < 0:
+        pass
+    else:
+        offset = n_9 - n_9
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            address = offset + cutlass.Int32(vec_lane_1)
+            (out.iterator + cutlass.Int32(address)).store((src.iterator + cutlass.Int32(address)).load())
+        for vec_lane_2 in cutlass.range_constexpr(4):
+            place = cutlass.Int32(8) + cutlass.Int32(vec_lane_2)
+            (out.iterator + cutlass.Int32(place)).store((src.iterator + cutlass.Int32(place)).load())
+"""
+    _, changed = _rewrite(source)
+    assert changed
+
+
+def test_a_parameter_that_is_updated_twice_keeps_the_scalar_loop() -> None:
+    # start = Int32(start), written into the second line, would name the new start.
+    source = _SOURCE.replace(
+        "    for tile_offset_1",
+        "    start = cutlass.Int32(start)\n    start = start + cutlass.Int32(4)\n"
+        "    for tile_offset_1",
+    )
+    tree, changed = _rewrite(source)
+    assert changed == 0
+    assert ast.unparse(tree) == ast.unparse(ast.parse(source))
+
+
+def test_a_load_after_the_store_of_its_element_stays_scalar() -> None:
+    # A packet ahead of the loop would hold what was there before the store.
+    source = """
+def kernel(src, out, start, length):
+    for vec_lane_1 in cutlass.range_constexpr(4):
+        address = cutlass.Int32(4) + cutlass.Int32(vec_lane_1)
+        (out.iterator + cutlass.Int32(address)).store(cutlass.Float32(vec_lane_1))
+        (src.iterator + cutlass.Int32(address)).store((out.iterator + cutlass.Int32(address)).load())
+"""
+    tree, changed = _rewrite(source)
+    assert changed == 0
+    assert ast.unparse(tree) == ast.unparse(ast.parse(source))
 
 
 @pytest.mark.parametrize("root", ["out", "alias"])

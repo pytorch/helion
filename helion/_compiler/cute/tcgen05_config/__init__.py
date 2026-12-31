@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from ..materialized_pdl import MaterializedOperandPdl
     from ..one_cta_pipeline import Tcgen05OneCtaPipelineFacts
     from ..pipeline_smem import Tcgen05PipelineSmemFacts
+    from ..radix_store import RadixStoreLayout
     from ..stage_aligned_operands import _StagedCopy
     from ..tcgen05.tile_factor import Tcgen05TileFactor
     from ..tcgen05_constants import Tcgen05RowvecAuxFacts
@@ -96,6 +97,11 @@ class CuteTcgen05Config:
     def __init__(self, config_spec: ConfigSpec) -> None:
         self.config_spec = config_spec
         self.search_enabled: bool = False
+        # The one product that an MMA can run is FP32, and tcgen05 cannot store
+        # what the kernel computes from it. It has no tcgen05 fields, but still
+        # runs as a universal MMA in the launch of a tcgen05 tile
+        # (``cute_mma._tcgen05_launch_available``).
+        self.fp32_product_without_tcgen05_store: bool = False
         # Set by the scaled-contraction rewrite: the root stores a rounded
         # eight-column gate, so the lane-paired block-scaled store is a choice.
         self.gated_lane_pairs_available: bool = False
@@ -325,6 +331,7 @@ class CuteTcgen05Config:
         self.prologue_paired_k: bool = False
         self.prologue_paired_half_k: int = 0
         self.contraction_under_device_if: bool = False
+        self.product_in_a_loop: bool = False
         self.prologue_min_bn: int = 8
         self.prologue_side_2d_modes: tuple[str, ...] = ()
         self.prologue_side_2d_itemsizes: tuple[int, ...] = ()
@@ -711,11 +718,12 @@ class CuteTcgen05Config:
         # the flat surface can be restored if the bound base-pointer TMA proof
         # declines TMA alignment (e.g. a zero-offset misaligned pointer).
         self.unbatched_pair128_m_edge_flat_max_k: int | None = None
-        # The MMA's epilogue stores through a hierarchical (view/permute)
-        # destination layout (``radix_store``: a head merge fused into a
-        # bmm's store), which the 128-row CTA pairs' epilogue subtiles do
-        # not render (``store_epilogue``).
-        self.matmul_radix_store: bool = False
+        # The hierarchical (view/permute) destination layout that the MMA's
+        # epilogue stores through and its element size (``radix_store``: a
+        # head split fused into a matmul's store, or a head merge into a
+        # bmm's). The 128-row CTA pairs' epilogue subtiles do not render one,
+        # nor does a tile that crosses its runs (``RadixStoreLayout.renders``).
+        self.matmul_radix_store: tuple[RadixStoreLayout, int] | None = None
         # Block id of the leading passthrough (batch) axis, when any.
         self.matmul_leading_block_id: int | None = None
         # Why the thread-local epilogue planner declined the code after the

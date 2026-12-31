@@ -213,13 +213,19 @@ def _projection(
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
         }
 
+    def written(node: ast.Assign) -> set[str]:
+        """``a`` of ``a = ...``, or ``a`` and ``b`` of ``a, b = ...``."""
+        (target,) = node.targets
+        names = target.elts if isinstance(target, ast.Tuple) else [target]
+        assert all(isinstance(name, ast.Name) for name in names)
+        return {cast("ast.Name", name).id for name in names}
+
     needed = set().union(*(reads(expr) for expr in [*effects.values(), *controls]))
     while True:
         previous = needed.copy()
         for node in statements:
             if isinstance(node, ast.Assign):
-                assert len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
-                if node.targets[0].id in needed:
+                if written(node) & needed:
                     assert id(node) not in effects, "data-dependent address fixture"
                     needed.update(reads(node.value))
         if needed == previous:
@@ -228,10 +234,7 @@ def _projection(
     def body(nodes: list[ast.stmt]) -> list[ast.stmt]:
         result: list[ast.stmt] = []
         for node in nodes:
-            if (
-                isinstance(node, ast.Assign)
-                and cast("ast.Name", node.targets[0]).id in needed
-            ):
+            if isinstance(node, ast.Assign) and written(node) & needed:
                 result.append(deepcopy(node))
             elif id(node) in effects:
                 result.append(ast.Expr(effects[id(node)]))

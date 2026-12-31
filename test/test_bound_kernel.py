@@ -698,23 +698,34 @@ class TestToCodePallas(TestCase):
         named = (truth_not, or_, TYPE_CHECKING, jax, _helion_or, TypeError, Exception)
         for kernel in named:
             code = _pallas_to_code(kernel, (x, 3), _FREE)
-            self.assertEqual(code.count("\ndef _helion_not("), 1)
+            self.assertEqual(code.count("def _helion_not("), 1)
             self.assertEqual(code.count(f"\ndef {kernel.name}("), 1)
-            self.assertIn(f"\ndef _helion_{kernel.name}(", code)
+            self.assertEqual(code.count(f"def _helion_{kernel.name}("), 1)
             with tempfile.TemporaryDirectory() as tmp:
                 name = f"pallas_{kernel.name}_standalone_test"
                 mod = _import_code(code, name, tmp)
                 try:
+                    device = getattr(mod, f"_helion_{kernel.name}")
+                    self.assertIs(device.__globals__["_helion_not"], mod._helion_not)
                     for n in (3, 9):
                         torch.testing.assert_close(
                             getattr(mod, kernel.name)(x, n), x + (not n > 5)
                         )
                 finally:
                     sys.modules.pop(name, None)
-            # The jax-native standalone embeds the same function.
+            # The JAX module also publishes that helper at module level,
+            # including when a private scope protects builtin names.
             code = _pallas_to_code(kernel, (x, 3), _JAX)
-            self.assertEqual(code.count("\ndef _helion_not("), 1)
+            self.assertEqual(code.count("def _helion_not("), 1)
             self.assertNotIn("from helion", code)
+            with tempfile.TemporaryDirectory() as tmp:
+                name = f"pallas_{kernel.name}_jax_test"
+                mod = _import_code(code, name, tmp)
+                try:
+                    device = getattr(mod, f"_helion_{kernel.name}")
+                    self.assertIs(device.__globals__["_helion_not"], mod._helion_not)
+                finally:
+                    sys.modules.pop(name, None)
         # A kernel that only has such a name gets no helper.
         for kernel in (and_, _helion_and):
             for options in (_FREE, _JAX):
@@ -731,6 +742,60 @@ class TestToCodePallas(TestCase):
             _helion_not(x, 3)
         with self.assertRaisesRegex(helion.exc.BackendUnsupported, refusal):
             _pallas_to_code(_helion_not, (x, 3), _FREE)
+
+    def test_pallas_jax_launcher_keeps_its_builtins(self) -> None:
+        import jax.numpy as jnp
+        import numpy as np
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def len(x: torch.Tensor) -> torch.Tensor:  # noqa: A001
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + 1
+            return out
+
+        x = torch.ones([256, 128], device=DEVICE)
+        code = _pallas_to_code(len, (x,), _JAX)
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "pallas_len_jax_test"
+            mod = _import_code(code, name, tmp)
+            try:
+                np.testing.assert_array_equal(
+                    mod.len(jnp.ones(x.shape)), np.full(x.shape, 2.0)
+                )
+            finally:
+                sys.modules.pop(name, None)
+
+    def test_pallas_jax_launcher_keeps_its_imports(self) -> None:
+        import jax.numpy as jnp
+        import numpy as np
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def inspect(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + 1
+            return out
+
+        x = torch.ones([256, 128], device=DEVICE)
+        code = _pallas_to_code(inspect, (x,), _JAX)
+        self.assertNotIn("from helion", code)
+        self.assertNotIn("import helion", code)
+        self.assertNotIn("import torch", code)
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "pallas_inspect_jax_test"
+            mod = _import_code(code, name, tmp)
+            try:
+                # Only the inlined launcher imports inspect, to probe pl.kernel.
+                self.assertIn(
+                    mod._pallas_kernel_scratch_kwarg(mod.pl),
+                    ("scratch_shapes", "scratch_types"),
+                )
+                np.testing.assert_array_equal(
+                    mod.inspect(jnp.ones(x.shape)), np.full(x.shape, 2.0)
+                )
+            finally:
+                sys.modules.pop(name, None)
 
     def test_pallas_jax_fn_standalone_runs(self) -> None:
         import jax.numpy as jnp
@@ -950,6 +1015,28 @@ class TestToCodePallas(TestCase):
         y = torch.randn([128, 128], device=DEVICE, dtype=torch.float32)
         with self.assertRaises(NotImplementedError):
             _pallas_to_code(pallas_matmul, (x, y), _JAX)
+
+
+@pytest.mark.cpu_only
+@skipIfRefEagerMark("renders an exported module")
+@onlyBackends(["triton"])
+def test_standalone_computed_subscript_keeps_rank_check(
+    cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def read(x: torch.Tensor, at: int) -> torch.Tensor:
+        coordinates = ((0,), (2,))
+        row = x[coordinates[at]]
+        out = torch.empty_like(row)
+        for t in hl.tile(row.size(0)):
+            out[t] = row[t] + 1
+        return out
+
+    x = torch.arange(32).reshape(4, 8)
+    bound = bind_on_cpu("triton", read, (x, 1))
+    code = bound.to_code(bound.config_spec.default_config(), options=_FREE)
+    assert "import helion" not in code and "from helion" not in code
+    out = run_on_cpu("triton", code, (x, 0), tmp_path, monkeypatch)
+    torch.testing.assert_close(out, x[0] + 1)
 
 
 if __name__ == "__main__":

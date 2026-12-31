@@ -18,8 +18,8 @@ from helion._testing.cute_optional_lse import initialize_paged_attention_inputs
 
 @skipIfNotCUDA()
 def test_native_decode_matches_every_bf16_bit():
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("native S2F6 fusion targets SM100 and SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("standalone S2F6 fusion targets SM100, SM103 and SM107")
     # One configuration covers the full 256-by-256 value domain, including
     # negative values, signed zero, subnormals, saturation and canonical NaNs.
     raw, scale, expected = decode_domain()

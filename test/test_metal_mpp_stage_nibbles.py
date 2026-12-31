@@ -451,6 +451,7 @@ def _stepped_msl(buffers: int) -> str:
     )
 
 
+@pytest.mark.m5
 @pytest.mark.parametrize("buffers", [1, 2])
 def test_stepped_form(buffers: int) -> None:
     """``metal_mpp_stage_nibbles=3``: each SIMD group's 16 x 64 x 32 op over
@@ -765,6 +766,7 @@ def test_two_tiles_barrier_before_an_enclosing_loops_next_entry() -> None:
     ), loop[end : end + 200]
 
 
+@pytest.mark.m5
 def test_int8_chain_past_two_to_the_24_refused() -> None:
     """Codes staged as int8 make the op an int8 x int8 one, whose int32 sum
     rounds past 2**24 before the M5: an accumulator the op carries across a
@@ -974,6 +976,7 @@ def centered_nibbles_half(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@pytest.mark.m5
 def test_centered_unsigned_nibbles() -> None:
     """Centered unsigned 4-bit codes ``(nib - 8).to(torch.int8)`` enter
     ``nibble_matmuls`` and lower cleanly under forms 1 and 3 (omitting the

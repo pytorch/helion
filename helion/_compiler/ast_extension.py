@@ -60,6 +60,9 @@ class ExtendedAST:
     """
 
     _fields: tuple[str, ...]
+    # A callable's TypeInfo can be shared by calls with different operands.
+    # Keep this observation on the expression, including across AST rewrites.
+    _observes_host_tensors: bool = False
 
     def __init__(
         self,
@@ -97,6 +100,8 @@ class ExtendedAST:
             _compiler_inserted=self._compiler_inserted,
             _plan=self._plan,
         )
+        if self._observes_host_tensors:
+            result._observes_host_tensors = True
         return self._location.to_ast(result)
 
     def fields(self) -> dict[str, object]:

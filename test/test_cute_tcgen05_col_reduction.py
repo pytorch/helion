@@ -17,7 +17,9 @@ from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES,
 )
 from helion._compiler.cute.tcgen05_constants import tcgen05_col_reduction_exchange_bytes
+from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_codegen import warp_only_mma_support
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import masked_gemm_columns
 import helion.language as hl
@@ -873,13 +875,15 @@ def test_multi_sink_dag_riding_rank3_row_sink_and_2d_tile_sink_codegen() -> None
         assert "psum.iterator" in code_standalone
         assert "_cute_cluster_load_remote_f32" not in code_standalone
 
-        # 5. Non-matmul 2-D reductions are never deferred and keep raising
-        # BackendUnsupported rather than falling through.
+        # 5. Non-matmul 2-D reductions are never deferred: each is a reduction
+        # over one axis of the tile behind one over the other.
         x32 = torch.empty((256, 128), dtype=torch.float32)
-        with pytest.raises(helion.exc.BackendUnsupported):
-            _non_matmul_2d_sum._bind_isolated((x32,))
-        with pytest.raises(helion.exc.BackendUnsupported):
-            _non_matmul_2d_amax._bind_isolated((x32,))
+        for kernel in (_non_matmul_2d_sum, _non_matmul_2d_amax):
+            bound_plain = kernel._bind_isolated((x32,))
+            assert not bound_plain.config_spec.tcgen05.has_col_reduction_sink
+            assert "cute" in bound_plain.to_code(
+                bound_plain.config_spec.default_config()
+            )
 
         # 6. Multi-store deterministic rider assignment: regardless of which
         # output store appears first in the graph, the rider attaches to the
@@ -1111,6 +1115,19 @@ def test_per_cta_128_col_sink_2cta_codegen_and_mixed_refusal() -> None:
         )
         with pytest.raises((exc.BackendUnsupported, exc.InvalidConfig)):
             bk_mix.to_code(cfg_2cta)
+
+
+def test_a_tile_maximum_that_no_sink_takes_is_refused() -> None:
+    """The reduction of the product's tile is left to the programs of ``tcgen05``, which
+    this target does not have."""
+    x = torch.empty((1024, 512), dtype=torch.bfloat16)
+    with cpu_render_target(
+        capability=(9, 0), num_sm=132, mma_support=warp_only_mma_support()
+    ):
+        bound = _tile_amax_2d_sink._bind_isolated((x, x.T))
+        assert not bound.config_spec.tcgen05.search_enabled
+        with pytest.raises(exc.BackendUnsupported, match="did not claim it"):
+            bound.to_code(helion.Config(block_sizes=[64, 64, 64]))
 
 
 @pytest.mark.parametrize(

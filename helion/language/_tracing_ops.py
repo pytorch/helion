@@ -18,7 +18,7 @@ from .._compiler.ast_extension import expr_from_string
 from .._compiler.ast_extension import statement_from_string
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.host_function import HostFunction
-from .._compiler.variable_origin import BlockSizeOrigin
+from .._compiler.variable_origin import BlockSizeValueOrigin
 from ..exc import NotInsideKernel
 from . import _decorators
 from .tile_proxy import Tile
@@ -109,7 +109,7 @@ def _(state: CodegenState) -> ast.AST:
                 )
             origin_info = origins.get(sym_expr)
 
-    if origin_info is not None and isinstance(origin_info.origin, BlockSizeOrigin):
+    if origin_info is not None and isinstance(origin_info.origin, BlockSizeValueOrigin):
         block_size_var = state.device_function.block_size_var(
             origin_info.origin.block_id
         )

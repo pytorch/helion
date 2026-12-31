@@ -27,7 +27,11 @@ import helion.language as hl
 if TYPE_CHECKING:
     from helion.runtime.kernel import BoundKernel
 
-pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
+pytestmark = [
+    pytest.mark.cpu_only,
+    skipUnlessBackends(["cute"]),
+    pytest.mark.usefixtures("seeds_by_structure"),
+]
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

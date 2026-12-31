@@ -156,6 +156,23 @@ def scaled_args(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def group_maximum(
+    x: torch.Tensor, wt: torch.Tensor, sf: torch.Tensor, width: hl.constexpr
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n], block_size=[None, width]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        peak = torch.amax(acc, 1)
+        sf[tm, tn.id] = peak
+        y[tm, tn] = (acc - peak[:, None]).to(x.dtype)
+    return y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def scaled_mm(
     a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor
 ) -> torch.Tensor:
@@ -504,6 +521,23 @@ def bf16_mm_args(
     return a, b, torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
 
+def clustered_edge_config(grouping: int) -> helion.Config:
+    """A static scheduler publishing full tiles before fringe tiles in 2x2 clusters."""
+    return helion.Config(
+        block_sizes=[256, 256, 128],
+        l2_groupings=[grouping],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=2,
+        tcgen05_ab_stages=2,
+        tcgen05_acc_stages=1,
+        tcgen05_strategy="role_local_with_scheduler",
+        tcgen05_warp_spec_scheduler_warps=1,
+        tcgen05_warp_spec_c_input_warps=1,
+    )
+
+
 def clc_fringe_config(**changes: object) -> helion.Config:
     """The CLC 256x256 CTA pair (hardware multicast CLC delivering responses
     directly to both CTAs' local response slots), the CuTe default of a bf16
@@ -541,6 +575,20 @@ def aligned_n_bf16_config(**changes: object) -> helion.Config:
     )
 
 
+def paired_m_hybrid_store_config() -> helion.Config:
+    """Two 256-row TMA stores per work tile, SIMT stores on the N fringe."""
+    return aligned_n_bf16_config(
+        block_sizes=[512, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_tile_n=96,
+        l2_groupings=[32],
+        tcgen05_ab_stages=4,
+        tcgen05_c_stages=4,
+        tcgen05_aux_load_mode="simt",
+        tcgen05_aux_load_placement="pre_acc_wait",
+    )
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def column_scale_mm_into(
     a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor, out: torch.Tensor
@@ -553,6 +601,45 @@ def column_scale_mm_into(
         for inner in hl.tile(k):
             acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
         out[rows, cols] = (acc * scale[cols]).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def one_plus_scale_mm_into(
+    a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor, out: torch.Tensor
+) -> None:
+    """An operand that enters the epilogue through an expression of its own."""
+    m, k = a.shape
+    for rows, cols in hl.tile((m, b.shape[1])):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc * (1.0 + scale[cols].to(torch.float32))).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def residual_mm_into(
+    a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, out: torch.Tensor
+) -> None:
+    """A residual of the output's shape, added to the FP32 accumulator."""
+    m, k = a.shape
+    for rows, cols in hl.tile((m, b.shape[1])):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc + residual[rows, cols]).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mask_mm_into(
+    a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor, out: torch.Tensor
+) -> None:
+    """A Boolean mask of the output's shape."""
+    m, k = a.shape
+    for rows, cols in hl.tile((m, b.shape[1])):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc * mask[rows, cols].to(torch.float32)).to(out.dtype)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

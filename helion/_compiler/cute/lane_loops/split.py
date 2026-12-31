@@ -26,6 +26,8 @@ from typing import NoReturn
 from typing import cast
 import weakref
 
+import torch
+
 from .... import exc
 from ...ast_extension import create
 from ...ast_extension import expr_from_string
@@ -39,6 +41,7 @@ from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
 from ...device_function import DeviceFunction
 from ...device_function import TensorArg
+from ...host_function import HostFunction
 from ...host_function import NoCurrentFunction
 from ...tile_strategy import _clone_lane_loop_with_body
 from ...tile_strategy import _current_uniform_comparison
@@ -69,7 +72,6 @@ from ..persistent_branch_vec import _binding_write_roots
 from ..register_tile_admission import RegisterTileOptions
 from ..register_tile_admission import RegisterTileUnsupported
 from ..scalar_integer import _pointer_root_name
-from .barriers import is_barrier
 from .markers import _CUTE_THREAD_VARYING_INTRINSICS
 from .markers import _CUTE_UNIFORM_GLOBAL_NAMES
 from .markers import _HELION_LANE_REDUCE_MARKER
@@ -77,6 +79,8 @@ from .markers import HELION_FINALIZED
 from .markers import HELION_LANE_CARRY_ATTR
 from .markers import HELION_LANE_KEPT_ATTR
 from .markers import HELION_LANE_SPLIT_ATTR
+from .markers import HELION_REDUCTION_VLOOP_ATTR
+from .markers import HELION_SNAPSHOT_LANES_ATTR
 from .markers import HELION_VECTOR_REDUCTION_OWNER_ATTR
 from .markers import NESTED_OWNER_REFUSAL
 from .markers import LaneSplitRecord
@@ -87,7 +91,6 @@ from .markers import _find_lane_reduce_call
 from .markers import _int_literal
 from .markers import _is_constexpr_lane_iter
 from .markers import _is_lane_reduce_marker_assign
-from .markers import _lane_loop_extent
 from .markers import _LaneReduceMarker
 from .markers import _literal_lane_loop_extent
 from .markers import _static_lane_loop_extent
@@ -119,6 +122,7 @@ from .statements import _depends
 from .statements import _held_pointer_tensors
 from .statements import _is_device_loop
 from .statements import _plain_accesses
+from .statements import is_barrier
 from .statements import runs_once_outside_lane
 from .tile_trips import HELION_TILE_TRIP_NEST_ATTR
 from .tile_trips import TileTripNest
@@ -131,8 +135,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
-
-    import torch
 
     from ...device_ir import DeviceIR
     from ..tile_bounds import SerialRangeFacts
@@ -287,6 +289,16 @@ def _split_stmt_lane_reductions(
     """
     if scalar_names is None:
         scalar_names = uniform_names
+    lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
+    wraps_reduction = (
+        isinstance(stmt, ast.For)
+        and (
+            lane_var is not None
+            or getattr(stmt, HELION_VEC_LANE_OF_ATTR, None) is not None
+            or getattr(stmt, HELION_REDUCTION_VLOOP_ATTR, False)
+        )
+        and _find_lane_reduce_call(stmt) is not None
+    )
     # Recurse into any statement-list-bearing fields first so nested lane
     # loops are rewritten before the enclosing one.
     body_definitions = _loop_body_scalar_definitions(
@@ -326,7 +338,12 @@ def _split_stmt_lane_reductions(
                     ),
                 ),
             )
-    lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
+    if wraps_reduction and _find_lane_reduce_call(stmt) is None:
+        # The children lowered every marker. This loop still repeats the
+        # whole body, but owns none of the reductions. Check it after the
+        # split, including both loops of a vectorized tile.
+        setattr(stmt, HELION_LANE_KEPT_ATTR, frozenset())
+        return [stmt]
     if (
         lane_var is None
         or not isinstance(stmt, ast.For)
@@ -927,10 +944,12 @@ def _split_impure_producer(
     from ...ast_read_writes import ReadWrites
 
     extent = _static_lane_loop_extent(loop)
+    # Computed rows carry a constexpr count checked against this same
+    # register limit by the host wrapper.
+    snapshot_lanes = getattr(loop, HELION_SNAPSHOT_LANES_ATTR, None)
     if (
         not cta_uniform
-        or extent is None
-        or not 1 <= extent <= 256
+        or (snapshot_lanes is None and (extent is None or not 1 <= extent <= 256))
         or loop.orelse
         or len(markers) != 1
         or len(impure_indices) != 1
@@ -1091,7 +1110,8 @@ def _split_impure_producer(
     def unrolled(statements: list[ast.AST]) -> ast.For:
         clone = _clone_lane_loop_with_body(loop, statements)
         clone.iter = cast(
-            "ast.expr", expr_from_string(f"cutlass.range_constexpr({extent})")
+            "ast.expr",
+            expr_from_string(f"cutlass.range_constexpr({snapshot_lanes or extent})"),
         )
         return clone
 
@@ -1630,25 +1650,8 @@ def _split_one_lane_loop(
     consume_carry_indices: set[int] = set()
     if all_carry_indices and running_sum is None:
         for index in sorted(all_carry_indices):
-            indices, _written = _backward_slice(
-                body[:index], set(ReadWrites.from_ast(body[index]).reads), rename_groups
-            )
-            single_slice = {index, *indices}
-            has_invalid_carry_effect = any(
-                _contains_unduplicatable_op(body[stmt_index])
-                or (stmt_index != index and _has_side_effect(body[stmt_index]))
-                for stmt_index in single_slice
-            ) or any(
-                stmt_index > marker_index
-                and rename_groups.get(marker.input_name, marker.input_name)
-                in {
-                    rename_groups.get(name, name)
-                    for name in ReadWrites.from_ast(body[stmt_index]).writes
-                }
-                for marker_index, marker in markers
-                for stmt_index in single_slice
-            )
-            if has_invalid_carry_effect:
+            single_slice = _lane_carry_slice(body, index, markers, rename_groups)
+            if single_slice is None:
                 # Rebinding a reduction's input behind its marker, or an
                 # unduplicatable / side-effecting carry producer, cannot run in
                 # either pass: leave it unexempted so owner guards refuse it.
@@ -1736,7 +1739,7 @@ def _split_one_lane_loop(
     # every result bit for bit), so the move is the register mode's, which
     # the autotuner checks against the baseline as it does every config,
     # beside its stash of the consume pass's inputs (_stash_lane_frontier()).
-    registers = running_sum is None and _reloads_in_registers()
+    registers = running_sum is None and _reloads_in_registers(lane_var)
     hoisted_indices = (
         _lane_invariant_producers(body, phase1_indices, lane_var, rename_groups)
         if registers
@@ -2015,7 +2018,13 @@ def _split_one_lane_loop(
     result.extend(finalize)
     result.extend(lane_invariant_tail)
     if lane_varying_tail:
-        result.append(_clone_lane_loop_with_body(loop, lane_varying_tail))
+        consume = _clone_lane_loop_with_body(loop, lane_varying_tail)
+        # Two reductions over the same axis can reuse their local index
+        # names. The whole-loop closure above then puts both in the
+        # consume pass even if only one depends on this lane.
+        if sum(isinstance(s, ast.For) for s in lane_varying_tail) > 1:
+            setattr(consume, HELION_LANE_KEPT_ATTR, frozenset())
+        result.append(consume)
     result.extend(lane_invariant_after_consume)
     _validate_owned_lane_carry_schedule(
         body,
@@ -3393,6 +3402,92 @@ def _split_staged_matmul_lane_reductions(
     return [*prefix, *scheduled] if scheduled is not None else None
 
 
+def _appends_to_own_list(stmt: ast.AST, definitions: Mapping[str, ast.AST]) -> bool:
+    """Whether ``stmt`` appends to a Python list that the thread made empty
+    ahead of its lanes, by the names' ``definitions`` there."""
+    match stmt:
+        case ast.Expr(
+            value=ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="append"))
+        ):
+            made = definitions.get(name)
+            return isinstance(made, ast.List) and not made.elts
+    return False
+
+
+def _indexes_by_a_static_size() -> bool:
+    """Whether an index tensor of the kernel has a dim whose size is no block's::
+
+        for r in hl.tile(rows):
+            at = r.index[None, :, None] + rows * s.index[:, None, None]
+            v = flat[hl.arange(96) + 128 * at]  # [s, r, 96]
+            z = v - v.sum(-1, keepdim=True)
+            out[s, r, :] = z - z.sum(-1, keepdim=True)
+            acc = acc + z.sum(1)
+
+    A row can run on more lanes than it has elements.  An access finds the mask that
+    leaves the others out by the sizes in its index: a slice has the size of the sum's
+    block, but the 96 is a plain number here.  With 32 threads of 8 lanes::
+
+        v = (flat.iterator + v_5 * ...).load() if v_5 < 1920 else Float32(0)
+        sum_1_lane_acc = sum_1_lane_acc + v
+
+    The sum has no mask of its own, since a load gives 0 past a row, and adds what lies
+    there.  A store can write there (``KNOWN_GAPS.md``,
+    ``cute-row-at-an-index-of-static-size-without-its-mask``).
+
+    The number of lanes would not tell the rows that fill them: where no slice has the
+    row's length, ``hl.full([100], 1)`` is a row of 128 for the sum too."""
+    from ....language.atomic_ops import ATOMIC_OPS
+    from ....language.memory_ops import load
+    from ....language.memory_ops import store
+
+    try:
+        graphs = HostFunction.current().device_ir.graphs
+    except NoCurrentFunction:
+        # Statements without a kernel: nothing shows that they have none.
+        return True
+    env = CompileEnvironment.current()
+    return any(
+        env.get_block_id(size) is None and not env.known_equal(size, 1)
+        for info in graphs
+        for node in info.graph.nodes
+        if node.target in (load, store) or node.target in ATOMIC_OPS
+        for index in cast("Sequence[object]", node.args[1])
+        if isinstance(index, torch.fx.Node)
+        and isinstance(value := index.meta["val"], torch.Tensor)
+        for size in value.shape
+    )
+
+
+def _lane_carry_slice(
+    body: list[ast.AST],
+    index: int,
+    markers: list[tuple[int, _LaneReduceMarker]],
+    rename_groups: dict[str, str],
+) -> set[int] | None:
+    """The statements computing a private hand-back, if safe in a lane pass."""
+    indices, _written = _backward_slice(
+        body[:index], set(ReadWrites.from_ast(body[index]).reads), rename_groups
+    )
+    single_slice = {index, *indices}
+    if any(
+        _contains_unduplicatable_op(body[i])
+        or (i != index and _has_side_effect(body[i]))
+        for i in single_slice
+    ) or any(
+        i > marker_index
+        and rename_groups.get(marker.input_name, marker.input_name)
+        in {
+            rename_groups.get(name, name)
+            for name in ReadWrites.from_ast(body[i]).writes
+        }
+        for marker_index, marker in markers
+        for i in single_slice
+    ):
+        return None
+    return single_slice
+
+
 def _split_dependent_lane_reductions(
     loop: ast.For,
     lane_var: str,
@@ -3522,8 +3617,31 @@ def _split_dependent_lane_reductions(
         stmt for idx, stmt in enumerate(body) if idx not in marker_indices
     ]
     keep_indices = _live_phase2_indices(consume_candidates)
+    # The final pass of a dependent reduction also hands back a lane's
+    # values to the next trip of the enclosing loop. For example, after
+    # centering each row then summing its squares, the tile may collect
+    #     acc_lane_next = []
+    #     for lane in ...:
+    #         ...
+    #         acc_lane_next.append(acc)
+    # The thread has made the list, so every lane of every thread appends its
+    # own value: no store with one owning thread, which is what the generic check
+    # takes a call for. The value needs the same proof as for independent
+    # reductions. This keeps the conservative check for a rebind even though
+    # each dependent sum only sees the statements up to its own marker.
+    hand_backs = {
+        id(stmt)
+        for index, stmt in enumerate(body)
+        if _appends_to_own_list(stmt, scalar_defs_before.get(id(stmt), {}))
+        and _lane_carry_slice(body, index, markers, rename_groups) is not None
+    }
+    if hand_backs and _indexes_by_a_static_size():
+        # No thread owns these calls below then, and the config is refused.
+        hand_backs = set()
     varying_indices = {
-        idx for idx, stmt in enumerate(consume_candidates) if is_lane_varying(stmt)
+        idx
+        for idx, stmt in enumerate(consume_candidates)
+        if is_lane_varying(stmt) or id(stmt) in hand_backs
     }
     once_indices = {
         idx for idx, stmt in enumerate(consume_candidates) if id(stmt) in between
@@ -3543,12 +3661,16 @@ def _split_dependent_lane_reductions(
         lane_varying_stmt = idx in varying_indices
         if (lane_varying_stmt and idx not in keep_indices) or idx in once_indices:
             continue
-        owner_exprs = _lane_reduction_owner_exprs_for_statement(
-            stmt,
-            markers,
-            marker_dependencies,
-            thread_axes_before.get(id(stmt), thread_axis_names),
-            scalar_defs_before.get(id(stmt), {}),
+        owner_exprs = (
+            []
+            if id(stmt) in hand_backs
+            else _lane_reduction_owner_exprs_for_statement(
+                stmt,
+                markers,
+                marker_dependencies,
+                thread_axes_before.get(id(stmt), thread_axis_names),
+                scalar_defs_before.get(id(stmt), {}),
+            )
         )
         cloned = _guard_stmt_with_owner(stmt, owner_exprs)
         if lane_varying_stmt:
@@ -4538,7 +4660,9 @@ def _split_lane_loop_with_register_stash(
     """
     body: list[ast.AST] = list(loop.body)
     marker_indices = {i for i, _ in markers}
-    extent = _lane_loop_extent(loop)
+    extent = _literal_lane_loop_extent(loop)
+    if extent is None:
+        return None
 
     # Compute region: prefix of the body up to (and including) the last
     # unduplicatable statement, or an atomic behind it that a reduction reads.
@@ -5745,15 +5869,20 @@ def _reduces_a_stored_element(
 _MAX_FRONTIER_STASH_VALUES = 32
 
 
-def _reloads_in_registers() -> bool:
+def _reloads_in_registers(lane_var: str) -> bool:
     """Whether the config keeps a reduction's re-read values in registers
     (``cute_reduction_reloads`` "register" or "register_prefetch" for one of
-    its reductions)."""
+    its reductions).  Not those of a row that is scanned in several rounds
+    (``cute/packet_scans.py``): its lanes ``lane_var`` get a loop that is none at
+    trace time."""
     if not CompileEnvironment.has_current():
         return False
     try:
         fn = DeviceFunction.current()
     except NoCurrentFunction:
+        return False
+    scanned = fn.cute_state.lanes.packet_scan_rows.get(lane_var)
+    if scanned is not None and scanned.rounds > 1:
         return False
     return any(
         mode in ("register", "register_prefetch")
@@ -6116,12 +6245,11 @@ def interchange_lane_outside_serial_reductions(
     both nestings, so emit two specialized loop nests:
 
     * Nest B (grad_w): the original ``for LANE: ... for MB: ...`` loop. Remove
-      reduction-consuming stores and their dead producers when aliasing and
-      exact overwrite coverage are proven; otherwise retain the partial stores,
-      unless a load names the tensor one writes (an in-place update): such a
-      store goes once its overwrite is proven, and the nest is declined when
-      it cannot, or when a load of Nest B left behind would read what it
-      wrote (``drop_read_back_partial_stores``). A reduction-consuming atomic
+      reduction-consuming stores and their dead producers when exact overwrite
+      coverage is proven. The nest is declined when it is not
+      (``overwrites_later_first_pass_write``), or when a load of Nest B left
+      behind would read what such a store wrote (an in-place update,
+      ``drop_read_back_partial_stores``). A reduction-consuming atomic
       is always removed (Nest A applies the full reduction once; the lanes'
       partials must not be added on top), and the nest is declined when it
       cannot be, or when a load of Nest B after the lane prefix may read
@@ -6166,7 +6294,7 @@ def interchange_lane_outside_serial_reductions(
 
     new_body: list[ast.AST] = []
     int32_names = set(proven_int32_names)
-    for stmt in body:
+    for index, stmt in enumerate(body):
         replaced = _interchange_stmt(
             stmt,
             proven_disjoint_tensor_pairs or set(),
@@ -6178,6 +6306,8 @@ def interchange_lane_outside_serial_reductions(
             frozenset(int32_names),
         )
         new_body.extend(replaced)
+        if index + 1 == len(body):
+            break
         for out_stmt in replaced:
             update_proven_int32_names(out_stmt, int32_names)
     return new_body
@@ -6550,9 +6680,11 @@ def _lane_carry_nest(
     statements other than the carried values' initializers are rerun where a
     lane needs them (``_rerun_copy``), those reading no lane value once
     before the serial loop.  The hand-backs (``next.append``) are tagged
-    ``HELION_LANE_CARRY_ATTR``: the split runs hand-backs that read no lane
-    reduction, with the producers of their values, in its accumulate pass, and
-    keeps hand-backs that read a finalized lane reduction in its consume pass.
+    ``HELION_LANE_CARRY_ATTR``. For independent reductions the split runs
+    hand-backs that read no lane reduction, with the producers of their
+    values, in its accumulate pass, and keeps hand-backs that read a
+    finalized lane reduction in its consume pass. For dependent reductions
+    all proven hand-backs run in the final consume pass.
 
     Returns ``None`` for any other shape, and the reason when the nest has
     carried values but the single nest is not proven to compute what the
@@ -6576,9 +6708,7 @@ def _lane_carry_nest(
       suffix, may read first; names one pending rename merges,
       ``rename_groups``, are one value) that each have one initializer in
       the prefix, read by no other prefix statement, and only plain
-      top-level assignments in the serial body (carried values reading no
-      reduction run in the accumulate pass ahead of reduction finalization;
-      carried values reading a finalized reduction update in the consume pass);
+      top-level assignments in the serial body;
     * reductions whose input no statement behind them binds again (the
       accumulate pass reads it behind the carried values' producers);
     * memory accesses the new order leaves alone
@@ -7289,11 +7419,10 @@ def _interchange_one_lane_loop(
     # --- Nest B (grad_w): the original lane loop with markers reverted to their
     # raw per-lane inputs. Its per-feature accumulators (lane-outside-mb) are
     # already correct; its reduction-broadcast store writes a partial (per-lane)
-    # value that Nest A re-stores with the full reduction afterwards. Prune the
-    # first store only after proving it is unobservable and fully overwritten.
-    # When a load names its tensor (an in-place update) it is pruned once the
-    # overwrite is proven, and the nest is declined when it cannot be or when
-    # a load of Nest B still reads what it wrote.
+    # value that Nest A re-stores with the full reduction afterwards. That store
+    # goes once it is proven unobservable and fully overwritten, and the nest is
+    # declined when it cannot be proven, or when a load of Nest B still reads
+    # what the store wrote (an in-place update).
     # An atomic consumer has no such overwrite: Nest A applies the full
     # reduction once, so Nest B must not apply the lanes' partials at all.
     restored_mb_body = list(mb_loop.body)
@@ -7308,10 +7437,12 @@ def _interchange_one_lane_loop(
     from ..interchanged_store_dce import atomic_write_calls
     from ..interchanged_store_dce import carried_lane_updates
     from ..interchanged_store_dce import decline_stale_reads
+    from ..interchanged_store_dce import drop_overwritten_copies
     from ..interchanged_store_dce import drop_read_back_partial_stores
     from ..interchanged_store_dce import eliminate_interchanged_atomics
     from ..interchanged_store_dce import eliminate_interchanged_stores
     from ..interchanged_store_dce import overwrites_later_first_pass_write
+    from ..interchanged_store_dce import overwritten_copies
 
     # Nest A runs the serial loop outside the lane loop, so a value a lane
     # carries from one serial iteration to the next (``running = running +
@@ -7411,19 +7542,22 @@ def _interchange_one_lane_loop(
     # again over the same elements are meant to be overwritten, its atomics
     # after every load of Nest B, and it reruns the lane prefix it needs, its
     # lane-varying part in every ``mb`` iteration.
-    if overwrites_later_first_pass_write(
+    copies = overwritten_copies(
         nest_b,
         mb_loop,
         nest_a,
         [mb_body[index] for index in consumer_indices],
-        proven_disjoint_tensor_pairs,
         protected_names,
+    )
+    if overwrites_later_first_pass_write(
+        nest_b, nest_a, copies.values(), proven_disjoint_tensor_pairs, protected_names
     ):
         raise exc.BackendUnsupported(
             "cute",
             "a final-pass write of an interchanged lane reduction may overwrite "
             "a later first-pass write",
         )
+    drop_overwritten_copies(nest_b, mb_loop, nest_a, copies, protected_names)
     # Each statement of Nest A's serial loop head, with the lane-varying ones
     # it followed in the serial body: it now runs ahead of them in every
     # iteration.

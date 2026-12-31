@@ -3,8 +3,9 @@
 Address analysis happens after scalar code generation, where indirect index
 arithmetic and its definitions are visible together. A complete-fragment
 guard selects the vector path; partial tails retain the original scalar loop.
-Unknown effects, aliased stores, and non-unit lane mappings other than exact
-interleaved stride-2 load pairs are left intact.
+Unknown effects, aliased stores other than updates in place (``p[i] = p[i] -
+step``), and non-unit lane mappings other than exact interleaved stride-2 load
+pairs are left intact.
 
 Copied rows (``copied_rows``).  A full slice is walked in the chunks of a
 rolled loop (``reduction_vec_lane_1``) or by lanes that hold it whole
@@ -145,7 +146,7 @@ fused multiply-add) kept the loads and stores of a loop that reaches this
 pass at one element.  (Every lane loop reaches it that ``pure_lane_packets``
 does not take ahead of it.  That staging runs only in a kernel of pointwise
 facts and takes only a loop of 4, 8 or 16 lanes with ordinary loads, one
-store apart from them and no packed call; what it takes, it takes around
+store that no other lane loads and no packed call; what it takes, it takes around
 unpacked pure assembly with or without the knob.  Rows of a stack tensor,
 a packed call, two lanes, a kernel without pointwise facts: those loops,
 among the others it declines, come here.)  With the knob on, a
@@ -154,7 +155,11 @@ call whose assembly is proven scalar arithmetic
 instruction an arithmetic one on registers, with no memory operand, branch
 or special register) is one more pure operation on the lane's values, as a
 ``cute.math`` call is.  The call itself is unchanged and stays per lane.
-A loop with such a call keeps every mask as the run-time value it is: the
+The compiler's own rounded products are taken without the knob
+(``mul.rn.f32`` and its 16-bit forms, ``scalar_recipe.is_rounded_multiply``):
+``hl._mul_rn``, and a product that a cast rounds ahead of an add.  (Only in a kernel
+whose tensors every launch has as the trace has them, ``fixed_bases``.)
+A loop with either kind of call keeps every mask as the run-time value it is: the
 arm of complete fragments, which elsewhere folds the masks it has proven to
 Python constants, folds none there, and neither does the path of a fragment
 proven inactive.  Assembly asks each operand for its IR value, which a
@@ -193,6 +198,7 @@ from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .lane_invariant_division import LaunchExtents
 from .lane_invariant_division import uniform_load_predicates
 from .memory_ops import tensor_proven_base_alignment
+from .packet_access import PacketAccess
 from .packet_access import match_packet_access
 from .packet_access import render_masked_packet_load
 from .packet_access import render_packet_load
@@ -213,6 +219,7 @@ from .persistent_branch_vec import _tensor_stride_reference
 from .scalar_integer import _integer_expression
 from .scalar_policy_loads import _MaskedAddressFacts
 from .scalar_recipe import PURE_HELPERS
+from .scalar_recipe import is_rounded_multiply
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -537,10 +544,12 @@ def _register_tensor_accesses(
     )
 
 
-def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
+def _loaded_vectors(
+    body: list[ast.stmt], *, hinted: bool, predicated: AbstractSet[str] = frozenset()
+) -> set[str]:
     """The names of the immutable MLIR vectors that ``body`` loads, with those
     loaded under a cache hint or a predicate (zeros where it is false) if
-    ``hinted``."""
+    ``hinted``, and those loaded from the tensors ``predicated`` under a predicate."""
     tree = ast.Module(body=body, type_ignores=[])
     writes = Counter(
         node.id
@@ -555,6 +564,13 @@ def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
         for name in _binding_write_roots(node)
     }
     kinds = {"packet", "hinted_packet"} | ({"masked_packet"} if hinted else set())
+
+    def loads(access: PacketAccess) -> bool:
+        return access.kind in kinds or (
+            access.kind == "masked_packet"
+            and _single_tensor_iterator_root(access.pointer) in predicated
+        )
+
     return {
         node.targets[0].id
         for node in ast.walk(tree)
@@ -564,7 +580,7 @@ def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
         and writes[node.targets[0].id] == 1
         and node.targets[0].id not in mutations
         and (access := match_packet_access(node.value)) is not None
-        and access.kind in kinds
+        and loads(access)
         and access.width
         and (
             not access.keywords
@@ -575,14 +591,17 @@ def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
     }
 
 
-def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
-    """Recognize extracts from immutable, already loaded MLIR vectors.
+def _loaded_vector_register_reads(
+    body: list[ast.stmt], predicated: AbstractSet[str] = frozenset()
+) -> frozenset[str]:
+    """Recognize extracts from immutable, already loaded MLIR vectors
+    (``_loaded_vectors``).
 
     These reads retain their lane order. The vector's global load remains at
     its original location; only a later disjoint output store can be packed.
     A rebound or mutated binding cannot establish this register value.
     """
-    vectors = _loaded_vectors(body, hinted=False)
+    vectors = _loaded_vectors(body, hinted=False, predicated=predicated)
     return frozenset(
         ast.dump(node, include_attributes=False)
         for node in ast.walk(ast.Module(body=body, type_ignores=[]))
@@ -1378,8 +1397,8 @@ def _specialize_fragment_mask(
 
 
 def _calls_lane_assembly(loop: ast.For) -> bool:
-    """Whether ``loop`` calls inline assembly a lane loop may hold
-    (``cute_asm_packets``)."""
+    """Whether ``loop`` calls inline assembly that is scalar arithmetic: a rounded
+    product, or what ``cute_asm_packets`` admits."""
     # ``pure_lane_packets`` builds on this module.
     from .pure_lane_packets import is_pure_inline_asm_call
 
@@ -1572,11 +1591,14 @@ class _Vectorizer:
         copied_rows: frozenset[str] = frozenset(),
         whole_chunk_flags: AbstractSet[str] = frozenset(),
         moved: frozenset[str] = frozenset(),
+        fixed_bases: bool = False,
+        rounded_products: bool = False,
     ) -> None:
         self.store_tiers = store_tiers
         self.copied_rows = copied_rows
         self.whole_chunk_flags = whole_chunk_flags
         self.moved = moved
+        self.fixed_bases = fixed_bases
         self._allow_partial_loads = False
         # ``integer_element_load_names``: the variables that only ever hold
         # a loaded integer element, integers on evidence (``integer_valued``).
@@ -1601,6 +1623,8 @@ class _Vectorizer:
         # ``cute_asm_packets``: inline assembly proven to be scalar arithmetic
         # is a pure call of the lane loop (see the module docstring).
         self.inline_asm = inline_asm
+        # ``mul.rn``, as pure as the ``*`` that it replaces.
+        self.rounded_products = rounded_products
         # ``cute_pointer_packets``: packets through device pointers too, their
         # alignment and their distance from the other accesses checked at run
         # time (see the module docstring).
@@ -1815,6 +1839,7 @@ class _Vectorizer:
             or self.register_accesses
             or self.unshadowed_abs
             or self.inline_asm
+            or self.rounded_products
         ):
             return _accesses(body)
         # ``pure_lane_packets`` builds on this module.
@@ -1825,6 +1850,8 @@ class _Vectorizer:
             extra_pure_call=lambda call: (
                 self.inline_asm
                 and is_pure_inline_asm_call(call)
+                or self.rounded_products
+                and is_rounded_multiply(call)
                 or self.unshadowed_abs
                 and isinstance(call.func, ast.Name)
                 and call.func.id == "abs"
@@ -1853,11 +1880,34 @@ class _Vectorizer:
             ),
         )
 
-    def snapshots(self, body: list[ast.stmt]) -> list[dict[str, ast.expr]] | None:
+    def snapshots(
+        self, body: list[ast.stmt], outer: dict[str, ast.expr] | None = None
+    ) -> list[dict[str, ast.expr]] | None:
+        """The definitions ahead of each statement of ``body``, with those that
+        ``outer``, the enclosing scope, has for the names that ``body`` assigns.
+        Each root loop but the first updates the program id::
+
+            pid_shared = cutlass.Int32(cute.arch.block_idx()[0])
+            if pid_shared < 882:
+                ...
+            else:
+                pid_shared = pid_shared - cutlass.Int32(882)
+                tile_offset_1 = pid_shared * _BLOCK_SIZE_0
+
+        Its offsets are Int32 because the enclosing definition is.  Without that,
+        its loads and stores would stay single elements, as they do without
+        ``fixed_bases``.  The other names of ``outer`` stay names: written out, they
+        could make a definition too large to freeze."""
+        assigned = {
+            assignment[0]
+            for assignment in map(name_assignment, body)
+            if self.fixed_bases and assignment is not None
+        }
         return _memory_definition_snapshots(
             body,
             admit=lambda name, _value: name not in self.storage,
             written_aliases=self.aliases if self.proof_renames else None,
+            entry={k: v for k, v in (outer or {}).items() if k in assigned},
         )
 
     def memory_width(self, width: int, itemsize: int) -> int:
@@ -2105,6 +2155,9 @@ class _Vectorizer:
                 )
                 is not None
                 and form[0] == 1
+                # (12 lanes from a multiple of 12 on can lie on both sides of 2**31,
+                # where the index wraps)
+                and width & (width - 1) == 0
                 and _i32_offset(
                     _expand(term.left, outer, lane),
                     int32_names
@@ -2173,15 +2226,11 @@ class _Vectorizer:
         multiples: dict[str, int],
         int32_names: frozenset[str],
     ) -> list[ast.stmt] | None:
-        if (
-            self.inline_asm
-            and getattr(original, _PLAIN_STAGED, False)
-            and _calls_lane_assembly(original)
-        ):
-            # What the plain staging took is the staging's with or without
-            # ``cute_asm_packets``: without it the assembly declines this
-            # loop (the element loop the staging keeps for the fragments
-            # its guard turns away), and so it does here.
+        if getattr(original, _PLAIN_STAGED, False) and _calls_lane_assembly(original):
+            # What the plain staging took is the staging's.  This is the
+            # element loop that it keeps for the fragments its guard turns
+            # away: one with assembly stays as it is, with or without
+            # ``cute_asm_packets``.
             return None
         return self._emit(original, outer, multiples, int32_names, 0)
 
@@ -2304,7 +2353,9 @@ class _Vectorizer:
             # tensor, except another store into the same tensor whose
             # addresses provably never meet this one's for any pair of lanes
             # (``_disjoint_store_pair``: an interleaved operand written as
-            # rows ``2k`` and ``2k + 1`` from two sites).  Stores flush after
+            # rows ``2k`` and ``2k + 1`` from two sites), and except a load of
+            # the element that its own lane stores afterwards
+            # (``_updates_in_place``).  Stores flush after
             # the loop in site order, so two sites that never alias may
             # reorder freely.  A narrower store tier takes the distance as
             # the Int32 offsets see it.
@@ -2313,8 +2364,7 @@ class _Vectorizer:
             # (``overlaps``), which is what the lane order needs here: a
             # store's fragment that meets no other access's fragment writes
             # no byte another lane of this loop reads or writes.  Two
-            # accesses through one device pointer stay scalar, as two through
-            # one tensor do.
+            # accesses through one device pointer stay scalar.
             overlaps: list[tuple[int, int]] = []
             for left, site in enumerate(sites):
                 if not site.store:
@@ -2328,6 +2378,14 @@ class _Vectorizer:
                         and self._disjoint_store_pair(
                             site, other, snapshots, outer, lane, width, bool(tier)
                         )
+                    ):
+                        continue
+                    if (
+                        self.fixed_bases
+                        and root == roots[left]
+                        and left not in devices
+                        and not other.store
+                        and self._updates_in_place(other, site, snapshots, lane)
                     ):
                         continue
                     if root == roots[left] or (
@@ -3064,7 +3122,7 @@ class _Vectorizer:
             # constant Boolean is a Python ``bool``).  A loop with assembly
             # keeps every mask as the run-time value it is: no fold, in the
             # arm or in the inactive path.
-            fold_masks = not (self.inline_asm and _calls_lane_assembly(loop))
+            fold_masks = not _calls_lane_assembly(loop)
             # When every access has the same lane-uniform predicate, a false
             # guard means all lanes are inactive, not a partially active tail.
             # Fold that predicate in the inactive path, retaining every scalar
@@ -3580,6 +3638,25 @@ class _Vectorizer:
         store, load = (first, second) if first.store else (second, first)
         return load.statement <= store.statement
 
+    @staticmethod
+    def _updates_in_place(
+        load: _Access,
+        store: _Access,
+        snapshots: list[dict[str, ast.expr]],
+        lane: str,
+    ) -> bool:
+        """Whether ``store`` writes the element that ``load`` has read in the same
+        lane, as in ``p[i] = p[i] - step``: both have one pointer.  ``_emit`` takes
+        a pointer only if it moves on by an element a lane and reads nothing that
+        the loop writes, so no other lane touches that element.  One packet ahead of
+        the loop then loads what the lanes read, and one behind it stores what they
+        leave."""
+        first, second = (
+            ast.dump(_expand(site.pointer, snapshots[site.statement], lane))
+            for site in (load, store)
+        )
+        return load.statement <= store.statement and first == second
+
     def _disjoint_store_pair(
         self,
         first: _Access,
@@ -3674,7 +3751,7 @@ class _Vectorizer:
             return statements
         outer = dict(outer or {})
         multiples = dict(multiples or {})
-        snapshots = self.snapshots(statements)
+        snapshots = self.snapshots(statements, outer)
         if snapshots is None:
             return statements
         result = []
@@ -3973,6 +4050,10 @@ def vectorize_affine_tile_lanes(
     inline_asm: bool = False,
     masked_packets: bool = False,
     copied_rows: frozenset[str] = frozenset(),
+    predicated_tensors: AbstractSet[str] = frozenset(),
+    moved: frozenset[str] = frozenset(),
+    fixed_bases: bool = False,
+    rounded_products: bool = False,
 ) -> list[ast.stmt]:
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
     a store's alignment guard stores narrower packets instead of scalars
@@ -3984,7 +4065,12 @@ def vectorize_affine_tile_lanes(
     inline assembly proven to be scalar arithmetic does not keep a loop
     from its packets (see the module docstring).  ``copied_rows``: the lane
     variables of the full slices that only copies walk (see the module
-    docstring)."""
+    docstring).  ``predicated_tensors``: a loop that reads their packets with a
+    predicate packs its stores too (``_loaded_vectors``).  ``moved``: the tensors
+    that a launch may have at another residue than the trace.  ``fixed_bases``:
+    there are none, the code runs for inputs of these residues only, and every tensor
+    passes ``traced_tensor_test``.  ``rounded_products``: a loop with
+    ``mul.rn`` takes packets as one with ``*`` does."""
     from ..device_function import ConstExprArg
     from ..device_function import TensorArg
     from .scalar_integer import integer_address_parameter_kinds
@@ -4060,6 +4146,7 @@ def vectorize_affine_tile_lanes(
             tensor_ranks=tensor_ranks,
             packet_policies=packet_policies,
             renames=renames,
+            fixed_bases=fixed_bases,
         )
         unstaged = {
             id(node)
@@ -4068,14 +4155,13 @@ def vectorize_affine_tile_lanes(
             if isinstance(node, ast.If)
         }
         body = packetizer.body(body)
-        if inline_asm:
-            # The staging's guards are the branches it added.
-            for statement in body:
-                for guard in ast.walk(statement):
-                    if isinstance(guard, ast.If) and id(guard) not in unstaged:
-                        for node in ast.walk(guard):
-                            if isinstance(node, ast.For):
-                                setattr(node, _PLAIN_STAGED, True)
+        # The staging's guards are the branches it added.
+        for statement in body:
+            for guard in ast.walk(statement):
+                if isinstance(guard, ast.If) and id(guard) not in unstaged:
+                    for node in ast.walk(guard):
+                        if isinstance(node, ast.For):
+                            setattr(node, _PLAIN_STAGED, True)
     if not any(
         isinstance(stmt, ast.For)
         and (
@@ -4155,7 +4241,7 @@ def vectorize_affine_tile_lanes(
         private_accesses=private_accesses,
         storage=frozenset(caches),
         register_accesses=register_accesses
-        | _loaded_vector_register_reads(body)
+        | _loaded_vector_register_reads(body, predicated_tensors)
         | _copied_row_register_reads(body, copied_rows)
         | _register_tensor_accesses(
             body, (argument.name for argument in device_function.arguments)
@@ -4192,7 +4278,9 @@ def vectorize_affine_tile_lanes(
             if copied_rows
             else frozenset()
         ),
-        moved=_moved_tensors(env, device_function) if copied_rows else frozenset(),
+        moved=moved if copied_rows else frozenset(),
+        fixed_bases=fixed_bases,
+        rounded_products=rounded_products,
     )
     result = vectorizer.body(body)
     _unsplit_chunked_lanes(result, originals, copied_rows)

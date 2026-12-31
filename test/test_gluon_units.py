@@ -403,6 +403,27 @@ class TestDependencyFreeExport(TestCase):
 
 
 class TestAccumulatorRings(TestCase):
+    @skipIfRefEager("inspects generated code")
+    def test_ring_helper_does_not_replace_a_kernel_named_ring(self) -> None:
+        args = (
+            torch.empty(64, 1024, dtype=torch.bfloat16),
+            torch.empty(1024, 1024, dtype=torch.bfloat16),
+        )
+        with gluon_cpu_codegen():
+            bound = scale_then_wx._bind_isolated(args)
+            assert bound.host_function is not None
+            with (
+                patch.object(bound.host_function.definition, "name", "ring"),
+                patch.object(bound.kernel, "name", "ring"),
+            ):
+                code = bound.to_code(helion.Config(**gluon_tail_ring_config(bound)))
+        self.assertIn("def _helion_ring(", code)
+        self.assertIn("_launcher(_helion_ring,", code)
+        self.assertIn("gluon_ring as _helion_ring_helper", code)
+        self.assertIn("_helion_ring_helper.ring_descriptor(", code)
+        self.assertIn("_helion_ring_helper.ring_acquire(", code)
+        self.assertNotIn("_helion_ring.", code)
+
     @skipIfRefEager("inspects the ring producer's generated coordinates")
     def test_nested_k_tile_keeps_its_ring(self) -> None:
         x = torch.empty(64, 1024, dtype=torch.bfloat16)

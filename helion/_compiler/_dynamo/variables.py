@@ -1,20 +1,32 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import dis
 from functools import partial
+import importlib
+import logging
+import math
 import operator
+import threading
 import types
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import NamedTuple
 from typing import Sequence
 from typing import cast
+import weakref
 
 import sympy
 import torch
 from torch._dynamo import variables
+from torch._dynamo.exc import TorchDynamoException
 from torch._dynamo.guards import install_guard
+from torch._dynamo.source import AttrSource
+from torch._dynamo.source import DictGetItemSource
+from torch._dynamo.source import GetItemSource
 from torch._dynamo.variables import ListVariable
+from torch._dynamo.variables import NamedTupleVariable
 from torch._dynamo.variables import TupleVariable
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.builder import GuardBuilder
@@ -22,24 +34,49 @@ from torch._dynamo.variables.builder import VariableBuilder
 from torch._dynamo.variables.dicts import ConstDictVariable
 from torch._dynamo.variables.higher_order_ops import OutputSpec as _HopOutputSpec
 from torch._dynamo.variables.higher_order_ops import _call_function_and_unflatten_output
+from torch._inductor.utils import GPU_ALIGN_BYTES
+from torch._inductor.utils import is_gpu
 from torch._prims_common import make_contiguous_strides_for
+from torch._subclasses.fake_tensor import is_fake
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import guard_bool
 from torch.fx.experimental.symbolic_shapes import guard_int
 from torch.fx.experimental.symbolic_shapes import guard_scalar
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 import torch.utils._pytree as pytree
+from torch.utils._sympy.functions import CeilToInt
+from torch.utils._sympy.functions import FloorToInt
+from torch.utils._sympy.functions import Max
+from torch.utils._sympy.functions import Mod
+from torch.utils._sympy.functions import PythonMod
+from torch.utils._sympy.functions import RoundDecimal
+from torch.utils._sympy.functions import RoundToInt
+from torch.utils._sympy.functions import ToFloat
+from torch.utils._sympy.functions import TruncToInt
+from torch.utils._sympy.functions import safe_pow
+from torch.utils._sympy.interp import handlers as sympy_handlers
+from torch.utils._sympy.interp import sympy_interp
 
 import helion
+from helion._compat import requires_torch_version
 from helion._compat import shape_env_size_hint
 from helion._compat import supports_torch_compile_fusion
 from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler._dynamo.config_digest import CONFIGS_AND_SETTINGS
+from helion._compiler._dynamo.config_digest import configs_and_settings
+from helion._compiler._dynamo.storage_guards import TensorSource
 from helion._compiler._dynamo.storage_guards import guard_other_frame_inputs
 from helion._compiler._dynamo.storage_guards import guarded_spans_separate
+from helion._compiler._dynamo.storage_guards import spans_separate
 from helion._compiler._dynamo.storage_guards import tensor_argument_source
 from helion._compiler.ast_extension import ExtendedAST
 from helion._compiler.ast_read_writes import _TENSOR_METADATA_ATTRIBUTES
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.backend_registry import get_backend
+from helion._compiler.compile_environment import _recorded_by_compiler
+from helion._compiler.compile_environment import foreign_literal
+from helion._compiler.compile_environment import pin_foreign_size
+from helion._compiler.host_function import _ScalarReferenceAnalysis
 from helion._compiler.source_location import SourceLocation
 from helion._compiler.type_info import CallableType
 from helion._compiler.type_info import DictType
@@ -62,18 +99,50 @@ from helion.runtime.kernel import Kernel
 from helion.runtime.kernel import _byte_layout
 from helion.runtime.kernel import _bytes_meet
 
+log = logging.getLogger(__name__)
 _SYM_SCALAR_TYPES = (torch.SymInt, torch.SymFloat)
+# The sizes and the strides that a bind gave an input tensor: a literal, or
+# None for a symbol.
+_BoundLayout = tuple[tuple["int | None", ...], tuple["int | None", ...]]
+# What sympy_interp converts through handlers of its own (trunc_to_int,
+# to_dtype), which every PythonReferenceAnalysis has.
+_CONVERSIONS = (
+    CeilToInt,
+    FloorToInt,
+    RoundToInt,
+    ToFloat,
+    TruncToInt,
+    sympy.ceiling,
+    sympy.floor,
+)
 _KEYWORD_WRITES = "_direct_keyword_writes"
 _CONTAINER_WRITES = "_container_writes"
-_UNRECORDED_CONTAINER_WRITE = "_unrecorded_container_write"
+_PRESERVE_VIEW_LAYOUT = "_preserve_view_layout"
+# Leaf index -> (input name, storage offset is zero). Only needed when
+# the host chooses between an alias and a result with different strides.
+_RESULT_OFFSET_GUARDS = "_result_offset_guards"
+_RESULT_OFFSET_HELPERS = "_result_offset_helpers"
+_UNMODELED_RESULT_STRIDE = "Cannot capture nonstandard strides of a host result selected by storage offset or other unmodeled tensor metadata."
+_EFFECTFUL = "_effectful"
+_GUARD_ALIGNMENT = "_guard_alignment"
+_MUTATION_PEER = ".mutation_peer."
+_SHARED_STORAGE = "_shared_storage"
 _KEYWORD_WRITE_ERROR = "_direct_keyword_write_error"
 _KEYWORD_SAME_INPUTS = "_keyword_same_inputs"
 _HOST_SEMANTIC_FINGERPRINT = "_host_semantic_fingerprint"
 _HOST_SEMANTIC_INPUT_NORMALIZATION = "_host_semantic_input_normalization"
 _REQUIRES_ISOLATED_LOWERING = "_requires_isolated_lowering"
+# Per tensor argument, what this capture bound: for each dimension its literal
+# size and its literal stride, or None for a symbol. The lowering binds the
+# same, whatever the graph's sizes say by then. It holds no size of the
+# captured call where the bind traced a symbol: the spec is part of the keys
+# of Inductor's caches.
+_CAPTURED_INPUT_LAYOUT = "_captured_input_layout"
 # In the spec of a kernel that stores through a stack tensor and of which the
 # capture declares no effect, and in no other kernel's spec.
 _STACK_TENSOR_STORES_ALONE = "_stack_tensor_stores_alone"
+# In the spec of a kernel whose device code checks a value (``torch._assert_async``).
+CHECKS_ON_THE_DEVICE = "_checks_on_the_device"
 _DEVICE_HOST_ALIAS_MUTATION = "_device_host_alias_mutation"
 _DEVICE_HOST_ALIAS_FULL_STORAGE = "_device_host_alias_full_storage"
 
@@ -82,10 +151,12 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Set as AbstractSet
 
+    from torch._dynamo.output_graph import SubgraphTracer
     from torch._dynamo.symbolic_convert import InstructionTranslator
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._guards import Guard
     from torch._guards import Source
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
     from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.host_function import HostFunction
@@ -186,13 +257,8 @@ def _stored_tensor_type(node: ast.Call) -> object:
 
 
 def _refuse_store_calls_on_stack_tensors(body: list[ast.stmt]) -> None:
-    """Refuse ``hl.store`` on a stack tensor.  The store goes through device
-    addresses, and the captured call declares the values the kernel returns
-    and the params it writes in place alone: a backend that removes calls
-    without a declared effect (aot_eager, Inductor) removes a kernel whose
-    only effects go through a stack tensor.  No capture held the call before
-    a backend took it (``Backend.takes_stack_tensor_store_calls``): there it
-    ended in ``NotInsideKernel`` where the kernel is bound."""
+    """Keep the existing capture boundary for the explicit call form,
+    including masked stores. Only the subscript form is captured."""
     for stmt in body:
         for node in ast.walk(stmt):
             if (
@@ -204,30 +270,8 @@ def _refuse_store_calls_on_stack_tensors(body: list[ast.stmt]) -> None:
             ):
                 raise RuntimeError(
                     "hl.store on a stack tensor is not supported with "
-                    "torch.compile: the store goes through device addresses, "
-                    "which the captured call does not hold as an effect of "
-                    "the kernel. Call the kernel outside the compiled function."
+                    "torch.compile. Call the kernel outside the compiled function."
                 )
-
-
-def _stores_through_a_stack_tensor(body: list[ast.stmt]) -> bool:
-    """Whether the kernel of ``body`` stores through a stack tensor by the
-    subscript (``tensors[index] = value``).  Where such a kernel returns no
-    tensor and the capture has recorded no param of it as written in place,
-    the captured call declares no effect (a number that it returns is a
-    constant of the capture).  The captured graph runs the kernel as long as
-    it holds the call.  The step that makes the graph functional replaces it
-    by a call that declares no effect, which aot_eager and Inductor then
-    remove, and refuses the kernel there by ``_STACK_TENSOR_STORES_ALONE``
-    in its spec (``helion_kernel_wrapper_mutation_functionalize``)."""
-    return any(
-        isinstance(node, ast.Subscript)
-        and isinstance(node.ctx, ast.Store)
-        and isinstance(node.value, ExtendedAST)
-        and isinstance(node.value._type_info, StackTensorType)
-        for stmt in body
-        for node in ast.walk(stmt)
-    )
 
 
 def _validate_return(
@@ -260,15 +304,18 @@ def _validate_return(
         seen_storages.add(sid)
 
 
+def _has_default_strides(t: torch.Tensor) -> bool:
+    # is_contiguous() ignores singleton axes, but Dynamo observes their strides.
+    return all(
+        statically_known_true(a == b)
+        for a, b in zip(t.stride(), make_contiguous_strides_for(t.shape), strict=True)
+    )
+
+
 def _complete_host_alias_input(t: torch.Tensor) -> bool:
     return (
         statically_known_true(t.storage_offset() == 0)
-        and all(
-            statically_known_true(a == b)
-            for a, b in zip(
-                t.stride(), make_contiguous_strides_for(t.shape), strict=True
-            )
-        )
+        and _has_default_strides(t)
         and statically_known_true(
             t.numel() * t.element_size() == t.untyped_storage().nbytes()
         )
@@ -343,7 +390,9 @@ class _BoundMemoryWrites(NamedTuple):
     opaque: bool
     unknown_write: bool
     views: set[str]
+    computed_view_write: bool
     keyword: set[str]
+    stack_store: bool
 
 
 def _bound_memory_destinations(
@@ -363,11 +412,47 @@ def _bound_memory_destinations(
     host = bound.host_function
     assert host is not None
     arguments = _tensor_inputs(dict(host.params.arguments))
+    storage_to_names: dict[torch.UntypedStorage, set[str]] = {}
+    for name, tensor in arguments.items():
+        storage_to_names.setdefault(tensor.untyped_storage(), set()).add(name)
     actual = set()
     keyword: set[str] = set()
     unsafe = False
     unknown_write = False
     view_writes = set()
+    computed_view_write = False
+    stack_store = False
+
+    def record_view_write(value: torch.Tensor) -> None:
+        nonlocal computed_view_write, unsafe, unknown_write
+        origins = bound.env.tensor_storage_provenance(value)
+        if origins is None or any(
+            not fresh and storage not in storage_to_names for storage, fresh in origins
+        ):
+            unsafe = True
+            unknown_write = True
+            # An opaque call can invalidate provenance. A computed
+            # subscript gets synthetic storage, and a subsequent reshape
+            # may copy only in the trace. Keep all possible input owners.
+            storages = bound.env.tensor_storage_alternatives(value)
+            computed = not bound.env.host_subscript_bases.keys().isdisjoint(storages)
+        else:
+            storages = tuple(storage for storage, _ in origins)
+            computed = False
+        for storage in storages:
+            if matching := storage_to_names.get(storage):
+                actual.update(matching)
+                view_writes.update(matching)
+                computed_view_write |= computed
+
+    # A host assignment or method can write through the same computed
+    # views as an inlined device store, without leaving any FX node.
+    for receiver in bound.env.host_written_tensors:
+        owners = {name for name, tensor in arguments.items() if tensor is receiver}
+        if owners:
+            actual.update(owners)
+        else:
+            record_view_write(receiver)
     with bound.env, host:
         for _, node in codegen_node_order(
             host.device_ir.graphs,
@@ -392,11 +477,10 @@ def _bound_memory_destinations(
                 ):
                     unsafe = True
                 continue
-            if (
-                not isinstance(target, torch.fx.Node)
-                or reaches_through_pointers(target)
-                or not isinstance(value := target.meta.get("val"), torch.Tensor)
+            if not isinstance(target, torch.fx.Node) or not isinstance(
+                value := target.meta.get("val"), torch.Tensor
             ):
+                stack_store |= reaches_through_pointers(target)
                 unsafe = True
                 unknown_write = True
                 continue
@@ -410,23 +494,16 @@ def _bound_memory_destinations(
                     if name is not None and name in direct:
                         keyword.add(name)
                 continue
-            origins = bound.env.tensor_storage_provenance(value)
-            if origins is None:
-                unsafe = True
-                unknown_write = True
-                continue
-            for storage, fresh in origins:
-                matching = [
-                    n for n, v in arguments.items() if v.untyped_storage() == storage
-                ]
-                if matching:
-                    actual.update(matching)
-                    view_writes.update(matching)
-                elif not fresh:
-                    unsafe = True
-                    unknown_write = True
+            record_view_write(value)
     return _BoundMemoryWrites(
-        arguments, actual, unsafe, unknown_write, view_writes, keyword
+        arguments=arguments,
+        actual=actual,
+        opaque=unsafe,
+        unknown_write=unknown_write,
+        views=view_writes,
+        computed_view_write=computed_view_write,
+        keyword=keyword,
+        stack_store=stack_store,
     )
 
 
@@ -489,7 +566,7 @@ def _host_mutates_caller(
     )
     # Type propagation sees the actual receiver selected by host loops,
     # unpacking and branches. Untaken constexpr statements produce no effect.
-    for receiver in bound.env.host_augmented_tensors | stores:
+    for receiver in bound.env.host_written_tensors | stores:
         origins = bound.env.tensor_storage_provenance(receiver)
         if origins is None or any(
             storage in caller_storages or not fresh for storage, fresh in origins
@@ -609,6 +686,7 @@ def _host_mutates_caller(
 
 def _capture_device_host_alias_writes(
     bound: BoundKernel,
+    effects: _BoundMemoryWrites,
     args: tuple[Any, ...],
     declared: list[str],
     *,
@@ -623,7 +701,6 @@ def _capture_device_host_alias_writes(
         return True
     if not host.stable_alias_sources:
         return False
-    effects = _bound_memory_destinations(bound)
     params, actual, unknown = effects.arguments, effects.actual, effects.opaque
     declared.extend(name for name in params if name in actual and name not in declared)
     if _host_mutates_caller(bound, params):
@@ -1112,21 +1189,14 @@ def _record_container_writes(
 
 
 def _record_direct_keyword_writes(
-    bound: BoundKernel,
+    host: HostFunction,
+    writes: _BoundMemoryWrites,
     declared: list[str],
     spec: dict[str, Any],
     supplied: set[str] | None,
 ) -> None:
-    host = bound.host_function
-    assert host is not None
-    if supplied is not None and any(
-        name not in supplied for name in _bind_param_tensors(host)
-    ):
+    if supplied is not None and not writes.arguments.keys() <= supplied:
         return
-    sites = _direct_keyword_sites(bound)
-    if not sites:
-        return
-    writes = _bound_memory_destinations(bound, sites)
     params = writes.arguments
     # A positional store and an inactive keyword store can name the same
     # tensor. Only the exact keyword call emitted by the graph is newly handled.
@@ -1153,6 +1223,295 @@ def _record_direct_keyword_writes(
         spec[_KEYWORD_WRITE_ERROR] = (
             "the kernel also uses an opaque or unproven storage operand"
         )
+
+
+def _input_alignment(tensor: torch.Tensor) -> tuple[bool, bool]:
+    """Capture offset and address alignment independently. Per-compile
+    options can override Inductor's offset test after Dynamo capture."""
+    return (
+        statically_known_true(
+            tensor.storage_offset() * tensor.element_size() % GPU_ALIGN_BYTES == 0
+        ),
+        is_fake(tensor) or tensor.data_ptr() % GPU_ALIGN_BYTES == 0,
+    )
+
+
+def _install_alignment_guard(
+    builder: GuardBuilder, guard: Guard, *, expected: tuple[bool, bool]
+) -> None:
+    builder.get_guard_manager(guard).add_lambda_guard(
+        lambda value: _input_alignment(value) == expected,
+        ["Helion host observes storage before Inductor alignment copies"],
+        guard.user_stack,
+    )
+
+
+def _guard_alignment(
+    root: TensorSource, name: str, alignments: dict[str, tuple[bool, bool]]
+) -> None:
+    if root.source is not None and is_gpu(root.example.device.type):
+        aligned = _input_alignment(root.example)
+        install_guard(
+            root.source.make_guard(partial(_install_alignment_guard, expected=aligned))
+        )
+        alignments[name] = aligned
+
+
+def _storage_inputs(
+    tx: InstructionTranslatorBase, storages: AbstractSet[torch.UntypedStorage]
+) -> Iterator[TensorSource]:
+    """Outer inputs backing a graph value, including lifted nested inputs."""
+    for node in tx.output.root_tracer.graph.find_nodes(op="placeholder"):
+        arg = node.meta.get("grapharg")
+        if (
+            arg is not None
+            and arg.source is not None
+            and isinstance(arg.fake_tensor, torch.Tensor)
+            and arg.fake_tensor.untyped_storage() in storages
+            and isinstance(arg.example, torch.Tensor)
+        ):
+            yield TensorSource(arg.source, arg.example, arg.fake_tensor)
+
+
+class _ReturnedStorages:
+    """Storage choices of earlier effectful HOPs in one Dynamo trace.
+
+    Their fake returns are independent allocations even when the host will
+    return an operand. Key by fake storage so a view of a return retains
+    its choices, including across lifted placeholders in a nested graph.
+    """
+
+    def __init__(self) -> None:
+        self.sources: dict[torch.UntypedStorage, set[torch.UntypedStorage]] = {}
+        self.exposed: set[torch.UntypedStorage] = set()
+
+    def record(self, hop: torch.fx.Node, spec: dict[str, Any]) -> None:
+        # HOP outputs omit scalars. Direct aliases are replaced by the
+        # original Dynamo variables, so only track the remaining tensors.
+        tensor_indices = (
+            i for i, leaf in enumerate(spec["leaf_specs"]) if leaf["type"] == "tensor"
+        )
+        results = {
+            value.untyped_storage()
+            for i, value in zip(tensor_indices, hop.meta["example_value"], strict=True)
+            if i not in spec["direct_aliases"]
+        }
+        if not results:
+            return
+        # As in _KernelEffect.mutation_targets, a non-direct return can
+        # select any operand, including an earlier such return.
+        sources: set[torch.UntypedStorage] = set()
+        for node in cast("dict[str, object]", hop.kwargs["tensor_args"]).values():
+            if isinstance(node, torch.fx.Node) and isinstance(
+                value := node.meta.get("example_value"), torch.Tensor
+            ):
+                storage = value.untyped_storage()
+                sources.add(storage)
+                sources.update(self.sources.get(storage, ()))
+        for storage in results:
+            self.sources[storage] = sources
+        self.exposed.update(results)
+        self.exposed.update(sources)
+
+    def needs_original_inputs(
+        self,
+        spec: dict[str, Any],
+        args: dict[VariableTracker, VariableTracker],
+        tx: InstructionTranslatorBase,
+    ) -> bool:
+        # A private copy can separate a selected reader from a writer, or
+        # hide a write through the selected tensor from its original owner.
+        writes = spec["mutated_inputs"]
+        if not self.sources or not writes:
+            return False
+        destinations = {
+            value.untyped_storage()
+            for key, arg in args.items()
+            if key.as_python_constant() in writes
+            and isinstance(value := _unwrap_arg(arg), torch.Tensor)
+        }
+        if not destinations.isdisjoint(self.exposed):
+            return True
+        # Even separate storage objects can wrap the same memory. Guard a
+        # decision to keep cloning against these inputs overlapping on reuse.
+        peers = list(_storage_inputs(tx, self.exposed))
+        return any(
+            not guarded_spans_separate(dest, peer, False, False)
+            for dest in _storage_inputs(tx, destinations)
+            for peer in peers
+            if dest.example.device == peer.example.device
+        )
+
+
+def _guard_effectful_inputs(
+    spec: dict[str, Any],
+    args: dict[VariableTracker, VariableTracker],
+    tx: InstructionTranslatorBase,
+    returned: _ReturnedStorages,
+) -> list[TensorSource]:
+    """Preserve repeated operands when binding for cross-lane barriers, and
+    guard against Inductor silently aligning inputs by copying them."""
+    owners: dict[torch.fx.Node, str] = {}
+    storages: dict[str, torch.UntypedStorage] = {}
+    roots: dict[str, list[TensorSource]] = {}
+    same = {}
+    alignments: dict[str, tuple[bool, bool]] = {}
+    written = {}
+    for key, arg in args.items():
+        proxy = arg.as_proxy()
+        value = _unwrap_arg(arg)
+        if not isinstance(proxy, torch.fx.Proxy) or not isinstance(value, torch.Tensor):
+            continue
+        name = key.as_python_constant()
+        owner = owners.setdefault(proxy.node, name)
+        storage = value.untyped_storage()
+        if name != owner:
+            same[name] = owner
+            continue
+        storages[name] = storage
+        if choices := returned.sources.get(storage):
+            # A write through the result can also reach the peers of an
+            # operand the earlier kernel only read. The producer already
+            # guarded the alignment of each such operand.
+            roots[name] = list(_storage_inputs(tx, choices))
+            continue
+        root, _, _ = tensor_argument_source(tx, proxy.node, value, arg.source)
+        if root is None and not tx.output.is_root_tracer():
+            root = next(_storage_inputs(tx, {storage}), None)
+        if root is not None and root.source is not None:
+            roots[name] = [root]
+            _guard_alignment(root, name, alignments)
+    if same:
+        spec[_KEYWORD_SAME_INPUTS] = same
+    # Distinct views stay distinct objects. The backend must still see a
+    # possible overlap when planning cross-lane memory dependencies.
+    destinations = {same.get(n, n) for n in spec["mutated_inputs"]}
+    shared = []
+    # Independently wrapped inputs can overlap despite separate PyTorch
+    # storages. The graph finalizer guards these relationships for reuse.
+    for name, storage in storages.items():
+        if name not in destinations:
+            continue
+        candidates = roots.get(name, [])
+        for root in candidates:
+            if root.source is not None:
+                written[root.source] = root
+        aliases = [
+            other
+            for other, peer_storage in storages.items()
+            if name != other
+            and (
+                storage == peer_storage
+                or any(
+                    not spans_separate(root.example, peer.example, False, False)
+                    for root in candidates
+                    for peer in roots.get(other, [])
+                )
+            )
+        ]
+        if aliases:
+            shared.append((name, *aliases))
+    if shared:
+        spec[_SHARED_STORAGE] = shared
+    # The guard selects the Dynamo graph. Keep the choice in Inductor's
+    # graph cache key as well.
+    if alignments:
+        spec[_GUARD_ALIGNMENT] = alignments
+    return list(written.values())
+
+
+def _frame_aliases(
+    graph: torch.fx.Graph,
+    written: list[TensorSource],
+    known: frozenset[torch.fx.Node] = frozenset(),
+) -> dict[torch.fx.Node, TensorSource]:
+    peers = {}
+    for node in graph.nodes:
+        if node in known:
+            continue
+        arg = node.meta.get("grapharg")
+        if (
+            node.op != "placeholder"
+            or arg is None
+            or arg.source is None
+            or not isinstance(arg.example, torch.Tensor)
+        ):
+            continue
+        peer = TensorSource(arg.source, arg.example, arg.fake_tensor)
+        overlaps = False
+        for root in written:
+            if (
+                root.source != peer.source
+                and root.example.device == peer.example.device
+            ):
+                overlaps |= not guarded_spans_separate(root, peer, False, False)
+        if overlaps:
+            peers[node] = peer
+    return peers
+
+
+def _check_late_aliases(
+    graph: torch.fx.GraphModule,
+    *,
+    written: list[TensorSource],
+    known: frozenset[torch.fx.Node],
+) -> None:
+    # A closed nested graph cannot lift another operand. Check inputs
+    # first mentioned after the nested call and guard their storage too.
+    if _frame_aliases(graph.graph, written, known):
+        raise RuntimeError(
+            "A nested Helion write overlaps an input first used after the call"
+        )
+
+
+def _nested_mutation_peers(
+    tx: InstructionTranslatorBase,
+    written: list[TensorSource],
+    spec: dict[str, Any],
+) -> dict[str, torch.fx.Proxy]:
+    root = tx.output.root_tracer
+    known = frozenset(root.graph.nodes)
+    peers = {}
+    alignments = dict(spec.get(_GUARD_ALIGNMENT, {}))
+    for node, peer in _frame_aliases(root.graph, written).items():
+        name = f"{_MUTATION_PEER}{len(peers)}"
+        # Dynamo lifts this free variable with the other operands.
+        peers[name] = torch.fx.Proxy(node, root)
+        _guard_alignment(peer, name, alignments)
+    if alignments:
+        spec[_GUARD_ALIGNMENT] = alignments
+    tx.output.add_graph_finalizer(
+        partial(_check_late_aliases, written=written, known=known)
+    )
+    return peers
+
+
+def _order_frame_aliases(
+    graph: torch.fx.GraphModule, *, hop: torch.fx.Node, written: list[TensorSource]
+) -> None:
+    """A caller can supply another view of the destination, even after
+    the kernel call. Order accesses to that input too. Passing it as an
+    extra dependency keeps it in the graph key without changing the kernel
+    arguments or asking AOT to replace views by newly constructed ones."""
+    if hop.graph is not graph.graph or hop not in graph.graph.nodes:
+        return
+    peers: dict[str, torch.fx.Node] = {}
+    spec = dict(cast("dict[str, Any]", hop.kwargs["output_spec"]))
+    alignments = dict(spec.get(_GUARD_ALIGNMENT, {}))
+    for node, peer in _frame_aliases(graph.graph, written).items():
+        name = f"{_MUTATION_PEER}{len(peers)}"
+        peers[name] = node
+        _guard_alignment(peer, name, alignments)
+    if peers:
+        if alignments:
+            spec[_GUARD_ALIGNMENT] = alignments
+        operands = cast("dict[str, torch.fx.node.Argument]", hop.kwargs["tensor_args"])
+        hop.kwargs = {
+            **hop.kwargs,
+            "tensor_args": {**operands, **peers},
+            "output_spec": spec,
+        }
+        graph.recompile()
 
 
 def _install_host_alias_guard(
@@ -1280,9 +1639,9 @@ def _guard_accepted_host_alias(
     writes = logical_writes if logical else spec.get(_DEVICE_HOST_ALIAS_FULL_STORAGE)
     if not writes:
         return None
-    if logical and not tx.output.is_root_tracer():
-        # A nested tracer's placeholders do not carry the outer graphargs.
-        # It cannot guard other physical wrappers for a mutation there.
+    if logical and not tx.output.is_root_tracer() and not spec.get(_EFFECTFUL):
+        # A nested tracer's placeholders lack the outer graphargs. Only
+        # ordered calls lift and guard peers with _nested_mutation_peers.
         spec[_KEYWORD_WRITE_ERROR] = (
             "the enclosing graph cannot guard the storage of a nested Helion write"
         )
@@ -1397,10 +1756,17 @@ def _writes_through_a_view(
     bind_param_tensors = _bind_param_tensors(host_function)
     call_args = dict(zip(kernel.signature.parameters, args, strict=False))
     writes = set(_detect_mutated_inputs(host_function.body, set(bind_param_tensors)))
-    if supplied is None or bind_param_tensors.keys() <= supplied:
-        sites = _direct_keyword_sites(bound)
-        if sites:
-            writes.update(_bound_memory_destinations(bound, sites).keyword)
+    sites = (
+        _direct_keyword_sites(bound)
+        if supplied is None or bind_param_tensors.keys() <= supplied
+        else None
+    )
+    if sites or bound.env.host_subscript_bases:
+        effects = _bound_memory_destinations(bound, sites)
+        # Synthetic storage can hide a view from the AST's identity check.
+        if effects.computed_view_write and not effects.stack_store:
+            return True
+        writes.update(effects.keyword)
     return any(
         isinstance(arg := call_args.get(name), torch.Tensor) and arg._is_view()
         for name in writes
@@ -1460,7 +1826,11 @@ def _get_flat_output(
     return [], None, None
 
 
-def _host_result_metadata_is_unmodeled(host: HostFunction) -> bool:
+def _host_result_metadata_is_unmodeled(
+    host: HostFunction,
+    *,
+    result: ast.expr | None = None,
+) -> bool:
     """An isolated input preserves shape/type, but may lose view identity and offset."""
     device_nodes = {n for root in host.device_ir.root_nodes for n in ast.walk(root)}
     host_nodes = [
@@ -1585,7 +1955,38 @@ def _host_result_metadata_is_unmodeled(host: HostFunction) -> bool:
             "element_size",
         }
 
-    return any(may_read_offset(n) for n in host_nodes)
+    if result is None:
+        return any(may_read_offset(n) for n in host_nodes)
+
+    # Follow the result's host dependencies. An assertion or an unrelated
+    # scalar read cannot select its layout. An opaque helper can make the
+    # choice internally without a visible storage_offset call.
+    writes: dict[str, list[ast.AST]] = {}
+    for node in host_nodes:
+        if isinstance(node, ast.FunctionDef):
+            writes.setdefault(node.name, []).append(node)
+        if isinstance(
+            node,
+            (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.If, ast.For, ast.NamedExpr),
+        ):
+            for part in ast.walk(node):
+                if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
+                    writes.setdefault(part.id, []).append(node)
+    pending: list[ast.AST] = [result]
+    seen: set[ast.AST] = set()
+    while pending:
+        current = pending.pop()
+        if current in seen or current in device_nodes:
+            continue
+        seen.add(current)
+        if may_read_offset(current):
+            return True
+        if isinstance(current, ast.Name) and isinstance(current.ctx, ast.Load):
+            pending.extend(writes.get(current.id, ()))
+        if isinstance(current, ExtendedAST) and current._observes_host_tensors:
+            return True
+        pending.extend(ast.iter_child_nodes(current))
+    return False
 
 
 def _final_tensor_aliases(host: HostFunction) -> dict[str, str | int]:
@@ -1649,8 +2050,33 @@ def _final_tensor_aliases(host: HostFunction) -> dict[str, str | int]:
     return aliases
 
 
-def _returned_tensor_names(node: ast.expr | None, result: object) -> list[str | None]:
-    """Names whose equality in the actual return implies object identity."""
+def _result_exprs(
+    node: ast.expr | None, result: object, host: HostFunction | None = None
+) -> list[ast.expr | None]:
+    """An enclosing expression per result leaf, as precise as the syntax allows."""
+    if (
+        host is not None
+        and isinstance(node, ast.Name)
+        and isinstance(result, (list, tuple, dict))
+    ):
+        stores = [
+            n
+            for stmt in host.body
+            for n in ast.walk(stmt)
+            if isinstance(n, ast.Name)
+            and n.id == node.id
+            and isinstance(n.ctx, ast.Store)
+        ]
+        if len(stores) == 1 and node.id not in host.params.arguments:
+            for stmt in host.body:
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and stmt.targets[0] is stores[0]
+                    and isinstance(stmt.value, (ast.Tuple, ast.List, ast.Dict))
+                ):
+                    node = stmt.value
+                    break
     if (
         isinstance(result, (list, tuple))
         and isinstance(node, (ast.List, ast.Tuple))
@@ -1659,7 +2085,7 @@ def _returned_tensor_names(node: ast.expr | None, result: object) -> list[str | 
         return [
             n
             for expr, part in zip(node.elts, result, strict=True)
-            for n in _returned_tensor_names(expr, part)
+            for n in _result_exprs(expr, part, host)
         ]
     if (
         isinstance(result, dict)
@@ -1674,17 +2100,227 @@ def _returned_tensor_names(node: ast.expr | None, result: object) -> list[str | 
         return [
             n
             for key, part in result.items()
-            for n in _returned_tensor_names(values.get(key), part)
+            for n in _result_exprs(values.get(key), part, host)
         ]
+    return [node for _ in pytree.tree_leaves(result)]
+
+
+def _returned_tensor_names(node: ast.expr | None, result: object) -> list[str | None]:
+    """Names whose equality in the actual return implies object identity."""
+    return [
+        expr.id
+        if (
+            isinstance(leaf, torch.Tensor)
+            and isinstance(expr, ast.Name)
+            and isinstance(expr, ExtendedAST)
+            and isinstance(expr._type_info, TensorType)
+            and not expr._type_info.origin.is_global()
+        )
+        else None
+        for expr, leaf in zip(
+            _result_exprs(node, result), pytree.tree_leaves(result), strict=True
+        )
+    ]
+
+
+def _install_zero_offset_guard(
+    builder: GuardBuilder, guard: Guard, *, zero: bool
+) -> None:
+    builder.get_guard_manager(guard).add_lambda_guard(
+        lambda value: (value.storage_offset() == 0) == zero,
+        ["Helion return layout depends on whether the storage offset is zero"],
+        guard.user_stack,
+    )
+
+
+class _ConditionalAlias(NamedTuple):
+    name: str
+    body: torch.Tensor
+    orelse: torch.Tensor
+    test: ast.expr
+
+
+def _conditional_alias(
+    host: HostFunction,
+    expr: ast.expr | None,
+    params: dict[str, torch.Tensor],
+    assigned: dict[str, str | int],
+) -> _ConditionalAlias | None:
+    """A selection between an input and another tensor of the same shape."""
+    if not isinstance(expr, ast.IfExp):
+        return None
+    arms = []
+    name = None
+    for arm in (expr.body, expr.orelse):
+        if not (
+            isinstance(arm, ast.Name)
+            and isinstance(arm, ExtendedAST)
+            and isinstance(arm._type_info, TensorType)
+        ):
+            return None
+        value = arm._type_info.fake_value
+        if value is params.get(arm.id) and arm.id not in assigned:
+            name = arm.id
+        elif _host_result_metadata_is_unmodeled(host, result=arm):
+            return None
+        arms.append(value)
+    left, right = arms
     if (
-        isinstance(result, torch.Tensor)
-        and isinstance(node, ast.Name)
-        and isinstance(node, ExtendedAST)
-        and node._type_info is not None
-        and not node._type_info.origin.is_global()
+        name is None
+        or left.dtype != right.dtype
+        or left.device != right.device
+        or left.ndim != right.ndim
+        or not all(
+            statically_known_true(a == b)
+            for a, b in zip(left.shape, right.shape, strict=True)
+        )
     ):
-        return [node.id]
-    return [None for _ in pytree.tree_leaves(result)]
+        return None
+    return _ConditionalAlias(name, left, right, expr.test)
+
+
+def _offset_helper_code(
+    host: HostFunction, call: ast.Call, helpers: set[str]
+) -> list[dis.Instruction]:
+    """Inspect the actual code of a guardable global, even for decorators."""
+    func = call.func
+    if not (
+        isinstance(func, ast.Name)
+        and not host.binding_counts[func.id]
+        and isinstance(func, ExtendedAST)
+        and isinstance(func._type_info, CallableType)
+        and func._type_info.origin.is_global()
+        and type(fn := func._type_info.value) is types.FunctionType
+        and host.fn.__globals__.get(func.id) is fn
+        and not call.keywords
+        and fn.__code__.co_argcount == len(call.args)
+        and all(
+            isinstance(arg, ExtendedAST) and isinstance(arg._type_info, TensorType)
+            for arg in call.args
+        )
+    ):
+        raise RuntimeError(_UNMODELED_RESULT_STRIDE)
+    helpers.add(func.id)
+    return [
+        op
+        for op in dis.get_instructions(fn.__code__)
+        if op.opname not in ("RESUME", "NOP", "PRECALL")
+    ]
+
+
+def _offset_test_at_zero(
+    choice: _ConditionalAlias, host: HostFunction, helpers: set[str]
+) -> bool:
+    """Prove the entire condition tests the unmodified input in the result.
+
+    A helper can short-circuit on the type of a symbolic offset without
+    ever making a symbolic comparison.
+    """
+    match choice.test:
+        case ast.Compare(
+            left=ast.Call(
+                func=ast.Attribute(value=ast.Name(id=name), attr="storage_offset"),
+                args=[],
+                keywords=[],
+            ),
+            ops=[(ast.Eq() | ast.NotEq()) as op],
+            comparators=[ast.Constant(value=zero)],
+        ) if name == choice.name and type(zero) is int and zero == 0:
+            return isinstance(op, ast.Eq)
+        case ast.Call(args=[ast.Name(id=name)]) as call if name == choice.name:
+            match _offset_helper_code(host, call, helpers):
+                case [
+                    dis.Instruction(opname="LOAD_FAST" | "LOAD_FAST_BORROW", arg=0),
+                    dis.Instruction(
+                        opname="LOAD_METHOD" | "LOAD_ATTR", argval="storage_offset"
+                    ),
+                    dis.Instruction(opname="CALL" | "CALL_METHOD", arg=0),
+                    dis.Instruction(
+                        opname="LOAD_CONST" | "LOAD_SMALL_INT", argval=zero
+                    ),
+                    dis.Instruction(opname="COMPARE_OP", argval=("==" | "!=") as cmp),
+                    dis.Instruction(opname="RETURN_VALUE"),
+                ] if type(zero) is int and zero == 0:
+                    return cmp == "=="
+    raise RuntimeError(_UNMODELED_RESULT_STRIDE)
+
+
+def _read_only_metadata_op(op: dis.Instruction, nargs: int) -> bool:
+    # An unrelated assertion can combine multiple metadata comparisons.
+    # It need only leave the input intact, so short-circuiting is fine.
+    if op.opname in ("LOAD_FAST", "LOAD_FAST_BORROW"):
+        return op.arg is not None and op.arg < nargs
+    if op.opname in ("LOAD_METHOD", "LOAD_ATTR"):
+        return op.argval in _TENSOR_METADATA_ATTRIBUTES | {
+            "storage_offset",
+            "_is_view",
+            "numel",
+        }
+    return op.opname.startswith(("POP_JUMP", "JUMP_IF")) or op.opname in {
+        "CALL",
+        "CALL_METHOD",
+        "LOAD_CONST",
+        "LOAD_SMALL_INT",
+        "COMPARE_OP",
+        "RETURN_VALUE",
+        "COPY",
+        "TO_BOOL",
+        "NOT_TAKEN",
+        "POP_TOP",
+    }
+
+
+def _check_input_offsets(
+    host: HostFunction, tests: set[ast.expr], helpers: set[str]
+) -> None:
+    # The guard runs before the wrapper. Resetting the offset to zero can
+    # be invisible on the isolated bind's zero offset, even through a helper.
+    moves = {"as_strided_", "set_"}
+    device_nodes = {n for root in host.device_ir.root_nodes for n in ast.walk(root)}
+    for stmt in host.body:
+        for node in ast.walk(stmt):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node, ExtendedAST)
+                and isinstance(node.func, ExtendedAST)
+                and node not in device_nodes
+                and node not in tests
+            ):
+                continue
+            # The compiler wraps computed host reads in this pure check
+            # after typing. Its argument is still visited by ast.walk.
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == host.compiler_state.rank_check
+            ):
+                continue
+            callee = node.func._type_info
+            # An arm skipped by the zero-offset bind can run at launch
+            # and change the offset directly or through an opaque helper.
+            if (
+                callee is None
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr in moves
+                or isinstance(callee, TensorAttributeType)
+                and callee.attr() in moves
+                or isinstance(callee, CallableType)
+                and isinstance(
+                    callee.value,
+                    (
+                        types.BuiltinFunctionType,
+                        types.MethodDescriptorType,
+                        torch._ops.OpOverload,
+                        torch._ops.OpOverloadPacket,
+                    ),
+                )
+                and callee.value.__name__.partition(".")[0] in moves
+            ):
+                raise RuntimeError(_UNMODELED_RESULT_STRIDE)
+            if node._observes_host_tensors and not all(
+                _read_only_metadata_op(op, len(node.args))
+                for op in _offset_helper_code(host, node, helpers)
+            ):
+                raise RuntimeError(_UNMODELED_RESULT_STRIDE)
 
 
 def _paired_leaves(
@@ -1723,8 +2359,10 @@ def _guard_specialized_symints(
         )
     guarded = False
     for s in to_guard:
-        if isinstance(s, torch.SymInt) and not isinstance(s.node.expr, sympy.Integer):
-            guard_int(s)
+        if isinstance(s, torch.SymInt) and foreign_literal(s) is None:
+            # Recorded, so that the next bind takes a compound size
+            # (another kernel's m // 2 rows) as the literal too.
+            pin_foreign_size(s)
             guarded = True
     return guarded
 
@@ -1761,45 +2399,504 @@ def _input_symbols(args: Sequence[object], bound: BoundKernel) -> dict[Any, Any]
         elif isinstance(fake_val, _SYM_SCALAR_TYPES):
             if fake_val.node.shape_env is helion_shape_env:
                 sym_remap[fake_val.node.expr] = orig_val
-
     return sym_remap
 
 
-def _guard_container_results(
-    args: Sequence[object], bound: BoundKernel, leaves: list[object]
-) -> bool:
-    """Guard compound results before final binding and fingerprinting.
+def _handles(expr: sympy.Basic) -> bool:
+    """Whether ``sympy_interp`` has a ``_ScalarReferenceAnalysis`` handler for
+    every function of ``expr`` (``ModularIndexing`` has none)."""
+    for node in sympy.preorder_traversal(expr):
+        # Leaves, and the functions sympy_interp converts with a dtype.
+        if not node.args or isinstance(node, _CONVERSIONS):
+            continue
+        name = getattr(node.func, "_torch_handler_name", None) or sympy_handlers().get(
+            node.func
+        )
+        if name is None or not hasattr(_ScalarReferenceAnalysis, name):
+            return False
+    return True
 
-    Direct symbols refer to the caller's inputs. A compound expression
-    without a corresponding caller symbol will be represented by its hint.
-    Bind again with the guarded inputs so capture and lowering agree.
+
+def _symbolic_result_values(
+    leaves: list[object], shape_env: ShapeEnv
+) -> Iterator[tuple[torch.SymInt | torch.SymFloat, bool]]:
+    """The sizes, strides and numbers of the result ``leaves`` that are
+    symbolic in ``shape_env``, each with whether it is a tensor's size."""
+    for leaf in leaves:
+        values: list[tuple[object, bool]] = (
+            [
+                *((size, True) for size in leaf.shape),
+                *((stride, False) for stride in leaf.stride()),
+            ]
+            if isinstance(leaf, torch.Tensor)
+            else [(leaf, False)]
+        )
+        for val, is_size in values:
+            if isinstance(val, _SYM_SCALAR_TYPES) and val.node.shape_env is shape_env:
+                yield val, is_size
+
+
+# The caller's expressions of the tensor sizes and the integers that a capture
+# rebuilt for a kernel's result, by the caller's ShapeEnv. Before results were
+# rebuilt such a value was the first call's: a literal for the kernel that
+# takes the result, a view of it, or a slice by the number.
+_REBUILT_SIZES: weakref.WeakKeyDictionary[ShapeEnv, set[sympy.Basic]] = (
+    weakref.WeakKeyDictionary()
+)
+_INT64_MAX = 2**63 - 1
+
+
+def _holds_rebuilt_size(value: torch.SymInt) -> bool:
+    """Whether ``value``, a size or a stride of the caller, holds a value
+    that a capture rebuilt for a kernel's result (``_REBUILT_SIZES``): by
+    the expressions as they are now, since an equality guard taken after
+    the capture can have replaced a symbol of theirs. Where one did, a
+    function of the expression tells as well: with ``m`` replaced by
+    ``w + 4``, ``m // 2`` is ``w // 2 + 2``, and a view of those rows has
+    ``w // 2 + 1``."""
+    shape_env = cast("ShapeEnv", value.node.shape_env)
+    expr = value.node.expr
+    for recorded in _REBUILT_SIZES.get(shape_env, ()):
+        current = shape_env.replace(recorded)
+        # A guard can have made it a constant, which says nothing.
+        if current.free_symbols and (
+            expr.has(current)
+            or (
+                current != recorded
+                and any(
+                    node.args
+                    and not isinstance(node, (sympy.Add, sympy.Mul))
+                    and expr.has(node)
+                    for node in sympy.preorder_traversal(current)
+                )
+            )
+        ):
+            return True
+    return False
+
+
+def _pin_rebuilt_sizes(args: Sequence[object]) -> bool:
+    """Fix each size of the tensor arguments that holds another kernel's
+    rebuilt size (``_holds_rebuilt_size``); whether there was one to fix."""
+    pinned = False
+    for arg in pytree.tree_leaves(args):
+        if isinstance(arg, torch.Tensor):
+            for size in arg.shape:
+                if (
+                    isinstance(size, torch.SymInt)
+                    and _holds_rebuilt_size(size)
+                    and foreign_literal(size) is None
+                    and not free_unbacked_symbols(size.node.expr)
+                ):
+                    pin_foreign_size(size)
+                    pinned = True
+    return pinned
+
+
+@contextlib.contextmanager
+def _quiet_sympy_interp() -> Iterator[None]:
+    """Without the warning that ``sympy_interp`` logs for a handler that
+    raises, in this thread: an evaluation at the lowering's placeholders
+    expects that."""
+    logger = logging.getLogger(sympy_interp.__module__)
+    thread = threading.get_ident()
+
+    def other_threads(record: logging.LogRecord) -> bool:
+        return record.thread != thread
+
+    logger.addFilter(other_threads)
+    try:
+        yield
+    finally:
+        logger.removeFilter(other_threads)
+
+
+class _PlaceholderAnalysis(_ScalarReferenceAnalysis):
+    """``_ScalarReferenceAnalysis`` for numbers that can be far from any real
+    size: an integer power raises for a negative exponent and is infinite
+    past int64 (``1 << (1 << (n - 30))`` at 64), where Python's would be 0.5
+    or an integer of gigabytes."""
+
+    @staticmethod
+    def pow_by_natural(a: int, b: int) -> int:
+        # int_oo past int64, which is no int to the check either.
+        return cast("int", safe_pow(cast("sympy.Integer", a), cast("sympy.Integer", b)))
+
+
+def _decided_against_placeholders(
+    args: Sequence[object],
+    bound: BoundKernel,
+    leaves: list[object],
+    passthrough_sizes: set[sympy.Symbol],
+) -> list[torch.SymInt]:
+    """Sizes that this bind used in a way the lowering's bind cannot repeat.
+
+    Check both another kernel's rebuilt results and the sizes of inputs a
+    container call returns directly alongside a rebuilt scalar. Both used
+    to be literals in the lowering.
+
+    A bind takes each comparison of sizes at the hints: host code's (a
+    builtin ``min`` or ``max`` of a size, a comparison in a helper) and
+    torch's own (that the ``n - 100`` rows of a new tensor are not
+    negative). The lowering binds again where every size that capture left
+    a symbol is a placeholder: 64, and 1 for an explicit stride read. Where
+    a comparison comes out otherwise there, the lowering refuses the trace
+    or fails, and it fails where a result is undefined there
+    (``torch._sym_asin(n / 10)``, ``128 // (n - 64)``, a tensor of a
+    negative size, an integer that is none there: ``1 << (n - 65)``, or
+    past int64: ``2**n``). For a size that a capture rebuilt (another
+    kernel's ``m // 2`` rows) that would be new, since it was a literal in
+    both traces: fixing it keeps the call compiling under Inductor, at the
+    price of one graph per value of the size, with every graph backend,
+    while the trace differs from the placeholder's. A comparison of host
+    code becomes a guard of the caller as well: the sizes that decide alike
+    share the graph, and one that decides otherwise is captured again.
+    Where it cannot be rebuilt over the caller's values, every size it
+    reads is fixed. No guard can say one on a data-dependent size, which
+    keeps its outcome.
+    Two things are not looked at:
+    arithmetic that only feeds device code (a loop bound, under no
+    comparison), and a part that SymPy folds out of a result
+    (``(n * (128 // (n - 64))) % n``).
+
+    Such a size is known by its expression (``_REBUILT_SIZES``), which
+    sets two limits. A size that holds a rebuilt one counts
+    (``half(x)[1:]``, ``m // 2 - 1``), and so do a stride that holds one
+    (of a contiguous result) and a size of another origin with an equal
+    expression (``x[: m // 2]`` after ``half(x)``). A view whose size SymPy
+    folds into another expression does not (``m + 1`` rows of a result of
+    ``m + 2``): like any other size, it gets the lowering's refusal.
+    """
+    shape_env = bound.env.shape_env
+    # By the symbols before this ShapeEnv's replacements, which the recorded
+    # comparisons name: an equality that held turned its size into the other
+    # side.
+    placeholders: dict[sympy.Symbol, int | float] = {}
+    # The caller's value of each of those symbols.
+    callers: dict[sympy.Symbol, object] = {}
+    rebuilt: dict[sympy.Basic, torch.SymInt] = {}
+    for orig, fake in _paired_leaves(args, bound.fake_args):
+        if isinstance(orig, torch.Tensor) and isinstance(fake, torch.Tensor):
+            for dim, (orig_size, size) in enumerate(
+                zip(orig.shape, fake.shape, strict=True)
+            ):
+                if isinstance(size, torch.SymInt) and size.node.shape_env is shape_env:
+                    symbol = cast("sympy.Symbol", size.node._expr)
+                    if symbol.is_Symbol:
+                        placeholders[symbol] = 64
+                        callers[symbol] = orig_size
+                        if isinstance(orig_size, torch.SymInt) and (
+                            symbol in passthrough_sizes
+                            or _holds_rebuilt_size(orig_size)
+                        ):
+                            rebuilt[symbol] = orig_size
+                stride = bound.env.input_stride_symbol(fake, dim)
+                if stride is not None:
+                    symbol = cast("sympy.Symbol", stride.node._expr)
+                    placeholders[symbol] = 1
+                    # The stride of a contiguous result over a rebuilt size.
+                    orig_stride = orig.stride(dim)
+                    callers[symbol] = orig_stride
+                    if isinstance(orig_stride, torch.SymInt) and _holds_rebuilt_size(
+                        orig_stride
+                    ):
+                        rebuilt[symbol] = orig_stride
+        elif isinstance(fake, _SYM_SCALAR_TYPES) and isinstance(orig, (int, float)):
+            # A number argument is the same constant in both traces.
+            symbol = cast("sympy.Symbol", fake.node._expr)
+            placeholders[symbol] = callers[symbol] = orig
+
+    def evaluate(expr: sympy.Basic) -> sympy.Basic:
+        # By Python's rules, as the lowering computes its hints, where each
+        # function has a handler: math.cosh overflows where SymPy's returns
+        # a number.
+        if _handles(expr):
+            return sympy.sympify(
+                sympy_interp(
+                    _PlaceholderAnalysis, placeholders, cast("sympy.Expr", expr)
+                )
+            )
+        return expr.xreplace({s: sympy.sympify(v) for s, v in placeholders.items()})
+
+    def guarded_in_caller(comparison: sympy.Basic) -> bool:
+        # Whether ``comparison``, which held in this bind, is a guard of the
+        # caller now: it has to be rebuilt over the caller's values as it
+        # was taken.
+        return (
+            _handles(comparison)
+            and not _float_remainder(comparison)
+            and guard_bool(
+                sympy_interp(
+                    _ScalarReferenceAnalysis, callers, cast("sympy.Expr", comparison)
+                )
+            )
+        )
+
+    def data_dependent(symbols: AbstractSet[sympy.Basic]) -> bool:
+        return any(
+            isinstance(value, _SYM_SCALAR_TYPES)
+            and free_unbacked_symbols(value.node.expr)
+            for value in (callers[cast("sympy.Symbol", s)] for s in symbols)
+        )
+
+    def at_placeholders(expr: sympy.Basic) -> sympy.Basic | None:
+        # None where expr or a part of it is undefined there: 128 // (n - 64),
+        # the square root of n - 100, or an integer that is none or past
+        # int64 (1 << (n - 65) is 2 ** (n - 65) here; 2 ** n).
+        value = None
+        for node in sympy.postorder_traversal(expr):
+            if node.args or node is expr:
+                try:
+                    with _quiet_sympy_interp():
+                        value = evaluate(node)
+                except (ArithmeticError, ValueError, TypeError):
+                    return None
+                if value.has(sympy.nan, sympy.zoo) or (
+                    isinstance(node, sympy.Expr)
+                    and node.is_integer  # pyrefly: ignore[missing-attribute]
+                    # torch's remainders claim an integer for floats too.
+                    and not isinstance(node, _REMAINDERS)
+                    and not (
+                        isinstance(value, sympy.Integer)
+                        and -_INT64_MAX <= int(value) <= _INT64_MAX
+                    )
+                ):
+                    return None
+        return value
+
+    sizes: list[torch.SymInt] = []
+    for guard in shape_env.guards:
+        symbols = guard.expr.free_symbols
+        read = [rebuilt[symbol] for symbol in symbols if symbol in rebuilt]
+        if not read or not symbols <= placeholders.keys():
+            continue
+        # Undefined at the placeholders: no branch for the lowering to take.
+        decided = at_placeholders(guard.expr)
+        if (
+            not _recorded_by_compiler(guard)
+            and not data_dependent(symbols)
+            and not guarded_in_caller(guard.expr)
+        ):
+            # A decision of host code is a guard of the caller, also where
+            # the size is fixed, since it can read another size as well
+            # (rows < cols). One that no guard can say fixes every size it
+            # reads.
+            sizes.extend(
+                value
+                for value in (callers[cast("sympy.Symbol", s)] for s in symbols)
+                if isinstance(value, torch.SymInt)
+            )
+        elif decided is None or decided == sympy.false:
+            sizes.extend(read)
+    for val, is_size in _symbolic_result_values(leaves, shape_env):
+        symbols = val.node.expr.free_symbols
+        read = [rebuilt[symbol] for symbol in symbols if symbol in rebuilt]
+        if read and symbols <= placeholders.keys():
+            value = at_placeholders(val.node.expr)
+            # A tensor of a negative size cannot be created.
+            if value is None or (is_size and value.is_negative):
+                sizes.extend(read)
+    return sizes
+
+
+# torch's two remainders claim an integer value whatever their operands are,
+# so SymPy can drop a TruncToInt around one without a trace (PyTorch 2.15 and
+# later). A float remainder of a size is a Mod on PyTorch 2.15 and a PythonMod
+# on later versions.
+_REMAINDERS = (Mod, PythonMod)
+_TRUNC_OF_FLOAT_REMAINDER_DROPPED = any(
+    not isinstance(
+        TruncToInt(remainder(sympy.Symbol("x"), sympy.Float(2.0))), TruncToInt
+    )
+    for remainder in _REMAINDERS
+)
+# round leaves an int as it is, so a remainder under its conversion is a
+# float: no TruncToInt was dropped around it.
+_ROUNDINGS = (RoundDecimal, RoundToInt)
+
+
+def _float_remainder(expr: sympy.Basic, whole: bool = False) -> bool:
+    """Whether ``expr`` holds a remainder of floats that may have lost a
+    ``TruncToInt``: what is left agrees with the kernel's value only where
+    the remainder is whole. Two operands lost none, or nothing by it: that
+    of a rounding, and the floor of a remainder by a positive divisor,
+    which is its trunc (``whole``). ``math.ceil`` converts an int as well,
+    so a ``CeilToInt`` tells nothing."""
+    if not _TRUNC_OF_FLOAT_REMAINDER_DROPPED:
+        return False
+    if (
+        not whole
+        and isinstance(expr, _REMAINDERS)
+        and not all(
+            operand.is_integer  # pyrefly: ignore[missing-attribute]
+            for operand in expr.args
+        )
+    ):
+        return True
+    return any(
+        _float_remainder(
+            arg,
+            isinstance(expr, _ROUNDINGS)
+            or (
+                isinstance(expr, FloorToInt)
+                and isinstance(arg, _REMAINDERS)
+                and bool(
+                    arg.args[1].is_positive  # pyrefly: ignore[missing-attribute]
+                )
+            ),
+        )
+        for arg in expr.args
+    )
+
+
+def _unfaithful_symbols(
+    value: torch.SymInt | torch.SymFloat, sym_remap: dict[Any, Any]
+) -> set[Any]:
+    """The symbols to specialize so that the caller has the value of a
+    compound result: none where ``sympy_interp`` rebuilds it over the
+    caller's values. That needs a caller value for each symbol and a handler
+    for each function. Nor may SymPy have changed the value
+    (``_float_remainder``). At the hints the expression has to give the
+    result's value and type as well."""
+    expr = cast("sympy.Expr", value.node.expr)
+    symbols = cast("set[sympy.Symbol]", expr.free_symbols)
+    if not symbols <= sym_remap.keys() or not _handles(expr) or _float_remainder(expr):
+        return symbols
+    hints = {
+        symbol: original.node.hint
+        if isinstance(original, _SYM_SCALAR_TYPES)
+        else original
+        for symbol, original in ((s, sym_remap[s]) for s in symbols)
+    }
+    if None not in hints.values():
+        rebuilt = sympy_interp(_ScalarReferenceAnalysis, hints, expr)
+        # An int argument has no hint in Helion's ShapeEnv; the result has a type.
+        hint = value.node.hint
+        if type(rebuilt) is not value.node.pytype or (
+            hint is not None and rebuilt != hint
+        ):
+            return symbols
+    return set()
+
+
+def _symbolic_input_sizes(
+    args: Sequence[object], bound: BoundKernel
+) -> list[torch.SymInt]:
+    """The caller's symbolic sizes that the bind traced as symbols."""
+    sizes: list[torch.SymInt] = []
+    for orig_val, fake_val in _paired_leaves(args, bound.fake_args):
+        if isinstance(orig_val, torch.Tensor) and isinstance(fake_val, torch.Tensor):
+            for orig_s, fake_s in zip(orig_val.shape, fake_val.shape, strict=True):
+                if isinstance(fake_s, torch.SymInt) and isinstance(
+                    orig_s, torch.SymInt
+                ):
+                    sizes.append(orig_s)
+    return sizes
+
+
+def _guard_unfaithful_results(
+    args: Sequence[object],
+    bound: BoundKernel,
+    leaves: list[object],
+    has_container: bool,
+) -> bool:
+    """Fix the caller's sizes where capture does not rebuild a compound
+    result over them, before the final binding and fingerprinting. Bind
+    again with them, literals now (``foreign_literal``), so that capture and
+    lowering agree.
+
+    - A result that capture cannot rebuild faithfully
+      (``_unfaithful_symbols``) fixes the sizes it reads.
+    - A call with a container argument that produces a new tensor fixes the
+      sizes that its compound results read, as before. A scalar derived
+      from a returned input can instead use that input's dynamic sizes.
+      A compound result over data-dependent input sizes is refused in
+      either case. Where a layout is unproven (an unbacked symbol that
+      no input names, such as a stride read from a new allocation) it
+      fixes every size.
+    - A size of another kernel's rebuilt result is fixed where this bind
+      compared it otherwise than the lowering's placeholder would, or a
+      result is undefined there (``_decided_against_placeholders``).
     """
     sym_remap = _input_symbols(args, bound)
-    used = set()
-    for leaf in leaves:
-        metadata = (
-            (*leaf.shape, *leaf.stride()) if isinstance(leaf, torch.Tensor) else (leaf,)
+    unfaithful: set[Any] = set()
+    compound: set[Any] = set()
+    for val, _ in _symbolic_result_values(leaves, bound.env.shape_env):
+        if val.node.expr not in sym_remap:
+            compound |= val.node.expr.free_symbols
+            unfaithful |= _unfaithful_symbols(val, sym_remap)
+    passthrough_sizes: set[sympy.Symbol] = set()
+    if has_container:
+        # A pass-through result uses the original graph operand. There is
+        # no new layout for Inductor to reconstruct, so a count returned
+        # with it can follow its sizes across calls. Still check host
+        # decisions and arithmetic at the lowering's placeholder sizes,
+        # even on the constant arm of a choice like min(n, 128) + 1.
+        tensors = [t for t in leaves if isinstance(t, torch.Tensor)]
+        if tensors and len(tensors) < len(leaves):
+            inputs = {id(t) for t in pytree.tree_leaves(bound.fake_args)}
+            if all(id(t) in inputs for t in tensors):
+                passthrough_sizes = {
+                    size.node._expr
+                    for t in tensors
+                    for size in t.shape
+                    if isinstance(size, torch.SymInt)
+                    and isinstance(size.node._expr, sympy.Symbol)
+                }
+        unfaithful.update(compound - passthrough_sizes)
+    if has_container and any(
+        isinstance(original, torch.SymInt) and free_unbacked_symbols(original.node.expr)
+        for dim, original in sym_remap.items()
+        if dim in compound
+    ):
+        # No guard fixes a data-dependent size: refused, as before
+        # (GuardOnDataDependentSymNode then).
+        raise exc.DataDependentOutputShapeNotSupported(
+            op_desc="A compound result of a container call"
         )
-        for val in metadata:
-            if (
-                isinstance(val, _SYM_SCALAR_TYPES)
-                and val.node.shape_env is bound.env.shape_env
-            ):
-                expr = val.node.expr
-                if expr not in sym_remap:
-                    used.update(expr.free_symbols)
-    # Prefer guarding a plain size over a stride that mixes that size
-    # with unrelated dimensions. A slice may only expose (s - 1), though,
-    # so guard the compound input when there is no direct mapping for s.
-    missing = used.difference(sym_remap)
+    to_guard = [
+        original
+        for dim, original in sym_remap.items()
+        if dim in unfaithful and isinstance(original, torch.SymInt)
+    ]
+    if has_container and any(
+        free_unbacked_symbols(s) for s in unfaithful.difference(sym_remap)
+    ):
+        to_guard.extend(_symbolic_input_sizes(args, bound))
+    to_guard.extend(
+        _decided_against_placeholders(args, bound, leaves, passthrough_sizes)
+    )
     guarded = False
-    for dim, original in sym_remap.items():
-        if (dim in used or dim.free_symbols & missing) and isinstance(
-            original, _SYM_SCALAR_TYPES
+    for original in to_guard:
+        # Not a value that is fixed already, nor a data-dependent one,
+        # which no guard can fix.
+        if foreign_literal(original) is None and not free_unbacked_symbols(
+            original.node.expr
         ):
-            guard_scalar(original)
+            pin_foreign_size(original)
             guarded = True
     return guarded
+
+
+def _pin_degenerate_sizes(args: Sequence[object]) -> None:
+    """Fix the compound sizes of the arguments that are 0 or 1 at this call,
+    before the first bind: a bind takes them as literals, as the caller's
+    ShapeEnv takes its own sizes of 0 or 1
+    (``CompileEnvironment._maybe_recreate_symint``). Fixing one inside the
+    bind could turn a size that the same bind already read as a symbol into
+    a constant (``x`` beside ``x[1:]`` at length 2)."""
+    for arg in pytree.tree_leaves(args):
+        if isinstance(arg, torch.Tensor):
+            for size in arg.shape:
+                if (
+                    isinstance(size, torch.SymInt)
+                    and not size.node.expr.is_Symbol
+                    and size.node.hint in (0, 1)
+                    and cast("ShapeEnv", size.node.shape_env).specialize_zero_one
+                    and not free_unbacked_symbols(size.node.expr)
+                    and foreign_literal(size) is None
+                ):
+                    pin_foreign_size(size)
 
 
 def infer_output_spec(
@@ -1808,26 +2905,77 @@ def infer_output_spec(
     *,
     supplied: set[str] | None = None,
     root_tracer: bool = True,
+    bound_layouts: dict[int, _BoundLayout] | None = None,
 ) -> dict[str, Any]:
     """Infer the HOP output_spec by binding the kernel and analyzing its outputs.
 
     Remaps helion-internal SymInts back to the caller's values so that symbolic
     shape relationships are preserved for external tracers (make_fx, Dynamo).
+
+    A kernel that cannot be traced for a symbolic size of another kernel's
+    rebuilt result (an ``if`` on it in the kernel's body, ``float()`` of it,
+    a result that is a comparison of it) is traced for its value under a
+    guard instead: the literal it got before results were rebuilt, one graph
+    per value now. That covers the binds and the check of what the kernel
+    returned (``_tracing_symbolic_sizes``), not the rest of the analysis.
     """
+    while True:
+        try:
+            return _infer_output_spec(
+                kernel,
+                args,
+                supplied=supplied,
+                root_tracer=root_tracer,
+                bound_layouts=bound_layouts,
+            )
+        except _SymbolicSizeFailure as failure:
+            error = failure.__cause__
+        assert error is not None
+        if not _pin_rebuilt_sizes(args):
+            # No size to fix, or none left: the kernel's own error.
+            raise error
+        log.info(
+            "%s is traced for the values of another kernel's rebuilt sizes: "
+            "with them symbolic it raised %s: %s",
+            kernel.name,
+            type(error).__name__,
+            error,
+        )
+
+
+class _SymbolicSizeFailure(Exception):
+    """A step that a symbolic size can fail in raised ``__cause__``
+    (``_tracing_symbolic_sizes``)."""
+
+
+@contextlib.contextmanager
+def _tracing_symbolic_sizes() -> Iterator[None]:
+    """Around the steps of ``_infer_output_spec`` that a symbolic size can
+    fail in, the binds and the check of what the kernel returned:
+    ``infer_output_spec`` runs it again with a literal for each rebuilt
+    size. Dynamo's own exceptions pass."""
+    try:
+        yield
+    except TorchDynamoException:
+        raise
+    except Exception as error:
+        raise _SymbolicSizeFailure from error
+
+
+def _infer_output_spec(
+    kernel: Kernel,
+    args: tuple[Any, ...],
+    *,
+    supplied: set[str] | None,
+    root_tracer: bool,
+    bound_layouts: dict[int, _BoundLayout] | None,
+) -> dict[str, Any]:
     names = list(kernel.signature.parameters.keys())
     param_tensors = {
         n: v for n, v in zip(names, args, strict=True) if isinstance(v, torch.Tensor)
     }
 
-    # Dynamo capture must not publish fake-tensor-derived bounds into eager caches.
-    bound = kernel._bind_isolated(args)
-    # Propagate Helion specializations to Dynamo's ShapeEnv so Dynamo guards those dims
-    # and capture/lowering agree on their concrete values.
-    if bound.env.specialized_vars and _guard_specialized_symints(
-        args, bound.fake_args, bound.env
-    ):
-        bound = kernel._bind_isolated(args)
-    assert bound.host_function, "kernel binding succeeded but host_function is None"
+    _pin_degenerate_sizes(args)
     # Only supplied arguments are packed in the graph. A default list
     # never became an immutable FX value at this call.
     has_container, newly_unpacked = _container_arguments(
@@ -1835,15 +2983,33 @@ def infer_output_spec(
         if supplied is None
         else [v for n, v in zip(names, args, strict=True) if n in supplied]
     )
-    flat_leaves, tree_spec, return_value = _get_flat_output(bound.host_function)
-    if (
-        has_container
-        and flat_leaves
-        and _guard_container_results(args, bound, flat_leaves)
-    ):
+    with _tracing_symbolic_sizes():
+        # Dynamo capture must not publish fake-tensor-derived bounds into eager
+        # caches.
         bound = kernel._bind_isolated(args)
-        assert bound.host_function is not None
+        # Propagate Helion specializations to Dynamo's ShapeEnv so Dynamo guards
+        # those dims and capture/lowering agree on their concrete values.
+        if bound.env.specialized_vars and _guard_specialized_symints(
+            args, bound.fake_args, bound.env
+        ):
+            bound = kernel._bind_isolated(args)
+        assert bound.host_function, "kernel binding succeeded but host_function is None"
         flat_leaves, tree_spec, return_value = _get_flat_output(bound.host_function)
+        # Also for a kernel without a result: a host decision can need a size
+        # fixed.
+        while _guard_unfaithful_results(args, bound, flat_leaves, has_container):
+            bound = kernel._bind_isolated(args)
+            assert bound.host_function is not None
+            flat_leaves, tree_spec, return_value = _get_flat_output(bound.host_function)
+    if bound_layouts is not None:
+        # What this bind made of each input tensor, by the identity of the
+        # caller's tensor: the lowering binds the same.
+        for orig, fake in _paired_leaves(args, bound.fake_args):
+            if isinstance(orig, torch.Tensor) and isinstance(fake, torch.Tensor):
+                bound_layouts[id(orig)] = (
+                    tuple(_literal_or_none(size) for size in fake.shape),
+                    tuple(_literal_or_none(stride) for stride in fake.stride()),
+                )
     _refuse_store_calls_on_stack_tensors(bound.host_function.body)
     # Any user global can be rebound or mutated between capture and lowering.
     # The host fingerprint is intentionally conservative rather than a complete
@@ -1851,7 +3017,7 @@ def infer_output_spec(
     requires_isolated_lowering = bool(bound.host_function.global_imports)
 
     bind_param_tensors = _bind_param_tensors(bound.host_function)
-    effects = _bound_memory_destinations(bound) if has_container else None
+    effects = _bound_memory_destinations(bound, _direct_keyword_sites(bound))
     container_writes = (
         _container_writes(
             bound,
@@ -1861,62 +3027,179 @@ def infer_output_spec(
             newly_unpacked=newly_unpacked,
             root_tracer=root_tracer,
         )
-        if effects is not None
+        if has_container
         else None
     )
-    # A backend can erase a call with no tensor result and no recorded
-    # mutation. Eager graph execution still has the original destination.
-    missed_leaf = (
-        effects is not None
-        and container_writes is None
-        and any("." in name for name in effects.actual)
+    output_aliases = _detect_output_aliases(
+        flat_leaves,
+        container_writes.arguments if container_writes else bind_param_tensors,
     )
+    direct_aliases: dict[int, str] = {}
+    sampled_alias = False
+    choices: dict[int, _ConditionalAlias] = {}
+    if tree_spec is not None:
+        assert return_value is not None
+        _validate_return(bound.host_function.body, return_value, flat_leaves)
+        leaves = pytree.tree_unflatten(flat_leaves, tree_spec)
+        expressions = _result_exprs(return_value, leaves, bound.host_function)
+        assigned = (
+            _final_tensor_aliases(bound.host_function)
+            if output_aliases or any(isinstance(e, ast.IfExp) for e in expressions)
+            else {}
+        )
+        for i, (leaf, expr) in enumerate(zip(flat_leaves, expressions, strict=True)):
+            if not isinstance(leaf, torch.Tensor):
+                continue
+            name, direct = output_aliases.get(i, ("", False))
+            # A bare, unmodified parameter always denotes the original object.
+            if (
+                direct
+                and isinstance(expr, ast.Name)
+                and expr.id == name
+                and name not in assigned
+            ):
+                direct_aliases[i] = name
+                continue
+            unusual = not _has_default_strides(leaf)
+            if not (direct or unusual or isinstance(expr, ast.IfExp)):
+                continue
+            if not _host_result_metadata_is_unmodeled(bound.host_function, result=expr):
+                if direct:
+                    direct_aliases[i] = name
+                continue
+            # A zero-offset bind can choose either the input or the fresh
+            # tensor. In both cases leave the choice to the runtime wrapper.
+            choice = _conditional_alias(
+                bound.host_function, expr, bind_param_tensors, assigned
+            )
+            sampled_alias |= direct or choice is not None
+            if choice is not None:
+                if not all(
+                    statically_known_true(a == b)
+                    for a, b in zip(
+                        choice.body.stride(), choice.orelse.stride(), strict=True
+                    )
+                ):
+                    choices[i] = choice
+            elif unusual:
+                raise RuntimeError(_UNMODELED_RESULT_STRIDE)
+    mutated = _mutated_params(bound.host_function.body, bind_param_tensors)
+    # The device graph sees normalized stores after inlining helpers and
+    # unpacking keywords. A host selection can name more than one destination.
+    # Without a proof that a private copy is equivalent, retain the original
+    # call and its effects. Device addresses are different: even after AOT
+    # replaces a tensor, its address in the table still names the original.
+    # Keep the existing functionalization boundary for stack stores.
+    missing = effects.actual.difference(mutated, effects.keyword)
+    # Several parameters can already share one guarded keyword clone.
+    if effects.keyword:
+        covered = {effects.arguments[n] for n in effects.keyword}
+        missing = {n for n in missing if effects.arguments[n] not in covered}
+    unproven_container = (
+        has_container
+        and container_writes is None
+        and (effects.opaque or _host_mutates_caller(bound, effects.arguments))
+    )
+    # Even if a separate store already named the input, cloning it can
+    # compact a padded layout and turn a computed reshape copy into a view,
+    # or reset the storage offset that selects a returned alias.
+    effectful = (
+        not effects.stack_store
+        and not bound.host_function.stable_alias_sources
+        and container_writes is None
+        and (
+            bool(missing)
+            or effects.computed_view_write
+            or unproven_container
+            or sampled_alias
+        )
+    )
+    if effects.stack_store:
+        # The pointer table is outside functionalization. Keep the
+        # ordinary mutation record for host views, even when a computed
+        # subscript has synthetic storage and the AST missed its owner.
+        mutated.extend(
+            name
+            for name in bind_param_tensors
+            if name in missing and name in effects.views
+        )
+    if effectful:
+        mutated.extend(
+            name
+            for name in effects.arguments
+            if (name in effects.actual or unproven_container) and name not in mutated
+        )
     host_semantic_input_normalization = bound._get_host_semantic_input_normalization()
     host_semantic_fingerprint = bound._get_host_semantic_fingerprint(
         flat_leaves,
         input_normalization=host_semantic_input_normalization,
     )
 
+    result_spec: dict[str, Any] = {
+        "leaf_specs": [],
+        "tree_spec_str": None,
+        "mutated_inputs": mutated,
+        _HOST_SEMANTIC_FINGERPRINT: host_semantic_fingerprint,
+        _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
+        _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
+        CONFIGS_AND_SETTINGS: configs_and_settings(kernel),
+    }
+    if effects.stack_store and effects.views:
+        # Cloning a padded input contiguously can make a reshape a
+        # view of the clone even when it copies in the original kernel.
+        result_spec[_PRESERVE_VIEW_LAYOUT] = True
+    if effectful:
+        result_spec[_EFFECTFUL] = True
+    if bound.host_function.device_ir.has_assertions:
+        result_spec[CHECKS_ON_THE_DEVICE] = True
+
+    if not effectful:
+        if container_writes is None:
+            for alias_name, _ in output_aliases.values():
+                if alias_name not in mutated:
+                    mutated.append(alias_name)
+        _record_direct_keyword_writes(
+            bound.host_function, effects, mutated, result_spec, supplied
+        )
+        _record_container_writes(container_writes, mutated, result_spec)
+    if (
+        effects.stack_store
+        and not mutated
+        and not any(isinstance(leaf, torch.Tensor) for leaf in flat_leaves)
+    ):
+        result_spec[_STACK_TENSOR_STORES_ALONE] = True
     if tree_spec is None:
-        mutated_inputs = _mutated_params(bound.host_function.body, bind_param_tensors)
-        resultless: dict[str, Any] = {
-            "leaf_specs": [],
-            "tree_spec_str": None,
-            "mutated_inputs": mutated_inputs,
-            _HOST_SEMANTIC_FINGERPRINT: host_semantic_fingerprint,
-            _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
-            _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
-        }
         if _capture_device_host_alias_writes(
-            bound, args, mutated_inputs, spec=resultless
+            bound, effects, args, mutated, spec=result_spec
         ):
-            resultless[_DEVICE_HOST_ALIAS_MUTATION] = True
-        _record_direct_keyword_writes(bound, mutated_inputs, resultless, supplied)
-        _record_container_writes(container_writes, mutated_inputs, resultless)
-        if missed_leaf and not mutated_inputs:
-            resultless[_UNRECORDED_CONTAINER_WRITE] = True
-        if not mutated_inputs and _stores_through_a_stack_tensor(
-            bound.host_function.body
-        ):
-            resultless[_STACK_TENSOR_STORES_ALONE] = True
-        return resultless
+            result_spec[_DEVICE_HOST_ALIAS_MUTATION] = True
+        return result_spec
 
     assert return_value is not None
-    _validate_return(bound.host_function.body, return_value, flat_leaves)
-
-    output_aliases = _detect_output_aliases(
-        flat_leaves,
-        container_writes.arguments if container_writes else bind_param_tensors,
-    )
-    direct_aliases = {i: name for i, (name, direct) in output_aliases.items() if direct}
+    if choices:
+        if not effectful:
+            raise RuntimeError(_UNMODELED_RESULT_STRIDE)
+        offsets = {}
+        helpers: set[str] = set()
+        _check_input_offsets(
+            bound.host_function, {c.test for c in choices.values()}, helpers
+        )
+        for i, choice in choices.items():
+            at_zero = _offset_test_at_zero(choice, bound.host_function, helpers)
+            zero = guard_bool(param_tensors[choice.name].storage_offset() == 0)
+            offsets[i] = (choice.name, zero)
+            flat_leaves[i] = choice.body if zero == at_zero else choice.orelse
+        result_spec[_RESULT_OFFSET_GUARDS] = offsets
+        if helpers:
+            result_spec[_RESULT_OFFSET_HELPERS] = tuple(sorted(helpers))
     leaf_specs: list[dict[str, Any]] = []
-    names: list[str | None] = [None] * len(flat_leaves)
+    result_names: list[str | None] = [None] * len(flat_leaves)
     tensors = [id(v) for v in flat_leaves if isinstance(v, torch.Tensor)]
     if len(tensors) != len(set(tensors)) and all(
         isinstance(n, (ast.Name, ast.Load, ast.Constant, ast.Tuple, ast.List, ast.Dict))
         for n in ast.walk(return_value)
     ):
-        names = _returned_tensor_names(
+        result_names = _returned_tensor_names(
             return_value, pytree.tree_unflatten(flat_leaves, tree_spec)
         )
         aliases = _final_tensor_aliases(bound.host_function)
@@ -1924,7 +3207,7 @@ def infer_output_spec(
         aliases = {}
     first_result: dict[tuple[str | int, int], int] = {}
     repeated_results: dict[int, int] = {}
-    for index, (leaf, name) in enumerate(zip(flat_leaves, names, strict=True)):
+    for index, (leaf, name) in enumerate(zip(flat_leaves, result_names, strict=True)):
         if isinstance(leaf, torch.Tensor):
             if name is not None:
                 first = first_result.setdefault(
@@ -1947,22 +3230,26 @@ def infer_output_spec(
         ):
             leaf_specs.append({"type": "scalar", "scalar_value": leaf})
         else:
-            raise RuntimeError(
-                f"Returning {type(leaf).__name__} values from a Helion kernel "
-                f"is not supported with torch.compile."
-            )
+            # A comparison of a symbolic size is a SymBool.
+            with _tracing_symbolic_sizes():
+                raise RuntimeError(
+                    f"Returning {type(leaf).__name__} values from a Helion kernel "
+                    f"is not supported with torch.compile."
+                )
 
     helion_shape_env = bound.env.shape_env
     sym_remap = _input_symbols(args, bound)
     unrepresented_alias_dimension = False
 
-    def _remap_or_resolve(val: object) -> object:
+    def _remap_or_resolve(val: object, kind: str) -> object:
+        """``val`` over the caller's values; ``kind`` is "size" or "stride"
+        of a result tensor, or "scalar"."""
         nonlocal unrepresented_alias_dimension
         if (
             isinstance(val, _SYM_SCALAR_TYPES)
             and val.node.shape_env is helion_shape_env
         ):
-            expr = val.node.expr
+            expr = cast("sympy.Expr", val.node.expr)
             mapped = sym_remap.get(expr)
             if mapped is not None:
                 return mapped
@@ -1975,38 +3262,89 @@ def infer_output_spec(
                 raise exc.DataDependentOutputShapeNotSupported(
                     op_desc=f"`{ast.unparse(return_value)}`"
                 )
+            if expr.free_symbols and not _unfaithful_symbols(val, sym_remap):
+                rebuilt = sympy_interp(_ScalarReferenceAnalysis, sym_remap, expr)
+                if (
+                    kind != "stride"
+                    and isinstance(rebuilt, torch.SymInt)
+                    and rebuilt.node.expr.free_symbols
+                    and not rebuilt.node.expr.is_Symbol
+                ):
+                    _REBUILT_SIZES.setdefault(
+                        cast("ShapeEnv", rebuilt.node.shape_env), set()
+                    ).add(rebuilt.node.expr)
+                return rebuilt
+            # What is left has no size to fix (_guard_unfaithful_results):
+            # it reads numbers of the caller, or data-dependent sizes.
+            originals = {}
+            for symbol in expr.free_symbols:
+                original = sym_remap.get(symbol)
+                if isinstance(original, torch.SymInt):
+                    # An explicit stride read, whose stride a guard fixed.
+                    literal = foreign_literal(original)
+                    original = original if literal is None else literal
+                originals[symbol] = original
+            if originals and all(
+                isinstance(o, (int, float)) for o in originals.values()
+            ):
+                # Numbers of the caller (an int argument): the expression
+                # at them, as the result's type.
+                value = expr.xreplace(
+                    {s: sympy.sympify(o) for s, o in originals.items()}
+                )
+                if value.is_number:
+                    # A remainder of floats alone is the kernel's value too:
+                    # for an int result, int() is the trunc that SymPy
+                    # dropped. Inside a larger expression (another
+                    # remainder's operand as well) nothing tells whether
+                    # one was.
+                    if _float_remainder(expr) and not (
+                        isinstance(expr, _REMAINDERS)
+                        and not any(_float_remainder(arg) for arg in expr.args)
+                    ):
+                        assert return_value is not None
+                        raise RuntimeError(
+                            "torch.compile cannot recover a result of "
+                            f"`{ast.unparse(return_value)}` from the kernel's "
+                            "trace: a remainder of floats inside a larger "
+                            "expression of number arguments"
+                        )
+                    return val.node.pytype(value)
+            if kind == "scalar" and any(
+                isinstance(o, _SYM_SCALAR_TYPES) and free_unbacked_symbols(o.node.expr)
+                for o in originals.values()
+            ):
+                # A data-dependent size of the caller, which no guard fixes:
+                # the hint below would be a made-up value. The size of a
+                # tensor keeps it, as before: the tensor has the size that
+                # the kernel computes, and the graph the made-up one
+                # (KNOWN_GAPS.md,
+                # torch-compile-makes-up-the-size-of-a-result-over-data-dependent-rows).
+                assert return_value is not None
+                raise exc.DataDependentOutputShapeNotSupported(
+                    op_desc=f"`{ast.unparse(return_value)}`"
+                )
             if bound.host_function.stable_alias_sources and expr.free_symbols:
                 unrepresented_alias_dimension = True
             return shape_env_size_hint(helion_shape_env, expr)
         return val
 
-    for spec in leaf_specs:
-        if spec["type"] == "tensor":
-            spec["shape"] = [_remap_or_resolve(s) for s in spec["shape"]]
-            spec["stride"] = [_remap_or_resolve(s) for s in spec["stride"]]
-        elif spec["type"] == "scalar":
-            sv = spec.get("scalar_value")
-            if isinstance(sv, _SYM_SCALAR_TYPES):
-                spec["scalar_value"] = _remap_or_resolve(sv)
+    with _tracing_symbolic_sizes():
+        for spec in leaf_specs:
+            if spec["type"] == "tensor":
+                spec["shape"] = [_remap_or_resolve(s, "size") for s in spec["shape"]]
+                spec["stride"] = [
+                    _remap_or_resolve(s, "stride") for s in spec["stride"]
+                ]
+            elif spec["type"] == "scalar":
+                sv = spec.get("scalar_value")
+                if isinstance(sv, _SYM_SCALAR_TYPES):
+                    spec["scalar_value"] = _remap_or_resolve(sv, "scalar")
 
-    mutated = _mutated_params(bound.host_function.body, bind_param_tensors)
-    # Numbers alone are constants of the capture, which keep no call.
-    stores_alone = (
-        not mutated
-        and all(spec["type"] != "tensor" for spec in leaf_specs)
-        and _stores_through_a_stack_tensor(bound.host_function.body)
-    )
-    if container_writes is None:
-        for alias_name in {n for n, _ in output_aliases.values()}:
-            if alias_name not in mutated:
-                mutated.append(alias_name)
-
-    keyword_spec: dict[str, Any] = {}
-    _record_direct_keyword_writes(bound, mutated, keyword_spec, supplied)
-    _record_container_writes(container_writes, mutated, keyword_spec)
     if (
         len(mutated) > 1
-        and _KEYWORD_WRITES not in keyword_spec
+        and not effectful
+        and _KEYWORD_WRITES not in result_spec
         and not container_writes
     ):
         storage_to_names: dict[int, list[str]] = {}
@@ -2021,26 +3359,17 @@ def infer_output_spec(
                     f"that share storage ({', '.join(shared_names)}) in a Helion kernel"
                 )
 
-    returning: dict[str, Any] = {
-        **keyword_spec,
-        "leaf_specs": leaf_specs,
-        "tree_spec_str": pytree.treespec_dumps(tree_spec),
-        "mutated_inputs": mutated,
-        "direct_aliases": direct_aliases,
-        _HOST_SEMANTIC_FINGERPRINT: host_semantic_fingerprint,
-        _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
-        _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
-    }
+    result_spec["leaf_specs"] = leaf_specs
+    result_spec["tree_spec_str"] = pytree.treespec_dumps(tree_spec)
+    result_spec["direct_aliases"] = direct_aliases
     if repeated_results:
-        returning["repeated_outputs"] = repeated_results
-    if stores_alone:
-        returning[_STACK_TENSOR_STORES_ALONE] = True
-    if missed_leaf and not mutated and all(s["type"] != "tensor" for s in leaf_specs):
-        returning[_UNRECORDED_CONTAINER_WRITE] = True
+        result_spec["repeated_outputs"] = repeated_results
     if bound.host_function.unresolved_storage_name is not None:
-        returning[_DEVICE_HOST_ALIAS_MUTATION] = True
+        result_spec[_DEVICE_HOST_ALIAS_MUTATION] = True
     if bound.host_function.stable_alias_sources:
-        unsafe = _capture_device_host_alias_writes(bound, args, mutated, spec=returning)
+        unsafe = _capture_device_host_alias_writes(
+            bound, effects, args, mutated, spec=result_spec
+        )
         if _host_result_metadata_is_unmodeled(bound.host_function):
             # Dynamo can consume metadata before functionalization. Check it
             # even if the call would also refuse a functional mutation.
@@ -2082,18 +3411,30 @@ def infer_output_spec(
                 )
             private_results.add(leaf.untyped_storage())
         if unsafe:
-            returning[_DEVICE_HOST_ALIAS_MUTATION] = True
-    return returning
+            result_spec[_DEVICE_HOST_ALIAS_MUTATION] = True
+    return result_spec
+
+
+def _literal_or_none(value: int | torch.SymInt) -> int | None:
+    return None if isinstance(value, torch.SymInt) else int(value)
 
 
 def _unwrap_arg(a: VariableTracker) -> object:
     """Extract a concrete/fake value from a single Dynamo VariableTracker."""
     if a.is_python_constant():
         return a.as_python_constant()
-    return pytree.tree_map(
-        lambda p: p.node.meta.get("example_value") if hasattr(p, "node") else p,
-        a.as_proxy(),
-    )
+
+    def unwrap(leaf: object) -> object:
+        if isinstance(leaf, torch.fx.Proxy):
+            leaf = leaf.node.meta.get("example_value")
+        # The isolated bind and the HOP both take Python scalar arguments.
+        # Guard scalar leaves, including those in containers. Passing a
+        # size explicitly specializes that expression, even in dynamic mode.
+        if isinstance(leaf, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+            return guard_scalar(leaf)
+        return leaf
+
+    return pytree.tree_map(unwrap, a.as_proxy())
 
 
 def _replace_direct_aliases(
@@ -2134,6 +3475,12 @@ def _children(spec: pytree.TreeSpec) -> list[pytree.TreeSpec]:
     return spec.children() if hasattr(spec, "children") else spec.children_specs
 
 
+# Before PyTorch made NamedTupleVariable a TupleVariable subclass, both
+# exposed the same ordered field trackers through .items.
+_SEQUENCE_TRACKERS = (ListVariable, TupleVariable, NamedTupleVariable)
+_CONTAINER_TRACKERS = (*_SEQUENCE_TRACKERS, ConstDictVariable)
+
+
 def _container_items(
     var: VariableTracker, spec: pytree.TreeSpec
 ) -> list[VariableTracker]:
@@ -2142,7 +3489,7 @@ def _container_items(
         return [var]
     if isinstance(var, ConstDictVariable):
         items = list(var.items.values())
-    elif isinstance(var, (ListVariable, TupleVariable)):
+    elif isinstance(var, _SEQUENCE_TRACKERS):
         items = var.items
     else:
         return [
@@ -2154,6 +3501,144 @@ def _container_items(
         for item, child in zip(items, _children(spec), strict=True)
         for leaf in _container_items(item, child)
     ]
+
+
+class _ProxyReferenceAnalysis(_ScalarReferenceAnalysis):
+    # FX proxies have no rounding methods, so emit the calls directly. The
+    # checks drop these once a PyTorch release gives Proxy __round__, __floor__
+    # and __ceil__ (pytorch/pytorch#210947, open when this was written).
+    if not hasattr(torch.fx.Proxy, "__round__"):
+
+        @staticmethod
+        def round_to_int(a: torch.fx.Proxy, dtype: torch.dtype) -> torch.fx.Proxy:
+            return a.tracer.create_proxy("call_function", round, (a,), {})
+
+        @staticmethod
+        def round_decimal(a: torch.fx.Proxy, b: int) -> torch.fx.Proxy:
+            return a.tracer.create_proxy("call_function", round, (a, b), {})
+
+    if not hasattr(torch.fx.Proxy, "__floor__"):
+
+        @staticmethod
+        def floor_to_int(x: torch.fx.Proxy, dtype: torch.dtype) -> torch.fx.Proxy:
+            return x.tracer.create_proxy("call_function", math.floor, (x,), {})
+
+        @staticmethod
+        def ceil_to_int(x: torch.fx.Proxy, dtype: torch.dtype) -> torch.fx.Proxy:
+            return x.tracer.create_proxy("call_function", math.ceil, (x,), {})
+
+
+def _constant_scalars(var: VariableTracker) -> VariableTracker:
+    """Replace the symbolic scalars of an argument by their guarded values.
+
+    A kernel compiles each value of a scalar argument as a constant
+    (``Kernel._specialization_key`` refuses a SymInt), so guard the value and
+    let Dynamo recompile when it changes: ``k(x, x.size(0))``, or a scalar
+    that another kernel returned.
+    """
+    if isinstance(var, variables.SymNodeVariable):
+        return variables.ConstantVariable.create(var.evaluate_expr())
+    if isinstance(var, NamedTupleVariable):
+        # Dynamo's clone() replays cached attributes as constructor
+        # arguments, which fails for a user-defined tuple. Keep the
+        # original field trackers and guard its scalars in _unwrap_arg.
+        return var
+    if isinstance(var, (TupleVariable, ListVariable)):
+        items = [_constant_scalars(item) for item in var.items]
+        if any(new is not old for new, old in zip(items, var.items, strict=True)):
+            return var.clone(items=items)
+    elif isinstance(var, ConstDictVariable):
+        entries = {key: _constant_scalars(item) for key, item in var.items.items()}
+        if any(entries[key] is not item for key, item in var.items.items()):
+            return var.clone(items=entries)
+    return var
+
+
+def _bind_operand_symbols(
+    tracer: SubgraphTracer, operands: dict[str, object]
+) -> dict[str, object]:
+    """Lift the kernel's operands into ``tracer`` and bind their symbols there.
+
+    The output spec is rebuilt from the symbols bound in the current tracer.
+    A nested tracer (a ``torch.cond`` branch, a nested compile region, an
+    ``autograd.Function`` forward) lifts an outer operand, and binds its
+    symbols, only when a node uses it.  Export binds no input symbols at
+    all, so bind the plain sizes and strides of the operands, and those of
+    the current tracer's inputs, as lazy reads: a slice of an input exposes
+    the input's size only compounded.
+    """
+    lifted = pytree.tree_map(tracer.maybe_lift_tracked_freevar_to_input, operands)
+    proxies = pytree.tree_leaves(lifted)
+    if tracer.is_export:
+        proxies.extend(tracer.input_name_to_proxy.values())
+    for proxy in proxies:
+        if isinstance(proxy, torch.fx.Proxy) and isinstance(
+            value := proxy.node.meta["example_value"], torch.Tensor
+        ):
+            tracer.track_produced_symints(value, proxy)
+    return lifted
+
+
+def _inside_cond(tracer: SubgraphTracer | None) -> bool:
+    while tracer is not None:
+        if tracer.source_target is torch.ops.higher_order.cond:
+            return True
+        tracer = tracer.parent
+    return False
+
+
+def _lookup_unbound_symbols(
+    tracer: SubgraphTracer, value: torch.SymInt | torch.SymFloat
+) -> list[sympy.Symbol]:
+    # Dynamo moved this method to _symbol_binding in pytorch/pytorch#211635.
+    # Both forms read value.node.expr and resolve any lazy proxies on tracer.
+    lookup = getattr(tracer, "lookup_unbound_symbols", None)
+    if lookup is not None:
+        return lookup(value)
+    binding = importlib.import_module("torch._dynamo._symbol_binding")
+    return binding.lookup_unbound_symbols(tracer, value)
+
+
+def _inexpressible_symbols(
+    tracer: SubgraphTracer, leaf_specs: list[dict[str, Any]]
+) -> set[sympy.Symbol]:
+    """Symbols of the output spec that the graph cannot keep symbolic.
+
+    Those that ``tracer`` has not bound (in export, a symbol that no operand
+    or input exposes as a plain size); those of an expression that the
+    proxies cannot give the value of (a size of the caller with a float
+    remainder in it that may have lost its trunc, passed through), which
+    is refused over a data-dependent size; and before
+    PyTorch 2.14, inside a ``torch.cond``, those of a stride with a ``Max``:
+    cond's output check there rejects the stride PyTorch gives a contiguous
+    ``[b, m // 2, n]`` (``n * Max(1, m // 2)``) for plain PyTorch ops as
+    well.
+    """
+    symbols: set[sympy.Symbol] = set()
+    for value in pytree.tree_leaves(leaf_specs):
+        if isinstance(value, _SYM_SCALAR_TYPES):
+            unbound = _lookup_unbound_symbols(tracer, value)
+            symbols.update(unbound)
+            expr = value.node.expr
+            if not _handles(expr) or _float_remainder(expr):
+                if free_unbacked_symbols(expr):
+                    raise exc.DataDependentOutputShapeNotSupported(
+                        op_desc=f"a result size `{expr}` of data-dependent sizes"
+                    )
+                symbols.update(cast("set[sympy.Symbol]", expr.free_symbols))
+    if not requires_torch_version("2.14") and _inside_cond(tracer):
+        for spec in leaf_specs:
+            for stride in spec.get("stride", ()):
+                if isinstance(stride, torch.SymInt):
+                    for term in stride.node.expr.atoms(Max):
+                        symbols.update(term.free_symbols)
+    return symbols
+
+
+def _specialize_symbols(shape_env: ShapeEnv, symbols: set[sympy.Symbol]) -> None:
+    """Guard each symbol to its value, making the sizes it is in static."""
+    for symbol in sorted(symbols, key=str):
+        guard_int(shape_env.create_symintnode(symbol, hint=None))
 
 
 class HelionKernelVariable(VariableTracker):
@@ -2194,11 +3679,14 @@ class HelionKernelVariable(VariableTracker):
     ) -> VariableTracker:
         """Handle a call to a Helion kernel during Dynamo tracing."""
         # Lazy import: higher_order_ops requires PyTorch >= 2.11 (checked in wrap_helion_kernel)
+        from helion._compiler._dynamo.higher_order_ops import helion_kernel_side_table
         from helion._compiler._dynamo.higher_order_ops import (
             helion_kernel_wrapper_mutation,
         )
 
         sig_params = self._kernel.signature.parameters
+        args = [_constant_scalars(arg) for arg in args]
+        kwargs = {name: _constant_scalars(arg) for name, arg in kwargs.items()}
 
         # Map positional args and kwargs to parameter names, partition into constants vs tensors
         param_vars = dict(zip(sig_params.keys(), args, strict=False))
@@ -2208,51 +3696,178 @@ class HelionKernelVariable(VariableTracker):
             for name, p in sig_params.items()
             if name in param_vars or p.default is not p.empty
         }
-        bind_args = tuple(bind_values.values())
         if self._inline is not None and not _writes_through_a_view(
-            self._kernel, bind_args, set(param_vars)
+            self._kernel, tuple(bind_values.values()), set(param_vars)
         ):
             return self._inline.call_function(tx, list(args), kwargs)
+        # Lift tensor defaults as graph operands and put the identity of
+        # named tuple defaults in the same cache key as supplied records.
         constant_args: dict[str, object] = {}
+        for name, param in sig_params.items():
+            if name in param_vars or param.default is param.empty:
+                continue
+            if not isinstance(param.default, (torch.Tensor, tuple, list, dict)):
+                continue
+            record = any(
+                pytree.is_namedtuple(v)
+                for v in pytree.tree_leaves(param.default, is_leaf=pytree.is_namedtuple)
+            )
+            if not record and not any(
+                isinstance(x, torch.Tensor) for x in pytree.tree_leaves(param.default)
+            ):
+                continue
+            if self.source is not None:
+                params = AttrSource(AttrSource(self.source, "signature"), "parameters")
+                source = AttrSource(GetItemSource(params, name), "default")
+                param_vars[name] = VariableBuilder(tx, source)(param.default)
+                bind_values[name] = _unwrap_arg(param_vars[name])
+            elif record:
+                constant_args[name] = param.default
+        bind_args = tuple(bind_values.values())
         tensor_args: dict[VariableTracker, VariableTracker] = {}
         container_specs: dict[str, str] = {}
-        for name, var in param_vars.items():
+
+        def pack_leaf(name: str, var: VariableTracker, value: object) -> None:
             if var.is_python_constant():
                 constant_args[name] = var.as_python_constant()
-            elif isinstance(var, (TupleVariable, ListVariable, ConstDictVariable)):
-                # Number leaves in the same order the binding uses when
-                # it reconstructs the container from graph operands.
-                spec = pytree.tree_structure(bind_values[name])
-                flat_items = _container_items(var, spec)
-                container_specs[name] = pytree.treespec_dumps(spec)
-                for i, item in enumerate(flat_items):
-                    mangled = f"{name}.{i}"
-                    if item.is_python_constant():
-                        constant_args[mangled] = item.as_python_constant()
-                    else:
-                        tensor_args[variables.ConstantVariable.create(mangled)] = item
+            elif isinstance(value, (int, float)):
+                # _unwrap_arg guarded this value, but the tracker is still symbolic.
+                constant_args[name] = value
             else:
                 tensor_args[variables.ConstantVariable.create(name)] = var
+
+        for name, var in param_vars.items():
+            value = bind_values[name]
+            if isinstance(var, _CONTAINER_TRACKERS) and not var.is_python_constant():
+                # Number leaves in the same order the binding uses when
+                # it reconstructs the container from graph operands.
+                leaves, spec = pytree.tree_flatten(value)
+                flat_items = _container_items(var, spec)
+                packed = helion_kernel_side_table.pack_record(value)
+                container_specs[name] = (
+                    packed[1] if packed is not None else pytree.treespec_dumps(spec)
+                )
+                for i, (item, leaf) in enumerate(zip(flat_items, leaves, strict=True)):
+                    pack_leaf(f"{name}.{i}", item, leaf)
+            else:
+                pack_leaf(name, var, value)
+        helion_kernel_side_table.pack_constants(constant_args)
         if container_specs:
             constant_args["__container_specs"] = container_specs
 
         # Emit HOP node into FX graph and unflatten output
-        output_spec = infer_output_spec(
-            self._kernel,
-            bind_args,
-            supplied=set(param_vars),
-            root_tracer=tx.output.is_root_tracer(),
+        bound_layouts: dict[int, _BoundLayout] = {}
+
+        def output_spec_of_call() -> dict[str, Any]:
+            bound_layouts.clear()
+            return infer_output_spec(
+                self._kernel,
+                bind_args,
+                supplied=set(param_vars),
+                root_tracer=tx.output.is_root_tracer(),
+                bound_layouts=bound_layouts,
+            )
+
+        output_spec = output_spec_of_call()
+        tracer = tx.output.current_tracer
+        tensor_proxies = _bind_operand_symbols(
+            tracer, ConstDictVariable(tensor_args).as_proxy()
         )
+        if symbols := _inexpressible_symbols(tracer, output_spec["leaf_specs"]):
+            # Make those sizes static, and bind again with them so that
+            # capture and lowering agree; Dynamo recompiles when they change.
+            _specialize_symbols(tx.output.shape_env, symbols)
+            output_spec = output_spec_of_call()
+        # The host wrapper looks the helper up again on every call. Guard
+        # both rebinding the global and replacing the function's code.
+        for helper in output_spec.pop(_RESULT_OFFSET_HELPERS, ()):
+            if self.source is None:
+                raise RuntimeError(_UNMODELED_RESULT_STRIDE)
+            module = AttrSource(AttrSource(self.source, "fn"), "__globals__")
+            callee = DictGetItemSource(module, helper)
+            install_guard(
+                callee.make_guard(GuardBuilder.FUNCTION_MATCH),
+                callee.make_guard(GuardBuilder.CLOSURE_MATCH),
+            )
+        for name, zero in output_spec.get(_RESULT_OFFSET_GUARDS, {}).values():
+            source = param_vars[name].source
+            if source is None:
+                raise RuntimeError(
+                    "Cannot guard the storage offset selecting a Helion result layout"
+                )
+            install_guard(
+                source.make_guard(partial(_install_zero_offset_guard, zero=zero))
+            )
+        # The lowering binds each tensor argument as this capture did: a
+        # literal where it bound one, a symbol where it traced one. The graph
+        # can differ by then. A later kernel's capture can specialize a size
+        # that this one traced as a symbol, and a guard on a compound size
+        # (s // 2 == 1) fixes it without making it a constant in the graph.
+        captured_layout: dict[str, _BoundLayout] = {}
+        for key, var in tensor_args.items():
+            value = _unwrap_arg(var)
+            if isinstance(value, torch.Tensor) and id(value) in bound_layouts:
+                captured_layout[key.as_python_constant()] = bound_layouts[id(value)]
+        output_spec[_CAPTURED_INPUT_LAYOUT] = captured_layout
+        # Nested tracers share their root's fake storages. Keep this table
+        # local to capture and out of both the graph and the kernel caches.
+        returned: _ReturnedStorages = vars(tx.output.root_tracer).setdefault(
+            "_helion_returned_storages", _ReturnedStorages()
+        )
+        if not output_spec.get(_EFFECTFUL) and returned.needs_original_inputs(
+            output_spec, tensor_args, tx
+        ):
+            output_spec[_EFFECTFUL] = True
+        # Keep the destination checks (in particular, non-overlapping
+        # coordinates) even when the ordered call needs no private copy.
         alias_frame_guard = _guard_accepted_host_alias(output_spec, tensor_args, tx)
-        guard_error = (
-            _KEYWORD_WRITE_ERROR
-            if _KEYWORD_WRITES in output_spec or _CONTAINER_WRITES in output_spec
-            else _DEVICE_HOST_ALIAS_MUTATION
+        written = (
+            _guard_effectful_inputs(output_spec, tensor_args, tx, returned)
+            if output_spec.get(_EFFECTFUL)
+            else []
         )
+
+        def guard_inputs() -> None:
+            if output_spec.get(_EFFECTFUL):
+                hop = next(
+                    node
+                    for node in reversed(tx.output.graph.nodes)
+                    if node.target is helion_kernel_wrapper_mutation
+                )
+                if tree_spec_str is not None:
+                    returned.record(hop, output_spec)
+                if written and tx.output.is_root_tracer():
+                    tx.output.add_graph_finalizer(
+                        partial(_order_frame_aliases, hop=hop, written=written)
+                    )
+                return
+            guard_other_frame_inputs(
+                tx,
+                alias_frame_guard,
+                helion_kernel_wrapper_mutation,
+                _KEYWORD_WRITE_ERROR
+                if _KEYWORD_WRITES in output_spec or _CONTAINER_WRITES in output_spec
+                else _DEVICE_HOST_ALIAS_MUTATION,
+            )
+
+        def proxy_expr(value: torch.SymInt | torch.SymFloat) -> object:
+            # Emit the arithmetic in Dynamo: older make_fx cannot rebuild e.g.
+            # a three-factor stride. The lookup resolves lazy symbol proxies.
+            unbound = _lookup_unbound_symbols(tracer, value)
+            assert not unbound, f"{value} has unbound symbols {unbound}"
+            expr = cast("sympy.Expr", value.node.expr)
+            return sympy_interp(_ProxyReferenceAnalysis, tracer.bound_symbols, expr)
+
+        leaf_specs = pytree.tree_map_only(
+            _SYM_SCALAR_TYPES, proxy_expr, output_spec["leaf_specs"]
+        )
+        output_spec["leaf_specs"] = leaf_specs
+        if written and not tx.output.is_root_tracer():
+            tensor_proxies.update(_nested_mutation_peers(tx, written, output_spec))
         hop_kwargs = {
             "kernel_idx": self._kernel_idx,
             "constant_args": constant_args,
-            "tensor_args": ConstDictVariable(tensor_args).as_proxy(),
+            "tensor_args": tensor_proxies,
             "output_spec": output_spec,
         }
 
@@ -2265,23 +3880,22 @@ class HelionKernelVariable(VariableTracker):
                 (),
                 hop_kwargs,
             )
-            guard_other_frame_inputs(
-                tx,
-                alias_frame_guard,
-                helion_kernel_wrapper_mutation,
-                guard_error,
-            )
+            guard_inputs()
             return variables.ConstantVariable.create(None)
 
         tree_spec = pytree.treespec_loads(tree_spec_str)
-        leaf_specs = cast("list[dict[str, object]]", output_spec["leaf_specs"])
         masks = [s["type"] == "scalar" for s in leaf_specs]
+        # Dynamo's sourceless builder only wraps bare symbols, not expressions.
+        const_values = []
+        for spec in leaf_specs:
+            value = spec.get("scalar_value")
+            if isinstance(value, torch.fx.Proxy):
+                value = variables.SymNodeVariable.create(tx, value)
+            const_values.append(value)
         ret_spec = _HopOutputSpec(
             treespec=tree_spec,
             masks_to_filter_const_values=masks if any(masks) else None,
-            const_values=[s.get("scalar_value") for s in leaf_specs]
-            if any(masks)
-            else None,
+            const_values=const_values if any(masks) else None,
         )
         result = _call_function_and_unflatten_output(
             cast("Any", tx),
@@ -2292,12 +3906,7 @@ class HelionKernelVariable(VariableTracker):
             ret_spec,
             None,
         )
-        guard_other_frame_inputs(
-            tx,
-            alias_frame_guard,
-            helion_kernel_wrapper_mutation,
-            guard_error,
-        )
+        guard_inputs()
         if container_specs and output_spec.get("direct_aliases"):
             param_vars.update(
                 (key.as_python_constant(), item) for key, item in tensor_args.items()

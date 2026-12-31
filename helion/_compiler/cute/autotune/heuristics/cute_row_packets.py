@@ -39,7 +39,7 @@ reduction loop, where a load gathers the row
 (``CuteLooplessVectorRowHeuristic``); a lone such row past one warp gets an
 eighth, one row per CTA (``CuteLaneSplitCtaRowHeuristic``).
 
-These families add candidates without changing defaults. They belong to
+The streamed-row default on SM107 also uses these packet proofs. The families belong to
 ``postprocess_seed_configs`` outside the ranked registry. The first five
 share a plan in ``row_packet_seed_configs``. After the existing seeds,
 the postprocessor also tries ``CuteEvictFirstRowsHeuristic`` on FP32
@@ -62,8 +62,11 @@ import torch
 
 from .....autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
 from .....exc import InvalidConfig
+from .....language import _tracing_ops
 from .....language.memory_ops import load as language_load
+from .....language.memory_ops import store as language_store
 from .....language.tile_ops import tile_index
+from .....language.view_ops import subscript as language_subscript
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ....compile_environment import _to_sympy
@@ -81,6 +84,7 @@ from .cute import _block_size_value_reachable
 from .cute import _cute_static_block_extent
 from .cute import _cute_tile_inner_block_dtype
 from .cute import _cute_tile_seed_vec_width_for_dtype
+from .cute import _device_l2_bytes
 from .cute import _device_num_sm
 from .cute import _has_one_sized_reduction_loop
 from .cute import _loads_32_byte_packets
@@ -2053,7 +2057,7 @@ class CuteWideRowReloadHeuristic(AutotunerHeuristic):
 
     @classmethod
     def get_seed_config(
-        cls, env: CompileEnvironment, device_ir: DeviceIR
+        cls, env: CompileEnvironment, device_ir: DeviceIR, *, chunk: int | None = None
     ) -> Config | None:
         spec = env.config_spec
         if (
@@ -2068,8 +2072,10 @@ class CuteWideRowReloadHeuristic(AutotunerHeuristic):
         plan = _row_plan(env, device_ir)
         if plan is None or plan.vec != 8:
             return None
-        # Cover the padded row in two trips with four or eight warps.
-        chunk = (1 << (plan.extent - 1).bit_length()) // 2
+        # The search seed covers the padded row in two trips. The streamed
+        # default uses the same packet and shared-vector proofs for its trip.
+        if chunk is None:
+            chunk = (1 << (plan.extent - 1).bit_length()) // 2
         threads = chunk // cls.ELEMENTS_PER_TRIP
         if (
             not 4 * WARP_THREADS <= threads <= 8 * WARP_THREADS
@@ -2139,3 +2145,200 @@ class CuteWideRowReloadHeuristic(AutotunerHeuristic):
         if not shared:
             return None
         return Config.from_dict(values | {"load_eviction_policies": policies})
+
+
+def streamed_row_default(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    full_chunks: Sequence[Config],
+    reload_seed: Config | None,
+) -> Config | None:
+    """Keep a large normalization's row in registers on SM107.
+
+    Use the packet families' existing layout and cache proofs. The fp32 path
+    processes 32 values per thread per trip for a max, sum and normalize.
+    The bf16 path holds at most 64 values per thread across the trips beside
+    a shared weight. Hint retention on the first stream load and on the
+    shared vector alone.
+    """
+    spec = env.config_spec
+    if (
+        spec.target_device_capability != (10, 7)
+        or not env.settings.static_shapes
+        or env.settings.autotune_config_overrides
+        or len(spec.block_sizes) != 1
+        or len(device_ir.rolled_reductions) != 1
+        or not full_chunks
+        or device_ir.has_atomic_ops()
+    ):
+        return None
+    plan = _row_plan(env, device_ir)
+    row = spec.block_sizes[0].block_id
+    rows = _cute_static_block_extent(env, row)
+    if plan is None or rows is None or plan.extent not in (2048, 4096, 8192):
+        return None
+    root = device_ir.graphs[device_ir.rolled_reductions[0].original_graph_id]
+    # Keep these schedules to the measured dataflows. A masked access,
+    # additional computation or another pass can change the register budget.
+    for node in root.graph.nodes:
+        if node.target in (language_load, language_store) and (
+            node.kwargs
+            or any(
+                v is not None
+                for v in node.args[2 if node.target is language_load else 3 :]
+            )
+        ):
+            return None
+    ops = tuple(
+        node.target
+        for node in root.graph.nodes
+        if node.op == "call_function"
+        and node.target
+        not in (
+            _tracing_ops._get_symnode,
+            _tracing_ops._host_tensor,
+            _tracing_ops._mask_to,
+            _tracing_ops._inductor_lowering_extra,
+        )
+    )
+    aten = torch.ops.aten
+    convert = torch.ops.prims.convert_element_type.default
+    if env.settings.fast_math and ops == (
+        language_load,
+        aten.amax.default,
+        aten.sub.Tensor,
+        aten.exp.default,
+        aten.sum.dim_IntList,
+        aten.div.Tensor,
+        language_store,
+    ):
+        dtype = torch.float32
+        packet = 16
+        seed = next(
+            (
+                c
+                for c in full_chunks
+                if c.get("num_threads")
+                == _seq_config_list(spec.num_threads, {row: 1, plan.block_id: 128})
+                and c.get("cute_independent_reduction")
+                and c.get("cute_replicated_reduction")
+            ),
+            None,
+        )
+        if seed is None:
+            return None
+        # Two warps for a short row, four for a full trip. Roll the
+        # longest row in two trips to keep each trip at 32 values per lane.
+        chunk = min(plan.extent, 4096)
+        values = deepcopy(seed.config) | {
+            "num_threads": _seq_config_list(
+                spec.num_threads, {row: 1, plan.block_id: chunk // 32}
+            ),
+            "reduction_loops": [chunk],
+            "cute_pdl": False,
+            "cute_warp_fp32_redux": True,
+        }
+        values.pop("cute_pdl_spread", None)
+    elif ops == (
+        language_load,
+        convert,
+        aten.mul.Tensor,
+        aten.mean.dim,
+        aten.add.Tensor,
+        aten.rsqrt.default,
+        language_subscript,
+        aten.mul.Tensor,
+        language_load,
+        convert,
+        aten.mul.Tensor,
+        convert,
+        language_store,
+        language_store,
+    ):
+        dtype = torch.bfloat16
+        packet = 32
+        # The ordinary two-trip seed has the 2048-element chunk only for
+        # 4096 columns. For the other widths prove the same chunk directly.
+        chunk = 2048
+        if plan.extent != 2 * chunk:
+            reload_seed = CuteWideRowReloadHeuristic.get_seed_config(
+                env, device_ir, chunk=chunk
+            )
+        if reload_seed is None:
+            return None
+        threads = max(64, plan.extent // 64)
+        # The row packet proof checks streams, but the shared weight does
+        # not carry the grid axis. It too needs a full aligned load.
+        assert device_ir.host_function is not None
+        with device_ir.host_function:
+            for access in _memory_accesses(device_ir):
+                if access is None:
+                    return None
+                tensor, _ = access
+                if (
+                    tensor.ndim == 1
+                    and tensor.dtype == dtype
+                    and not base_aligned_for_seed(env, tensor, packet)
+                ):
+                    return None
+        values = deepcopy(reload_seed.config) | {
+            "num_threads": _seq_config_list(
+                spec.num_threads, {row: 1, plan.block_id: threads}
+            ),
+            "cute_lane_unroll": chunk
+            // (threads * CuteWideRowReloadHeuristic.ELEMENTS_PER_TRIP),
+            "cute_reduction_reloads": _seq_config_list(
+                spec.cute_reduction_reloads, {plan.block_id: "register"}
+            ),
+        }
+    else:
+        return None
+    if (
+        rows * plan.extent * dtype.itemsize <= _device_l2_bytes(env)
+        or _row_packet_elements(env, device_ir, plan, packet, require_aligned_base=True)
+        != packet // dtype.itemsize
+    ):
+        return None
+    facts = device_ir.config_memory_op_facts(Config.from_dict(values))
+    streams = row_streams(spec, facts)
+    if len(streams) != 1:
+        return None
+    (slots,) = streams.values()
+    loads = [op for op in facts if op.kind == "load"]
+    stores = [op for op in facts if op.kind == "store"]
+    if len(loads) != 3 or len(slots) != (3 if dtype == torch.float32 else 2):
+        return None
+    if len(stores) != (1 if dtype == torch.float32 else 2):
+        return None
+    if any(
+        op.dtype != dtype
+        or op.subscript_block_ids != (row, None)
+        or op.subscript_extents != (rows, plan.extent)
+        or op.subscript_strides != (plan.extent, 1)
+        for op in (*loads[: len(slots)], stores[0])
+    ):
+        return None
+    if len(stores) == 2 and (
+        stores[1].dtype != torch.float32
+        or stores[1].subscript_block_ids != (row,)
+        or stores[1].subscript_strides != (1,)
+    ):
+        return None
+    policies = spec.load_eviction_policies.default()
+    for op in loads:
+        slot = op.eviction_index
+        if slot is None or not 0 <= slot < len(policies) or op.dtype != dtype:
+            return None
+        if slot == slots[0] or op.tensor_name not in streams:
+            policies[slot] = "l2_last"
+    values["load_eviction_policies"] = policies
+    candidate = Config.from_dict(values)
+    try:
+        normalized = spec.normalized_config(
+            Config.from_dict(spec.promoted_default_values(values))
+        )
+    except InvalidConfig:
+        return None
+    if any(normalized.get(k) != v for k, v in values.items()):
+        return None
+    return candidate

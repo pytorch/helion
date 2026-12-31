@@ -25,6 +25,7 @@ from .tile_dependency import kernel_evaluator
 from .tile_dependency import loop_carried
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
@@ -451,16 +452,24 @@ def graph_memory_access_storage_ids(
     return reads - {_THROUGH_POINTERS}, writes - {_THROUGH_POINTERS}
 
 
-def written_storage_ids(ir: DeviceIR) -> set[int]:
-    """The storages (by ``_storage_id``) that the device code may write in any
-    config, as far as its accesses tell. A tensor that the host code picks at run
-    time stands for each one that it may pick
-    (``CompileEnvironment.tensor_storage_alternatives``). What a device pointer
-    leads to is not known: a store to a stack tensor names the pointers and the
-    tensor that they are like, and writes neither."""
+def launch_storage_ids(tensor: torch.Tensor) -> set[int]:
+    """The storages (by ``_storage_id``) that ``tensor`` can have at a launch: one that
+    the host code picks at run time stands for each one that it may pick
+    (``CompileEnvironment.tensor_storage_alternatives``)."""
     from .compile_environment import CompileEnvironment
 
     env = CompileEnvironment.current()
+    return {
+        env.input_storage_aliases.get(id(storage), id(storage))
+        for storage in env.tensor_storage_alternatives(tensor)
+    }
+
+
+def written_storage_ids(ir: DeviceIR) -> set[int]:
+    """The storages (by ``_storage_id``) that the device code may write in any
+    config, as far as its accesses tell (``launch_storage_ids``). What a device
+    pointer leads to is not known: a store to a stack tensor names the pointers and
+    the tensor that they are like, and writes neither."""
     tensors: dict[int, torch.Tensor] = {}
     stored = {
         access.storage
@@ -473,10 +482,30 @@ def written_storage_ids(ir: DeviceIR) -> set[int]:
         )
     }
     return {
-        env.input_storage_aliases.get(id(storage), id(storage))
+        storage
         for written in stored - {_THROUGH_POINTERS}
-        for storage in env.tensor_storage_alternatives(tensors[written])
+        for storage in launch_storage_ids(tensors[written])
     }
+
+
+def reaches_past_arguments(ir: DeviceIR) -> bool:
+    """Whether a launch of the device code may wait for another rank's
+    (``hl.remote_barrier``, ``hl.make_async_remote_copy``) or write memory that no
+    argument holds, which device pointers lead to: those of a stack tensor, or the
+    operands of inline assembly with an effect (``st.global.u32 [$1], 0;``)."""
+    from ..language.distributed_ops import make_async_remote_copy
+    from ..language.distributed_ops import remote_barrier
+    from ..language.inline_asm_ops import inline_asm_elementwise
+
+    return any(
+        node.target is not inline_asm_elementwise or is_impure_node(node)
+        for info in ir.graphs
+        for target in (remote_barrier, make_async_remote_copy, inline_asm_elementwise)
+        for node in info.graph.find_nodes(op="call_function", target=target, sort=False)
+    ) or any(
+        _THROUGH_POINTERS in graph_accesses(ir.graphs, root_id).writes().storages()
+        for root_id in ir.root_ids
+    )
 
 
 def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
@@ -690,7 +719,11 @@ def flat_offset_loads() -> frozenset[object]:
 
 
 def mark_intra_loop_raw_barriers(
-    graphs: list[GraphInfo], root_graph_ids: list[int], backend: Backend
+    graphs: list[GraphInfo],
+    root_graph_ids: list[int],
+    backend: Backend,
+    *,
+    divergent_loops: Collection[Node] = (),
 ) -> None:
     """Mark the CTA barriers ``backend`` places: before each loop whose
     accesses meet those its earlier sibling loops issued since the last such
@@ -710,9 +743,11 @@ def mark_intra_loop_raw_barriers(
     and an access through device pointers may reach any storage.  A loop body
     starts with its own accesses pending, as an earlier iteration leaves them
     (with ``intra_loop_barriers_carry_iterations``, or where the loop reaches
-    through device pointers).  A hazard inside an ``hl.if`` or while body
-    where no barrier can go stays pending for the next uniform access (a CuTe
-    branch may diverge, and a barrier there deadlocks)."""
+    through device pointers).  A hazard inside an ``hl.if`` or while body where
+    no barrier can go stays pending for the next uniform access (a CuTe branch
+    may diverge, and a barrier there deadlocks).  So does one inside one of the
+    ``divergent_loops``, if the subscripts of the two accesses tell whether they
+    meet, which the backend's own pass compares.  Any other there is refused."""
     from ..language._tracing_ops import _for_loop
     from ..language._tracing_ops import _for_loop_step
     from .device_ir import ForLoopGraphInfo
@@ -757,6 +792,7 @@ def mark_intra_loop_raw_barriers(
         mark_in_divergent_control_flow=backend.supports_intra_loop_barriers(
             in_divergent_control_flow=True
         ),
+        divergent_loops=divergent_loops,
     )
     for graph_id in root_graph_ids:
         marker.written |= (
@@ -882,12 +918,21 @@ class _Pending:
             a._replace(loop=loop, stale=True, finished=finished) for a in self.accesses
         )
 
-    def conflicts(self, accesses: _Pending, *, reads: bool, proofs: _Proofs) -> bool:
-        """Whether one of ``accesses`` meets one of these pending ones."""
+    def conflicts(
+        self,
+        accesses: _Pending,
+        *,
+        reads: bool,
+        proofs: _Proofs,
+        unknown: bool = False,
+    ) -> bool:
+        """Whether one of ``accesses`` meets one of these pending ones, with
+        ``unknown`` one whose subscript does not tell so (``_subscripts_tell``)."""
         return any(
             _meets(earlier, later, reads=reads, proofs=proofs)
             for later in accesses.accesses
             for earlier in self.accesses
+            if not unknown or not _subscripts_tell(earlier, later)
         )
 
 
@@ -1360,6 +1405,27 @@ def _reaches(storage: int, storages: set[int]) -> bool:
     return storage in storages or _THROUGH_POINTERS in (storages | {storage})
 
 
+def _subscripts_tell(earlier: _Access, later: _Access) -> bool:
+    """Whether the subscripts of two accesses say if they reach one element.
+
+    They do in one tensor that has each element in a place of its own.  They do not
+    through two tensors, such as two views of one storage, through device pointers, or
+    where rows may overlap, as in an argument with strides that only the launch knows.
+    """
+    first, second = (
+        target.meta.get("val")
+        if isinstance(target := access.node.args[0], Node)
+        else None
+        for access in (earlier, later)
+    )
+    return (
+        first is not None
+        and first is second
+        and _THROUGH_POINTERS not in (earlier.storage, later.storage)
+        and _non_overlapping(earlier.node.args[0])
+    )
+
+
 def _meets(earlier: _Access, later: _Access, *, reads: bool, proofs: _Proofs) -> bool:
     """Whether ``later`` may touch an element another thread's ``earlier``
     access touched, one of the two a write: a read (or an atomic, which reads
@@ -1786,9 +1852,13 @@ class _IntraLoopRawBarrierMarker:
         backend: Backend,
         *,
         mark_in_divergent_control_flow: bool = True,
+        divergent_loops: Collection[Node] = (),
         mark: bool = True,
     ) -> None:
         self.graphs = graphs
+        # The loops that are divergent control flow (``Backend.divergent_loops``).
+        self.divergent_loops = divergent_loops
+        self.unsupported = backend.unsupported
         self.mark_in_divergent_control_flow = mark_in_divergent_control_flow
         self.atomics = backend.intra_loop_barriers_order_atomics
         self.reads = backend.intra_loop_barriers_order_reads
@@ -1817,20 +1887,31 @@ class _IntraLoopRawBarrierMarker:
         pending: _Pending,
         *,
         divergent: bool,
+        uneven: bool,
         markable: bool = True,
     ) -> None:
         """Order ``node`` (its ``accesses``) after the pending accesses it
         meets with a barrier before it, then add its accesses."""
         from ..language import memory_ops
 
+        allowed = self.mark_in_divergent_control_flow or not divergent
         if self.mark and node.meta.get(INTRA_LOOP_RAW_BARRIER_META):
             # Marked by an earlier walk of this graph: its barrier orders all.
             pending.clear()
         elif (
             markable
-            and pending.conflicts(accesses, reads=self.reads, proofs=self.proofs)
-            and (self.mark_in_divergent_control_flow or not divergent)
+            and (allowed or uneven)
+            and pending.conflicts(
+                accesses, reads=self.reads, proofs=self.proofs, unknown=not allowed
+            )
         ):
+            if not allowed:
+                raise self.unsupported(
+                    "an access that has to follow one through another view of the "
+                    "tensor, through device pointers or to rows that may overlap "
+                    "(static_shapes=True can rule that out), inside a loop that some "
+                    "threads may skip"
+                )
             self.barriered.add(node)
             if self.mark:
                 node.meta[INTRA_LOOP_RAW_BARRIER_META] = True
@@ -1860,8 +1941,18 @@ class _IntraLoopRawBarrierMarker:
         pending.update(accesses if self.reads else accesses.writes())
 
     def run_graph(
-        self, graph_id: int, start: _Pending, *, divergent: bool = False
+        self,
+        graph_id: int,
+        start: _Pending,
+        *,
+        divergent: bool = False,
+        uneven: bool = False,
     ) -> _Pending:
+        """What is pending behind the graph, with ``start`` pending ahead of it.
+
+        ``divergent``: inside a branch, a while body or one of ``divergent_loops``.
+        ``uneven``: inside one of those, but in no branch or while body.
+        """
         from ..language import memory_ops
         from ..language._tracing_ops import _for_loop
         from ..language._tracing_ops import _for_loop_step
@@ -1896,7 +1987,12 @@ class _IntraLoopRawBarrierMarker:
                     else self.atomics or node.target is memory_ops.load
                 )
                 self._access(
-                    node, accesses, pending, divergent=divergent, markable=markable
+                    node,
+                    accesses,
+                    pending,
+                    divergent=divergent,
+                    uneven=uneven,
+                    markable=markable,
                 )
                 continue
             if node.target is _if:
@@ -1919,12 +2015,19 @@ class _IntraLoopRawBarrierMarker:
                 if loop_info.needs_barrier_before:
                     pending.clear()
                 loop = tuple(loop_info.block_ids)
+                uneven_loop = uneven or (not divergent and node in self.divergent_loops)
+                skipped = divergent or uneven_loop
                 loop_pending = self.run_graph(
                     loop_graph_id,
                     self._iteration_start(
-                        pending, [loop_graph_id], loop, divergent=divergent
+                        pending,
+                        [loop_graph_id],
+                        loop,
+                        divergent=skipped,
+                        uneven=uneven_loop,
                     ),
-                    divergent=divergent,
+                    divergent=skipped,
+                    uneven=uneven_loop,
                 )
                 # Zero iterations preserve the input state.
                 issued = loop_pending.without(pending)
@@ -1960,6 +2063,7 @@ class _IntraLoopRawBarrierMarker:
         loop: tuple[int, ...],
         *,
         divergent: bool,
+        uneven: bool = False,
     ) -> _Pending:
         """What may be pending when an iteration of the loop over the block
         ids ``loop`` (none for a while loop) whose iteration walks
@@ -1978,7 +2082,9 @@ class _IntraLoopRawBarrierMarker:
         while True:
             pending = start
             for graph_id in graph_ids:
-                pending = probe.run_graph(graph_id, pending, divergent=divergent)
+                pending = probe.run_graph(
+                    graph_id, pending, divergent=divergent, uneven=uneven
+                )
             # What the iteration issued; what was pending before it stays.
             left = pending.without(start).carried(loop)
             if left.accesses.keys() <= start.accesses.keys():

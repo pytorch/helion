@@ -166,6 +166,18 @@ def _normalized(bound: object, config: helion.Config) -> helion.Config:
     return bound._normalized_config_copy(bound._normalize_config(config))  # pyrefly: ignore[missing-attribute]
 
 
+def _distinct_scale_configs(bound: object) -> list[helion.Config]:
+    # Every scale // scale folds to one. Random configs can therefore
+    # generate identical source, which the tuner correctly times once.
+    # These tests need four independent renders and four timings.
+    return [
+        _normalized(
+            bound, helion.Config.from_dict({"block_sizes": [width], "scale": 5})
+        )
+        for width in (64, 128, 256, 512)
+    ]
+
+
 def _probe_device_facts(facts: CudaDeviceFacts, conn: object) -> None:
     """Fork target: answer device queries from the facts, then try the driver."""
     facts.install()
@@ -1548,7 +1560,7 @@ class TestRenderPool(TestCase):
         search._prepare()
         provider = search.benchmark_provider
         assert isinstance(provider, LocalBenchmarkProvider)
-        complete = _configs(bound, 4)
+        complete = _distinct_scale_configs(bound)
         partial = [
             helion.Config(**{k: v for k, v in config.config.items() if k != "scale"})  # pyrefly: ignore[bad-argument-type]
             for config in complete[:2]
@@ -1882,6 +1894,12 @@ class TestRenderPool(TestCase):
         assert pool is not None
         self.assertEqual(pool.jobs, 1)
         pool.close()
+        # One config alone has a worker where the search asks for it.
+        self.assertIsNone(provider._render_ahead(configs[:1]))
+        provider.renders_one_in_worker = True
+        pool = provider._render_ahead(configs[:1])
+        assert pool is not None
+        pool.close()
 
     def test_adaptive_timeout_and_cache_key_ignore_the_workers(self) -> None:
         bound, args = _make_bound(
@@ -2141,7 +2159,7 @@ class TestRenderPoolTriton(TestCase):
         search._prepare()
         provider = search.benchmark_provider
         assert isinstance(provider, LocalBenchmarkProvider)
-        complete = _configs(bound, 4)
+        complete = _distinct_scale_configs(bound)
         configs = (
             [
                 helion.Config(

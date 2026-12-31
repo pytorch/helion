@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from typing import ClassVar
+from unittest.mock import Mock
 from unittest.mock import patch
 import warnings
 
@@ -31,6 +32,7 @@ from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.tunable_fragments import load_host_function
 from helion.autotuner.compiler_refinement import compiler_refinement_candidates
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
@@ -490,13 +492,16 @@ def test_a_workspace_stands_for_an_uninitialized_tensor_of_the_device_only() -> 
         (
             _divided_size,
             (torch.empty(96, 40),),
-            "partial = x.new_empty([blocks + 0 // _source_module._PROBE.ndim, n]",
+            "partial = x.new_empty([blocks + 0 // d, n], dtype=torch.float32)",
         ),
     ):
         bound = cpu_bind(kernel, arguments)
         host = _host(ast.parse(bound.to_code(_epilogue(bound))))
         text = ast.unparse(host)
         assert binding in text and _ROWS not in text
+        if kernel is _divided_size:
+            assert "d = _source_module._PROBE.ndim" in text
+            assert text.count("_source_module._PROBE.ndim") == 1
         # The call reads the partial tensor that the binding allocated.
         (fetch,) = _calls(host, "_cute_partial_sum_state")
         assert fetch.startswith("_cute_partial_sum_state(partial, (), (")
@@ -527,6 +532,18 @@ def test_a_workspace_stands_for_an_uninitialized_tensor_of_the_device_only() -> 
         "_cute_partial_sum_state((first, second), (), (40, 40), "
         "(((12, 40), (40, 1)), ((12, 40), (40, 1))))"
     )
+
+
+def test_partial_row_allocation_evaluates_the_divisor_at_launch() -> None:
+    x = torch.empty(64, 16)
+    bound = cpu_bind(_divided_size, (x,))
+    launcher = Mock()
+    entry = load_host_function(bound, _epilogue(bound), launcher)
+    # The binding saw a rank of two. A scalar in its place must still
+    # trigger the division by zero before the kernel can run.
+    with patch(f"{__name__}._PROBE", torch.empty(())), pytest.raises(ZeroDivisionError):
+        entry(x)
+    launcher.assert_not_called()
 
 
 def test_the_fetch_is_given_every_tensor_the_rewrite_leaves_unread() -> None:

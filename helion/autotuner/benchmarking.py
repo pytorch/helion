@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+from collections import Counter
 import contextlib
 import contextvars
 import dataclasses
@@ -15,6 +16,7 @@ import statistics
 import sys
 import tempfile
 import time
+from types import MethodType
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -2391,10 +2393,11 @@ def _kernel_trace_samples(
     ]
 
 
-# The kernel that delimits the calls of a ``kernel`` window, and its launcher
-# per CUDA device.
+# The kernel that delimits calls, its launcher per CUDA device, and the
+# sweep that identifies the cold timer's pin release in a short trace.
 _TRACE_MARKER = "helion_kernel_timer_marker"
 _trace_markers: dict[int, Callable[[], None]] = {}
+_TRACE_SWEEP = "helion_l2_sweep_evict_last"
 
 
 @functools.cache
@@ -2425,16 +2428,106 @@ def _trace_marker() -> None:
     launch()
 
 
+def _is_graph_replay(fn: Callable[[], object]) -> bool:
+    """A bound ``graph.replay`` method, as passed by the cold timer."""
+    return (
+        isinstance(fn, MethodType)
+        and isinstance(fn.__self__, torch.cuda.CUDAGraph)
+        and fn == fn.__self__.replay
+    )
+
+
+def _matches_repeated_trace(
+    names: list[str], unit: list[str], per_flush: int, *, short: bool
+) -> bool:
+    """Match whole units, allowing exactly one deletion when ``short``.
+
+    The flush and marker are ordered. Parallel kernels of a graph may
+    start in either order, so compare names with their multiplicities.
+    Only the names are compared this way. The timer reads the original
+    events in start order.
+    """
+    width = len(unit)
+    split = per_flush + 1
+    prefix = unit[:split]
+    kernels = sorted(unit[split:])
+
+    def matches(start: int) -> bool:
+        return (
+            names[start : start + split] == prefix
+            and sorted(names[start + split : start + width]) == kernels
+        )
+
+    # Remove complete units from both ends to isolate the short one.
+    left, right = 0, len(names)
+    while right - left >= width and matches(left):
+        left += width
+    if not short:
+        return left == right
+    while right - left >= width and matches(right - width):
+        right -= width
+    if right - left != width - 1:
+        return False
+    # The loss is either after an intact marker or in the ordered prefix.
+    partial = names[left:right]
+    if partial[:split] == prefix:
+        return Counter(partial[split:]) <= Counter(kernels)
+    return sorted(partial[per_flush:]) == kernels and any(
+        partial[:per_flush] == prefix[:i] + prefix[i + 1 :] for i in range(split)
+    )
+
+
+def _retry_short_trace(
+    run: Callable[[], None],
+    events: list[_TraceEvent],
+    *,
+    repeats: int,
+    per_flush: int,
+    width: int,
+    process_group_name: str | None = None,
+) -> list[_TraceEvent] | None:
+    """Collect once more only if one lost activity explains the whole trace.
+
+    The only prelude we retry is the cold timer's pin release, recognizable
+    by its sweep. A general prelude can itself issue different numbers of
+    kernels on successive calls.
+    """
+    if repeats < 2 or len(events) + 1 != repeats * width:
+        return None
+
+    # At least one end still holds a complete unit. Match names so a
+    # displaced marker or foreign work cannot be mistaken for a loss.
+    names = [event.name for event in events]
+    for unit in (names[:width], names[-width:]):
+        if unit[per_flush] != _TRACE_MARKER or unit.count(_TRACE_MARKER) != 1:
+            continue
+        if unit[1:per_flush] != [_TRACE_SWEEP] * (per_flush - 1):
+            continue
+        if not _matches_repeated_trace(names, unit, per_flush, short=True):
+            continue
+        if _kernel_timer_preconditions(process_group_name):
+            retry = _cuda_kernel_events(run)
+            if len(retry) == repeats * width and _matches_repeated_trace(
+                [event.name for event in retry], unit, per_flush, short=False
+            ):
+                return retry
+        break
+    return None
+
+
 def _traced_flush_events(
     clear_cache: Callable[[], None],
     di: Any,  # noqa: ANN401
     after: Callable[[], None] | None = None,
+    *,
+    prelude: TimedPrelude | None = None,
 ) -> tuple[int, int, int]:
     """The trace events ``clear_cache`` issues before a marker and those
     ``after`` issues behind it, from a trace of [``clear_cache``, marker,
     ``after``] twice, and the events of that trace; zeros when the trace is
     not that (the caller says what follows), as when events follow a marker
-    without an ``after`` (foreign work on the device)."""
+    without an ``after`` (foreign work on the device). When ``clear_cache``
+    includes a prelude, only a pin release can be retried."""
 
     def footprint() -> None:
         for _ in range(2):
@@ -2446,6 +2539,14 @@ def _traced_flush_events(
 
     _trace_marker()  # compiled outside the trace
     events = _cuda_kernel_events(footprint)
+    if after is None and len(events) % 2:
+        per_flush = 1 + int(l2_flush_sweep_enabled()) + int(prelude is not None)
+        events = (
+            _retry_short_trace(
+                footprint, events, repeats=2, per_flush=per_flush, width=per_flush + 1
+            )
+            or events
+        )
     markers = [
         index for index, event in enumerate(events) if event.name == _TRACE_MARKER
     ]
@@ -2466,7 +2567,7 @@ def _learn_flush_trace(
     clear_cache: Callable[[], None],
     di: Any,  # noqa: ANN401
 ) -> int:
-    """The trace events one flush issues, traced once per process (the first
+    """The trace events one flush issues, learned once per process (the first
     profiling session takes ~1 s to start); zero disables the timer for the
     process: no events (another tool holds the activity API) or a trace that
     is not [flush, marker] twice (foreign work on the device). Inside an
@@ -2522,7 +2623,7 @@ def _learn_prelude_flush_trace(
     """``_learn_flush_trace`` for a window behind ``prelude``, whose
     ``clear_cache`` is the flush and then the prelude's work
     (``_flush_then_prelude``): the events both issue before the marker,
-    traced once per prelude (its work is the same for every candidate); zero
+    learned once per prelude (its work is the same for every candidate); zero
     when the trace is not [flush, work, marker] twice. The flush alone keeps
     the footprint ``_learn_flush_trace`` learned. (Inside an
     ``l2_flush_sweep`` block that sweeps, the sweep runs between the two and
@@ -2530,7 +2631,7 @@ def _learn_prelude_flush_trace(
     traces = _prelude_traces()
     events = traces.get(prelude)
     if events is None:
-        events, _, traced = _traced_flush_events(clear_cache, di)
+        events, _, traced = _traced_flush_events(clear_cache, di, prelude=prelude)
         traces[prelude] = events
         if events == 0:
             _log.warning(
@@ -2865,6 +2966,12 @@ def _do_bench_kernel_durations(
     # its calls and its reading.
     samples: list[float] = []
     first_settled: list[float] = []
+    retried = False
+    retryable_flush = (
+        work is None
+        and grad_to_none is None
+        and per_flush == 1 + int(l2_flush_sweep_enabled()) + int(prelude is not None)
+    )
     for session in range(3):
         if session == 2 and (samples or first_settled):
             break
@@ -2877,6 +2984,48 @@ def _do_bench_kernel_durations(
             di.synchronize()
 
         events = _cuda_kernel_events(timed)
+        # A cold graph has a fixed set of launches. With one loss, at
+        # least one of the pin releases still precedes its marker.
+        cold_graph = (
+            retryable_flush
+            and prelude is not None
+            and traced_calls >= 2
+            and _is_graph_replay(benchmark_function)
+            and any(
+                before.name == _TRACE_SWEEP and after.name == _TRACE_MARKER
+                for before, after in itertools.pairwise(events)
+            )
+        )
+        if cold_graph and len(events) % traced_calls == 0:
+            # Even a truncated replay can still split at every marker.
+            width = len(events) // traced_calls
+            names = [event.name for event in events]
+            if width < per_flush + 2 or not _matches_repeated_trace(
+                names, names[:width], per_flush, short=False
+            ):
+                return unsplit(events, traced_calls)
+        elif cold_graph or (
+            # Ordinary calls may differ. Only retry an adaptive window
+            # one event below the minimum of one kernel per call.
+            retryable_flush
+            and fixed_repetitions is None
+            and len(events) + 1 == traced_calls * (per_flush + 2)
+        ):
+            width = (len(events) + 1) // traced_calls
+            if retried or width < per_flush + 2:
+                return unsplit(events, traced_calls)
+            retried = True
+            retry = _retry_short_trace(
+                timed,
+                events,
+                repeats=traced_calls,
+                per_flush=per_flush,
+                width=width,
+                process_group_name=process_group_name,
+            )
+            if retry is None:
+                return unsplit(events, traced_calls)
+            events = retry
         try:
             traced = _kernel_trace_samples(
                 events, traced_calls, per_flush, work_events, alone_runs
@@ -2954,6 +3103,7 @@ def _l2_sweep_kernel() -> Any:  # noqa: ANN401
         )
         tl.store(sink + program, tl.sum(values, axis=0))
 
+    assert helion_l2_sweep_evict_last.__name__ == _TRACE_SWEEP
     return helion_l2_sweep_evict_last
 
 
@@ -3029,7 +3179,9 @@ def _traced_candidate_window(
     ``probe_long_kernel`` a first launch longer than the windows is its own
     sample, read from the trace as every other. With ``fixed_repetitions``
     (the retry of a seed that ran into the benchmark timeout) exactly that
-    many calls are traced, without an estimate or a warmup.
+    many calls are traced, without an estimate or a warmup. For the cold
+    timer's graph replays behind a pin release, a session one activity
+    short may be discarded and collected once more.
 
     An event pair around one flushed launch reads the kernel's device time
     plus the launch latency (about 4.6 us on B200) in the event clock's
@@ -3117,7 +3269,9 @@ def do_bench(
     :param return_mode: The statistical measure to return. Options are "min", "max", "mean", "median", or "all". Default is "mean".
     :type return_mode: str
     :param fixed_repetitions: Skip adaptive estimation and time exactly this many
-        calls after the initial setup call.
+        calls after the initial setup call. For the cold timer's explicit CUDA
+        graph replays behind a pin release, a trace missing one activity can
+        require a second batch of replays to collect these samples.
     :param probe_long_kernel: Estimate from a single call first and reuse that
         probe as the timing sample when it already exceeds both timing windows;
         CuTe flash enables it for multi-second attention candidates. Between

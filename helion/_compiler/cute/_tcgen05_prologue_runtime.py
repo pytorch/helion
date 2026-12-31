@@ -167,18 +167,28 @@ def floordiv_nonneg(
     A power-of-two Python ``d`` is a right shift, another Python ``d`` the
     truncating ``arith.divsi`` (equal to the floor division when ``x >= 0``);
     anything else keeps the DSL's ``//``.
+
+    The result is the number of a tile. The offset of a tile can be Int64, its number is
+    Int32, as TMA's coordinates are. With an axis of one tile an Int64 number folds to a
+    constant::
+
+        gA_tma = cute.local_tile(tma_tensor_a, (256, 64), (cutlass.Int64(0), None))
+
+    and CuTe DSL 4.9.0 leaves an ``unrealized_conversion_cast`` that NVVM refuses.
     """
     if isinstance(x, int) or not isinstance(d, int):
         return cast("Any", x) // d
     numeric = cast("Any", x)
     if d == 1:
-        return numeric
-    if d & (d - 1) == 0:
-        return numeric >> (d.bit_length() - 1)
-    value = numeric.ir_value(loc=loc, ip=ip)
-    return type(numeric)(
-        arith.divsi(value, _const_like(d, value, loc=loc, ip=ip), loc=loc, ip=ip)
-    )
+        quotient = numeric
+    elif d & (d - 1) == 0:
+        quotient = numeric >> (d.bit_length() - 1)
+    else:
+        value = numeric.ir_value(loc=loc, ip=ip)
+        quotient = type(numeric)(
+            arith.divsi(value, _const_like(d, value, loc=loc, ip=ip), loc=loc, ip=ip)
+        )
+    return cutlass.Int32(quotient) if isinstance(quotient, cutlass.Int64) else quotient
 
 
 @dsl_user_op
@@ -403,6 +413,76 @@ def init_pipeline_barriers(
                         )
 
         if_generate(warp_idx == cutlass.Int32(warp), then_body, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def end_pass(
+    *barriers: object, tma: bool, loc: object = None, ip: object = None
+) -> None:
+    """End a pass of a loop whose body sets up ``barriers``: pipelines, or the
+    pointer of one mbarrier.
+
+    The next pass initializes the same mbarriers again. PTX leaves
+    ``mbarrier.init`` of a valid mbarrier undefined, and a GB300 hung. So lane ``i``
+    of warp 0 invalidates barrier ``i`` of each array, by a predicate:
+
+        @%p284 mbarrier.inval.shared.b64 [%r692];
+
+    No thread may use a barrier meanwhile. All threads meet before it, as the warps
+    of the TMA loads and of the MMA may still wait on the barriers in
+    ``producer_tail``. They meet again after it, as other threads may initialize the
+    barriers in the next pass.
+
+    With a branch around it instead (``elect_one``), ptxas 13.4 takes the addresses
+    of the kernel's TMA loads for different in each thread, too. It then issues such
+    a load in a loop over the threads:
+
+        UTMALDG.2D [UR8], [UR34], desc[URZ]        # with the predicate
+
+        0xef0: @P3 ELECT P4, URZ, PT               # with the branch
+        @UP1 UTMALDG.2D [UR4], [UR22], desc[URZ]
+        @P3 BRA.U.ANY 0xef0
+
+    Two matmuls in a loop took 143 instead of 96 us.
+
+    With ``tma``, the pass loads or stores through TMA. The next one may read what
+    this one stored, so the stores have to be in memory, and visible to TMA."""
+    if tma:
+        cute.arch.cp_async_bulk_wait_group(0, read=False, loc=loc, ip=ip)
+        cute.arch.fence_proxy("async.global", loc=loc, ip=ip)
+    cute.arch.sync_threads(loc=loc, ip=ip)
+
+    def then_body() -> None:
+        lane = cute.arch.lane_idx(loc=loc, ip=ip)
+        for owner in barriers:
+            if isinstance(owner, cute.Pointer):
+                arrays = [(owner, 1)]
+            else:
+                pipeline = cast("Any", owner)
+                arrays = [
+                    (array.mbarrier_base, array.num_stages)
+                    for array in (pipeline.sync_object_full, pipeline.sync_object_empty)
+                ]
+            for base, count in arrays:
+                assert count <= 32
+                cute.arch.inline_ptx(
+                    "mbarrier.inval.shared.b64 [{$r0}];",
+                    read_only_args=[
+                        cutlass.Int32(cast("Any", base).toint(loc=loc, ip=ip))
+                        + lane * cutlass.Int32(8)
+                    ],
+                    predicate=lane < cutlass.Int32(count),
+                    loc=loc,
+                    ip=ip,
+                )
+
+    warp_idx = cute.arch.make_warp_uniform(
+        cute.arch.warp_idx(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    if_generate(warp_idx == 0, then_body, loc=loc, ip=ip)
+    cute.arch.sync_threads(loc=loc, ip=ip)
+    if tma:
+        cute.arch.fence_proxy("async.global", loc=loc, ip=ip)
 
 
 @dsl_user_op

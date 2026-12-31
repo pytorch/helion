@@ -310,6 +310,60 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 with self.assertRaisesRegex(helion.exc.AutodiffNotSupported, reason):
                     helion.experimental.backward(kernel, g, x)
 
+    def test_the_gradient_sets_no_config_of_the_application(self):
+        """The gradient of a kernel that has not run gives the binding the default config.
+        If it counted as one from set_config(), every process would compile the functions
+        that call the kernel."""
+
+        @helion.kernel(autotune_effort="none")
+        def square(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] * x[t]
+            return out
+
+        x = torch.arange(128.0, device=DEVICE)
+        square.bind((x,))
+        dx = helion.experimental.backward(square, torch.ones_like(x), x)
+        torch.testing.assert_close(dx, 2 * x)
+        self.assertFalse(square._has_a_set_config())
+
+    def test_gradient_reads_the_tile_that_the_forward_runs(self):
+        """The config names another tile than the forward runs, or names it as
+        ``block_size``."""
+
+        def scaled(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0), block_size=hl.register_block_size(32, 32)):
+                out[t] = x[t] * t.block_size
+            return out
+
+        # A tile of 32 values, and of 1 for the only value of a loop.
+        for size, factor in ((64, 32), (1, 1)):
+            for config in ({"block_sizes": [1]}, {"block_size": 64}):
+                with self.subTest(size=size, config=config):
+                    kernel = helion.kernel(config=helion.Config(**config))(scaled)
+                    x = torch.arange(1.0, size + 1, device=DEVICE)
+                    torch.testing.assert_close(kernel(x), x * factor)
+                    dx = helion.experimental.backward(kernel, x, x)
+                    torch.testing.assert_close(dx, x * factor)
+
+    def test_gradient_takes_every_config_of_the_forward(self):
+        # A list in a tuple has no hash.
+        config = {"block_sizes": [8, 8], "loop_orders": ([0, 1],)}
+
+        @helion.kernel(config=helion.Config.from_dict(config))
+        def square(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for i, j in hl.tile(x.shape):
+                out[i, j] = x[i, j] * x[i, j]
+            return out
+
+        x = torch.arange(256.0, device=DEVICE).view(16, 16)
+        torch.testing.assert_close(square(x), x * x)
+        dx = helion.experimental.backward(square, torch.ones_like(x), x)
+        torch.testing.assert_close(dx, 2 * x)
+
     @onlyBackends(["triton"])
     def test_untuned_wide_cumsum_gradient_sizes_the_row_tile(self):
         @helion.kernel(autotune_effort="none")
@@ -552,6 +606,25 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         g = torch.ones_like(kernel(x, w))
         _, dw = helion.experimental.backward(kernel, g, x, w)
         torch.testing.assert_close(dw, 2 * g.flip([1]).cumsum(1).sum())
+
+    def test_broadcast_gradient_stays_in_its_reduction_tile(self):
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def chunks(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for m, n in hl.tile(x.shape, block_size=[4, 32]):
+                out[m, n] = x[m, n].sum(1, keepdim=True)
+            return out
+
+        def reference(x):
+            return torch.cat(
+                [
+                    part.sum(1, keepdim=True).expand_as(part)
+                    for part in x.split(32, dim=1)
+                ],
+                dim=1,
+            )
+
+        self._check_backward(chunks, reference, 1, shape=(8, 75))
 
     def test_broadcast_weight_gradient_without_scan(self):
         @helion.kernel(autotune_effort="none")

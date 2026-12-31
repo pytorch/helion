@@ -6,6 +6,7 @@ completed-scan reductions shared with the pointwise lowering."""
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import math
 from typing import TYPE_CHECKING
@@ -20,10 +21,10 @@ from ..ast_extension import statement_from_string
 from .fragment_context import Fragment
 from .fragment_context import FragmentContext
 from .fragment_context import _fragment_logical_shape
+from .fragment_domain import rectangular_shape
 from .register_snapshots import SnapshotOwner
 
 if TYPE_CHECKING:
-    import ast
     from collections.abc import Callable
 
     from torch.fx import Node
@@ -33,12 +34,17 @@ class FragmentScanEmitter(FragmentContext):
     """Associative scans and CTA reductions over staged fragments."""
 
     def scan_axis_extent(self, node: Node, source: Fragment, dim: int) -> str:
-        """Intersect physical/tile bounds with the scan producer's proved domain."""
+        """Intersect physical/tile bounds with the scan producer's proved domain.
+
+        A reshape of live elements in logical order moves the padding to the end of an
+        axis (``FragmentCompiler.compact_reshape``). Only the fragment's own predicates
+        tell, and a reverse scan would start on it.
+        """
         from .gather_domains import loop_domain_facts
 
         fake = cast("torch.Tensor", node.meta["val"])
         capacity = source.shape[dim]
-        extent = self.logical_axis_extent(fake, dim, capacity)
+        extent = tile = self.logical_axis_extent(fake, dim, capacity)
         logical = _fragment_logical_shape(
             self.env,
             cast("Node", node.args[1]),
@@ -50,6 +56,14 @@ class FragmentScanEmitter(FragmentContext):
             bound = logical[dim]
             if not self.env.known_nonnegative(sympy.Add(bound, -capacity)):
                 extent = f"min({extent}, {self.sym(bound)})"
+        if source.logical_domain is not None and node not in self.physical_views:
+            axes = tuple(self.df.new_var("fragment_scan_axis") for _ in source.shape)
+            live = rectangular_shape(
+                source.domain(axes), dict(zip(axes, source.shape, strict=True))
+            )
+            known = (str(capacity), ast.unparse(ast.parse(tile, mode="eval")))
+            if live is not None and str(live[dim]) not in known:
+                extent = f"min({extent}, {live[dim]})"
         return extent
 
     def serial_scan(self, node: Node, values: dict[Node, object]) -> Fragment:

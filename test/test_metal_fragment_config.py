@@ -823,6 +823,7 @@ class TestFragmentConfig(unittest.TestCase):
             ):
                 kernel.bind(args).to_code(config)
 
+    @pytest.mark.m5
     def test_factored_k(self) -> None:
         """int4_gemm's K held as per-thread parts (two codes to a byte) runs
         on fragments, the accumulator not transposed; on the 16x16 atom a

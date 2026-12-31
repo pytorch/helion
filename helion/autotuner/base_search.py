@@ -282,9 +282,10 @@ _FINAL_SELECTION_RESERVE_FRACTION = 0.25
 # the search found (``PopulationBasedSearch._shortlisted_pinned``).
 _FINAL_SELECTION_SEED_FLOOR = 4
 # Under a wall-clock budget the initial population spends at most this share
-# of the search phase (the budget minus the final-selection reserve) before it
-# is cut to the configs attempted so far, so the search generations that
-# refine the population's best keep at least as much time as it took (see
+# of what its first config leaves of the search phase (the budget minus the
+# final-selection reserve) before it is cut to the configs attempted so far, so
+# the search generations that refine the population's best keep at least as much
+# time as the rest of it took (see
 # ``PopulationBasedSearch._initial_population_budget``).
 _INITIAL_POPULATION_BUDGET_FRACTION = 0.5
 # Single-pass verification knobs the final selection does not read.
@@ -356,6 +357,10 @@ class _AutotunableKernel(Protocol):
         """
         ...
 
+    def run_ref_beside_config(self, args: Sequence[object], config: Config) -> object:
+        """What the kernel's own Python gives for ``args``, run eagerly."""
+        ...
+
     def format_kernel_decorator(self, config: Config, settings: Settings) -> str: ...
 
     def get_cached_path(self, config: Config | None = None) -> str | None: ...
@@ -417,6 +422,19 @@ class _AutotunableKernel(Protocol):
     def takes_other_tensor_objects(self) -> bool:
         """Whether a run may get other tensor objects on the memory of the caller's. Not
         an external kernel, which may need those themselves."""
+        return False
+
+    @property
+    def takes_launcher(self) -> bool:
+        """Whether a compiled config takes the ``_launcher`` that its launches go
+        through, as the code that Helion generates does. Not an external kernel's."""
+        return True
+
+    @property
+    def reaches_past_its_arguments(self) -> bool:
+        """Whether a launch may wait for another rank's, or write memory that no
+        argument holds, as far as the kernel's code tells: an external kernel's says
+        nothing."""
         return False
 
 
@@ -977,7 +995,6 @@ class BaseSearch(BaseAutotuner):
             raise exc.AutotuningDisallowedInEnvironment(
                 "while megakernel_timeline is set"
             )
-        self._prepared = True
         self._autotune_budget_start = time.perf_counter()
         self._budget_exceeded_logged = ()
         self._seed_random()
@@ -1100,6 +1117,8 @@ class BaseSearch(BaseAutotuner):
             )
         self.benchmark_provider.set_config_roles(self._search_config_roles())
         self.benchmark_provider.set_budget_exceeded_fn(self._autotune_budget_exceeded)
+        # Last: a provider that refuses the kernel does so again when asked again.
+        self._prepared = True
 
     def _is_restricted_search(self) -> bool:
         """Whether the search space is the user's pinned configs.
@@ -1543,14 +1562,47 @@ class BaseSearch(BaseAutotuner):
             try:
                 return self._autotune_and_log(skip_cache=skip_cache)
             finally:
+                if self._faulted is not None:
+                    self._faulted.release_opaque_functions()
                 self._restore_caller_random_state()
+
+    def _final_selection_in_worker(self) -> bool:
+        """Whether the final selection times its finalists in the benchmark
+        worker (``_final_selection_measurer``) rather than in this process."""
+        provider = self.benchmark_provider
+        return (
+            isinstance(provider, LocalBenchmarkProvider)
+            and provider.steady_window_benchmark_available()
+        )
+
+    def _kernel_timer_usable(self) -> bool:
+        """Whether the final selection can time ``kernel`` windows: the
+        benchmark worker times the finalists, the build and the process group
+        admit the trace (``kernel_timer_available``), and the worker's trace
+        works (``LocalBenchmarkProvider.worker_kernel_timer_available``).
+        Profiling sessions stay out of this process: one leaves the activity
+        API attached, slowing every later launch."""
+        provider = self.benchmark_provider
+        return (
+            self._final_selection_in_worker()
+            and isinstance(provider, LocalBenchmarkProvider)
+            # a wall-clock worker always flushes and ignores the regime
+            and not provider._subprocess_benchmark_uses_wall_clock()
+            and kernel_timer_available(self.kernel.env.process_group_name)
+            and provider.worker_kernel_timer_available()
+        )
+
+    @property
+    def _ranks_by_trace(self) -> bool:
+        """Whether the trial ranked its winner on a worker activity trace."""
+        return False
 
     @property
     def ranks_by_graph_replays(self) -> bool:
         """Whether this search ranked the config it returns on batched CUDA
         graph replays (``PopulationBasedSearch.replays_candidates``): the
         timer that the round picking among best-of-K trials reads them with
-        on ROCm (``AutotuneCacheBase._run_rebench_round``)."""
+        (``AutotuneCacheBase._run_rebench_round``)."""
         return False
 
     def _seed_random(self) -> None:
@@ -1833,9 +1885,12 @@ class BaseSearch(BaseAutotuner):
             inner_kernel, "_base_specialization_key"
         ):
             return hardware, None
+        from ..runtime.kernel import _without_default_dtype
         from .base_cache import _field_text
 
-        spec_key = inner_kernel._base_specialization_key(self.args)
+        spec_key = _without_default_dtype(
+            inner_kernel._base_specialization_key(self.args)
+        )
         # Compare in the exact form put() stores: the str of the raw key as
         # it outlives the process (``_field_text``). Normalizing the key as
         # an object tree is not equivalent: pytree rebuilds torch.Size as a
@@ -1847,7 +1902,8 @@ class BaseSearch(BaseAutotuner):
     def _find_similar_cached_configs(
         self, max_configs: int, *, config_spec_hash: str | None = None
     ) -> list[SavedBestConfig]:
-        """Return cached configs matching hardware and specialization.
+        """Return at most ``max_configs`` cached configs matching hardware and
+        specialization.
 
         Scans the local cache first; if more configs are needed and a remote
         backend is configured, queries it via ``RemoteCacheBackend.list()``
@@ -1862,7 +1918,8 @@ class BaseSearch(BaseAutotuner):
         from .base_cache import should_skip_cache
 
         if (
-            _requires_uncached_tuning(self.kernel, self.args)
+            max_configs <= 0
+            or _requires_uncached_tuning(self.kernel, self.args)
             or (self._skip_cache and self.config_spec.cute_flash_search_enabled)
             or should_skip_cache()
         ):
@@ -2440,6 +2497,14 @@ class PopulationBasedSearch(BaseSearch):
     # ``_initial_population_batch``): the batch methods keep their signatures
     # for callers that stub them and read the phase from here.
     _benchmarking_initial_population: bool = False
+    # Whether this search starts from what earlier searches of its kernel returned,
+    # and what they returned, newest first, while a cache runs it
+    # (``LocalAutotuneCache._run_search``). A ``from_best_available`` population
+    # looks for cached configs by itself.
+    starts_from_earlier_winners: bool = False
+    _earlier_winners: Sequence[Config] = ()
+    # What only those gave the initial population.
+    _given_by_earlier_searches: Sequence[PopulationMember] = ()
     # The promoted compiler default as this search times it, where the
     # backend has its kernel run the final selection's rounds
     # (``_resolve_defending_default``; set by ``_prepare``), and the
@@ -2559,6 +2624,103 @@ class PopulationBasedSearch(BaseSearch):
             self._terminal_refinement_members = ConfigCache()
         self._defending_default = self._resolve_defending_default()
         self._defending_source = None
+
+    @staticmethod
+    def _as_asked(
+        members: Sequence[PopulationMember],
+    ) -> list[tuple[PopulationMember, Config]]:
+        """Each of ``members`` with its config as it is now.  A batch leaves it with
+        the one that the user's ``autotune_config_filter`` makes of that."""
+        return [(member, _stored_config(member.config.config)) for member in members]
+
+    def _time_earlier_winners(
+        self,
+        members: list[PopulationMember],
+        visited: MutableSet[Config] | None,
+        asked: Iterable[Config],
+    ) -> tuple[list[tuple[PopulationMember, Config]], ...]:
+        """Time what earlier searches of the kernel returned, behind ``members``, the
+        first configs of this search (it asked for ``asked``), which are those it times
+        without them.  Returns the newest and the others, each with the config that was
+        asked for.  They join ``members`` and ``visited``, and the choice of the
+        candidates' timer in between (``_settle_candidate_timer``) can take configs out
+        of both.
+
+        The newest is timed also when ``autotune_budget_seconds`` is spent, and ahead of
+        that choice, which it can decide: the first configs of a search can all take
+        155 us, and it 34 us.
+
+        The others follow the choice, if a config ran by then, and get the share of what
+        is left that a batch of the initial population gets.  Ahead of it, 20 slow ones
+        take the time in which the new timer reads the first configs again, and a budget
+        that ends there costs the search a new benchmark worker, about 10 s.  In front
+        of the search's own configs, they take a short budget whole, and it returns one
+        of them."""
+        if not self._earlier_winners:
+            return [], []
+        tried = ConfigSet([*asked, *(member.config for member in members)])
+        pairs = self.config_gen.user_seed_flat_config_pairs(self._earlier_winners)
+        given: tuple[list[tuple[PopulationMember, Config]], ...] = ([], [])
+        for newest, winners in ((True, pairs[:1]), (False, pairs[1:])):
+            self._hold_earlier_winners([config for _flat, config in winners], members)
+            batch: list[PopulationMember] = []
+            for flat, _config in winners:
+                member = self.make_unbenchmarked(flat)
+                if member is not None and member.config not in tried:
+                    tried.add(member.config)
+                    batch.append(member)
+            if batch and (newest or not self._autotune_budget_exceeded()):
+                for member, config in self._time_winners(batch, members, newest):
+                    given[0 if newest else 1].append((member, config))
+                    members.append(member)
+                    # (the user's filter can make an older one of the newest)
+                    tried.add(member.config)
+                    if visited is not None:
+                        visited.add(config)
+            if newest:
+                self._settle_candidate_timer(members, visited)
+        return given
+
+    def _hold_earlier_winners(
+        self, winners: Sequence[Config], members: Sequence[PopulationMember]
+    ) -> None:
+        """Called before ``winners`` are timed.  Those among ``members`` already were.
+        A search that pins finalists pins them here."""
+
+    def _time_winners(
+        self,
+        batch: list[PopulationMember],
+        members: Sequence[PopulationMember],
+        newest: bool,
+    ) -> list[tuple[PopulationMember, Config]]:
+        """Time ``batch``, the newest earlier winner or the others, behind ``members``.
+        Returns those that were attempted."""
+        winners = self._as_asked(batch)
+        provider = self.benchmark_provider
+        exceeded = provider.budget_exceeded_fn
+        initial = self._benchmarking_initial_population
+        # (each of the two batches has a budget of its own)
+        self._benchmarking_initial_population = False
+        provider.renders_one_in_worker = True
+        try:
+            if newest:
+                provider.set_budget_exceeded_fn(lambda: False)
+            with (
+                contextlib.nullcontext()
+                if newest
+                else self._initial_population_budget(batch, "Earlier winners", 0)
+            ):
+                self.benchmark_population(
+                    batch,
+                    desc="Newest earlier winner" if newest else "Earlier winners",
+                    raise_if_no_viable_config=False,
+                    earlier=members,
+                )
+        finally:
+            provider.set_budget_exceeded_fn(exceeded)
+            provider.renders_one_in_worker = False
+            self._benchmarking_initial_population = initial
+        return [(m, asked) for m, asked in winners if m.perfs and m.status != "skipped"]
 
     def _default_defends_final_selection(self) -> bool:
         """``Backend.default_defends_final_selection`` of the kernel's
@@ -2889,6 +3051,17 @@ class PopulationBasedSearch(BaseSearch):
         budget = self.settings.autotune_budget_seconds
         if budget is None or not self._final_selection_enabled():
             return 0.0
+        most = _FINAL_SELECTION_RESERVE_FRACTION * budget
+        provider = self.benchmark_provider
+        if (
+            most < self._minimum_final_selection_seconds()
+            and isinstance(provider, LocalBenchmarkProvider)
+            and not provider.compiles_ahead
+        ):
+            # Not enough for any selection, which would then be skipped: 8 of 30
+            # seconds in which nothing ran.  (A precompile pool's batch, once
+            # started, finishes in them.)
+            return 0.0
         policy = self._final_selection_sizing_policy()
         return min(
             policy.estimated_seconds(
@@ -2897,7 +3070,7 @@ class PopulationBasedSearch(BaseSearch):
                 twins=self._twin_survivors(),
                 tiebreak_window_s=self._final_selection_tiebreak_window_s(policy),
             ),
-            _FINAL_SELECTION_RESERVE_FRACTION * budget,
+            most,
         )
 
     def _minimum_final_selection_seconds(self) -> float:
@@ -3937,6 +4110,7 @@ class PopulationBasedSearch(BaseSearch):
         *,
         desc: str = "Benchmarking",
         raise_if_no_viable_config: bool = True,
+        earlier: Sequence[PopulationMember] = (),
     ) -> list[PopulationMember]:
         """
         Benchmark multiple population members in parallel.  Members should be created with make_unbenchmarked.
@@ -3949,6 +4123,9 @@ class PopulationBasedSearch(BaseSearch):
             members: The list of population members to benchmark.
             desc: Description for the progress bar.
             raise_if_no_viable_config: See :meth:`BaseSearch.benchmark_batch`.
+            earlier: Members of batches before this one that the population does not
+                hold yet. One that failed takes the reading of a config of this batch
+                that has its code.
         """
         initial_population = self._benchmarking_initial_population
         budget = (
@@ -3982,7 +4159,7 @@ class PopulationBasedSearch(BaseSearch):
         self._settle_benchmarked_members(members, members)
         repairs = self.benchmark_provider.take_effective_source_repairs()
         if repairs:
-            self._apply_effective_source_repairs(repairs, members)
+            self._apply_effective_source_repairs(repairs, [*members, *earlier])
         return members
 
     @contextlib.contextmanager
@@ -4026,7 +4203,10 @@ class PopulationBasedSearch(BaseSearch):
 
     @contextlib.contextmanager
     def _initial_population_budget(
-        self, members: Sequence[PopulationMember]
+        self,
+        members: Sequence[PopulationMember],
+        name: str = "Initial population",
+        floor: int | None = None,
     ) -> Iterator[None]:
         """Cut the initial population to what its share of the budget affords.
 
@@ -4038,16 +4218,20 @@ class PopulationBasedSearch(BaseSearch):
         global budget check with its first-measurement exemption). The
         provider asks the installed budget hook before each config; this hook
         adds the population's own limit to the global one. Once two configs
-        (and the surface's floor, ``_initial_population_floor``) have been
+        (and ``floor``, or the surface's own, ``_initial_population_floor``) have been
         attempted and one config has been measured successfully, the average
-        wall time per config so far predicts whether the next one would push
-        the batch past ``_INITIAL_POPULATION_BUDGET_FRACTION`` of the search
-        phase (the budget minus the final-selection reserve, counted from the
-        batch's start, so a random fallback batch gets its own share); if so
-        the population stops there, logged once with the measured cost. The
-        configs never attempted come back ``skipped`` and the caller drops
-        them. A population that fits its share is untouched, so cheap kernels
-        keep their full population and search trajectory.
+        wall time per config after the first measured one predicts whether the
+        next one would push the batch past its share; if so the population stops
+        there, logged once with the measured cost. The share is
+        ``_INITIAL_POPULATION_BUDGET_FRACTION`` of what is left of the search
+        phase (the budget minus the final-selection reserve) when the first config
+        has been measured: that one also waits for the benchmark worker, which
+        takes five to ten seconds to start, and none behind it does. (A random
+        fallback batch has its own share by the same rule; where a config was
+        measured before it, its first attempt starts the count.) The configs never
+        attempted come back ``skipped`` and the caller drops them. A population that
+        fits its share is untouched, so cheap kernels keep their full population
+        and search trajectory.
 
         Where the configs are timed in the order in which their workers finish,
         those that compile sooner can overtake the ones an untuned kernel would run
@@ -4066,41 +4250,45 @@ class PopulationBasedSearch(BaseSearch):
         ):
             yield
             return
-        share = _INITIAL_POPULATION_BUDGET_FRACTION * (
-            budget - self._budget_reserve_seconds()
-        )
+        search_end = start + budget - self._budget_reserve_seconds()
         total = len(members)
-        floor = self._initial_population_floor(total)
-        # Each batch of the phase (the seeds, then a random fallback) gets
-        # the share from its own start.
+        if floor is None:
+            floor = self._initial_population_floor(total)
         phase_start = time.perf_counter()
-        deadline = phase_start + share
         metrics = self._autotune_metrics
         cut = False
+        # When the first config had been measured, and the attempts until then.
+        warm: tuple[float, int] | None = None
 
         def exceeded() -> bool:
-            nonlocal cut
+            nonlocal cut, warm
             if self._autotune_budget_exceeded() or cut:
                 return True
             attempted = provider.batch_configs_started
             # The cut only ever follows a measured config: with nothing
             # measured the provider would attempt a few more anyway, and
             # the message below is only logged when it stops the batch.
-            if (
-                attempted < 2
-                or provider.batch_leading_configs_started < floor
-                or metrics.num_successful_candidate_measurements == 0
-            ):
+            if metrics.num_successful_candidate_measurements == 0 or attempted == 0:
                 return False
             now = time.perf_counter()
-            per_config = (now - phase_start) / attempted
+            if warm is None:
+                warm = now, attempted
+            if attempted < 2 or provider.batch_leading_configs_started < floor:
+                return False
+            since, before = warm
+            if attempted == before:
+                return False
+            deadline = since + _INITIAL_POPULATION_BUDGET_FRACTION * (
+                search_end - since
+            )
+            per_config = (now - since) / (attempted - before)
             if now + per_config <= deadline:
                 return False
             cut = True
             self.log(
-                f"Initial population cut to {attempted} of {total} configs: "
+                f"{name} cut to {attempted} of {total} configs: "
                 f"{per_config:.1f}s per config (compile and benchmark) against "
-                f"the {share:.0f}s the initial population may take of the "
+                f"the {deadline - phase_start:.0f}s that it may take of the "
                 f"{budget}s budget; the search goes on from the configs measured "
                 "so far."
             )
@@ -4189,6 +4377,10 @@ class PopulationBasedSearch(BaseSearch):
         the outcome is summarized in one log line whatever
         ``autotune_ignore_errors`` says.
 
+        What earlier searches of the kernel returned is timed behind it and
+        joins ``members``, all but the newest of it behind the choice of the
+        timer if a config ran by then (``_time_earlier_winners``).
+
         Once the population has a reading, the search chooses the timer of
         its candidates (``_settle_candidate_timer``). A search that settles
         on the CUDA activity trace reads every member with a reading within
@@ -4207,14 +4399,35 @@ class PopulationBasedSearch(BaseSearch):
         that ran are quarantined first (``_apply_rebenchmark_timings``), so
         that no reading from before keeps one a finalist.
         """
+        asked = self._as_asked(members) if self._earlier_winners else []
         self._benchmark_initial_batch(
             members,
             desc=desc,
-            raise_if_no_viable_config=random_fallback_target is None,
+            raise_if_no_viable_config=random_fallback_target is None
+            and not self._earlier_winners,
             visited=visited,
         )
         ran = [member for member in members if math.isfinite(member.perf)]
+        compile_error = (
+            self.benchmark_provider.take_no_viable_config_error()
+            if self._earlier_winners
+            else None
+        )
+        newest, others = self._time_earlier_winners(
+            members, visited, [config for m, config in asked if m.status != "skipped"]
+        )
+        given = [*newest, *others]
+        if compile_error is not None and not any(
+            math.isfinite(member.perf) for member, _asked in given
+        ):
+            # (the error that the batch raises without them)
+            if self.benchmark_provider.prelude_failure_cascade() is not None:
+                raise exc.NoConfigFound from compile_error
+            raise compile_error
+        self._given_by_earlier_searches = [member for member, _asked in given]
         if random_fallback_target is None or ran:
+            # (Chosen behind the newest earlier winner, if a config ran by then.  An
+            # older one can be the first that does.)
             self._settle_candidate_timer(members, visited)
             # Settling can fail the seeds that ran: one whose reading on
             # the new timer left a sticky device error reads infinite from
@@ -4475,6 +4688,10 @@ class PopulationBasedSearch(BaseSearch):
             "this search's candidates by their kernels' durations in the CUDA "
             "activity trace"
         )
+
+    @property
+    def _ranks_by_trace(self) -> bool:
+        return self.traces_candidates
 
     @property
     def ranks_by_graph_replays(self) -> bool:
@@ -5670,6 +5887,29 @@ class PopulationBasedSearch(BaseSearch):
             return []
         return [timed]
 
+    def _timed_module(self, member: PopulationMember) -> str | None:
+        """The generated module that the search timed for ``member``, read from the
+        file that it was loaded from.  None where the kernel names no such file, or
+        where the text in it is not the one that ``member.fn`` was made from, by the
+        hash that the backend attached to the function.
+
+        A render takes seconds for a kernel of many loops, and the finalists would
+        render here one after the other: 72 s of a search over 127 zero fills in one
+        launch."""
+        path = self.kernel.get_cached_path(member.config)
+        if path is None:
+            return None
+        backend = self.config_spec.backend
+        timed = backend.generated_source_hash(member.fn)
+        if timed is None:
+            return None
+        try:
+            # (bytes that are no text any more have another hash below)
+            module = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return module if backend.rendered_source_hash(module) == timed else None
+
     def _prefer_backend_preference_within_tolerance(
         self,
         after: PopulationMember,
@@ -5696,7 +5936,8 @@ class PopulationBasedSearch(BaseSearch):
         the hook is a class method, so no backend instance is needed, and a
         search built around a stand-in spec ranks by the real backend's rule.
         The hook reads a finalist's lowering off its rendered module, which
-        it asks for on demand (``BoundKernel.to_code``, once per finalist).
+        it asks for on demand: the one that the search timed
+        (``_timed_module``), else a new render (``BoundKernel.to_code``).
         """
         from .._compiler.backend_registry import get_backend_class
 
@@ -5710,7 +5951,11 @@ class PopulationBasedSearch(BaseSearch):
 
                 def source() -> str:
                     if config not in sources:
-                        sources[config] = self.kernel.to_code(config) or ""
+                        sources[config] = (
+                            self._timed_module(member)
+                            or self.kernel.to_code(config)
+                            or ""
+                        )
                     return sources[config]
 
                 ranks[config] = hook(config, source)
@@ -6285,32 +6530,6 @@ class PopulationBasedSearch(BaseSearch):
             return self.args
         return _clone_args(
             self.args, self.kernel.env.process_group_name, idx_to_clone=mutated
-        )
-
-    def _final_selection_in_worker(self) -> bool:
-        """Whether the final selection times its finalists in the benchmark
-        worker (``_final_selection_measurer``) rather than in this process."""
-        provider = self.benchmark_provider
-        return (
-            isinstance(provider, LocalBenchmarkProvider)
-            and provider.steady_window_benchmark_available()
-        )
-
-    def _kernel_timer_usable(self) -> bool:
-        """Whether the final selection can time ``kernel`` windows: the
-        benchmark worker times the finalists, the build and the process group
-        admit the trace (``kernel_timer_available``), and the worker's trace
-        works (``LocalBenchmarkProvider.worker_kernel_timer_available``).
-        Profiling sessions stay out of this process: one leaves the activity
-        API attached, slowing every later launch."""
-        provider = self.benchmark_provider
-        return (
-            self._final_selection_in_worker()
-            and isinstance(provider, LocalBenchmarkProvider)
-            # a wall-clock worker always flushes and ignores the regime
-            and not provider._subprocess_benchmark_uses_wall_clock()
-            and kernel_timer_available(self.kernel.env.process_group_name)
-            and provider.worker_kernel_timer_available()
         )
 
     def _traceable(self, regime: str | None) -> str | None:

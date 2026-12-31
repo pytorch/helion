@@ -951,7 +951,7 @@ def _refusal(
             )
         )
     for name in packets:
-        context.vec_loads[name, "pointer", None] = ("packet", torch.float32)
+        context.vec_loads[name, "pointer", None, 4] = ("packet", torch.float32)
     return component_group_refusal(
         site,
         context,

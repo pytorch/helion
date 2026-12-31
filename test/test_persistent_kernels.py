@@ -4,6 +4,7 @@ import ast
 from types import SimpleNamespace
 import unittest
 
+import pytest
 import torch
 
 import helion
@@ -1171,6 +1172,7 @@ class TestPersistentKernels(RefEagerTestBase, TestCase):
         self.assertIn("disallow_acc_multi_buffer=False", code_combined)
         self.assertIn("flatten=False", code_combined)
 
+    @pytest.mark.sm120
     @skipIfNotCUDA()
     @skipIfCudaCapabilityLessThan(
         (12, 0), reason="Warp specialization requires CUDA capability >= 12.0"
@@ -1196,7 +1198,12 @@ class TestPersistentKernels(RefEagerTestBase, TestCase):
             range_warp_specializes=[True],
         )
         torch.testing.assert_close(result_warp, expected)
-        self.assertIn("warp_specialize=True", code_warp)
+        if _get_backend() == "cute":
+            # CuTe accepts the hint but uses a typed range, not tl.range.
+            self.assertIn(_BLOCKED_PID_LOOP, code_warp)
+            self.assertNotIn("warp_specialize=", code_warp)
+        else:
+            self.assertIn("warp_specialize=True", code_warp)
 
     @skipIfRefEager("Code pattern checking not applicable in ref eager mode")
     def test_data_dependent_tile_bounds_forces_persistent(self):

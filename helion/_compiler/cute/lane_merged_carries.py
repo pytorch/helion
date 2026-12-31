@@ -37,6 +37,11 @@ does an update ``mask_loop_carries`` leaves unmasked
 of the tile's lanes, then another change of the carry after the ``if``),
 whose padded lanes keep their loads' fill values.
 
+A carry with ``tile.block_size // k`` elements of the loop's own tile, which a
+half of ``hl.split`` has too, is one scalar per thread as well, and the check
+refuses it where a pass reads what the pass before gave, or anything behind the
+loop reads it.
+
 The check records each sum it admits with the blocks its carry folds and
 the thread-block-cluster width its loop divides each by
 (``CuteLaneState.lane_merged_carry_sums``).  What the loop left in a thread
@@ -60,8 +65,13 @@ from ...language._tracing_ops import _mask_select
 from ...language._tracing_ops import _mask_to
 from ...language._tracing_ops import _new_var
 from ...language._tracing_ops import _phi
+from ...language._tracing_ops import _while_loop
 from ...language.creation_ops import full
 from ..compile_environment import CompileEnvironment
+from ..device_ir import IfGraphInfo
+from ..device_ir import RootGraphInfo
+from ..device_ir import control_flow_calls
+from ..device_ir import control_flow_child_graph_ids
 from ..node_masking import CARRIES_LEFT_UNMASKED_META
 from ..node_masking import CARRIES_READING_TILE_LANES_META
 from ..node_masking import METADATA_TARGETS
@@ -70,8 +80,16 @@ from ..node_masking import loop_carries
 from ..node_masking import skip_copies
 from ..reduction_strategy import reduction_acc_dtype
 from .lane_cluster_split import loop_cluster_n
+from .view_subtile import graphs_run
+from .view_subtile import graphs_with_arguments
+from .view_subtile import merged_values
+from .view_subtile import part_dims
+from .view_subtile import passes
+from .view_subtile import tests_of
 
 if TYPE_CHECKING:
+    from torch.fx import Graph
+
     from ..device_ir import ForLoopGraphInfo
     from ..inductor_lowering import CodegenState
     from ..node_masking import LoopCarry
@@ -109,6 +127,20 @@ def check_lane_merged_carries(
     carry_sums = device_function.cute_state.lanes.lane_merged_carry_sums
     for carry in loop_carries(loop, info.graph):
         value = carry.placeholder.meta.get("val")
+        if (parts := part_dims(carry.placeholder, lane_looped)) and _is_read(
+            state, carry
+        ):
+            # for tile_offset in range(...):
+            #     for lane in range(2):
+            #         out[tile_offset // 2 + (thread * 2 + lane) // 2] = v
+            #         v = x[...]      # the next lane stores it
+            raise exc.BackendUnsupported(
+                "cute",
+                f"loop carry {carry.phi.name} has dim {parts[0]} with a part of its own "
+                "loop's block (tile.block_size // k elements, or a half of hl.split), "
+                "whose threads each run the loop's body once for each of several lanes: "
+                "a later lane would read what an earlier one of the same pass gave",
+            )
         dim_blocks = _dim_blocks(value, lane_looped)
         if not dim_blocks:
             continue
@@ -246,8 +278,6 @@ def _additive(state: CodegenState, update: Node, carry: Node) -> str | None:
 def _branch_input(state: CodegenState, item: Node, carry: Node) -> Node | str:
     """The ``if`` argument, a value of ``carry``, whose additive update the
     branch output ``item`` is, or why it is none."""
-    from ..device_ir import IfGraphInfo
-
     if_node = cast("Node", item.args[0])
     if_info = state.get_graph(if_node.args[1])
     assert isinstance(if_info, IfGraphInfo)
@@ -300,6 +330,104 @@ def _is_zero(node: object) -> bool:
 
 def _element_users(node: Node) -> list[Node]:
     return [user for user in node.users if user.target not in METADATA_TARGETS]
+
+
+def _is_read(state: CodegenState, carry: LoopCarry) -> bool:
+    """Whether an operation reads what a pass finds in ``carry``, in the loop or behind
+    it.  A copy, a merge and a loop or a branch that only gives the variable a new value,
+    or none, are no reads, and neither is one in an arm that the config rules out:
+
+        for tile in hl.tile(n):
+            if flag > 0:
+                part = x[tile_m, places]
+                out[tile_m, places] = part"""
+    config = state.device_function.config
+    callers: dict[Graph, list[Node]] = {}
+    for info in state.codegen.codegen_graphs:
+        for statement in control_flow_calls(info.graph):
+            for graph_id in graphs_run(statement, config):
+                graph = state.get_graph(graph_id).graph
+                callers.setdefault(graph, []).append(statement)
+
+    def runs(graph: Graph) -> bool:
+        return any(runs(caller.graph) for caller in callers.get(graph, ())) or any(
+            info.graph is graph and isinstance(info, RootGraphInfo)
+            for info in state.codegen.codegen_graphs
+        )
+
+    if not runs(carry.placeholder.graph):
+        return False
+    pending, seen = [carry.placeholder, carry.result], {carry.placeholder, carry.result}
+    while pending:
+        value = pending.pop()
+        # The graph of a ``while`` loop's test may give back a value that it takes.
+        if any(
+            value in tests_of(statement, state.get_graph)
+            for statement in (*value.users, *callers.get(value.graph, ()))
+            if control_flow_child_graph_ids(statement)
+        ):
+            return True
+        for user in _element_users(value):
+            if user.target is _phi and value not in merged_values(user, config):
+                continue
+            if user.target in (_new_var, _phi):
+                shown = [user]
+            elif user.op == "output":
+                shown = [
+                    node
+                    for caller in callers.get(value.graph, ())
+                    for node in _shown_by(state, caller, value)
+                ]
+            elif control_flow_child_graph_ids(user):
+                shown = _shown_by(state, user, value)
+            else:
+                return True
+            pending += [node for node in shown if node not in seen]
+            seen.update(shown)
+    return False
+
+
+def _shown_by(state: CodegenState, statement: Node, value: Node) -> list[Node]:
+    """What holds ``value``, which the loop or the branch ``statement`` takes or one of
+    its graphs gives back: the inputs of its graphs, also of a loop's next pass, and its
+    results."""
+    live = graphs_run(statement, state.device_function.config)
+    given = [value]
+    if _is_if(statement):
+        info = state.get_graph(statement.args[1])
+        assert isinstance(info, IfGraphInfo)
+        sources = info.result_nodes(statement, state.get_graph)
+        half = len(sources) // 2
+        sources = [
+            source if statement.args[1 + index // half] in live else None
+            for index, source in enumerate(sources)
+        ]
+    else:
+        body = state.get_graph(statement.args[statement.target is _while_loop]).graph
+        (output,) = body.find_nodes(op="output")
+        sources = cast("list[object]", output.args[0])
+        if passes(statement, state.device_function.config) not in (0, 1):
+            given += [
+                other.init
+                for other in loop_carries(statement, body)
+                if other.update is value
+            ]
+    return [
+        placeholder
+        for graph_id, values in graphs_with_arguments(statement)
+        if graph_id in live
+        for placeholder, argument in zip(
+            state.get_graph(graph_id).graph.find_nodes(op="placeholder"),
+            values,
+            strict=True,
+        )
+        if argument in given
+    ] + [
+        result
+        for result in statement.users
+        if result.target is operator.getitem
+        and sources[cast("int", result.args[1])] is value
+    ]
 
 
 def _reads(arg: object, placeholder: Node) -> bool:

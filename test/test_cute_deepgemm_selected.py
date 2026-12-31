@@ -1127,7 +1127,7 @@ def test_grouped_worklist_nm_codegen_backstop_rejects_generated_smem() -> None:
                 helion.exc.BackendUnsupported,
                 match=(
                     "tcgen05 grouped worklist proved allocations require "
-                    "246784 bytes of per-CTA SMEM, exceeding the 1-byte capacity"
+                    "246372 bytes of per-CTA SMEM, exceeding the 1-byte capacity"
                 ),
             ),
         ):

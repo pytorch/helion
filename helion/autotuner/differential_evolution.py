@@ -90,6 +90,9 @@ class DifferentialEvolutionSearch(PopulationBasedSearch):
         if initial_population_strategy is None:
             initial_population_strategy = InitialPopulationStrategy.FROM_RANDOM
         self.initial_population_strategy = initial_population_strategy
+        self.starts_from_earlier_winners: bool = (
+            initial_population_strategy == InitialPopulationStrategy.FROM_RANDOM
+        )
         self.best_available_pad_random = best_available_pad_random
         self.population_size = population_size
         self.max_generations = max_generations

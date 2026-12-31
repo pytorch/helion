@@ -7,11 +7,13 @@ from unittest import mock
 import pytest
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
+from torch._dynamo.testing import CompileCounterWithBackend
 
 import helion
 from helion import exc
 from helion._compat import requires_torch_version
 from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler._dynamo.variables import _EFFECTFUL
 from helion._compiler._dynamo.variables import infer_output_spec
 from helion._compiler._dynamo.variables import torch_compile_captures_kernel_hop
 from helion._compiler.compile_environment import CompileEnvironment
@@ -76,6 +78,120 @@ def test_a_stable_reference_has_the_same_pointer_and_non_dense_stride() -> None:
                 helion.Config(block_sizes=[2, 4]), output_origin_lines=False
             )
             assert "_host_tensor" not in source
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _write_selected_call(x):
+    op = torch.clone if x.storage_offset() == 0 else torch.detach
+    dst = op(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(x.numel(), block_size=4):
+        dst[t] = 9.0
+        out[t] = 1.0
+    return out
+
+
+def test_selected_call_keeps_possible_storage_owners() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def write(x, y, z, fallback, other):
+        def apply(a, b):
+            op = a.clone if a.storage_offset() == 0 else b.detach
+            return op()
+
+        dst = apply(x, y)
+        fn = torch.clone if other.storage_offset() == 0 else torch.detach
+        operand = z if other.storage_offset() == 0 else fallback
+        kw = fn(input=operand)
+        private = fn(other.clone())
+        for t in hl.tile(x.numel(), block_size=4):
+            dst[t] = 1.0
+            kw[t] = 2.0
+            private[t] = 3.0
+
+    with cpu_render_target():
+        args = tuple(torch.zeros(4) for _ in range(5))
+        bound = cpu_bind(write, args)
+        # Neither the predicate nor a write to a private clone writes other.
+        assert bound.written_arg_indices(args) == {0, 1, 2, 3}
+        for name in ("dst", "kw"):
+            result = bound.host_function.local_types[name].fake_value
+            assert result.untyped_storage() not in bound.env.host_layout_bases
+        spec = infer_output_spec(_write_selected_call, (args[0],))
+        assert spec["mutated_inputs"] == ["x"]
+        assert spec[_EFFECTFUL]
+
+
+def test_selected_call_can_receive_a_tensor_in_the_other_arm() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def write(x):
+        op = torch.empty if x.storage_offset() == 0 else torch.detach
+        dst = op(4 if x.storage_offset() == 0 else x)
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel(), block_size=4):
+            dst[t] = 9.0
+            out[t] = 1.0
+        return out
+
+    with cpu_render_target():
+        spec = infer_output_spec(write, (torch.zeros(5)[1:],))
+        assert spec["mutated_inputs"] == ["x"]
+        assert spec[_EFFECTFUL]
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_selected_call_follows_views_to_possible_input_owners(split: bool) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def write(x, y, z, through_tuple: hl.constexpr):
+        op = torch.clone if x.storage_offset() == 0 else torch.detach
+        operand = x.clone() if x.storage_offset() == 0 else x
+        if through_tuple:
+            dst = op(torch.split(operand, 4)[0])
+        else:
+            dst = op(operand.detach())
+        private = op(torch.detach(y.clone()))
+        matrix = z.t() if x.storage_offset() == 0 else z
+        flat = op(torch.reshape(input=matrix, shape=(4,)))
+        out = torch.empty_like(x)
+        for t in hl.tile(x.numel(), block_size=4):
+            dst[t] = 9.0
+            private[t] = 2.0
+            flat[t] = 3.0
+            out[t] = 1.0
+        return out
+
+    with cpu_render_target():
+        args = (torch.zeros(4), torch.zeros(4), torch.zeros(2, 2))
+        spec = infer_output_spec(write, (*args, split))
+        # Both detaches view clones at bind, and reshape copies. On reuse
+        # the first detach and the reshape can alias inputs.
+        assert spec["mutated_inputs"] == ["x", "z"]
+        assert spec[_EFFECTFUL]
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(),
+    reason="requires functional Helion HOP capture",
+)
+def test_selected_call_write_survives_discarded_output(monkeypatch) -> None:
+    def step(x):
+        before = x.clone()
+        _write_selected_call(x)
+        return before, x.clone()
+
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        run = torch.compile(step, backend="aot_eager", fullgraph=True, dynamic=False)
+        for offset in (0, 1):
+            backing = torch.arange(8.0)
+            x = backing[offset::2]
+            expected = backing.clone()
+            if offset:
+                expected[1::2] = 9
+            before, after = run(x)
+            torch.testing.assert_close(before, torch.arange(8.0)[offset::2])
+            torch.testing.assert_close(after, expected[offset::2])
+            torch.testing.assert_close(backing, expected)
 
 
 def test_a_normalized_keyword_store_pins_its_nested_in_place_loop() -> None:
@@ -287,9 +403,6 @@ def _unmarked_singleton_output(x: torch.Tensor):
 @pytest.mark.skipif(
     not requires_torch_version("2.11"), reason="requires the Helion HOP fake"
 )
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="torch-compile-unmarked-output-layout"
-)
 def test_unmarked_output_fake_keeps_its_singleton_stride() -> None:
     with cpu_render_target():
         x = torch.ones(4)
@@ -299,6 +412,41 @@ def test_unmarked_output_fake_keeps_its_singleton_stride() -> None:
             kernel_idx=0, constant_args={}, tensor_args={"x": x}, output_spec=spec
         )
         assert fake.stride() == (8, 1)
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not torch_compile_captures_kernel_hop("triton"),
+    reason="requires the Helion HOP fake",
+)
+@pytest.mark.parametrize("graph_backend", ["eager", "aot_eager"])
+def test_compound_output_size_stride_and_scalar_share_a_dynamic_graph(
+    monkeypatch,
+    graph_backend,
+) -> None:
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def rows(x, dims):
+        assert x.size(1) == dims[0]
+        n = x.size(0) + 1
+        out = torch.empty_strided((1, n), (2 * n, 1), dtype=x.dtype, device=x.device)
+        for t in hl.tile(n, block_size=4):
+            out[0, t] = hl.full([t], 1, dtype=x.dtype)
+        return out, n, n // 2, n / 2
+
+    def read(x):
+        out, count, half, ratio = rows(x, [8])
+        return out + count, out.size(1), out.stride(0), half, ratio
+
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        backend = CompileCounterWithBackend(graph_backend)
+        call = torch.compile(read, backend=backend, dynamic=True, fullgraph=True)
+        for n in (3, 4):
+            result, width, pitch, half, ratio = call(torch.zeros(n, 8))
+            assert (width, pitch) == (n + 1, 2 * (n + 1))
+            assert (half, ratio) == ((n + 1) // 2, (n + 1) / 2)
+            torch.testing.assert_close(result, torch.full((1, n + 1), n + 2.0))
+        assert backend.frame_count == 1
 
 
 @pytest.mark.cuda

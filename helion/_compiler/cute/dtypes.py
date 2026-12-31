@@ -32,6 +32,7 @@ such a value in generated source).
 
 from __future__ import annotations
 
+import ast
 import re
 import struct
 
@@ -142,8 +143,37 @@ _WIDER_FLOAT_TYPE_NAMES = frozenset(
     {"cutlass.Float16", "cutlass.BFloat16", "cutlass.Float32", "cutlass.Float64"}
 )
 # The float dtypes whose values convert to uint8 through int64, as eager
-# converts them (``cute_cast_text``).
+# converts them (``cute_cast_text``), and those that float32 holds.
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+_FLOAT32_AND_NARROWER = _FLOAT_DTYPES[:3]
+
+# The text of a value that costs nothing to read again: a variable, or an element of a
+# register tensor.
+_READ_AGAIN = re.compile(r"[A-Za-z_]\w*(\[\d+\])?")
+
+
+def cast_operand_text(value: ast.AST) -> str:
+    """``value`` as ``cute_cast_text`` takes it: by its own text where it can be read
+    again, and as ``{value}``, a placeholder of ``expr_from_string``, elsewhere."""
+    text = ast.unparse(value)
+    return text if _READ_AGAIN.fullmatch(text) else "{value}"
+
+
+def _float_to_uint8_text(value: str) -> str:
+    """``value``, a float16, bfloat16 or float32 variable, converted to uint8 as through
+    int64 (``cute_cast_text``), without a 64-bit conversion, which few units run: a
+    kernel that writes bytes as fast as it loads floats waits for them.
+
+    A number below 2**31 in magnitude has the same low byte as an int32.  From there on
+    float32 numbers are multiples of 256, so the byte is 0; the conversion to int64
+    saturates from 2**63 on, at a number whose low byte is 255.  (That of a NaN is 0.)
+
+    The value is read in both arms of a condition, so it can be no expression that
+    every thread has to compute, such as a sum over a warp."""
+    number = f"cutlass.Float32({value})"
+    low = f"cutlass.Uint8(cutlass.Int32({number}))"
+    past = f"cutlass.Uint8(255) if {number} >= {2.0**63} else cutlass.Uint8(0)"
+    return f"({low} if cute.math.abs({number}) < {2.0**31} else ({past}))"
 
 
 def _from_fp8_text(value: str, type_name: str, source: torch.dtype, byte: bool) -> str:
@@ -309,7 +339,8 @@ def cute_cast_text(
     ``static_cast_with_inter_type<uint8_t, src_t>`` of torch's
     ``TypeCast.h``), so -1.0 is 255 and 65536.0 is 0, where the DSL's
     conversion is 0 for a value of -1 or less and 255 for one of 65536 or
-    more.  A ``float8_e4m3fn`` or ``float8_e5m2`` value is not such a
+    more.  (32-bit conversions find the byte of a variable that float32
+    holds: ``_float_to_uint8_text``.)  A ``float8_e4m3fn`` or ``float8_e5m2`` value is not such a
     float to the DSL: it converts through its fp32 value
     (``_from_fp8_text``), to every type but its own and
     ``cutlass.Float8E8M0FNU``, which nothing computes with.  Nor does a
@@ -338,6 +369,8 @@ def cute_cast_text(
             return converted
         return f"{type_name}({value})"
     if source in _FLOAT_DTYPES and type_name == "cutlass.Uint8":
+        if source in _FLOAT32_AND_NARROWER and _READ_AGAIN.fullmatch(value):
+            return _float_to_uint8_text(value)
         return f"cutlass.Uint8(cutlass.Int64({value}))"
     if source is not None and source.is_floating_point:
         return f"{type_name}({value})"

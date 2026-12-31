@@ -156,7 +156,8 @@ and runs many more generations (often ~10 minutes).
 {py:class}`~helion.autotuner.heuristic_search.HeuristicSearch` with a budget
 of 100 timed configs, not `LFBOTreeSearch`. It has no initial population: it
 starts from the kernel's seed configs (`autotune_seed_configs`, then the
-compiler's) and does not read the cached configs of other shapes. Like every
+compiler's) and from what earlier searches of the kernel returned (below), and
+reads no cached config of another kernel. Like every
 CuTe search below `"full"` effort it runs under a time budget of 600 seconds
 unless `autotune_budget_seconds` is set. `helion.inductor`'s kernels are
 tuned at `"quick"` effort: on CuTe a kernel that another kernel of its
@@ -240,10 +241,11 @@ run at the sustained power-capped clock, see every body in contention and
 not only the one the search's boost-clock windows preferred. The
 shortlist holds the search's best configs and the configs the search
 pinned, whatever it read for them. The pattern searches (the default
-search among them) pin the compiler's seeds, the user's seed configs and
-the autotuning reference config; a differential-evolution search pins
-them only when it starts from the best available configs
-(`from_best_available`).
+search among them) pin the compiler's seeds, the user's seed configs,
+the autotuning reference config and, where they start `from_random`, what
+earlier searches of the kernel returned; a differential-evolution search
+pins the first three, and only when it starts from the best available
+configs (`from_best_available`).
 On the CuTe backend, whose heuristics plant 50 to 170 seeds for a
 tensor-core kernel, a compiler seed read beyond 1.25x of the search's
 best reading loses its pinned place, except the best four compiler
@@ -276,7 +278,9 @@ single-pass final verification; under `HELION_AUTOTUNE_BUDGET_SECONDS` the
 search stops early enough for the phase (its estimate plus one generation
 of overrun, together at most a quarter of the budget but never less than
 the phase's smallest plan) and the phase is sized to the time left (see
-[Settings](api/settings.md)).
+[Settings](api/settings.md)). Without a precompile pool a budget whose
+quarter does not cover that plan, about a minute or less, goes to the
+search alone.
 
 The L2 flush before a timed call writes ordinary lines, so lines that a
 candidate loaded or stored with an evict-last hint survive it, and from its
@@ -438,7 +442,10 @@ configurations and the timing/search policy itself.
 The fp16 and bf16 roundoff check preserves default cache keys and AOT shape
 identifiers. Collect mode re-tunes shapes for searches with explicit accuracy
 tolerances, custom baselines or custom checks that the identifier did not name
-before. Deployed heuristics keep working.
+before. It re-tunes those with an `autotune_config_filter` or an
+`autotune_benchmark_fn` as well, once: their identifiers say now that there is one.
+They do not say what it does, so collect into an empty data directory after a change
+of such a function. Deployed heuristics keep working.
 
 Benchmark argument files are private, trusted worker messages. The parent and
 worker must use matching Helion versions for the cell records in new payloads.
@@ -634,8 +641,10 @@ the search ranks `cute_pdl` by its eager timing as on any other kernel, or
 The initial population strategy determines how the autotuner generates
 its starting set of configurations before beginning the search:
 
-- **`from_random`** (default for `"full"`): Generates a fully random
-  initial population, maximizing diversity in the search space.
+- **`from_random`** (default for `"full"`): Generates a random initial
+  population behind the seeds and the default configuration, maximizing
+  diversity in the search space, and adds what earlier searches of the
+  same kernel returned (below).
 
 - **`from_best_available`** (default for `"quick"`; on the CuTe backend
   where the kernel keeps `LFBOTreeSearch` or names another search that
@@ -672,12 +681,38 @@ export HELION_AUTOTUNE_EFFORT=full
 export HELION_AUTOTUNER_INITIAL_POPULATION=from_best_available
 ```
 
-Related settings for `from_best_available` (see {doc}`api/settings`):
+With `from_random` a search also starts from what earlier searches of the same
+kernel left in the local cache. A cache key names more than the kernel: the
+kernels that run ahead of it, as `A` in `A; B`, the compiler's seeds and the
+CUDA version, for example. When one of these changes, the old result is no
+cache hit any more, but the new search times it behind its own first configs,
+which stay as they are. The kernel's source, the specialization of its
+arguments, the backend and the GPU must be the same. (With
+`static_shapes=False`, sizes that are not specialized can differ, so an old
+result can be one of another size.) The search must also be able to hold the
+config as it was saved, within the limits that you set now: the values of
+`hl.register_tunable`, the bounds of `hl.register_block_size`,
+`autotune_force_persistent` and the files of `autotune_search_acf`.
+
+This is so in `LFBOTreeSearch`, `LFBOPatternSearch`, `PatternSearch`, the
+differential evolution searches and `HeuristicSearch`, which has no such
+strategy. In the first three the fastest old result also starts a search path
+of its own, beside the `copies` others (not for flash attention on the CuTe
+backend, whose paths follow its pipelines).
+`HELION_BEST_AVAILABLE_MAX_CONFIGS=0` keeps every search from the cached
+configs, also one that starts `from_best_available`, unless it is given a limit
+of its own (`helion.from_cache(max_configs=5)`). A forced search
+(`HELION_FORCE_AUTOTUNE=1`) and the search of a process group use no old
+results of the kernel. But with `from_best_available` they still look for
+cached configs, except a forced search for flash attention on the CuTe
+backend.
+
+Related settings (see {doc}`api/settings`):
 
 | Setting | Environment Variable | Default | Description |
 |---------|---------------------|---------|-------------|
-| `autotune_best_available_max_configs` | `HELION_BEST_AVAILABLE_MAX_CONFIGS` | 20 | Maximum cached configs to seed |
-| `autotune_best_available_max_cache_scan` | `HELION_BEST_AVAILABLE_MAX_CACHE_SCAN` | 500 | Maximum cache files to scan |
+| `autotune_best_available_max_configs` | `HELION_BEST_AVAILABLE_MAX_CONFIGS` | 20 | Maximum cached configs to seed, and maximum old results of the kernel |
+| `autotune_best_available_max_cache_scan` | `HELION_BEST_AVAILABLE_MAX_CACHE_SCAN` | 500 | Maximum cache files that `from_best_available` scans |
 
 A backend can decline the random draws that pad the initial population of
 an iterative search, under either strategy: the draws behind the seeds, the
@@ -725,10 +760,13 @@ candidates are timed as their workers finish (CuTe), the config that the
 kernel runs with untuned can still wait when the budget of the first
 batch is spent, because others compiled sooner: it gets one attempt
 then, however long it compiles and past the share below as well, and so
-does the search's default. A search
-that hands over another batch while none of them worked has three more
-for it: `LFBOTreeSearch` goes on from a `from_best_available` population
-without random padding, the one it starts from at `"quick"` effort, to
+does the search's default. A search that starts from old results of its
+kernel ([above](#initial-population-strategies)) times the newest of them
+also when the budget is spent, and the others if time is left (for one
+shape and without a precompile pool in a share of it, as below). A search that
+hands over another batch while none of them worked has three more for it:
+`LFBOTreeSearch` goes on from a `from_best_available` population without
+random padding, the one it starts from at `"quick"` effort, to
 one batch of random configs (not for a kernel with the CuTe flash search
 surface), and `HeuristicSearch` from its seeds to the config the kernel
 runs with untuned and to one batch of random configs. A multi-shape
@@ -737,9 +775,9 @@ further batch included, and times each of them. Backends without
 a precompile pool (CuTe) compile and time one config at a time (CuTe
 generates and compiles each candidate in forked workers and times it once
 its worker is done, so only the module load and the timing are serial),
-and their initial population may take at most half of the search phase
-(the budget minus the time kept for the final selection), counted from
-the start of each of its batches: once a few configs have been timed
+and each batch of their initial population may take at most half of
+what its first config leaves of the search phase (the budget minus the
+time kept for the final selection): once a few configs have been timed
 and one has succeeded, the measured cost per config decides how many
 more are attempted and the rest are skipped, which keeps time for the
 search generations on kernels whose code generation is slow. Where
@@ -993,13 +1031,14 @@ determines when to re-benchmark. Options include:
   It regenerates code with 64-bit indexing when a tensor's element count,
   a dimension or the offset from the first to the last element of a strided
   view exceeds ``2**31 - 1``. Pallas checks sizes
-  alone because its launcher makes inputs contiguous. Use this
+  alone because its launcher makes inputs contiguous. It does not see a
+  tensor that the kernel creates. Use this
   mode when you need one compiled kernel to handle many input sizes, and pin
   ``@helion.kernel(..., index_dtype=torch.int64)`` if large tensors are the norm
   so you avoid an extra specialization boundary.
 
-- **Custom keys:** pass `key=` to group calls however you like.
-This custom key is in addition to the above.
+- **Custom keys:** pass `key=` to add a hashable value to the specialization
+  key. Calls with different values trigger separate selections.
 
 As an example, you could trigger re-tuning with power-of-two bucketing:
 
@@ -1011,6 +1050,33 @@ As an example, you could trigger re-tuning with power-of-two bucketing:
 )
 def my_kernel(x, y):
     ...
+```
+
+Helion passes kernel arguments to `key` positionally. If you omit trailing
+defaults, the callback may run several times during binding and dispatch,
+both with the arguments you supplied and with all defaults filled in. Use
+a callback that gives a consistent answer on repeated calls. Once Helion observes
+different results for these two forms, subsequent lookups for that number of
+supplied arguments include the defaults until you call `kernel.reset()`.
+A bind may still check both forms when a function default's code changes.
+
+Give the callback the same defaults as the kernel so both forms agree.
+For example, `scale(x)` can call `scale_key(x)` or `scale_key(x, 1.0)`.
+Both return the same custom key as an explicit `scale(x, 1.0)` call.
+
+```python
+def scale_key(x, factor=1.0):
+    return helion.next_power_of_2(x.numel()), factor
+
+@helion.kernel(configs=candidate_configs, key=scale_key, static_shapes=False)
+def scale(x, factor=1.0):
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+# Given an input vector x, this call omits factor.
+y = scale(x)
 ```
 
 See {doc}`api/kernel` for the full decorator reference.
@@ -1406,6 +1472,10 @@ configs, for example when the model uses tensor strides.
 Because the file is plain Python, it is easy to inspect, hand-edit, or
 regenerate.  Helion ignores `_helion_aot_*.py` for ruff and pyrefly so
 they do not need to follow the project's lint rules.
+
+A function that `torch.compile` compiles does not notice a new file: it keeps
+the code of the config that the old one selected. Clear Inductor's cache
+(`TORCHINDUCTOR_CACHE_DIR`) after a change, and start a new process.
 
 ### Runtime lookup and compute-capability fallback
 

@@ -120,8 +120,11 @@ before. The one
 such store that a worklist keeps is the product's into its left operand, where
 the product's load is the kernel's only load of that tensor. The comparison is
 the one that CuTe's MMA DAG kernels (the `cute_mma_dag` family) run at each
-launch. Inside a function
-compiled by `torch.compile` the binding sees example tensors in place of the
+launch, except that these accept different columns of one tensor
+(`out[..., :128]` and `out[..., 128:]`, or `out[..., 0]` and `out[..., 1]`), laid
+out as the kernel was compiled for, where the guard can prove that they share no
+byte (their rows have one pitch, which divides the wider strides).
+Inside a function compiled by `torch.compile` the binding sees example tensors in place of the
 function's buffers, so there a launch also runs the comparison where the
 output is neither a tensor that the kernel allocates nor a copy that the
 compiled function makes of an argument for the call.
@@ -249,12 +252,17 @@ bound_static = shape_specialized_kernel.bind((torch.randn(100, 50),))
 result = bound_static(torch.randn(100, 50))  # Must be exactly [100, 50]
 ```
 
+A `BoundKernel` can keep the default dtype that it was bound under. Call the kernel,
+or bind again, after `torch.set_default_dtype`. A kernel that may write a standalone
+file (see [Caching and Specialization](#caching-and-specialization)) keeps the one of
+its first call.
+
 ```{warning}
 Helion shape-specializes kernels by default (`static_shapes=True`) for the best performance. Bound kernels and caches require tensors with the exact same shapes and strides as the examples you compile against. Set `static_shapes=False` if you need the same compiled kernel to serve many shapes.
 With dynamic shapes (`static_shapes=False`), Helion also specializes on whether a dimension is 0 or 1 and whether a tensor needs 64-bit indexing.
 Automatic indexing uses 64 bits if an input has more than ``2**31 - 1`` elements, a dimension larger than that, or a strided view whose last element is more than ``2**31 - 1`` elements from its first.
 Pallas uses the size of the contiguous copy that its launcher passes.
-This check walks the argument pytree and the fields of unregistered dataclasses. Use explicit 64-bit indexing for large tensors in closure cells.
+This check walks the argument pytree and the fields of unregistered dataclasses. Under CuTe with static shapes it also takes the tensors that the kernel creates, if the bind fixes their sizes (an `int` argument or a block size does not), with their strides if it fixes those. Use explicit 64-bit indexing for large tensors in closure cells, and for those that a kernel creates with such a size, with dynamic shapes or under Triton.
 This 64-bit indexing specialization can be avoided by setting `index_dtype=torch.int64`.
 ```
 
@@ -444,6 +452,12 @@ Kernels are automatically cached based on:
 
 - **Argument types** (dtype, device)
 - **Tensor shapes** (default: `static_shapes=True`)
+- **The default dtype** (`torch.set_default_dtype`), in process: saved autotune
+  results leave it out, so a config is found under another default dtype where the
+  rest of the key is the same, the config space included. With
+  `HELION_AOT_MODE=compile`, a kernel whose config comes from `AOTAutotuneCache` or
+  a custom `autotuner_fn` may write a standalone file, which has one program for all
+  default dtypes, and its calls share a binding
 
 When a compile-time `is` or `is not` comparison depends on a container returned
 by an ordinary Python helper, Helion conservatively creates a fresh binding for

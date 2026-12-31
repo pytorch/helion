@@ -54,6 +54,8 @@ from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..config_keys import GRID_INIT_KEY
 from ..config_keys import INDEXED_ROW_EPILOGUE_KEY
 from ..config_keys import REUSE_INDEXED_INPUT_KEY
+from ..flash_surface import sm107_flash_kv_lead
+from ..flash_surface import sm107_flash_leads
 from ..fragment_knobs import CuteFragmentAtomicAggregationHeuristic
 from ..fragment_knobs import CuteFragmentAtomicConsumerFusionHeuristic
 from ..fragment_knobs import CuteFragmentBatchedLoadsHeuristic
@@ -179,6 +181,7 @@ from .cute import grouped_full_coverage_configs
 from .cute import grouped_row_union_carrier
 from .cute import grouped_row_union_cluster4_carrier
 from .cute import grouped_row_union_paired_clc_carrier
+from .cute import sm107_grouped_offsets_seeds
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
 from .cute_column_per_sm import CuteColumnPerSmHeuristic
@@ -203,6 +206,8 @@ from .cute_grouped_rna import CuteGroupedRnaHeuristic
 from .cute_grouped_rna import interleave_grouped_rna_seeds
 from .cute_host_paired_sum import CuteHostPairedSumHeuristic
 from .cute_host_paired_sum import add_host_sum_seeds
+from .cute_indexed_row_packets import CuteIndexedRowPacketsHeuristic
+from .cute_indexed_row_packets import indexed_row_packet_seed_configs
 from .cute_integer_loop_reduction import CuteIntegerLoopReductionHeuristic
 from .cute_integer_loop_reduction import register_integer_loop_reduction_coverage
 from .cute_l2_row_swizzle import register_l2_row_swizzle_coverage
@@ -226,6 +231,7 @@ from .cute_mma_dag import CuteMmaDagHeuristic
 from .cute_mxfp8_epilogue_coverage import register_mxfp8_epilogue_coverage
 from .cute_nvfp4_attention import CuteNvfp4AttentionHeuristic
 from .cute_packed_operand import register_packed_operand_coverage
+from .cute_packet_scans import CutePacketScanHeuristic
 from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
 from .cute_radix_selection import register_radix_selection_coverage
@@ -245,6 +251,7 @@ from .cute_row_packets import CuteLaneSplitRowHeuristic
 from .cute_row_packets import CuteLooplessVectorRowHeuristic
 from .cute_row_packets import CuteWideRowReloadHeuristic
 from .cute_row_packets import row_packet_seed_configs
+from .cute_row_packets import streamed_row_default
 from .cute_row_resident import register_row_resident_coverage
 from .cute_row_stream_retention import CuteRowStreamRetentionHeuristic
 from .cute_row_stream_retention import row_stream_retention_seed_configs
@@ -261,6 +268,7 @@ from .cute_strided_launch_bound import CuteStridedLaunchBoundHeuristic
 from .cute_tcgen05_default import CuteTcgen05DefaultTileHeuristic
 from .cute_tcgen05_schedule import CuteTcgen05ScheduleHeuristic
 from .cute_thread_tiles import CuteThreadTileHeuristic
+from .cute_tile_packets import CuteTilePacketsHeuristic
 from .cute_tile_packing import CuteTilePackWarpPerRowHeuristic
 from .cute_tile_vec_stored import CuteTileVecStoredHeuristic
 from .cute_tile_vec_stored import stored_tile_warp_seeds
@@ -270,6 +278,7 @@ from .cute_topk_coarse_keys import register_topk_coarse_keys_coverage
 from .cute_topk_coarse_keys import register_topk_key_recovery_coverage
 from .cute_transposed_slab_reduction import CuteTransposedSlabReductionHeuristic
 from .cute_transposed_store_seeds import CuteTransposedStoreSeedsHeuristic
+from .cute_transposed_sum_seeds import CuteTransposedSumSeedsHeuristic
 from .cute_unrolled_masked_rows import CuteUnrolledMaskedRowHeuristic
 from .cute_unrolled_masked_rows import unrolled_masked_row_seed_configs
 from .cute_warp_atomic import CuteWarpAtomicHeuristic
@@ -337,6 +346,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteRolledClusterLadderHeuristic,
     CuteMaskedRolledClusterHeuristic,
     CuteScanTileHeuristic,
+    CutePacketScanHeuristic,
     CuteTileVecHeuristic,
     CuteTileVecWarpReduceHeuristic,
     CuteTileVecWarpPerRowHeuristic,
@@ -400,6 +410,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteStridedReductionHeuristic,
     CutePrivatizeAtomicsHeuristic,
     CuteTransposedStoreSeedsHeuristic,
+    CuteTransposedSumSeedsHeuristic,
     CuteLaneCarryRowHeuristic,
     CuteSegmentRootRowHeuristic,
     CuteRowRunsHeuristic,
@@ -596,6 +607,10 @@ def postprocess_seed_configs(
     configs = add_host_sum_seeds(env, configs)
     configs = add_signed_bitfield_seeds(env, configs)
     configs = interleave_grouped_rna_seeds(dedupe_configs(configs))
+    short_rows = CuteLaneCarryRowHeuristic.short_row_seed_configs(env, device_ir)
+    if short_rows:
+        configs.extend(short_rows)
+        env.config_spec.autotuner_heuristics.append(CuteLaneCarryRowHeuristic.name)
     serial_rows = CuteResidentReductionHeuristic.serial_row_seed_configs(env, device_ir)
     if serial_rows:
         configs.extend(serial_rows)
@@ -674,10 +689,8 @@ def postprocess_seed_configs(
         configs.append(Config.from_dict(cluster.config | {FINALIZER_KEY: 4}))
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
-        for row_schedule, packed in (
-            ("serial", False),
-            ("serial_deferred", False),
-            ("serial_deferred", True),
+        for row_schedule, packed in CuteResidentReductionHeuristic.serial_output_modes(
+            env, device_ir
         ):
             values = deepcopy(serial_output.config) | {
                 "cute_reduction_row_schedule": row_schedule
@@ -1000,11 +1013,44 @@ def postprocess_seed_configs(
         configs.append(streamed)
         env.config_spec.autotuner_heuristics.append(CuteEvictFirstRowsHeuristic.name)
     # The reload seed reuses the rolled layout of the reduction tile family.
+    reload_seed = None
     if CuteReductionTileHeuristic.name in env.config_spec.autotuner_heuristics:
         reload_seed = CuteWideRowReloadHeuristic.get_seed_config(env, device_ir)
         if reload_seed is not None:
             configs.append(reload_seed)
             env.config_spec.autotuner_heuristics.append(CuteWideRowReloadHeuristic.name)
+    # The seeds that roll a row read through an index or under a mask, again with
+    # its loads as packets under a predicate, after every family that rolls one.
+    indexed_rows = indexed_row_packet_seed_configs(env, device_ir, configs)
+    if indexed_rows:
+        configs.extend(indexed_rows)
+        env.config_spec.autotuner_heuristics.append(CuteIndexedRowPacketsHeuristic.name)
+    # More tiles and register transposes for some layout changes, behind every seed but
+    # those of plain tiles below, the fallback's too.  They lead the search behind the
+    # leads that the kernel had.
+    later = env.config_spec.seeds.later_seeds
+    layout_changes = [seed for seed in later if seed not in configs]
+    if layout_changes:
+        configs.extend(layout_changes)
+        env.config_spec.seeds_rest_on_addresses = True
+        leads = env.config_spec.autotuner_lead_seeds
+        leads.extend(seed for seed in later if seed not in leads)
+        heuristics = env.config_spec.autotuner_heuristics
+        if CuteTransposedStoreSeedsHeuristic.name not in heuristics:
+            heuristics.append(CuteTransposedStoreSeedsHeuristic.name)
+    # The layouts of a kernel of plain tiles by the strides of its accesses, behind
+    # the seeds that know more of it, where those are few.
+    env.config_spec.cute_tile_packet_seeds = []
+    if len(configs) < CuteTilePacketsHeuristic.ENOUGH_SEEDS:
+        packets = [
+            seed
+            for seed in CuteTilePacketsHeuristic.get_seed_configs(env, device_ir)
+            if seed not in configs
+        ]
+        env.config_spec.cute_tile_packet_seeds = packets
+        if packets:
+            configs.extend(packets)
+            env.config_spec.autotuner_heuristics.append(CuteTilePacketsHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks
@@ -1047,21 +1093,41 @@ def postprocess_seed_configs(
         configs[1:] = sorted(
             configs[1:], key=lambda seed: seed.config.get(PIPELINE_KEY) != COMPANION
         )
+    if CuteFlashAttentionHeuristic.name in env.config_spec.autotuner_heuristics:
+        flash_leads = sm107_flash_leads(env.config_spec, configs)
+        # Keep the three-stage parents available to longer searches.
+        configs.extend(flash_leads)
+        for lead in flash_leads:
+            ranked = sm107_flash_kv_lead(env.config_spec, lead)
+            if ranked is not lead:
+                configs.append(ranked)
+            env.config_spec.autotuner_lead_seeds.append(ranked)
+    if env.config_spec.compiler_default_config is None:
+        promoted = CutePointwiseVecHeuristic.streamed_binary_default(env, device_ir)
+        if promoted is None:
+            promoted = streamed_row_default(env, device_ir, full_chunks, reload_seed)
+        if promoted is not None:
+            configs.append(promoted)
+            env.config_spec.compiler_default_config = promoted
+        elif grouped := sm107_grouped_offsets_seeds(env, device_ir):
+            configs.extend(grouped)
+            env.config_spec.compiler_default_config = grouped[0]
     return configs
 
 
 def _carrier_seeds(env: CompileEnvironment, seeds: Sequence[Config]) -> list[Config]:
     """``seeds``, the compiler seeds as the search canonicalizes them, as
     the candidates for a covered knob's witnesses.  A carrier holds every
-    covered knob at its default (``append_compiler_coverage``), and two
+    covered knob at its default (``append_compiler_coverage``), and some
     seeds of the split column reduction set ``cute_defer_tile_reduce``
-    themselves, its first chunked seed and its polynomial seed: such a seed
-    carries witnesses in the form that does not defer.  The witness of that
-    knob is then the seed itself, and the witnesses of the other knobs are
-    the ones the seed carried before it deferred.  The polynomial seed can
-    set ``cute_accumulate_stores`` as well, another covered knob, which its
-    form here keeps: ``append_compiler_coverage`` then turns its witnesses
-    away, as it does those of the seed as it is."""
+    themselves, its first chunked seed, its polynomial seed and its
+    transposed ones: such a seed carries witnesses in the form that does not
+    defer.  The witness of that knob is then the seed itself, and the
+    witnesses of the other knobs are the ones the seed carried before it
+    deferred.  All but the first can set ``cute_accumulate_stores`` as well,
+    another covered knob, which their forms here keep:
+    ``append_compiler_coverage`` then turns their witnesses away, as it does
+    those of the seeds as they are."""
     key = "cute_defer_tile_reduce"
     if CuteSplitColumnReductionHeuristic.name not in (
         env.config_spec.autotuner_heuristics
@@ -1183,8 +1249,9 @@ def register_pair_lane_math_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_pair_lane_math``, on by default, on the first compiler
     seeds that have vector lanes to pair, with the knob off.
 
-    The packed lanes compute what the scalar lanes compute, bit for bit, in
-    fewer instructions and more registers.  Where the knob is live it pays
+    Each packed operation rounds as its scalar form does (what the compiler
+    fuses beside it may change: ``pair_lane_math``), in fewer
+    instructions and more registers.  Where the knob is live it pays
     more often than not, and turning it on where a tuned config has it off
     costs little (the one-knob sweeps of the better-benchmark kernels,
     ``benchmarks/cute/autotune_study``), so the seeds, and the config a
@@ -1205,6 +1272,30 @@ def register_pair_lane_math_coverage(env: CompileEnvironment) -> None:
         carries=_has_lanes_to_pair,
         witness=False,
     )
+
+
+def register_idle_blocks_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_end_idle_blocks``, on by default, on the first compiler
+    seeds whose launches take it, with the knob off.
+
+    How many blocks are idle is a matter of the data.  Ending them pays where
+    lists are shorter than the tiles allow for: on a GB300 SGLang's prefill
+    router, which has tiles over the queries of all eight requests for each of
+    them, went from 21.0 to 9.3 us, and FlashLib's scan of 4,096 lists from
+    116.4 to 66.3.  A block that has work waits for its list's length first;
+    four launches whose lists fill their blocks kept their time within 0.5%.
+    The witnesses are for a launch where that wait costs more.
+    """
+    if env.config_spec.cute_idle_block_sites:
+        from ...idle_blocks import may_end_idle_blocks
+
+        _register_knob_witnesses(
+            env,
+            key="cute_end_idle_blocks",
+            mechanism="cute.end_idle_blocks",
+            carries=lambda seed: may_end_idle_blocks(seed.config),
+            witness=False,
+        )
 
 
 def register_uniform_lane_compares_coverage(env: CompileEnvironment) -> None:
@@ -1330,6 +1421,28 @@ def register_guarded_lanes_coverage(env: CompileEnvironment) -> None:
         key="cute_fmnmx_extrema",
         mechanism="cute.fmnmx_extrema",
         carries=lambda seed: seed.config.get("cute_fmnmx_extrema") is not True,
+    )
+
+
+def register_indexed_packets_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_indexed_packets`` on the first compiler seeds that have
+    vector lanes.
+
+    The knob is off by default, so every seed renders as before.  It acts on
+    kernels with vector lanes, and a load becomes a packet only where its
+    index and mask are proven one's at the seed's widths: a witness that
+    renders its carrier's code is a source alias, which the search drops
+    ahead of the timing.  Not offered to a kernel without such a load
+    (``cute_flat_fields``), where nothing is registered.
+    """
+    key = "cute_indexed_packets"
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.indexed_packets",
+        carries=lambda seed: (
+            seed.config.get(key) is not True and _has_vector_lanes(seed)
+        ),
     )
 
 
@@ -1521,6 +1634,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
         )
     register_matmul_min_blocks_coverage(env, device_ir)
     register_pair_lane_math_coverage(env)
+    register_idle_blocks_coverage(env)
     register_uniform_lane_compares_coverage(env)
     if env.config_spec.cute_share_invariant_operand_fires is None:
         # Automatic seeds are off: the shape's layout, its bytes and the
@@ -1529,6 +1643,10 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
         record_share_invariant_operand_fires(env, device_ir)
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
+        # Both groups own their knob also where no seed shows it: the random configs that
+        # a search starts from keep its default then.  A packed output, say, compiles in
+        # no config of a row that does not end in a product.
+        modes = CuteResidentReductionHeuristic.serial_output_modes(env, device_ir)
         env.config_spec.register_compiler_coverage_group(
             CompilerCoverageGroup(
                 mechanism="cute.resident_row_consumption",
@@ -1538,7 +1656,8 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
                 legacy="batched",
                 witnesses=tuple(
                     CoverageWitness(serial_output, mode)
-                    for mode in ("serial", "serial_deferred")
+                    for mode, packed in modes
+                    if not packed
                 ),
             )
         )
@@ -1553,7 +1672,9 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
                 key="cute_reduction_pack_output",
                 domain=(False, True),
                 legacy=False,
-                witnesses=(CoverageWitness(deferred, True),),
+                witnesses=tuple(
+                    CoverageWitness(deferred, True) for _mode, packed in modes if packed
+                ),
                 dependencies=(
                     CoverageDependency(
                         "cute.resident_row_consumption",
@@ -1704,6 +1825,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_defer_tile_reduce_coverage(env)
     register_tail_peel_coverage(env)
     register_guarded_lanes_coverage(env)
+    register_indexed_packets_coverage(env)
     register_predicated_element_loads_coverage(env)
     register_early_sweep_loads_coverage(env)
     register_cached_gathers_coverage(env)
@@ -2110,7 +2232,7 @@ def register_defer_tile_reduce_coverage(env: CompileEnvironment) -> None:
     through the loop and combines the threads once after it instead of once
     per tile (a change of summation order); it is an extra candidate,
     measured like any other.  The split column reduction's first chunked
-    seed and its polynomial seed set the knob themselves
+    seed, its polynomial seed and its transposed ones set the knob themselves
     (``CuteSplitColumnReductionHeuristic``): the form that does not is the
     carrier (``_carrier_seeds``), so such a seed's witness is that seed
     again.

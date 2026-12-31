@@ -333,6 +333,7 @@ class TestSupervisor(unittest.TestCase):
             names,
             {
                 "protocol.py",
+                "thermal.py",
                 "trace.py",
                 "cbtrace.m",
                 "spinner.py",

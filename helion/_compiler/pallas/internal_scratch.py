@@ -17,7 +17,8 @@ from ..host_function import HostFunction
 _EMPTY_FACTORIES = frozenset({"empty", "empty_like", "new_empty"})
 
 
-def _top_level_empty_names(host: HostFunction) -> set[str]:
+def top_level_empty_names(host: HostFunction) -> set[str]:
+    """Host allocations whose initial contents the launcher may discard."""
     names: set[str] = set()
     for statement in host.body:
         if (
@@ -118,7 +119,7 @@ def plan_internal_scratch(*, include_local_temporaries: bool = False) -> None:
     """
     host = HostFunction.current()
     device_fn = DeviceFunction.current()
-    allocation_names = _top_level_empty_names(host) - _returned_name_dependencies(host)
+    allocation_names = top_level_empty_names(host) - _returned_name_dependencies(host)
     if not allocation_names:
         return
 

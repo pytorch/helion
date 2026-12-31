@@ -27,7 +27,7 @@ from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 from helion.runtime.config import Config
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -927,6 +927,17 @@ def test_no_layout_where_the_search_pins_the_thread_counts() -> None:
         )
 
 
+def _lanes_may_meet(bound: BoundKernel) -> bool:
+    """What the rule that this module binds without (``cute_tile_packets``) asks
+    before it gives a thread several lanes."""
+    grid = bound.config_spec.kernel_grid_fact
+    assert bound.host_function is not None and grid is not None
+    with bound.env:
+        return cute_nest_storage.lanes_may_meet(
+            bound.env, bound.host_function.device_ir, grid
+        )
+
+
 def test_two_writes_that_may_overlap_take_no_seed() -> None:
     """Sixteen int64 columns are one thread's lanes, and the lowering runs
     the stores of such a thread lane by lane (``KNOWN_GAPS.md``,
@@ -946,6 +957,7 @@ def test_two_writes_that_may_overlap_take_no_seed() -> None:
     overlapping = cpu_bind(_add_and_two_copies, (x, out, buffer[:, :-1], buffer[:, 1:]))
     assert _layout(overlapping) is None
     assert overlapping.config_spec.compiler_seed_configs == []
+    assert _lanes_may_meet(overlapping) and not _lanes_may_meet(apart)
     (seed,) = apart.config_spec.compiler_seed_configs
     code = overlapping.to_code(overlapping.config_spec.normalized_config(seed))
     (lanes,) = re.findall(r"\n( +)for lane_1 in range\(16\):\n((?:\1 .*\n)+)", code)
@@ -968,6 +980,7 @@ def test_a_load_that_a_write_may_reach_takes_no_seed() -> None:
     for bound in (bound_views, cpu_bind(_add_and_copy, (x, out, x))):
         assert _layout(bound) is None
         assert bound.config_spec.compiler_seed_configs == []
+        assert _lanes_may_meet(bound)
     # The config itself is taken, on the views as well: one pass over a
     # thread's 16 lanes holds the load and, behind it, the store
     # (``KNOWN_GAPS.md``, cute-lane-loop-runs-accesses-lane-by-lane).
@@ -995,6 +1008,7 @@ def test_a_load_through_a_stack_tensor_takes_no_seed() -> None:
     bound = cpu_bind(_add_and_copy_a_stack_tensor, args)
     assert _layout(bound) is None
     assert bound.config_spec.compiler_seed_configs == []
+    assert _lanes_may_meet(bound)
     layout = _layout(cpu_bind(_add_and_copy, (torch.empty_like(out), *args[2:])))
     assert layout is not None
     assert layout[:2] == ([64, 16], [64, 1])
@@ -1007,6 +1021,7 @@ def test_a_call_kept_for_its_effect_takes_no_seed() -> None:
     bound = cpu_bind(_asm_store_and_copy, (x, torch.empty_like(x), torch.empty_like(x)))
     assert _layout(bound) is None
     assert bound.config_spec.compiler_seed_configs == []
+    assert _lanes_may_meet(bound)
     with (
         bound.env,
         patch.object(cute_nest_storage, "is_impure_node", return_value=False),

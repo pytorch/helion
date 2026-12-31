@@ -22,7 +22,7 @@ from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

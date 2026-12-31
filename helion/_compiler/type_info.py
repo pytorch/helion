@@ -9,6 +9,7 @@ import functools
 from inspect import getattr_static
 from itertools import starmap
 import math
+import operator
 import re
 import types
 from typing import TYPE_CHECKING
@@ -248,6 +249,7 @@ _KNOWN_HOST_CONSTRUCTORS = (
 # torch's assertion helpers only raise or record a runtime assert on sizes.
 _KNOWN_HOST_ASSERTIONS = (torch._check, torch._check_is_size)
 _KNOWN_HOST_SPLITS = (torch.split, torch.Tensor.split)
+_BROADCAST_TENSORS = torch.broadcast_tensors
 _KNOWN_HOST_INT_METHODS = (int.bit_length, int.bit_count)
 try:
     import triton as _host_triton
@@ -297,6 +299,9 @@ def _is_known_host_call(
         return True
     if any(fn is split for split in _KNOWN_HOST_SPLITS):
         return bool(args) and type(args[0]) is FakeTensor
+    if fn is _BROADCAST_TENSORS:
+        # The Python wrapper delegates to the native view operation.
+        return not kwargs and all(type(arg) is FakeTensor for arg in args)
     if type(fn) is _NATIVE_OP_PACKET or type(fn) is _NATIVE_OP_OVERLOAD:
         # An operator reaches only its arguments, whose sizes, strides, offsets
         # and storages the tracker compares before and after the call, as for
@@ -678,6 +683,34 @@ def _held_symbols(
     return held
 
 
+class _HostWrites(TorchDispatchMode):
+    """Collect actual mutable operands, including out= and Python wrappers."""
+
+    def __init__(self, written: set[torch.Tensor]) -> None:
+        super().__init__()
+        self.written = written
+
+    def __torch_dispatch__(
+        self,
+        func: OpOverload,
+        types: tuple[type, ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> object:
+        if func._schema.is_mutable:
+            for index, arg in enumerate(func._schema.arguments):
+                if arg.alias_info is not None and arg.alias_info.is_write:
+                    value = (
+                        args[index]
+                        if index < len(args)
+                        else (kwargs or {}).get(arg.name)
+                    )
+                    self.written.update(
+                        v for v in tree_leaves(value) if isinstance(v, torch.Tensor)
+                    )
+        return func(*args, **(kwargs or {}))
+
+
 class _TensorsReadAsNumbers(TorchDispatchMode):
     """Notes the tensors that PyTorch reads as numbers (``Tensor.item()``)
     while a call runs."""
@@ -765,7 +798,12 @@ def _called_on_proxies(
     pending = env.shape_env.pending_fresh_unbacked_symbols
     before = len(pending)
     reads = _TensorsReadAsNumbers() if host_tensors else None
-    with reads or contextlib.nullcontext():
+    with (
+        reads or contextlib.nullcontext(),
+        _HostWrites(env.host_written_tensors)
+        if origin.is_host()
+        else contextlib.nullcontext(),
+    ):
         result = _CheckForIndexCalls.retry_call(fn, proxy_args, proxy_kwargs)
     read = set(pending[before:])
     held = read & _held_symbols(result) if read else set()
@@ -1425,7 +1463,7 @@ class TensorType(TypeInfo):
         return self
 
     def propagate_getitem(
-        self, key: TypeInfo, origin: Origin, *, sample_integer_row: bool = False
+        self, key: TypeInfo, origin: Origin, *, sample_index: bool = False
     ) -> TypeInfo:
         if origin.is_host():
             try:
@@ -1444,10 +1482,14 @@ class TensorType(TypeInfo):
                             )
 
                         def example_index(item: object) -> object:
-                            if sample_integer_row and isinstance(item, torch.SymInt):
-                                # A proven native integer selects one row. Zero
-                                # is in bounds on any nonempty leading axis;
-                                # the actual offset is derived from index below.
+                            if sample_index and isinstance(item, torch.SymBool):
+                                # Both choices add an axis. Its actual size
+                                # (zero or one) is read from the host result.
+                                return True
+                            if sample_index and isinstance(item, torch.SymInt):
+                                # An unbacked integer can have a hint of 8192.
+                                # Zero is in bounds on any nonempty axis. Keep
+                                # the original index for the actual geometry.
                                 return 0
                             if isinstance(item, slice) and isinstance(
                                 item.step, torch.SymInt
@@ -1461,12 +1503,13 @@ class TensorType(TypeInfo):
                             return item
 
                         example = index
-                        if is_basic_host_subscript(index):
-                            example = (
-                                tuple(map(example_index, index))
-                                if isinstance(index, tuple)
-                                else example_index(index)
-                            )
+                        if is_basic_host_subscript(index) or sample_index:
+                            if type(index) is tuple:
+                                example = tuple(map(example_index, index))
+                            elif type(index) is list:
+                                example = list(map(example_index, index))
+                            else:
+                                example = example_index(index)
 
                         def unknown() -> exc.TypeInferenceError:
                             return exc.TypeInferenceError(
@@ -1706,18 +1749,33 @@ class TensorAttributeType(TypeInfo):
             )
             assert result is not None
             return result
+        return self._propagate_method(
+            self.tensor.fake_value, self.tensor.origin, attr, args, kwargs, origin
+        )
+
+    @staticmethod
+    def _propagate_method(
+        tensor: torch.Tensor,
+        tensor_origin: Origin,
+        attr: str,
+        args: tuple[TypeInfo, ...],
+        kwargs: dict[str, TypeInfo],
+        origin: Origin,
+        *,
+        bound: Callable[..., object] | None = None,
+    ) -> TypeInfo:
         if attr in {"dim", "ndimension"} and not (args or kwargs):
-            return TypeInfo.from_example(self.tensor.fake_value.ndim, origin)
+            return TypeInfo.from_example(tensor.ndim, origin)
         stride_dim_kwarg = attr == "stride" and not args and set(kwargs) == {"dim"}
         if (attr in {"shape", "size", "stride"} and not kwargs) or stride_dim_kwarg:
-            fn = getattr(self.tensor.fake_value, attr)
+            fn = bound if bound is not None else getattr(tensor, attr)
             try:
                 literal_args = [x.as_literal() for x in args]
                 literal_kwargs = {
                     key: value.as_literal() for key, value in kwargs.items()
                 }
                 with _track_host_storage_effects(
-                    (self.tensor.fake_value, literal_args, literal_kwargs), origin
+                    (tensor, literal_args, literal_kwargs), origin
                 ):
                     result = fn(*literal_args, **literal_kwargs)
             except NotImplementedError:
@@ -1727,10 +1785,10 @@ class TensorAttributeType(TypeInfo):
             if attr == "stride":
 
                 def stride_type(value: int | torch.SymInt, dim: int) -> TypeInfo:
-                    stride_origin = TensorStrideOrigin(self.tensor.origin, dim)
+                    stride_origin = TensorStrideOrigin(tensor_origin, dim)
                     env = CompileEnvironment.current()
                     if not env.settings.static_shapes:
-                        known = env.known_stride(self.tensor.fake_value, dim)
+                        known = env.known_stride(tensor, dim)
                         if known is not None:
                             # Every call has this stride (the wrapper
                             # allocates the layout, or the stride is
@@ -1742,9 +1800,8 @@ class TensorAttributeType(TypeInfo):
                             # Host-created layouts can also vary between
                             # calls. Their stride is replayed by the host,
                             # rather than extracted from a kernel argument.
-                            value = env.cached_create_unbacked_symint(
-                                ("host_tensor_stride", id(self.tensor.fake_value), dim),
-                                env.size_hint(value),
+                            value = env.host_layout_field(
+                                value, key=("host_tensor_stride", id(tensor), dim)
                             )
                         else:
                             value = env.input_symint(value, source)
@@ -1756,8 +1813,10 @@ class TensorAttributeType(TypeInfo):
                         literal_args[0] if literal_args else literal_kwargs["dim"],
                     )
                     if dim < 0:
-                        dim += self.tensor.fake_value.ndim
+                        dim += tensor.ndim
+                    assert isinstance(result, (int, torch.SymInt))
                     return stride_type(result, dim)
+                assert isinstance(result, tuple)
                 return SequenceType(
                     origin,
                     tuple(
@@ -1768,9 +1827,9 @@ class TensorAttributeType(TypeInfo):
         if attr == "item" and not (args or kwargs):
             if origin.is_device():
                 raise exc.NotAllowedOnDevice("Tensor.item()")
-            if self.tensor.fake_value.numel() != 1:
+            if tensor.numel() != 1:
                 raise exc.TypeInferenceError("Tensor.item() requires numel() == 1")
-            dtype = self.tensor.fake_value.dtype
+            dtype = tensor.dtype
             if dtype.is_complex:
                 raise exc.TypeInferenceError("Complex tensors not supported")
             if dtype.is_floating_point:
@@ -1779,13 +1838,20 @@ class TensorAttributeType(TypeInfo):
                 return SymBoolType.new_unbacked(origin)
             return SymIntType.new_unbacked(origin)
 
+        if origin.is_host() and any(
+            isinstance(arg, CollectionType) and arg.contains_approximate_contents()
+            for arg in (*args, *kwargs.values())
+        ):
+            raise exc.TracedArgNotSupported(
+                f"Tensor.{attr} with representative collection contents"
+            )
         proxy_args = [x.tree_map(_to_proxy) for x in args]
         proxy_kwargs = {k: v.tree_map(_to_proxy) for k, v in kwargs.items()}
         try:
-            fn = getattr(self.tensor.fake_value, attr)
+            fn = bound if bound is not None else getattr(tensor, attr)
             with (
                 CompileEnvironment.current().track_runtime_layout_mutations(
-                    (self.tensor.fake_value, proxy_args, proxy_kwargs),
+                    (tensor, proxy_args, proxy_kwargs),
                     opaque=not _is_known_host_call(fn, proxy_args, proxy_kwargs),
                 )
                 if origin.is_host()
@@ -1800,14 +1866,18 @@ class TensorAttributeType(TypeInfo):
                     _host_tensors(args, kwargs) if origin.is_device() else (),
                 )
             if origin.is_host():
+                if attr.endswith("_") and not attr.endswith("__"):
+                    # An indirect method call can hide the receiver
+                    # from the AST's set of in-place writes.
+                    CompileEnvironment.current().host_written_tensors.add(tensor)
                 # ``Tensor.new_*`` allocate like the ``torch.*`` factories;
                 # the receiver is the method's first argument.
                 CompileEnvironment.current().propagate_runtime_tensor_layout(
-                    (self.tensor.fake_value, proxy_args, proxy_kwargs), result
+                    (tensor, proxy_args, proxy_kwargs), result
                 )
                 CompileEnvironment.current().register_tensor_factory_layout(
                     getattr(torch.Tensor, attr, None),
-                    (self.tensor.fake_value, *proxy_args),
+                    (tensor, *proxy_args),
                     proxy_kwargs,
                     result,
                 )
@@ -2292,6 +2362,38 @@ class CallableType(LiteralType):
                         in (types.BuiltinFunctionType, types.FunctionType)
                         else "host call"
                     )
+            if (
+                isinstance(
+                    self.value,
+                    (
+                        types.BuiltinMethodType,
+                        types.MethodWrapperType,
+                        types.MethodType,
+                    ),
+                )
+                and type(receiver := self.value.__self__) is FakeTensor
+                and (
+                    not isinstance(self.value, types.MethodType)
+                    or getattr(torch.Tensor, self.value.__name__, None)
+                    is self.value.__func__
+                )
+            ):
+                # getattr, a descriptor's __get__, or a helper can return a
+                # bound method. Track the exact receiver even if the call
+                # has no tensor arguments. Constructing another TensorType
+                # here could replace the receiver with a runtime-layout view.
+                receiver_origin = HostFunction.current().tensor_to_origin.get(
+                    receiver, AttributeOrigin(self.origin, "__self__")
+                )
+                return TensorAttributeType._propagate_method(
+                    receiver,
+                    receiver_origin,
+                    self.value.__name__,
+                    args,
+                    kwargs,
+                    origin,
+                    bound=self.value,
+                )
         if self.value is slice:
             if kwargs or not (1 <= len(args) <= 3):
                 raise exc.TypeInferenceError(
@@ -2315,10 +2417,20 @@ class CallableType(LiteralType):
         ):
             collection = args[0]
             if not collection.contents_exact:
-                return (
-                    SymIntType.new_unbacked(origin)
-                    if self.value is len
-                    else SymBoolType.new_unbacked(origin)
+                if self.value is bool:
+                    return SymBoolType.new_unbacked(origin)
+                length_hint = None
+                if isinstance(collection, SequenceType) and collection.record_choices:
+                    # A slice of the longest record can be the shortest
+                    # choice. Size fixed layouts for the widest result.
+                    lengths = {len(r.element_types) for r in collection.record_choices}
+                    length_hint = max(lengths)
+                    if len(lengths) == 1:
+                        return LiteralType(origin, length_hint)
+                # A length used as a reduction width can change between
+                # launches. Filtered collections can lack a length hint.
+                return SymIntType(
+                    origin, CompileEnvironment.current().host_layout_field(length_hint)
                 )
             if collection.length_projection_safe:
                 # Filtered children do not change the length of a proved
@@ -2336,6 +2448,7 @@ class CallableType(LiteralType):
         fragment_constructor = isinstance(self.value, type) and issubclass(
             self.value, ConfigSpecFragment
         )
+        host_tensors: list[torch.Tensor] = []
 
         def to_proxy(arg: TypeInfo) -> object:
             if isinstance(arg, TensorType):
@@ -2343,6 +2456,23 @@ class CallableType(LiteralType):
                 input_contains_tensor = True
                 warn_wrong_device(arg)
             value = _to_proxy(arg)
+            # The proxy exposes the same receiver for x.fill_, getattr(x,
+            # "fill_") and a method returned by a helper. An opaque call can
+            # invoke it only on reuse, leaving no dispatched write in the trace.
+            receiver = (
+                value.__self__
+                if isinstance(
+                    value,
+                    (
+                        types.BuiltinMethodType,
+                        types.MethodWrapperType,
+                        types.MethodType,
+                    ),
+                )
+                else value
+            )
+            if isinstance(receiver, torch.Tensor) and arg.origin.is_host():
+                host_tensors.append(receiver)
             if fragment_constructor and isinstance(
                 value, (torch.SymInt, torch.SymFloat, torch.SymBool)
             ):
@@ -2371,6 +2501,81 @@ class CallableType(LiteralType):
             # ``float()`` of a SymBool is torch's TypeError; raise the error
             # of the other conversions.
             _refuse_conversion_of_loop_symbol_bool("float()")
+        selected_record = None
+        record_key = proxy_kwargs.get("key")
+        exact_keys = False
+        call_kwargs = proxy_kwargs
+        if (
+            origin.is_host()
+            and (self.value is min or self.value is max)
+            and record_key is not len
+            and (given_symbol or record_key is not None)
+            and kwargs.keys() <= ({"key", "default"} if len(args) == 1 else {"key"})
+        ):
+            records = args
+            if len(args) == 1 and isinstance(args[0], SequenceType):
+                records = tuple(args[0].element_types)
+            selected_record = SequenceType.extremum(records, origin)
+            if (
+                selected_record is not None
+                and record_key is None
+                and not input_contains_tensor
+                and _is_known_host_value(proxy_args)
+            ):
+                # A differing literal prefix or an exhausted record can
+                # settle the comparison before any symbolic field is read.
+                winner = selected_record.literal_extremum(self.value is max)
+                if winner is not None:
+                    return winner
+                # Only a shape sample needs a representative. Never use
+                # that sample to type individual fields or fold a choice.
+                if all(
+                    all(
+                        isinstance(field, SymIntType)
+                        or isinstance(field, LiteralType)
+                        and type(field.value) is int
+                        for field in record.element_types
+                    )
+                    for record in selected_record.record_choices
+                ):
+                    selected_record.shape_sample = self.value(
+                        selected_record.record_choices,
+                        key=lambda record: tuple(
+                            env.size_hint(field.proxy())
+                            for field in record.element_types
+                        ),
+                    )
+                return selected_record
+            if selected_record is not None and callable(record_key):
+                # Observe the keys as min/max calls them. Replaying a key
+                # can repeat user effects, and symbolic fields need not
+                # participate in the comparison at all.
+                # Even a numeric key can inspect the type of a symbolic
+                # field, which differs between tracing and execution.
+                exact_keys = not given_symbol and not input_contains_tensor
+
+                def observe_key(record: object) -> object:
+                    nonlocal exact_keys
+                    value = record_key(record)
+                    if exact_keys and (
+                        not _is_known_host_value(value)
+                        or any(
+                            isinstance(
+                                item,
+                                (
+                                    torch.SymInt,
+                                    torch.SymFloat,
+                                    torch.SymBool,
+                                    torch.Tensor,
+                                ),
+                            )
+                            for item in tree_leaves(value)
+                        )
+                    ):
+                        exact_keys = False
+                    return value
+
+                call_kwargs = {**proxy_kwargs, "key": observe_key}
         if self.value in (builtins.min, builtins.max) and not proxy_kwargs:
             values = proxy_args
             if len(values) == 1 and isinstance(values[0], (list, tuple)):
@@ -2494,12 +2699,31 @@ class CallableType(LiteralType):
                     result = _called_on_proxies(
                         self.value,
                         proxy_args,
-                        proxy_kwargs,
+                        call_kwargs,
                         origin,
                         self._name_in_torch,
-                        _host_tensors(args, kwargs) if origin.is_device() else (),
+                        host_tensors if origin.is_device() else (),
                     )
                 if origin.is_host():
+                    if not isinstance(
+                        self.value,
+                        (
+                            types.BuiltinFunctionType,
+                            types.MethodDescriptorType,
+                            type,
+                            torch._ops.OpOverload,
+                            torch._ops.OpOverloadPacket,
+                        ),
+                    ) and not _is_known_host_call(self.value, proxy_args, proxy_kwargs):
+                        # A closure or bound method can inspect a tensor
+                        # through its receiver even without a tensor operand.
+                        if (
+                            host_tensors
+                            or type(self.value) is not types.FunctionType
+                            or self.value.__closure__
+                        ):
+                            ExtendedAST.current()[-1]._observes_host_tensors = True
+                        env.host_written_tensors.update(host_tensors)
                     env.propagate_runtime_tensor_layout(
                         (proxy_args, proxy_kwargs), result
                     )
@@ -2523,7 +2747,25 @@ class CallableType(LiteralType):
                     # tuple(exact_tuple) preserves the operand's identity and
                     # provenance, including a capture aliased by this input.
                     output_origin = args[0].origin
-                output_type = TypeInfo.from_example(result, output_origin)
+                if exact_keys:
+                    selected_record = None
+                elif (
+                    selected_record is not None
+                    and (type(result) is tuple or type(result) is list)
+                    and all(
+                        type(dim) is int or isinstance(dim, torch.SymInt)
+                        for dim in result
+                    )
+                ):
+                    # A factory can still use the selected rank as an
+                    # example if its launch checks the actual geometry.
+                    selected_record.shape_sample = SequenceType(
+                        origin,
+                        tuple(TypeInfo.from_example(dim, origin) for dim in result),
+                    )
+                output_type = selected_record or TypeInfo.from_example(
+                    result, output_origin
+                )
                 if any(
                     isinstance(arg, CollectionType)
                     and arg.contains_approximate_contents()
@@ -2539,6 +2781,41 @@ class CallableType(LiteralType):
                             self.value is builtin
                             for builtin in (list, tuple, dict, sorted)
                         )
+                        if (
+                            (self.value is tuple or self.value is list)
+                            and len(args) == 1
+                            and isinstance(output_type, SequenceType)
+                            and isinstance(args[0], SequenceType)
+                        ):
+                            # list() and tuple() retain field order and arity.
+                            # A later tensor method still needs the sampled
+                            # shape and the runtime geometry check.
+                            output_type.record_choices = tuple(
+                                SequenceType(origin, self.value(record.element_types))
+                                for record in args[0].record_choices
+                            )
+                            output_type.shape_sample = args[0].shape_sample
+                        elif (
+                            self.value is sorted
+                            and len(args) == 1
+                            and isinstance(output_type, SequenceType)
+                            and isinstance(args[0], SequenceType)
+                            and (sample := args[0].shape_sample) is not None
+                            and record_key is None
+                            and type(reverse := proxy_kwargs.get("reverse", False))
+                            is bool
+                        ):
+                            # Sort the sampled dimensions by their hints, without
+                            # specializing their order or replaying a user's key.
+                            # The wrapper still observes the actual shape.
+                            output_type.shape_sample = SequenceType(
+                                origin,
+                                sorted(
+                                    sample.element_types,
+                                    key=lambda dim: env.size_hint(dim.proxy()),
+                                    reverse=reverse,
+                                ),
+                            )
                     else:
                         numeric_type = (
                             type(output_type)
@@ -2576,7 +2853,7 @@ class CallableType(LiteralType):
                 and input_contains_tensor
                 and output_type.contains_tensor()
             ):
-                if getattr(self.value, "__module__", "").startswith(
+                if (getattr(self.value, "__module__", None) or "").startswith(
                     "torch"
                 ) and not regexp_allowed_host_ops.search(self.name):
                     warning(exc.TensorOperationInWrapper(self.name))
@@ -3325,7 +3602,7 @@ class CollectionType(TypeInfo):
                 raise self.subscript_error(e) from None
             if isinstance(result, TypeInfo):
                 if not self.contents_exact and origin.is_host():
-                    return self._runtime_item(result, origin)
+                    return self._runtime_item(result, origin, literal_key)
                 return result
             if type(result) is self.python_type:  # sliced!
                 output = type(self)(
@@ -3335,11 +3612,37 @@ class CollectionType(TypeInfo):
                     and (not isinstance(key, SliceType) or key.contents_exact),
                 )
                 output.length_projection_safe = self.length_projection_safe
+                if (
+                    isinstance(self, SequenceType)
+                    and isinstance(output, SequenceType)
+                    and self.shape_sample is not None
+                    and isinstance(literal_key, slice)
+                    and all(
+                        bound is None or type(bound) is int
+                        for bound in (
+                            literal_key.start,
+                            literal_key.stop,
+                            literal_key.step,
+                        )
+                    )
+                ):
+                    # The longest record supplies possible fields, not
+                    # the example extent of a reduction. Preserve the
+                    # actual sample through the slice without calling
+                    # the comparison's key again.
+                    output.shape_sample = SequenceType(
+                        origin, self.shape_sample.element_types[literal_key]
+                    )
+                    output.record_choices = tuple(
+                        SequenceType(origin, choice.element_types[literal_key])
+                        for choice in self.record_choices
+                    )
                 return output
         return super().propagate_getitem(key, origin)
 
-    @staticmethod
-    def _runtime_item(item: TypeInfo, origin: Origin) -> TypeInfo:
+    def _runtime_item(
+        self, item: TypeInfo, origin: Origin, index: object = None
+    ) -> TypeInfo:
         # Each read selects an actual runtime value, not the representative
         # element's scalar or tensor identity. In particular, positive and
         # negative indices must not share one unbacked symbol.
@@ -3348,6 +3651,8 @@ class CollectionType(TypeInfo):
             float,
             bool,
         ):
+            if item.python_type is int and isinstance(self, SequenceType):
+                return self._runtime_integer(index, origin)
             return NumericType.subtype(item.python_type).new_unbacked(origin)
         if isinstance(item, TensorType):
             value = item.fake_value
@@ -3386,6 +3691,72 @@ class CollectionType(TypeInfo):
 class SequenceType(CollectionType):
     # pyrefly: ignore [bad-override]
     element_types: list[TypeInfo] | tuple[TypeInfo, ...]
+    record_choices: tuple[SequenceType, ...] = ()
+    shape_sample: SequenceType | None = None
+
+    def _runtime_integer(self, index: object, origin: Origin) -> SymIntType:
+        # Rebuilding a shape from individual fields must keep the same
+        # runtime-width treatment as passing the selected shape directly.
+        sample = None
+        if self.shape_sample is not None and type(index) is int:
+            fields = self.shape_sample.element_types
+            if -len(fields) <= index < len(fields):
+                sample = fields[index].proxy()
+                assert isinstance(sample, (int, torch.SymInt))
+        return SymIntType(
+            origin, CompileEnvironment.current().host_layout_field(sample)
+        )
+
+    @staticmethod
+    def extremum(records: tuple[TypeInfo, ...], origin: Origin) -> SequenceType | None:
+        """The possible results of host min/max, including equal-length records."""
+        if len(records) < 2 or not isinstance(first := records[0], SequenceType):
+            return None
+        choices = tuple(
+            record
+            for record in records
+            if type(record) is SequenceType
+            and record.contents_exact
+            and record.python_type is first.python_type
+        )
+        if len(choices) != len(records):
+            return None
+        # Python selects a whole record. The longest is only an example
+        # for tracing calls, never a source of runtime lengths or fields.
+        longest = max(choices, key=lambda r: len(r.element_types))
+        selected = SequenceType(origin, longest.element_types, contents_exact=False)
+        selected.record_choices = choices
+        return selected
+
+    def literal_extremum(self, maximum: bool) -> SequenceType | None:
+        """Select the winning record only if Python compares plain fields."""
+        better = operator.gt if maximum else operator.lt
+        best, *rest = self.record_choices
+        for candidate in rest:
+            for a, b in zip(candidate.element_types, best.element_types, strict=False):
+                if not isinstance(a, LiteralType) or not isinstance(b, LiteralType):
+                    return None
+                x, y = a.value, b.value
+                if not (
+                    type(x) in (int, bool, float)
+                    and type(y) in (int, bool, float)
+                    or type(x) is type(y)
+                    and type(x) in (str, bytes)
+                ):
+                    return None
+                if x is y or x == y:
+                    continue
+                if better(
+                    cast("int | float | str | bytes", x),
+                    cast("int | float | str | bytes", y),
+                ):
+                    best = candidate
+                break
+            else:
+                left, right = len(candidate.element_types), len(best.element_types)
+                if better(left, right):
+                    best = candidate
+        return best
 
     def __str__(self) -> str:
         start, *_, end = repr(self.element_types)
@@ -3416,7 +3787,53 @@ class SequenceType(CollectionType):
             self._maybe_tuple([x.as_literal() for x in self.element_types])
         )
 
+    def unpack_record(
+        self, count: int, star: int | None, origin: Origin
+    ) -> list[TypeInfo]:
+        """Type each target from the records that Python could unpack.
+
+        Before a star, indices count from the front. After a star, they
+        count from the end of each record. Keep the remaining list's own
+        choices so a later length read does not see the longest example.
+        """
+        choices = tuple(
+            r
+            for r in self.record_choices
+            if len(r.element_types) == count
+            or (star is not None and len(r.element_types) >= count - 1)
+        )
+        if not choices:
+            raise exc.FailedToUnpackTupleAssign(count, self)
+        selected = copy.copy(self)
+        selected.record_choices = choices
+        items: list[TypeInfo] = []
+        for i in range(count):
+            if i == star:
+                stop = i + 1 - count or None
+                rest = tuple(
+                    SequenceType(origin, list(r.element_types[i:stop])) for r in choices
+                )
+                longest = max(rest, key=lambda r: len(r.element_types))
+                value = SequenceType(
+                    origin, list(longest.element_types), contents_exact=False
+                )
+                value.record_choices = rest
+                items.append(value)
+            else:
+                index = i - count if star is not None and i > star else i
+                items.append(
+                    selected.propagate_getitem(LiteralType(origin, index), origin)
+                )
+        return items
+
     def unpack(self) -> list[TypeInfo]:
+        if self.record_choices:
+            # Iteration and comprehensions can visit any candidate's
+            # fields. The longest candidate supplies only the upper bound.
+            return [
+                self.propagate_getitem(LiteralType(self.origin, i), self.origin)
+                for i in range(len(self.element_types))
+            ]
         return [*self.element_types]
 
     def iterates_nothing(self) -> bool:
@@ -3425,10 +3842,45 @@ class SequenceType(CollectionType):
         )
 
     def populate_symbol_origins(self, origin: Origin) -> None:
+        if self.record_choices:
+            # The example's fields might not even exist at runtime.
+            return
         for i, subtype in enumerate(self.element_types):
             subtype.populate_symbol_origins(GetItemOrigin(origin, i))
 
     def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
+        if (
+            self.record_choices
+            and isinstance(key, LiteralType)
+            and type(key.value) is int
+        ):
+            # In particular, -1 can refer to a different position in each
+            # candidate. Never take the first field's type for another field.
+            items = [
+                r.element_types[key.value]
+                for r in self.record_choices
+                if -len(r.element_types) <= key.value < len(r.element_types)
+            ]
+            if not items:
+                raise self.subscript_error(IndexError("index out of range"))
+            kinds = {
+                item.python_type
+                for item in items
+                if isinstance(item, (LiteralType, NumericType))
+            }
+            if (
+                kinds
+                and kinds <= {float, int, bool}
+                and all(isinstance(item, (LiteralType, NumericType)) for item in items)
+            ):
+                kind = float if float in kinds else int if int in kinds else bool
+                if kind is int and origin.is_host():
+                    return self._runtime_integer(key.value, origin)
+                return NumericType.subtype(kind).new_unbacked(origin)
+            nested = SequenceType.extremum(tuple(items), origin)
+            if nested is not None:
+                return nested
+            return functools.reduce(lambda a, b: a.merge(b), items)
         # Tuple/List indexing with non-literal indices (e.g., from hl.static_range)
         if self.python_type in (tuple, list) and isinstance(key, SymIntType):
             env = CompileEnvironment.current()

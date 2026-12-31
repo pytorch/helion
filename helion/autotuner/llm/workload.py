@@ -76,12 +76,12 @@ def _input_tensor_lines(args: Sequence[object]) -> list[str]:
     return lines
 
 
-def _gpu_hardware_lines(device: torch.device) -> list[str]:
+def _gpu_hardware_lines(device: torch.device, units: int) -> list[str]:
     """Render a short hardware summary for the prompt."""
     device_name = get_device_name(device) or str(device)
     lines = [
         f"  Device: {device_name}",
-        f"  Compute units (SMs): {num_compute_units()}",
+        f"  Compute units (SMs): {units}",
     ]
     if device.type != "cuda" or not torch.cuda.is_available():
         return lines
@@ -109,7 +109,13 @@ def describe_kernel(kernel: _AutotunableKernel, args: Sequence[object]) -> str:
         parts.append("## Input Tensors\n" + "\n".join(tensor_lines))
 
     parts.append(
-        "## GPU Hardware\n" + "\n".join(_gpu_hardware_lines(kernel.env.device))
+        "## GPU Hardware\n"
+        + "\n".join(
+            _gpu_hardware_lines(
+                kernel.env.device,
+                kernel.config_spec.grid_compute_units(device=kernel.env.device),
+            )
+        )
     )
     return "\n\n".join(parts)
 
@@ -263,6 +269,7 @@ def _matmul_hints(
     flat_fields: Mapping[str, object],
     backend: str,
     workload_traits: frozenset[str],
+    compute_units: int | None,
 ) -> list[str]:
     """Suggest matmul-oriented starting tiles when the traced graph looks matmul-like."""
     if "matmul" not in workload_traits:
@@ -284,6 +291,7 @@ def _matmul_hints(
     m, k = shapes[0]
     k2, n = shapes[1]
     total_tiles_64 = (m // 64) * (n // 64)
+    units = num_compute_units() if compute_units is None else compute_units
     hints = [f"Matmul-like: [{m}x{k}] @ [{k2}x{n}], ~{total_tiles_64} tiles at 64x64"]
 
     # Large *balanced* standalone 2D GEMM: emit only the flat / K=32 guidance and
@@ -294,12 +302,12 @@ def _matmul_hints(
     if (
         profile.large_gemm_guidance
         and is_pure_matmul
-        and _is_large_balanced_gemm(m, n, k, total_tiles_64)
+        and _is_large_balanced_gemm(m, n, k, total_tiles_64, units)
     ):
         hints.extend(_large_matmul_hints(m, n))
         return hints
 
-    if total_tiles_64 > num_compute_units() * 4:
+    if total_tiles_64 > units * 4:
         persistent = profile.matmul_persistent_hint(flat_fields)
         if persistent is not None:
             hints.append(persistent)
@@ -310,7 +318,9 @@ def _matmul_hints(
     return hints
 
 
-def _is_large_balanced_gemm(m: int, n: int, k: int, total_tiles_64: int) -> bool:
+def _is_large_balanced_gemm(
+    m: int, n: int, k: int, total_tiles_64: int, units: int
+) -> bool:
     """Whether a rank-2 GEMM is large *and* has a balanced large-tile output grid.
 
     Requires both a large M*N*K and an M*N grid with at least one 64x64 tile per
@@ -318,7 +328,7 @@ def _is_large_balanced_gemm(m: int, n: int, k: int, total_tiles_64: int) -> bool
     32768]) that clear the FLOP threshold but have a degenerate output grid, where
     "keep M/N tiles large" advice would be wrong.
     """
-    return m * n * k >= _LARGE_MATMUL_MNK and total_tiles_64 >= num_compute_units()
+    return m * n * k >= _LARGE_MATMUL_MNK and total_tiles_64 >= units
 
 
 def _large_matmul_hints(m: int, n: int) -> list[str]:
@@ -360,6 +370,7 @@ def compute_workload_hints(
     flat_fields: Mapping[str, object],
     backend: str,
     workload_traits: frozenset[str] = frozenset(),
+    compute_units: int | None = None,
 ) -> str:
     """Analyze the kernel workload and produce optimization hints."""
     tensors = _tensor_args(args)
@@ -381,6 +392,7 @@ def compute_workload_hints(
     hints.extend(
         _matmul_hints(
             tensors,
+            compute_units=compute_units,
             flat_fields=flat_fields,
             backend=backend,
             workload_traits=workload_traits,

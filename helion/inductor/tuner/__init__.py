@@ -52,9 +52,9 @@ search there goes:
 
 The tuner process starts in this process's environment, so a CUDA device has
 the same index in both (checked by the GPU's PCI location). It exits when
-this process closes the connection or dies, or after a minute without a
-search, which frees the memory of its CUDA context; the next search starts
-another.
+this process closes the connection or dies, after a minute without a
+search, which frees the memory of its CUDA context, or behind a search that
+ended that context; the next search starts another.
 """
 
 from __future__ import annotations
@@ -85,6 +85,7 @@ from torch.utils._pytree import tree_flatten
 
 from ...autotuner.base_cache import AutotuneCacheBase
 from ...autotuner.base_cache import _UncachedAutotuneCache
+from ...autotuner.base_cache import is_search_off
 from ...autotuner.base_cache import should_skip_cache
 from ...autotuner.base_search import BaseAutotuner
 from ...autotuner.benchmark_prelude import BenchmarkPrelude
@@ -143,7 +144,7 @@ def autotuner_fn(
         ):
             raise _KeyMismatch
         return autotuner
-    if bound_kernel.settings.autotune_handoff:
+    if bound_kernel.settings.autotune_handoff or is_search_off.get():
         return autotuner
     assert isinstance(autotuner, AutotuneCacheBase)
     device = next(
@@ -238,7 +239,8 @@ class _Search:
     PyCodeCache loaded under ``key`` from ``path``, on the arguments and
     behind the prelude of ``behind`` kernel calls in file ``job``, on CUDA
     device ``device``, the GPU at PCI location ``pci``, in the parent's
-    environment ``environ``, with the data fields ``settings`` of the parent's
+    environment ``environ`` and under its default dtype ``default_dtype``, with
+    the data fields ``settings`` of the parent's
     kernel's Settings, and marked ``followed`` where a kernel of its sequence
     runs right behind it (``followed_in_sequence``). In the parent the bound
     kernel's config space has the persistent caches' fingerprint
@@ -253,6 +255,7 @@ class _Search:
     device: int
     pci: str
     environ: dict[str, str]
+    default_dtype: torch.dtype
     settings: dict[str, object]
     config_space: str
     cache_key: str | None
@@ -409,6 +412,7 @@ class _TunerProcess:
                 # around this call), not as it was when the tuner process
                 # started.
                 environ=dict(os.environ),
+                default_dtype=torch.get_default_dtype(),
                 # As the search here would read them: the kernel object's,
                 # which code may have changed since the module was loaded, in
                 # the backend's autotune, which may set defaults (CuTe's
@@ -528,8 +532,8 @@ def _tuner_process() -> _TunerProcess:
 
 def serve(fd: int) -> None:
     """The tuner process: run the searches its parent sends on the
-    connection ``fd`` until the parent closes it or dies, or _IDLE_SECONDS
-    pass without one."""
+    connection ``fd`` until the parent closes it or dies, _IDLE_SECONDS
+    pass without one, or a search leaves no usable CUDA context."""
     global _in_tuner
     _in_tuner = True
     _set_pdeathsig()
@@ -552,23 +556,36 @@ def serve(fd: int) -> None:
             continue
         assert isinstance(search, _Search)
         reply = _reply(search)
-        # The memory of the search's copies goes back to the GPU, for the
-        # parent, which runs the kernel next: this process's allocator would
-        # keep it until the next search.
         gc.collect()
-        torch.cuda.empty_cache()
+        is_usable = True
+        try:
+            # A launch may have ended this process's CUDA context (a check in the
+            # kernel that failed), which the next use of it reports.
+            torch.cuda.synchronize()
+            # The memory of the search's copies goes back to the GPU, for the
+            # parent, which runs the kernel next: this process's allocator would
+            # keep it until the next search.
+            torch.cuda.empty_cache()
+        except Exception as error:
+            is_usable = False
+            if not isinstance(reply, _Failed):
+                reply = _Failed.capture(error)
         try:
             connection.send(reply)
         except OSError:
             # (the parent is gone)
             return
+        if not is_usable:
+            return
 
 
 def _reply(search: _Search) -> _Found | _Declined | _Failed:
-    """The reply to ``search``, which runs in the parent's environment."""
-    saved = dict(os.environ)
+    """The reply to ``search``, which runs in the parent's environment and under
+    its default dtype."""
+    saved, default_dtype = dict(os.environ), torch.get_default_dtype()
     os.environ.clear()
     os.environ.update(search.environ)
+    torch.set_default_dtype(search.default_dtype)
     try:
         try:
             return _search(search)
@@ -586,6 +603,7 @@ def _reply(search: _Search) -> _Found | _Declined | _Failed:
     except Exception as error:
         return _Failed.capture(error)
     finally:
+        torch.set_default_dtype(default_dtype)
         os.environ.clear()
         os.environ.update(saved)
 
@@ -632,15 +650,12 @@ def _search(search: _Search) -> _Found | _Declined:
     try:
         with timed_behind(prelude), followed_in_sequence(search.followed):
             bound_kernel = kernel.bind(args)
-            # The config space can depend on the GPU that was current where
-            # it was built (KNOWN_GAPS.md,
-            # grid-floors-use-the-current-gpu), here the
-            # kernel's, in the parent maybe another: a winner from another
-            # space might be no config of the parent's.
+            # A winner from a different search space might not be a
+            # valid configuration of the parent binding.
             if _config_space(bound_kernel) != search.config_space:
                 return _Declined(
                     "its config space in the tuner process differs from the one "
-                    "it has here, built for another current GPU"
+                    "it has here"
                 )
             # As BoundKernel.autotune searches in the parent: in the
             # temporary compile-cache directories of the candidates, with the

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import inspect
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import patch
@@ -13,12 +14,14 @@ from torch._dynamo.source import AttrSource
 import helion
 from helion._compiler.cute.host_full_sum import prove_host_full_sum
 from helion._compiler.cute.standalone import _input_specializations
+from helion._compiler.runtime_tensor_guards import elements_lie_apart
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner.aot_structural_export import _export_classifiers
 from helion.autotuner.aot_structural_export import _export_guard_key
 from helion.autotuner.aot_structural_export import export_runtime_guards
 import helion.language as hl
+from helion.runtime.cute.standalone_launcher import _standalone_elements_lie_apart
 from helion.runtime.cute.standalone_launcher import _standalone_validate_aliases
 from helion.runtime.cute.standalone_launcher import _standalone_validate_alignment
 
@@ -91,6 +94,51 @@ def test_field_storage_guards_export_actual_bound_kernel(holder_type, export):
                 namespace["holder"] = values[1]
                 with pytest.raises(ValueError, match="aliasing|alignment"):
                     exec(code, namespace)
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _scale_into_parts(x: torch.Tensor, low: torch.Tensor, high: torch.Tensor) -> None:
+    for row, column in hl.tile(x.shape):
+        low[row, column] = x[row, column]
+        high[row, column] = x[row, column] * 2
+
+
+def test_an_export_for_views_that_lie_apart_takes_such_views():
+    out, x = torch.empty(4, 64), torch.empty(4, 32)
+    low = out[:, :32]
+    with cpu_render_target():
+        bound = cpu_bind(_scale_into_parts, (x, low, out[:, 32:]))
+        _, guards = _input_specializations(bound)
+    code = compile(ast.Module(body=guards, type_ignores=[]), "<guards>", "exec")
+    namespace = {
+        "_standalone_validate_aliases": _standalone_validate_aliases,
+        "_standalone_validate_alignment": lambda *args: None,
+        "x": x,
+        "low": low,
+        "high": out[:, 32:],
+    }
+    exec(code, namespace)
+    # Another buffer laid out alike is as good; views that meet are not, nor
+    # are parts of two buffers, which the code was not compiled for.
+    other = torch.empty(4, 64)
+    exec(code, {**namespace, "low": other[:, :32], "high": other[:, 32:]})
+    for high in (out[:, 16:48], out[:, :32], other[:, 32:]):
+        with pytest.raises(ValueError, match="aliasing"):
+            exec(code, {**namespace, "high": high})
+    # Code for views that meet is good for views that do not.
+    _standalone_validate_aliases((low, out[:, 32:]), (False,))
+    with pytest.raises(ValueError, match="aliasing"):
+        _standalone_validate_aliases((low, other[:, 32:]), (False,))
+
+
+def test_the_exported_check_of_views_is_the_compilers():
+    def body(function):
+        (tree,) = ast.parse(inspect.getsource(function)).body
+        assert isinstance(tree, ast.FunctionDef)
+        docstring = ast.get_docstring(tree) is not None
+        return [ast.dump(statement) for statement in tree.body[docstring:]]
+
+    assert body(_standalone_elements_lie_apart) == body(elements_lie_apart)
 
 
 def test_namedtuple_field_full_standalone_source():

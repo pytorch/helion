@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 import math
 from typing import TYPE_CHECKING
+from typing import TypeAlias
 from typing import cast
 
 import sympy
@@ -98,6 +99,8 @@ _LANE_WORDS = 255
 _MAX_UNROLLED = 1 << 14
 # The words of its largest value that a lane of a first configuration holds.
 _SEED_WORDS = 64
+#: See ``reduced_values``.
+ReducedValues: TypeAlias = "tuple[tuple[int, tuple[int, ...]], ...]"
 
 _CASTS = frozenset(
     {
@@ -231,6 +234,57 @@ def register_layout_supported(
     )
 
 
+def reduced_values(env: CompileEnvironment, graphs: list[GraphInfo]) -> ReducedValues:
+    """The values that a root reduces: the bytes along the axes that no option of the
+    config gives a width, and the blocks that are the other axes."""
+    tiles = {*env.config_spec.block_sizes.valid_block_ids()}
+    values = {}
+    for info in graphs:
+        for node in info.graph.nodes:
+            if not isinstance(node.meta.get("lowering"), ReductionLowering):
+                continue
+            for source in node.all_input_nodes:
+                value = source.meta.get("val")
+                if not isinstance(value, torch.Tensor):
+                    continue
+                size, blocks = value.dtype.itemsize, []
+                for extent in value.shape:
+                    block = env.resolve_block_id(extent)
+                    if block in tiles:
+                        blocks.append(block)
+                        continue
+                    # (A whole axis has the size of its block, where that is static.)
+                    expression = env.specialize_expr(
+                        sympy.sympify(
+                            extent if block is None else env.block_sizes[block].numel
+                        )
+                    )
+                    size *= int(expression) if expression.is_number else 1
+                values[size, tuple(blocks)] = None
+    return tuple(values)
+
+
+def words_of_largest(
+    values: ReducedValues, block_size: Callable[[int], int | None]
+) -> int:
+    """The registers of the largest of ``values`` over all lanes."""
+    return max(
+        (
+            -(-size * math.prod(block_size(block) or 1 for block in blocks) // 4)
+            for size, blocks in values
+        ),
+        default=0,
+    )
+
+
+def a_lane_may_hold(
+    values: ReducedValues, block_size: Callable[[int], int | None], threads: int
+) -> bool:
+    """Whether the registers of a lane can hold its share of the largest of ``values``,
+    where the lanes of a block of ``threads`` share it evenly."""
+    return words_of_largest(values, block_size) <= threads * _LANE_WORDS
+
+
 def block_threads_for(
     env: CompileEnvironment,
     graphs: list[GraphInfo],
@@ -238,29 +292,7 @@ def block_threads_for(
     choices: Sequence[int],
 ) -> int:
     """The smallest block whose lanes hold the largest reduced value of a root."""
-
-    def extent(size: int | torch.SymInt) -> int:
-        expression = sympy.sympify(size)
-        block = env.resolve_block_id(size)
-        if block is not None:
-            if (width := block_size(block)) is not None:
-                return width
-            # A whole static axis: no option of the config gives it a width.
-            expression = sympy.sympify(env.block_sizes[block].numel)
-        expression = env.specialize_expr(expression)
-        return int(expression) if expression.is_number else 1
-
-    words = max(
-        (
-            -(-math.prod(map(extent, value.shape)) * value.dtype.itemsize // 4)
-            for info in graphs
-            for node in info.graph.nodes
-            if isinstance(node.meta.get("lowering"), ReductionLowering)
-            for source in node.all_input_nodes
-            if isinstance(value := source.meta.get("val"), torch.Tensor)
-        ),
-        default=0,
-    )
+    words = words_of_largest(reduced_values(env, graphs), block_size)
     return next((n for n in sorted(choices) if n * _SEED_WORDS >= words), max(choices))
 
 

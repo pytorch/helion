@@ -919,7 +919,7 @@ mailbox[cutlass.Int32(3), producer_state.index] = first
         df, splitter, layout, plan = self._make_mailbox_release_stubs(
             staged=staged, two_cta=two_cta
         )
-        tensor = SimpleNamespace(shape=(1024, 1024), dtype=torch.bfloat16)
+        tensor = torch.empty(1024, 1024, dtype=torch.bfloat16)
         plan.c_input_aux_tensor_descriptors = [
             SimpleNamespace(host_tensor_val=tensor, broadcast_axis=None)
         ]

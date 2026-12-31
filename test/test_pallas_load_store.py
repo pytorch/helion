@@ -254,7 +254,7 @@ class TestPallasJaggedCarrySimple(TestCase):
         torch.testing.assert_close(o2, jagged + 2.0)
 
     @parametrize("dtype", [torch.float32, torch.bfloat16])
-    @parametrize("loop_type", _LOOP_TYPES_XFAIL_INTERPRET)
+    @parametrize("loop_type", _LOOP_TYPES)
     def test_carry_scalar_branch_store(
         self, dtype: torch.dtype, loop_type: str
     ) -> None:
@@ -2050,6 +2050,321 @@ class TestPallasVmemScalarLoad(TestCase):
             pallas_loop_type="unroll",
         )
         torch.testing.assert_close(result[:17], (x + x[-1]).to(DEVICE))
+
+    def test_root_grid_block_addresses(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x, out, begin: hl.constexpr, step: hl.constexpr):
+            for i in hl.grid(begin, x.size(0), step):
+                out[i, :, :] = x[i, :, :] + 1
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def live(x, out, begin: int, step: int):
+            for i in hl.grid(begin, x.size(0), step):
+                out[i, :, :] = x[i, :, :] + 1
+            return out
+
+        x = torch.arange(6 * 8 * 128, dtype=torch.float32).reshape(6, 8, 128)
+        for kernel, args, begin, step in (
+            (update, (1, 1), 1, 1),
+            (update, (0, 2), 0, 2),
+            # Both starts visit three panels. Changing the start alone
+            # must invalidate the cached block map.
+            (live, (0, 2), 0, 2),
+            (live, (1, 2), 1, 2),
+            (live, (0, 3), 0, 3),
+        ):
+            initial = torch.full_like(x, -1)
+            code, actual = code_and_output(
+                kernel,
+                (x.to(DEVICE), initial.clone().to(DEVICE), *args),
+                block_sizes=[],
+            )
+            if kernel is update:
+                self.assertIn(f"('grid', 0, {begin}, {step})", code)
+            else:
+                self.assertIn("('grid', 0, begin, step)", code)
+            initial[begin::step] = x[begin::step] + 1
+            torch.testing.assert_close(actual.cpu(), initial)
+
+    def test_wrapped_output_panel_beside_a_scalar_index(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(out, table, ids):
+            for i, j in hl.grid([0, -2], [1, 1]):
+                out[j, j + 2, :, :] = table[ids[i], :, :]
+            return out
+
+        table = torch.randn(3, 8, 128)
+        ids = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+        expected = torch.randn(2, 3, 8, 128)
+        code, result = code_and_output(
+            update,
+            (expected.clone().to(DEVICE), table.to(DEVICE), ids),
+            block_sizes=[],
+            pallas_loop_type="unroll",
+        )
+        for j in range(-2, 1):
+            expected[j, j + 2] = table[1]
+        torch.testing.assert_close(result.cpu(), expected)
+        self.assertNotIn("_grid_scalar_prefetch_arg_indices=", code)
+
+    def test_clamped_grid_retains_stores_with_a_scalar_selector(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(out, table, ids):
+            for i in hl.grid(3):
+                row = table[ids[i], :, :]
+                if i < 2:
+                    out[i, :, :] = row
+            return out
+
+        initial = torch.zeros(2, 8, 128, device=DEVICE)
+        table = torch.randn(3, 8, 128, device=DEVICE)
+        ids = torch.tensor([1, 0, 2], dtype=torch.int32, device=DEVICE)
+        code, result = code_and_output(
+            update, (initial, table, ids), block_sizes=[], pallas_loop_type="unroll"
+        )
+        torch.testing.assert_close(result.cpu(), table.cpu()[[1, 0]])
+        self.assertNotIn("_grid_scalar_prefetch_arg_indices=", code)
+
+    def test_clamped_plain_grid_retains_previous_stores(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(out):
+            for i in hl.grid(3):
+                if i < 2:
+                    out[i, :, :] = 1.0
+            return out
+
+        initial = torch.zeros(2, 8, 128, device=DEVICE)
+        _, actual = code_and_output(update, (initial,), block_sizes=[])
+        torch.testing.assert_close(actual, torch.ones_like(initial))
+
+    def test_clamped_grid_with_partial_last_tile(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(out):
+            values = torch.empty_like(out)
+            for a, b in hl.tile([3, 24], block_size=[1, 16]):
+                if a.begin < 2:
+                    values[a, b, :] = b.begin + 1
+                    out[a, b, :] = out[a, b, :] + b.begin + 1
+            return values, out
+
+        # The second panel has only eight rows. A full-width copy can
+        # shift it back over rows 8:16 on both the read and the write.
+        # Both outputs must keep the transposed layout after trimming.
+        out = torch.randn(24, 2, 128, device=DEVICE).transpose(0, 1)
+        initial = out.clone()
+        _, (values, actual) = code_and_output(update, (out,), block_sizes=[])
+        expected = torch.ones_like(out)
+        expected[:, 16:, :] = 17
+        torch.testing.assert_close(values, expected, check_stride=True)
+        self.assertIs(actual, out)
+        torch.testing.assert_close(actual, initial + expected, check_stride=True)
+
+    def test_clamped_grid_with_initialized_local_output(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(table, ids):
+            out = torch.zeros((2, 8, 128), device=table.device, dtype=table.dtype)
+            for i in hl.grid(3):
+                row = table[ids[i], :, :]
+                if i == 1:
+                    out[i, :, :] = row
+            return out
+
+        table = torch.randn(3, 8, 128, device=DEVICE)
+        ids = torch.tensor([1, 0, 2], dtype=torch.int32, device=DEVICE)
+        code, result = code_and_output(
+            update, (table, ids), block_sizes=[], pallas_loop_type="unroll"
+        )
+        expected = torch.zeros_like(result)
+        expected[1] = table[0]
+        torch.testing.assert_close(result, expected)
+        self.assertNotIn("_grid_scalar_prefetch_arg_indices=", code)
+
+    def test_grid_selector_with_read_after_store(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(table, ids):
+            out = torch.empty_like(table)
+            for i in hl.grid(3):
+                out[i, :, :] = table[ids[i], :, :]
+                out[i, :, :] = out[i, :, :] + 1
+            return out
+
+        table = torch.randn(3, 8, 128, device=DEVICE)
+        ids = torch.tensor([1, 0, 2], dtype=torch.int32, device=DEVICE)
+        code, result = code_and_output(
+            update, (table, ids), block_sizes=[], pallas_loop_type="unroll"
+        )
+        torch.testing.assert_close(result.cpu(), table.cpu()[[1, 0, 2]] + 1)
+        self.assertNotIn("_grid_scalar_prefetch_arg_indices=", code)
+
+    def test_wrapped_root_grid_shares_an_output_panel(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(out, step: hl.constexpr):
+            for i in hl.grid(-2, 1, step):
+                out[i, i + 2, :, :] = 1.0
+            return out
+
+        # Panels 0, 0 and 0, 1, 0. A guard on just the first program
+        # misses the initial values of panel 1 and the return to panel 0.
+        for step in (2, 1):
+            initial = torch.randn(2, 3, 8, 128)
+            _, actual = code_and_output(
+                update, (initial.clone().to(DEVICE), step), block_sizes=[]
+            )
+            for i in range(-2, 1, step):
+                initial[i, i + 2] = 1
+            torch.testing.assert_close(actual.cpu(), initial)
+
+    def test_wrapped_root_grid_revisits_an_output_only_panel(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def pack(x):
+            out = torch.empty((3, 2, 8, 128), device=x.device, dtype=x.dtype)
+            for i in hl.grid(-3, 3):
+                out[i, (i + 3) // 3, :, :] = x[i + 3, :, :]
+            return out
+
+        x = torch.randn(6, 8, 128)
+        _, actual = code_and_output(pack, (x.to(DEVICE),), block_sizes=[])
+        torch.testing.assert_close(actual.cpu(), x.view(2, 3, 8, 128).transpose(0, 1))
+
+    def test_pipeline_under_stepped_root_grid(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x, out):
+            for i in hl.grid(1, x.size(0), 2):
+                for t in hl.tile(x.size(1)):
+                    out[i, t, :] = x[i, t, :] + 1
+            return out
+
+        x = torch.randn(6, 32, 128)
+        expected = torch.zeros_like(x)
+        expected[1::2] = x[1::2] + 1
+        for mode in ("fori_loop", "emit_pipeline", "unroll"):
+            with self.subTest(mode=mode):
+                _, actual = code_and_output(
+                    update,
+                    (x.to(DEVICE), torch.zeros_like(x).to(DEVICE)),
+                    block_sizes=[16],
+                    pallas_loop_type=mode,
+                )
+                torch.testing.assert_close(actual.cpu(), expected)
+
+    def test_pipeline_wraps_a_derived_negative_root_index(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def previous(x, out):
+            for i in hl.grid(0, 6):
+                for t in hl.tile(x.size(1)):
+                    out[i, t, :] = x[i - 1, t, :]
+            return out
+
+        x = (
+            torch.arange(6, dtype=torch.float32)
+            .view(6, 1, 1)
+            .expand(6, 32, 128)
+            .contiguous()
+        )
+        code, actual = code_and_output(
+            previous,
+            (x.to(DEVICE), torch.empty_like(x, device=DEVICE)),
+            block_sizes=[16],
+            pallas_loop_type="emit_pipeline",
+        )
+        self.assertIn("jnp.where", code)
+        torch.testing.assert_close(actual.cpu(), x.roll(1, 0))
+
+    def test_pipeline_under_negative_root_grid(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x, out):
+            for i in hl.grid(-3, 0):
+                for t in hl.tile(x.size(1)):
+                    out[i, t, :] = x[i, t, :] + 1
+            return out
+
+        # A negative coordinate names a different panel in each tensor.
+        x = torch.randn(6, 32, 128)
+        # The two full tiles leave the last eight rows of each panel alone.
+        initial = torch.full((7, 40, 128), -1.0)
+        expected = initial.clone()
+        expected[-3:, :32] = x[-3:] + 1
+        for mode in ("emit_pipeline", "fori_loop", "unroll"):
+            with self.subTest(mode=mode):
+                code, actual = code_and_output(
+                    update,
+                    (x.to(DEVICE), initial.clone().to(DEVICE)),
+                    block_sizes=[16],
+                    pallas_loop_type=mode,
+                )
+                if mode != "unroll":
+                    # JAX's CPU slice implementation can wrap negative starts
+                    # implicitly. Native DMA needs explicit panel addresses.
+                    for size in (6, 7):
+                        self.assertIn(
+                            f"jnp.where(offset_0 < 0, offset_0 + {size}, offset_0)",
+                            code,
+                        )
+                torch.testing.assert_close(actual.cpu(), expected)
+
+    def test_pipeline_under_computed_root_grid(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def update(x, out, start: int):
+            for i in hl.grid(start + 1, x.size(0), 2):
+                for t in hl.tile(x.size(1)):
+                    out[i, t, :] = x[i, t, :] + 1
+            return out
+
+        x = torch.randn(6, 32, 128)
+        expected = torch.full_like(x, -1)
+        expected[1::2] = x[1::2] + 1
+        for mode in ("emit_pipeline", "fori_loop", "unroll"):
+            with self.subTest(mode=mode):
+                code, actual = code_and_output(
+                    update,
+                    (x.to(DEVICE), torch.full_like(x, -1).to(DEVICE), 0),
+                    block_sizes=[16],
+                    pallas_loop_type=mode,
+                )
+                if mode != "unroll":
+                    # The CPU interpreter clamps even an absolute coordinate
+                    # to slot zero in the one-panel scratch.
+                    suffix = "vmem" if mode == "emit_pipeline" else "buf"
+                    self.assertIn(f"x_{suffix}[0, :, :]", code)
+                    self.assertIn(f"out_{suffix}[0, :, :]", code)
+                torch.testing.assert_close(actual.cpu(), expected)
+
+    def test_computed_grid_panel_crosses_zero(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=False)
+        def update(x, out, start: int):
+            for i in hl.grid(start + 1, 1):
+                for t in hl.tile(x.size(1)):
+                    out[i, t, :] = x[i + 1, t, :] + i
+            return out
+
+        # Normalize each panel after computing the subscript. In particular,
+        # when i == -1 the source is row zero and the arithmetic still adds -1.
+        x = torch.randn(6, 32, 128)
+        initial = torch.full((7, 32, 128), -1.0)
+        expected = initial.clone()
+        for i in range(-2, 1):
+            expected[i] = x[i + 1] + i
+        for mode in ("emit_pipeline", "fori_loop"):
+            with self.subTest(mode=mode):
+                code, actual = code_and_output(
+                    update,
+                    (x.to(DEVICE), initial.clone().to(DEVICE), -3),
+                    block_sizes=[16],
+                    pallas_loop_type=mode,
+                )
+                self.assertIn(" + x_size_0", code)
+                self.assertIn(" + out_size_0", code)
+                torch.testing.assert_close(actual.cpu(), expected)
+
+        # A full-window store for equal runtime row counts must not be
+        # reused when the last tile would overwrite live output rows.
+        shorter = torch.randn(6, 29, 128, device=DEVICE)
+        bound = update.bind((shorter, initial.to(DEVICE), -3))
+        partial = bound.to_code(
+            helion.Config(block_sizes=[16], pallas_loop_type="emit_pipeline")
+        )
+        self.assertIn("pl.BoundedSlice", partial)
 
     def test_grid_selector_with_nonzero_start(self) -> None:
         @helion.kernel(backend="pallas", static_shapes=True)

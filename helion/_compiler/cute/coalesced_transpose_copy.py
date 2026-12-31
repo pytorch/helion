@@ -661,6 +661,14 @@ def lower_coalesced_transpose_copy(
             or match.k_extent % kp != 0
             or prod(dims) != kp * match.r_extent
             or env.block_sizes[match.r_bid].from_config(fn.config) != match.r_extent
+            # The body is right for tiles of one element along these axes.  A config
+            # from elsewhere can name more for a range of (1, 1): the launch has fewer
+            # blocks then, and the q loop fewer steps.
+            or any(
+                env.block_sizes[b].from_config(fn.config) != 1
+                for b in (match.k_bid, match.q_bid, *(b for b, _ in match.batch_bids))
+                if b is not None
+            )
             or layers % 4 != 0
             or layers * match.r_extent * kp > 4096
         ):

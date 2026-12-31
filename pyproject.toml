@@ -198,10 +198,24 @@ force-sort-within-sections = true
 # Publish the checked-in Dist-MoE kernels and presets under their public
 # import name. Keep the benchmark, eager references and launch records in the checkout.
 [tool.hatch.build.targets.wheel]
-only-include = ["helion", "pretuned_kernels/dist_moe"]
+only-include = [
+  "helion",
+  "pretuned_kernels/dist_moe",
+  "pretuned_kernels/sm120/bf16_kv_attention.py",
+  "pretuned_kernels/sm120/nvfp4_pool_attention.py",
+]
 
 [tool.hatch.build.targets.wheel.sources]
 "pretuned_kernels/dist_moe" = "helion/dist_moe"
+# Install the two attention modules at their historical paths for ExecuTorch.
+"pretuned_kernels/sm120" = "helion/_testing"
+
+# An unpacked sdist can also be used as an editable checkout.
+[tool.hatch.build.targets.sdist]
+artifacts = [
+  "helion/_testing/bf16_kv_attention.py",
+  "helion/_testing/nvfp4_pool_attention.py",
+]
 
 [tool.hatch.build]
 dev-mode-dirs = ["."]
@@ -212,10 +226,15 @@ include = [
   "helion/**/*.md",
   "helion/_compiler/cute/selection/sorting_networks.LICENSE",
   "pretuned_kernels/dist_moe",
+  "pretuned_kernels/sm120/bf16_kv_attention.py",
+  "pretuned_kernels/sm120/nvfp4_pool_attention.py",
   "LICENSE",
 ]
 exclude = [
   "test/**/*",
+  # Checkout-only forwarders; the wheel installs the sources in their place.
+  "helion/_testing/bf16_kv_attention.py",
+  "helion/_testing/nvfp4_pool_attention.py",
   "pretuned_kernels/dist_moe/dist_moe.py",
   "pretuned_kernels/dist_moe/_dist_moe_*.py",
   "pretuned_kernels/dist_moe/*.launches.*.json",
@@ -231,10 +250,13 @@ source = "vcs"
 markers = [
   # Also routes the item to the GPU lane when its module is ``cpu_only``.
   "cuda: requires an explicitly assigned CUDA device",
+  "sm120: native GPU test requiring SM120 (e.g. RTX 5090), not a CPU render or shared CUDA test",
   # Selected by the CPU lane (`-m cpu_only`, no accelerator) and deselected by
   # the GPU jobs. Apply at module level only when every test in the module
   # passes with CUDA_VISIBLE_DEVICES="".
   "cpu_only: passes without an accelerator",
+  # Selection only; keep normal device guards and CPU/CI lane assignments.
+  "m5: required by the local Apple M5 Max nightly, including slow tests",
   # Fresh-interpreter replays, real autotune searches, and stress tests.
   # Pull requests run `-m 'not slow'`; pushes to main run everything.
   "slow: spawns interpreters or runs a real autotune search",

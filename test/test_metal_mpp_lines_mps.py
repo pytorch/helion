@@ -70,6 +70,7 @@ _M5 = (
 )
 
 
+@pytest.mark.m5
 @_requires_mps
 class TestMppLinesMps(unittest.TestCase):
     def _close(self, out: torch.Tensor, ref: torch.Tensor, atol: float) -> None:

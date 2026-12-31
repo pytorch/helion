@@ -118,9 +118,14 @@ def _bfloat16_mask_bits(value: float | bool) -> int:
 def _typed_mask_literal(value: float | bool, dtype: torch.dtype) -> str:
     # Triton's integer tl.full requires an integer literal. Convert a floating
     # identity on the host: casting a large exact value through fp32 can round.
+    if dtype is torch.uint8 and isinstance(value, int) and -255 <= value < 0:
+        # torch.full accepts negative integer fills down to -255 for
+        # uint8. tl.full needs their unsigned representation. A negative
+        # floating-point fill does not have the same conversion.
+        value += 256
     if dtype is torch.bfloat16:
-        # The interpreter has no bf16 scalar builder and its fp32 conversion
-        # truncates. Emit the rounded word, preserving signed zero and subnormals.
+        # Emit the rounded word so signed zero and subnormals survive even
+        # when a custom launcher bypasses the interpreter's bf16 fixes.
         bits = _bfloat16_mask_bits(value)
         return f"tl.cast(tl.full([], {bits}, tl.uint16), tl.bfloat16, bitcast=True)"
     if (

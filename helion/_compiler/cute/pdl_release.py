@@ -61,7 +61,9 @@ its warp roles and releases after the MMA warp's last MMA, take the same
 placements: ``entry`` and ``last_wave`` add the (guarded) release right
 after each of those waits, ``exit`` and ``none`` keep the late release
 alone, and ``launch`` adds the release as ``entry`` does
-(``passes.pdl._tcgen05_early_pdl_release``); on direct-multicast CLC
+(``passes.pdl._tcgen05_early_pdl_release``). One whose CTA allocates TMEM
+more than once releases behind the last allocation only, on every
+placement. On direct-multicast CLC
 kernels (``clc_direct_multicast``), ``auto`` instead places one release
 right after the TMA-load ``while`` loop exits (once ``try_cancel`` has
 drained pending clusters) beside the MMA exit release so the dependent
@@ -297,7 +299,7 @@ def _is_wait(node: ast.AST) -> bool:
     return _is_bare_call(node, "cute.arch.griddepcontrol_wait")
 
 
-def _is_release(node: ast.AST) -> bool:
+def is_release(node: ast.AST) -> bool:
     return _is_bare_call(node, "cute.arch.griddepcontrol_launch_dependents")
 
 
@@ -470,7 +472,7 @@ def generic_release_rendered(source: str) -> bool:
             # ``last_wave``'s CTA index and guard) leads the body, the wait
             # precedes the first touch of a filled tensor.
             leading = kernel.body[:2]
-            if _is_release(kernel.body[0]) or _is_release(kernel.body[index - 1]):
+            if is_release(kernel.body[0]) or is_release(kernel.body[index - 1]):
                 return True
             if (
                 len(leading) == 2
@@ -480,13 +482,13 @@ def generic_release_rendered(source: str) -> bool:
                 and leading[0].targets[0].id.startswith("pdl_cta")
                 and isinstance(leading[1], ast.If)
                 and len(leading[1].body) == 1
-                and _is_release(leading[1].body[0])
+                and is_release(leading[1].body[0])
             ):
                 return True
         following = kernel.body[index + 1 : index + 3]
         if not following:
             continue
-        if _is_release(following[0]):
+        if is_release(following[0]):
             return True
         first = following[0]
         if (
@@ -497,7 +499,7 @@ def generic_release_rendered(source: str) -> bool:
             and first.targets[0].id.startswith("pdl_cta")
             and isinstance(following[1], ast.If)
             and len(following[1].body) == 1
-            and _is_release(following[1].body[0])
+            and is_release(following[1].body[0])
         ):
             return True
     return False

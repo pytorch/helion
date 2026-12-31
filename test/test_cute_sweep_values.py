@@ -1344,3 +1344,24 @@ def test_call_results_take_the_dsl_types() -> None:
     assert dtype("cute.math.fma(x, x, x)") == "cutlass.BFloat16"
     assert dtype("cute.math.isnan(x)") is None
     assert dtype("cute.math.sincos(x)") is None
+
+
+def test_the_reload_budget_counts_no_tuple_of_other_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 32 elements of the 64 that ``auto`` keeps.  (Three slots a trip would be 96.)
+    monkeypatch.delenv("HELION_FUSER_MODE", raising=False)
+    body = ast.parse(
+        """
+for roffset_1 in range(0, 1024, 32):
+    a0 = (x.iterator + roffset_1).load()
+    b0 = (a0, p, q)[0]
+for roffset_1 in range(0, 1024, 32):
+    a1 = (x.iterator + roffset_1).load()
+"""
+    ).body
+    result = fuse_two_pass_loads(
+        body, tensor_dtypes={"x": "cutlass.Float32"}, reload_modes={1: "auto"}
+    )
+    code = ast.unparse(ast.Module(body=result, type_ignores=[]))
+    assert code.count(".load()") == 1

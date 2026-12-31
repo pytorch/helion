@@ -3,9 +3,11 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+from functools import partial
 import gc
 import inspect
 import itertools
+import math
 import operator
 import os
 import random
@@ -54,12 +56,17 @@ from helion._compiler.device_function import StaticShape
 from helion._compiler.runtime_tensor_guards import (
     _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY,
 )
+from helion._compiler.runtime_tensor_guards import ELEMENTS_APART
 from helion._compiler.runtime_tensor_guards import (
     _tensor_storage_disjoint_matrix_signature,
 )
 from helion._compiler.runtime_tensor_guards import (
     _tensor_storage_disjoint_prepared_guard,
 )
+from helion._compiler.runtime_tensor_guards import (
+    _tensor_view_disjoint_matrix_signature,
+)
+from helion._compiler.runtime_tensor_guards import elements_lie_apart
 from helion._compiler.runtime_tensor_guards import runtime_tensors_are_proven_disjoint
 from helion._compiler.type_info import CallableType
 from helion._compiler.type_info import TensorType
@@ -73,7 +80,9 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.binding_state import with_binding_state
 from helion.autotuner.base_cache import BoundKernelInMemoryCacheKey
+from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.benchmark_provider import _searching_candidates
+from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.render_pool import RenderAhead
 import helion.language as hl
 from helion.language.constexpr import ConstExpr
@@ -1604,6 +1613,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
         fake_state = torch.empty(32)
         fake_other = torch.empty(32)
         env = SimpleNamespace(
+            backend=SimpleNamespace(tells_views_apart=False),
             input_sources={},
             bound_runtime_input_specialization_results={
                 _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY: bound_result
@@ -1898,21 +1908,109 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
             (backing[:16], torch.empty(16), backing[32:48]),
             (backing[:16], other[:16], torch.empty(16)),
             (backing[:16], backing[16:32], backing[32:48]),
+            (backing[:16], backing[8:24], torch.empty(16)),
         )
-        for prepared_args in (disjoint, overlapping):
-            expected = _tensor_storage_disjoint_matrix_signature(prepared_args)
-            guard = _tensor_storage_disjoint_prepared_guard(sources, expected)
-            self.assertTrue(guard(prepared_args))
-            for candidate in candidates:
-                self.assertEqual(
-                    guard(candidate),
-                    _tensor_storage_disjoint_matrix_signature(candidate) == expected,
+        for views, classify in (
+            (False, _tensor_storage_disjoint_matrix_signature),
+            (True, _tensor_view_disjoint_matrix_signature),
+        ):
+            for prepared_args in (disjoint, overlapping, candidates[-1]):
+                expected = classify(prepared_args)
+                guard = _tensor_storage_disjoint_prepared_guard(
+                    sources, expected, views=views
                 )
+                self.assertTrue(guard(prepared_args))
+                for candidate in candidates:
+                    self.assertEqual(guard(candidate), classify(candidate) == expected)
         expected = _tensor_storage_disjoint_matrix_signature(disjoint)
         self.assertEqual(expected, (True, True, True))
         guard = _tensor_storage_disjoint_prepared_guard(sources, expected)
         self.assertFalse(guard(overlapping))
         self.assertTrue(guard((torch.empty(16), torch.empty(16), torch.empty(16))))
+
+    @pytest.mark.cpu_only
+    def test_views_of_one_storage_that_share_no_element(self) -> None:
+        out = torch.empty(4, 64)
+        ring = torch.empty(128)
+        for left, right, apart in (
+            # The parts of a cat: along the outer dim, and interleaved.
+            (out[:2], out[2:], True),
+            (out[:, :32], out[:, 32:], True),
+            (out[:, 32:], out[:, :32], True),
+            (out.t()[:32], out.t()[32:], True),
+            (out[:, :32], out[:, 31:], False),
+            (ring[::2], ring[1::2], True),
+            (ring[::2], ring[::2], False),
+            (ring[::2], ring[::3], False),
+            # Lattices of other strides are not compared.
+            (out[:, :32], out.t()[32:], False),
+            (ring[:4].expand(3, 4), ring[2:6].expand(3, 4), False),
+        ):
+            with self.subTest(left=left.shape, right=right.shape):
+                self.assertEqual(elements_lie_apart(left, right), apart)
+        # Two views each, with the strides of one permuted buffer: a proof
+        # never misses an element the two have in common.
+        rng = random.Random(0)
+        proven = 0
+        for _ in range(2000):
+            shape = [rng.randrange(1, 6) for _ in range(rng.randrange(1, 4))]
+            base = torch.arange(math.prod(shape)).view(shape)
+            base = base.permute(*rng.sample(range(base.ndim), base.ndim))
+            views = []
+            for _ in range(2):
+                view = base
+                for dim, size in enumerate(base.shape):
+                    start = rng.randrange(size)
+                    length = rng.randrange(1, size - start + 1)
+                    view = view.narrow(dim, start, length)
+                views.append(view)
+            common = set(views[0].flatten().tolist()) & set(views[1].flatten().tolist())
+            apart = elements_lie_apart(*views)
+            self.assertFalse(apart and common)
+            # It may miss a pair that shares none, where one view starts
+            # earlier along one dim and later along another.
+            proven += apart
+        self.assertGreater(proven, 500)
+
+    @pytest.mark.cpu_only
+    @skipUnlessBackends(["cute"])
+    def test_a_config_tuned_for_views_that_lie_apart_stays_theirs(self) -> None:
+        """The code for two views that share no element moves loads and stores
+        past each other.  A config tuned for it can be refused for two that
+        overlap, so neither the kernel nor its saved config serves both."""
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def scales(x: torch.Tensor, low: torch.Tensor, high: torch.Tensor) -> None:
+            for row, column in hl.tile(x.shape):
+                low[row, column] = x[row, column]
+                high[row, column] = x[row, column] * 2
+
+        out = torch.empty(4, 64)
+        x = torch.empty(4, 32)
+        apart = (x, out[:, :32], out[:, 32:])
+        overlap = (x, out[:, :32], out[:, 16:48])
+
+        def cache_of(args: tuple[torch.Tensor, ...]) -> LocalAutotuneCache:
+            # No device to ask for its name.
+            module = "helion.autotuner.local_cache"
+            with (
+                cpu_render_target(),
+                patch(f"{module}.extract_device", return_value=torch.device("cuda:0")),
+                patch(f"{module}.get_device_name", return_value="cpu-test-target"),
+            ):
+                bound = scales.bind(args)
+                with patch("torch.cuda.is_available", return_value=True):
+                    return LocalAutotuneCache(BaseSearch(bound, args))
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"HELION_CACHE_DIR": directory}),
+        ):
+            tuned = cache_of(apart)
+            tuned.put(helion.Config(block_sizes=[1, 32]))
+            self.assertIn(ELEMENTS_APART, repr(tuned.key.extra_results))
+            self.assertIsNotNone(cache_of(apart).get())
+            self.assertIsNone(cache_of(overlap).get())
 
     def test_prepared_guards_agree_with_classifiers_on_random_storages(self) -> None:
         rng = random.Random(0)
@@ -1945,7 +2043,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
             return tuple(tensors)
 
         comparisons = 0
-        rejections = [0, 0]
+        rejections = [0, 0, 0]
         for _ in range(300):
             spec = [
                 (rng.choice(dtypes), rng.choice((0, 1, 3, 8)))
@@ -1966,6 +2064,10 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
                     _tensor_storage_disjoint_matrix_signature,
                     _tensor_storage_disjoint_prepared_guard,
                 ),
+                (
+                    _tensor_view_disjoint_matrix_signature,
+                    partial(_tensor_storage_disjoint_prepared_guard, views=True),
+                ),
             ):
                 expected = classifier(prepared)
                 guard = factory(sources, expected)
@@ -1981,7 +2083,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
                     self.assertEqual(guard(candidate), agrees)
                     rejections[which] += not agrees
         self.assertEqual(comparisons, 3000)
-        # Both guards saw rejecting candidates, so the agreement is not vacuous.
+        # Every guard saw rejecting candidates, so the agreement is not vacuous.
         self.assertTrue(all(count > 100 for count in rejections), rejections)
 
     def test_prepared_guard_keeps_content_classifiers_and_skips_metadata(self) -> None:

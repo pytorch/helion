@@ -35,11 +35,13 @@ from .._utils import cdiv
 from .._utils import next_power_of_2
 from .backend import dedupe_preserve_order
 from .backend import read_launcher_source
+from .output_header import _unused_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Sequence
+    from types import FunctionType
 
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
@@ -210,6 +212,9 @@ def build_dependency_free_code(
         return specialized
     info = backend.dependency_free_launcher_info
     kernel_name = bound.kernel.name
+    # Remember the import even if this export replaces it with an
+    # embedded helper. to_code scopes the module after embedding.
+    scoped = needs_kernel_scope(ast.parse("\n".join(import_lines)), kernel_name)
     _reject_body_helion_imports(body_root, kernel_name)
     embedded = backend.embedded_helper_source(ast.unparse(body_root))
     import_lines[:] = dedupe_preserve_order(
@@ -221,7 +226,8 @@ def build_dependency_free_code(
         preamble += ast.parse(embedded).body
     body_root.body[:0] = preamble
     ast.fix_missing_locations(body_root)
-    _check_kernel_name_not_shadowed(body_root, import_lines, kernel_name)
+    if not scoped:
+        _check_kernel_name_not_shadowed(body_root, import_lines, kernel_name)
     return body_root
 
 
@@ -452,6 +458,110 @@ def inlined_module_body(module: ast.Module, name: str) -> list[ast.stmt]:
         if symbol.is_assigned() or symbol.is_imported()
     )
     return [*([ast.Global(names=names)] if names else []), *statements]
+
+
+def _bind_entry(define: FunctionType) -> Callable[[FunctionType], FunctionType]:
+    """Run the definitions and the entry point with the same private globals."""
+    from types import FunctionType
+
+    public = define.__globals__
+    scope = public.copy()
+    FunctionType(define.__code__, scope)()
+    public.update(scope)
+
+    def bind(fn: FunctionType) -> FunctionType:
+        entry = FunctionType(fn.__code__, scope, fn.__name__, fn.__defaults__)
+        entry.__kwdefaults__ = fn.__kwdefaults__
+        entry.__annotations__ = fn.__annotations__
+        return entry
+
+    return bind
+
+
+def scope_kernel_globals(module: ast.Module, name: str) -> ast.Module:
+    """Keep the public entry out of the globals seen by compiled functions.
+
+    Backend preprocessors can insert builtin calls absent from the AST. Leave
+    those names unbound, so even a JIT with its own builtins resolves them as
+    usual. Keep the real host definition and signature at module level. Its
+    decorator expression runs before its defaults, so they see the device
+    definitions and the launcher. The module and host globals both expose
+    the same device functions to launchers and precompile workers.
+    """
+    index, host = next(
+        (i, stmt)
+        for i, stmt in enumerate(module.body)
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == name
+    )
+    imports = list(
+        itertools.takewhile(
+            lambda stmt: isinstance(stmt, (ast.Import, ast.ImportFrom)), module.body
+        )
+    )
+    definitions = ast.Module(body=module.body[len(imports) : index], type_ignores=[])
+    binder = ast.parse(inspect.getsource(_bind_entry)).body[0]
+    define = ast.parse("def _kernel_definitions(): pass").body[0]
+    assert isinstance(binder, ast.FunctionDef)
+    assert isinstance(define, ast.FunctionDef)
+    binder.name = _unused_name(module, "_bind_entry")
+    define.name = _unused_name(module, "_kernel_definitions")
+    define.body = inlined_module_body(definitions, name) or define.body
+    # ast.unparse writes the lines after the first of a docstring verbatim.
+    # Move those lines in with the function, or a JIT that dedents its
+    # source (including the docstring) will still see an indented def.
+    for node in ast.walk(define):
+        if isinstance(node, ast.FunctionDef) and node.decorator_list:
+            doc = node.body[0]
+            if (
+                isinstance(doc, ast.Expr)
+                and isinstance(doc.value, ast.Constant)
+                and isinstance(doc.value.value, str)
+            ):
+                doc.value.value = doc.value.value.replace("\n", "\n    ")
+    host.decorator_list.append(
+        ast.parse(f"{binder.name}({define.name})", mode="eval").body
+    )
+    module.body = [*imports, binder, define, host, *module.body[index + 1 :]]
+    return ast.fix_missing_locations(module)
+
+
+def needs_kernel_scope(module: ast.Module, name: str) -> bool:
+    return name in vars(builtins) or any(
+        (alias.asname or alias.name.partition(".")[0]) == name
+        for node in module.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    )
+
+
+def unscoped_kernel_body(body: str, name: str) -> tuple[str, bool]:
+    """Undo scope_kernel_globals for the AOT linker after splitting imports.
+
+    Link the private definitions of all variants, then give the entire file
+    a shared private namespace when publishing the dispatcher.
+    """
+    if not body.startswith("def _bind_entry"):
+        return body, False
+    tree = ast.parse(body)
+    match tree.body:
+        case [
+            ast.FunctionDef(name=binder),
+            ast.FunctionDef(name=define, body=definitions),
+            ast.FunctionDef(
+                name=entry,
+                decorator_list=[
+                    ast.Call(func=ast.Name(id=bind), args=[ast.Name(id=argument)])
+                ],
+            ) as host,
+            *rest,
+        ] if entry == name and binder == bind and define == argument:
+            host.decorator_list.clear()
+            if isinstance(definitions[0], ast.Global):
+                definitions = definitions[1:]
+            tree.body = [*definitions, host, *rest]
+            return ast.unparse(tree), True
+        case _:
+            return body, False
 
 
 class _UnannotatedModuleScope(ast.NodeTransformer):

@@ -165,6 +165,7 @@ def plan_grid_scalar_indices(
     from ...language import _tracing_ops
     from ...language import memory_ops
     from ...language.atomic_ops import ATOMIC_OPS
+    from ..compile_environment import CompileEnvironment
     from ..device_function import DeviceFunction
     from ..device_function import PallasMemorySpace
     from ..device_ir import control_flow_parent_entries
@@ -172,10 +173,16 @@ def plan_grid_scalar_indices(
     from ..tile_strategy import FlattenedTileStrategy
     from ..variable_origin import GridOrigin
     from ..variable_origin import TileBeginOrigin
+    from .internal_scratch import top_level_empty_names
 
-    ir = HostFunction.current().device_ir
+    host_fn = HostFunction.current()
+    ir = host_fn.device_ir
     root_axes = {axis for grid in ir.grid_block_ids for axis in grid}
-    root_axes.difference_update(ir.noncanonical_task_origin_block_ids)
+    if root_axes.intersection(ir.noncanonical_task_origin_block_ids):
+        # A transformed output coordinate can revisit a panel even
+        # when a different axis indexes scalar metadata. Keep the
+        # whole launch on the path with synchronous output copies.
+        return
     parent_entries = control_flow_parent_entries(graphs)
     placeholder_to_outer: dict[torch.fx.Node, torch.fx.Node] = {}
     for graph_info in graphs:
@@ -263,6 +270,15 @@ def plan_grid_scalar_indices(
             block_id=patterns[0].block_id,
         )
 
+    # Scalar prefetch requires output-only results. Match build_launcher_args:
+    # only an unread empty allocation can discard its initial contents.
+    # Collect reads across all graphs, even those visited after the store.
+    device_fn = DeviceFunction.current()
+    empty_names = top_level_empty_names(host_fn)
+    input_or_read_storages = {
+        id(t.untyped_storage()) for t in CompileEnvironment.current().input_sources
+    }
+    written_storages: set[int] = set()
     access_targets = ATOMIC_OPS | {memory_ops.load, memory_ops.store}
     uses: dict[tuple[int, int], list[tuple[torch.fx.Node, GridScalarIndex | None]]] = {}
     for graph_info in graphs:
@@ -279,6 +295,16 @@ def plan_grid_scalar_indices(
             patterns = node.meta.get("indexing_patterns")
             if not isinstance(tensor, torch.Tensor) or not isinstance(patterns, list):
                 continue
+            storage = id(tensor.untyped_storage())
+            if node.target is not memory_ops.store:
+                input_or_read_storages.add(storage)
+            if (
+                node.target is not memory_ops.load
+                and storage not in device_fn.pallas_internal_scratch_storage_names
+            ):
+                if tensor_origin_key(tensor) not in empty_names:
+                    return
+                written_storages.add(storage)
             tensor_dim = 0
             for index, pattern in zip(subscript, patterns, strict=True):
                 if isinstance(pattern, NonePattern):
@@ -292,7 +318,8 @@ def plan_grid_scalar_indices(
                 uses.setdefault((id(tensor), tensor_dim), []).append((node, selected))
                 tensor_dim += 1
 
-    device_fn = DeviceFunction.current()
+    if not written_storages.isdisjoint(input_or_read_storages):
+        return
     # Scalar-prefetch BlockSpecs and raw-HBM load-site DMA currently use
     # different launcher paths. Leave the entire kernel on the established DMA
     # path when any argument needs a raw HBM ref.
@@ -927,6 +954,42 @@ def _detect_indexing_pattern(
     raise AssertionError(f"Unrecognized indexing pattern for pallas backend {idx}")
 
 
+def root_grid_origin(
+    env: CompileEnvironment, bid: int
+) -> tuple[int | torch.SymInt, int | torch.SymInt] | tuple[()] | None:
+    """Coordinate transform for a root scalar grid, empty for an identity.
+
+    A launcher index map can use literals and host integer arguments. A
+    device value is only available in the body. Keep that axis resident,
+    also for shape-dependent expressions the standalone JAX launcher
+    cannot capture as constant block metadata.
+    """
+    from ..host_function import HostFunction
+    from ..variable_origin import NameOrigin
+
+    if bid not in env.config_spec.literal_root_grid_steps:
+        return ()
+    begin, step = env.loop_starts[bid][0]
+    if isinstance(begin, int) and isinstance(step, int) and (begin, step) == (0, 1):
+        return ()
+
+    def host_scalar(value: object) -> bool:
+        if isinstance(value, int):
+            return True
+        origin = _maybe_get_symbol_origin(value)
+        return (
+            origin is not None
+            and isinstance(origin.origin, NameOrigin)
+            and origin.origin.name in HostFunction.current().params.arguments
+        )
+
+    if host_scalar(begin) and host_scalar(step):
+        assert isinstance(begin, (int, torch.SymInt))
+        assert isinstance(step, (int, torch.SymInt))
+        return begin, step
+    return None
+
+
 def _update_tiling_decision(
     tensor: torch.Tensor,
     pattern: IndexingPattern,
@@ -959,7 +1022,11 @@ def _update_tiling_decision(
     elif isinstance(pattern, TileBeginWithOffsetPattern):
         _try_set_tiling_block_id(pattern.block_id)
         # check bounds
-        if not isinstance(pattern.offset, int) or pattern.offset < 0:
+        if (
+            root_grid_origin(env, pattern.block_id) is None
+            or not isinstance(pattern.offset, int)
+            or pattern.offset < 0
+        ):
             _disallow_tiling()
         else:
             block_size = env.block_sizes[pattern.block_id].from_config(config)
@@ -1041,62 +1108,10 @@ def minimum_resident_block_elements(
     from ..compile_environment import CompileEnvironment
 
     env = CompileEnvironment.current()
-    patterns: list[IndexingPattern] = []
-    tensor_dim = 0
-    new_axis_ahead = False
-    float_index_tensor_ahead = False
-    for position, index in enumerate(subscript):
-        if tensor_dim >= tensor.ndim:
-            return None
-        if index is None:
-            if float_index_tensor_ahead:
-                # A dim of the table is still to come.  The gathered value
-                # goes through the one-hot product, which spreads a NaN or
-                # an infinity of the table (KNOWN_GAPS.md,
-                # pallas-one-hot-products-spread-non-finite): the form is
-                # declined rather than added to those that reach it.
-                raise exc.BackendUnsupported(
-                    "pallas",
-                    "a new axis (None) between the index tensor and a later "
-                    "dim of the table in the subscript of a gather from a "
-                    "floating-point table",
-                )
-            # A new axis indexes no dim of the table and holds no elements.
-            new_axis_ahead = True
-            patterns.append(NonePattern())
-            continue
-        pattern = _detect_indexing_pattern(
-            index,
-            tensor,
-            tensor_dim,
-            node,
-            position,
-            env,
-        )
-        if (
-            new_axis_ahead
-            and tensor.dtype.is_floating_point
-            and isinstance(pattern, TensorIndexPattern)
-            and pattern.index_ndim > 0
-        ):
-            # The float path of ``gather.emit_gather`` takes the position of
-            # the index tensor in the subscript for the table dim it indexes,
-            # which it is not behind a new axis.
-            raise exc.BackendUnsupported(
-                "pallas",
-                "a new axis (None) ahead of the index tensor in the subscript "
-                "of a gather from a floating-point table",
-            )
-        if (
-            tensor.dtype.is_floating_point
-            and isinstance(pattern, TensorIndexPattern)
-            and pattern.index_ndim > 0
-        ):
-            float_index_tensor_ahead = True
-        patterns.append(pattern)
-        tensor_dim += 1
+    patterns = _detect_subscript_patterns(tensor, list(subscript), node)
+    consumed = sum(index is not None for index in subscript)
     patterns.extend(
-        ArbitrarySlicePattern(slice(None)) for _ in range(tensor_dim, tensor.ndim)
+        ArbitrarySlicePattern(slice(None)) for _ in range(consumed, tensor.ndim)
     )
 
     def minimum_block_size(block_id: int) -> int:

@@ -1,10 +1,12 @@
 """Run generated CuTe scalar code thread by thread on the CPU.
 
-Cutlass scalars are Python numbers, every launched CTA and thread runs in
-turn, and nothing is compiled.  ``cute.arch.sync_threads()`` is a barrier
-(every thread of a CTA runs up to it before one passes it), the CTAs can
-run in reverse launch order, and the values stored per element are
-returned: a program that is free of races between CTAs has one result in
+Cutlass scalars are Python numbers and ``cutlass.range_constexpr`` runs as
+Python ``range``. Every launched CTA and thread runs in turn, and nothing
+is compiled.  ``cute.arch.sync_threads()`` is a barrier:
+every thread of a CTA runs up to it before one passes it.  The model asserts
+that none waits at another barrier or has ended, which can hang the device.
+The CTAs can run in reverse launch order, and the values stored per element
+are returned: a program that is free of races between CTAs has one result in
 both orders, and a pointwise one stores every element once.
 
 A grouped reduce of the backend (``_cute_grouped_reduce_warp``,
@@ -29,6 +31,10 @@ whole warps per group, and both shared-memory forms the CTA's group count
 (the tree, which takes any span, its thread count as well).  A NaN, which the
 model's ``max`` and ``min`` would not propagate as the device does, and a
 combine the model does not know are refused.
+
+``%`` is C's, as on the device: it has the sign of the dividend.  Where Python's
+differs, one of two floats is computed so and one of two integers is refused, since
+the DSL folds two integer constants as Python does.
 """
 
 from __future__ import annotations
@@ -149,10 +155,34 @@ def _warp_reduction(
     return _GroupedReduce(value, reduction_type, None, 1, threads_in_group, None, None)
 
 
+def _mod(left: float, right: float) -> float:
+    if isinstance(left, float) or isinstance(right, float):
+        if math.isinf(left) or right == 0:
+            return math.nan
+        return math.fmod(left, right)
+    remainder = left % right
+    assert remainder == 0 or (left < 0) == (right < 0), (
+        f"{left} % {right} of integers is not the same in Python and on the device"
+    )
+    return remainder
+
+
 class _Barriers(ast.NodeTransformer):
     """``cute.arch.sync_threads()`` as a statement becomes ``yield``, and a
     grouped reduce or a warp reduction becomes ``(yield <its request>)``: the
-    thread's result is what the driver sends back."""
+    thread's result is what the driver sends back.  ``a % b`` becomes
+    ``_mod(a, b)``."""
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if not isinstance(node.op, ast.Mod):
+            return node
+        call = ast.Call(
+            func=ast.Name(id="_mod", ctx=ast.Load()),
+            args=[node.left, node.right],
+            keywords=[],
+        )
+        return ast.copy_location(call, node)
 
     def visit_Expr(self, node: ast.Expr) -> ast.AST:
         call = node.value
@@ -281,7 +311,11 @@ def execute_thread_program(
             assert 0 <= offset < storage.numel()
             return storage, offset
 
-        def load(self) -> object:
+        @property
+        def llvm_ptr(self) -> Pointer:
+            return self
+
+        def load(self) -> float:
             storage, offset = self._element()
             return storage[offset].item()
 
@@ -291,6 +325,19 @@ def execute_thread_program(
             stored.setdefault(key, []).append(float(value))
             storage[offset] = value
 
+    class TensorArgument:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self.tensor, self.iterator = tensor, Pointer(tensor)
+            self.layout = SimpleNamespace(stride=tensor.stride())
+
+        def __getitem__(self, index: tuple[int, ...]) -> object:
+            return self.tensor[index].item()
+
+    def atomic_add(pointer: Pointer, *, val: float, sem: str) -> float:
+        old = pointer.load()
+        pointer.store(old + val)
+        return old
+
     def launcher(
         function: Callable[..., Any],
         grid: tuple[int, ...],
@@ -299,11 +346,7 @@ def execute_thread_program(
     ) -> None:
         launches.append((tuple(grid), tuple(block)))
         args = [
-            SimpleNamespace(
-                iterator=Pointer(arg), layout=SimpleNamespace(stride=arg.stride())
-            )
-            if isinstance(arg, torch.Tensor)
-            else arg
+            TensorArgument(arg) if isinstance(arg, torch.Tensor) else arg
             for arg in arguments
         ]
         ctas = list(itertools.product(*(range(size) for size in grid)))
@@ -330,12 +373,25 @@ def execute_thread_program(
                         continue
                     waiting.append((thread, generator))
                     requests.append((thread, request))
+                places = {generator.gi_frame.f_lineno for _thread, generator in waiting}
+                assert not waiting or (
+                    len(waiting) == len(threads) and len(places) == 1
+                ), (
+                    f"{len(waiting)} of {len(threads)} threads wait, at lines "
+                    f"{sorted(places)}: the others never reach that barrier"
+                )
                 results = _grouped_results(requests, block)
                 running = waiting
 
     body: list[ast.stmt] = []
     for node in _Barriers().visit(ast.parse(source)).body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            # The wrapper qualifies shadowed builtins (including errors
+            # raised by its guards) with a fresh alias. Keep that alias.
+            if isinstance(node, ast.Import) and all(
+                alias.name == "builtins" for alias in node.names
+            ):
+                body.append(node)
             continue
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
@@ -344,16 +400,27 @@ def execute_thread_program(
         "torch": torch,
         "operator": operator,
         "_cute_python_mod": operator.mod,
-        "cutlass": SimpleNamespace(Int32=int, Int64=int, Float32=float, Boolean=bool),
+        "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
+        "cutlass": SimpleNamespace(
+            Int32=int, Int64=int, Float32=float, Boolean=bool, range_constexpr=range
+        ),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(
                 block_idx=lambda: current["block"],
                 thread_idx=lambda: current["thread"],
-            )
+                atomic_add=atomic_add,
+            ),
+            crd2idx=lambda place, layout: sum(map(operator.mul, place, layout.stride)),
+            # A thread's own array of one dimension, which starts with zeros here.
+            make_rmem_tensor=lambda size, dtype: (
+                [dtype(0)]
+                * operator.index(*size if isinstance(size, tuple) else [size])
+            ),
         ),
         "_default_cute_launcher": launcher,
         "_grouped_reduce": _grouped_reduce,
         "_warp_reduction": _warp_reduction,
+        "_mod": _mod,
         "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),
     }
     exec(

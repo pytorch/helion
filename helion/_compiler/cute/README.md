@@ -51,8 +51,8 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    (`apply_materialized_fission`, when the bound kernel recorded a fission
    plan), `full_slice_matmul` (`stripmine_full_slice_matmuls`),
    `segmented_matmul` (`normalize_segmented_matmuls`),
-   `flatten_nested_reductions`, and last `stage_aligned_operands`
-   (`stage_unaligned_matmul_operands`).
+   `flatten_nested_reductions`, `plain_products` (`write_product_for_the_mma`),
+   and last `stage_aligned_operands` (`stage_unaligned_matmul_operands`).
 2. **Device IR** -- `decomp_table_overrides` keeps `aten.fmin` / `aten.fmax`;
    `rewrite_device_ir` is called at the 14 positions of `DeviceIRStage`
    (`backend.py`, core) and dispatches through the table in `ir_passes.py`
@@ -90,8 +90,8 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    reduction's packet stores take from
    `CuteLoopedReductionEmitter.finish_lane_loop_body`.
 4. **generate_ast** (`generate_ast.py`, core) -- `retry_policy()` wraps every
-   pass (`CuteRegeneration`: six signals, each fires at most once per call,
-   section 3.3); `kernel_generators()` is tried
+   pass (`CuteRegeneration`: each of its `signals` at most once per generation, or
+   once per root, loop of a layout or reshape, section 3.3); `kernel_generators()` is tried
    first (the `KernelGenerator`s, first match wins); otherwise `pre_codegen`
    runs the planner cascade (section 3.2), `GenerateAST.visit_For` tries
    `root_emitters()` for each root (in the order `test/test_cute_root_emitters.py`
@@ -193,7 +193,7 @@ root asks for fragments), `nvfp4_attention_sm120`, `bf16_kv_attention`, `block_s
 | gated attention | `cute_flash_gated.py` | `cute_flash_gated.codegen_gated_attention_flash`, `cute_flash_gated_row_mma.py` | as above |
 | mma_dag (warp and tcgen05 modes) | `cute_mma_dag.plan_mma_dag` (`MmaDagPlan`), `cute_mma_dag_seeds.py` | `cute_mma_dag_codegen.codegen_mma_dag` (`WarpMmaDagEmitter`), `cute_mma_dag_tcgen05.py` (`Tcgen05MmaDagEmitter`), `cute_mma_dag_tcgen05_regions.py`, `cute_mma_dag_emitter_base.py` | `host_wrappers/mma_dag.py` |
 | warp_mma GEMM (tiny tiles) | `create_loop_strategy` | `cute_warp_mma_gemm.py` | -- |
-| collective / SIMT / gathered GEMM | `collective_matmul.py`, `simt_gemm.py`, `gathered_mma.py` | device-body prologue passes `lower_collective_matmul`, `lower_simt_gemm`, `extend_gathered_mma_tma_launch` | `host_wrappers/gathered.py` |
+| collective / SIMT / gathered GEMM | `collective_matmul.py`, `simt_gemm.py`, `simt_gemm_packed.py`, `gathered_mma.py` | device-body prologue passes `lower_collective_matmul`, `lower_simt_gemm`, `extend_gathered_mma_tma_launch` | `host_wrappers/gathered.py` |
 | recurrences | `chunk_prepare.py`, `chunk_recurrence.py`, `gdn_recurrence.py`, `single_token_rank1_recurrence.py`, `split_single_token_rank1_recurrence.py`, `fixed_token_rank1_recurrence.py` (`analysis/rank1_recurrence.py`), `direct_affine_candidate.py` / `direct_affine_plan.py` | the same modules plus `chunk_recurrence_sm100.py`, `chunk_recurrence_dv4_sm100.py`, `gdn_recurrence_sm100.py`; `passes/hoist_chunk_recurrence.py` | `host_wrappers/recurrences.py` |
 | selection | `selection/topk.py`, `row_topk.py`, `radix_selection.py`, `ordered_selection.py` | `selection/topk_codegen.py`, `row_topk_codegen.py`, `radix_selection_codegen.py`, `selection_lowering.py` (the `RegisterProgramEmitter` bridge) | -- |
 | computed fragments, register sub-blocks / region / program, block scaled | `computed_fragment.prefer_computed_fragment_root`, `cute_register_subblocks.py`, `register_region.py`, `block_scaled_mma.py` | `computed_fragment.codegen_computed_fragment_root` + `fragment_*.py`; `register_program.py`; `block_scaled_*.py`, `mxfp8_*.py` | `host_wrappers/block_scaled.py` |
@@ -233,11 +233,15 @@ Bare host tensors and non-scalar or non-Boolean predicates are rejected.
 Scalar indices on reads and stores must be proved nonnegative after normalizing
 a literal such as `x[-1]`. The proof recognizes direct grid coordinates and
 tile origins, but not an arbitrary displacement such as `out[i + 1]`.
-Unmasked reads also require proof that scalar and tensor indices stay below
-the dimension size.
-A tile slice must have a nonnegative origin. For an unmasked read, the entire
-logical interval must also fit the indexed dimension: clipping could change
-a reduction's result. Masked reads and stores do not require this upper bound.
+A tensor index is made of `tile.index` and `hl.arange(n)`, whose ranges it knows,
+by arithmetic that keeps it in the dimension, such as `table[(tile.index + 1) % n]`.
+An unmasked read whose value an assertion may be computed from also requires
+proof that scalar and tensor indices stay below the dimension size
+(`feeds_assertion()`). The value of any other one is only stored, and is 0 for an
+index out of range.
+A tile slice must have a nonnegative origin. For a read that needs the proof, the
+entire logical interval must also fit the indexed dimension: clipping could change
+a reduction's result. Other reads and stores do not require this upper bound.
 Direct grid coordinates, tile origins and tile IDs use the loop's proved range.
 A checked fragment also requires statically proved Int32 grid and nested loop
 bounds, a positive step, and a representable final induction update. Tensor-loaded
@@ -2023,7 +2027,21 @@ refused the tile-first reduction layout `cute_vloop_sink` planned) with the
 knob still on and the default layout.  After `WholeTileProductsTooLarge` (the
 operand copies of tensor-core products over whole tiles do not fit a computed
 fragment's shared memory) it keeps the config, and those products of the root
-stay in the scalar loop.  `materialized_fission` (and
+stay in the scalar loop.  After `LanesTurned` (a reverse scan runs lanes
+downward that a sort, a top-k or a scan of a stored row before it took to run upward)
+it keeps the config too, and that first reader turns the lanes and copies the
+row if it has to.  After `PhysicalViewRequired` (the length that a computed fragment
+has in each dim is not known where it is reshaped) it keeps the config, and the
+fragments that this reshape connects are reshaped lane by lane, padding included.
+After `PacketScanRefused` (the lowering refused a kernel with a row
+that is scanned in packets) the row has the lanes of the other scans.  If all of this
+ends in a refusal and an access got a packet that only `chunk_lanes` proves,
+`CuteRegeneration.run` starts a second generation without such packets, in which each
+signal can fire again.  And all of it can run twice for a kernel that indexes by a
+static size: first with the helpers of `torch.fmax`, `torch.fmin` and the exact GELU as
+calls of unknown effects, whose refusal stands.  If a proof asked for one, a second
+generation, with pure helpers, gives the code.
+`materialized_fission` (and
 `ordered_phases` through it) regenerates a stage after the two vector-loop
 signals itself, from graphs it rebuilds.
 
@@ -2077,7 +2095,7 @@ flat names.  The
 core defaults of the `new_*_state` hooks are `None`: only a CuTe compile
 carries these objects, and core reaches them through `Backend` hooks
 (`synthetic_thread_axis_sizes`,
-`consume_root_lane_loop_suppression`, `reorder_post_loop_statements`,
+`consume_root_lane_loop_suppression`,
 `roots_fissioned`, `finalize_host_statements`, ...) or inside this package.
 
 ## 6. The autotune surface boundary

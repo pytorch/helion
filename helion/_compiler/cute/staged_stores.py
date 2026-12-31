@@ -579,10 +579,13 @@ class _Interpreter:
     def holds_site(self, statement: ast.AST) -> bool:
         return any(id(node) in self.sites for node in ast.walk(statement))
 
-    def execute(self, statement: ast.stmt) -> None:
+    def step(self) -> None:
         self.steps += 1
         if self.steps > _MAX_STEPS:
             raise _Decline
+
+    def execute(self, statement: ast.stmt) -> None:
+        self.step()
         if isinstance(statement, ast.Pass):
             return
         if isinstance(statement, ast.Expr):

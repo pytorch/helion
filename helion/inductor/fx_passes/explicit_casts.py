@@ -29,6 +29,7 @@ from torch._inductor import config as inductor_config
 from torch._inductor import decomposition
 from torch._inductor import lowering as inductor_lowering
 from torch._inductor.virtualized import V
+from torch._inductor.virtualized import ops
 from torch.fx import traceback as fx_traceback
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
@@ -48,7 +49,7 @@ FOREACH_MAP = cast("torch._ops.OpOverload", torch._higher_order_ops._foreach_map
 _CASTS = {"to", "half", "bfloat16", "type", "type_as"}
 _CASTS |= {"as_tensor", "asarray", "tensor"}
 _CASTS |= {"_to_copy", "convert_element_type"}
-_EXPLICIT = "helion_explicit_cast"
+EXPLICIT = "helion_explicit_cast"
 
 
 def _is_downcast(
@@ -121,16 +122,23 @@ def restore_conversions(graph: torch.fx.Graph) -> None:
             node.target = CONVERT
             node.args = (node.args[0], node.kwargs["dtype"])
             node.kwargs = {}
-            node.meta[_EXPLICIT] = True
+            node.meta[EXPLICIT] = True
 
 
 def is_explicit(node: torch.fx.Node | None) -> bool:
     """Whether the prim `node` is a downcast of the program."""
-    return node is not None and node.meta.get(_EXPLICIT, False)
+    return node is not None and node.meta.get(EXPLICIT, False)
 
 
 def round_to(x: TensorBox, dtype: torch.dtype) -> TensorBox:
-    """As Inductor lowers a downcast under emulate_precision_casts."""
+    """As Inductor lowers a downcast under emulate_precision_casts. It would only
+    copy an x of `dtype`, which a kernel may compute in fp32."""
+    if x.get_dtype() == dtype:
+        return inductor_lowering.make_pointwise(
+            lambda y: ops.to_dtype(
+                ops.to_dtype(y, dtype, use_compute_types=False), dtype
+            )
+        )(x)
     return inductor_lowering.to_dtype(x, dtype, copy=True, use_compute_types=False)
 
 

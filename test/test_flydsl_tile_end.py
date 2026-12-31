@@ -36,3 +36,24 @@ def test_shifted_tile_end_casts_integer_bounds(fixed_end: bool) -> None:
         source = bound.to_code(helion.Config(block_sizes=[4]))
     # Dynamic stops clamp against zero; a fixed stop folds stop - block_size.
     assert f"fx.Int64({-2 if fixed_end else 0})" in source
+
+
+@skipIfRefEagerMark("renders FlyDSL source, which ref mode does not build")
+@pytest.mark.parametrize("columns", [32, 256])
+def test_a_rolled_row_that_a_while_loop_changes_is_refused(columns: int) -> None:
+    # Without a loop over its chunks the 64 threads read elements 0 to 63 of a wide row,
+    # and their sum takes all 64 lanes of a narrow one.
+    @helion.kernel(backend="flydsl", static_shapes=True, debug_dtype_asserts=False)
+    def fn(x, out):
+        for row in hl.tile(x.size(0)):
+            a = x[row, :]
+            step = hl.full([], 0, dtype=torch.int32)
+            while step < 3:
+                a = a + 1
+                step = step + 1
+            out[row] = a.sum(-1)
+
+    with cpu_render_target(), patch.dict(sys.modules, flydsl=ModuleType("flydsl")):
+        bound = cpu_bind(fn, (torch.empty(4, columns), torch.empty(4)))
+        with pytest.raises(helion.exc.NestedDeviceLoopsConflict):
+            bound.to_code(helion.Config(block_sizes=[1], reduction_loops=[16]))

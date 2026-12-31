@@ -60,6 +60,7 @@ from ._ast_pass_utils import tensor_roots_may_alias
 from .fold_lane_reductions import fold_site_identity
 from .reduce_call import CLUSTER_REDUCES
 from .reduce_call import LANE_FOLD_REDUCES
+from .reduce_call import direct_reduction_op
 from .reduce_call import extremum_carrier
 from .reduce_call import extremum_identity
 from .reduce_call import is_extremum_carrier
@@ -70,15 +71,20 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
 
-# Warp-reduction call attribute names recognised by this pass.  Each maps
-# to the identity element used for a floating-point per-thread V-fold
-# accumulator (``_fold_identity`` gives an integer one's).
+# The warp reductions recognised by this pass, by the name of the call
+# (``_looks_like_warp_reduce_call`` names those that CuTe has no function
+# for).  Each maps to the identity element of its per-thread V-fold
+# accumulator (``_fold_identity`` gives that of an integer extremum).
 _REDUCE_IDENTITY: dict[str, str] = {
     "warp_reduction_sum": "0",
     "warp_reduction_max": "float('-inf')",
     "warp_reduction_min": "float('inf')",
+    "warp_reduction_prod": "1",
+    "warp_reduction_any": "0",
 }
 
+
+_EXTREMA = ("warp_reduction_max", "warp_reduction_min")
 
 # Per-reduction combine op used to fold V values into the accumulator
 # before the single warp reduce.  ``a`` is the existing accumulator,
@@ -87,6 +93,8 @@ _REDUCE_COMBINE: dict[str, str] = {
     "warp_reduction_sum": "({a}) + ({b})",
     "warp_reduction_max": "cute.math.max(({a}), ({b}), propagate_nan=True)",
     "warp_reduction_min": "cute.math.min(({a}), ({b}), propagate_nan=True)",
+    "warp_reduction_prod": "({a}) * ({b})",
+    "warp_reduction_any": "({a}) | ({b})",
 }
 
 
@@ -95,18 +103,21 @@ _REDUCE_COMBINE: dict[str, str] = {
 # pass hoists them exactly like ``cute.arch.warp_reduction_*``.  Without
 # this a multi-warp config (group_span > 32) runs a full two-barrier block
 # reduction per V-lane per reduce.
-_GROUPED_OP_TO_KEY: dict[str, str] = {
+_OP_TO_KEY: dict[str, str] = {
     "sum": "warp_reduction_sum",
     "max": "warp_reduction_max",
     "min": "warp_reduction_min",
+    "prod": "warp_reduction_prod",
+    "any": "warp_reduction_any",
 }
 
 
 def _looks_like_warp_reduce_call(node: ast.AST) -> tuple[str, ast.expr] | None:
-    """If ``node`` is ``cute.arch.warp_reduction_<op>(INPUT, threads_in_group=T)``
-    or a grouped-reduce helper call ``_cute_grouped_reduce_*(INPUT, '<op>',
-    IDENTITY, ...)``, return ``("warp_reduction_<op>", INPUT)``.  Otherwise
-    None.
+    """If ``node`` is ``cute.arch.warp_reduction_<op>(INPUT, threads_in_group=T)``,
+    ``cute.arch.warp_reduction(INPUT, COMBINE, threads_in_group=T)`` with a
+    combine of ``direct_reduction_op`` or a grouped-reduce helper call
+    ``_cute_grouped_reduce_*(INPUT, '<op>', IDENTITY, ...)``, return
+    ``("warp_reduction_<op>", INPUT)``.  Otherwise None.
     """
     if not isinstance(node, ast.Call):
         return None
@@ -117,20 +128,23 @@ def _looks_like_warp_reduce_call(node: ast.AST) -> tuple[str, ast.expr] | None:
         op_arg = node.args[1]
         if not (isinstance(op_arg, ast.Constant) and isinstance(op_arg.value, str)):
             return None
-        op_key = _GROUPED_OP_TO_KEY.get(op_arg.value)
+        op_key = _OP_TO_KEY.get(op_arg.value)
         if op_key is None:
             return None
         return op_key, node.args[0]
     if not isinstance(func, ast.Attribute):
         return None
-    if func.attr not in _REDUCE_IDENTITY:
+    op_key = func.attr
+    if op_key == "warp_reduction" and len(node.args) == 2:
+        op_key = _OP_TO_KEY.get(direct_reduction_op(node.args[1]) or "")
+    if op_key not in _REDUCE_IDENTITY:
         return None
     val = func.value
     if not (isinstance(val, ast.Attribute) and val.attr == "arch"):
         return None
     if not node.args:
         return None
-    return func.attr, node.args[0]
+    return op_key, node.args[0]
 
 
 def _find_warp_reduce_in_expr(
@@ -283,14 +297,15 @@ def _reduce_reads_a_partial(
     return False
 
 
-def _name_explicit_fp32_reduce_inputs(
+def _name_explicit_reduce_inputs(
     body: list[ast.stmt], counter: list[int], running_sums: set[str]
 ) -> list[ast.stmt]:
-    """Expose an explicit input conversion to the existing dependency proof.
+    """Expose an explicit input conversion to the existing dependency proof,
+    such as the ``cutlass.Int64(v)`` of an integer sum over several warps.
 
     Keep the conversion as its own assignment. In particular, an earlier
     narrowing conversion that defines its operand must still execute before
-    the FP32 reduction; replacing that earlier definition's cast would change
+    the reduction; replacing that earlier definition's cast would change
     the observable rounding. Failed hoist attempts leave the original AST
     unchanged.
     """
@@ -337,10 +352,8 @@ def _name_explicit_fp32_reduce_inputs(
         _op, value, _call = found
         if not (
             isinstance(value, ast.Call)
-            and ast.unparse(value.func) == "cutlass.Float32"
-            and len(value.args) == 1
+            and _dtype_constructor(value) is not None
             and isinstance(value.args[0], ast.Name)
-            and not value.keywords
         ):
             result.append(statement)
             continue
@@ -400,7 +413,7 @@ def _try_hoist_one_vloop(
     statement of the lane would, so it is judged the same way and None is
     returned for it.
     """
-    body = _name_explicit_fp32_reduce_inputs(vloop.body, acc_name_counter, running_sums)
+    body = _name_explicit_reduce_inputs(vloop.body, acc_name_counter, running_sums)
     vec_lane_var: str | None = None
     if isinstance(vloop.target, ast.Name):
         vec_lane_var = vloop.target.id
@@ -645,7 +658,7 @@ def _try_hoist_one_vloop(
 
         combine_template = _REDUCE_COMBINE[op]
         fold_dtype = _fold_dtype(
-            call_node, input_name, input_def_rhs, input_dtypes or {}
+            op, call_node, input_name, input_def_rhs, input_dtypes or {}
         )
         # The dtype the accumulator is held in: the fold's, or the float
         # that carries an integer's extremum (``extremum_carrier`` says
@@ -938,6 +951,7 @@ _FOLD_DTYPE = re.compile(r"cutlass\.(?:Float(?:32|64)|(?:Int|Uint)\d+)")
 
 
 def _fold_dtype(
+    op: str,
     call: ast.Call,
     input_name: str,
     input_def: ast.expr,
@@ -955,14 +969,14 @@ def _fold_dtype(
     name of the value it reduces (``CuteLaneState.reduce_input_dtypes``), and
     without a record the dtype is known when that value's definition is a
     conversion (``cutlass.Float32(x)``), as for an input this pass named
-    (``_name_explicit_fp32_reduce_inputs``).  The text of any other
+    (``_name_explicit_reduce_inputs``).  The text of any other
     definition (a load, a product, a call) does not show its dtype.
 
     A reduction in a floating-point dtype narrower than fp32 (half precision,
     fp8) accumulates in fp32, to which its values convert exactly: the
     downstream uses convert to fp32 anyway, an fp16 max is no cheaper than an
-    fp32 max on a B200, and a sum keeps more of its addends.  No other dtype
-    is changed.
+    fp32 max on a B200, and a sum keeps more of its addends.  An any folds its
+    mask as Int32 0 or 1, as the grouped helpers do.  No other dtype is changed.
     """
     if isinstance(call.func, ast.Name):
         dtype = _dtype_constructor(call.args[2])
@@ -972,6 +986,8 @@ def _fold_dtype(
         dtype = _dtype_constructor(input_def)
     if dtype in _NARROW_FLOAT_DTYPES:
         return "cutlass.Float32"
+    if op == "warp_reduction_any" and dtype == "cutlass.Boolean":
+        return "cutlass.Int32"
     if dtype is None or not _FOLD_DTYPE.fullmatch(dtype):
         return None
     return dtype
@@ -989,7 +1005,7 @@ def _fold_identity(op: str, dtype: str) -> str:
     """The literal the V-fold of a reduction in ``dtype`` starts from: an
     integer's lowest or highest value for its maximum or minimum
     (``extremum_identity``), else ``_REDUCE_IDENTITY``."""
-    if op != "warp_reduction_sum":
+    if op in _EXTREMA:
         identity = extremum_identity(dtype, op == "warp_reduction_max")
         if identity is not None:
             return identity
@@ -999,9 +1015,10 @@ def _fold_identity(op: str, dtype: str) -> str:
 def _fold_carrier(op: str, dtype: str) -> str:
     """The dtype the V-fold of a reduction in ``dtype`` holds its
     accumulator in: ``dtype``, but a float that holds it for the maximum or
-    minimum of an integer of at most 32 bits (``extremum_carrier``).  A sum
-    keeps its dtype: an integer sum wraps, which no floating-point sum does."""
-    return dtype if op == "warp_reduction_sum" else extremum_carrier(dtype)
+    minimum of an integer of at most 32 bits (``extremum_carrier``).  A sum or
+    a product keeps its dtype: an integer one wraps, which no floating-point
+    one does."""
+    return extremum_carrier(dtype) if op in _EXTREMA else dtype
 
 
 def _replace_reduce_input(
@@ -1663,7 +1680,7 @@ def _try_collapse_lane_reduce(
                 else _fold_identity(op, init_dtype)
             )
         elif (
-            op != "warp_reduction_sum"
+            op in _EXTREMA
             and init_dtype is not None
             and is_extremum_carrier(init_dtype, reduced)
         ):

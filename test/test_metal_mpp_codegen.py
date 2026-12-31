@@ -601,6 +601,7 @@ class TestMppCodegen(unittest.TestCase):
         self.assertNotIn("4b_format", msl)
         self.assertIn("threadgroup_barrier", msl)
 
+    @pytest.mark.m5
     def test_four_bit_codes_by_odd_k(self) -> None:
         """A K loop ending in an odd code keeps the codes a computed, staged
         operand: MPP's 4-bit view reads the last byte's other code there.

@@ -332,6 +332,27 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
             self.assertIn("make_tma_umma_pipeline(num_stages=6", code)
             self.assertIn("'input_dtype': 'cutlass.TFloat32'", code)
 
+    def test_a_pair_takes_no_tile_of_32_columns(self) -> None:
+        # CtaGroup.TWO stored zeros from a TF32 tile of 256 x 32.
+        bound = _bound(torch.float32, 1024, 1024, 1024)
+        spec = bound.config_spec
+        for ctas, columns in ((2, 32), (2, 64), (1, 32)):
+            with _gb300():
+                config = spec.normalized_config(
+                    {
+                        **spec.default_config().config,
+                        "block_sizes": [128 * ctas, columns, 64],
+                        "pid_type": "persistent_interleaved",
+                        "tcgen05_persistence_model": "static_persistent",
+                        "tcgen05_cluster_m": ctas,
+                        "tcgen05_ab_stages": 2,
+                    }
+                )
+                code = bound.to_code(config)
+            tensor_cores = (ctas, columns) != (2, 32)
+            self.assertEqual("cutlass.TFloat32" in code, tensor_cores)
+            self.assertEqual("CtaGroup.TWO" in code, tensor_cores and ctas == 2)
+
     def test_tf32_clc_2x2_seed_takes_the_deep_ring(self) -> None:
         # The deep CLC seed's 2x2 twin and its fallback-cluster twin, beside
         # the 2x2 seed on the 64-deep ring (an even count of N tiles: 12).

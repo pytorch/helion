@@ -1494,6 +1494,26 @@ def test_merged_launch_walks_the_concatenated_tiles() -> None:
     assert [plan["n_size"] for plan in ab] == list(ns)
 
 
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_a_merged_tile_has_the_type_of_the_indices(index_dtype: torch.dtype) -> None:
+    """The scheduler counts in Int32. A tile of an output of more than 2**31 elements
+    can start beyond that."""
+    kernel = helion.kernel(
+        _two_projections.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        index_dtype=index_dtype,
+    )
+    with cpu_target():
+        bound = kernel._bind_isolated(_args(1024, 512, (1024, 512)))
+    tile = "tcgen05_role_local_0_work_tile.tile_idx[0]"
+    if index_dtype == torch.int64:
+        tile = f"cutlass.Int64({tile})"
+    code = _render(bound, _merged_seed(bound))
+    assert f"tcgen05_merged_tile = {tile} >> cutlass.Int32(1)" in code
+
+
 def test_roots_that_fit_one_wave_keep_the_persistent_loop() -> None:
     # Each root alone is 4 CTA-pair tiles, which one wave runs one tile per
     # CTA (no scheduler walk); merged, a CTA may run tiles of several roots.

@@ -156,6 +156,7 @@ def test_heuristics_disabled_retains_mutable_packet_choice_without_seeds():
         )
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_vector_ineligible_extent_does_not_invent_packet_geometry():
     bound = _bind(
         _uniform_pointwise,

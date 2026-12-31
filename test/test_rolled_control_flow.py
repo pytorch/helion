@@ -224,6 +224,7 @@ def test_apply_rolling_preserves_root_phase_metadata() -> None:
     fake_env = SimpleNamespace(
         block_sizes=[SimpleNamespace(block_id=block_id, reduction=True)],
         config_spec=SimpleNamespace(reduction_loops=reduction_specs),
+        backend=SimpleNamespace(gives_rolled_stores_loops=lambda: False),
     )
 
     with (

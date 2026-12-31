@@ -44,6 +44,7 @@ from helion._compiler.autotuner_heuristics.registry import (
 from helion._compiler.autotuner_heuristics.triton import (
     TritonH100FormulaMatmulHeuristic,
 )
+from helion._compiler.autotuner_heuristics.triton import TritonH100MatmulHeuristic
 from helion._compiler.autotuner_heuristics.triton import TritonH100MultiMatmulHeuristic
 from helion._compiler.autotuner_heuristics.triton import TritonNarrowReductionHeuristic
 from helion._compiler.autotuner_heuristics.triton import TritonPointwiseSeedHeuristic
@@ -363,6 +364,7 @@ from helion._hardware import HardwareInfo
 from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import import_example
 from helion._testing import onlyBackends
@@ -1340,6 +1342,42 @@ class TestAutotunerHeuristic(TestCase):
             self.assertRaisesRegex(RuntimeError, "bug"),
         ):
             bound(*args)
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["cute"])
+    def test_cute_falls_back_from_a_refused_default(self) -> None:
+        """An untuned call runs the reference config where CuTe refuses the seed
+        that a heuristic promoted, and logs the refusal."""
+
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def row_sums(x: torch.Tensor, out: torch.Tensor) -> None:
+            for tile in hl.tile(x.size(0)):
+                out[tile] = torch.sum(x[tile, :], -1)
+
+        with cpu_render_target():
+            bound = cpu_bind(row_sums, (torch.empty(512, 768), torch.empty(512)))
+            reference = bound.config_spec.autotune_reference_config()
+            (block,) = reference.block_sizes
+            bound.config_spec.compiler_default_config = helion.Config(
+                block_sizes=[2 * block]
+            )
+            default = bound._unsearched_default_config()
+            self.assertEqual(default.block_sizes, [2 * block])
+
+            def compile_config(config: helion.Config) -> MagicMock:
+                if config.block_sizes == default.block_sizes:
+                    raise exc.BackendUnsupported("cute", "a layout")
+                bound.to_code(config)
+                return MagicMock()
+
+            with (
+                patch.object(bound, "compile_config", compile_config),
+                self.assertLogs("helion.runtime.kernel", "WARNING") as logs,
+            ):
+                bound.ensure_config_exists(())
+        self.assertEqual(bound._config, reference)
+        self.assertIn("default config failed to compile", logs.output[0])
+        self.assertIn("a layout", logs.output[0])
 
     def test_should_promote_gate(self) -> None:
         # should_promote() gates a seed's PROMOTION (becoming the autotune-off
@@ -4563,6 +4601,8 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_fragment_register_lanes",
     "cute_fragment_register_warp_sums",
     "cute_fragment_wide_cta",
+    "cute_packet_scan",
+    "cute_transposed_sum",
 )
 
 
@@ -4750,6 +4790,7 @@ class TestMatmulFacts(TestCase):
         reduction.meta["val"] = torch.empty(1, 64, 1)
         self.assertIsNone(_rank_reduction_scaled_baddbmm_batch_block_id(output, env))
 
+    @pytest.mark.usefixtures("seeds_by_structure")
     @onlyBackends(["triton", "cute"])
     @skipIfRefEager("Compiler matmul facts are not collected in ref eager mode")
     def test_matmul_facts_record_kernel_structure(self) -> None:
@@ -6453,6 +6494,7 @@ def _pointwise_seed(
     assert bound.host_function is not None
     with (
         bound.env,
+        bound.host_function,
         patch("helion._hardware.get_hardware_info", return_value=hardware),
         patch("helion.runtime.get_num_sm", return_value=num_sm),
         patch.object(heuristic, "warp_slots_per_sm", return_value=64),
@@ -6548,7 +6590,7 @@ class TestPointwiseGatheredSlab(TestCase):
                 torch.bfloat16,
                 {
                     h100: ([2, 1024], None),
-                    b200: ([4, 1024], 8),
+                    b200: ([4, 1024], None),
                     rtx5080: ([2, 1024], None),
                 },
             ),
@@ -6581,7 +6623,7 @@ class TestPointwiseGatheredSlab(TestCase):
                 torch.int8,
                 {
                     h100: ([2, 1024], None),
-                    b200: ([4, 1024], 8),
+                    b200: ([4, 1024], None),
                     rtx5080: ([4, 1024], None),
                 },
             ),
@@ -6702,7 +6744,7 @@ class TestPointwiseGatheredSlab(TestCase):
             ("257 ids", _lookup_whole_rows, (ids(257), bf16(4096, 768)), [8], [1]),
             # The row tile of a loop inside the program: shrinking it adds
             # iterations, not programs.
-            ("hl.grid copy", grid_copy, (bf16(4, 1024, 256),), [8], [8]),
+            ("hl.grid copy", grid_copy, (bf16(4, 1024, 256),), [32], [32]),
             ("nested copy", nested_copy, (bf16(16, 64, 768),), [1, 8], [1, 8]),
             ("large grid", _lookup_whole_rows, (ids(65536), bf16(4096, 768)), [8], [8]),
             (
@@ -6804,9 +6846,8 @@ class TestPointwiseGatheredSlab(TestCase):
                 out_y[tile_t, :] = y[tile_t, :]
             return out_x, out_y
 
-        # The tile's block is half of a registered block size: no number,
-        # and nothing that ``_launch_grid`` resolves where seeds are ranked
-        # (KNOWN_GAPS.md, compiler-seeds-ranked-outside-the-host-function).
+        # A derived width can be resolved for the candidate but is
+        # not fixed across configurations.
         @helion.kernel(backend="triton", static_shapes=True)
         def rows_in_half_a_registered_block(x: torch.Tensor) -> torch.Tensor:
             out = torch.empty_like(x)
@@ -6839,13 +6880,13 @@ class TestPointwiseGatheredSlab(TestCase):
                 "a root grid counted down",
                 rows_beside_a_grid_counted_down,
                 (bf16(64, 256), bf16(16, 768)),
-                [4],
+                [8],
             ),
             (
                 "a root grid of 64",
                 rows_beside_a_grid,
                 (bf16(64, 256), bf16(16, 768)),
-                [4],
+                [8],
             ),
             (
                 "a root grid of 4",
@@ -7359,7 +7400,7 @@ class TestPointwiseGatheredSlab(TestCase):
             # a tile, ``:`` (written or not, also before a new axis), a bounded
             # or stepped slice, ``hl.arange``, a shifted or scaled tile index,
             # one position of it (an int, a grid index).
-            ("tile", _lookup, (ids, bf16(4096, 1536)), True, ([1, 1024], 8)),
+            ("tile", _lookup, (ids, bf16(4096, 1536)), True, ([1, 1024], None)),
             (
                 "whole rows",
                 _lookup_whole_rows,
@@ -7379,7 +7420,7 @@ class TestPointwiseGatheredSlab(TestCase):
                 _lookup_trailing_new_axis,
                 (ids, bf16(4096, 1536)),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "bounded slice",
@@ -7407,28 +7448,28 @@ class TestPointwiseGatheredSlab(TestCase):
                 _lookup_shifted_columns,
                 (ids, bf16(4096, 1537)),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "scaled tile index",
                 _lookup_every_other_column,
                 (ids, bf16(4096, 3072)),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "int on the last dim",
                 _lookup_one_position,
                 (ids, bf16(4096, 1536, 4)),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "grid index on the last dim",
                 _lookup_grid_position,
                 (ids, bf16(4096, 1536, 4)),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], 16),
             ),
             # Both sides of the cap. On a grid that fills the device the lanes of
             # a [1, 4096] tile ask for 8 warps, which a row lookup does not get
@@ -7460,21 +7501,21 @@ class TestPointwiseGatheredSlab(TestCase):
                 _lookup,
                 (ids, bf16(8192, 1536)[::2]),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "column-strided table",
                 _lookup,
                 (ids, bf16(4096, 3072)[:, ::2]),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "transposed table",
                 _lookup,
                 (ids, bf16(1536, 4096).T),
                 False,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             ("one-column table", _lookup, (ids, bf16(4096, 1)), False, ([64, 1], 1)),
             # One element per id is no row either, whatever the layout: one
@@ -7537,14 +7578,14 @@ class TestPointwiseGatheredSlab(TestCase):
                 _lookup_remapped,
                 (ids, torch.zeros_like(many_ids), bf16(4096, 1536)),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "one scale per row",
                 _lookup_scaled_rows,
                 (ids, bf16(4096), bf16(4096, 1536)),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "whole rows, remapped ids",
@@ -7565,7 +7606,7 @@ class TestPointwiseGatheredSlab(TestCase):
                 _lookup_tunable_window,
                 (torch.zeros([64], device=DEVICE, dtype=torch.int32), bf16(8192, 64)),
                 True,
-                ([2], 16),
+                ([2], 1),
             ),
             # An element gather that fetches along any other axis may fetch as
             # much as the rows move, and keeps the warps: one weight per column,
@@ -7581,7 +7622,7 @@ class TestPointwiseGatheredSlab(TestCase):
                     bf16(4096, 1536),
                 ),
                 False,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "one weight per column, rows after a new axis",
@@ -7593,7 +7634,7 @@ class TestPointwiseGatheredSlab(TestCase):
                     bf16(4096, 1536),
                 ),
                 False,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "one weight per column, rows by tile index",
@@ -7605,7 +7646,7 @@ class TestPointwiseGatheredSlab(TestCase):
                     bf16(4096, 1536),
                 ),
                 False,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
             (
                 "one weight per column under hl.grid",
@@ -7617,7 +7658,7 @@ class TestPointwiseGatheredSlab(TestCase):
                     bf16(4096, 1536),
                 ),
                 False,
-                ([32], 16),
+                ([256], None),
             ),
             (
                 "rows and elements of a tunable count",
@@ -7660,7 +7701,7 @@ class TestPointwiseGatheredSlab(TestCase):
                 _lookup_weighted_by_tile_index,
                 (ids, bf16(1536), bf16(4096, 1536)),
                 True,
-                ([1, 1024], 8),
+                ([1, 1024], None),
             ),
         ]
         for name, kernel, args, rows, seed in cases:
@@ -7713,27 +7754,23 @@ class TestPointwiseGatheredSlab(TestCase):
             ],
             [(512, True), (512, True)],
         )
-        # ... and no gather both times for ``x[2 * tile.index, :]``. Its rolled
-        # copy still reads the placeholder (KNOWN_GAPS.md,
-        # rolled-graph-subscripts-unresolved), so the widest op is taken from
-        # the ops outside the rolled graph: one 96-element row, not the whole
-        # tensor the copy would charge.
+        # ... and no gather for either copy of x[2 * tile.index, :].
+        # Each configuration runs only one copy of the load and store.
         x = torch.empty([8192, 96], device=DEVICE, dtype=torch.bfloat16)
         bound = _copy_every_other_row.bind((x,))
         spec = bound.config_spec
         self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None})
         (fact,) = spec.pointwise_facts
-        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (576, 96))
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (288, 96))
         self.assertEqual(_pointwise_seed(bound, BLACKWELL_HARDWARE, 148), ([32], 16))
-        # The copy itself still reads the placeholder (KNOWN_GAPS.md,
-        # rolled-graph-subscripts-unresolved): no tiled row axis.
+        # Both copies see the same scaled row axis.
         self.assertEqual(
             [
                 op.subscript_affine_block_ids
                 for op in spec.memory_op_facts
                 if op.kind == "load"
             ],
-            [(0, None), (None, None)],
+            [(0, None), (0, None)],
         )
         # Narrow rows: the copy would have charged the whole tensor (16384), and
         # lifted the starvation cap to 16 warps; two elements a row give 8.
@@ -7898,19 +7935,98 @@ class TestPointwiseGatheredSlab(TestCase):
         (fact,) = _lookup_bounded_slice.bind((ids, table)).config_spec.pointwise_facts
         self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (2, 1))
         # ``k`` runs over ``hl.grid``, an axis the autotuner does not tune: the
-        # store's 512 rows of it are the kernel's widest op, not the gather.
+        # store writes only the selected row per program.
         spec = _lookup_scalar_position.bind((ids, table)).config_spec
         self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None, 1})
 
+    def test_grid_broadcast_does_not_discount_the_slab_twice(self) -> None:
+        @helion.kernel(backend="triton", static_shapes=True)
+        def grid_copy(x: torch.Tensor, step: hl.constexpr) -> torch.Tensor:
+            out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+            for batch in hl.grid(3, -1, step):
+                for row in hl.tile(x.size(1)):
+                    out[batch, row, :] = x[batch, row, :]
+            return out
+
+        x = torch.empty((1, 1024, 256), device=DEVICE).expand(4, -1, -1)
+        for step, expected in ((-1, 4), (-2, 2)):
+            with self.subTest(step=step):
+                bound = grid_copy.bind((x, step))
+                (fact,) = bound.config_spec.pointwise_facts
+                self.assertEqual(fact.slab_numel, 512)
+                assert bound.host_function is not None
+                with bound.env, bound.host_function:
+                    self.assertEqual(
+                        TritonH100MatmulHeuristic._launch_grid(
+                            bound.env, [32], count_grid_steps=True
+                        ),
+                        expected,
+                    )
+
+    def test_seed_footprint_counts_one_execution(self) -> None:
+        @helion.kernel(backend="triton", static_shapes=True)
+        def trig(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(
+                (ids.size(0), table.size(1)), dtype=table.dtype, device=table.device
+            )
+            for row in hl.tile(ids.size(0)):
+                out[row, :] = torch.cos(torch.sin(table[ids[row], :]))
+            return out
+
+        ids = torch.zeros(4096, dtype=torch.int32, device=DEVICE)
+        table = torch.empty(4096, 512, dtype=torch.bfloat16, device=DEVICE)
+        (fact,) = trig.bind((ids, table)).config_spec.pointwise_facts
+        self.assertEqual((fact.sfu_ops, fact.slab_numel), (2, 1025))
+        # A partial column tile needs a whole CTA, and the serial loop
+        # under hl.grid contributes no additional launch parallelism.
+        table = torch.empty(12288, 513, dtype=torch.bfloat16, device=DEVICE)
+        indices = torch.zeros(6144, dtype=torch.int32, device=DEVICE)
+        masked = _lookup.bind((indices, table))
+        self.assertEqual(
+            _pointwise_seed(masked, BLACKWELL_HARDWARE, 148), ([4, 1024], None)
+        )
+        grid = _lookup_grid.bind(
+            (ids, torch.empty(32768, 1024, dtype=torch.bfloat16, device=DEVICE))
+        )
+        self.assertEqual(_pointwise_seed(grid, BLACKWELL_HARDWARE, 148), ([256], 1))
+
+    def test_rank_with_a_block_derived_from_a_registration(self) -> None:
+        @helion.kernel(backend="triton", static_shapes=True)
+        def reduction(
+            x: torch.Tensor, y: torch.Tensor, cols: torch.Tensor, dst: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            rows = hl.register_block_size(2, 4)
+            out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile, :].sum(-1)
+            for t in hl.tile(cols.size(0), block_size=rows // 2):
+                c = cols[t]
+                dst[c, c, :] = y[c, c, :] * 2
+            return out, dst
+
+        x = torch.randn(4, 128, device=DEVICE)
+        y = torch.randn(2, 2, 9000, device=DEVICE)
+        with (
+            patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE),
+            patch("helion.runtime.get_num_sm", return_value=132),
+        ):
+            bound = reduction.bind(
+                (x, y, torch.arange(2, device=DEVICE), torch.empty_like(y))
+            )
+            bound.config_spec.default_config()
+            seeds = bound.config_spec.seeds.compiler_seed_configs
+            self.assertTrue(seeds)
+            self.assertEqual(list(seeds[0].block_sizes), [4, 4])
+            self.assertEqual(seeds[0].config["reduction_loops"], [None, 4096])
+
     def test_scalar_index_tensor_is_one_element(self) -> None:
-        # ``ids[i]`` under ``hl.grid`` is a 0-d index tensor: one row per element,
-        # beside the store's 16 untuned grid rows.
+        # The grid assigns a single row to each program for both operations.
         ids = torch.zeros([16], device=DEVICE, dtype=torch.int32)
         table = torch.empty([8192, 256], device=DEVICE, dtype=torch.bfloat16)
         spec = _lookup_grid.bind((ids, table)).config_spec
         self.assertEqual(spec.memory_op_facts[1].gather_numel, 1)
         (fact,) = spec.pointwise_facts
-        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (17, 16))
+        self.assertEqual((fact.slab_numel, fact.max_op_slab_numel), (2, 1))
 
     def test_dynamic_shapes(self) -> None:
         ids = torch.zeros([4096], device=DEVICE, dtype=torch.int32)
@@ -7922,18 +8038,18 @@ class TestPointwiseGatheredSlab(TestCase):
         (fact,) = spec.pointwise_facts
         self.assertEqual(fact.max_op_slab_numel, 256)
 
-    def test_region_sized_by_a_tunable_keeps_the_size_ratio(self) -> None:
-        # ``hl.arange(width)`` of a registered tunable has no size to count before
-        # a config picks one, so the gather through it is not accounted.
+    def test_region_sized_by_a_tunable_uses_default_for_warps(self) -> None:
+        # The register budget must still accommodate nondefault widths.
         ids = torch.zeros([64], device=DEVICE, dtype=torch.int32)
         table = torch.empty([8192, 256], device=DEVICE, dtype=torch.bfloat16)
         spec = _lookup_tunable_window.bind((ids, table)).config_spec
         self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None})
         (fact,) = spec.pointwise_facts
-        self.assertEqual(fact.max_op_slab_numel, 8192 * 256)
-        # Nor has ``ids[tile, :width]``, whose reduction dim is sized by it.
+        self.assertEqual(fact.max_op_slab_numel, 8)
+        # The same width beside an untiled 256-element axis.
         spec = _lookup_tunable_slice.bind((ids.repeat(64, 1), table)).config_spec
         self.assertEqual({op.gather_numel for op in spec.memory_op_facts}, {None})
+        self.assertEqual(spec.memory_op_facts[1].default_gather_numel, 8 * 256)
 
     def test_block_without_a_loop_extent(self) -> None:
         # A registered block size no ``hl.tile`` iterates has no axis extent; the

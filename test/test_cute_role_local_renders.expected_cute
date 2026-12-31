@@ -255,7 +255,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1))
+    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f1_one_shot_role_scheduler)
@@ -533,7 +533,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, min((1024 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((1024 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1))
+    _launcher(_helion__matmul, (1, 1, min((1024 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((1024 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f1_static_persistent_cluster_m1)
@@ -797,7 +797,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1))
+    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f1_static_persistent_cluster_m2)
@@ -1088,7 +1088,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, block=(32, 6, 1))
+    _launcher(_helion__matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f2_p1_scheduler_warp_one_cta)
@@ -1409,7 +1409,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 8, 1))
+    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f2_store_warp_aux_merge)
@@ -1813,7 +1813,7 @@ def _residual_matmul(a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, *
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, residual, out, block=(32, 8, 1))
+    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, residual, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f6_c_input_warp_simt_aux)
@@ -2158,6 +2158,8 @@ def _helion__residual_matmul(a, b, out, residual, tma_atom_a, tma_tensor_a, tma_
         tcgen05_sched_pipeline_producer_state.advance()
         cute.arch.sync_warp()
     if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == cutlass.Int32(7):
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
         tcgen05_sched_pipeline.consumer_wait(tcgen05_sched_pipeline_consumer_state)
         cute.arch.fence_view_async_shared()
         cute.arch.sync_warp()
@@ -2225,7 +2227,7 @@ def _residual_matmul(a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, *
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, residual, block=(32, 8, 1))
+    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, residual, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f6_c_input_warp_tma_aux)
@@ -2244,8 +2246,6 @@ _BLOCK_SIZE_2 = 128
 
 @cute.kernel
 def _helion__residual_matmul(a, b, residual, out, tcgen05_aux_tma_atom_0, tcgen05_aux_tma_tensor_0, tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b, tcgen05_tma_store_atom, tcgen05_tma_store_tensor):
-    cute.arch.griddepcontrol_wait()
-    cute.arch.griddepcontrol_launch_dependents()
     tcgen05_work_tile_smem_ptr = cute.arch.alloc_smem(cutlass.Int32, 4, alignment=16)
     tcgen05_work_tile_smem_tensor = cute.make_tensor(tcgen05_work_tile_smem_ptr, cute.make_layout((4,), stride=(1,)))
     tcgen05_work_tile_smem = tcgen05_work_tile_smem_tensor
@@ -2576,6 +2576,8 @@ def _helion__residual_matmul(a, b, residual, out, tcgen05_aux_tma_atom_0, tcgen0
         tcgen05_sched_pipeline_producer_state.advance()
         cute.arch.sync_warp()
     if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == cutlass.Int32(7):
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
         tcgen05_sched_pipeline.consumer_wait(tcgen05_sched_pipeline_consumer_state)
         cute.arch.fence_view_async_shared()
         cute.arch.sync_warp()
@@ -2627,7 +2629,6 @@ def _helion__residual_matmul(a, b, residual, out, tcgen05_aux_tma_atom_0, tcgen0
         tcgen05_tmem_allocator.free(tcgen05_epi_acc_tmem_ptr)
     if tcgen05_warp_idx == cutlass.Int32(0):
         tcgen05_c_pipeline.producer_tail()
-_helion__residual_matmul._helion_cute_use_pdl = True
 _helion__residual_matmul._helion_cute_wrapper_plans = [{'kind': 'tcgen05_aux_tma', 'bm': 256, 'bn': 256, 'stage_count': 2, 'input_dtype': 'cutlass.BFloat16', 'epi_dtype': 'cutlass.BFloat16', 'kernel_args': ['tcgen05_aux_tma_atom_0', 'tcgen05_aux_tma_tensor_0'], 'c_idx': 2}, {'kind': 'tcgen05_ab_tma', 'bm': 256, 'bn': 256, 'bk': 128, 'cluster_m': 2, 'cluster_n': 1, 'ab_stage_count': 2, 'input_dtype': 'cutlass.BFloat16', 'acc_dtype': 'cutlass.Float32', 'm_size': 4096, 'n_size': 4096, 'k_total_size': 1024, 'kernel_args': ['tma_atom_a', 'tma_tensor_a', 'tma_atom_b', 'tma_tensor_b'], 'use_pdl': True, 'lhs_idx': 0, 'rhs_idx': 1}, {'kind': 'tcgen05_d_tma', 'bm': 256, 'bn': 256, 'c_stage_count': 2, 'output_dtype': 'cutlass.BFloat16', 'kernel_args': ['tcgen05_tma_store_atom', 'tcgen05_tma_store_tensor'], 'd_idx': 3}]
 _helion__residual_matmul._helion_cute_cluster_shape = (2, 1, 1)
 
@@ -2638,7 +2639,7 @@ def _residual_matmul(a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, *
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, residual, out, block=(32, 8, 1))
+    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, residual, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_full_edge_scheduler_split)
@@ -3220,6 +3221,8 @@ def _helion__residual_matmul(a, b, out, residual, tma_atom_a, tma_tensor_a, tma_
         tcgen05_sched_pipeline_producer_state.advance()
         cute.arch.sync_warp()
     if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == cutlass.Int32(7):
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
         tcgen05_sched_pipeline.consumer_wait(tcgen05_sched_pipeline_consumer_state)
         cute.arch.fence_view_async_shared()
         cute.arch.sync_warp()
@@ -3304,7 +3307,7 @@ def _residual_matmul(a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, *
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__residual_matmul, (2, 1, min(((5000 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((5000 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, residual, block=(32, 8, 1))
+    _launcher(_helion__residual_matmul, (2, 1, min(((5000 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((5000 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, residual, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_p3_clc_cluster_m1)
@@ -3657,7 +3660,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, (4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1), a, b, out, block=(32, 8, 1))
+    _launcher(_helion__matmul, (1, 1, (4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1), a, b, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_p3_clc_cluster_m2)
@@ -4004,7 +4007,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__matmul, (2, 1, ((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1), a, b, out, block=(32, 8, 1))
+    _launcher(_helion__matmul, (2, 1, ((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1), a, b, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_p3_clc_cluster_n2)
@@ -4351,5 +4354,5 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__matmul, (2, 2, ((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * (((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1 + 2 - 1) // 2) * 1), a, b, out, block=(32, 8, 1))
+    _launcher(_helion__matmul, (2, 2, ((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * (((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1 + 2 - 1) // 2) * 1), a, b, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out

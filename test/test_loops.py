@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 
 import helion
@@ -34,7 +35,6 @@ from helion._testing import skipIfSharedMemoryLessThan
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing import xfailIfPallas
-from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
 from helion._testing import xfailIfTileIR
 from helion._testing.device_loop_bound_kernels import LOOPS_OVER_A_SIZE
@@ -1669,10 +1669,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         for e, c in zip(eager_results, compiled_result, strict=False):
             torch.testing.assert_close(e, c)
 
-    @xfailIfPallasInterpret(
-        "jax interpret-mode discharge cannot handle non-divisible blocked "
-        "slices (traced sizes)"
-    )
     def test_chebyshev_polynomials(self):
         """Test nested loops with sequential computation - Chebyshev polynomials."""
 
@@ -1850,6 +1846,7 @@ class TestLoops(RefEagerTestBase, TestCase):
         self.assertNotEqualCode(code0, code2)
         self.assertNotIn("loop_unroll_factor", code0)
 
+    @pytest.mark.sm120
     @skipIfNotCUDA()
     @skipIfCudaCapabilityLessThan(
         (12, 0), reason="Warp specialization requires CUDA capability >= 12.0"

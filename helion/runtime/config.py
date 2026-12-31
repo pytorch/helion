@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+from keyword import iskeyword
+import math
 import os
 from pathlib import Path
 import struct
@@ -72,7 +74,7 @@ def _config_value_key(value: object) -> Hashable:
     return kind, cast("Hashable", value)
 
 
-def _config_key(config: Config) -> Hashable:
+def _config_key(config: Config) -> frozenset[tuple[str, Hashable]]:
     """Ignore option order; preserve code-relevant identity within each value."""
     return frozenset(
         (name, _config_value_key(value)) for name, value in config.config.items()
@@ -103,6 +105,77 @@ def _copy_config_structure(value: _ConfigValue) -> _ConfigValue:
             "_ConfigValue", tuple(_copy_config_structure(item) for item in value)
         )
     return value
+
+
+# The key of a float that JSON has no number for (``exact_config_json``).
+_FLOAT_BITS = "float64 bits"
+
+
+def _with_float_bits(value: object) -> object:
+    """``value`` with every NaN and infinity in it as its bits, ``{"float64 bits":
+    "7ff8000000000001"}``.  A dict of that one key goes into another one, so that no
+    two values become the same."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return {_FLOAT_BITS: struct.pack("!d", value).hex()}
+    if isinstance(value, dict):
+        items = {key: _with_float_bits(item) for key, item in value.items()}
+        return {_FLOAT_BITS: items} if items.keys() == {_FLOAT_BITS} else items
+    if isinstance(value, list):
+        return [_with_float_bits(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_with_float_bits(item) for item in value)
+    return value
+
+
+def _from_float_bits(value: object) -> object:
+    """The value that ``_with_float_bits`` wrote as ``value``, a tuple as a list."""
+    if isinstance(value, (list, tuple)):
+        return [_from_float_bits(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    items = value[_FLOAT_BITS] if value.keys() == {_FLOAT_BITS} else value
+    if isinstance(items, str):
+        return struct.unpack("!d", bytes.fromhex(items))[0]
+    return {key: _from_float_bits(item) for key, item in items.items()}
+
+
+def same_config_values(left: Mapping[str, object], right: Mapping[str, object]) -> bool:
+    """Whether ``left == right``, where a NaN equals one of the same bits:
+    ``read_exact_config`` makes a new NaN each time, unequal to all others."""
+    return _with_float_bits(dict(left)) == _with_float_bits(dict(right))
+
+
+def exact_config_json(config: Mapping[str, object]) -> str:
+    """``config`` as JSON, whose value ``read_exact_config`` reads as the same options.
+
+    A tunable can take a NaN or an infinity, for which JSON has no number, and two NaNs
+    of other bits are two kernels.  They are written by their bits, ``{"factor":
+    {"float64 bits": "7ff8000000000001"}}``."""
+    options = {name: _with_float_bits(value) for name, value in config.items()}
+    return json.dumps(options, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def read_exact_config(options: Mapping[str, object]) -> dict[str, object]:
+    """The options of a config from the value of its ``exact_config_json``."""
+    return {name: _from_float_bits(value) for name, value in options.items()}
+
+
+def _python_text(value: object) -> str:
+    """``repr(value)``, but a NaN or an infinity in it as Python reads it back,
+    ``float('inf')``: a search prints its winner to be pasted into a kernel.  Of the
+    bits of a NaN it keeps the sign."""
+    if isinstance(value, float) and not math.isfinite(value):
+        sign = "-" if math.copysign(1.0, value) < 0 else ""
+        return f"float('{sign}{'nan' if math.isnan(value) else 'inf'}')"
+    if type(value) is dict:
+        items = (f"{key!r}: {_python_text(item)}" for key, item in value.items())
+        return f"{{{', '.join(items)}}}"
+    if type(value) is list:
+        return f"[{', '.join(map(_python_text, value))}]"
+    if type(value) is tuple:
+        items = ", ".join(map(_python_text, value))
+        return f"({items},)" if len(value) == 1 else f"({items})"
+    return repr(value)
 
 
 IndexingLiteral = Literal["pointer", "tensor_descriptor", "block_ptr"]
@@ -141,6 +214,8 @@ CuteAffineScanScheduleLiteral = Literal[
     "direct_m16n16_v1",
 ]
 CuteHostPairedSumLiteral = Literal["off", "mapped", "narrow", "epilogue"]
+CuteReductionRowValuesLiteral = Literal["stage", "register"]
+CuteReductionRepeatedLoadsLiteral = Literal["row", "block"]
 CutePdlReleaseLiteral = Literal[
     "auto", "entry", "none", "exit", "last_wave", "loader_tail", "launch"
 ]
@@ -198,12 +273,14 @@ class Config(Mapping[str, object]):
         cute_scratch_forwarding: bool | None = None,
         cute_share_invariant_operands: bool | None = None,
         cute_pair_lane_math: bool | None = None,
+        cute_end_idle_blocks: bool | None = None,
         cute_lane_unroll: int | None = None,
         cute_unpadded_rows: bool | None = None,
         cute_bool_byte_packets: bool | None = None,
         cute_uniform_lane_compares: bool | None = None,
         cute_tail_peel: bool | None = None,
         cute_guarded_lanes: bool | None = None,
+        cute_indexed_packets: bool | None = None,
         cute_fmnmx_extrema: bool | None = None,
         cute_predicated_element_loads: bool | None = None,
         cute_early_sweep_loads: bool | None = None,
@@ -229,6 +306,8 @@ class Config(Mapping[str, object]):
         cute_privatize_atomics: bool | None = None,
         cute_packet_prefetch: int | None = None,
         cute_reduction_pipeline_depth: int | None = None,
+        cute_reduction_row_values: CuteReductionRowValuesLiteral | None = None,
+        cute_reduction_repeated_loads: CuteReductionRepeatedLoadsLiteral | None = None,
         cute_host_paired_sum: CuteHostPairedSumLiteral | None = None,
         num_warps: int | None = None,
         num_stages: int | None = None,
@@ -455,25 +534,44 @@ class Config(Mapping[str, object]):
                 with a row term, a load the proofs do not cover and an image
                 past the target's per-block shared memory keep the knob-off
                 code.
-            cute_pair_lane_math: Run the exps, log1ps, exact divisions and
-                fp32 products, sums, differences and fmas of adjacent vector
-                lanes together as Blackwell's packed fp32 instructions
-                (sm_100): fewer instructions per element, at the cost of
-                the registers the second lane holds early. The results are
-                bitwise unchanged. It also folds the maxima and minima of
-                bf16 and f16 vector lanes as packed half2 words. It applies
-                to kernels with fp32 exps, sigmoids, log1ps, divisions or
-                arithmetic, or bf16/f16 max or min reductions, without
-                ``fast_math`` or a matmul, and is on by default where it is
-                part of the kernel's autotune search space; a kernel whose
-                search space is another one (the register top-k
-                selection's) has it off unless the config sets it. It does
-                not apply under ``cute_guarded_lanes``, whose pass leaves
-                packed pairs where they are.
+            cute_pair_lane_math: Run the exps, erfs, log1ps, tanhs, exact
+                divisions and fp32 products, sums, differences and fmas of
+                adjacent vector lanes together as Blackwell's packed fp32
+                instructions (sm_100): fewer instructions per element, at the
+                cost of the registers the second lane holds early. Each paired
+                operation returns the bits of its scalar form. The last bits of a
+                result can still change: beside paired operations the compiler may
+                fuse other products into other sums of the kernel. It also folds
+                the maxima and minima of bf16 and f16 vector lanes as packed half2
+                words.
+                It applies to kernels with fp32 exps, sigmoids, erfs, log1ps,
+                tanhs, divisions or arithmetic, or bf16/f16 max or min
+                reductions, without ``fast_math`` or a matmul, and is on by
+                default where it is part of the kernel's autotune search space;
+                a kernel whose search space is another one (the register top-k
+                selection's) has it off unless the config sets it. It does not
+                apply under ``cute_guarded_lanes``, whose pass leaves packed
+                pairs where they are.
+            cute_end_idle_blocks: End a block at once whose stores would all
+                be masked off, one past the end of its list in a kernel over
+                lists of unequal length, say. It applies to a loop whose only
+                effects are stores, each under an ``extra_mask`` that a block
+                can tell to be false for its whole tile: comparisons of a
+                tile's index with integers that the block shares (arguments,
+                elements of integer tensors, sums of those), under ``&`` and
+                ``|``. The blocks are launched one by one (``pid_type`` is
+                ``"flat"`` or ``"xyz"``) and share no work in a cluster. The
+                results do not change. Every other block waits for those integers
+                before it loads anything else, so the option can cost a little
+                where no block is idle. On by default where it is part of the
+                kernel's autotune search space.
             cute_lane_unroll: Unroll factor (1, 2, 4, 8, 16) for per-thread
                 lane loops: every unrolled lane's loads, the scalar loads of
                 its vector loop included, issue before the first of them
-                computes, and a vector loop's scalar loads issue before the
+                computes, except one that a store, an atomic, a barrier, a call
+                whose effects are not known or an address computed in a loop or
+                a branch keeps in its place,
+                and a vector loop's scalar loads issue before the
                 stores it makes after them even when the lane loop has a
                 single trip or stays rolled. It takes the row lane loop of a
                 sunk vector nest (with cute_vloop_sink), else the lane loops
@@ -481,7 +579,12 @@ class Config(Mapping[str, object]):
                 looped reductions whose chunk spans more than one vector per
                 thread and of persistent reduction rows their threads do not
                 cover; kernels where no loop takes it generate exactly the
-                knob-off code. A persistent row whose explicit thread count,
+                knob-off code. For a row of static length that the kernel scans
+                (``torch.cumsum(x[r, :], dim=1)``) with a vector width above 1,
+                it is the number of vectors that a thread holds in one round of
+                the scan, of up to 32 elements: the thread scans them in its
+                registers, and the threads combine once a round. A persistent
+                row whose explicit thread count,
                 at most a warp, walks its static extent in whole lanes keeps
                 that layout under the knob beside a tile axis of several rows
                 per CTA (the rows in registers), in a kernel none of whose
@@ -587,9 +690,12 @@ class Config(Mapping[str, object]):
                 predicated: the assembler widens the wrong half of a
                 predicated packet's word for an fp16 lane without a select,
                 so it keeps its plain load and the selects the guard does
-                not imply); and a gathered coordinate that
-                the masks of its tiles keep inside its dim carries no bound
-                of its own.  Every stored value is computed as before from
+                not imply), as do the masked packets of a row that
+                ``reduction_loops`` rolls, only packets of 8 bytes or more, of
+                tensors that no store or atomic of the kernel may write, and in
+                rows whose length is a known multiple of the packet; and a
+                gathered coordinate that the masks of its tiles keep inside its
+                dim carries no bound of its own.  Every stored value is computed as before from
                 the same elements; like ``cute_uniform_lane_compares`` its
                 only possible numeric effects are FMA contraction where
                 per-lane selects kept products unfused, and which NaN (its
@@ -600,6 +706,32 @@ class Config(Mapping[str, object]):
                 have a load through a computed or gathered coordinate or
                 with an ``extra_mask``, and elsewhere rejected (an explicit
                 False is dropped).
+            cute_indexed_packets: Load a packet instead of single elements
+                wherever the lowered index is proven to step by one over a
+                vector's lanes from a multiple of its width, whatever the
+                index is made of: a transposed row
+                (``x[64 * (r // 32) + r % 32]``), a row at a loaded base
+                (``x[1024 * idx[tile_y][:, None] + r]``, also where a
+                negative ``idx`` wraps), and in a row that
+                ``reduction_loops`` rolls a part of a cat, whose mask
+                (``r < 4096``, ``r // 256 < 16``) is one value for the
+                packet.  (A tile and a persistent row under a mask load such
+                packets without it.)  In a rolled row the lanes of a vector
+                load in several narrower packets where an index steps by one
+                over fewer of them: in pairs for ``x[32 * (r // 30) + r %
+                30]``, blocks of 30 elements at a pitch of 32, and an index
+                that the row, its tile and constants keep inside the tensor
+                is not compared with its size.  Only for
+                tensors that no store or atomic
+                of the kernel may write: every other one keeps its loads.  The
+                same elements are read, so every value is unchanged.  A packet
+                that is mostly masked off (one small part of a wide cat) can
+                cost more than the elements it replaces, which the branch
+                around each of them skips.  Off by default; offered to the
+                autotuner on kernels that load along a reduced or copied row
+                through an index tensor or, in a row that ``reduction_loops``
+                can roll, with an ``extra_mask``, and elsewhere rejected (an
+                explicit False is dropped).
             cute_fmnmx_extrema: Lower an fp32 ``torch.maximum`` /
                 ``torch.minimum`` (and the ``relu`` and ``clamp`` beside it)
                 to the single NaN-propagating instruction the extremum
@@ -785,7 +917,8 @@ class Config(Mapping[str, object]):
                 fp32, int16 or int32 tensors, without a matmul, and
                 elsewhere rejected (an explicit False is dropped).
             cute_staged_load: Stage transposed loads and uncoalesced scalar
-                stores of a pointwise kernel through shared-memory images of
+                stores of a pointwise kernel, or of one that reduces over a
+                slice, through shared-memory images of
                 each block's footprint: for staged inputs, the block copies
                 each box into shared memory with coalesced 16-, 8-, or 4-byte
                 packets (or bank-padded scalars when the row stride or masked
@@ -794,13 +927,18 @@ class Config(Mapping[str, object]):
                 multi-tensor, and batch-loop fills, meets at a barrier, and
                 each load reads its element from the image (with XOR swizzling
                 on vector fills and optional thread relabeling and CTA
-                reordering so stores coalesce).  For dual-layout kernels that
-                also emit uncoalesced scalar stores to a disjoint output tensor
-                never read by the kernel (or when only such stores qualify),
-                each thread writes into a shared-memory store image, meets at a
-                flush barrier, and flushes coalesced 16- or 8-byte packets back
-                to global memory (narrower flushes are declined).  The values
-                loaded, computed, and stored match the knob-off code.  Applied
+                reordering so stores coalesce); a thread whose loads are one
+                aligned run of at most 64 bytes of an image row, of 1, 2, 4, 8,
+                ... packets a row, reads them as 16-byte packets, and one whose
+                loads are 8 or 16 values of 2 bytes in one column gets them from
+                the hardware's transpose of 8 by 8 values.  For
+                dual-layout kernels that also emit uncoalesced scalar stores to
+                a disjoint output tensor never read by the kernel (or when only
+                such stores qualify), each thread writes into a shared-memory
+                store image, meets at a flush barrier, and flushes coalesced 16-
+                or 8-byte packets back to global memory (narrower flushes are
+                declined).  The values loaded, computed, and stored match the
+                knob-off code but for FMA contraction.  Applied
                 where the generated kernel is proven to read or bijectively
                 write an exact rectangular box (unmasked, or with proven
                 upper-bound masks) of each staged tensor with no alias
@@ -814,10 +952,27 @@ class Config(Mapping[str, object]):
                 aligned shared-memory image bytes per staged tensor (including
                 scalar row padding when applied).
                 Off by default; offered to the autotuner on kernels with
-                static shapes that load a tensor contiguous along another tile
-                than a store (bf16, fp16, fp32, int16 or int32 loads), without
-                a matmul, and elsewhere rejected (an explicit False is
-                dropped).
+                static shapes and without a matmul that load a tensor (bf16,
+                fp16, fp32, int16 or int32) contiguous along another tile than
+                a store, or that reduce over a slice of tensors contiguous
+                along different dims, one of them of these dtypes. Beside a
+                reduction the kernel needs one root loop and no atomic. Ahead
+                of the loop, and for its sizes, the host code may hold only
+                literals, tensor arguments with their sizes, strides, dtypes
+                and devices, their views by the methods ``view``, ``reshape``,
+                ``flatten``, ``t``, ``transpose``, ``permute``, ``squeeze``,
+                ``unsqueeze`` and ``detach``, ``torch.promote_types``, and new
+                tensors by ``torch.empty``, ``zeros``, ``ones`` and ``full``
+                with a ``dtype`` or by their ``_like`` forms: no subscript
+                (``x.size(0)``, not ``x.shape[0]``), no arithmetic and no
+                comparison (``assert x.size(0) == n``). Behind the loop it may
+                only read its tensors. Each launch runs this code again, and
+                other code could place a tensor elsewhere than the binding has
+                it.
+                Dropped from the config of another kernel with static shapes
+                and without a matmul, so that bindings with different strides
+                can share one config, and elsewhere rejected (an explicit
+                False is dropped).
             cute_wide_packet_hints: Carry the ``l2_last`` / ``l1_l2_first`` /
                 ``l1_l2_last`` load eviction policies onto 32-byte CuTe packets
                 (``cute_vector_widths`` 8 for fp32, 16 for bf16/fp16) through
@@ -898,14 +1053,32 @@ class Config(Mapping[str, object]):
                 those with ``hl.rand``, which another pass owns. That
                 staging runs only in a kernel of pointwise facts and takes
                 only a loop of 4, 8 or 16 lanes with ordinary loads, one
-                store apart from them and no packed call (``pack``); what it
-                takes, it takes around unpacked assembly with or without the
-                option. Off by default: in every other loop (rows of a stack
+                store that no other lane loads and no packed call (``pack``);
+                what it takes, it takes around unpacked assembly with or without
+                the option. Off by default: in every other loop (rows of a stack
                 tensor, a packed call, two lanes, a kernel without pointwise
                 facts, among those the staging declines) such a call keeps
                 the loads and stores to single elements, as it always has.
-                A loop that takes its packets through this option keeps the
-                masks of its loads and stores as the run-time values they
+                A product that rounds on its own, ``mul.rn`` over two
+                registers, needs no option in a kernel whose tensors every
+                call has with the layout and the type of the first one: it
+                moves in packets as ``*`` does. That holds if the wrapper has
+                only root loops, names for sizes and names for tensors that it
+                makes by sizes of its arguments, as ``torch.empty_like(x)`` or
+                ``x.new_zeros((x.size(0), 64))``. With static shapes it may
+                have views by such sizes and slices by literals, too. (Sizes
+                are literals, constexpr arguments, what ``x.shape``,
+                ``x.numel()`` and the like give, and sums, products and
+                quotients of them. A name may also hold a number of the call, a
+                block size or a tunable, but no tensor may be made by one, and
+                numbers read from globals of the module do not count: a later
+                call can have another one.) In any other
+                kernel, such as one that takes its tensors in a list, it is
+                one of the calls above: a loop that the staging declines and
+                whose last packet can be partial keeps single elements, unless
+                the option is on for other assembly of the kernel.
+                A loop that takes its packets around either kind of call keeps
+                the masks of its loads and stores as the run-time values they
                 are: where a loop without assembly drops a select whose mask
                 is known to hold, this one keeps it, since assembly cannot
                 take the constant such a mask would become. The
@@ -918,8 +1091,9 @@ class Config(Mapping[str, object]):
                 does not; so is, in a kernel with such assembly, a config
                 that turns it on without vector lanes. A binding whose code
                 an AOT bundle without versions may hold keeps the single
-                elements under the option: the bundle runs the code for
-                inputs at any address, and the packets need an aligned one.
+                elements around both kinds of call, with the option too: the
+                bundle runs the code for inputs at any address, and the
+                packets need an aligned one.
             cute_scan_warp_totals: Controls how a scan over more than one warp of
                 threads (``torch.cumsum`` / ``hl.associative_scan`` along a
                 tile axis) carries between its warps. Each warp scans its own
@@ -953,23 +1127,7 @@ class Config(Mapping[str, object]):
                 under ``static_shapes=False`` every scan folds its warp
                 totals: the autotuner does not name the option for such a
                 kernel, and a value given for it, an override included,
-                changes nothing. A scan whose combine graph passes a
-                keyword argument to a call (``torch.add(a, b, alpha=2)``;
-                ``alpha=1``, the call's default, leaves none there and is
-                the plain sum, which takes the warp scan),
-                takes a Python number as an operand, takes tensor operands
-                of different element types, takes the maximum or the
-                minimum of floating-point values, or holds a value of an
-                element type that generated code spells as another type
-                (``torch.uint64``, the signed integer of its width there:
-                a scan of such elements, or a function that computes one)
-                folds its totals under every config too: the backend does
-                not run such a function as the kernel wrote it, so only the
-                grouping the scan had gives the values it gave. A scan of
-                unsigned elements (``uint8``, ``uint32``, and the packed
-                ``float4_e2m1fn_x2``, which generated code stores as
-                ``Uint8``) over more than one warp with such a combine
-                function is refused instead, whatever the option.
+                changes nothing.
             cute_mixed_tile_order: Run the tiles of a flat grid
                 (``pid_type="flat"``, no L2 grouping) in a mixed order. Block
                 ``b`` otherwise runs tile ``b``; where blocks start in the
@@ -1183,8 +1341,23 @@ class Config(Mapping[str, object]):
                 Requires cute_proven_bounds and storage-disjointness proof.
             cute_reduction_pipeline_depth: Shared-memory ring depth (2 or 4) for
                 the proved CuTe pipelined resident-reduction schedule. Defaults
-                to 2. Depth 4 prefetches three row groups ahead and requires
-                enough shared memory for all four slots and reduction scratch.
+                to 2. Depth 4 prefetches three row groups ahead. A tensor whose
+                slots do not fit into the shared memory beside the others and
+                the reduction scratch is loaded from global memory instead, and
+                a config that stages no row is refused.
+            cute_reduction_row_values: Where the pipelined resident-reduction
+                schedule keeps a row's own values (its mean or scale, one
+                element a row) until the row runs. ``"stage"`` (the default)
+                has one thread copy them to shared memory beside the row, if
+                they fit there; ``"register"`` has every thread load them ahead
+                into registers, which the features' copies do not wait for.
+            cute_reduction_repeated_loads: How often the resident-reduction
+                schedules load what every row reads alike (a normalization's
+                weight). ``"row"`` (the default) loads it for each row,
+                ``"block"`` once for all rows of the block, into registers or
+                into the stage, as ``cute_reduction_reloads`` says. Each row
+                loads it all the same where it does not fit into the stage, and
+                in the ``"resident"`` schedule with ``"gmem"``.
             cute_host_paired_sum: Fuse a proved host FP32 sum(0)/cast pair or
                 terminal sum/cast. ``"off"`` (the default) retains Torch calls;
                 ``"mapped"`` and ``"narrow"`` change independent-column
@@ -1359,12 +1532,14 @@ class Config(Mapping[str, object]):
             "cute_scratch_forwarding": cute_scratch_forwarding,
             "cute_share_invariant_operands": cute_share_invariant_operands,
             "cute_pair_lane_math": cute_pair_lane_math,
+            "cute_end_idle_blocks": cute_end_idle_blocks,
             "cute_lane_unroll": cute_lane_unroll,
             "cute_unpadded_rows": cute_unpadded_rows,
             "cute_bool_byte_packets": cute_bool_byte_packets,
             "cute_uniform_lane_compares": cute_uniform_lane_compares,
             "cute_tail_peel": cute_tail_peel,
             "cute_guarded_lanes": cute_guarded_lanes,
+            "cute_indexed_packets": cute_indexed_packets,
             "cute_fmnmx_extrema": cute_fmnmx_extrema,
             "cute_predicated_element_loads": cute_predicated_element_loads,
             "cute_early_sweep_loads": cute_early_sweep_loads,
@@ -1390,6 +1565,8 @@ class Config(Mapping[str, object]):
             "cute_privatize_atomics": cute_privatize_atomics,
             "cute_packet_prefetch": cute_packet_prefetch,
             "cute_reduction_pipeline_depth": cute_reduction_pipeline_depth,
+            "cute_reduction_row_values": cute_reduction_row_values,
+            "cute_reduction_repeated_loads": cute_reduction_repeated_loads,
             "cute_host_paired_sum": cute_host_paired_sum,
             "num_warps": num_warps,
             "num_stages": num_stages,
@@ -1427,7 +1604,14 @@ class Config(Mapping[str, object]):
         return f"helion.{self.__str__()}"
 
     def __str__(self) -> str:
-        args = [f"{key}={value!r}" for key, value in sorted(self.config.items())]
+        if not all(name.isidentifier() and not iskeyword(name) for name in self.config):
+            # ``Config(lambda=1)`` is a syntax error.
+            return (
+                f"Config.from_dict({_python_text(dict(sorted(self.config.items())))})"
+            )
+        args = [
+            f"{key}={_python_text(value)}" for key, value in sorted(self.config.items())
+        ]
         return f"Config({', '.join(args)})"
 
     def __eq__(self, other: object) -> bool:

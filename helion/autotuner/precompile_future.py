@@ -163,6 +163,10 @@ class SerializedCompiledFunction:
     inline_source_modules: list[tuple[str, str, str, int]] = dataclasses.field(
         default_factory=list
     )
+    # The default dtype of the parent, which the kernel was compiled under: the
+    # process that loads it takes it, so that ``torch.ones(n)`` in the wrapper
+    # makes there what the loop was traced with. None leaves the process's own.
+    default_dtype: torch.dtype | None = None
 
 
 @dataclasses.dataclass
@@ -232,6 +236,7 @@ def _serialize_compiled_fn(fn: CompiledConfig) -> SerializedCompiledFunction:
         source_modules=source_modules,
         source_hash_globals=source_hash_globals,
         inline_source_modules=inline_source_modules,
+        default_dtype=torch.get_default_dtype(),
     )
 
 
@@ -732,6 +737,8 @@ def _register_inline_source_module(
 
 
 def _load_compiled_fn(fn_spec: SerializedCompiledFunction) -> CompiledConfig:
+    if fn_spec.default_dtype is not None:
+        torch.set_default_dtype(fn_spec.default_dtype)
     # Drop tracked inline stubs and any previously registered inline full
     # modules not shipped by this spec (never inspecting arbitrary sys.modules
     # entries, whose __getattr__ hooks such as torch.ops / torch.classes mutate

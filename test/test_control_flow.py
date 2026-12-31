@@ -10,6 +10,7 @@ import torch
 import helion
 from helion import _compat
 from helion._compiler.device_ir import IfGraphInfo
+from helion._compiler.device_ir import uses_input
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
@@ -17,6 +18,7 @@ from helion._testing import _get_backend
 from helion._testing import code_and_output
 from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
+from helion._testing import output_only
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
 from helion._testing import xfailIfPallas
@@ -1175,6 +1177,375 @@ class TestControlFlowJoins(RefEagerTestBase, TestCase):
         rows = [31 * x, 33 * x + 6, 66 * x, 101 * x + 300, 603 * x, 1132 * x + 200]
         torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
 
+    @skipIfRefEager("compares the generated code of two configs")
+    def test_a_while_loop_over_a_row_keeps_its_reductions_persistent(self):
+        # A loop over chunks of the row cannot run the ``while`` loop inside it, so a
+        # config with ``reduction_loops`` generates the code of one without.
+        def changes_the_row(x: torch.Tensor, out: torch.Tensor) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    a = a + 1
+                    step = step + 1
+                out[0, row] = a.sum(-1)
+                out[1, row] = a.amax(-1)
+
+        def reads_the_row(x: torch.Tensor, out: torch.Tensor) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                total = x[row, 0] * 0
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    total = total + (a * 2).sum(-1)
+                    step = step + 1
+                out[0, row] = total
+                out[1, row] = a.amax(-1)
+
+        def reads_the_row_in_a_branch(x: torch.Tensor, out: torch.Tensor) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                total = x[row, 0] * 0
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    b = x[row, :]
+                    if step > 0:
+                        b = b + a
+                    total = total + b.sum(-1)
+                    step = step + 1
+                out[0, row] = total
+                out[1, row] = a.amax(-1)
+
+        def hands_the_row_on(x: torch.Tensor, out: torch.Tensor) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                total = x[row, 0] * 0
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    b = a
+                    if step > 0:
+                        b = x[row, :] * 2
+                    total = total + b.sum(-1)
+                    step = step + 1
+                out[0, row] = total
+                out[1, row] = a.amax(-1)
+
+        def replaces_the_row(x: torch.Tensor, out: torch.Tensor) -> None:
+            for row in hl.tile(x.size(0)):
+                a, count = x[row, :] * 2, x[row, 0] * 0
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    count = count + 1
+                    a = x[row, :] + step
+                    step = step + 1
+                out[0, row] = a.sum(-1) + count
+                out[1, row] = a.amax(-1)
+
+        def binds_a_maximum_in_a_branch(x: torch.Tensor, out: torch.Tensor) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                last = x[row, 0]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    if step > 0:
+                        last = a.amax(-1)
+                    step = step + 1
+                out[0, row] = a.sum(-1)
+                out[1, row] = last
+
+        # 65 of the 128 lanes hold data: a sum of all of them ends the loop early.
+        def sums_the_row_in_the_condition(x: torch.Tensor, out: torch.Tensor) -> None:
+            for row in hl.grid(x.size(0)):
+                a = x[row, :] * 0
+                while a.sum() < 100:
+                    a = a + 1
+                out[0, row] = a.sum()
+                out[1, row] = a.amax()
+
+        x = torch.arange(5 * 65, dtype=torch.float32, device=DEVICE).view(5, 65)
+        total, last = x.sum(-1), x.amax(-1)
+        for fn, blocks, expected in (
+            (changes_the_row, [1], torch.stack((total + 195, last + 3))),
+            (reads_the_row, [1], torch.stack((total * 6, last))),
+            (reads_the_row_in_a_branch, [1], torch.stack((total * 5, last))),
+            (hands_the_row_on, [1], torch.stack((total * 5, last))),
+            (replaces_the_row, [1], torch.stack((total + 133, last + 2))),
+            (binds_a_maximum_in_a_branch, [1], torch.stack((total, last))),
+            (
+                sums_the_row_in_the_condition,
+                [],
+                torch.tensor([[130.0], [2.0]], device=DEVICE).expand(2, 5),
+            ),
+        ):
+            with self.subTest(fn=fn.__name__):
+                out = torch.zeros(2, 5, device=DEVICE)
+                bound = helion.kernel(static_shapes=True)(fn).bind((x, out))
+                rolled, persistent = (
+                    helion.Config(block_sizes=blocks, reduction_loops=loops)
+                    for loops in ([16], [None])
+                )
+                self.assertEqual(bound.to_code(rolled), bound.to_code(persistent))
+                if fn is replaces_the_row and DEVICE.type == "xpu":
+                    # Its code is the same without this config, and has no loop over
+                    # the row.
+                    self.skipTest("triton-xpu's make_ttgir: PassManager::run failed")
+                bound.compile_config(rolled)(x, out)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @skipIfRefEager("checks the search space")
+    def test_a_row_that_a_while_loop_names_or_loads_rolls(self):
+        # ``a.ndim`` makes the row an input of the loops, but nothing uses it there.
+        def names_the_row(
+            x: torch.Tensor, out: torch.Tensor, nested: hl.constexpr
+        ) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                total = a.sum(-1)
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 4:
+                    if nested:
+                        for _ in range(2):
+                            step = step + a.ndim
+                    else:
+                        step = step + a.ndim
+                out[row] = total + step
+
+        # The body has the loop over the chunks of its own row.
+        def loads_the_row(
+            x: torch.Tensor, out: torch.Tensor, nested: hl.constexpr
+        ) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                total = x[row, 0] * 0
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 4:
+                    b = x[row, :]
+                    if nested:
+                        if step > 0:
+                            b = b + 1
+                    total = total + b.sum(-1) + a.ndim
+                    step = step + 1
+                out[row] = total
+
+        # The tile's size comes from the row, the first input that has its dim.
+        def reads_the_size(
+            x: torch.Tensor, out: torch.Tensor, by_load: hl.constexpr
+        ) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                total = a.sum(-1)
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 4:
+                    step = step + a.ndim - 1
+                    if by_load:
+                        total = total + x[row, 1]
+                    else:
+                        total = hl.full([row], 1, dtype=a.dtype) + total
+                out[row] = total
+
+        def reads_the_layout(
+            x: torch.Tensor, out: torch.Tensor, stride: hl.constexpr
+        ) -> None:
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                total = x[row, 0] * 0
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 4:
+                    step = step + 1
+                    if stride:
+                        total = total + a.stride(0)
+                    else:
+                        total = total + a.numel() // a.size(0)
+                out[row] = total + a.sum(-1)
+
+        x = torch.arange(3 * 4096, dtype=torch.float32, device=DEVICE).view(3, 4096)
+        x = x % 7
+        total = x.sum(-1)
+        for fn, variant, expected in (
+            (reads_the_layout, False, total + 4 * 4096),
+            (reads_the_layout, True, total + 4 * 4096),
+            (reads_the_size, False, total + 4),
+            (reads_the_size, True, total + 4 * x[:, 1]),
+            (names_the_row, False, total + 4),
+            (names_the_row, True, total + 4),
+            (loads_the_row, False, 4 * total + 8),
+            (loads_the_row, True, 4 * total + 3 * 4096 + 8),
+        ):
+            with self.subTest(fn=fn.__name__, variant=variant):
+                out = torch.zeros(3, device=DEVICE)
+                bound = helion.kernel(static_shapes=True)(fn).bind((x, out, variant))
+                (slot,) = bound.config_spec.reduction_loops
+                self.assertFalse(slot.pinned)
+                config = helion.Config(block_sizes=[1], reduction_loops=[256])
+                bound.compile_config(config)(x, out, variant)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    def test_a_while_loop_moves_values_behind_a_branch_or_a_loop(self):
+        # The body starts with copies of its inputs, which the branch or the inner loop
+        # assigns. The merge behind the ``while`` gave them each other's names, so that
+        # the first copy overwrote the input of the second: ``b = a``, ``a = b``.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty([11, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a, b = x[tile], 10 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    if flag > 0:
+                        a, b = a + 1, b + 2
+                    a, b = b, a
+                    step = step + 1
+                out[0, tile] = a
+                out[1, tile] = b
+                # The branch assigns one of them.
+                a, b = x[tile], 10 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    if flag > 0:
+                        b = b + 2
+                    a, b = b, a
+                    step = step + 1
+                out[2, tile] = a
+                out[3, tile] = b
+                # Three values, behind another ``while``
+                a, b, c = x[tile], 10 * x[tile], 100 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    inner = hl.full([], 0, dtype=torch.int32)
+                    while inner < 2:
+                        a, b = a + 1, b + flag
+                        inner = inner + 1
+                    a, b, c = b, c, a
+                    step = step + 1
+                out[4, tile] = a
+                out[5, tile] = b
+                out[6, tile] = c
+                # Two values, behind a loop of the device
+                a, b = x[tile] + 1, 10 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    for _i in hl.grid(2):
+                        a, b = a + 1, b + 2
+                    a, b = b, a
+                    step = step + 1
+                out[7, tile] = a
+                out[8, tile] = b
+                # The branch reads neither. Where it does not run, both stay.
+                a, b = x[tile], 10 * x[tile]
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    if step < 1:
+                        a, b = x[tile] + 1, x[tile] + 2
+                    a, b = b, a
+                    step = step + 1
+                out[9, tile] = a
+                out[10, tile] = b
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for flag in (0, 1):
+            _, result = code_and_output(fn, (x, flag))
+            rows = [10 * x + 5 * flag, x + 4 * flag, 10 * x + 4 * flag, x + 2 * flag]
+            rows += [100 * x + 2 * flag, x + 2, 10 * x + 2 * flag + 2]
+            rows += [10 * x + 10, x + 9, x + 2, x + 1]
+            torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    def test_a_while_loop_keeps_the_bound_of_a_nested_loop(self):
+        # The next values of the bounds are written ahead of the loops that end at them.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for i in hl.grid(x.size(0)):
+                limit, width = x[i], x[i] + 1
+                step = hl.full([], 0, dtype=torch.int32)
+                count = hl.full([], 0, dtype=torch.int32)
+                pairs = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    next_limit, next_width = step + 2, step + 3
+                    for _ in hl.grid(limit):
+                        count = count + 1
+                    for _i, _j in hl.grid([2, width]):
+                        pairs = pairs + 1
+                    limit, width, step = next_limit, next_width, step + 1
+                out[0, i] = count
+                out[1, i] = pairs
+            return out
+
+        x = torch.tensor([1, 1, 2, 4], dtype=torch.int32, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        expected = torch.stack((x + 5, 2 * x + 16))
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @skipIfRefEager("checks the device IR")
+    def test_an_input_that_an_op_takes_by_keyword_is_used(self):
+        graph = torch.fx.Graph()
+        x, y, scale = (graph.placeholder(name) for name in ("x", "y", "scale"))
+        graph.call_function(torch.ops.aten.sub.Tensor, (x, y), {"alpha": scale})
+        self.assertTrue(uses_input(scale, lambda _: self.fail("no graph is nested")))
+
+    def test_a_while_loop_keeps_the_value_that_a_branch_tests(self):
+        # The new values of ``go`` and ``stop`` are written ahead of the branches, which
+        # test the copies that the body starts with.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for i in hl.grid(x.size(0)):
+                go, stop, a = x[i] > 2, x[i] > 5, x[i] * 1
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    n, m = a > 3, a > 6
+                    if go:
+                        a = a + 1
+                    if stop:
+                        a = a * 2
+                    go, stop = n, m
+                    step = step + 1
+                out[i] = a
+            return out
+
+        x = torch.arange(10, dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        expected = torch.tensor([0, 1, 2, 5, 7, 8, 32, 70, 78, 86], device=DEVICE)
+        torch.testing.assert_close(result, expected.to(x.dtype), rtol=0, atol=0)
+
+    def test_a_while_loop_moves_no_value_where_a_tensor_is_updated_in_place(self):
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                # Both names are in the copy of ``b``. The update reaches both.
+                a, b = x[tile], x[tile] + 1
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    for _i in hl.grid(2):
+                        b = b + 1
+                    a = b.detach()
+                    step = step + 1
+                for _i in hl.grid(3):
+                    b += 1
+                out[0, tile] = a
+                out[1, tile] = b
+                # Only the merges of the outer loop join the copies of ``a`` and ``b``.
+                a = x[tile] * 2
+                b = a.detach()
+                for _k in hl.grid(2):
+                    step = hl.full([], 0, dtype=torch.int32)
+                    while step < 2:
+                        for _i in hl.grid(2):
+                            a += 1
+                        for _i in hl.grid(2):
+                            b += 1
+                        a, b = b, a
+                        step = step + 1
+                out[2, tile] = a
+                out[3, tile] = b
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        rows = [x + 8, x + 8, 2 * x + 16, 2 * x + 16]
+        torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
     def test_a_later_pass_of_an_unrolled_loop_reads_the_value(self):
         # Behind the inner loop only the next pass reads ``a``. An unrolled loop
         # copies nothing into a pass, unlike a loop on the device.
@@ -1371,6 +1742,190 @@ class TestControlFlowJoins(RefEagerTestBase, TestCase):
             looped = sums + 256 * ((rows + 3) % 4)
             expected = torch.stack([looped, sums * (rows + flag)])
             torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    def test_a_later_sweep_runs_all_steps_of_a_loop(self):
+        # The store of the first sum ends the sweep over the row. What comes later, a
+        # sum or a store of the row, runs the loop again and reads one of its results.
+        # The code computed ``a + 1`` there, but no pass read it: ``b`` was half of the
+        # ``a`` from ahead of the loop.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            out = torch.empty([5, x.size(0)], dtype=x.dtype, device=x.device)
+            rows = torch.empty_like(x)
+            for row in hl.tile(x.size(0)):
+                a, b = x[row, :], x[row, :] * 2
+                for _i in range(3):
+                    b = a * 0.5
+                    a = a + 1
+                out[0, row] = a.sum(-1)
+                out[1, row] = b.sum(-1)
+            for row in hl.tile(x.size(0)):
+                a, b = x[row, :], x[row, :] * 2
+                for _i in range(2):
+                    a, b = b, a
+                out[2, row] = a.sum(-1)
+                out[3, row] = b.sum(-1)
+            for row in hl.tile(x.size(0)):
+                a, b, c = x[row, :], x[row, :] * 2, x[row, :] * 3
+                before = a
+                for _i in range(3):
+                    c = b * 2
+                    b = a * 0.5
+                    for _j in range(2):
+                        a = a + 1
+                out[4, row] = a.sum(-1)
+                rows[row, :] = c + before
+            return out, rows
+
+        x = torch.arange(5 * 65, dtype=torch.float32, device=DEVICE).view(5, 65)
+        config = {"block_sizes": [1, 1, 1], "reduction_loops": [16]}
+        out, rows = output_only(fn, (x,), **config)
+        expected = torch.stack([x + 3, (x + 2) * 0.5, x, x * 2, x + 6]).sum(-1)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(rows, x * 2 + 2, rtol=0, atol=0)
+
+    def test_a_repeated_loop_changes_no_value_from_ahead_of_it(self):
+        # The second sum of each pair runs the loop or the branch again. ``before``
+        # and the index of the columns, by which CuTe loads ``x``, are from ahead of
+        # it, but the code reads them behind it.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty([8, x.size(0)], dtype=x.dtype, device=x.device)
+            for row in hl.tile(x.size(0)):
+                a, b = x[row, :], x[row, :] * 2
+                before = a * 4
+                for _i in range(3):
+                    b = a * 0.5
+                    a = -a
+                later = b + before
+                out[0, row] = a.sum(-1)
+                out[1, row] = later.sum(-1)
+            for row in hl.tile(x.size(0)):
+                a, b = x[row, :], x[row, :] * 2
+                before = b * 4
+                for _i in range(3):
+                    b = a * 0.5
+                later = b + before
+                out[2, row] = a.sum(-1)
+                out[3, row] = later.sum(-1)
+            for row in hl.tile(x.size(0)):
+                a, b = x[row, :], x[row, :] * 2
+                before = b * 4
+                if flag > 0:
+                    b = a * 0.5
+                later = b + before
+                out[4, row] = a.sum(-1)
+                out[5, row] = later.sum(-1)
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                columns = hl.arange(a.size(1))
+                for _i in range(3):
+                    columns = columns // 2
+                later = columns + x[row, :] * 2
+                out[6, row] = a.sum(-1)
+                out[7, row] = later.sum(-1)
+            return out
+
+        x = torch.arange(5 * 65, dtype=torch.float32, device=DEVICE).view(5, 65)
+        result = output_only(fn, (x, 1), block_sizes=[1] * 4, reduction_loops=[16])
+        columns = torch.arange(65, device=DEVICE) // 8
+        rows = [-x, x * 4.5, x, x * 8.5, x, x * 8.5, x, x * 2 + columns]
+        expected = torch.stack(rows).sum(-1)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    def test_a_repeated_loop_in_a_kernel_with_an_update_in_place(self):
+        # Such a kernel keeps one variable for two names of one value. Each second sum
+        # here is right, and wrong if its sweep is repaired in part: the first one if
+        # ``before * 4`` runs behind the loop, as in the source, the second one if ``a``
+        # gets a variable of its own, and the third one, where two errors cancel, if the
+        # loop hands ``a`` on.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([6, x.size(0)], dtype=x.dtype, device=x.device)
+            for row in hl.tile(x.size(0)):
+                first = x[row, 0] + 0.0
+                first += 1
+                a = x[row, :]
+                before = a.detach()
+                for _i in range(2):
+                    a = a + 1
+                later = before * 4 + a
+                out[0, row] = a.sum(-1) + first
+                out[1, row] = later.sum(-1)
+            for row in hl.tile(x.size(0)):
+                a, b = x[row, :], x[row, :] * 2
+                for _i in range(2):
+                    b = b + 1
+                    a = b.detach()
+                out[2, row] = a.sum(-1)
+                out[3, row] = b.sum(-1)
+            for row in hl.tile(x.size(0)):
+                a = x[row, :]
+                b = a * 2 - 1
+                before = b * 2
+                for _i in range(2):
+                    b = a * 2
+                    a = a + 1
+                later = b + before
+                out[4, row] = a.sum(-1)
+                out[5, row] = later.sum(-1)
+            return out
+
+        x = torch.arange(5 * 65, dtype=torch.float32, device=DEVICE).view(5, 65)
+        result = output_only(fn, (x,), block_sizes=[1, 1, 1], reduction_loops=[16])
+        rows = [x + 2, x * 5 + 2, x * 2 + 2, x * 2 + 2, x + 2, x * 6]
+        expected = torch.stack(rows).sum(-1)
+        expected[0] += x[:, 0] + 1
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    def test_a_repeated_loop_whose_values_start_alike(self):
+        # CuTe computes ``v - v.amax(-1, keepdim=True)`` once. ``p`` and ``q`` still need
+        # a variable each, in the loop and in a sweep that runs it again. The last sum
+        # is right as well if both of its loops lose their step, and wrong if one does.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([7, x.size(0)], dtype=x.dtype, device=x.device)
+            for row in hl.tile(x.size(0)):
+                v = x[row, :]
+                p = v - v.amax(-1, keepdim=True)
+                q = v - v.amax(-1, keepdim=True)
+                for _i in range(2):
+                    p = p * 2
+                    q = q + 1
+                out[0, row] = v.sum(-1)
+                out[1, row] = q.sum(-1)
+                out[2, row] = (p + q * 3).sum(-1)
+            for row in hl.tile(x.size(0)):
+                v = x[row, :]
+                p = v - v.amax(-1, keepdim=True)
+                q = v - v.amax(-1, keepdim=True)
+                total = v * 3
+                for _i in range(2):
+                    total = total + p
+                    q = q + 1
+                out[3, row] = v.sum(-1)
+                out[4, row] = total.sum(-1)
+            for row in hl.tile(x.size(0)):
+                v = x[row, :]
+                p = v - v.amax(-1, keepdim=True)
+                q = v - v.amax(-1, keepdim=True)
+                step, first, second = v * 3, v * 2, v * 4
+                for _i in range(2):
+                    first = first + p + q
+                    q = q + 1
+                for _i in range(2):
+                    second = second + step
+                    step = step + 1
+                out[5, row] = v.sum(-1)
+                out[6, row] = (second - first).sum(-1)
+            return out
+
+        x = torch.arange(5 * 65, dtype=torch.float32, device=DEVICE).view(5, 65)
+        result = output_only(fn, (x,), block_sizes=[1, 1, 1], reduction_loops=[16])
+        start = x - x.amax(-1, keepdim=True)
+        rows = [x, start + 2, start * 7 + 6, x, x * 3 + start * 2, x, x * 8 - start * 4]
+        expected = torch.stack(rows).sum(-1)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
     @onlyBackends(["triton", "cute"])
     def test_a_rolled_reduction_leaves_the_index_of_a_tile_alone(self):

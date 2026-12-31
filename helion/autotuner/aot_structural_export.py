@@ -745,6 +745,7 @@ def generate_policy_standalone(
         f"# Standalone CuTe module for {kernel_name!r}; exact per-variant source closures.",
         "from __future__ import annotations",
         f"import inspect as {prefix}_inspect",
+        f"import builtins as {prefix}_builtins",
         f"from torch._inductor.codecache import PyCodeCache as {prefix}_cache",
         f"{prefix}_policy = {policy.to_dict()!r}",
         f"{prefix}_manifest = {payload!r}",
@@ -779,7 +780,7 @@ def generate_policy_standalone(
         f"def {kernel_name}(*args, **kwargs):",
         f"    bound = {prefix}_signature.bind(*args, **kwargs)",
         "    bound.apply_defaults()",
-        f"    normalized = tuple(bound.arguments[name] for name in {prefix}_parameters)",
+        f"    normalized = {prefix}_builtins.tuple(bound.arguments[name] for name in {prefix}_parameters)",
     ]
     if dispatch_keys is not None:
         lines.append(
@@ -796,8 +797,8 @@ def generate_policy_standalone(
             )
         lines.append(f"    index = {prefix}_model.key_{kernel_name}(*normalized)")
         lines += [
-            f"    if type(index) is not int or not 0 <= index < {len(payload['configs'][kernel_name])}:",
-            "        raise ValueError('AOT key returned an invalid config index')",
+            f"    if {prefix}_builtins.type(index) is not {prefix}_builtins.int or not 0 <= index < {len(payload['configs'][kernel_name])}:",
+            f"        raise {prefix}_builtins.ValueError('AOT key returned an invalid config index')",
         ]
         if dynamic_groups is not None:
             lines.append("    index = indices[index]")

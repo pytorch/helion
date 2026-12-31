@@ -222,11 +222,16 @@ def _cute_resolve_active_slice_block_id(
     used_block_ids: set[int],
     *,
     tile_block_ids: frozenset[int] | set[int] = frozenset(),
+    for_store: bool = False,
 ) -> int | None:
     """Resolve the same slice axis for pointer arithmetic and atomic ownership.
 
-    A block no other position of the subscript indexes comes first.  Failing
-    that, a block another SLICE position already took may be returned: two
+    Prefer an unused block. For a store, an enclosing tile may stand in
+    for a second slice only when it supplies the entire slice independently
+    in this iteration. Otherwise keep the first slice's reduction block
+    and let the store walk the broadcast dimensions.
+
+    A block another SLICE position already took may be returned: two
     slices of one tensor whose extents coincide share the reduction block of
     that extent (a matmul operand's K and N at 128), and the consumer handles
     the pair (the matmul's operand index override).  A block a TILE position
@@ -252,7 +257,26 @@ def _cute_resolve_active_slice_block_id(
         block_id for block_id in active_candidates if block_id not in used_block_ids
     ]
     if len(active_unused_candidates) == 1:
-        return active_unused_candidates[0]
+        candidate = active_unused_candidates[0]
+        # Decide here so the address, value and mask agree before any
+        # exchange between threads. The store lowering imports this resolver.
+        if (
+            for_store
+            and len(active_candidates) > 1
+            and env.block_sizes[candidate].is_tile
+        ):
+            from ..memory_ops import _store_tile_covers_slice
+
+            previous = [
+                b
+                for b in active_candidates
+                if env.block_sizes[b].reduction and b in used_block_ids
+            ]
+            if len(previous) == 1 and not _store_tile_covers_slice(
+                state, candidate, previous[0]
+            ):
+                return previous[0]
+        return candidate
     if len(active_candidates) == 1:
         return active_candidates[0]
     if len(active_unused_candidates) > 1:
@@ -736,6 +760,18 @@ def resolve_tensor_index_args(state: CodegenState) -> CodegenState:
     return state._replace(ast_args=[state.ast_args[0], resolved, *state.ast_args[2:]])
 
 
+def _cute_slice_index_expr(state: CodegenState, idx: slice, lane: str) -> str:
+    """The address of element ``lane`` of a normalized slice."""
+    start = idx.start if idx.start is not None else 0
+    step = idx.step if idx.step is not None else 1
+    if step != 1:
+        lane = f"cutlass.Int32({step}) * {lane}"
+    if start != 0:
+        start_expr = state.device_function.literal_expr(start)
+        lane = f"({start_expr} + {lane})"
+    return lane
+
+
 def _cute_resolve_subscript(
     state: CodegenState,
     subscript: list[object] | tuple[object, ...],
@@ -977,7 +1013,11 @@ def _cute_resolve_subscript(
                 raise exc.BackendUnsupported("cute", "slice indexing without tensor")
             dim_size = tensor.shape[tensor_dim]
             block_id = _cute_resolve_active_slice_block_id(
-                state, dim_size, used_block_ids, tile_block_ids=tile_block_ids
+                state,
+                dim_size,
+                used_block_ids,
+                tile_block_ids=tile_block_ids,
+                for_store=for_store,
             )
             if block_id is not None:
                 idx_var = active_index_var(block_id)
@@ -1023,27 +1063,30 @@ def _cute_resolve_subscript(
                 )
             dim_size = tensor.shape[tensor_dim]
             slice_size = compute_slice_size(idx, dim_size)
-            start = idx.start if idx.start is not None else 0
-            step = idx.step if idx.step is not None else 1
             block_id = _cute_resolve_active_slice_block_id(
-                state, slice_size, used_block_ids, tile_block_ids=tile_block_ids
+                state,
+                slice_size,
+                used_block_ids,
+                tile_block_ids=tile_block_ids,
+                for_store=for_store,
             )
             if block_id is not None:
                 idx_var = active_index_var(block_id)
                 assert idx_var is not None
                 used_block_ids.add(block_id)
-                if step != 1:
-                    idx_var = f"cutlass.Int32({step}) * {idx_var}"
-                if start != 0:
-                    start_expr = state.device_function.literal_expr(start)
-                    idx_var = f"({start_expr} + {idx_var})"
-                resolved("partial_slice", block_id, idx_var)
+                resolved(
+                    "partial_slice",
+                    block_id,
+                    _cute_slice_index_expr(state, idx, idx_var),
+                )
                 tensor_dim += 1
                 continue
             if inactive_singleton_slice_expr is not None and env.known_equal(
                 slice_size, 1
             ):
-                start_expr = state.device_function.literal_expr(start)
+                start_expr = state.device_function.literal_expr(
+                    idx.start if idx.start is not None else 0
+                )
                 resolved(
                     "partial_singleton",
                     None,
@@ -1486,6 +1529,9 @@ def _cute_combined_mask(
     def active_local_coord(block_id: int) -> str | None:
         return _cute_active_local_coord(state, block_id, honor_override=True)
 
+    def lane_owner(block_id: int) -> int:
+        return env.canonical_block_id(_cute_remap_block_id(state, block_id))
+
     def tile_begin_expr(block_id: int) -> str:
         return _cute_tile_begin_var_or_lifted(
             state, block_id, fallback="0", honor_override=True
@@ -1701,7 +1747,11 @@ def _cute_combined_mask(
             # same extent, and its mask lets the lanes past the slice through.
             slice_size = compute_slice_size(idx, tensor.shape[tensor_dim])
             block_id = _cute_resolve_active_slice_block_id(
-                state, slice_size, used_block_ids, tile_block_ids=tile_block_ids
+                state,
+                slice_size,
+                used_block_ids,
+                tile_block_ids=tile_block_ids,
+                for_store=for_store,
             )
             of_slice_extent.update(_matching_block_ids(env, slice_size))
             if block_id is not None:
@@ -1781,7 +1831,21 @@ def _cute_combined_mask(
                     env.known_equal(dim, extent) for dim in idx.shape
                 ):
                     candidates = [bid for bid in candidates if bid in own_blocks]
+                # For x[m, k] @ w[ids[k], n], the table height can equal
+                # M. Testing M's local coordinate then reads indices_m
+                # before the collective enters its M loop. Only a lane
+                # of the index tile itself can run past its domain.
+                index_block = (
+                    env.get_block_id(idx.shape[0])
+                    if not for_store
+                    and not include_tensor_index_masks
+                    and idx.ndim == 1
+                    else None
+                )
+                owner = None if index_block is None else lane_owner(index_block)
                 for bid in candidates:
+                    if owner is not None and lane_owner(bid) != owner:
+                        continue
                     local_coord = active_local_coord(bid)
                     if local_coord is not None:
                         lane_bound = (

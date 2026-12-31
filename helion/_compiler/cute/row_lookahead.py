@@ -183,7 +183,7 @@ _HINTED_POLICIES = {
     if helper.packet_bytes == SLOT_BYTES and helper.family in STAGED_LOAD_L2_HINTS
 }
 # Calls that write no memory besides those ``call_write_roots`` clears: the
-# packed fp32 arithmetic and every load helper generated code binds (the
+# packed calls of paired lanes and every load helper generated code binds (the
 # element-load hints and predicated loads read memory only).
 _NO_WRITE_CALLS = _REGISTER_CALLS | frozenset(
     helper.name for helper in PACKET_LOAD_HELPERS

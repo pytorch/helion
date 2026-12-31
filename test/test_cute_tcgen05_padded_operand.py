@@ -11,6 +11,7 @@ from helion._compiler.cute.cute_mma import analyze_cute_mma_node
 from helion._testing import TestCase
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import gb300_target
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -409,3 +410,20 @@ class TestCuteTcgen05PaddedOperand(TestCase):
                 self.assertNotIn("cute.nvgpu.tcgen05", code_2x2)
                 self.assertRegex(code_2x2, r"operator\.lt\(indices_\d+,")
                 self.assertRegex(code_2x2, r"for lane_\d+ in range\(")
+
+
+@pytest.mark.parametrize("bn", [8, 64])
+def test_the_index_of_a_mask_adds_no_warps(bn: int) -> None:
+    # The launch took 8 warps from the index of 8 columns. Six have a role, and the
+    # kernel hung at the barrier where the threads of these six meet.
+    args = (
+        torch.empty(309, 480, dtype=torch.bfloat16),
+        torch.empty(1001, 480, dtype=torch.bfloat16),
+    )
+    config = helion.Config(
+        block_sizes=[128, bn, 64], loop_orders=[[0, 1]], pid_type="flat"
+    )
+    with gb300_target():
+        code = cpu_bind(_pad_n_mm, args).to_code(config)
+    assert "cute.nvgpu.tcgen05" in code
+    assert "block=(32, 6, 1)" in code

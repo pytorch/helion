@@ -547,11 +547,12 @@ def test_dead_reduction_packet_lanes_render_without_select() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def atomic_in_a_later_sweep(x: torch.Tensor, acc: torch.Tensor) -> torch.Tensor:
+def atomic_in_a_later_sweep(
+    x: torch.Tensor, acc: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
     # The first sweep reads the row only through the max's ``_mask_to``; the
     # second adds every lane of it into ``acc``, a consumer the proof does
     # not model.
-    out = torch.empty_like(x)
     for tile_m in hl.tile(x.size(0)):
         row = x[tile_m, :].float()
         d = row - torch.amax(row, -1)[:, None]
@@ -606,7 +607,8 @@ def _lanes_of(code: str) -> list[str]:
 
 def test_a_later_sweep_that_reads_the_lanes_keeps_their_select() -> None:
     with cpu_target():
-        args = (torch.empty(8, _WIDTH, dtype=_BF16), torch.empty(8, _WIDTH))
+        x = torch.empty(8, _WIDTH, dtype=_BF16)
+        args = (x, torch.empty(8, _WIDTH), torch.empty_like(x))
         bound = cpu_bind(atomic_in_a_later_sweep, args)  # pyrefly: ignore
         with bound.env, bound.host_function:
             graphs = bound.host_function.device_ir.graphs
@@ -622,7 +624,8 @@ def test_a_later_sweep_that_reads_the_lanes_keeps_their_select() -> None:
         lanes = _lanes_of(
             _render(atomic_in_a_later_sweep, args, _rows_config(_BF16, 64))
         )
-        assert len(lanes) == 2, lanes
+        # One lane of the first sweep and a pair of the second, whose adds are a packet.
+        assert len(lanes) == 3, lanes
         assert all(
             lane.endswith("if mask_1 else cutlass.BFloat16(0)") for lane in lanes
         )
@@ -682,6 +685,27 @@ def test_unselected_packets_keep_the_plain_exact_division() -> None:
         assert exact.replace(_EXACT_DIVISION_OPTION, "") == _render(
             scaled_row_sums, (x,), config
         )
+
+
+@helion.kernel(backend="cute", static_shapes=True, cute_exact_division=True)
+def _scaled_sums_of_picked_rows(x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([ids.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(ids.size(0)):
+        row = x[ids[tile_m], :].float()
+        out[tile_m] = torch.sum(row / torch.amax(row, -1)[:, None], -1)
+    return out
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_the_zeros_of_a_predicated_packet_are_a_select(guarded: bool) -> None:
+    # They would send the last threads of every row through the loop twice.
+    config = _rows_config(torch.float32, 64)
+    config.config["cute_guarded_lanes"] = guarded
+    with cpu_target():
+        args = torch.empty(8, _WIDTH), torch.empty(8, dtype=torch.int32)
+        code = _render(_scaled_sums_of_picked_rows, args, config)
+    assert ("_cute_load_v16b_if(x.iterator" in code) is guarded
+    assert "_cute_exact_div_" not in code
 
 
 def test_rolled_reduction_copies_hold_the_load_and_its_sweeps() -> None:

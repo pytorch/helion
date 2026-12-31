@@ -13,7 +13,9 @@ registers (``pure_lane_packets.is_pure_inline_asm_call``) is one more pure
 call, and the loop takes its packets; the call itself stays as written, once
 per lane.  The knob is off by default, so a saved config renders the code it
 was tuned with; the search sets it on the configs it decodes
-(``open_asm_packets``).  The GPU numerics are at the end of the module.
+(``open_asm_packets``).  The compiler's own rounded products (``mul.rn``,
+``scalar_recipe.is_rounded_multiply``) need no knob.  The GPU numerics are at the
+end of the module.
 """
 
 from __future__ import annotations
@@ -54,6 +56,7 @@ _KNOB = "cute_asm_packets"
 # -- the vectorizer, on a pointer model ------------------------------------
 
 _ROUNDED_SUM = "add.rn.f32 $0, $1, $2;"
+_ROUNDED_PRODUCT = "mul.rn.f32 $0, $1, $2;"
 
 
 def _call(
@@ -105,6 +108,24 @@ def test_the_knob_decides_whether_a_loop_with_assembly_takes_packets() -> None:
     assert "cute.arch.load(" in text and "_cute_store_u32_vec(" in text
     # The call is as written, once in the packet arm and once in the scalar one.
     assert text.count(_call()) == 2
+
+
+def test_a_rounded_product_takes_packets_without_the_knob() -> None:
+    # The arm of complete fragments has a copy of the call and one of the loaded value's
+    # select: a folded mask would hand the assembly a Python constant.
+    call = _call(_ROUNDED_PRODUCT)
+    kernel = _kernel(call)
+    assert rewrite(kernel)[1] == 0
+    tree, changed = rewrite(kernel, rounded_products=True)
+    assert changed == 1
+    text = ast.unparse(tree)
+    assert "cute.arch.load(" in text and "_cute_store_u32_vec(" in text
+    assert text.count(call) == text.count(_SELECT) == 2
+    for length in (0, 3, 16, 37):
+        expected, _ = execute(ast.parse(kernel), 0, length, extra_globals=_GLOBALS)
+        actual, stats = execute(tree, 0, length, extra_globals=_GLOBALS)
+        assert actual == expected
+        assert stats["vector_stores"] == length // 4
 
 
 # No fragment, a tail alone, whole tiles, and fragments with a tail.
@@ -407,6 +428,69 @@ def test_an_unversioned_aot_bundle_keeps_the_element_stores() -> None:
     )
 
 
+def _rounded_lists(
+    a: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    squares: torch.Tensor,
+    products: torch.Tensor,
+) -> None:
+    # Two loops over one block, as helion.inductor writes a list of updates.
+    block = hl.register_block_size(a.size(0))
+    for i in hl.tile(a.size(0), block_size=block):
+        # The cast rounds each product ahead of the add.
+        squares[i] = (a[i].float() * a[i].float()).to(a.dtype) + a[i]
+    for i in hl.tile(x.size(0), block_size=block):
+        products[i] = (x[i].float() * y[i].float()).to(x.dtype) + x[i]
+
+
+_LISTS = {"block_sizes": [64], "num_threads": [8], "cute_vector_widths": [8]}
+
+
+def test_each_loop_of_a_list_stores_its_rounded_products_in_packets() -> None:
+    a, x, y = (torch.empty(n, dtype=torch.bfloat16) for n in (4096, 1000, 1000))
+    kernel = helion.kernel(_rounded_lists, backend="cute", static_shapes=True)
+    bound = cpu_bind(kernel, (a, x, y, torch.empty_like(a), torch.empty_like(x)))
+    code = bound.to_code(helion.Config.from_dict(_LISTS))
+    assert "asm='mul.rn." in code, code
+    for tensor in ("squares", "products"):
+        assert f"_cute_store_u16_vec({tensor}.iterator" in code, code
+    # An AOT bundle without versions runs the code for inputs at any address.
+    bound.config_spec.unversioned_aot_owner = True
+    code = bound.to_code(helion.Config.from_dict(_LISTS))
+    assert "asm='mul.rn." in code, code
+    assert "cute.arch.load(" not in code and "_vec(" not in code, code
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _placed_products(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    a = x.clone().as_strided((1000,), (1,), x.storage_offset())
+    b = y.clone().as_strided((200,), (1,), y.storage_offset())
+    squares, products = torch.empty_like(a), torch.empty_like(b)
+    block = hl.register_block_size(1000)
+    for i in hl.tile(1000, block_size=block):
+        squares[i] = (a[i].float() * a[i].float()).to(a.dtype) + a[i]
+    for i in hl.tile(200, block_size=block):
+        products[i] = (b[i].float() * b[i].float()).to(b.dtype) + b[i]
+    return squares, products
+
+
+def test_products_of_a_tensor_that_the_wrapper_places_keep_single_elements() -> None:
+    # The trace has a and b at the storage offset 0, and a call can have another one.
+    args = (torch.empty(n, dtype=torch.bfloat16) for n in (1100, 300))
+    code = cpu_bind(_placed_products, tuple(args)).to_code(
+        helion.Config.from_dict(_LISTS)
+    )
+    assert "asm='mul.rn." in code, code
+    assert "cute.arch.load(" not in code and "_vec(" not in code, code
+
+
 @helion.kernel(
     backend="cute",
     static_shapes=False,
@@ -644,6 +728,21 @@ def test_a_kernel_without_arithmetic_assembly_has_no_sites(kernel: str) -> None:
 
 
 # -- GPU numerics --------------------------------------------------------------
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_list_of_rounded_products_matches_eager() -> None:
+    # 1,003: the last packet is a partial one, and single elements stand in for it.
+    a, x, y = (
+        torch.randn(n, device=DEVICE).to(torch.bfloat16) for n in (4096, 1003, 1003)
+    )
+    args = (a, x, y, torch.empty_like(a), torch.empty_like(x))
+    bound = helion.kernel(_rounded_lists, backend="cute", static_shapes=True).bind(args)
+    bound.compile_config(helion.Config.from_dict(_LISTS))(*args)
+    for out, factors in zip(args[3:], ((a, a), (x, y)), strict=True):
+        product = (factors[0].float() * factors[1].float()).to(torch.bfloat16)
+        assert torch.equal(out, product + factors[0])
 
 
 @pytest.mark.cuda

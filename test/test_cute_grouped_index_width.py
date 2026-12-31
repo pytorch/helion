@@ -2722,16 +2722,12 @@ def test_a_tensor_is_held_as_the_stored_key_has_it(
     """The key of a call is taken before its bind is made, and taking it
     runs code that a caller can supply: it iterates the
     ``_dynamo_static_indices`` of every tensor argument. Here that code
-    restrides an argument that the key has read already (two elements
+    restrides an earlier argument (two elements
     ``2**31`` apart, which is out of the reach of 32-bit row indices) to a
-    compact one and takes its own mark off. The bind then traces a compact
-    tensor with no attribute of its own, and is stored under the key of the
-    far one, which is what a later call is matched against. The bind
-    compares what the trace has of a tensor with what its stored key holds
-    (``host_values._keyed_as_traced``), so it is not held and names the
-    argument. Without the mark the compact call is held and proven, and the
-    far call, whose bind traces what its key holds, is held and out of
-    reach."""
+    compact one and takes its own mark off. The key reads the strides
+    after the marker runs, so it agrees with the compact trace. The
+    compact call is held and proven, and a later far call still gets a
+    binding that is held and out of reach."""
     require_cute_codegen()
     far = 2**31
 
@@ -2761,20 +2757,16 @@ def test_a_tensor_is_held_as_the_stored_key_has_it(
         assert _unheld(compact) is None
         assert _reach_is_proven(compact)
         restrided = bind("_hosted_beside_a_restrided_probe", far, True)
-        assert restrided._keyed_argument(3)[2] == (far,)
-        assert _unheld(restrided) == f"{host_values.ARGUMENT_NOT_AS_CALLED}: probe"
-        assert not _reach_is_proven(restrided)
+        assert restrided._keyed_argument(3)[2] == (1,)
+        assert _unheld(restrided) is None
+        assert _reach_is_proven(restrided)
         honest = bind("_hosted_beside_a_far_probe", far, False)
         assert honest._keyed_argument(3)[2] == (far,)
         assert _unheld(honest) is None
         assert not _reach_is_proven(honest)
         # A call that leaves a default out is keyed twice, before the
-        # default is applied and after: the first reading takes the far
-        # probe and restrides it, the second takes the compact one. The
-        # bind's own key holds what the trace has, so the bind is held;
-        # the kernel keeps an alias for the shorter key of the far probe
-        # as well. A later far call without the mark does not get that
-        # bind all the same: it gets one of its own, out of reach.
+        # default is applied and after. Both readings now see the compact
+        # strides, so the shorter call can safely alias this binding.
         defaulted = helion.kernel(
             _hosted(
                 "_hosted_beside_a_restrided_probe_and_a_default",
@@ -2791,7 +2783,9 @@ def test_a_tensor_is_held_as_the_stored_key_has_it(
         assert probe.stride() == (1,)
         assert vars(trigger) == {}
         assert restrided._keyed_argument(3)[2] == (1,)
-        assert defaulted._specialization_aliases
+        (alias,) = defaulted._specialization_aliases.values()
+        assert alias.canonical_signature == restrided._base_spec_key
+        assert defaulted.bind((*_tensors(), probe, trigger)) is restrided
         assert _unheld(restrided) is None
         assert _reach_is_proven(restrided)
 
@@ -2861,8 +2855,8 @@ def test_a_far_call_is_never_served_by_a_bind_of_a_compact_trace(
 ) -> None:
     """A call of a kernel that leaves a default out reads its key several
     times before its bind is made and once it is (the dispatch's, the
-    shorter key's, the bind's own), and the kernel keeps the bind under the
-    shorter key as well as under its own. Here the caller's code restrides
+    shorter key's, the bind's own). The kernel can keep the bind under
+    both keys when they agree. Here the caller's code restrides
     a far argument to a compact one at one of those readings, the ``at``-th
     (six is more than a call makes). Whichever it is, a later call with the
     far argument, by the kernel's call path up to the launch, is served by
@@ -3312,16 +3306,10 @@ _DEFAULT_OUTPUT = _meta((_ROWS, _N), torch.bfloat16)
 
 
 def test_a_default_of_the_kernel_is_held_where_it_is_a_constant() -> None:
-    """A call that leaves out a default that keys the same in every call is
-    keyed by the arguments that it passes, so the shorter key holds nothing
-    of such a default, and every such call gets the bind of the first (with
-    a function for a default, while the function keeps its code). A
-    default is held where it can become nothing else: a constant
-    (``host_values._constant``), with which a bind is held whether the
-    call passes the argument or leaves it out, and a later call that
-    leaves it out gets the bind of the first. A tensor for a default is
-    not, whichever the call does: no call of such a kernel is held,
-    whatever the call brings."""
+    """The shorter key of a call that omits a fixed default holds nothing
+    of the default itself. The proof holds a constant default
+    (``host_values._constant``) whether the call passes it or leaves it
+    out. A tensor default prevents the proof in both cases."""
     require_cute_codegen()
     constant = helion.kernel(
         _hosted("_constant_default", parameters=", flag: hl.constexpr = False"),

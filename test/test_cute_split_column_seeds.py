@@ -5,12 +5,15 @@ that run together are then every column tile of some splits instead of the
 same column windows of every split.  Where the row loop also loads an fp64
 tensor, which no packet load takes, and a seed's grid leaves SMs idle, the
 seed gives each column thread one column; it keeps the sink knob, so the
-search space is the same whichever seeds do."""
+search space is the same whichever seeds do.  Where the loop also reads or
+writes a tensor along another axis of the grid, one more seed has threads on
+that axis, on the columns and on the rows."""
 
 from __future__ import annotations
 
 import dataclasses
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -34,7 +37,7 @@ if TYPE_CHECKING:
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
 
-pytestmark = pytest.mark.cpu_only
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("seeds_by_structure")]
 
 _KNOB = "cute_defer_tile_reduce"
 _COLUMN_FIRST = [[1, 0]]
@@ -274,6 +277,796 @@ def test_a_grid_of_three_axes_keeps_the_other_axes_in_memory_order() -> None:
     assert "tile_offset_2 = pid_0 * _BLOCK_SIZE_2" in code
     assert "tile_offset_1 = pid_1" in code
     assert "tile_offset_0 = pid_2" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _paired_plane_sums(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """The rows ``a + b`` of each ``[rows, C]`` plane, and their column sums."""
+    z, y, rows, n = a.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=a.device)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            out[tile_z, tile_y, tile_r, tile_c] = row.to(out.dtype)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+    return total
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_plane_sums(
+    a: torch.Tensor, scale: torch.Tensor, form: hl.constexpr, most: hl.constexpr
+) -> torch.Tensor:
+    """The column sums of each plane times ``scale``, which has the dims that ``form``
+    names, over tiles of at most ``most`` rows.  They are added up in its dtype.  (The
+    rows come first in a config: their size is registered ahead of the grid.)"""
+    z, y, rows, n = a.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=a.device)
+    size = hl.register_block_size(1, most)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=scale.dtype)
+        for tile_r in hl.tile(rows, block_size=size):
+            if form == "y":
+                factor = scale[tile_y][None, :, None, None]
+            elif form == "z y rows":
+                factor = scale[tile_z, tile_y, tile_r][:, :, :, None]
+            elif form == "z y columns":
+                factor = scale[tile_z, tile_y, tile_c][:, :, None, :]
+            elif form == "z rows columns":
+                factor = scale[tile_z, None, tile_r, tile_c]
+            else:
+                factor = scale[tile_z, tile_y, tile_r, tile_c]
+            row = a[tile_z, tile_y, tile_r, tile_c].to(scale.dtype)
+            acc = acc + torch.sum(row * factor, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc.to(torch.float32)
+    return total
+
+
+def _planes(size: tuple[int, int, int, int], dtype: torch.dtype) -> torch.Tensor:
+    """``[z, y, rows, C]`` with the columns last in memory."""
+    z, y, rows, n = size
+    return torch.empty(z, rows, y, n, dtype=dtype).permute(0, 2, 1, 3)
+
+
+def _planes_along_y(
+    size: tuple[int, int, int, int], dtype: torch.dtype
+) -> torch.Tensor:
+    """``[z, y, rows, C]`` with y last in memory."""
+    z, y, rows, n = size
+    return torch.empty(z, rows, n, y, dtype=dtype).permute(0, 3, 1, 2)
+
+
+def _three_axes(
+    bound: BoundKernel[Any], axes: tuple[int, int] = (1, 2)
+) -> list[dict[str, object]]:
+    """The seeds with threads on y and on the columns, which are ``axes`` of a config."""
+    y, columns = axes
+    return [
+        seed.config
+        for seed in bound.config_spec.compiler_seed_configs
+        if (threads := seed.config.get("num_threads"))
+        and min(threads[y], threads[columns]) > 1
+    ]
+
+
+@pytest.mark.parametrize(
+    ("size", "dtype", "num_sm", "blocks", "threads", "width"),
+    [
+        # 8 values of y, 4 packets of the columns, and the rows what is left of 256.
+        ((11, 88, 90, 104), torch.bfloat16, 1, [1, 8, 32, 32], [1, 8, 4, 8], 8),
+        ((11, 88, 90, 104), torch.float32, 1, [1, 8, 16, 32], [1, 8, 4, 8], 4),
+        # Few rows: a thread for each four.
+        ((11, 88, 12, 104), torch.bfloat16, 1, [1, 8, 32, 16], [1, 8, 4, 4], 8),
+        ((44, 240, 4, 208), torch.bfloat16, 1, [1, 8, 32, 4], [1, 8, 4, 1], 8),
+        ((44, 240, 1, 208), torch.bfloat16, 1, [1, 8, 32, 1], [1, 8, 4, 1], 8),
+        # The least y that gets a seed, and few columns.
+        ((11, 4, 90, 16), torch.bfloat16, 1, [1, 4, 16, 128], [1, 4, 2, 32], 8),
+        # The least tile of a grid of many tiles is 16 values of y, or 8 packets here.
+        ((22, 400, 32, 104), torch.bfloat16, 1, [1, 16, 32, 16], [1, 16, 4, 4], 8),
+        ((5, 40, 90, 770), torch.bfloat16, 1, [1, 8, 16, 16], [1, 8, 8, 4], 2),
+        # 100 columns are whole packets of 8 bytes, not of 16.
+        ((11, 88, 90, 100), torch.bfloat16, 1, [1, 8, 16, 32], [1, 8, 4, 8], 4),
+        # 160 CTAs for 152 SMs.
+        ((10, 32, 90, 104), torch.bfloat16, 152, [1, 8, 32, 32], [1, 8, 4, 8], 8),
+    ],
+)
+def test_a_tensor_along_another_axis_gets_threads_on_three_axes(
+    size: tuple[int, int, int, int],
+    dtype: torch.dtype,
+    num_sm: int,
+    blocks: list[int],
+    threads: list[int],
+    width: int,
+) -> None:
+    rows = _planes(size, dtype)
+    bound = _bind(
+        _paired_plane_sums,
+        (rows, _planes_along_y(size, dtype), _planes(size, dtype)),
+        num_sm,
+    )
+    (seed,) = _three_axes(bound, (1, 1))
+    # Behind the others, whose places in a search stay the same.
+    assert seed == bound.config_spec.compiler_seed_configs[-1].config
+    assert seed["block_sizes"] == blocks
+    assert seed["num_threads"] == threads
+    assert seed["cute_vector_widths"] == [1, 1, width, 1]
+    assert seed["loop_orders"] == [[2, 1, 0]]
+    assert seed["cute_min_blocks_per_mp"] == 1
+    # All rows of a thread in one pass, up to four.
+    assert seed["cute_lane_unroll"] == min(4, blocks[3] // threads[3])
+    # One pass over the rows, and one sum over their threads behind the loop.
+    assert seed["cute_accumulate_stores"] is True
+    assert seed["cute_defer_tile_reduce"] is True
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pair_sums_of_two_planes(
+    a: torch.Tensor, b: torch.Tensor, total: torch.Tensor
+) -> None:
+    """The column sums of ``a + b``, two planes or more a CTA."""
+    z, y, rows, n = a.size()
+    size = [hl.register_block_size(2, 64), None, None]
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n], block_size=size):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+
+
+@pytest.mark.parametrize(
+    ("a_order", "b_order", "b_dtype", "grid_order"),
+    [
+        # z lies outside of y and the columns in both.
+        ("zryc", "zrcy", torch.bfloat16, [2, 1, 0]),
+        # c, z, y from the inside in two tensors, y, z, c in the third: the bytes decide.
+        ("yrzc", "crzy", torch.bfloat16, [2, 0, 1]),
+        ("yrzc", "crzy", torch.float64, [1, 0, 2]),
+        # c, z, y in two and y, c, z in the third: z and y are equal, and y comes first.
+        ("yrzc", "rzcy", torch.bfloat16, [2, 1, 0]),
+    ],
+)
+def test_the_ctas_run_in_the_memory_order_of_the_tensors(
+    a_order: str, b_order: str, b_dtype: torch.dtype, grid_order: list[int]
+) -> None:
+    size = {"z": 22, "y": 88, "r": 64, "c": 104}
+
+    def plane(order: str, dtype: torch.dtype) -> torch.Tensor:
+        tensor = torch.empty([size[axis] for axis in order], dtype=dtype)
+        return tensor.permute([order.index(axis) for axis in "zyrc"])
+
+    bound = _bind(
+        _paired_plane_sums,
+        (
+            plane(a_order, torch.bfloat16),
+            plane(b_order, b_dtype),
+            plane(a_order, torch.bfloat16),
+        ),
+        152,
+    )
+    (seed,) = _three_axes(bound, (1, 1))
+    assert seed["loop_orders"] == [grid_order]
+
+
+def test_a_tensor_that_lacks_an_axis_does_not_order_the_ctas() -> None:
+    # Its stride of 0 along z would put z innermost.
+    size = (22, 88, 90, 104)
+    b = _planes_along_y((1, 88, 90, 104), torch.float64).expand(size)
+    planes = [_planes(size, torch.bfloat16) for _ in range(2)]
+    bound = _bind(_paired_plane_sums, (planes[0], b, planes[1]), 152)
+    (seed,) = _three_axes(bound, (1, 1))
+    assert seed["loop_orders"] == [[2, 1, 0]]
+
+
+@pytest.mark.parametrize(
+    ("a_order", "b_order", "splits", "rows", "seeds"),
+    [
+        # z lies outside of the rows, y and the columns.
+        ("zryc", "zrcy", 11, 4, 1),
+        ("zryc", "zrcy", 11, 90, 1),
+        # The CTAs of a search want several values of z too, or have none of y.
+        ("rzyc", "zrcy", 11, 4, 0),
+        ("rzyc", "zrcy", 11, 5, 1),
+        ("rzyc", "zrcy", 11, 64, 1),
+        ("rzyc", "zrcy", 11, 65, 0),
+        # It lies inside of y alone, or of the columns alone.
+        ("yzrc", "zrcy", 11, 90, 0),
+        ("zryc", "czry", 11, 90, 0),
+        # A z of 1 lies nowhere.
+        ("ryzc", "zrcy", 1, 90, 1),
+    ],
+)
+def test_few_and_many_rows_get_a_seed_where_the_other_axes_lie_outside(
+    a_order: str, b_order: str, splits: int, rows: int, seeds: int
+) -> None:
+    size = {"z": splits, "y": 320, "r": rows, "c": 104}
+
+    def plane(order: str) -> torch.Tensor:
+        tensor = torch.empty([size[axis] for axis in order], dtype=torch.bfloat16)
+        return tensor.permute([order.index(axis) for axis in "zyrc"])
+
+    planes = (plane(a_order), plane(b_order), plane(a_order))
+    bound = _bind(_paired_plane_sums, planes, 76)
+    assert len(_three_axes(bound, (1, 1))) == seeds
+
+
+def test_each_transposed_axis_gets_a_seed() -> None:
+    size = (22, 88, 64, 104)
+    z, y, rows, n = size
+    along_z = torch.empty(y, rows, n, z, dtype=torch.bfloat16).permute(3, 0, 1, 2)
+    bound = _bind(
+        _paired_plane_sums,
+        (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16), along_z),
+        152,
+    )
+    seeds = bound.config_spec.compiler_seed_configs[-2:]
+    assert [seed.config["num_threads"] for seed in seeds] == [
+        [8, 1, 4, 8],
+        [1, 8, 4, 8],
+    ]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _ordered_plane_sums(
+    a: torch.Tensor, b: torch.Tensor, order: torch.Tensor, total: torch.Tensor
+) -> None:
+    """The column sums of ``a`` plus the rows ``order`` of ``b``."""
+    z, y, rows, n = a.size()
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, order[tile_r], tile_c].to(torch.float32)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _biased_plane_sums(
+    a: torch.Tensor, bias: torch.Tensor, order: torch.Tensor, total: torch.Tensor
+) -> None:
+    """The column sums of ``a`` plus one value a column from the plane ``order`` of
+    ``bias``."""
+    z, y, rows, n = a.size()
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + bias[order[tile_z], tile_y, tile_c][:, :, None, :]
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+
+
+def test_a_loaded_index_is_one_of_the_rows_only_with_their_tile() -> None:
+    size = (11, 88, 90, 104)
+    bias = torch.empty(11, 104, 88).transpose(1, 2)
+    order = torch.empty(11, dtype=torch.int32)
+    args = (_planes(size, torch.bfloat16), bias, order, torch.empty(11, 88, 104))
+    bound = _bind(_biased_plane_sums, args, 152)
+    assert bound.config_spec.compiler_seed_configs
+    assert _three_axes(bound, (1, 1)) == []
+
+
+def test_rows_at_a_loaded_index_get_threads_on_three_axes() -> None:
+    size = (11, 88, 90, 104)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    order = torch.empty(90, dtype=torch.int32)
+    bound = _bind(_ordered_plane_sums, (*planes, order, torch.empty(11, 88, 104)), 152)
+    (seed,) = _three_axes(bound, (1, 1))
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+
+
+def test_a_grid_that_leaves_sms_idle_gets_no_threads_on_three_axes() -> None:
+    # 9 x 4 x 4 = 144 CTAs for 152 SMs.
+    size = (9, 32, 90, 104)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    bound = _bind(_paired_plane_sums, (*planes, _planes(size, torch.bfloat16)), 152)
+    assert bound.config_spec.compiler_seed_configs
+    assert _three_axes(bound, (1, 1)) == []
+    # 200 CTAs, though the search's own tiles of this grid have four planes or more.
+    size = (200, 8, 90, 32)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    bound = _bind(_paired_plane_sums, (*planes, _planes(size, torch.bfloat16)), 152)
+    (seed,) = _three_axes(bound, (1, 1))
+    assert seed["block_sizes"] == [1, 8, 32, 32]
+    # 10 x 4 x 4 = 160 with one plane a CTA, 80 with a registered least tile of two.
+    size = (10, 32, 90, 104)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    bound = _bind(_pair_sums_of_two_planes, (*planes, torch.empty(10, 32, 104)), 152)
+    assert bound.config_spec.compiler_seed_configs
+    assert _three_axes(bound, (1, 1)) == []
+
+
+def test_tensors_along_the_columns_get_no_threads_on_three_axes() -> None:
+    size = (11, 88, 90, 104)
+    planes = [_planes(size, torch.bfloat16) for _ in range(3)]
+    assert not _three_axes(_bind(_paired_plane_sums, tuple(planes), 1))
+    # Nor does one along the rows, which a thread reads in packets of its own.
+    z, y, rows, n = size
+    along_rows = torch.empty(z, y, n, rows, dtype=torch.bfloat16).permute(0, 1, 3, 2)
+    planes[1] = along_rows
+    assert not _three_axes(_bind(_paired_plane_sums, tuple(planes), 1))
+
+
+@pytest.mark.parametrize(
+    ("form", "in_memory"),
+    [
+        ("y", "y"),
+        ("z y rows", "zry"),
+        ("z y columns", "zcy"),
+        # The subscript of this one has a None more than the tensor has dims.
+        ("z rows columns", "zrc"),
+    ],
+)
+def test_a_smaller_tensor_gets_no_threads_on_three_axes(
+    form: str, in_memory: str
+) -> None:
+    """One without the rows or the columns is little to read next to a whole one."""
+    size = dict(zip("zyrc", (11, 88, 90, 104), strict=True))
+    scale = torch.empty([size[dim] for dim in in_memory])
+    scale = scale.permute([in_memory.index(d) for d in "zyrc" if d in in_memory])
+    planes = _planes(tuple(size.values()), torch.bfloat16)
+    bound = _bind(_scaled_plane_sums, (planes, scale, form, 1024), 1)
+    assert "cute_split_column_reduction" in bound.config_spec.autotuner_heuristics
+    assert not _three_axes(bound, (2, 3))
+    # Nor does it where it is expanded to a whole one.
+    whole = scale[
+        tuple(slice(None) if dim in in_memory else None for dim in "zyrc")
+    ].expand(tuple(size.values()))
+    bound = _bind(_scaled_plane_sums, (planes, whole, "all", 1024), 1)
+    assert not _three_axes(bound, (2, 3))
+
+
+def test_threads_on_three_axes_need_an_axis_and_a_tile_that_the_loop_has() -> None:
+    bf16 = torch.bfloat16
+    for values in (1, 3):
+        size = (11, values, 90, 104)
+        args = (_planes(size, bf16), _planes_along_y(size, bf16), _planes(size, bf16))
+        bound = _bind(_paired_plane_sums, args, 1)
+        with patch.object(
+            CuteSplitColumnReductionHeuristic, "_transposed_seeds", return_value=[]
+        ):
+            without = _bind(_paired_plane_sums, args, 1)
+        assert (
+            bound.config_spec.compiler_seed_configs
+            == without.config_spec.compiler_seed_configs
+        )
+    # The least tiles of this grid take 64 threads on y and the columns.
+    size = (22, 400, 32, 104)
+    args = (_planes(size, bf16), _planes_along_y(size, bf16), _planes(size, bf16))
+    for most, seeds in ((64, 1), (32, 0)):
+        with patch.object(
+            CuteSplitColumnReductionHeuristic, "TRANSPOSED_THREADS", most
+        ):
+            assert len(_three_axes(_bind(_paired_plane_sums, args, 1))) == seeds
+    # Four rows for each of 8 threads are more than a tile of 16 rows.
+    size = (11, 88, 90, 104)
+    args = (_planes(size, bf16), _planes_along_y(size, torch.float32), "all")
+    assert _three_axes(_bind(_scaled_plane_sums, (*args, 64), 1), (2, 3))
+    assert not _three_axes(_bind(_scaled_plane_sums, (*args, 16), 1), (2, 3))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _update_planes(
+    a: torch.Tensor, b: torch.Tensor, total: torch.Tensor, form: hl.constexpr
+) -> None:
+    """``b`` is added to the rows of ``a``, and the column sums of the new rows to
+    ``total``.  ``form`` names another access of ``a``, or other rows of it."""
+    z, y, rows, n = b.size()
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = total[tile_z, tile_y, tile_c]
+        for tile_r in hl.tile(rows):
+            half = tile_r.index // 2
+            if form == "two into one":
+                row = hl.load(a, [tile_z, tile_y, half, tile_c]).to(torch.float32)
+            else:
+                row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            if form == "with the rows below":
+                below = [tile_z, tile_y, tile_r.index + rows, tile_c]
+                row = row + hl.load(a, below).to(torch.float32)
+            if form == "stored below first":
+                below = [tile_z, tile_y, tile_r.index + rows, tile_c]
+                hl.store(a, below, row.to(a.dtype))
+            if form == "two into one":
+                hl.store(a, [tile_z, tile_y, half, tile_c], row.to(a.dtype))
+            elif form == "atomic":
+                hl.atomic_add(a, [tile_z, tile_y, tile_r, tile_c], row.to(a.dtype))
+            else:
+                a[tile_z, tile_y, tile_r, tile_c] = row.to(a.dtype)
+            if form == "loaded again":
+                row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _placed_plane_sums(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    order: torch.Tensor,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """The column sums of ``a + b``, whose rows go into the ones of ``out`` that ``form``
+    names."""
+    z, y, rows, n = a.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=a.device)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            if form == "order, of updated rows":
+                a[tile_z, tile_y, tile_r, tile_c] = row.to(a.dtype)
+            at = tile_r.index
+            if form in ("order", "order, of updated rows", "order, twice"):
+                at = order[tile_r]
+            elif form == "half":
+                at = at // 2
+            elif form == "below":
+                at = at + 1
+            if form == "turned":
+                out[tile_z, tile_y, None, tile_c, tile_r] = row.mT[:, :, None]
+            elif form == "atomic":
+                hl.atomic_add(out, [tile_z, tile_y, order[tile_r], tile_c], row)
+            elif form == "half, of loaded planes":
+                plane, half = order[tile_z][:, None], (at // 2)[None, :]
+                out[plane, tile_y, half, tile_c] = row.transpose(1, 2).to(out.dtype)
+            else:
+                out[tile_z, tile_y, at, tile_c] = row.to(out.dtype)
+            if form == "order, twice":
+                out[tile_z, tile_y, order[tile_r], tile_c] = -row.to(out.dtype)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+    return total
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sums_stored_through_pointers(
+    a: torch.Tensor, b: torch.Tensor, like: torch.Tensor, ptrs: torch.Tensor
+) -> torch.Tensor:
+    """The column sums of ``a + b``, and the rows themselves in the tensors that ``ptrs``
+    points to."""
+    z, y, rows, n = b.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=b.device)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            stored = hl.stacktensor_like(like, ptrs[:])
+            stored[tile_z, tile_y, tile_r, tile_c] = row.to(like.dtype)[None]
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+    return total
+
+
+def test_rows_that_may_meet_get_no_threads_on_three_axes() -> None:
+    """The backend refuses a thread several rows there, where its passes over them would
+    bring a load ahead of a store, or two stores into one place.  It takes an update in
+    place, a store some rows away, and one at loaded rows, whose order the program leaves
+    open."""
+    size = (11, 88, 90, 104)
+    planes = _planes(size, torch.float32)
+    along_y = _planes_along_y(size, torch.float32)
+    updated = (_planes((11, 88, 180, 104), torch.float32), along_y)
+    total = torch.empty(11, 88, 104)
+    bound = _bind(_update_planes, (*updated, total, "each row"), 1)
+    (seed,) = _three_axes(bound)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+    placed = _planes((11, 88, 91, 104), torch.bfloat16)
+    order = torch.empty(90, dtype=torch.int32)
+    turned = torch.empty(11, 88, 104, 90)
+    for out, form in (
+        (placed, "each"),
+        (placed, "below"),
+        (placed, "order"),
+        (turned, "turned"),
+    ):
+        bound = _bind(_placed_plane_sums, (planes, along_y, out, order, form), 1)
+        (seed,) = _three_axes(bound)
+        with cpu_render_target(reduction_smem_budget_bytes=232448):
+            bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+    # All rows of this one are the same memory.
+    one_row = torch.empty(11, 88, 1, 104).expand(11, 88, 180, 104)
+    for bound in (
+        _bind(_update_planes, (one_row, along_y, total, "each row"), 1),
+        *(
+            _bind(_update_planes, (*updated, total, form), 1)
+            for form in (
+                "loaded again",
+                "with the rows below",
+                "stored below first",
+                "two into one",
+                "atomic",
+            )
+        ),
+        # Two rows may go to one place.
+        *(
+            _bind(_placed_plane_sums, (planes, along_y, placed, order, form), 1)
+            for form in (
+                "order, of updated rows",
+                "order, twice",
+                "half",
+                "half, of loaded planes",
+            )
+        ),
+        _bind(_placed_plane_sums, (planes, along_y, turned, order, "atomic"), 1),
+        # The output is one of the inputs, or shares memory with it.
+        _bind(_paired_plane_sums, (planes, along_y, planes), 1),
+        _bind(_paired_plane_sums, (planes, along_y, along_y[:]), 1),
+        # Nothing says what memory a pointer reaches.
+        _bind(
+            _sums_stored_through_pointers,
+            (planes, along_y, planes, torch.empty(2, dtype=torch.uint64)),
+            1,
+        ),
+    ):
+        assert "cute_split_column_reduction" in bound.config_spec.autotuner_heuristics
+        assert not _three_axes(bound)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _branched_plane_sums(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, few: int, form: hl.constexpr
+) -> torch.Tensor:
+    """The column sums of ``a + b``.  Where there are more than ``few`` rows, a branch adds
+    to them, or a branch in it stores them."""
+    z, y, rows, n = b.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=b.device)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            if form == "updated":
+                a[tile_z, tile_y, tile_r, tile_c] = row.to(a.dtype)
+            if rows > few:
+                if form != "stored":
+                    row = row + a[tile_z, tile_y, tile_r + 1, tile_c].to(torch.float32)
+                elif rows > few + 1:
+                    out[tile_z, tile_y, tile_r, tile_c] = row.to(out.dtype)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+    return total
+
+
+def test_a_branch_of_the_row_loop_is_part_of_it() -> None:
+    size = (11, 88, 90, 104)
+    along_y = _planes_along_y(size, torch.bfloat16)
+    more = _planes((11, 88, 91, 104), torch.bfloat16)
+    out = _planes(size, torch.bfloat16)
+
+    def three_axes(form: str) -> list[dict[str, object]]:
+        args = (more, along_y, out, 64, form)
+        bound = _bind(_branched_plane_sums, args, 152)
+        assert bound.config_spec.compiler_seed_configs
+        seeds = _three_axes(bound, (1, 1))
+        with cpu_render_target(reduction_smem_budget_bytes=232448):
+            for seed in seeds:
+                bound.to_code(
+                    bound.config_spec.normalized_config(helion.Config(**seed))
+                )
+        return seeds
+
+    assert len(three_axes("loaded")) == 1
+    # It loads what the loop has stored, or stores itself.
+    assert three_axes("updated") == []
+    assert three_axes("stored") == []
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _weighted_plane_sums(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    weights: torch.Tensor,
+    few: int,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """The column sums of ``a + b``, with a second reduction in the loop over the rows: of
+    the ``weights`` of each row, or of the rows themselves in a branch."""
+    z, y, rows, n = a.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=a.device)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            if form == "weights":
+                row = row * torch.sum(weights[tile_r, :], dim=-1)[None, None, :, None]
+            if form == "branch":
+                if rows > few:
+                    row = row - torch.amax(row, dim=-2, keepdim=True)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+    return total
+
+
+@pytest.mark.parametrize("form", ["weights", "branch"])
+def test_a_second_reduction_gets_no_threads_on_three_axes(form: str) -> None:
+    """One over another dim takes a thread for each of its values, here 16, which are too
+    many beside 256."""
+    size = (11, 88, 90, 104)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    bound = _bind(_weighted_plane_sums, (*planes, torch.empty(90, 16), 64, form), 152)
+    assert "cute_split_column_reduction" in bound.config_spec.autotuner_heuristics
+    assert _three_axes(bound) == []
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _residual_plane_sums(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    summed: torch.Tensor,
+    order: torch.Tensor,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """The rows of ``b`` less the column sums of ``a + b``, which go to the rows ``order``
+    of ``out``, and their column sums: two loops over one block of rows.  The first can
+    store its rows too."""
+    z, y, rows, n = a.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=a.device)
+    size = hl.register_block_size(1, 128)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows, block_size=size):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            if form == "both stored":
+                summed[tile_z, tile_y, order[tile_r], tile_c] = row.to(summed.dtype)
+            acc = acc + torch.sum(row, dim=-2)
+        rest = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows, block_size=size):
+            row = b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            if form == "updated":
+                b[tile_z, tile_y, tile_r, tile_c] = row.to(b.dtype) + 1
+            row = row - acc[:, :, None, :]
+            out[tile_z, tile_y, order[tile_r], tile_c] = row.to(out.dtype)
+            rest = rest + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = rest
+    return total
+
+
+@pytest.mark.parametrize(
+    ("form", "seeds"), [("stored", 1), ("both stored", 1), ("updated", 0)]
+)
+def test_two_loops_over_the_rows_keep_their_seeds(form: str, seeds: int) -> None:
+    size = (11, 88, 90, 104)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    outs = (_planes(size, torch.bfloat16), _planes(size, torch.bfloat16))
+    args = (*planes, *outs, torch.empty(90, dtype=torch.int32), form)
+    bound = _bind(_residual_plane_sums, args, 152)
+    with patch.object(
+        CuteSplitColumnReductionHeuristic, "_transposed_seeds", return_value=[]
+    ):
+        without = _bind(_residual_plane_sums, args, 152)
+    older = without.config_spec.compiler_seed_configs
+    assert "cute_split_column_reduction" in without.config_spec.autotuner_heuristics
+    assert bound.config_spec.compiler_seed_configs[: len(older)] == older
+    # (the rows are the first block of this kernel: their size is registered)
+    seeded = _three_axes(bound, (2, 3))
+    assert len(seeded) == seeds
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        for seed in seeded:
+            bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _update_flat_planes(a: torch.Tensor, b: torch.Tensor, total: torch.Tensor) -> None:
+    """``b`` is added to the planes that ``a``, ``[y, z * rows, C]``, has one behind the
+    other, and their column sums to ``total``."""
+    z, y, rows, n = b.size()
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = total[tile_z, tile_y, tile_c]
+        for tile_r in hl.tile(rows):
+            at = tile_z.index[:, None] * rows + tile_r.index[None, :]
+            row = a[tile_y, at, tile_c].to(torch.float32).transpose(0, 1)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            b[tile_z, tile_y, tile_r, tile_c] = row.to(b.dtype)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+
+
+def test_rows_at_a_flat_index_get_threads_on_three_axes() -> None:
+    """The index is computed from ``tile_z.index``, whose load reads no memory."""
+    size = (11, 88, 90, 104)
+    planes = torch.empty(11 * 90, 88, 104, dtype=torch.bfloat16).transpose(0, 1)
+    args = (planes, _planes_along_y(size, torch.bfloat16), torch.empty(11, 88, 104))
+    bound = _bind(_update_flat_planes, args, 1)
+    (seed,) = _three_axes(bound)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+
+
+def test_threads_on_three_axes_name_only_options_that_the_kernel_has() -> None:
+    size = (11, 88, 90, 104)
+    planes = _planes(size, torch.bfloat16)
+    for dtype, deferred in ((torch.float32, True), (torch.bfloat16, None)):
+        args = (planes, _planes_along_y(size, dtype), "all", 1024)
+        (seed,) = _three_axes(_bind(_scaled_plane_sums, args, 1), (2, 3))
+        # The loop stores no rows, and sums of bf16 meet in it.
+        assert "cute_accumulate_stores" not in seed
+        assert seed.get("cute_defer_tile_reduce") is deferred
+
+
+def test_threads_on_three_axes_add_no_guard_to_a_dynamic_kernel() -> None:
+    """A stride of a dynamic kernel is a symbol; comparing it would guard its value."""
+    kernel = helion.kernel(
+        _paired_plane_sums.fn,
+        backend="cute",
+        static_shapes=False,
+        autotune_effort="none",
+    )
+    size = (11, 88, 64, 104)
+    args = (
+        _planes(size, torch.bfloat16),
+        _planes_along_y(size, torch.bfloat16),
+        _planes(size, torch.bfloat16),
+    )
+    bound = _bind(kernel, args, 1)
+    assert [seed["num_threads"] for seed in _three_axes(bound)] == [[1, 8, 4, 8]]
+    with patch.object(
+        CuteSplitColumnReductionHeuristic, "_transposed_seeds", return_value=[]
+    ):
+        without = _bind(kernel, args, 1)
+    assert not _three_axes(without)
+    assert [str(guard.expr) for guard in bound.env.shape_env.guards] == [
+        str(guard.expr) for guard in without.env.shape_env.guards
+    ]
+
+
+def _columns_first_plane_sums(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """The column sums of ``a + b`` over a grid with the columns ahead of the planes."""
+    z, y, rows, n = a.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=a.device)
+    for tile_c, tile_z, tile_y in hl.tile([n, z, y]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+    return total
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+def test_the_ctas_run_along_the_columns_first_where_no_stride_says_more(
+    static_shapes: bool,
+) -> None:
+    """Dynamic shapes have symbolic strides.  Of the static ones here, one tensor has y
+    inside of the columns and the other one outside: they lie innermost alike."""
+    kernel = helion.kernel(
+        _columns_first_plane_sums,
+        backend="cute",
+        static_shapes=static_shapes,
+        autotune_effort="none",
+    )
+    size = (22, 88, 64, 104)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    seeds = _three_axes(_bind(kernel, planes, 1), (0, 2))
+    # The columns are the first axis of this grid, y the last.
+    assert [seed["loop_orders"] for seed in seeds] == [[[0, 2, 1]]]
+
+
+def test_an_output_along_another_axis_gets_threads_on_three_axes() -> None:
+    size = (11, 88, 90, 104)
+    planes = [_planes(size, torch.bfloat16) for _ in range(2)]
+    bound = _bind(
+        _paired_plane_sums, (*planes, _planes_along_y(size, torch.bfloat16)), 1
+    )
+    (seed,) = _three_axes(bound)
+    assert seed["num_threads"] == [1, 8, 4, 8]
 
 
 def _layouts(bound: BoundKernel[Any]) -> list[tuple[object, object, object, object]]:

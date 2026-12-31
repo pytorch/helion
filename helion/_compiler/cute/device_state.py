@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import torch
+    from torch.fx import Graph
     from torch.fx.node import Node
 
     from ..device_ir import GraphInfo
@@ -323,6 +324,9 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     lifecycle_context: Tcgen05LifecycleContext
     output_block_ids: tuple[int, ...]
     output_stores: tuple[Node, ...] | None = None
+    # The stores that take one loop, which loads what all of them need before it
+    # stores anything (``overwritten_inputs.one_store_loop``).
+    one_store_loop: tuple[Node, ...] = ()
     bm: int = 0
     bn: int = 0
     bk: int = 0
@@ -731,6 +735,7 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         The producer scheduler is 2-D only: broadcast row vectors,
         leading-passthrough rank-3 residuals, boolean masks, multi-member
         loops, and swapped plans stay on the direct per-thread load path.
+        So do the operands of an output that threads store in partial tiles.
         """
         if not self.allow_c_input_aux:
             return ()
@@ -1086,6 +1091,9 @@ class CuteDeviceFunctionState:
     def __init__(self) -> None:
         self.private_grid_init_arg: str | None = None
         self.split_store_owners: dict[Node, int] = {}
+        # Of a kernel with ``hl.split``: arms that the config rules out and bodies of
+        # loops with no pass (``view_subtile.graphs_run``).
+        self.graphs_that_never_run: set[Graph] = set()
         self.tcgen05 = CuteTcgen05State()
         self.flash = CuteFlashState()
         self.lanes = CuteLaneState()
@@ -1359,6 +1367,22 @@ class CuteDeviceFunctionState:
         emitted.add(store_node)
         return is_secondary, len(emitted) == len(expected)
 
+    @staticmethod
+    def owns_tcgen05_teardown(
+        value: CuteTcgen05StoreValue, *, is_secondary: bool, is_final: bool
+    ) -> bool:
+        """Whether a store ends the matmul's pipelines and frees its TMEM.
+
+        The last one does, in whatever block they are: the others load the
+        accumulator before that. It does so where it stores, ahead of the next
+        matmul of the CTA. If a CTA held the TMEM of the first one meanwhile, two
+        CTAs on an SM could each wait for what the other one holds.
+
+        A role-local epilogue does it all behind the tile loop. There it is the
+        first one, so that the free does not wait for what the others stored
+        through TMA."""
+        return not is_secondary if value.use_role_local_epi else is_final
+
     def register_tcgen05_matmul_plan(
         self, plan: CuteTcgen05MatmulPlan, *, graph: torch.fx.Graph
     ) -> None:
@@ -1453,30 +1477,6 @@ class CuteDeviceFunctionState:
 
     def is_tcgen05_post_loop(self, stmt: ast.stmt) -> bool:
         return id(stmt) in self.tcgen05.post_loop_stmt_ids
-
-    def move_tcgen05_post_loop_stmts_to_end(self, body: list[ast.AST]) -> list[ast.AST]:
-        """Reorder ``body`` so post-loop-tagged statements run last.
-
-        The persistent codegen path pulls post-loop cleanup out of the work-tile
-        loop. The non-persistent (flat-grid) path leaves those statements where
-        the store lowering emitted them. When a single accumulator fans out to
-        multiple stores, the primary store's matmul drain / TMEM-free teardown is
-        emitted inline before later store bodies; the teardown must instead run
-        after every store has read the still-live accumulator TMEM. Moving the
-        tagged statements to the end (preserving relative order) keeps the
-        single-store case a no-op while fixing the fan-out ordering.
-        """
-        post_loop_stmt_ids = self.tcgen05.post_loop_stmt_ids
-        if not post_loop_stmt_ids:
-            return body
-        remaining: list[ast.AST] = []
-        post_loop: list[ast.AST] = []
-        for stmt in body:
-            if id(stmt) in post_loop_stmt_ids:
-                post_loop.append(stmt)
-            else:
-                remaining.append(stmt)
-        return [*remaining, *post_loop]
 
     @property
     def has_tcgen05_post_loop_marks(self) -> bool:
@@ -1632,9 +1632,38 @@ class CuteDeviceFunctionState:
     def collective_handled_loads(self) -> frozenset[Node]:
         return frozenset(self.lanes.collective_handled_loads)
 
+    def share_tcgen05_store_loop(
+        self, value: CuteTcgen05StoreValue, bodies: list[ast.AST]
+    ) -> list[ast.AST]:
+        """Hold back the epilogues of ``value.one_store_loop``. The last one gets a
+        loop that stores all outputs. A sum of the accumulator, as in
+        ``hl.atomic_add(total, [tile_m], acc.sum(-1))``, can still come behind it."""
+        from .overwritten_inputs import merge_store_loops
+
+        pending = self.tcgen05.pending_store_loops
+        key = tcgen05_store_site_key(value)
+        last = self.tcgen05.emitted_store_nodes[key].issuperset(value.one_store_loop)
+        shared = pending.setdefault(key, bodies)
+        if shared is bodies:
+            return []
+        if len(shared) != len(bodies):
+            raise exc.BackendUnsupported(
+                "cute",
+                "one epilogue loop for a store with an edge body and one without",
+            )
+        for first, later in zip(shared, bodies, strict=True):
+            merge_store_loops(
+                [cast("ast.stmt", first)], [cast("ast.stmt", later)], last=last
+            )
+        return pending.pop(key) if last else []
+
     def finalize_tcgen05_paired_fanout_stores(self) -> None:
         if self.tcgen05.pending_paired_stores:
             raise exc.BackendUnsupported("cute", "incomplete paired fanout stores")
+        if self.tcgen05.pending_store_loops:
+            raise exc.BackendUnsupported(
+                "cute", "an epilogue loop without its last store"
+            )
 
     def request_root_lane_loop_suppression(self) -> None:
         self.lanes.suppress_root_lane_loops = True

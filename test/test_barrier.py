@@ -190,8 +190,8 @@ class TestBarrier(RefEagerTestBase, TestCase):
             def tied_rdims(self) -> list[int]:
                 return []
 
-            def reads_padded_range(self, graph: torch.fx.Graph) -> bool:
-                return False
+            def persistent_reason(self, graph: torch.fx.Graph) -> str | None:
+                return None
 
             def process(self, graph: torch.fx.Graph) -> torch.fx.Graph:
                 reduction_graph = torch.fx.Graph()
@@ -215,6 +215,8 @@ class TestBarrier(RefEagerTestBase, TestCase):
             rewrite_device_ir=lambda *_: None,
             reduction_loops_allow_non_power_of_two=False,
             reduction_loops_allow_full_extent=False,
+            gives_rolled_stores_loops=lambda: False,
+            runs_rolled_stores_by_lane=lambda: False,
         )
         fake_env = SimpleNamespace(
             block_sizes=[_FakeRDim()],

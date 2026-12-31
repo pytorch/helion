@@ -5123,6 +5123,8 @@ def build_operand_prologue_role_stmts(
         rg_s_base_var = df.new_var("_ag_sA_base")
         rg_rowaddr_var = df.new_var("_ag_rowaddr")
         rg_nbytes_var = df.new_var("_ag_nbytes")
+        # (the type of a tile's offset, which both sides of a select have to give)
+        integer = CompileEnvironment.current().index_type()
         lines.extend(
             (
                 f"{rg_swz_var} = {l_chunk_var} * cutlass.Int32(16)",
@@ -5149,7 +5151,7 @@ def build_operand_prologue_role_stmts(
                 (
                     f"{mr_v} = {mn_base_var} + {r_base_var} + cutlass.Int32({ms * step})",
                     f"{inm_v} = {mr_v} < cutlass.Int32({mn_size})",
-                    f"{msafe_v} = cutlass.select_({inm_v}, {mr_v}, cutlass.Int32(0))",
+                    f"{msafe_v} = cutlass.select_({inm_v}, {mr_v}, {integer}(0))",
                     f"{rraw_v} = cutlass.Int64({idx_load_expr})",
                     (
                         f"{rok_v} = {inm_v} & ({rraw_v} >= cutlass.Int64(0)) "

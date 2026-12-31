@@ -50,9 +50,11 @@ from ...compile_environment import CompileEnvironment
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import _rw_reads
 from .._ast_pass_utils import call_path_str
+from .._ast_pass_utils import callee_name
 from .._ast_pass_utils import exposed_reads
 from .._ast_pass_utils import is_cta_reduce_call
 from .._ast_pass_utils import is_vloop
+from .._ast_pass_utils import names_read
 from ..access_regions import access_address
 from ..address_maps import Load
 from ..cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
@@ -137,10 +139,10 @@ class LanePlacement:
 
     lane_var: str
     items: list[ast.AST | LanePlacement]
-    # Positions among the loop's vec wrapper statements (its attached
-    # statements and V-loop in emission order) before which
-    # ``add_thread_barriers`` puts a block-wide barrier.
-    barriers: list[int] = dataclasses.field(default_factory=list)
+    # The block-wide barriers that ``add_thread_barriers`` puts before the loop's
+    # vec wrapper statements (its attached statements and V-loop in emission
+    # order), by position.
+    barriers: dict[int, ast.stmt] = dataclasses.field(default_factory=dict)
 
 
 _PLAIN_STORE_HELPERS = frozenset(
@@ -379,6 +381,37 @@ def _assigns_a_collective_reduce(node: ast.AST) -> bool:
     )
 
 
+_BARRIER_CALL = "cute.arch.sync_threads"
+# On a barrier that only the newer rules of the barrier pass ask for, and on a statement
+# that needs a barrier ahead of it by those rules alone (``barriers._Race``).
+HELION_BY_NEWER_RULES_ATTR = "_helion_by_newer_rules"
+
+
+def is_barrier(node: ast.AST) -> bool:
+    """Whether ``node`` is a ``cute.arch.sync_threads()`` statement."""
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == _BARRIER_CALL
+    )
+
+
+def _added_barrier(node: ast.AST) -> bool:
+    """Whether ``node`` is a barrier that only the newer rules ask for.
+
+    The loop around it stays the statement that it is without the barrier::
+
+        for k in range(2):
+            cute.arch.atomic_add(n_ptr, val=1, sem="relaxed")
+            cute.arch.sync_threads()
+            cute.arch.atomic_max(n_ptr, val=1, sem="relaxed")
+
+    As a statement of unknown effects this loop would go into every lane loop, and the
+    older rules would place other barriers around it.
+    """
+    return getattr(node, HELION_BY_NEWER_RULES_ATTR, False) and is_barrier(node)
+
+
 def _is_movable_iterator(node: ast.expr) -> bool:
     return (
         isinstance(node, ast.Call)
@@ -420,18 +453,20 @@ def _is_movable(
     ``range`` loops and branches built only from them.  Anything else pins
     the statement.  The calls ``also`` accepts qualify too: with
     ``_is_atomic_call`` such a statement is placed by its reads and its
-    tensor and never repeated.
+    tensor and never repeated.  A barrier among the statements of a loop or
+    branch does not count if only the newer rules ask for it (``_added_barrier``).
     """
+
+    def moves(statements: Iterable[ast.stmt]) -> bool:
+        return all(
+            _added_barrier(child) or _is_movable(child, also=also)
+            for child in statements
+        )
+
     if isinstance(node, ast.For):
-        return (
-            not node.orelse
-            and _is_movable_iterator(node.iter)
-            and all(_is_movable(child, also=also) for child in node.body)
-        )
+        return not node.orelse and _is_movable_iterator(node.iter) and moves(node.body)
     if isinstance(node, ast.If):
-        return _calls_are_movable(node.test) and all(
-            _is_movable(child, also=also) for child in [*node.body, *node.orelse]
-        )
+        return _calls_are_movable(node.test) and moves([*node.body, *node.orelse])
     if isinstance(node, ast.Pass):
         return True
     if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr)):
@@ -834,8 +869,19 @@ def _is_device_loop(node: ast.AST) -> bool:
     )
 
 
+# What several elements of one byte load as (``emitters/lane_packets.py``).
+_PACKED_INTEGERS = frozenset({"cutlass.Uint16", "cutlass.Uint32", "cutlass.Uint64"})
+
+
 def _is_packet_call(call: ast.Call) -> bool:
-    """A vector load or store of consecutive elements through its pointer operand."""
+    """A vector load or store of consecutive elements through its pointer operand.
+
+    Two, four or eight elements of one byte load as an integer::
+
+        packet = cute.arch.load(x.iterator + base, cutlass.Uint16)
+        for v in cutlass.range_constexpr(2):
+            load = cutlass.Uint8(packet >> 8 * v & 255)
+    """
     if isinstance(call.func, ast.Name):
         return (
             call.func.id in _PLAIN_STORE_HELPERS
@@ -843,8 +889,11 @@ def _is_packet_call(call: ast.Call) -> bool:
             or call.func.id in _VECTOR_ATOMIC_HELPERS
         )
     return ast.unparse(call.func) in ("cute.arch.load", "cute.arch.store") and any(
-        isinstance(argument, ast.Call)
-        and ast.unparse(argument.func) == "ir.VectorType.get"
+        ast.unparse(argument) in _PACKED_INTEGERS
+        or (
+            isinstance(argument, ast.Call)
+            and ast.unparse(argument.func) == "ir.VectorType.get"
+        )
         for argument in call.args
     )
 
@@ -912,8 +961,30 @@ def _scope_packet(scope: LaneScope) -> tuple[str, str] | None:
     return None
 
 
+def _hinted_scalar_loads(node: ast.AST) -> frozenset[int]:
+    """Cache-hinted single-element loads in a scalar register tile.
+
+    The emitter spells a scalar pointer load with a hint as cute.arch.load.
+    Unsigned carriers can hold several packed elements.
+    """
+    scalar = {"cutlass.Int32", "cutlass.Int64", "cutlass.Float32", "cutlass.Float64"}
+    return frozenset(
+        id(call)
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call)
+        and call.keywords
+        and (access := match_packet_access(call)) is not None
+        and access.kind == "arch_load"
+        and access.carrier in scalar
+        and access.cache_policy() is not None
+    )
+
+
 def _access_addresses(
-    node: ast.AST, packets: Mapping[int, tuple[str, str]] | None = None
+    node: ast.AST,
+    packets: Mapping[int, tuple[str, str]] | None = None,
+    *,
+    scalar_loads: Collection[int] = (),
 ) -> dict[str, list[_Access]]:
     """The address of every tensor mention of ``node``, per tensor name.
 
@@ -949,7 +1020,9 @@ def _access_addresses(
                         continue
                     owner = parents.get(owner)
                 addresses[child.value.id].append(
-                    _pointer_access(address, owner, parents, packets or {})
+                    _pointer_access(
+                        address, owner, parents, packets or {}, scalar_loads
+                    )
                 )
             elif child.attr == "__setitem__":
                 call = parents.get(child)
@@ -970,6 +1043,7 @@ def _pointer_access(
     owner: ast.AST | None,
     parents: Mapping[ast.AST, ast.AST],
     packets: Mapping[int, tuple[str, str]],
+    scalar_loads: Collection[int],
 ) -> _Access:
     """The access through the pointer ``address``, whose consumer is ``owner``."""
     if isinstance(owner, ast.Attribute):
@@ -990,6 +1064,8 @@ def _pointer_access(
         return _Access(address, False)
     if isinstance(owner, ast.Call):
         if _is_atomic_call(owner):
+            return _Access(address, True)
+        if id(owner) in scalar_loads and owner.args[0] is address:
             return _Access(address, True)
         if _is_persistent_vec_access(
             owner, _PERSISTENT_VEC_LOAD
@@ -1224,6 +1300,10 @@ class _Statement:
     # relaxed) keeps every memory access on its side of it.
     atomic: bool
     fence: bool
+    # The tensors that the statement accesses through atomics alone, each with the
+    # update that they make if it commutes (``_Update``), else None.  A device loop
+    # with an atomic in it is ``atomic``, but its other tensors are not here.
+    updated: Mapping[str, _Update | None] = dataclasses.field(default_factory=dict)
     # The lane loops the statement is placed in (``_propagate_lanes``): the
     # loops whose values it reads, the loops those loops nest inside and, for
     # a name it writes, the loops of every other definition of that name; for
@@ -1245,7 +1325,7 @@ class _Statement:
     partly_uniform_lanes: frozenset[str] = frozenset()
     pinned_lanes: set[str] = dataclasses.field(default_factory=set)
     # The launch thread axes whose coordinate changes the statement's values
-    # (``_propagate_thread_axes``): ``cute.arch.thread_idx()[axis]`` read by
+    # (``add_thread_barriers``): ``cute.arch.thread_idx()[axis]`` read by
     # the statement or by the definition of a name it reads, the masks
     # excepted.  Along any other axis the statement is the same access on
     # every thread.
@@ -1425,6 +1505,77 @@ def _assigned_names(
     )
 
 
+_COMMUTING_ATOMICS = frozenset({"add", "and", "max", "min", "or", "xor"})
+
+
+def _commuting_update(call: ast.Call) -> str | None:
+    """The update of the atomic ``call``, if two of it leave the same value in either order.
+
+    Two adds do, as do two exchanges, or two compare-and-swaps, with the same
+    constants.  What they return can still tell the order.
+    """
+    callee = callee_name(call.func) or ""
+    commuting = [word for word in callee.split("_") if word in _COMMUTING_ATOMICS]
+    if len(commuting) == 1:
+        return commuting[0]
+    operands = [("", value) for value in call.args[1:]] + [
+        (f"{keyword.arg}=", keyword.value)
+        for keyword in call.keywords
+        if keyword.arg != "sem"
+    ]
+    if any(names_read(value) - {"cutlass"} for _name, value in operands):
+        return None
+    return (
+        f"{callee}({', '.join(name + ast.unparse(value) for name, value in operands)})"
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Update:
+    """The one update that a statement's atomics make to a tensor, if it commutes (``_commuting_update``)."""
+
+    operation: str
+    # The name that the atomics use for the tensor, which may be a view of another
+    # dtype.
+    name: str
+    # The atomic, unparsed, or None if there are several.
+    call: str | None
+    # Whether something may read what an atomic returns.
+    returned: bool
+
+
+def _updates(
+    node: ast.AST,
+    atomics: Sequence[ast.Call],
+    tensors: Iterable[str],
+    renames: Mapping[str, str],
+) -> dict[str, _Update | None]:
+    """``_Statement.updated`` for ``node``, which accesses ``tensors`` through ``atomics`` alone."""
+    if not atomics:
+        return {}
+    alone = {id(child.value) for child in ast.walk(node) if isinstance(child, ast.Expr)}
+    result: dict[str, _Update | None] = {}
+    for tensor in tensors:
+        calls = [
+            (call, name)
+            for call in atomics
+            for name in _addressed_tensors(call.args[0])
+            if renames.get(name, name) == tensor
+        ]
+        kinds = {(_commuting_update(call), name) for call, name in calls}
+        texts = {ast.unparse(call) for call, _name in calls}
+        update, name = kinds.pop() if len(kinds) == 1 else (None, "")
+        result[tensor] = None
+        if update is not None:
+            result[tensor] = _Update(
+                update,
+                name,
+                texts.pop() if len(texts) == 1 else None,
+                any(id(call) not in alone for call, _name in calls),
+            )
+    return result
+
+
 def _analyze(
     index: int,
     node: ast.AST,
@@ -1494,8 +1645,17 @@ def _analyze(
     # A store through a held pointer or of unknown origin accesses the
     # tensors ``_tensor_accesses`` gives it, which it does not name.
     tensors = canonical(names | written)
-    plain, updated = subscripts
-    calls = [call for call in ast.walk(node) if isinstance(call, ast.Call)]
+    plain, augmented = subscripts
+    added = {
+        id(child.value)
+        for child in ast.walk(node)
+        if isinstance(child, ast.Expr) and child is not node and _added_barrier(child)
+    }
+    calls = [
+        call
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call) and id(call) not in added
+    ]
     atomics = [call for call in calls if _is_atomic_call(call)]
     atomic = (
         bool(atomics)
@@ -1504,7 +1664,25 @@ def _analyze(
     )
     uniform_lanes: frozenset[str] = frozenset()
     partly_uniform_lanes: frozenset[str] = frozenset()
+    atomic_only: set[str] = set()
     if atomic:
+        # The tensors that only the atomics address, and no other store writes.
+        addressed = collections.Counter(
+            name
+            for call in atomics
+            for name in _addressed_tensors(call.args[0]).elements()
+        )
+        _read, stored = _tensor_accesses(
+            node,
+            skip=_is_atomic_call,
+            unnamed_writes=unnamed_writes,
+            held=held,
+            mentions=mentions,
+            subscripts=subscripts,
+        )
+        atomic_only = {
+            name for name in addressed if addressed[name] == mentions[name]
+        } - stored
         per_call = [_uniform_lanes_of(call) for call in atomics]
         uniform_lanes = frozenset.intersection(*per_call)
         partly_uniform_lanes = frozenset().union(*per_call)
@@ -1543,9 +1721,15 @@ def _analyze(
         register_only=not tensors and _is_register_only(node, also=reduced),
         atomic=atomic,
         fence=atomic and not all(_is_relaxed_atomic(call) for call in atomics),
+        updated=_updates(
+            node,
+            atomics,
+            canonical(atomic_only) - canonical(names - atomic_only),
+            renames,
+        ),
         uniform_lanes=uniform_lanes,
         partly_uniform_lanes=partly_uniform_lanes,
-        subscripted=canonical(set(plain) | updated),
+        subscripted=canonical(set(plain) | augmented),
         exposed_reads=_exposed_reads([node], frozenset(), renames, reads=node_reads),
         opaque=canonical(opaque),
         visible=canonical(visible),
@@ -2008,23 +2192,6 @@ def _thread_axis_reads(node: ast.AST) -> set[int]:
         and isinstance(child.slice, ast.Constant)
         and isinstance(child.slice.value, int)
     }
-
-
-def _propagate_thread_axes(everything: list[_Statement], masks: frozenset[str]) -> None:
-    """Assign every statement the launch thread axes its values depend on.
-
-    A per-lane index reads the thread's coordinate along its tile axis
-    (``indices_1 = tile_offset_1 + thread_idx()[0] * 4 + lane_1``, a vec
-    wrapper's lane base) and every statement reading it, or a name defined
-    from it, addresses an element of that thread's own; a statement reading
-    none of them (a ``tile.begin`` access, a scalar gathered by a uniform
-    index) is the same access on every thread of the axis.
-    """
-    seeds = [_thread_axis_reads(statement.node) for statement in everything]
-    for statement, axes in zip(
-        everything, _propagate_dependence(everything, seeds, masks), strict=True
-    ):
-        statement.thread_axes = axes
 
 
 def _conjuncts(test: ast.expr) -> frozenset[str]:

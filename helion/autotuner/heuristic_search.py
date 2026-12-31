@@ -49,8 +49,11 @@ default config, or from what the recovery of its first batch found (the
 config the kernel runs with untuned, or a random one), and nothing chose
 that config's loop geometry or structure. A seed that ran did, the user's
 as much as the compiler's: a search that starts from one goes through the
-stages above and no others. Before those stages, a search that starts from
-no seed takes these steps, in this order (``_autotune``):
+stages above and no others. What an earlier search of the kernel returned is
+no seed here: that search may have been a short one. (Where it is faster than
+the configs above, the search starts from it.) Before those stages, a
+search that starts from no seed takes these steps, in this order
+(``_autotune``):
 
 - The lead moves, and the sequence moves where they are due. The steps
   after them can take a small budget whole, and with ten configs such a
@@ -155,7 +158,9 @@ where none of those runs it times the untuned config and one batch of
 random configs (``_recover``), each batch with the provider's attempts of
 its own. A multi-shape search has those attempts once for all its batches,
 and its provider times every one of them: it returns the fastest of the
-first seeds that ran.
+first seeds that ran. Each of these searches also times the newest earlier
+winner of the kernel, whatever the budget says, and returns that where it
+is faster (``_settle_timer``).
 """
 
 from __future__ import annotations
@@ -393,6 +398,7 @@ class HeuristicSearch(PopulationBasedSearch):
     # for some does not get it as its backend's default search
     # (``default_autotuner_fn``).
     runs_finishing_rounds = False
+    starts_from_earlier_winners = True
 
     def __init__(
         self,
@@ -534,6 +540,9 @@ class HeuristicSearch(PopulationBasedSearch):
         # while nothing had run.
         self._begun = False
         self._timer_settled = False
+        # The configs that were there at that choice, for a search that has
+        # earlier winners: its first incumbent is one of these (``_run_seeds``).
+        self._read_together: list[PopulationMember] = []
         self._recovery: _Recovery | None = None
         self._first_error: Exception | None = None
         self._compiler_seeds: list[FlatConfig] = []
@@ -771,24 +780,9 @@ class HeuristicSearch(PopulationBasedSearch):
                 self._batch_timeouts += member.status == "timeout"
             # A config that repeats code already timed is that code's
             # candidate: the member that holds the kernel stands for it.
-            holder = self._kernel_holder(member, kept)
-            resolved[id(member)] = holder
-            # The config asked for names the member from here on, and the
-            # search remembers what it was timed as. The config the batch
-            # left the member with, which the user's filter can make another
-            # than the one asked for, names it too where the search does not
-            # know that config yet. That is an inference (the filter never
-            # saw that config as a request): what the search timed in a
-            # config's own name stands, and only that moves the config a
-            # kept move goes on from (``_timed_flat``).
             position, config = asked[id(member)]
-            self._known[config] = holder
-            self._timed_as[config] = member.flat_values
-            results[position] = holder
-            if member.config not in self._known:
-                self._known[member.config] = holder
-            if all(holder is not other for other in self.population):
-                self.population.append(holder)
+            holder = self._keep(member, config, kept)
+            resolved[id(member)] = results[position] = holder
         for position, member in repeats:
             if id(member) in resolved:
                 results[position] = resolved[id(member)]
@@ -797,6 +791,28 @@ class HeuristicSearch(PopulationBasedSearch):
         for position, config in hits:
             results[position] = self._known.get(config)
         return results
+
+    def _keep(
+        self, member: PopulationMember, asked: Config, batch: Sequence[PopulationMember]
+    ) -> PopulationMember:
+        """Keep ``member`` of ``batch`` as what the config ``asked`` was timed as, and
+        return the member that holds its kernel."""
+        holder = self._kernel_holder(member, batch)
+        # The config asked for names the member from here on, and the
+        # search remembers what it was timed as. The config the batch
+        # left the member with, which the user's filter can make another
+        # than the one asked for, names it too where the search does not
+        # know that config yet. That is an inference (the filter never
+        # saw that config as a request): what the search timed in a
+        # config's own name stands, and only that moves the config a
+        # kept move goes on from (``_timed_flat``).
+        self._known[asked] = holder
+        self._timed_as[asked] = member.flat_values
+        if member.config not in self._known:
+            self._known[member.config] = holder
+        if all(holder is not other for other in self.population):
+            self.population.append(holder)
+        return holder
 
     def _fold_repaired(self, batch: Sequence[PopulationMember]) -> None:
         """A member that failed in an earlier batch can take the reading of
@@ -845,6 +861,7 @@ class HeuristicSearch(PopulationBasedSearch):
         (``_apply_effective_source_repairs``), and that member moves to the
         settled timer with the kernel, or leaves the search with it where
         that timer cannot read it (``_forget``)."""
+        asked = self._as_asked(members) if self._earlier_winners else []
         self._benchmark_initial_batch(
             members, desc=desc, raise_if_no_viable_config=False, visited=None
         )
@@ -853,14 +870,43 @@ class HeuristicSearch(PopulationBasedSearch):
         error = self.benchmark_provider.take_no_viable_config_error()
         self._first_error = self._first_error or error
         if any(member.perfs and math.isfinite(member.perf) for member in members):
-            self._timer_settled = True
-            earlier = [*self.population]
-            tried = [*earlier, *members]
-            self._settle_candidate_timer(tried, None)
-            readable = {id(member) for member in tried}
-            members[:] = [member for member in members if id(member) in readable]
-            self._forget([m for m in earlier if id(m) not in readable])
+            self._settle_timer(
+                members,
+                [config for member, config in asked if member.status != "skipped"],
+            )
         return members
+
+    def _settle_timer(
+        self, members: list[PopulationMember], asked: Sequence[Config]
+    ) -> None:
+        """Choose the timer of the candidates behind ``members``, the first batch of
+        which a config ran (it was asked for ``asked``), or none where no config of
+        the search runs.
+
+        What earlier searches of the kernel returned is timed here as well
+        (``_time_earlier_winners``), as trials on top of ``max_trials``: the search
+        starts from it where it is faster."""
+        self._timer_settled = True
+        earlier = [*self.population]
+        tried = [*earlier, *members]
+        newest, others = self._time_earlier_winners(tried, None, [*self._known, *asked])
+        # (Chosen behind the newest, if a config ran by then.  An older one can be the
+        # first that does.)
+        self._settle_candidate_timer(tried, None)
+        winners = [*newest, *others]
+        if self._earlier_winners:
+            behind = {id(winner) for winner, _asked in others}
+            ahead = [member for member in tried if id(member) not in behind]
+            ran = any(math.isfinite(self._first(member)) for member in ahead)
+            self._read_together = ahead if ran else tried
+        readable = {id(member) for member in tried}
+        members[:] = [member for member in members if id(member) in readable]
+        self._forget([m for m in earlier if id(m) not in readable])
+        for winner, config in winners:
+            if id(winner) in readable:
+                self._keep(winner, config, members)
+        if winners:
+            self._fold_repaired([winner for winner, _asked in winners])
 
     def _forget(self, members: Sequence[PopulationMember]) -> None:
         """Take ``members``, which the settled timer cannot read, out of the
@@ -1181,7 +1227,9 @@ class HeuristicSearch(PopulationBasedSearch):
         repeats code already timed is that code's member, and ran where the
         code did. The configs of the first batch's recovery are no seeds,
         and neither is the default config that a kernel without any seed
-        starts from.
+        starts from, nor an earlier winner of the kernel, which is timed behind
+        the first batch (``_settle_timer``): the search that returned it may have
+        been a short one, and chose no geometry.
 
         Where nothing of the first batch ran, its recovery times the
         untuned config and, while seeds still wait for a slot of the
@@ -1217,7 +1265,9 @@ class HeuristicSearch(PopulationBasedSearch):
         kernel with few seeds). (A multi-shape search has the provider's
         attempts once for all its batches, and its provider times every
         one of them, ``MultiShapeBenchmarkProvider``: the fastest of the
-        first seeds that ran is the incumbent.)"""
+        first seeds that ran is the incumbent.) In all these cases the newest
+        earlier winner of the kernel is timed as well (``_settle_timer``), and
+        is the incumbent where it is faster."""
         seeds, count, requested = self._seed_flats()
         converge = self.max_generations is not None
         if converge:
@@ -1267,6 +1317,9 @@ class HeuristicSearch(PopulationBasedSearch):
                     # No seed was a valid config: the recovery. Or none of
                     # the seeds it waited for ran: what is left of it.
                     self._recover()
+                if not self._timer_settled and self._earlier_winners:
+                    # (one of them can still run)
+                    self._settle_timer([], [])
                 timed = [m for m in self.population if math.isfinite(self._first(m))]
                 if not timed:
                     # The first compile error that a batch kept, where one
@@ -1278,7 +1331,13 @@ class HeuristicSearch(PopulationBasedSearch):
                     ):
                         raise self._first_error
                     raise exc.NoConfigFound
-                self._incumbent = min(timed, key=self._first)
+                # Where the search changed timers, it read what it had timed by then
+                # again, together and in longer windows.  An older winner or a later
+                # seed has its first reading only, which can be the lower one of a
+                # slower kernel: it contests.
+                together = {id(member) for member in self._read_together}
+                start = [member for member in timed if id(member) in together]
+                self._incumbent = min(start or timed, key=self._first)
                 self._contest(timed)
             else:
                 self._contest(window)
@@ -2350,6 +2409,7 @@ class HeuristicSearch(PopulationBasedSearch):
         self._goes_on_from = {}
         self._begun = False
         self._timer_settled = False
+        self._read_together = []
         self._recovery = None
         self._first_error = None
         self._seed_ran = False

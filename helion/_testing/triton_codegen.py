@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
+from ..runtime.triton.launcher import _interpret_bfloat16
 from .cute_codegen import cuda_metadata_trace
 from .cute_codegen import load_generated_module
 
@@ -218,7 +219,7 @@ def interpret_triton_kernel(
         finally:
             scope.restore()
 
-    with ExitStack() as stack:
+    with _interpret_bfloat16(), ExitStack() as stack:
         stack.enter_context(patch.object(JITFunction, "__call__", device_call))
         if physical_pid is not None:
             from triton.runtime.interpreter import interpreter_builder
@@ -274,7 +275,8 @@ _INTERPRETED_LIBDEVICE = (
     "signbit",
     "trunc",
 )
-# Triton compiles libdevice flush-to-zero (``enable_reflect_ftz``): on a GPU
+# Model Triton's default libdevice (``enable_reflect_ftz=True``) even
+# when the launch disables it, to exercise the fallback. On a GPU
 # the float32 forms of these read a subnormal operand as a zero of its sign
 # and return one for a subnormal result (measured on a B200; the float64
 # forms are not flushed).
@@ -385,35 +387,6 @@ def skip_unless_interpreter_stores_through_descriptors() -> None:
         )
 
 
-@functools.cache
-def _interpreter_has_bfloat16_constants() -> bool:
-    """Whether Triton's CPU interpreter can make a bfloat16 constant: whether
-    its builder has ``get_bf16``.
-
-    The ``InterpreterBuilder`` of Triton 3.8.0 and of triton-xpu 3.7.2 has
-    none, so a kernel that names a bfloat16 constant, such as the identity of
-    a reduction, stops there with an AttributeError.
-    """
-    from triton.runtime.interpreter import InterpreterBuilder
-
-    return hasattr(InterpreterBuilder, "get_bf16")
-
-
-def skip_unless_interpreter_has_bfloat16_constants() -> None:
-    """Skip the calling test when Triton's CPU interpreter cannot make a
-    bfloat16 constant (that of Triton 3.8.0 or triton-xpu 3.7.2, see
-    ``_interpreter_has_bfloat16_constants``).
-
-    The code renders and compiles as it does under any Triton, so call this
-    after the checks of the generated code and ahead of the interpreter.
-    """
-    if not _interpreter_has_bfloat16_constants():
-        pytest.skip(
-            "this Triton's CPU interpreter cannot make a bfloat16 constant: "
-            "InterpreterBuilder has no get_bf16"
-        )
-
-
 def interpret_triton_selection(
     source: str,
     inputs: tuple[object, ...],
@@ -429,8 +402,7 @@ def interpret_triton_selection(
     host wrapper, runs on ``inputs``. The names of the ``sort`` and ``topk``
     helpers the kernel calls are added to ``selected_ops``.  A libdevice
     call evaluates to nothing in the interpreter; ``libdevice`` runs those
-    of ``_INTERPRETED_LIBDEVICE`` with numpy.  The interpreter truncates
-    where a cast to bfloat16 rounds.
+    of ``_INTERPRETED_LIBDEVICE`` with numpy.
     """
     from triton.runtime import interpreter
 

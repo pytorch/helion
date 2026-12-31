@@ -856,7 +856,8 @@ def _floor_divide_float(a: object, b: object, backend: Backend) -> TensorBox:
             return read != torch.float16
         return 0 < abs(host_number_read_in(operand, read)) < 2.0**-102
 
-    # Triton compiles libdevice flush-to-zero (its ``enable_reflect_ftz``):
+    # With Triton's default ``enable_reflect_ftz`` (still possible with
+    # an explicit config or a build without the option),
     # ``libdevice.fmod`` reads a subnormal float32 operand as zero and
     # returns zero for a subnormal remainder.
     flushes_subnormals = (
@@ -1306,6 +1307,28 @@ def reads_a_carried_value(node: object, graph_infos: Sequence[GraphInfo]) -> boo
         if isinstance(call, torch.fx.Node) and control_flow_child_graph_ids(call):
             return True
     return any(reads_a_carried_value(arg, graph_infos) for arg in node.args)
+
+
+def names_a_carried_value(expr: sympy.Basic, graph_infos: Sequence[GraphInfo]) -> bool:
+    """Whether a loop may carry a value that a symbol of ``expr`` stands for.
+
+    A nested loop has an integer from outside as an expression only, whose symbols do not
+    say which copy of a name they are.  So this asks every copy that has one of them::
+
+        t = g
+        for column in hl.grid(n):
+            whole = math.ceil(t)  # another integer in each iteration
+            for _ in hl.grid(2):
+                out[row, column] = x[row, column] * (whole + 0.5)
+            t = t + 1.0
+    """
+    return any(
+        isinstance(value := node.meta.get("val"), (torch.SymInt, torch.SymFloat))
+        and value._sympy_() in expr.free_symbols
+        and reads_a_carried_value(node, graph_infos)
+        for info in graph_infos
+        for node in info.graph.nodes
+    )
 
 
 def assigned_by_both_arms(node: object, graph_infos: Sequence[GraphInfo]) -> bool:

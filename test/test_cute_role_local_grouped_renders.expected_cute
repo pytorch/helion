@@ -492,7 +492,7 @@ def grouped_gemm_jagged(A_packed: torch.Tensor, B: torch.Tensor, group_offsets: 
     _NUM_SM = helion.runtime.get_num_sm(A_packed.device)
     _BLOCK_SIZE_1 = 256
     _BLOCK_SIZE_2 = 128
-    _launcher(_helion_grouped_gemm_jagged, (1, 1, min(4 * ((640 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * ((128 + _BLOCK_SIZE_2 - 1) // _BLOCK_SIZE_2), _NUM_SM)), group_offsets, A_packed, B, out, block=(32, 8, 1))
+    _launcher(_helion_grouped_gemm_jagged, (1, 1, min(4 * ((640 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * ((128 + _BLOCK_SIZE_2 - 1) // _BLOCK_SIZE_2), _NUM_SM)), group_offsets, A_packed, B, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalGroupedRenders.test_dense_local_full_coverage)
@@ -1049,7 +1049,7 @@ def grouped_gemm_jagged(A_packed: torch.Tensor, B: torch.Tensor, group_offsets: 
     _NUM_SM = helion.runtime.get_num_sm(A_packed.device)
     _BLOCK_SIZE_1 = 256
     _BLOCK_SIZE_2 = 128
-    _launcher(_helion_grouped_gemm_jagged, (1, 1, min(4 * ((640 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * ((128 + _BLOCK_SIZE_2 - 1) // _BLOCK_SIZE_2), _NUM_SM)), group_offsets, A_packed, B, out, block=(32, 8, 1))
+    _launcher(_helion_grouped_gemm_jagged, (1, 1, min(4 * ((640 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * ((128 + _BLOCK_SIZE_2 - 1) // _BLOCK_SIZE_2), _NUM_SM)), group_offsets, A_packed, B, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalGroupedRenders.test_f3_generic_grouped_static)
@@ -1312,7 +1312,7 @@ def _rank3_rhs_grouped_nt(a: torch.Tensor, b_grouped: torch.Tensor, layout: torc
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__rank3_rhs_grouped_nt, (1, 1, min((512 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((256 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), layout, a, b_grouped, out, block=(32, 6, 1))
+    _launcher(_helion__rank3_rhs_grouped_nt, (1, 1, min((512 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((256 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), layout, a, b_grouped, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalGroupedRenders.test_f4_specialized_grouped_static)
@@ -2244,7 +2244,7 @@ def _rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes(a: torch.Tensor, b_grouped: 
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 64
-    _launcher(_helion__rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes, (1, 1, min((512 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((128 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), layout, n_sizes, k_sizes, a, b_grouped, out, block=(32, 6, 1))
+    _launcher(_helion__rank3_rhs_grouped_nt_with_mn_tails_and_k_sizes, (1, 1, min((512 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((128 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), layout, n_sizes, k_sizes, a, b_grouped, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalGroupedRenders.test_f5_runtime_clc)
@@ -2674,7 +2674,7 @@ def _selected_kernel(a_packed: torch.Tensor, b_grouped: torch.Tensor, work_tile_
         raise _global_source0.OverflowError('root grid count exceeds signed Int64')
     if 4 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((512 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) > 9223372036854775807:
         raise _global_source0.OverflowError('root grid count exceeds signed Int64')
-    _launcher(_helion__selected_kernel, (2, 1, (4 * 2 + 2 - 1) // 2 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((512 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1)), work_tile_metadata, a_packed, b_grouped, out, work_tile_metadata.size(0), block=(32, 8, 1))
+    _launcher(_helion__selected_kernel, (2, 1, (4 * 2 + 2 - 1) // 2 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((512 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1)), work_tile_metadata, a_packed, b_grouped, out, work_tile_metadata.size(0), block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalGroupedRenders.test_f5_runtime_tile_table)
@@ -3066,7 +3066,7 @@ def _selected_kernel(a_packed: torch.Tensor, b_grouped: torch.Tensor, work_tile_
         raise _global_source0.OverflowError('root grid count exceeds signed Int64')
     if 4 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((224 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) > 9223372036854775807:
         raise _global_source0.OverflowError('root grid count exceeds signed Int64')
-    _launcher(_helion__selected_kernel, (2, 1, min((4 * 2 + 2 - 1) // 2 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((224 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1), max(1, _NUM_SM // 2))), work_tile_metadata, a_packed, b_grouped, out, work_tile_metadata.size(0), block=(32, 6, 1))
+    _launcher(_helion__selected_kernel, (2, 1, min((4 * 2 + 2 - 1) // 2 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((224 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1), max(1, _NUM_SM // 2))), work_tile_metadata, a_packed, b_grouped, out, work_tile_metadata.size(0), block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalGroupedRenders.test_f5_scheduler_mailbox)
@@ -3514,5 +3514,5 @@ def _selected_kernel(a_packed: torch.Tensor, b_grouped: torch.Tensor, work_tile_
         raise _global_source0.OverflowError('root grid count exceeds signed Int64')
     if 4 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((224 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) > 9223372036854775807:
         raise _global_source0.OverflowError('root grid count exceeds signed Int64')
-    _launcher(_helion__selected_kernel, (2, 1, min((4 * 2 + 2 - 1) // 2 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((224 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1), max(1, _NUM_SM // 2))), work_tile_metadata, a_packed, b_grouped, out, work_tile_metadata.size(0), block=(32, 8, 1))
+    _launcher(_helion__selected_kernel, (2, 1, min((4 * 2 + 2 - 1) // 2 * ((256 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((224 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1), max(1, _NUM_SM // 2))), work_tile_metadata, a_packed, b_grouped, out, work_tile_metadata.size(0), block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out

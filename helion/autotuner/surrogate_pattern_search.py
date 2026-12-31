@@ -619,10 +619,10 @@ class LFBOPatternSearch(PatternSearch):
         Compute pairwise similarity matrix using leaf node co-occurrence.
 
         For RandomForest, two samples are similar if they land in the same leaf nodes
-        across trees. This is the Jaccard similarity of their leaf assignments.
+        across trees.
 
         Args:
-            model: Fitted RandomForestClassifier
+            surrogate: Fitted RandomForestClassifier
             X_test: Test samples (n_samples, n_features)
 
         Returns:
@@ -637,14 +637,12 @@ class LFBOPatternSearch(PatternSearch):
         n_trees = leaf_indices.shape[1]
 
         # Compute similarity: fraction of trees where samples land in same leaf
-        # This is equivalent to Jaccard similarity on the leaf assignments
         similarity_matrix = np.zeros((n_samples, n_samples))
 
         for i in range(n_samples):
             # Vectorized comparison: how many trees have same leaf as sample i
-            same_leaf: np.ndarray = (
-                leaf_indices == leaf_indices[i : i + 1, :]
-            )  # (n_samples, n_trees)
+            # (n_samples, n_trees)
+            same_leaf = np.equal(leaf_indices, leaf_indices[i : i + 1, :])
             similarity_matrix[i, :] = same_leaf.sum(axis=1) / n_trees
 
         return similarity_matrix
@@ -731,8 +729,8 @@ class LFBOPatternSearch(PatternSearch):
                 if len(selected_indices) == n_selected:
                     break
 
-                same_leaf: np.ndarray = (
-                    leaf_indices == leaf_indices[best_global_idx : best_global_idx + 1]
+                same_leaf = np.equal(
+                    leaf_indices, leaf_indices[best_global_idx : best_global_idx + 1]
                 )
                 similarity_sums += same_leaf.sum(axis=1) / n_trees
 
@@ -768,8 +766,11 @@ class LFBOPatternSearch(PatternSearch):
         )
         # Configs the budget never attempted are no evidence for the
         # structural qualification (they were dropped from the population).
+        # (An earlier winner that was timed is no candidate of its any more.)
         initial_population = [
-            member for member in initial_population if member.status != "skipped"
+            member
+            for member in [*initial_population, *self._given_by_earlier_searches]
+            if member.status != "skipped"
         ]
 
         # Compute adaptive compile timeout based on initial population compile times
@@ -1547,16 +1548,9 @@ class LFBOPatternSearch(PatternSearch):
     ) -> list[tuple[PopulationMember, tuple[tuple[str, object], ...]]]:
         """Select starts and structural values each qualification path must retain."""
         if not self.config_spec.cute_flash_search_enabled:
-            # One path per kernel: an initial population keeps its source
-            # aliases, and after the verification an alias reads what its
+            # One path per kernel: after the verification an alias reads what its
             # kernel reads, so the two would sort side by side.
-            return [
-                (member, ())
-                for member in self._one_member_per_kernel(self.population)[
-                    : self.copies
-                ]
-                if math.isfinite(member.perf)
-            ]
+            return [(member, ()) for member in self._starting_members()]
         eligible = [member for member in self.population if math.isfinite(member.perf)]
         selection_limit = getattr(self, "_flash_promoted_path_limit", self.copies)
         if selection_limit <= 1:

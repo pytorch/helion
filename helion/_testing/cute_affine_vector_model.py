@@ -149,11 +149,15 @@ def rewrite(
     integer_parameters: frozenset[str] = frozenset(),
     renames: dict[str, str] | None = None,
     packet_policies: Mapping[str, CachePolicy | None] | None = None,
+    fixed_bases: bool = True,
+    rounded_products: bool = False,
 ) -> tuple[ast.Module, int]:
     """``integer_parameters``: the kernel's parameters that hold integers
     (the device function's integer arguments); ``renames``: its rename
     groups, each name to the one its group becomes; ``packet_policies``: the
-    hint the packets of a tensor take."""
+    hint the packets of a tensor take; ``fixed_bases``: every launch has the
+    tensors at the residues of the trace; ``rounded_products``: a loop with
+    ``mul.rn`` takes packets."""
     tree = ast.parse(source) if isinstance(source, str) else source
     function = tree.body[0]
     assert isinstance(function, ast.FunctionDef)
@@ -197,6 +201,8 @@ def rewrite(
         integer_loads=integer_element_load_names(
             function.body, (arg.arg for arg in function.args.args), renames
         ),
+        fixed_bases=fixed_bases,
+        rounded_products=rounded_products,
     )
     function.body = rewriter.body(function.body)
     return ast.fix_missing_locations(tree), rewriter.changed

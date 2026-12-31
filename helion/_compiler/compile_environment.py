@@ -17,6 +17,7 @@ import types
 import typing
 from typing import TYPE_CHECKING
 import warnings
+import weakref
 
 import sympy
 import torch
@@ -35,8 +36,11 @@ from torch.fx.experimental.symbolic_shapes import RuntimeAssert
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.experimental.symbolic_shapes import StatefulSymbolicContext
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.fx.experimental.symbolic_shapes import guard_int
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import Max
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
@@ -356,25 +360,30 @@ def tensor_descriptor_runtime_alignment_signature(
     return value.data_ptr() % 16 == 0, isinstance(offset, int) and offset == 0
 
 
-def _concrete_tensor_base_is_aligned(value: object) -> bool:
-    return tensor_descriptor_runtime_alignment_signature(value)[0]
-
-
 # The mode of an alignment guard on an input's storage base
 # (``CompileEnvironment.tensor_descriptor_alignment_keys``), beside False (the
 # input's base) and True (its base, at a zero storage offset).
 STORAGE_BASE_ALIGNMENT = "storage_base"
+# An alignment guard's bytes (the key's last item): a TMA map's base, unless a
+# descriptor needs a wider one (``register_tensor_descriptor_layout_guard``).
+DESCRIPTOR_BASE_ALIGNMENT = 16
 
 
-def _concrete_tensor_satisfies_alignment_guard(value: object, mode: bool | str) -> bool:
+def _concrete_tensor_satisfies_alignment_guard(
+    value: object, mode: bool | str, alignment: int = DESCRIPTOR_BASE_ALIGNMENT
+) -> bool:
     if mode == STORAGE_BASE_ALIGNMENT:
         return (
             isinstance(value, torch.Tensor)
             and type(value).__name__ not in ("FakeTensor", "FunctionalTensor")
-            and value.untyped_storage().data_ptr() % 16 == 0
+            and value.untyped_storage().data_ptr() % alignment == 0
         )
     aligned, zero_storage_offset = tensor_descriptor_runtime_alignment_signature(value)
-    return aligned and (not mode or zero_storage_offset)
+    return (
+        aligned
+        and typing.cast("torch.Tensor", value).data_ptr() % alignment == 0
+        and (not mode or zero_storage_offset)
+    )
 
 
 # Wrapper factories whose result is a fresh allocation (new storage starting
@@ -658,6 +667,45 @@ def _current_symbol_source() -> EphemeralSource | None:
     if not location:
         return None
     return HelionKernelSource(location)
+
+
+# The compound sizes that Helion guarded to a value in a caller's ShapeEnv
+# (``pin_foreign_size``), which a ShapeEnv cannot turn into a constant:
+# ``s0 // 2 == 4`` does not give ``s0``. PyTorch before 2.16 does not even
+# report such a guard through ``statically_known_true``.
+_PINNED_FOREIGN_SIZES: weakref.WeakKeyDictionary[ShapeEnv, dict[sympy.Basic, int]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def foreign_literal(size: int | torch.SymInt) -> int | None:
+    """The literal that a bind gives ``size`` of a foreign FakeTensor, or None
+    where it gets a symbol (``CompileEnvironment._maybe_recreate_symint``).
+
+    A literal is an int, and a SymInt that ``pin_foreign_size`` fixed: a size
+    that the capture specialized, also where the guard leaves it an
+    expression in the caller's ShapeEnv.
+    """
+    if isinstance(size, int):
+        return size
+    expr = size.node.expr
+    if isinstance(expr, sympy.Integer):
+        return int(expr)
+    shape_env = size.node.shape_env
+    assert shape_env is not None
+    return _PINNED_FOREIGN_SIZES.get(shape_env, {}).get(expr)
+
+
+def pin_foreign_size(size: torch.SymInt) -> int:
+    """Guard ``size`` to its value in the caller's ShapeEnv, so that every
+    later bind takes it as that literal (``foreign_literal``)."""
+    value = guard_int(size)
+    expr = size.node.expr
+    if not isinstance(expr, sympy.Integer):
+        shape_env = size.node.shape_env
+        assert shape_env is not None
+        _PINNED_FOREIGN_SIZES.setdefault(shape_env, {})[expr] = value
+    return value
 
 
 def shape_env_var_hints(shape_env: ShapeEnv) -> dict[sympy.Symbol, sympy.Integer]:
@@ -1202,12 +1250,21 @@ class CompileEnvironment:
         # of an output that is not proved fresh (``grouped_sink_alias_plan``,
         # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
         self.host_changed_tensor_storage = False
-        self.host_augmented_tensors: set[torch.Tensor] = set()
+        self.host_written_tensors: set[torch.Tensor] = set()
         # Whether the host code calls what the trace cannot see into
         # (``possibly_written_arg_indices``).
         self.host_calls_opaque_code = False
         # What the host code stores to with x[...] = y (likewise).
         self.host_subscript_stores: set[torch.Tensor] = set()
+        # A wrapper tensor's sizes, strides and storage offset may all
+        # supply another tensor's reduction extent after binding.
+        # These expressions describe the sample only, never an equality.
+        self.host_layout_samples: dict[sympy.Symbol, sympy.Expr | None] = {}
+        # An observed subscript or reshape can only alias its receiver or
+        # make a fresh copy. A factory always has its own fresh storage.
+        # This excludes unrelated allocations, without proving alignment,
+        # strides, or a definite alias with the receiver.
+        self.host_layout_bases: dict[torch.UntypedStorage, torch.Tensor] = {}
         # Fresh allocations whose layout torch builds itself (every fresh
         # factory but the ``*_strided`` ones), with their layout at allocation
         # (``allocation_is_non_overlapping``).
@@ -1219,6 +1276,13 @@ class CompileEnvironment:
         # signature. Derived host results must not inherit a representative
         # layout, even when input shapes and strides are otherwise static.
         self._runtime_layout_storages: set[torch.UntypedStorage] = set()
+        # Possible bases for computed subscripts, runtime-selected shapes
+        # and conditional copies of a selected tensor.
+        # Only for tracking effects. A runtime copy can have independent
+        # storage, so these edges must never establish layout or alias facts.
+        self.host_subscript_bases: dict[
+            torch.UntypedStorage, set[torch.UntypedStorage]
+        ] = {}
         self._runtime_layout_stride_symbols: dict[
             torch.UntypedStorage, set[sympy.Symbol]
         ] = {}
@@ -1352,6 +1416,11 @@ class CompileEnvironment:
             sympy.Expr, tuple[str, tuple[int | sympy.Expr, ...]]
         ] = {}
         self.block_sizes: list[BlockSizeInfo] = []
+        # Keep the reach of each use. A guarded and an unguarded access can
+        # select the same width in tensors of the same size.
+        self.block_size_indices: dict[
+            tuple[int, sympy.Expr, tuple[sympy.Expr, ...]], None
+        ] = {}
         # The reduction dims a subscript's static extent allocated
         # (``new_index_result``) and, for each one a reduction was lowered
         # over, the number of block sizes when the first such reduction was
@@ -1468,10 +1537,10 @@ class CompileEnvironment:
         # accesses, one for the views derived from it at a constant traced
         # storage offset and one for its storage base.
         self.tensor_descriptor_alignment_guards: dict[
-            tuple[Source, bool | str], TensorDescriptorAlignmentGuard
+            tuple[Source, bool | str, int], TensorDescriptorAlignmentGuard
         ] = {}
         self.bound_tensor_descriptor_alignments: dict[
-            tuple[Source, bool | str], bool
+            tuple[Source, bool | str, int], bool
         ] = {}
         self.runtime_input_specializations: dict[str, RuntimeInputSpecialization] = {}
         # Original inputs/proxies are retained only until frontend compilation
@@ -2035,8 +2104,12 @@ class CompileEnvironment:
         memory_op_index: int | None = None,
         atomic_op_index: int | None = None,
         has_derived_block_extent: bool = False,
+        alignments: tuple[int, ...] = (DESCRIPTOR_BASE_ALIGNMENT,),
     ) -> None:
-        """Specialize kernels on replayable tensor-descriptor predicates."""
+        """Specialize kernels on replayable tensor-descriptor predicates;
+        ``alignments``: the base alignments (bytes) a descriptor of the
+        tensor can need (a TMA map's 16; a Gluon ring's padded E2M1 slot's
+        too, ``gluon_ops.padded_fp4_load``)."""
         if not tensor_descriptor_supports_dtype(fake_tensor.dtype):
             # No descriptor takes this tensor (``TensorDescriptorIndexingStrategy``
             # declines it), so its layout cannot change the code.
@@ -2051,7 +2124,11 @@ class CompileEnvironment:
         # their existing legality checks and must not acquire this runtime
         # specialization.
         alignment_keys = (
-            self.tensor_descriptor_alignment_keys(fake_tensor)
+            [
+                key
+                for alignment in alignments
+                for key in self.tensor_descriptor_alignment_keys(fake_tensor, alignment)
+            ]
             if self.backend.uses_triton_compiler and self.device.type in ("cuda", "xpu")
             else ()
         )
@@ -2101,9 +2178,9 @@ class CompileEnvironment:
 
     def _prefetch_alignment_keys(
         self, fake_tensor: torch.Tensor
-    ) -> tuple[tuple[Source, bool | str], ...]:
+    ) -> tuple[tuple[Source, bool | str, int], ...]:
         keys = self.tensor_descriptor_alignment_keys(fake_tensor)
-        return ((keys[0][0], False), *keys[1:]) if keys else ()
+        return ((keys[0][0], False, keys[0][2]), *keys[1:]) if keys else ()
 
     def register_native_packed_mxfp8_guard(self, fake_tensor: torch.Tensor) -> None:
         """Key the bound kernel on what the native packed MXFP8 lowering
@@ -2182,14 +2259,21 @@ class CompileEnvironment:
                 self._reported_descriptor_refusals.update((site, name) for name in new)
                 warning(exc.HostCallDropsTensorDescriptors(str(site), ", ".join(new)))
 
-    def tensor_descriptor_base_is_aligned(self, fake_tensor: torch.Tensor) -> bool:
-        """Whether a tensor descriptor can prove its runtime base is 16B aligned."""
-        keys = self.tensor_descriptor_alignment_keys(fake_tensor)
+    def tensor_descriptor_base_is_aligned(
+        self, fake_tensor: torch.Tensor, alignment: int = DESCRIPTOR_BASE_ALIGNMENT
+    ) -> bool:
+        """Whether a tensor descriptor can prove its runtime base is
+        ``alignment``-byte aligned (a TMA map's 16 by default)."""
+        keys = self.tensor_descriptor_alignment_keys(fake_tensor, alignment)
         bound = self.bound_tensor_descriptor_alignments
         if keys and all(key in bound for key in keys):
             return all(bound[key] for key in keys)
         runtime_value = self.runtime_value_for_tensor(fake_tensor)
-        if _concrete_tensor_base_is_aligned(runtime_value):
+        # (An unkeyed runtime value proves only a TMA map's base: a wider
+        # alignment needs its key.)
+        if alignment == DESCRIPTOR_BASE_ALIGNMENT and (
+            _concrete_tensor_satisfies_alignment_guard(runtime_value, False)
+        ):
             return True
         if isinstance(runtime_value, torch.Tensor):
             return False
@@ -2201,7 +2285,7 @@ class CompileEnvironment:
         storage_offset = fake_tensor.storage_offset()
         return (
             isinstance(storage_offset, int)
-            and (storage_offset * fake_tensor.element_size()) % 16 == 0
+            and (storage_offset * fake_tensor.element_size()) % alignment == 0
         )
 
     def _tensor_input_storage_owners(
@@ -2337,13 +2421,14 @@ class CompileEnvironment:
         )
 
     def tensor_descriptor_alignment_keys(
-        self, fake_tensor: torch.Tensor
-    ) -> tuple[tuple[Source, bool | str], ...]:
-        """The alignment guards a descriptor of ``fake_tensor`` needs, empty
-        when none proves its base 16-byte aligned.
+        self, fake_tensor: torch.Tensor, alignment: int = DESCRIPTOR_BASE_ALIGNMENT
+    ) -> tuple[tuple[Source, bool | str, int], ...]:
+        """The alignment guards a descriptor of ``fake_tensor`` needs for an
+        ``alignment``-byte aligned base (the keys' last item; a TMA map's 16
+        by default), empty when none proves it.
 
         First its owner's (``_tensor_alignment_owner``, when ``fake_tensor``
-        starts a multiple of 16 bytes past it): the owner's base, and whether
+        starts a multiple of the alignment past it): the owner's base, and whether
         ``fake_tensor`` is a view derived from it at a constant traced storage
         offset.  Such a view's guard also requires the input at a zero storage
         offset: there the view's storage offset, which the trace fixes, is its
@@ -2354,17 +2439,21 @@ class CompileEnvironment:
         distance past the owner's offset in one of their storages, so its base
         residue is the distance's when every storage base is aligned."""
         owner = self._tensor_alignment_owner(fake_tensor)
-        if owner is None or owner[1] % 16 != 0:
+        if owner is None or owner[1] % alignment != 0:
             return ()
         source, _, candidates = owner
         key = (
             source,
             source != self.tensor_input_source(fake_tensor)
             and not _storage_offset_is_symbolic(fake_tensor),
+            alignment,
         )
         if len(candidates) == 1:
             return (key,)
-        return (key, *((input_, STORAGE_BASE_ALIGNMENT) for input_ in candidates))
+        return (
+            key,
+            *((input_, STORAGE_BASE_ALIGNMENT, alignment) for input_ in candidates),
+        )
 
     def tensor_descriptor_alignment_source(
         self, fake_tensor: torch.Tensor
@@ -2383,7 +2472,7 @@ class CompileEnvironment:
     ) -> None:
         """Capture descriptor base-alignment facts for this bound kernel."""
         self.bound_tensor_descriptor_alignments = {
-            key: _concrete_tensor_satisfies_alignment_guard(value, key[1])
+            key: _concrete_tensor_satisfies_alignment_guard(value, key[1], key[2])
             for key in self.tensor_descriptor_alignment_guards
             if (value := _replay_tensor_input_source(key[0], root_values)) is not None
         }
@@ -2654,6 +2743,17 @@ class CompileEnvironment:
             self.host_changed_tensor_storage = True
             self._invalidate_tensor_storage_provenance(changed)
 
+    def tensor_may_have_host_write(self, tensor: torch.Tensor) -> bool:
+        # A host selection can return the tensor itself, so even a write
+        # that left the sample unchanged may change its rank on reuse.
+        return tensor in self.host_written_tensors or any(
+            any(
+                owner is tensor
+                for owner in self._joined_tensor_metadata_owners.get(receiver, ())
+            )
+            for receiver in self.host_written_tensors
+        )
+
     def tensor_layout_alternatives(
         self, tensor: torch.Tensor
     ) -> tuple[torch.Tensor, ...] | None:
@@ -2682,7 +2782,8 @@ class CompileEnvironment:
         host code points no tensor at another storage
         (``host_changed_tensor_storage``): its own and, where a host
         selection merged tensors into it, the storage of each of them,
-        through nested selections.
+        through nested selections. Include possible bases of computed
+        subscripts and reshapes even if the example took a copy.
 
         A view of a selection shares them, and they stay recorded behind a
         call of the host code at which ``tensor_storage_provenance`` discards
@@ -2695,6 +2796,8 @@ class CompileEnvironment:
             if storage in found:
                 continue
             found[storage] = None
+            if storage not in self._fresh_allocation_storages:
+                pending.extend(self.host_subscript_bases.get(storage, ()))
             pending.extend(
                 original
                 for _owner, original in self._joined_tensor_storage_owners.get(
@@ -2855,8 +2958,6 @@ class CompileEnvironment:
         reach.  Symbolic strides count when the generated wrapper lays the
         tensor out from its sizes; the order is taken only where it is
         provable, never guarded."""
-        from torch.fx.experimental.symbolic_shapes import statically_known_true
-
         if self.allocation_is_non_overlapping(tensor):
             return True
         if not self.traced_strides_hold(tensor):
@@ -3179,7 +3280,11 @@ class CompileEnvironment:
             for value in pytree.tree_leaves(inputs)
             if isinstance(value, torch.Tensor)
         }
-        if input_storages & self._runtime_layout_storages:
+        if runtime_inputs := input_storages & self._runtime_layout_storages:
+            # A host branch can select the receiver itself. For instance
+            # flattening one branch makes a copy and the other is contiguous.
+            bases = runtime_inputs & self.host_subscript_bases.keys()
+            bases.update(runtime_inputs & self._joined_tensor_storage_owners.keys())
             for value in pytree.tree_leaves(result):
                 if (
                     isinstance(value, torch.Tensor)
@@ -3188,6 +3293,92 @@ class CompileEnvironment:
                     # Views already share their source's marker. The host-call
                     # snapshot separately handles mutations of existing inputs.
                     self.mark_runtime_tensor_layout(value)
+                    # reshape/contiguous may copy in the trace but return a
+                    # view at launch. A proven fresh allocation stops the
+                    # walk in tensor_storage_alternatives.
+                    if bases:
+                        self.host_subscript_bases.setdefault(
+                            value.untyped_storage(), set()
+                        ).update(bases)
+
+    def host_layout_field(
+        self,
+        sample: int | torch.SymInt | None,
+        *,
+        key: tuple[object, ...] | None = None,
+        size: bool = False,
+    ) -> torch.SymInt:
+        """A fresh host result that can size a tensor independently of the key."""
+        if sample is None:
+            field = self.create_unbacked_symint()
+        else:
+            hint = self.size_hint(sample)
+            if size:
+                hint = max(1, hint)
+            field = (
+                self.create_unbacked_symint(hint)
+                if key is None
+                else self.cached_create_unbacked_symint(key, hint)
+            )
+        self.host_layout_samples[_symint_sympy_symbol(field)] = (
+            _to_sympy(sample) if sample is not None else None
+        )
+        return field
+
+    def host_subscript_tensor(
+        self,
+        node: ast.expr,
+        example: torch.Tensor,
+        *,
+        base: torch.Tensor,
+        selected_owners: list[torch.Tensor] | None = None,
+        repeated: bool = False,
+    ) -> torch.Tensor:
+        """Observe host geometry and keep possible owners for write tracking."""
+        # A comprehension can visit the same AST with different keys.
+        # Sizes, strides and offsets of separate elements are independent.
+        site = object() if repeated else node
+        sizes = tuple(
+            self.host_layout_field(
+                size, key=("host_subscript_size", site, i), size=True
+            )
+            for i, size in enumerate(example.shape)
+        )
+        strides = tuple(
+            self.host_layout_field(stride, key=("host_subscript_stride", site, i))
+            for i, stride in enumerate(example.stride())
+        )
+        offset = self.host_layout_field(
+            example.storage_offset(), key=("host_subscript_offset", site)
+        )
+        # Size the fake storage for the entire view. Metadata operations
+        # such as unsqueeze_ check that even its last element fits.
+        extent = (
+            offset
+            + 1
+            + sum(
+                (size - 1) * stride for size, stride in zip(sizes, strides, strict=True)
+            )
+        )
+        storage = torch.empty(extent, dtype=example.dtype, device=example.device)
+        result = storage.as_strided(sizes, strides, offset)
+        self.mark_runtime_tensor_layout(result)
+        self._runtime_layout_stride_symbols[result.untyped_storage()] = {
+            symbol for stride in strides for symbol in _symint_free_symbols(stride)
+        }
+        # Neither aliasing nor alignment follows from the example's storage.
+        self._invalidated_storage_provenance.add(result.untyped_storage())
+        owners = {base.untyped_storage()}
+        if selected_owners is None:
+            self.host_layout_bases[result.untyped_storage()] = (
+                self.host_layout_bases.get(base.untyped_storage(), base)
+            )
+        else:
+            # A selected call can allocate for the sample but return a view
+            # at launch. Its sample cannot prove disjointness from an input.
+            owners.update(t.untyped_storage() for t in selected_owners)
+        self.host_subscript_bases[result.untyped_storage()] = owners
+        return result
 
     def runtime_layout_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
         """Use actual host strides while preserving the fake storage alias."""
@@ -4926,7 +5117,14 @@ class CompileEnvironment:
         s: int | torch.SymInt,
         source: Source,
     ) -> int | torch.SymInt:
-        """Create a fresh SymInt in our ShapeEnv that mirrors a foreign one."""
+        """Create a fresh SymInt in our ShapeEnv that mirrors a foreign one.
+
+        Equal foreign expressions share the symbol.  A compound one (``s0 - 1``
+        for ``x[1:]``) gets one symbol for the whole expression, as every
+        dynamic size gets in the Inductor lowering's bind: host arithmetic on
+        it then folds the same way in both traces, which it would not over a
+        mirror of ``s0`` (``(s0 - 1) + 1`` would become ``s0``).
+        """
         if isinstance(s, int):
             return s
         outer_se = s.node.shape_env
@@ -4943,33 +5141,160 @@ class CompileEnvironment:
             return cached
         if free_unbacked_symbols(expr):
             result = self.create_unbacked_symint()
-        elif isinstance(expr, sympy.Symbol):
-            hint = int(shape_env_var_hints(outer_se)[expr])
+        else:
+            hint = int(expr.xreplace(shape_env_var_hints(outer_se)))
+            literal = foreign_literal(s)
+            if literal is not None:
+                # The capture specialized this size (pin_foreign_size).
+                return literal
+            if hint in (0, 1) and not expr.is_Symbol and outer_se.specialize_zero_one:
+                # Like the foreign ShapeEnv's own sizes of 0 or 1, a literal
+                # under a guard: as a symbol here, a size of 1 would meet our
+                # size-1 guards, which the lowering's placeholder does not.
+                # A plain symbol at 0 or 1 is no size (those are ints) but a
+                # stride or a number, which stays a symbol.  The Dynamo
+                # capture pins these before it binds (infer_output_spec).
+                return pin_foreign_size(s)
             new_expr = self.shape_env.create_symbol(
                 hint, source, dynamic_dim=DimDynamic.DYNAMIC
             )
             result = self.shape_env.create_symintnode(
                 new_expr, hint=hint, source=source
             )
-        else:
-            # A compound size (``s0 - 1`` for ``x[1:]``): mirror each foreign
-            # symbol, then rebuild the expression over the mirrors.  ``source``
-            # names this size, not its symbols, which get ephemeral sources.
-            hints = shape_env_var_hints(outer_se)
-            mirrors: dict[sympy.Basic, sympy.Basic] = {}
-            for symbol in expr.free_symbols:
-                assert isinstance(symbol, sympy.Symbol)
-                mirror = self._maybe_recreate_symint(
-                    outer_se.create_symintnode(symbol, hint=int(hints[symbol])),
-                    EphemeralSource(f"helion_foreign_{symbol}"),
-                )
-                assert isinstance(mirror, torch.SymInt)
-                mirrors[symbol] = mirror._sympy_()
-            result = self.shape_env.create_symintnode(
-                expr.xreplace(mirrors), hint=int(expr.xreplace(hints))
-            )
         self._foreign_symint_cache[cache_key] = result
         return result
+
+    def _recreate_foreign_strides(
+        self,
+        tensor: torch.Tensor,
+        sizes: tuple[int | torch.SymInt, ...],
+        source: Source,
+    ) -> tuple[int | torch.SymInt, ...]:
+        """The strides of foreign FakeTensor ``tensor``, whose sizes became
+        ``sizes`` here.
+
+        A stride that the foreign ShapeEnv proves dense over the next dim
+        (``s2*Max(1, s1 - 1)`` for ``x[:, 1:] * 2``) is that product of our
+        values, so the input stays as provably contiguous as it is there, also
+        where a size became a symbol of its own.  Any other stride is rebuilt
+        over the symbols that our sizes mirror (``2*s1`` for ``x[::2]``), or
+        else is a symbol of its own, like a size.
+        """
+        strides: list[int | torch.SymInt] = []
+        for dim in reversed(range(tensor.ndim)):
+            # A stride that the capture specialized (pin_foreign_size) is
+            # its literal, like a size, and so is an int.
+            value = foreign_literal(tensor.stride(dim))
+            if value is None:
+                stride = typing.cast("torch.SymInt", tensor.stride(dim))
+                if dim + 1 < tensor.ndim:
+                    value = self._foreign_dense_stride(
+                        stride,
+                        tensor.stride(dim + 1),
+                        tensor.size(dim + 1),
+                        strides[-1],
+                        sizes[dim + 1],
+                    )
+                if value is None:
+                    value = self._foreign_stride(
+                        stride,
+                        TensorPropertySource(source, TensorProperty.STRIDE, dim),
+                    )
+            strides.append(value)
+        return tuple(reversed(strides))
+
+    @staticmethod
+    def _foreign_dense_stride(
+        stride: torch.SymInt,
+        inner_stride: int | torch.SymInt,
+        inner_size: int | torch.SymInt,
+        our_inner_stride: int | torch.SymInt,
+        our_inner_size: int | torch.SymInt,
+    ) -> int | torch.SymInt | None:
+        """Our ``stride`` where the foreign ShapeEnv proves it is
+        ``inner_stride * inner_size`` (or ``* Max(1, inner_size)``), else None."""
+        outer_se = stride.node.shape_env
+        assert outer_se is not None
+        expr = stride.node.expr
+        inner = _to_sympy(inner_stride)
+        size = _to_sympy(inner_size)
+        for product, ours in (
+            (sympy.Mul(inner, size), our_inner_size),
+            (
+                sympy.Mul(inner, Max(sympy.Integer(1), size)),
+                torch.sym_max(1, our_inner_size),
+            ),
+        ):
+            if expr == product or outer_se._maybe_evaluate_static(
+                sympy.Eq(expr, product)
+            ):
+                return our_inner_stride * ours
+        return None
+
+    def _foreign_stride(
+        self, stride: torch.SymInt, source: Source
+    ) -> int | torch.SymInt:
+        """A foreign stride that is no literal and not dense
+        (``_recreate_foreign_strides``), rebuilt over the values of our sizes
+        where it can be (``2*s1`` for ``x[::2]``, ``s1`` for ``x[:, 1:]`` of
+        size ``s1 - 1``)."""
+        outer_se = stride.node.shape_env
+        assert outer_se is not None
+        expr = typing.cast("sympy.Expr", stride.node.expr)
+        if free_unbacked_symbols(expr):
+            return self._maybe_recreate_symint(stride, source)
+        hint = int(
+            typing.cast("sympy.Integer", expr.xreplace(shape_env_var_hints(outer_se)))
+        )
+        values = self._foreign_symbol_values(outer_se, expr.free_symbols)
+        if values is not None:
+            # Not through the cache: a later size of this expression is a
+            # symbol of its own.
+            rebuilt = typing.cast("sympy.Expr", expr.xreplace(values))
+            return self.shape_env.create_symintnode(rebuilt, hint=hint)
+        # Not the source of this stride: an explicit read of it, whose
+        # symbol the lowering creates alone, would then take another name.
+        # That holds for a plain caller symbol that no size names as well
+        # (the step of x[:, ::2]).
+        stride_source = EphemeralSource(f"helion_foreign_stride_{source.name}")
+        return self.shape_env.create_symintnode(
+            self.shape_env.create_symbol(
+                hint, stride_source, dynamic_dim=DimDynamic.DYNAMIC
+            ),
+            hint=hint,
+            source=stride_source,
+        )
+
+    def _foreign_symbol_values(
+        self, outer_se: ShapeEnv, symbols: typing.Iterable[sympy.Basic]
+    ) -> dict[sympy.Basic, sympy.Expr] | None:
+        """Our values of foreign ``symbols``: the symbol mirroring it, or one
+        solved from a compound size it is added to (``s1`` is ``w + 1`` where
+        ``s1 - 1`` became ``w``); None if one has neither."""
+        cache = {
+            expr: typing.cast("sympy.Expr", value._sympy_())
+            for (env_id, expr), value in self._foreign_symint_cache.items()
+            if env_id == id(outer_se) and isinstance(value, torch.SymInt)
+        }
+        values: dict[sympy.Basic, sympy.Expr] = {}
+        for symbol in symbols:
+            value = cache.get(typing.cast("sympy.Expr", symbol))
+            if value is None:
+                for size, ours in cache.items():
+                    rest = sympy.Add(size, -typing.cast("sympy.Expr", symbol))
+                    if (
+                        symbol in size.free_symbols
+                        and symbol not in rest.free_symbols
+                        and rest.free_symbols <= cache.keys()
+                    ):
+                        value = typing.cast(
+                            "sympy.Expr", sympy.Add(ours, -rest.xreplace(cache))
+                        )
+                        break
+                else:
+                    return None
+            values[symbol] = value
+        return values
 
     def _to_fake_tensor(self, tensor: torch.Tensor, source: Source) -> torch.Tensor:
         assert CompileEnvironment.current() is self
@@ -4988,13 +5313,7 @@ class CompileEnvironment:
                 )
                 for i, s in enumerate(tensor.size())
             )
-            new_strides = tuple(
-                self._maybe_recreate_symint(
-                    s,
-                    TensorPropertySource(source, TensorProperty.STRIDE, i),
-                )
-                for i, s in enumerate(tensor.stride())
-            )
+            new_strides = self._recreate_foreign_strides(tensor, new_sizes, source)
             result = torch.empty_strided(
                 new_sizes,
                 new_strides,
@@ -5122,7 +5441,9 @@ class CompileEnvironment:
             assert isinstance(symbol, sympy.Symbol)
             self.tunable_symbols.add(symbol)
 
-    def tunable_default_hint(self, expr: sympy.Basic) -> int | None:
+    def tunable_default_hint(
+        self, expr: sympy.Basic, *, minimum: int = 2
+    ) -> int | None:
         """``expr`` evaluated with every ``hl.register_tunable`` symbol at its default.
 
         A tunable-sized extent (a split-K factor sizing a workspace's
@@ -5130,7 +5451,8 @@ class CompileEnvironment:
         its range and default, and seeds size their loops over it from that
         default rather than from the generic unbacked hint of 8192. Only
         expressions whose free symbols are all integer tunables qualify; the
-        result stays above one, clear of singleton special cases.
+        default floor avoids singleton special cases in size hints.
+        Region accounting can request a floor of one to count a single lane.
         """
         if not self.is_tunable_expr(expr):
             return None
@@ -5157,11 +5479,11 @@ class CompileEnvironment:
             default = fragment.default()
             if type(default) is not int:
                 return None
-            substitutions[symbol] = sympy.Integer(max(default, 2))
+            substitutions[symbol] = sympy.Integer(max(default, minimum))
         hinted = sympy.sympify(expr.xreplace(substitutions))
         if not isinstance(hinted, sympy.Integer):
             return None
-        return max(int(hinted), 2)
+        return max(int(hinted), minimum)
 
     def record_host_helper_call(
         self, result: torch.SymInt, operation: str, args: Sequence[object]
@@ -5200,8 +5522,7 @@ class CompileEnvironment:
         that a config gives each block its size without the host function. A
         symbolic one (a block size derived from another, ``block_size=rows //
         2``; an int argument; an input size that is not specialized) is
-        resolved inside the host function alone (KNOWN_GAPS.md,
-        compiler-seeds-ranked-outside-the-host-function)."""
+        resolved inside the host function during ranking and codegen."""
         return all(
             not isinstance(info.block_size_source, FixedBlockSizeSource)
             or isinstance(info.block_size_source.value, int)
@@ -6471,9 +6792,11 @@ def warn_oversized_thread_tensor(config: Config, threads: int, limit: int) -> No
 def _symint_sympy_expr(x: torch.SymInt) -> sympy.Expr:
     """Narrow ``x._sympy_()`` to ``sympy.Expr``.
 
-    A ``torch.SymInt`` is always backed by a ``sympy.Expr`` at runtime.  Newer
-    torch annotates ``_sympy_()`` as returning the wider ``sympy.Basic``, so this
-    re-establishes the narrower type the rest of the compiler relies on.
+    A ``torch.SymInt`` is backed by a ``sympy.Expr`` at runtime, but for the one of a
+    tunable that is a bool or a number (``EnumFragment((True, 2))``): its value is a
+    condition, on which this raises.  Newer torch annotates ``_sympy_()`` as returning
+    the wider ``sympy.Basic``, so this re-establishes the narrower type the rest of the
+    compiler relies on.
     """
     expr = x._sympy_()
     assert isinstance(expr, sympy.Expr)

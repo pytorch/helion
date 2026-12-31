@@ -11,6 +11,9 @@ import helion
 from helion._compiler.cute import cute_flash as flash
 from helion._compiler.cute.autotune.flash_surface import _cute_flash_autotune_fragments
 from helion._testing import cpu_render_target
+from helion._testing import import_example
+from helion._testing import patch_cute_mma_support
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_flash import causal_stateful_spec as _spec
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
@@ -155,3 +158,203 @@ def test_cache_identity_changes_without_layout_or_default_changes() -> None:
 def test_detector_proof_remains_required() -> None:
     spec = _spec(128, 32, torch.float16, proof=False)
     assert spec.autotune_seed_configs() == _old_seeds(spec)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("minor", [0, 7])
+def test_sm107_flash_leads_survive_transfer(causal: bool, minor: int) -> None:
+    attention = import_example("attention")
+    kernel = attention.causal_attention_output if causal else attention.attention_output
+    # Test the last complete query pair below the causal cutoff. For
+    # dense attention keep a full-tile length other than the measured 4096.
+    length = 4352 if causal else 6144
+    args = tuple(
+        torch.empty(4, 16, length, 128, dtype=torch.bfloat16) for _ in range(3)
+    )
+    with patch_cute_mma_support():
+        spec = cpu_bind(
+            kernel, args, capability=(10, minor), num_sm=212 if minor == 7 else 148
+        ).config_spec
+        assert spec.cute_flash_search_enabled
+        assert spec.default_config().config[flash.FLASH_ROWMAX_KEY] == "software"
+        if minor == 0:
+            assert not spec.autotuner_lead_seeds
+            return
+        first, second = spec.autotuner_lead_seeds
+        assert first.config["block_sizes"] is not second.config["block_sizes"]
+        generation = spec.create_config_generation()
+        seeds = generation.seed_flat_config_pairs()
+        transferred = []
+        for lead in (first, second):
+            assert lead in spec.compiler_seed_configs
+            pair = generation.transfer_seed(lead)
+            assert pair is not None
+            assert pair in seeds
+            transferred.append(pair[1].config)
+        values, sibling = transferred
+        assert values[flash.FLASH_PERSISTENT_KEY] is causal
+        if causal:
+            assert values[flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4"
+            assert values[flash.FLASH_KV_STAGE_KEY] == 3
+            assert values[flash.FLASH_ROWMAX_KEY] == "tmem"
+            assert values[flash.FLASH_PERSISTENT_LOOP_KEY] == "clc"
+            assert values[flash.FLASH_EXP2_PACKET_KEY] == (
+                "causal_hd128_resident3_013_prefetch2_xu_early_acquire"
+            )
+            assert sibling[flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4"
+            assert not sibling[flash.FLASH_PERSISTENT_KEY]
+            assert sibling[flash.FLASH_SOFTMAX_LOWERING_KEY] == "resident_stateful"
+            assert sibling[flash.FLASH_ROWMAX_KEY] == "tmem"
+            assert sibling[flash.FLASH_KV_STAGE_KEY] == 5
+            assert sibling[flash.FLASH_O_OVER_Q_KEY] is True
+            assert sibling[flash.FLASH_SOFTMAX_REGS_KEY] == 200
+            assert sibling[flash.FLASH_CAUSAL_LPT_SWIZZLE_KEY] == 16
+            assert sibling[flash.FLASH_EARLY_PROLOGUE_LOADS_KEY]
+            assert sibling[flash.FLASH_ROW_SUM_SCHEDULE_KEY] == "post_acquire"
+            parent = _three_stage(sibling)
+            assert any(config.config == parent for _, config in seeds)
+            # The narrow schedule exists here, but CLC still has priority.
+            narrow = _narrow_stateful(parent)
+            assert any(config.config == narrow for _, config in seeds)
+        else:
+            assert values[flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4_2cta"
+            assert values[flash.FLASH_KV_STAGE_KEY] == 6
+            assert values[flash.FLASH_ROWMAX_KEY] == "software"
+            assert values[flash.FLASH_SOFTMAX_LOWERING_KEY] == "resident_value_graph"
+            assert sibling == values | {flash.FLASH_PERSISTENT_KEY: True}
+
+
+def test_sm107_causal_lead_omits_wide_order_for_few_heads() -> None:
+    kernel = import_example("attention").causal_attention_output
+    args = tuple(torch.empty(1, 8, 4096, 128, dtype=torch.bfloat16) for _ in range(3))
+    with patch_cute_mma_support():
+        spec = cpu_bind(kernel, args, capability=(10, 7)).config_spec
+    (lead,) = spec.autotuner_lead_seeds
+    assert lead.get(flash.FLASH_PERSISTENT_LOOP_KEY) == "clc"
+
+
+def _three_stage(lead: dict[str, object]) -> dict[str, object]:
+    return lead | {flash.FLASH_KV_STAGE_KEY: 3, flash.FLASH_O_OVER_Q_KEY: False}
+
+
+def _narrow_stateful(wide: dict[str, object]) -> dict[str, object]:
+    return wide | {
+        flash.FLASH_CAUSAL_LPT_SWIZZLE_KEY: 8,
+        flash.FLASH_SOFTMAX_REGS_KEY: 152,
+        flash.FLASH_EARLY_PROLOGUE_LOADS_KEY: False,
+    }
+
+
+@pytest.mark.parametrize(
+    "batch,heads,length,wide_depth",
+    [
+        (1, 16, 4608, 3),
+        (2, 12, 4608, 3),
+        (2, 16, 4864, 5),
+        (8, 16, 4608, 5),
+        (4, 16, 5120, 5),
+        (4, 16, 6144, 5),
+        (4, 16, 8192, 5),
+    ],
+)
+def test_sm107_long_causal_leads_compare_stateful_schedules(
+    batch: int, heads: int, length: int, wide_depth: int
+) -> None:
+    kernel = import_example("attention").causal_attention_output
+    args = tuple(
+        torch.empty(batch, heads, length, 128, dtype=torch.bfloat16) for _ in range(3)
+    )
+    with patch_cute_mma_support():
+        spec = cpu_bind(kernel, args, capability=(10, 7), num_sm=212).config_spec
+        assert spec.default_config() == spec.autotune_reference_config()
+        narrow, wide, clc = spec.autotuner_lead_seeds
+        assert clc.get(flash.FLASH_PERSISTENT_LOOP_KEY) == "clc"
+        generation = spec.create_config_generation()
+        pairs = generation.seed_flat_config_pairs()
+        actual = []
+        for lead in (narrow, wide, clc):
+            pair = generation.transfer_seed(lead)
+            assert pair is not None and pair in pairs
+            actual.append(pair[1].config)
+        assert actual[2][flash.FLASH_PERSISTENT_LOOP_KEY] == "clc"
+        assert actual[1][flash.FLASH_SOFTMAX_LOWERING_KEY] == "resident_stateful"
+        assert actual[1][flash.FLASH_CAUSAL_LPT_SWIZZLE_KEY] == 16
+        assert actual[1][flash.FLASH_SOFTMAX_REGS_KEY] == 200
+        assert actual[1][flash.FLASH_EARLY_PROLOGUE_LOADS_KEY]
+        assert actual[1][flash.FLASH_KV_STAGE_KEY] == wide_depth
+        assert actual[1][flash.FLASH_O_OVER_Q_KEY] is (wide_depth == 5)
+        assert actual[0] == _narrow_stateful(actual[1]) | {
+            flash.FLASH_KV_STAGE_KEY: 4,
+            flash.FLASH_O_OVER_Q_KEY: True,
+        }
+        for lead in actual[:2]:
+            assert any(config.config == _three_stage(lead) for _, config in pairs)
+
+
+@pytest.mark.parametrize("length,depth", [(3840, 3), (4096, 5)])
+def test_sm107_causal_wide_pipeline_depth(length: int, depth: int) -> None:
+    kernel = import_example("attention").causal_attention_output
+    args = tuple(
+        torch.empty(4, 16, length, 128, dtype=torch.bfloat16) for _ in range(3)
+    )
+    with patch_cute_mma_support():
+        spec = cpu_bind(kernel, args, capability=(10, 7), num_sm=212).config_spec
+        clc, wide = spec.autotuner_lead_seeds
+        assert clc.get(flash.FLASH_PERSISTENT_LOOP_KEY) == "clc"
+        assert clc.get(flash.FLASH_KV_STAGE_KEY) == 3
+        assert not clc.get(flash.FLASH_O_OVER_Q_KEY)
+        assert wide.get(flash.FLASH_KV_STAGE_KEY) == depth
+        assert wide.get(flash.FLASH_O_OVER_Q_KEY) is (depth == 5)
+        assert spec.default_config() == spec.autotune_reference_config()
+
+
+def test_sm107_causal_depth_falls_back_without_query_storage() -> None:
+    kernel = import_example("attention").causal_attention_output
+    args = tuple(torch.empty(4, 16, 6400, 128, dtype=torch.bfloat16) for _ in range(3))
+    with (
+        patch_cute_mma_support(),
+        patch.object(flash, "_flash_o_over_q_supported", return_value=False),
+    ):
+        spec = cpu_bind(kernel, args, capability=(10, 7), num_sm=212).config_spec
+        narrow, wide, clc = spec.autotuner_lead_seeds
+        assert clc.get(flash.FLASH_PERSISTENT_LOOP_KEY) == "clc"
+        for lead, width in ((narrow, 8), (wide, 16)):
+            assert lead.get(flash.FLASH_CAUSAL_LPT_SWIZZLE_KEY) == width
+            assert lead.get(flash.FLASH_KV_STAGE_KEY) == 3
+            assert not lead.get(flash.FLASH_O_OVER_Q_KEY)
+
+
+@pytest.mark.parametrize("length,num_sm", [(6144, 148), (16384, 212)])
+def test_sm107_causal_without_eight_head_seed_keeps_clc_first(
+    length: int, num_sm: int
+) -> None:
+    # The wave and cache estimates both skip width eight on these grids.
+    kernel = import_example("attention").causal_attention_output
+    args = tuple(
+        torch.empty(4, 16, length, 128, dtype=torch.bfloat16) for _ in range(3)
+    )
+    with patch_cute_mma_support():
+        spec = cpu_bind(kernel, args, capability=(10, 7), num_sm=num_sm).config_spec
+        clc, wide = spec.autotuner_lead_seeds
+        generation = spec.create_config_generation()
+        seeds = generation.seed_flat_config_pairs()
+        first = generation.transfer_seed(clc)
+        second = generation.transfer_seed(wide)
+        assert first is not None and first in seeds
+        assert second is not None and second in seeds
+        assert first[1].get(flash.FLASH_PERSISTENT_LOOP_KEY) == "clc"
+        assert second[1].get(flash.FLASH_CAUSAL_LPT_SWIZZLE_KEY) == 16
+        narrow = _narrow_stateful(_three_stage(second[1].config))
+        assert all(config.config != narrow for _, config in seeds)
+
+
+@pytest.mark.parametrize("head_dim,dtype", [(64, torch.bfloat16), (128, torch.float16)])
+def test_sm107_flash_lead_requires_bf16_head_dim_128(
+    head_dim: int, dtype: torch.dtype
+) -> None:
+    kernel = import_example("attention").attention_output
+    args = tuple(torch.empty(4, 16, 6144, head_dim, dtype=dtype) for _ in range(3))
+    with patch_cute_mma_support():
+        spec = cpu_bind(kernel, args, capability=(10, 7)).config_spec
+        assert spec.cute_flash_search_enabled
+        assert not spec.autotuner_lead_seeds

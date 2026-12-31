@@ -20,6 +20,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_inductor_epilogues import INDUCTOR_EPILOGUES
 from helion._testing.cute_inductor_epilogues import InductorEpilogue
 from helion._testing.cute_inductor_epilogues import inductor_epilogue_args
+from helion._testing.cute_inductor_epilogues import masked_mm_into
 import helion.language as hl
 
 pytestmark = [
@@ -611,3 +612,24 @@ def test_general_fx_epilogue_bool_ordered_compare_and_extrema_match_torch() -> N
         + torch.minimum(a_ref, b_ref).float() * 32.0
     )
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+def test_mask_of_whole_tiles_that_threads_store() -> None:
+    g = torch.Generator(DEVICE).manual_seed(0)
+    a, b = (
+        torch.randint(-1, 2, size, device=DEVICE, generator=g).bfloat16()
+        for size in ((256, 1024), (1024, 128))
+    )
+    mask = torch.rand((256, 128), device=DEVICE, generator=g) < 0.5
+    out = torch.empty((256, 128), dtype=torch.bfloat16, device=DEVICE)
+    bound = masked_mm_into.bind((a, b, mask, out))
+    direct = helion.Config(
+        block_sizes=[128, 64, 64],
+        pid_type="flat",
+        tcgen05_ab_stages=4,
+        tcgen05_c_store_mode="direct",
+    )
+    for config in (bound.config_spec.default_config(), direct):
+        out.fill_(float("nan"))
+        bound.compile_config(config)(a, b, mask, out)
+        assert torch.equal(out, (a @ b).masked_fill(mask, 0.0))

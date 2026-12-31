@@ -26,6 +26,7 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.loop_dependency_checker import intra_loop_raw_reread_block_ids
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
@@ -438,6 +439,31 @@ def test_a_pointer_hazard_follows_a_cute_barrier(fn: object, read: str) -> None:
     barrier = "cute.arch.sync_threads()"
     assert code.count(barrier) == 1, code
     assert code.index(barrier) < code.index(read), code
+
+
+def _pointer_store_in_a_loop_of_each_element(
+    x: torch.Tensor,
+    scratch: torch.Tensor,
+    dev_ptrs: torch.Tensor,
+    example: torch.Tensor,
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    hl.specialize(dev_ptrs.size(0))
+    for c in hl.tile(x.size(0)):
+        for _ in hl.grid((x[c] > 0).to(torch.int32)):
+            tensors = hl.stacktensor_like(example, dev_ptrs[:])
+            tensors[c] = x[None, c]
+            out[c] = scratch[c] + 1
+    return out
+
+
+@skipUnlessBackends(["cute"])
+@skipIfRefEager("ref-eager mode generates no code")
+def test_a_pointer_hazard_is_refused_in_a_loop_that_a_thread_may_skip() -> None:
+    # A barrier ahead of the load would hang the threads that run no iteration, and
+    # CuTe's own barrier pass does not see that the store may reach ``scratch``.
+    with pytest.raises(exc.BackendUnsupported, match="that some threads may skip"):
+        _pointer_code(_pointer_store_in_a_loop_of_each_element)
 
 
 @skipUnlessBackends(["cute"])

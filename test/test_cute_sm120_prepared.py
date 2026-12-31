@@ -720,6 +720,7 @@ def test_prepared_plan_compiles_for_sm120a(plan) -> None:
     } == {kind}
 
 
+@pytest.mark.sm120
 @pytest.mark.cuda
 @onlyBackends(["cute"])
 @skipIfFn(not_sm120, "needs SM120 hardware")

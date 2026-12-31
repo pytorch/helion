@@ -45,7 +45,11 @@ if TYPE_CHECKING:
     from helion.runtime.config import Config
     from helion.runtime.kernel import BoundKernel
 
-pytestmark = pytest.mark.cpu_only
+# (Module-wide: the tests share their bound kernels.)
+pytestmark = [
+    pytest.mark.cpu_only,
+    pytest.mark.usefixtures("seeds_by_structure"),
+]
 
 POLICY_FILE = Path(policy_module.__file__).parent / "policies/b200-fullset-round7.json"
 # The switch of the policy's first move and the ones it turns on with it,

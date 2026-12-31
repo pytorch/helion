@@ -85,6 +85,7 @@ def _config(threads: int) -> helion.Config:
     )
 
 
+@pytest.mark.usefixtures("seeds_by_structure")
 def test_additive_prefix_seeds_render_their_requested_geometry() -> None:
     bound = cpu_bind(_flat, (torch.empty((4, 352), dtype=torch.int32),))
     seeds = [

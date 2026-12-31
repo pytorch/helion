@@ -2760,6 +2760,26 @@ class TestSettingsEnv(TestCase):
 
         self.assertEqual(config["block_sizes"][:2], [64, 64])
 
+    def test_halve_block_sizes_halves_each_block_once(self) -> None:
+        def halved(sizes: list[int], *, pin: int | None = None, bound: bool = False):
+            spec = ConfigSpec(backend=TritonBackend())
+            for i in range(len(sizes)):
+                outer = i - 1 if bound and i else None
+                spec.block_sizes.append(
+                    BlockSizeSpec(block_id=i, size_hint=1024, bounded_by_block_id=outer)
+                )
+            if pin is not None:
+                spec.block_sizes[pin].pin_structurally(sizes[pin], reason="a test")
+            config = spec.halve_block_sizes(helion.Config(block_sizes=sizes))
+            return config and config["block_sizes"]
+
+        self.assertEqual(halved([32, 8]), [16, 4])
+        self.assertEqual(halved([1, 16, 16]), [1, 8, 8])
+        self.assertEqual(halved([32, 16], pin=1), [16, 16])
+        # The outer block bounds the inner one, which is not halved twice for it.
+        self.assertEqual(halved([32, 32], bound=True), [16, 16])
+        self.assertIsNone(halved([1, 1]))
+
     def test_block_size_declared_ceiling_outlives_the_dimension_hint(self) -> None:
         from helion.autotuner.config_spec import BlockSizeSpec
 
@@ -4362,9 +4382,9 @@ class TestCuteTcgen05ConfigSpecSplit(TestCase):
             b200_capacity_bytes - TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
         )
         cases = (
-            (TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT, 7, True, 232_448),
-            (TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE, 6, True, 214_016),
-            (TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE, 7, False, 246_784),
+            (TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT, 7, True, 232_036),
+            (TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE, 6, True, 213_604),
+            (TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE, 7, False, 246_372),
         )
         for source_m_tile, ab_stages, should_fit, required_bytes in cases:
             with self.subTest(

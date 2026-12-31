@@ -26,6 +26,7 @@ from .utils import is_full_slice
 
 if TYPE_CHECKING:
     import ast
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
     import contextlib
@@ -595,6 +596,11 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def lowers_device_assertions(self) -> bool:
+        """Whether device code can check a value (``torch._assert_async``)."""
+        return False
+
+    @property
     def lowers_histogram(self) -> bool:
         """Whether ``hl.histogram`` lowers on the device."""
         return False
@@ -609,6 +615,15 @@ class Backend(abc.ABC):
         tensor.  A backend that returns True lowers the call, its
         ``extra_mask`` included, or refuses by name the forms it does not
         take."""
+        return False
+
+    @property
+    def masks_dots_after_planning(self) -> bool:
+        """Whether the backend masks the operands of an ``hl.dot`` that may hold
+        inf or NaN past its K tile only once its planners have seen the graph
+        (``mask_bare_dot_operands``).  CuTe finds an attention by its
+        ``hl.dot(p, v)`` and Metal a 4-bit weight by the operand that unpacks
+        it. Neither knows them with ``_mask_to(p, 0)`` in place of ``p``."""
         return False
 
     @property
@@ -710,9 +725,12 @@ class Backend(abc.ABC):
 
     @property
     def requires_merged_reduction_dims(self) -> bool:
-        """Whether a multi-dim reduction chain ``merge_reduction_dims`` cannot
-        flatten is a refusal (``BackendUnsupported``) rather than lowered as
-        its chain of single-dim reductions, unless
+        """Whether ``merge_reduction_dims`` flattens the dims of a multi-dim
+        reduction wherever it can prove to: with everything else that is
+        computed along them, and for a chain of reductions that the kernel
+        writes itself.  A multi-dim ``any`` or ``all`` that it cannot flatten,
+        and any multi-dim reduction without ``static_shapes``, is then a
+        refusal (``BackendUnsupported``) unless
         ``defer_unmerged_reduction_chain`` requires a complete backend owner."""
         return False
 
@@ -816,6 +834,16 @@ class Backend(abc.ABC):
         Inductor renders alike.
         """
         return False
+
+    def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        """What to run instead of searching, before the user's overrides.
+
+        For example ``out[t] = table[ids[t]]`` can run with a packet per
+        thread instead of an element. Promoting that packet to the spec's
+        default instead would also change the search's accuracy baseline,
+        seed order and cache key. Leave those to ``ConfigSpec.default_config``.
+        """
+        return bound.config_spec.default_config()
 
     @property
     def falls_back_from_refused_default(self) -> bool:
@@ -1120,9 +1148,9 @@ class Backend(abc.ABC):
 
     def unpin_reference_tiles(
         self, spec: ConfigSpec, reference: Config
-    ) -> Config | None:
-        """An alternative reference template if a schedule pins the output tile."""
-        return None
+    ) -> list[Config]:
+        """Other reference templates, if a schedule pins the output tile."""
+        return []
 
     def config_value_priors(self, config_spec: ConfigSpec) -> dict[str, ValuePrior]:
         """Per-config-key priors that bias the autotuner's random exploration.
@@ -1252,6 +1280,9 @@ class Backend(abc.ABC):
     # Automatic index width accounts for the strides seen by device code.
     # A launcher that always materializes contiguous inputs can opt out.
     indexes_strided_inputs: bool = True
+    # Whether a tensor of more than 2**31 elements that the kernel creates makes the
+    # automatic index width Int64. Triton refuses an access that Int32 cannot reach.
+    widens_for_created_tensors: bool = False
 
     def tile_index_dtype(
         self, index_dtype: torch.dtype, *, serial_device_lane: bool = False
@@ -1455,6 +1486,18 @@ class Backend(abc.ABC):
         across the chunks of a rolled reduction loop over the selected dim
         and merges it after the loop, so ``ReductionRoller`` may roll that
         dim like a reduction's.  Without it the dim stays persistent."""
+        return False
+
+    def gives_rolled_stores_loops(self) -> bool:
+        """Whether a store or an atomic along a rolled dim that reads nothing along it
+        gets a loop over the dim (``ReductionRoller.is_follower``).  Not where the code
+        is that of one thread: a value from outside the loop has no chunk there."""
+        return False
+
+    def runs_rolled_stores_by_lane(self) -> bool:
+        """Whether such a store or atomic runs behind the loop instead, in a loop over
+        the lanes of each thread.  That covers the row for a plain store only
+        (``ReductionRoller.follower_refusal``)."""
         return False
 
     def prefers_persistent_padded_reduction(
@@ -2005,9 +2048,10 @@ class Backend(abc.ABC):
         apart (``BaseSearch._prefer_backend_preference_within_tolerance``):
         lower wins, equal ranks keep the faster config.  For what a config
         costs or saves outside the kernel's own isolated timing; the default
-        prefers nothing.  ``source`` renders the finalist's generated module
-        on demand (the rendered kernel, not the config's keys, says which
-        lowering a config took).  A class method: the search reaches it
+        prefers nothing.  ``source`` gives the finalist's generated module on
+        demand, the one that the search timed or else a new render (the
+        rendered kernel, not the config's keys, says which lowering a config
+        took).  A class method: the search reaches it
         through the backend's registered name (``Settings.backend``), without
         an instance.
         """
@@ -2560,6 +2604,10 @@ class Backend(abc.ABC):
         combine_fn = get_reduction_combine_fn(reduction_type, dtype)
         return str(combine_fn(acc, val))
 
+    def float_sum_with_identity(self, value: str) -> str:
+        """Include the positive-zero start value of a floating sum."""
+        return value
+
     def reduction_expr(
         self,
         input_name: str,
@@ -2984,11 +3032,11 @@ class Backend(abc.ABC):
         return None
 
     def reduction_active_block_id(
-        self, state: CodegenState, node: torch.fx.Node, size: object
+        self, state: CodegenState, node: torch.fx.Node, dim: int, size: object
     ) -> int | None:
-        """The active tile block a non-reduction-dim reduction over ``size``
-        reduces across (a block-level reduction strategy); ``None`` keeps the
-        node's own block."""
+        """The active tile block that a reduction over dim ``dim`` of extent
+        ``size`` reduces across (a block-level reduction strategy); ``None``
+        keeps the node's own block."""
         return None
 
     def handler_op_overrides(self) -> HandlerOpOverrides:
@@ -3035,6 +3083,14 @@ class Backend(abc.ABC):
         whose thread / lane partition defines the tile's begin differently
         overrides this."""
         return None
+
+    def end_root_loop(
+        self, codegen: GenerateAST, root: GraphInfo, owner: RootEmitter | None
+    ) -> None:
+        """Called behind a root loop: the statements on top of
+        ``codegen.statements_stack`` are its tile offsets and its body, which ``owner``
+        emitted, or the ordinary lowering (None)."""
+        return
 
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
@@ -3506,6 +3562,15 @@ class Backend(abc.ABC):
         """
         return None
 
+    def rewrites_lane_nest(
+        self, body: list[ast.AST], uniform_comparison: str | None
+    ) -> bool:
+        """Whether a later pass rewrites the lane loops around ``body`` as a whole, where
+        one of them is in ``DeviceGridState.undistributable_lane_vars``.  A call of
+        ``uniform_comparison`` (``uniform_comparison_placeholder``) is replaced where it
+        stands, and asks for no such pass."""
+        return True
+
     def add_lane_nest_barriers(
         self,
         state: DeviceGridState,
@@ -3619,6 +3684,12 @@ class Backend(abc.ABC):
         """Operands used for both the native range and its tile masks."""
         return state.ast_args
 
+    def divergent_loops(self, codegen: GenerateAST) -> Collection[torch.fx.Node]:
+        """The calls of the device loops that the threads of a block run a different
+        number of times, where a block-wide barrier hangs.  None by default: a program
+        runs its loops as a whole."""
+        return ()
+
     def prepare_device_loop(
         self,
         graph_info: ForLoopGraphInfo,
@@ -3698,15 +3769,6 @@ class Backend(abc.ABC):
         one-shot request a collective lowering of ``fn`` registered because it
         owns the lanes itself.  ``False`` by default."""
         return False
-
-    def reorder_post_loop_statements(
-        self, fn: DeviceFunction, body: list[ast.AST]
-    ) -> list[ast.AST]:
-        """Order the flat-grid kernel ``body`` so the statements the backend
-        tagged as post-loop cleanup run last (the persistent path pulls them
-        out of its work loop through ``split_persistent_post_loop``).
-        ``body`` unchanged by default."""
-        return body
 
     def roots_fissioned(self, env: CompileEnvironment) -> bool:
         """Whether the backend launches this kernel's root loops separately
@@ -3829,6 +3891,16 @@ class Backend(abc.ABC):
     ) -> str:
         """Return the host tensor expression used to construct a descriptor."""
         return host_str
+
+    # Whether the storage fact that keys a bound kernel also names the pairs of
+    # arguments that are views of one storage without a common element
+    # (``runtime_tensor_guards.ELEMENTS_APART``).
+    tells_views_apart: bool = False
+
+    def launches_keep_views_apart(self, env: CompileEnvironment) -> bool:
+        """Whether two arguments that the key names so (``tells_views_apart``)
+        share no element at any launch of the kernel's code."""
+        return False
 
     def tensors_proven_disjoint(
         self,
@@ -4161,6 +4233,9 @@ class Backend(abc.ABC):
         - Searching over finite predetermined configs
         - Running a full search algorithm
 
+        Inside ``base_cache.without_a_search`` it launches nothing: it returns what a
+        search would find in the autotune cache, else it raises ``NoConfigFound``.
+
         Subclasses can override to customize behavior (e.g., disabling
         precompile for backends that don't support it).
         """
@@ -4172,6 +4247,8 @@ class Backend(abc.ABC):
             self, bound_kernel.settings.autotune_precompile
         )
 
+        from ..autotuner.base_cache import AutotuneCacheBase
+        from ..autotuner.base_cache import is_search_off
         from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 
         # ``Kernel.autotune_multi`` asks the hook for unsearched configs of
@@ -4198,7 +4275,11 @@ class Backend(abc.ABC):
         else:
             bound_kernel.settings.check_autotuning_disabled()
             autotuner = bound_kernel.settings.autotuner_fn(bound_kernel, args, **kwargs)
-        if bound_kernel.settings.autotune_handoff:
+        if is_search_off.get():
+            if not isinstance(autotuner, AutotuneCacheBase):
+                raise exc.NoConfigFound(": the autotuner has no cache")
+            config = autotuner.autotune(skip_cache=force)
+        elif bound_kernel.settings.autotune_handoff:
             from ..autotuner.handoff_pipeline import autotune_with_handoff
 
             config = autotune_with_handoff(autotuner, skip_cache=force)
