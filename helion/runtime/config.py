@@ -1055,18 +1055,23 @@ class Config(Mapping[str, object]):
                 facts, among those the staging declines) such a call keeps
                 the loads and stores to single elements, as it always has.
                 A product that rounds on its own, ``mul.rn`` over two
-                registers, needs no option in a kernel whose tensors are all
-                arguments of the wrapper, if the wrapper has only root loops
-                and names for sizes: it moves in packets as ``*`` does. (Sizes
-                are literals, number arguments, what ``x.shape``,
-                ``x.numel()`` and the like give for an argument, block sizes
-                and tunables that the wrapper registers, and arithmetic on
-                them. Numbers read from globals of the module do not count, as
-                they can change between calls.) In any other kernel,
-                such as one whose wrapper makes the output, it is one of the
-                calls above: a loop that the staging declines and whose last
-                packet can be partial keeps single elements, unless the option
-                is on for other assembly of the kernel.
+                registers, needs no option in a kernel whose tensors every
+                call has with the layout and the type of the first one: it
+                moves in packets as ``*`` does. That holds if the wrapper has
+                only root loops, names for sizes and names for tensors that it
+                makes by sizes of its arguments, as ``torch.empty_like(x)`` or
+                ``x.new_zeros((x.size(0), 64))``. With static shapes it may
+                have views by such sizes and slices by literals, too. (Sizes
+                are literals, constexpr arguments, what ``x.shape``,
+                ``x.numel()`` and the like give, and sums, products and
+                quotients of them. A name may also hold a number of the call, a
+                block size or a tunable, but no tensor may be made by one, and
+                numbers read from globals of the module do not count: a later
+                call can have another one.) In any other
+                kernel, such as one that takes its tensors in a list, it is
+                one of the calls above: a loop that the staging declines and
+                whose last packet can be partial keeps single elements, unless
+                the option is on for other assembly of the kernel.
                 A loop that takes its packets around either kind of call keeps
                 the masks of its loads and stores as the run-time values they
                 are: where a loop without assembly drops a select whose mask
