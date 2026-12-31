@@ -30,7 +30,7 @@ when it proves, for the generated body:
   dependent-launch marker: no atomic, barrier, shared memory, packet store
   or early ``return``.  ``T`` is named nowhere
   but in those store addresses, and every other tensor argument the body
-  names is proven not to overlap ``T``'s storage: no load can observe that
+  names is proven to share no element with ``T``: no load can observe that
   the stores now land at the end of the CTA.
 * Footprint.  The body is run symbolically over the thread block
   (``_Interpreter``): thread indices are arrays over the launch's threads,

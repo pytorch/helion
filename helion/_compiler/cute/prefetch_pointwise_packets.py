@@ -1,8 +1,9 @@
 """Prefetch independent vector packets within a finite scalar tile loop.
 
-The caller supplies the existing full-tile proof and storage disjointness facts.
-Only unconditional vector loads from storage disjoint from every loop store
-move. Address bindings must be independent of all preceding loop iterations.
+The caller supplies the existing full-tile proof and the tensor pairs that share
+no element. Only unconditional vector loads of a tensor that shares none with the
+target of any loop store move. Address bindings must be independent of all
+preceding loop iterations.
 The scalar computation and output-store order remain unchanged.
 """
 

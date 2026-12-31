@@ -4217,13 +4217,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             #     in2[tile_x, :] = tmp12
             #     tmp25 = in5[tile_x, :]
             #     in5[tile_x, :] = tmp26
-            # CuTe takes them for views that may overlap and refuses each config
-            # without a thread per element of the rdim, all of them for one of
-            # 2048: "synthetic-lane reduction would reorder a potentially aliasing
-            # write". One tile has one parameter for w:
+            # Nothing shows that the two lie apart where an unversioned AOT bundle
+            # may hold the code (ConfigSpec.unversioned_aot_code). There CuTe refuses
+            # each config without a thread per element of the rdim, all of them for
+            # one of 2048: "synthetic-lane reduction would reorder a potentially
+            # aliasing write". One tile has one parameter for w:
             #     tmp16 = in2[tile_x, :]
             #     in2[tile_x, :] = tmp17
-            # Triton compiles both, and one tile is as fast there (within 2%).
+            # Elsewhere both compile, on Triton too, and one tile is as fast (within
+            # 3%).
             return None
         every = {
             axis: self.axis_cuts.get(axis, OrderedSet())

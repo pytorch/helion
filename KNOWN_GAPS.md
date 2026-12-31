@@ -4403,6 +4403,38 @@ inputs with two seeds, six element layouts and three loop layouts.
   expression, for every backend.
 - Pinned by: none.
 
+## triton-16-bit-remainder-of-a-range-lost-by-ptxas
+
+- Area: Triton backend with Triton 3.9.0, which assembles with
+  `ptxas-blackwell` 13.4.59: a remainder of a range by a constant that the
+  kernel keeps in a window of the range and stores as fp16 or bf16.
+- What is wrong: some elements have the remainder of another column. With
+  `out` of fp16 and `[320, 240]`,
+
+  ```python
+  for i in hl.tile(320):
+      r = hl.arange(240)
+      a = torch.remainder(r - 60, 7).to(torch.float32)
+      a = torch.where((r >= 60) & (r < 120), a, 0.0)
+      out[i, :] = a.expand(i, 240).to(torch.float16)
+  ```
+
+  the columns 69, 77, 85, 93, 101 and 109 of every row are 1, and not 2, 3,
+  4, 5, 6 and 0. An H100, a B200, a GB200 and a GB300 give the same, at the
+  default config. The divisors 3, 5, 6, 9, 11 and 13 have 6 to 8 such columns
+  each. A store as fp32, a quotient in place of the remainder, and the window
+  without `r < 120` are right.
+
+  LLVM computes the remainder in 16 bits for two columns at a time
+  (`add.s16x2`, `mul.hi.s16` by 18725 for the 7). Worked out by hand, that PTX
+  gives the right values, and the kernel is right with
+  `PTXAS_OPTIONS="--opt-level 0"`. At the levels 1, 2 and 3 it is wrong.
+- Since: on `main` when the entry was added.
+- Why deferred: the wrong step is NVIDIA's assembler. To avoid it here, LLVM
+  must not narrow the remainders of a range, which changes kernels that are
+  right today.
+- Pinned by: none.
+
 ## negation-of-the-least-int16-read-wider-is-32768
 
 - Area: Triton backend on NVIDIA GPUs, through the bundled assembler
@@ -12020,6 +12052,38 @@ inputs with two seeds, six element layouts and three loop layouts.
   kernels that are right today as well, those with one tile of all rows, on Pallas and
   Metal too. To judge that takes a TPU and a Mac. The change that found the defect is one
   of the reduction loops and does not touch the tracing.
+- Pinned by: none.
+
+## cute-quotient-of-an-index-below-zero
+
+- Area: the CuTe backend with nvidia-cutlass-dsl 4.8.1 and 4.9.0, a floor
+  quotient or C's remainder of an int32 index plus an offset below zero, in
+  a loop over the elements of a thread that stays a loop.
+- What is wrong: some of the quotients of a sum below zero are one too low.
+  In
+
+  ```python
+  for tile_n in hl.tile(192):
+      i = tile_n.index
+      out[tile_n] = (x[:, tile_n] + ((-60 + i) // 8).float()).sum(0)
+  ```
+
+  with a `[24, 192]` x of fp32 zeros, 37 elements of `out` are 24 too low at
+  `block_sizes=[32]`, `num_threads=[2, 8]` and 21 at `block_sizes=[64]`,
+  `num_threads=[8, 8]`, `reduction_loops=[8]` (H100, GB300). The same elements
+  are as far off for `(i + n) // 8` with an argument `n` of -60 and for
+  `torch.div(-60 + i, 8, rounding_mode="trunc")`, and 192 too high for
+  `torch.fmod(-60 + i, 8)`. `(i - 60) // 8` and `(-60 + i) % 8` are right, and so
+  are the default config and the first twelve start configs of this kernel.
+
+  The DSL alone does it as well, for a divisor of 7 too. In
+  `for lane in range(16): i = base + lane` it computes `(i + -60) // 8` as -8
+  for i = 5, not -7: its PTX takes the remainder of the first lane and counts
+  on from there, back to zero at 8, which holds from zero on only.
+- Since: on `main` when the entry was added.
+- Why deferred: the defect is in the DSL. To print `x + -60` as `x - 60`
+  does not help an offset that is below zero at the launch only, and a
+  quotient of another form changes the code of every kernel that has one.
 - Pinned by: none.
 
 ## cute-ptxas-lost-quotient

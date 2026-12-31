@@ -285,7 +285,7 @@ class _Sinker:
         self.stores: Mapping[str, CuteVloopStoreFact] = stores or {}
         # Kernel tensor arguments by name: a subscript of one is a load.
         self.tensor_dtypes = tensor_dtypes
-        # Tensor argument pairs whose storages cannot overlap
+        # Tensor argument pairs that share no element
         # (``DeviceFunction.proven_disjoint_tensor_pairs``): a vector load
         # may move above a segment's stores into such a tensor.
         self.proven_disjoint_tensor_pairs = frozenset(proven_disjoint_tensor_pairs)
@@ -2267,7 +2267,7 @@ def _reuse_sibling_packets(
     Two sweeps of one body over the same rows (softmax's max sweep and sum
     sweep) emit the same lane loop twice; after sinking, each loads the same
     packets (identical load statements: same pointer, same guard).  When no
-    write of the kernel can reach the loaded tensor's storage (``cacheable``:
+    write of the kernel can reach an element of the loaded tensor (``cacheable``:
     neither written nor possibly aliasing a written tensor), the earlier loop
     keeps its packets in a register fragment and the later loop reads the
     fragment instead of re-issuing the loads.  Loops are matched by their
@@ -2674,8 +2674,8 @@ def sink_grid_vector_loops(
 
     ``tensor_dtypes`` maps every kernel tensor argument to its dtype: a
     subscript of one of these names is a memory read.
-    ``proven_disjoint_tensor_pairs`` are the argument pairs whose storages
-    cannot overlap; a vector load may move above a segment's stores into
+    ``proven_disjoint_tensor_pairs`` are the argument pairs that share no
+    element; a vector load may move above a segment's stores into
     such a tensor.  ``wide_packet_hints`` is the ``cute_wide_packet_hints``
     config knob: hinted 32-byte packets take their ``_32b`` helpers
     (``cache_policy_loads.hint_wide_packets``).  An update in place packs only
@@ -2692,9 +2692,9 @@ def sink_grid_vector_loops(
     unrolled = False
     wide_packets = hint_wide_packets(wide_packet_hints)
     # Packets of a tensor may be served to a sibling lane loop from the first
-    # loop's registers only when no write of the kernel can reach that
-    # tensor's storage: the tensor is not written itself and is proven
-    # disjoint from every written tensor (two arguments may share storage:
+    # loop's registers only when no write of the kernel can reach an element
+    # of that tensor: the tensor is not written itself and is proven
+    # disjoint from every written tensor (two arguments may share elements:
     # ``x.view(-1)`` next to ``x``, or one tensor passed as input and out).
     written = _written_tensors(body, set(tensor_dtypes))
     trace_lists = frozenset(

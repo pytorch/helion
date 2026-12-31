@@ -92,8 +92,8 @@ class CuteResidentSequenceHeuristic(AutotunerHeuristic):
         one (``proven_disjoint_tensor_pairs`` pairs two different tensors),
         and a tensor is never disjoint from itself; the barrier pass may
         refuse the race first.  By tensor name (``MemoryOpFact.tensor_name``,
-        the root name the proof pairs): two names of one storage are refused
-        too, but keep their seeds, as before."""
+        the root name the proof pairs): two names that may share an element are
+        refused too, but keep their seeds, as before."""
         facts = env.config_spec.memory_op_facts
         loaded = {
             fact.tensor_name

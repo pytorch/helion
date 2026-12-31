@@ -1142,7 +1142,7 @@ def _cute_config_forms_lane_unrolled_row(
     in whole lanes.  So does a kernel whose memory accesses may need an
     order across threads (``ConfigSpec.cute_register_lane_rows``: it reads
     back storage it stores, touches a tensor it stores into a second time,
-    or writes a tensor that may share a buffer with another it accesses): a
+    or writes a tensor that may share an element with another it accesses): a
     row held in registers on lanes has a
     place for few thread barriers, the flag fails closed, and the
     rolled row the config meant before this rule compiles.

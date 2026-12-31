@@ -1089,9 +1089,10 @@ class TestSplitLowPart(TestCase):
     @skipUnlessCuteAvailable("the refused configs are the CuTe backend's")
     def test_parts_beside_an_update_in_place_keep_one_tile(self):
         # The joined rows, times w, are stored over w, and each is centered. A view
-        # of w for each part would be another tensor to CuTe that may overlap the
-        # rest: no config of a row of 2048 compiled ("synthetic-lane reduction
-        # would reorder a potentially aliasing write").
+        # of w for each part would be another tensor to CuTe, and one that may overlap
+        # the rest where an unversioned AOT bundle may hold the code: no config of a
+        # row of 2048 compiles there ("synthetic-lane reduction would reorder a
+        # potentially aliasing write").
         def fn(a, b, w):
             z = torch.cat([a, b]) * w
             w.copy_(z)

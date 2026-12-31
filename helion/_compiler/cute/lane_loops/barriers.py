@@ -167,7 +167,9 @@ a thread run one after the other, and that stores to one element
 (cute-store-in-a-loop-of-a-length-per-thread); a device loop that uses two names of a
 tensor (cute-barrier-pass-keeps-the-addresses-of-one-name); races in a kernel that one
 more barrier can hang (cute-races-where-one-more-barrier-can-hang); two atomics where
-no barrier can stand (cute-two-updates-where-no-barrier-can-stand).
+no barrier can stand (cute-two-updates-where-no-barrier-can-stand); a packet of a
+rolled row and another access where none can stand
+(cute-packets-of-a-row-in-a-loop-that-threads-may-leave).
 """
 
 from __future__ import annotations
@@ -460,7 +462,8 @@ def _races(
 class _Race(enum.Flag):
     """The rules by which two accesses race.
 
-    The older ones know neither the tests around an access nor the order of two atomics.
+    The older ones know neither the tests around an access nor the order of two atomics,
+    and they leave out the packets of a rolled row.
     A kernel that one more barrier can hang gets its barriers by them alone (``waits``).
     In any other kernel theirs are placed first, and those of the newer rules on top.
     """

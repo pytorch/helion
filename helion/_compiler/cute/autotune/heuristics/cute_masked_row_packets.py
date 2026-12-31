@@ -280,8 +280,8 @@ def _loads_precede_effects(device_ir: DeviceIR) -> bool:
     statement ahead of the load is proven not to write the loaded tensor
     (``memory_ops._cute_tile_unroll_hoist_allowed``): a load of what the
     kernel has just stored reads elements, and so does one behind a store to
-    a tensor that may share its buffer or behind a statement whose effect the
-    lowering does not know, such as a print.
+    a tensor that may share an element with it or behind a statement whose
+    effect the lowering does not know, such as a print.
 
     The reading is narrower than the lowering.  It proves no two tensors
     apart, so a store to a fresh output between two loads, which keeps
