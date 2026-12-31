@@ -9191,51 +9191,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test/test_device_host_tensor_alias.py::test_an_unproven_branch_does_not_acquire_a_storage_reference`
   checks the explicit refusal of a dynamic memory operand. The metadata query above was run separately.
 
-## precompile-released-process-group-identity
-
-- Area: POSIX autotuning, between the precompile queue's release of a
-  compiler worker and the completion or cancellation of its future.
-- What is wrong: The future keeps the numeric group ID after its worker is
-  reaped. If the group has finished, the system may reuse that number, and
-  two paths can then signal an unrelated group. One is cancelling the
-  released future. The other is completing a future whose exit status
-  another reaper took when its compile result failed or was missing. On
-  Linux a real worker with no grandchildren was joined and released, and
-  with the group-signal function replaced by a recorder, cancellation
-  still requested the original ID. No group was signalled in this check.
-- Since: `8eec2eff2` (#4891).
-- Why deferred: The fix needs group ownership from launch to the final
-  cleanup decision for fork and spawn workers. It must keep bounded
-  descriptors, parallel scheduling and cancellation of live descendants
-  even when multiprocessing or callers reap children.
-- Pinned by: in `test/test_precompile_shim.py`, the live-grandchild
-  cancellation test covers a group with a surviving member.
-  `test_child_without_an_exit_status_is_dropped_unclosed` records the
-  cleanup signal requested during ordinary completion after an outside
-  reaper consumed the exit status. The numeric-ID reuse window has no
-  direct test.
-
-## precompile-timeout-signals-a-reaped-group
-
-- Area: the precompile queue's timeout branch
-  (`PrecompileFuture._mark_complete`), POSIX.
-- What is wrong: A worker past its deadline gets SIGTERM and a join of up
-  to 10 seconds, which reaps it once it exits. Its group is then sent
-  SIGKILL through `signal_process_tree`. If the worker died at SIGTERM and
-  the group is empty, the reap freed the group ID, and `os.killpg` may hit
-  a new group that reused the number. This needs process IDs to wrap
-  within that window. It was read from the code and not reproduced.
-- Since: `f0cfc58c1` (#3341). The render pool's timeout had the same
-  sequence and no longer has it: a render worker's group is signalled by
-  its supervisor (`process_utils.SupervisedWorker`), the one process that
-  reaps the worker.
-- Why deferred: The queue must give its workers the supervisor that the
-  render pool uses (`process_utils.SupervisedWorker`). That reworks how
-  every compile starts, waits, completes and cancels, the same rework that
-  `precompile-released-process-group-identity` and
-  `precompile-reap-has-no-deadline` need.
-- Pinned by: none.
-
 ## render-history-changes-source
 
 - Area: code generation for `static_shapes=False` kernels
@@ -9281,26 +9236,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   opaque values by identity and contents and no user copy hook runs.
   Copying them for filters or refusing edits changes the config-identity
   contract that every search and the handoff read.
-- Pinned by: none.
-
-## precompile-reap-has-no-deadline
-
-- Area: the precompile queue's reaps in `PrecompileFuture.cancel`, the
-  timeout branch of `_mark_complete` and `PrecompileFuture.__call__`, fork
-  and spawn mode, every backend with a precompile pool.
-- What is wrong: After SIGKILL of a child's group, the parent calls
-  `process.join()` with no timeout, so a child stuck in an uninterruptible
-  state hangs the search past every autotune budget. Timed joins do not
-  bound the wait either, because `Popen.wait(timeout)` calls `waitpid`
-  without `WNOHANG` once the sentinel closes. Measured with
-  `multiprocessing` alone on CPython 3.13.17, a fork child running
-  `os.closerange(3, 256); time.sleep(2)` holds `process.join(0.5)` for
-  2.0s. A child stuck after SIGKILL was not staged and is from reading.
-- Since: on `main` when the entry was added.
-- Why deferred: A deadline needs non-blocking polling and a policy for the
-  child that outlives it, which may still hold device memory. That is a
-  redesign of the queue's child accounting and new search behavior, which
-  is the user's decision.
 - Pinned by: none.
 
 ## metal-loop-counter-overflows-int
@@ -10033,41 +9968,19 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## overlapping-captures-leave-the-streams-on-a-capture
 
-- Area: the autotuner's `capture_output` (`helion/autotuner/logger.py`),
-  every backend, when two threads autotune at once.
-- What is wrong: the capture redirects stdout and stderr of the whole
-  process and puts back at its exit what it found. Captures of two threads
-  do not leave in the order they entered: when thread A enters, B enters, A
-  leaves and B leaves, B saved A's capture file as "the stream" and
-  restores it after A has left. stdout and stderr then stay on that removed
-  file for the rest of the process, and what the process prints is lost.
-  With streams that have no descriptor (the Python-level capture),
-  `sys.stdout` and `sys.stderr` stay on A's `StringIO` in the same way.
-  Until then the two captures also take each other's text. Reproduced on
-  main at `a5e5b3a09` with two threads and three `threading.Event`s:
-
-  ```python
-  def a():
-      with capture_output():
-          a_in.set()
-          b_in.wait()
-      a_out.set()
-
-  def b():
-      a_in.wait()
-      with capture_output():
-          b_in.set()
-          a_out.wait()
-  ```
-
-  After both threads are joined, `os.fstat(sys.stdout.fileno())` is the
-  capture file's (`st_nlink == 0`), not the device stdout was opened on.
-- Since: on `main` when the entry was added.
-- Why deferred: a lock would hold one thread's compiles and benchmarks
-  during the other's and change timing. Restoring streams alone needs a
-  process-wide registry covering differing streams, failed flushes and
-  forks. Whether searches run one at a time is the user's decision.
-- Pinned by: none.
+- Area: autotuner `capture_output` in concurrent threads, all backends.
+- What is wrong: streams are now restored even when captures end out of
+  order, but the active redirect is process-wide. Let A enter a capture,
+  B enter another, A print `"A"` with `flush=True`, B leave and A leave.
+  B captures `"A\n"` and A gets the empty string. A compiler diagnostic
+  can appear in a different configuration's log.
+- Since: reproduced at `8a9046071` on both descriptor-backed streams
+  and `StringIO`.
+- Why deferred: native output to a shared descriptor carries no thread
+  identity. Separating logs needs process isolation or serialization of
+  the compilations, which can have dependencies on each other.
+- Pinned by: `test/test_capture_output.py` covers restoration in both
+  modes. No test requires per-thread attribution.
 
 ## cute-barrier-proof-takes-operations-approximately
 
@@ -11459,7 +11372,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   with an `os.fork` that raises `KeyboardInterrupt` after forking, when
   the render pool still forked its own workers, a render worker still ran
   12 s after `RenderAhead.close`. With a `SupervisedWorker` no render
-  worker is left, but one zombie supervisor is.
+  worker is left, but one zombie supervisor is. A direct Linux precompile
+  waits for the parent to accept its pidfd before running the compiler.
+  An interrupted start closes that connection, so the child exits without
+  compiling, but the zombie and four descriptors can still remain.
 - Since: on `main` when the entry was added.
 - Why deferred: no code after the fork can close the window. The fix
   forks from another thread, which redesigns the launch of every worker

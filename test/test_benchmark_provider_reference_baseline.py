@@ -73,7 +73,9 @@ from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.precompile_future import RemoteError
 from helion.autotuner.precompile_future import SerializedCompiledFunction
+from helion.autotuner.precompile_future import _PrecompileWorkerUnkillable
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
+from helion.autotuner.process_utils import SupervisedWorker
 import helion.language as hl
 from helion.runtime.precompile_shim import already_compiled
 from helion.runtime.settings import Settings
@@ -3135,16 +3137,16 @@ def test_a_baseline_precompile_that_exits_without_a_result_backs_off() -> None:
 
 def _back_off_with_sigchld_ignored() -> None:
     """Fork target: exits 0 when the reference backs off as well in a
-    process that ignores SIGCHLD, where the child's signal is not known."""
+    process that ignores SIGCHLD. The supervisor reports the signal."""
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     try:
         # The kernel runs on CPU, and a forked process cannot synchronize
         # the CUDA device that an earlier test initialized in its parent.
         with patch.object(benchmark_provider_module, "synchronize_device"):
+            killed = signal.strsignal(signal.SIGKILL)
             _assert_failed_precompile_backs_off(
-                "the precompile subprocess exited before reporting a result "
-                "(its exit status is not to be had: the system or other code "
-                "in this process reaped it)"
+                f"the precompile subprocess died from signal 9 ({killed}) before "
+                "reporting a result"
             )
     except BaseException:
         traceback.print_exc()
@@ -3153,13 +3155,12 @@ def _back_off_with_sigchld_ignored() -> None:
 
 
 @pytest.mark.skipif(
-    "fork" not in mp.get_all_start_methods() or not hasattr(os, "waitid"),
-    reason="requires the fork start method, and os.waitid to see the child exit",
+    "fork" not in mp.get_all_start_methods(),
+    reason="requires the fork start method",
 )
 def test_a_baseline_precompile_that_dies_backs_off_where_sigchld_is_ignored() -> None:
-    # No exit status is to be had there, so no signal either: a child that
-    # left no result still counts as crashed, not as reporting an error,
-    # after which the attempt would compile the config in this process.
+    # The supervisor owns the exit status, so this gets the same
+    # diagnostic as a search with the default SIGCHLD disposition.
     process = mp.get_context("fork").Process(target=_back_off_with_sigchld_ignored)
     process.start()
     process.join(120)
@@ -3729,6 +3730,51 @@ def test_failed_spawn_save_releases_the_shape_matched_copy(tmp_path: Path) -> No
         provider.cleanup()
 
 
+@pytest.mark.parametrize("check", ["worker", "in_process", "fallback"])
+def test_unconfirmed_spawn_in_shape_matched_accuracy_check_aborts_search(
+    tmp_path: Path,
+    check: str,
+) -> None:
+    spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
+    provider, ran, _ = _pool_provider(spec, autotune_precompile=None)
+    candidate = helion.Config(block_sizes=[4])
+    failure = _PrecompileWorkerUnkillable("compiler remained alive")
+    try:
+        provider.settings.autotune_precompile = "spawn"
+        provider.settings.autotune_accuracy_check = True
+        provider.settings.autotune_ignore_errors = True
+        provider._precompile_args_path = str(tmp_path / "args.pt")
+        provider._precompile_baseline_path = str(tmp_path / "baseline.pt")
+        provider._output_shape_block_indices = (0,)
+        provider._primary_baseline_shape_key = (8,)
+        provider._subprocess_benchmark_enabled = lambda: check != "in_process"
+        if check == "fallback":
+            provider.settings.autotune_baseline_accuracy_check_fn = Mock()
+        provider._shape_matched_baseline_templates = lambda config: [config]
+        spec.backend.output_block_sizes = lambda spec, cfg, indices: (
+            cfg.block_sizes,
+            {},
+        )
+        with (
+            patch.object(provider, "_timeout_retry_repetitions", return_value=None),
+            patch.object(provider, "_run_candidate_benchmark_job", return_value=1.0),
+            patch.object(
+                provider, "_run_baseline_precompile", side_effect=failure
+            ) as precompile,
+            patch.object(provider, "_get_benchmark_worker") as worker,
+            pytest.raises(_PrecompileWorkerUnkillable) as caught,
+        ):
+            provider._benchmark_function(candidate, lambda x: x)
+        assert caught.value is failure
+        assert precompile.call_count == 1 and precompile.call_args.args[0] == candidate
+        assert ran == [8]
+        worker.assert_not_called()
+        assert provider._autotune_metrics.num_worker_failures == 0
+        assert provider._autotune_metrics.num_compile_failures == 0
+    finally:
+        provider.cleanup()
+
+
 def test_fork_preparation_preserves_the_callers_exception() -> None:
     spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
     try:
@@ -3800,11 +3846,15 @@ def _on_two_ranks(build: Callable[[int], Any]) -> list[Any]:
     return results
 
 
-def test_every_rank_backs_off_when_a_launch_fails_on_one_rank() -> None:
-    # Halved after the compile past the deadline, the second config runs out of memory
-    # on one rank. If that rank tried the third one alone, its gathers would meet those
-    # of a rank that is done with the baseline.
-    spec = _Spec({"block_sizes": [32, 32]}, {"block_sizes": [32, 32]})
+@pytest.mark.parametrize("precompile", ["fork", None])
+def test_every_rank_backs_off_when_a_launch_fails_on_one_rank(
+    precompile: str | None,
+) -> None:
+    # With a pool the first compile times out and halves both block sizes.
+    # Either way the first launch runs out of memory on one rank. A retry
+    # on that rank alone would gather with a peer done with the baseline.
+    size = 32 if precompile else 16
+    spec = _Spec({"block_sizes": [size, size]}, {"block_sizes": [size, size]})
 
     def create(**kwargs: Any) -> PrecompileFuture:
         if kwargs["config"].block_sizes == [32, 32]:
@@ -3825,7 +3875,7 @@ def test_every_rank_backs_off_when_a_launch_fails_on_one_rank() -> None:
             classify=lambda error: "skip",
             launch=launch,
             process_group_name="ring",
-            autotune_precompile="fork",
+            autotune_precompile=precompile,
             autotune_compile_timeout=60,
         )
 
@@ -3842,7 +3892,10 @@ def test_every_rank_backs_off_when_a_launch_fails_on_one_rank() -> None:
             provider.cleanup()
 
 
-def test_every_rank_leaves_a_default_that_one_rank_cannot_launch() -> None:
+@pytest.mark.parametrize("precompile", ["fork", None])
+def test_every_rank_leaves_a_default_that_one_rank_cannot_launch(
+    precompile: str | None,
+) -> None:
     # The execution default has no smaller config. Else one rank would judge the
     # candidates by the reference config, and the other by the default.
     spec = _Spec(
@@ -3859,7 +3912,7 @@ def test_every_rank_leaves_a_default_that_one_rank_cannot_launch() -> None:
             classify=lambda error: "skip",
             launch=launch,
             process_group_name="ring",
-            autotune_precompile="fork",
+            autotune_precompile=precompile,
         )
 
     with patch.object(PrecompileFuture, "create", side_effect=_skip_precompile):
@@ -4178,7 +4231,10 @@ def test_a_spawned_baseline_precompile_loads_the_arguments_as_cloned() -> None:
         provider.cleanup()
 
 
-def test_a_baseline_arguments_file_that_failed_is_not_tried_again() -> None:
+@pytest.mark.parametrize("group", [None, "ranks"])
+def test_a_failed_arguments_file_is_not_retried_within_a_baseline(
+    group: str | None,
+) -> None:
     # Copying the arguments for the file rendezvouses symmetric-memory
     # tensors: a rank whose copy or write raised (a full disk, say) must not
     # try again on a later attempt, where its peers, which wrote theirs,
@@ -4189,6 +4245,7 @@ def test_a_baseline_arguments_file_that_failed_is_not_tried_again() -> None:
     )
     provider, _ran, _log = _pool_provider(spec)
     try:
+        provider.kernel.env.process_group_name = group
         with (
             patch.object(
                 provider,
@@ -4205,6 +4262,14 @@ def test_a_baseline_arguments_file_that_failed_is_not_tried_again() -> None:
                 provider._baseline_precompile_args_path()
             assert provider._baseline_precompile_args_path() is None
             assert save_kernel_args.call_count == clone_args.call_count == 1
+        # For the next shape, peers that wrote a file drop it and will
+        # copy again. Without peers a failed write stays cached.
+        provider._drop_baseline_precompile_args()
+        path = provider._baseline_precompile_args_path()
+        if group is None:
+            assert path is None
+        else:
+            assert path is not None and os.path.isfile(path)
     finally:
         provider.cleanup()
 
@@ -4307,7 +4372,8 @@ def test_an_unrecoverable_error_from_a_spawned_baseline_precompile_stops_the_sea
     )
 
     def create(**kwargs: Any) -> PrecompileFuture:
-        process = torch.multiprocessing.get_context("fork").Process(
+        process = SupervisedWorker(
+            "fork",
             target=_run_kernel_in_subprocess_spawn,
             args=(fn_spec, kwargs["args_path"], kwargs["result_path"], "@test"),
         )
@@ -4464,7 +4530,9 @@ def test_a_failed_baseline_precompile_reports_nothing(
 
 
 @contextlib.contextmanager
-def _baseline_precompile_start_raises(error: Exception) -> Iterator[None]:
+def _baseline_precompile_start_raises(
+    error: Exception, *, in_supervisor: bool = False
+) -> Iterator[None]:
     """A fork precompile of the baseline whose process start raises
     ``error``."""
     with (
@@ -4472,19 +4540,66 @@ def _baseline_precompile_start_raises(error: Exception) -> Iterator[None]:
             "helion.autotuner.precompile_future._prepare_precompiler_for_fork",
             side_effect=lambda *args, **kwargs: lambda: None,
         ),
-        patch.object(PrecompileFuture, "start", side_effect=error),
+        patch("helion.autotuner.process_utils._fork_worker", side_effect=error)
+        if in_supervisor
+        else patch.object(PrecompileFuture, "start", side_effect=error),
+        patch(
+            "helion.autotuner.process_utils._supports_group_pidfds", return_value=False
+        ),
     ):
         yield
 
 
-def test_a_baseline_precompile_the_system_cannot_start_compiles_in_process() -> None:
+@pytest.mark.parametrize("peer", [False, True])
+def test_unconfirmed_spawn_stops_baseline_fallback_on_all_ranks(peer: bool) -> None:
+    failure = _PrecompileWorkerUnkillable("unconfirmed exit")
+    gathered = []
+
+    def gather(obj: object, process_group_name: str | None) -> list[object]:
+        gathered.append(obj)
+        if peer and len(gathered) == 2:
+            return [obj, _BaselineAttemptFailure.of(failure, False)]
+        return [obj, None]
+
+    compiled: list[int] = []
+    spec = _Spec(
+        {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+    with (
+        patch.object(benchmark_provider_module, "all_gather_object", gather),
+        patch.object(
+            LocalBenchmarkProvider,
+            "_run_baseline_precompile",
+            side_effect=None if peer else failure,
+            return_value=(None, None),
+        ),
+        pytest.raises(_PrecompileWorkerUnkillable, match="unconfirmed exit"),
+    ):
+        _pool_provider(
+            spec,
+            compiled=compiled,
+            autotune_precompile="spawn",
+            autotune_benchmark_subprocess=False,
+            autotune_ignore_errors=True,
+        )
+    assert compiled == [64]
+    assert len(gathered) == 2
+    if not peer:
+        assert gathered[1] == _BaselineAttemptFailure.of(failure, False)
+
+
+@pytest.mark.parametrize("in_supervisor", [False, True])
+def test_a_baseline_precompile_the_system_cannot_start_compiles_in_process(
+    in_supervisor: bool,
+) -> None:
     # A fork the system refuses (no memory or process slots for it) leaves
     # the attempt to compile in-process without the deadline.
     spec = _Spec(
         {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "simt"}
     )
     with _baseline_precompile_start_raises(
-        OSError(errno.EAGAIN, "Resource temporarily unavailable")
+        OSError(errno.EAGAIN, "Resource temporarily unavailable"),
+        in_supervisor=in_supervisor,
     ):
         provider, ran, log = _pool_provider(spec, autotune_precompile="fork")
     try:

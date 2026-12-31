@@ -993,11 +993,13 @@ class TestSupervisedWorker(TestCase):
         # At the end of a start, with the supervisor running: the caller
         # has the worker, which is closed as one that was never started.
         listed = set(process_utils._worker_connections)
+        started: list[mp.process.BaseProcess] = []
         worker = SupervisedWorker("fork", _sleep, (self.ready,))
         start_without_collection = process_utils.start_without_collection
 
-        def start_then_interrupt(process: object) -> None:
-            start_without_collection(process)  # pyrefly: ignore[bad-argument-type]
+        def start_then_interrupt(process: mp.process.BaseProcess) -> None:
+            start_without_collection(process)
+            started.append(process)
             raise KeyboardInterrupt
 
         with (
@@ -1010,11 +1012,21 @@ class TestSupervisedWorker(TestCase):
         self.assertEqual(worker.state, "not_started")
         self.assertEqual(worker.start_error, "KeyboardInterrupt")
         self.assertTrue(worker.wait())
-        self.assertTrue(worker.close())
+        assert_worker_released(worker)
         self.assertEqual(process_utils._worker_connections, listed)
-        # The supervisor that was started ends, with a worker it may have
-        # started, and is released as one that was let go.
+        # The caller has nothing to close even if the supervisor has
+        # not exited yet. The retirement list still has to reap it.
+        with patch.object(process_utils, "process_exited", return_value=False):
+            self.assertTrue(worker.close())
+        self.assertIsNone(worker._retired)
+        (supervisor,) = started
+        (retired,) = (
+            entry
+            for entry in process_utils._retired_supervisors
+            if entry.process is supervisor
+        )
         self.assertTrue(process_utils.release_retired_supervisors(30))
+        self.assertTrue(retired.released)
 
     def test_arguments_are_read_before_a_connection_is_open(self) -> None:
         # The caller's iterator may fork: in the launching thread, a child

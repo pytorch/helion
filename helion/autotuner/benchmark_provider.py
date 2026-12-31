@@ -12,7 +12,6 @@ import functools
 import gc
 import hashlib
 from itertools import count
-from itertools import starmap
 import json
 import logging
 import math
@@ -152,6 +151,7 @@ from .precompile_future import PrecompileContext
 from .precompile_future import PrecompileFuture
 from .precompile_future import _detach_error
 from .precompile_future import _ExtractedLaunchArgs
+from .precompile_future import _PrecompileWorkerUnkillable
 from .precompile_future import _serialize_compiled_fn
 from .progress_bar import iter_with_progress
 from .render_pool import DEFAULT_MAX_JOBS as _RENDER_POOL_DEFAULT_MAX_JOBS
@@ -297,6 +297,16 @@ def _abandoned_batch_reading(result: BenchmarkResult) -> IsolatedBenchmarkTiming
     return IsolatedBenchmarkFailure("error")
 
 
+class _SharedCopyFailure(Exception):
+    """All ranks have agreed to skip the candidate. Only the failing
+    rank has an error to report.
+    """
+
+    def __init__(self, local: Exception | None) -> None:
+        super().__init__(local)
+        self.local = local
+
+
 class _NotRestored(exc.AutotuneError):
     """A search leaves the caller's arguments with what its candidates wrote."""
 
@@ -351,15 +361,17 @@ def _values_changed(
 
 
 def _baseline_failure_is_unrecoverable(error: BaseException) -> bool:
-    """Whether a baseline attempt failed with an unrecoverable runtime error
-    (an illegal instruction, an illegal memory access, ...): the device may
+    """Whether a baseline attempt left a spawned worker unaccounted for
+    or failed with an unrecoverable runtime error. The device may
     be in a bad state, so the search stops instead of trying another
     config.  ``_run_baseline_config`` reports such an error as
     ``exc.InvalidConfig`` *from* it; every other ``exc.InvalidConfig`` -- a
     config the compiler refuses (the cute backend declines a config at
     compile time for a resident-storage or vector-width rule, as the
     candidate path skips it) -- is a failure the next config recovers from."""
-    if match_unrecoverable_runtime_error(error):
+    if isinstance(
+        error, _PrecompileWorkerUnkillable
+    ) or match_unrecoverable_runtime_error(error):
         return True
     cause = error.__cause__
     return isinstance(cause, BaseException) and match_unrecoverable_runtime_error(cause)
@@ -474,6 +486,8 @@ class _BaselineAttemptFailure(NamedTuple):
     timed_out: bool = False
     # The compile error a precompile reported.
     reported: bool = False
+    # A spawned precompile may still hold the device. No rank can retry.
+    unconfirmed_worker: bool = False
 
     @staticmethod
     def of(
@@ -487,6 +501,7 @@ class _BaselineAttemptFailure(NamedTuple):
             back_off=back_off,
             timed_out=own and error.timed_out,
             reported=reported,
+            unconfirmed_worker=isinstance(error, _PrecompileWorkerUnkillable),
         )
 
     def on_a_peer(self, back_off: bool) -> _BaselineAttemptError:
@@ -1362,6 +1377,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     _last_baseline_config: Config | None = None
     # The arguments that only the baseline of another rank wrote.
     _written_by_other_ranks: AbstractSet[int] = frozenset()
+    _copies_symmetric_memory = False
     # The arguments that the host code wrote in the last run for a baseline: a version
     # counter tells, as for ``out.copy_(result)``, also where the values stay.
     _host_writes: AbstractSet[int] = frozenset()
@@ -2294,6 +2310,57 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self.args = self._caller_snapshot.args
         return baseline_output, mutated_arg_idxs, baseline_post_args
 
+    @contextlib.contextmanager
+    def _execution_args(
+        self, *, baseline: bool, skip_failed_candidate: bool = False
+    ) -> Iterator[Sequence[object]]:
+        """Prepare the run's arguments together on all ranks.
+
+        A baseline copies every tensor. Candidates copy only the mutations.
+        Those can differ by rank for ordinary tensors, so only the shared
+        set of symmetric mutations tells us that every rank will copy.
+        """
+        group = self.kernel.env.process_group_name
+        collective = group is not None and (baseline or self._copies_symmetric_memory)
+        checking = False
+
+        def check_peers(failure: str | None = None) -> None:
+            nonlocal checking
+            checking = True
+            for error in all_gather_object(failure, process_group_name=group):
+                if failure is None and error is not None:
+                    if skip_failed_candidate:
+                        raise _SharedCopyFailure(None)
+                    raise exc.AutotuneError(f"on a peer rank, {error}")
+            checking = False
+
+        clone = _clone_args
+        if collective:
+            clone = functools.partial(clone, before_rendezvous=check_peers)
+        try:
+            if baseline:
+                # The baseline reads version counters to detect mutations.
+                # Inference tensors have none.
+                with torch.inference_mode(False):
+                    args = clone(self.args, group)
+            else:
+                args = clone(self.args, group, idx_to_clone=self.mutated_arg_indices)
+            yield args
+        except Exception as error:
+            # Match the peers' next check, unless it already saw the
+            # failure, the check itself failed, or the device is unusable.
+            if collective and not checking:
+                message = runtime_error_message(error)
+                if not match_unrecoverable_runtime_error(message):
+                    check_peers(f"{type(error).__name__}: {message}")
+                    if skip_failed_candidate:
+                        raise _SharedCopyFailure(error) from error
+            raise
+        # Ordinary copies and rebuilding the tree can still fail after
+        # the last symmetric tensor. No rank may launch alone.
+        if collective:
+            check_peers()
+
     def _custom_baseline(
         self,
     ) -> tuple[object, Sequence[object], Sequence[object], set[int]]:
@@ -2304,14 +2371,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         baseline_fn = self.settings.autotune_baseline_fn
         assert baseline_fn is not None
         process_group_name = self.kernel.env.process_group_name
-        # (an inference tensor has no version counter)
-        with torch.inference_mode(False):
-            new_args = _clone_args(self.args, process_group_name)
-        before, structure = tree_flatten(new_args)
-        paths = _leaf_paths(new_args)
-        # (Held until the comparison: an id serves again once its tensor is freed.)
-        held = [_tensor_operands((leaf,)) for leaf in before]
-        versions = [_versions(tensors) for tensors in held]
+        with self._execution_args(baseline=True) as new_args:
+            before, structure = tree_flatten(new_args)
+            paths = _leaf_paths(new_args)
+            # (Held until the comparison: an id serves again once its tensor is freed.)
+            held = [_tensor_operands((leaf,)) for leaf in before]
+            versions = [_versions(tensors) for tensors in held]
         try:
             baseline_output = baseline_fn(*new_args)
             synchronize_device()
@@ -2409,6 +2474,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             )
         ]
         written = {place for rank in all_gather_object(own, name) for place in rank}
+        # A rank can write ordinary arguments alone. Only the shared
+        # mutation set tells every rank to expect collective copies.
+        self._copies_symmetric_memory = bool(written)
         self._written_by_other_ranks = {
             index for index, place in enumerate(places) if place in written
         } - {*indices}
@@ -3110,21 +3178,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             counters: list[list[tuple[int, int]]] = []
             if not isinstance(compiled, Exception):
                 try:
-                    # (an inference tensor has no version counter)
-                    with torch.inference_mode(False):
-                        new_args = _clone_args(
-                            self.args, self.kernel.env.process_group_name
-                        )
+                    with self._execution_args(baseline=True) as new_args:
                         if move is not None:
-                            move(_tensor_operands(new_args))
-                    counters = _leaf_versions(new_args)
+                            with torch.inference_mode(False):
+                                move(_tensor_operands(new_args))
+                        counters = _leaf_versions(new_args)
                 except Exception as e:
                     self._baseline_out_of_memory |= _baseline_failure_is_oom(e)
-                    self._peer_run_failure(e)
+                    # _execution_args already shares a local copy
+                    # failure before any peer can launch the baseline.
                     raise
-                # A rank that launched alone could wait for its peers on the device.
-                if (no_copy := self._peer_run_failure(None)) is not None:
-                    raise exc.AutotuneError(str(no_copy))
             shared = False
             try:
                 if isinstance(compiled, Exception):
@@ -3266,9 +3329,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
         The ranks of a distributed search fail an attempt alike, so all back
         off, fall back or stop alike (``_shared_baseline_failure``).  They
-        share how code generation went before any rank precompiles: the
-        precompile's copy of the arguments rendezvouses symmetric-memory
-        tensors, a collective a rank that gave the attempt up would not join.
+        share how code generation went before any rank copies the arguments
+        for precompilation or execution. Each symmetric-memory rendezvous
+        is a collective a rank that gave the attempt up would not join.
         They share how the precompile went before the run: killed, raising
         (an out-of-memory error on its copy of the arguments, say) or
         reporting a compile error where a peer's finished -- a rank whose
@@ -3280,6 +3343,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         the ranks share it, and every rank stops.
         """
         pool = self._precompile_pool_enabled()
+        # Without a pool, code generation still has to succeed on every
+        # rank before the execution copy's first rendezvous.
+        share_codegen = pool or self.kernel.env.process_group_name is not None
         compiled: CompiledConfig | Exception
         compile_started = time.perf_counter()
         try:
@@ -3298,7 +3364,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         except Exception as e:
             if refused is not None and _refused_in_codegen(e):
                 refused.append(e)
-            if not pool or match_unrecoverable_runtime_error(e):
+            if not share_codegen or match_unrecoverable_runtime_error(e):
                 # No collective: the device may be in a bad state.
                 return e
             compiled = e
@@ -3309,7 +3375,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self._longest_render_seconds, time.perf_counter() - compile_started
             )
         # A repeat of the last successful baseline already has its binary.
-        if not pool or (
+        if not share_codegen or (
             config is self._last_baseline_config
             and self.kernel.env.process_group_name is None
         ):
@@ -3320,8 +3386,26 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         if shared is not None:
             return shared
         assert not isinstance(compiled, Exception)
+        if not pool:
+            return compiled
+
+        # A rank whose allocation or copy fails joins this same agreement
+        # from the exception path below. Baselines copy all arguments, even
+        # before we know which symmetric tensors a candidate will write.
+        checking = False
+
+        def check_peers() -> None:
+            nonlocal checking
+            checking = True
+            failure = self._shared_baseline_failure(None)
+            if failure is not None:
+                raise failure
+            checking = False
+
         try:
-            failed, reported = self._run_baseline_precompile(config, compiled)
+            failed, reported = self._run_baseline_precompile(
+                config, compiled, before_rendezvous=check_peers
+            )
             if (
                 self.settings.autotune_precompile == "fork"
                 and self._baseline_args_may_cycle
@@ -3330,6 +3414,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # before the launch makes another one.
                 gc.collect()
         except Exception as e:
+            if checking:
+                # The peer's failure is already shared. A failure of the
+                # collective itself propagates as in the other agreements.
+                if isinstance(e, _BaselineAttemptError):
+                    return e
+                raise
             if match_unrecoverable_runtime_error(e):
                 return e
             failed, reported = e, None
@@ -3340,20 +3430,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         return compiled if shared is None else shared
 
     def _peer_run_failure(self, error: Exception | None) -> Exception | None:
-        """The failure of another rank with which a baseline attempt fails on every rank
-        (``_shared_baseline_failure``), after the copy of the arguments or the launch.
+        """Share a distributed baseline's launch failure (``_shared_baseline_failure``).
         ``error`` is this rank's own, or None. The result is None if no rank failed, or
         if this rank goes on with its own error.
 
-        Only a distributed search with a precompile pool asks. There, a rank that tried
-        a smaller config alone would share its compile while the others, done with the
-        baseline, share what it wrote (``_with_symmetric_memory_of_other_ranks``), and
-        each would get the other's data. An unrecoverable error is not shared, as for a
-        compile."""
-        if (
-            self.kernel.env.process_group_name is None
-            or not self._precompile_pool_enabled()
-            or (error is not None and match_unrecoverable_runtime_error(error))
+        Even without a precompile pool, a rank retrying alone would gather
+        its next code generation result while peers gather what the baseline
+        wrote (``_with_symmetric_memory_of_other_ranks``). As for a compile,
+        an unrecoverable error leaves the device unable to participate."""
+        if self.kernel.env.process_group_name is None or (
+            error is not None and match_unrecoverable_runtime_error(error)
         ):
             return None
         if error is not None:
@@ -3392,6 +3478,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             failure, process_group_name=self.kernel.env.process_group_name
         )
         failed = [entry for entry in entries if entry is not None]
+        for entry in failed:
+            if entry.unconfirmed_worker:
+                # Stop together before any fallback to another reference
+                # or execution config, including under ignore_errors.
+                if isinstance(error, _PrecompileWorkerUnkillable):
+                    raise error
+                raise _PrecompileWorkerUnkillable(f"on a peer rank, {entry.reason}")
         every_rank_reported = len(failed) == len(entries) and all(
             entry.reported for entry in failed
         )
@@ -3416,7 +3509,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         return error
 
     def _run_baseline_precompile(
-        self, config: Config, fn: CompiledConfig
+        self,
+        config: Config,
+        fn: CompiledConfig,
+        *,
+        before_rendezvous: Callable[[], None] | None = None,
     ) -> tuple[Exception | None, Exception | None]:
         """Precompile ``fn`` for the baseline on arguments laid out as the
         attempt's run clones them, so the subprocess compiles the
@@ -3432,10 +3529,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         (``report_failures``): the attempt's run that follows reports it,
         once.  An unrecoverable runtime error from the host code a fork
         precompile runs in this process is raised, as for a candidate."""
-        future = self._create_precompile_future(config, fn, baseline=True)
+        future = self._create_precompile_future(
+            config, fn, baseline=True, before_rendezvous=before_rendezvous
+        )
         try:
-            future.start()
+            future()
         except OSError as e:
+            if not future.start_refused:
+                raise
             # The system refused the process (a fork without memory or
             # process slots): the attempt compiles without the deadline.
             self.log.debug(
@@ -3443,7 +3544,6 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"start ({e}); compiling it in-process"
             )
             return None, None
-        future()
         if future.failure_reason == "timeout":
             return _BaselineAttemptError(
                 f"{future.failure_error()}, killed after {future.elapsed:.1f}s",
@@ -3465,21 +3565,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return error, None
         return None, error
 
-    def _baseline_precompile_args_path(self) -> str | None:
+    def _baseline_precompile_args_path(
+        self, *, before_rendezvous: Callable[[], None] | None = None
+    ) -> str | None:
         """The arguments file of the baseline's spawned precompiles: the
         arguments as each attempt clones them (``_clone_args`` gives a lone
         contiguous view a fresh, aligned allocation; the candidates' file
         keeps the view's offset, and Triton specializes on the pointer's
         alignment).  Written once, and removed once the baseline is computed
-        (``_drop_baseline_precompile_args``); None when the arguments cannot
-        be written, which a later call does not try again -- nor after the
-        copy or the write raised, when a peer rank that wrote its file would
-        not join the copy's rendezvous for symmetric memory."""
+        (``_drop_baseline_precompile_args``). If the copy or write fails,
+        later attempts of this baseline skip the file. A peer that wrote
+        its file would not join another copy's rendezvous."""
         if self._baseline_precompile_args is None:
             self._baseline_precompile_args = False
             path = os.path.join(self._precompile_dir(), "baseline_args.pt")
             error = self._save_kernel_args(
-                _clone_args(self.args, self.kernel.env.process_group_name), path
+                _clone_args(
+                    self.args,
+                    self.kernel.env.process_group_name,
+                    before_rendezvous=before_rendezvous,
+                ),
+                path,
             )
             if error is not None:
                 _detach_error(error, sys.exc_info()[1])
@@ -3499,8 +3605,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         copy of the arguments (in host memory where /tmp is a tmpfs) that
         only the baseline's attempts read."""
         path = self._baseline_precompile_args
+        if path is False and self.kernel.env.process_group_name is None:
+            return
+        # A peer that wrote its file will copy again for the next
+        # shape-matched baseline. Even a rank whose write failed must join.
+        self._baseline_precompile_args = None
         if path:
-            self._baseline_precompile_args = None
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path)
 
@@ -4316,6 +4426,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         merged_out = None
                     else:
                         rank_ok = True
+                except _PrecompileWorkerUnkillable:
+                    # Keep the worker failure fatal even for a multi-shape
+                    # search. It says nothing about this process's device.
+                    unrecoverable = True
+                    raise
                 except Exception as e:
                     out = None
                     post_args = ()
@@ -4680,7 +4795,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         return True
 
     def _create_precompile_future(
-        self, config: Config, fn: CompiledConfig, *, baseline: bool = False
+        self,
+        config: Config,
+        fn: CompiledConfig,
+        *,
+        baseline: bool = False,
+        before_rendezvous: Callable[[], None] | None = None,
     ) -> PrecompileFuture:
         """Create a subprocess to precompile the kernel and detect hangs.
 
@@ -4705,15 +4825,20 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         args_path = self._precompile_args_path
         if baseline and mode == "spawn":
             args = self.args
-            args_path = self._baseline_precompile_args_path()
+            args_path = self._baseline_precompile_args_path(
+                before_rendezvous=before_rendezvous
+            )
             if args_path is None:
                 return PrecompileFuture.skip(ctx, config, True)
         elif baseline:
-            args = _clone_args(self.args, process_group_name)
+            args = _clone_args(
+                self.args, process_group_name, before_rendezvous=before_rendezvous
+            )
         elif len(self.mutated_arg_indices) > 0:
             args = _clone_args(
                 self.args,
                 process_group_name,
+                before_rendezvous=before_rendezvous,
                 idx_to_clone=self.mutated_arg_indices,
             )
         else:
@@ -4726,6 +4851,69 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             result_path=self._next_precompile_result_path(),
             args_path=args_path,
         )
+
+    def _precompile_candidates(
+        self,
+        configs: Sequence[Config],
+        fns: Sequence[CompiledConfig],
+        desc: str | None,
+    ) -> tuple[list[PrecompileFuture], list[bool]]:
+        """Keep the ranks together if preparing or draining the queue raises.
+
+        A config rejected by the queue has a False result and still goes
+        through the timing loop's per-config agreement. An exception ends
+        the batch before that loop on every rank.
+        """
+        group = self.kernel.env.process_group_name
+
+        checking = False
+
+        def check_peers(error: Exception | None = None) -> None:
+            nonlocal checking
+            if group is None:
+                return
+            checking = True
+            if all_ranks_agree(error is None, group):
+                checking = False
+                return
+            # Only a failed batch needs a second collective. An unaccounted
+            # spawn takes precedence even on a rank with its own error.
+            confirmed = not isinstance(error, _PrecompileWorkerUnkillable)
+            if not all_ranks_agree(confirmed, group) and confirmed:
+                raise _PrecompileWorkerUnkillable(
+                    "A peer rank could not confirm its spawned precompile worker exited."
+                ) from error
+            if error is None:
+                raise exc.AutotuneError("Precompilation failed on a peer rank.")
+
+        # Agree after each local allocation and copy, immediately before
+        # the collective. A rank that failed earlier joins this same
+        # check from the exception path. A failed agreement already
+        # includes all ranks and must not be repeated on unwinding.
+        create = self._create_precompile_future
+        if self._copies_symmetric_memory:
+            create = functools.partial(create, before_rendezvous=check_peers)
+        futures = []
+        for config, fn in zip(configs, fns, strict=True):
+            try:
+                futures.append(create(config, fn))
+            except Exception as error:
+                # As for a baseline, host code in fork preparation can
+                # poison this process's device. No collective is safe then.
+                if not checking and not match_unrecoverable_runtime_error(error):
+                    check_peers(error)
+                raise
+            if self._copies_symmetric_memory and len(futures) < len(configs):
+                # The next copy of a symmetric-memory argument may itself
+                # rendezvous. No rank may abandon it to report an error.
+                check_peers(None)
+        try:
+            working = PrecompileFuture.wait_for_all(futures, desc=desc)
+        except Exception as error:
+            check_peers(error)
+            raise
+        check_peers(None)
+        return futures, working
 
     def _budget_step_synced(
         self, *, protected: bool, compiled_last: bool | None = None
@@ -5125,10 +5313,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         best-of-K trial, a stage of the LLM-seeded hybrid.)
 
         The precompile-phase wait (``PrecompileFuture.wait_for_all``)
-        is not budget-aware: once the compile loop has queued
-        precompile futures it drains all of them, so the effective
-        wall-clock may overrun the configured budget by up to
-        ``len(queued) * autotune_compile_timeout`` seconds.
+        drains the queue even after the budget expires. Concurrent
+        workers share the waits for compilation and timeout cleanup.
+        A rank whose queue raises shares the failure before any rank
+        enters the timing loop.
 
         ``compile_time`` is the precompile future's wall time with a pool;
         when streaming it is the in-process ``compile_config`` wall time
@@ -5580,19 +5768,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
             # Precompile phase
             if self._precompile_pool_enabled():
-                futures = list(
-                    starmap(
-                        self._create_precompile_future,
-                        zip(unit_configs, fns, strict=True),
-                    )
-                )
                 precompile_desc = (
                     f"{desc} precompiling"
                     if self.settings.autotune_progress_bar
                     else None
                 )
-                is_workings = PrecompileFuture.wait_for_all(
-                    futures, desc=precompile_desc
+                futures, is_workings = self._precompile_candidates(
+                    unit_configs, fns, precompile_desc
                 )
                 precompile_status: list[Literal["ok", "error", "timeout"]] = []
                 for future, ok in zip(futures, is_workings, strict=True):
@@ -6066,24 +6248,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 "rotating input banks cannot fall back to in-process benchmarking"
             )
 
-        # precompile in the current process for distributed kernels.
-        # The reason we need this is due to some tricky distributed kernels
-        # like https://gist.github.com/shunting314/81f13ce00f835b21ab6466e21454b7c5 .
-        # We specialize the RANK argument for each GPU,
-        # some rank may get out of resource errors while others don't
-        # due to the specialization.
-        #
-        # Without precompilation here, some rank may fail and skip running
-        # the kernel while outer ranks waiting for its peers. It
-        # results in a stuck job.
-        #
-        # Precompiilation happening in child process is not enough because
-        # CUDA is not available there. We can not check resource usage
-        # like shared-memory, tmem, max-threads etc.
-        #
-        # This precompilation has overhead. Only do it if distributed is
-        # initialized.
-
+        # A rank specialization can exceed device limits on just one
+        # rank. Only the in-process JIT can check those limits, and
+        # no rank can launch until every rank is ready.
         if dist.is_initialized() and self._compiles_ahead_of_launches():
             # Trigger Triton JIT compilation before running the kernel. This runs the
             # host code up to the launch, on other copies than those of the launch: with
@@ -6194,7 +6361,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 lambda: f"result: {res:.4f}ms (took {t1 - t0:.1f}s + {t2 - t1:.1f}s)",
             )
             return res
-        except exc.TritonUnrecoverableRuntimeError:
+        except (exc.TritonUnrecoverableRuntimeError, _PrecompileWorkerUnkillable):
             raise
         except Exception as e:
             # e.__traceback__ holds references to all local variables in the call stack frames.
@@ -6328,7 +6495,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
             if latency is None:
                 return None
-        except BenchmarkWorkerUnkillable:
+        except (BenchmarkWorkerUnkillable, _PrecompileWorkerUnkillable):
             raise
         except InputBankMemoryError as error:
             self.log.warning(
@@ -6380,7 +6547,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 accuracy_result = self._run_subprocess_accuracy_check_job(
                     fn, config=config
                 )
-            except BenchmarkWorkerUnkillable:
+            except (BenchmarkWorkerUnkillable, _PrecompileWorkerUnkillable):
                 raise
             except exc.TritonUnrecoverableRuntimeError as e:
                 # Raised in this process, it poisoned this CUDA context. A
@@ -6446,7 +6613,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 if not self._validate_against_baseline(config, output, working_args):
                     self._record_accuracy_failure(config)
                     return inf
-            except exc.TritonUnrecoverableRuntimeError:
+            except (exc.TritonUnrecoverableRuntimeError, _PrecompileWorkerUnkillable):
                 raise
             except Exception as e:
                 e.__traceback__ = None
@@ -6816,6 +6983,19 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """``fresh_benchmark_args``, or the error with which a copy failed on a rank of a
         process group, which has to tell the others (``_ready_on_all_ranks``).  An error
         that leaves the device unusable is raised, as any is without a group."""
+        if self._copies_symmetric_memory:
+            # Every rank participates. Only a completed agreement can
+            # skip a config. A failed collective must propagate without
+            # attempting another one in _ready_on_all_ranks.
+            try:
+                with self._execution_args(
+                    baseline=False, skip_failed_candidate=True
+                ) as args:
+                    return args, None
+            except _SharedCopyFailure as failure:
+                # Release the partial copies. The local error keeps its
+                # traceback until the failing rank has logged it.
+                return (), failure.with_traceback(None)
         try:
             return self.fresh_benchmark_args(), None
         except Exception as e:
@@ -6829,7 +7009,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     def _ready_on_all_ranks(self, config: Config, error: Exception | None) -> bool:
         """Whether no rank failed to get ready for the launch of ``config``, this one with
         ``error``.  A rank that launched alone could wait for the others on the device."""
-        if all(
+        if isinstance(error, _SharedCopyFailure):
+            error = error.local
+        elif all(
             all_gather_object(
                 error is None, process_group_name=self.kernel.env.process_group_name
             )
@@ -6852,13 +7034,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         return False
 
     def fresh_benchmark_args(self) -> Sequence[object]:
-        if self.mutated_arg_indices:
-            return _clone_args(
-                self.args,
-                self.kernel.env.process_group_name,
-                idx_to_clone=self.mutated_arg_indices,
-            )
-        return self.args
+        if not self.mutated_arg_indices:
+            return self.args
+        with self._execution_args(baseline=False) as args:
+            return args
 
     def resident_batch_latency(self, fn: Callable[..., object]) -> float:
         """Try an independent resident batch, preserving the ordinary timer's inputs."""
@@ -7884,7 +8063,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
     def _is_skippable_child_failure(
         child: LocalBenchmarkProvider, error: Exception
     ) -> bool:
-        if isinstance(error, BenchmarkWorkerUnkillable):
+        if isinstance(error, (BenchmarkWorkerUnkillable, _PrecompileWorkerUnkillable)):
             return False
         if match_unrecoverable_runtime_error(error):
             return False

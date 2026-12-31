@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import gc
 import io
@@ -11,6 +12,7 @@ from pathlib import Path
 import signal
 import sys
 import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING
 from typing import Callable
@@ -347,3 +349,87 @@ def test_interrupt_between_the_streams_puts_both_back(
     with pytest.raises(KeyboardInterrupt), capture_output():
         pytest.fail("the block is not reached")
     assert sys.stdout is stdout and sys.stderr is stderr
+
+
+@pytest.mark.parametrize("descriptors", [True, False])
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, TimeoutError])
+def test_interrupt_waiting_to_restore(monkeypatch, tmp_path, descriptors, interrupt):
+    lock = logger_module._capture_lock
+
+    class InterruptOnce:
+        # Descriptor captures acquire the lock for flushing first.
+        remaining = 1 if descriptors else 0
+
+        def __enter__(self):
+            self.remaining -= 1
+            if self.remaining == -1:
+                raise interrupt
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    with open(tmp_path / "out", "w") if descriptors else io.StringIO() as stream:
+        monkeypatch.setattr(sys, "stdout", stream)
+        monkeypatch.setattr(sys, "stderr", stream)
+        with pytest.raises(interrupt), capture_output():
+            monkeypatch.setattr(logger_module, "_capture_lock", InterruptOnce())
+        assert sys.stdout is stream and sys.stderr is stream
+        assert not logger_module._python_captures
+        assert not logger_module._DescriptorRedirect.active
+        stream.write("restored")
+        stream.flush()
+        if descriptors:
+            assert (tmp_path / "out").read_text() == "restored"
+        else:
+            assert stream.getvalue() == "restored"
+
+
+def _out_of_order() -> tuple[str, str, str]:
+    # Each capture must let the others enter and leave. The middle
+    # one and then the first one leave while the last is still active.
+    ready = [threading.Event() for _ in range(3)]
+    exit_now = [threading.Event() for _ in range(3)]
+
+    def capture(i: int) -> str:
+        with capture_output() as result:
+            sys.stdout.write(f"{i} in\n")
+            ready[i].set()
+            assert exit_now[i].wait(10)
+            if i == 2:
+                sys.stderr.write("last out\n")
+        return result[0]
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = []
+        for i in range(3):
+            futures.append(pool.submit(capture, i))
+            assert ready[i].wait(10)
+        for i in (1, 0, 2):
+            exit_now[i].set()
+            futures[i].result(timeout=10)
+    return futures[0].result(), futures[1].result(), futures[2].result()
+
+
+def test_overlapping_python_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    assert _out_of_order() == ("0 in\n", "1 in\n", "2 in\nlast out\n")
+    assert sys.stdout is stdout and sys.stderr is stderr
+
+
+def _overlap_descriptors(conn: Connection) -> None:
+    _use_streams_of_its_own()
+    before = _stream_devices()
+    result = _out_of_order()
+    conn.send((result, before == _stream_devices()))
+    os._exit(0)
+
+
+@_needs_fork
+def test_overlapping_descriptors() -> None:
+    assert _result_of(_overlap_descriptors) == (
+        ("0 in\n", "1 in\n", "2 in\nlast out\n"),
+        True,
+    )

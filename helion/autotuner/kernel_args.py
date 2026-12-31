@@ -1088,6 +1088,7 @@ def _clone_args(
     *,
     preserve_storage: bool = False,
     in_ordinary_memory: bool = False,
+    before_rendezvous: Callable[[], None] | None = None,
 ) -> Sequence[object]:
     """Clone selected tensor leaves while preserving their alias topology.
 
@@ -1168,7 +1169,9 @@ def _clone_args(
             arg_id = id(arg)
             symmetric_tensor_ids.add(arg_id)
             if arg_id not in tensor_replacements:
-                new_arg = _clone_symm_mem_tensor(arg, process_group_name)
+                new_arg = _clone_symm_mem_tensor(
+                    arg, process_group_name, before_rendezvous=before_rendezvous
+                )
                 signal_pad_replacements[
                     get_signal_pad_ptrs_dev(arg, process_group_name)
                 ] = get_signal_pad_ptrs_dev(new_arg, process_group_name)

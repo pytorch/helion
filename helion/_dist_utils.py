@@ -303,7 +303,10 @@ def _find_process_group_name(
 
 
 def _clone_symm_mem_tensor(
-    t: torch.Tensor, process_group_name: str | None
+    t: torch.Tensor,
+    process_group_name: str | None,
+    *,
+    before_rendezvous: Callable[[], None] | None = None,
 ) -> torch.Tensor:
     assert t.is_contiguous(), "Only support cloning contiguous symm mem tensor for now"
     new_tensor = symm_mem.empty(
@@ -312,6 +315,8 @@ def _clone_symm_mem_tensor(
         device=t.device,
     )
     new_tensor.copy_(t)
+    if before_rendezvous is not None:
+        before_rendezvous()
     # rendezvous so we don't count the time in benchmarking
     assert process_group_name is not None
     # pyrefly: ignore[bad-argument-type]
