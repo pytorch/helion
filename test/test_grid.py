@@ -218,7 +218,7 @@ def _range_with_default_bounds(device, start=2**53, stop=2**53 + 3):
 
 class TestGrid(RefEagerTestBase, TestCase):
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
         "uses executed host range metadata",
     )
     def test_read_a_range_extent_before_rebinding_its_name(self) -> None:
@@ -237,7 +237,7 @@ class TestGrid(RefEagerTestBase, TestCase):
         torch.testing.assert_close(write(x), x.new_full((4,), 17))
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
         "uses executed host range metadata",
     )
     def test_a_selected_range_supplies_its_actual_extent(self) -> None:
@@ -260,8 +260,8 @@ class TestGrid(RefEagerTestBase, TestCase):
             torch.testing.assert_close(write(x, out, choose), expected)
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
-        "native CPU/CUDA arange size rules",
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
+        "native CPU/CUDA/XPU arange size rules",
     )
     def test_a_captured_extent_survives_a_constexpr_scalar_assignment(self) -> None:
         @helion.kernel(config=helion.Config(block_sizes=[]), static_shapes=True)
@@ -291,8 +291,8 @@ class TestGrid(RefEagerTestBase, TestCase):
                 torch.testing.assert_close(mark(x, out, range_first, choose), expected)
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
-        "native CPU/CUDA arange size rules",
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
+        "native CPU/CUDA/XPU arange size rules",
     )
     def test_a_constructed_shape_and_numeric_extent_keep_the_selected_value(
         self,
@@ -320,7 +320,7 @@ class TestGrid(RefEagerTestBase, TestCase):
             torch.testing.assert_close(write(x, out, choose), expected)
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
         "requires a real host range",
     )
     def test_a_selected_device_allocation_preserves_its_original_rank_scope(
@@ -357,8 +357,8 @@ class TestGrid(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
-        "native CPU/CUDA arange size rules",
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
+        "native CPU/CUDA/XPU arange size rules",
     )
     def test_a_selected_allocation_retains_its_constructed_range_extent(self) -> None:
         @helion.kernel(config=helion.Config(block_sizes=[]), static_shapes=True)
@@ -379,7 +379,7 @@ class TestGrid(RefEagerTestBase, TestCase):
             torch.testing.assert_close(write(x, choose), torch.full_like(x, value))
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
         "native host range allocation",
     )
     def test_fixed_rank_choices_keep_the_range_bound(self) -> None:
@@ -412,8 +412,8 @@ class TestGrid(RefEagerTestBase, TestCase):
             torch.testing.assert_close(x, caller_expected)
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
-        "native CPU/CUDA arange size rules",
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
+        "native CPU/CUDA/XPU arange size rules",
     )
     def test_a_tuple_repetition_retains_the_original_shape_computation(self) -> None:
         @helion.kernel(config=helion.Config(block_sizes=[]), static_shapes=True)
@@ -430,8 +430,8 @@ class TestGrid(RefEagerTestBase, TestCase):
         torch.testing.assert_close(mark(x), torch.full_like(x, 2))
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
-        "native CPU/CUDA arange size rules",
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
+        "native CPU/CUDA/XPU arange size rules",
     )
     def test_a_range_dependent_host_assignment_keeps_its_executed_length(self) -> None:
         @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[]))
@@ -489,7 +489,7 @@ class TestGrid(RefEagerTestBase, TestCase):
                 torch.testing.assert_close(result, expected)
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
         "checks the native host extent and contiguous layout",
     )
     def test_a_named_range_sizes_the_trailing_dimension(self) -> None:
@@ -553,8 +553,8 @@ class TestGrid(RefEagerTestBase, TestCase):
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     @unittest.skipUnless(
-        DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
-        "native CPU/CUDA arange size rules",
+        DEVICE is not None and DEVICE.type in ("cpu", "cuda", "xpu"),
+        "native CPU/CUDA/XPU arange size rules",
     )
     def test_large_integer_endpoints_keep_the_host_arange_length(self):
         @helion.kernel(static_shapes=True)
@@ -583,6 +583,7 @@ class TestGrid(RefEagerTestBase, TestCase):
         DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
         "native CPU/CUDA arange size rules",
     )
+    # XPU raises on empty/reversed large-integer torch.arange bounds here.
     def test_host_arange_bounds_apply_inside_helpers_and_respect_meta(self) -> None:
         @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[]))
         def mark(
@@ -648,6 +649,7 @@ class TestGrid(RefEagerTestBase, TestCase):
         DEVICE is not None and DEVICE.type in ("cpu", "cuda"),
         "native CPU/CUDA arange size rules",
     )
+    # XPU triggers ShapeSpecializingCall on the empty arange retry path.
     def test_host_arange_in_a_descriptor_and_shape_retry(self) -> None:
         @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[]))
         def mark(out):
