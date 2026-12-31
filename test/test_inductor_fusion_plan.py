@@ -173,6 +173,22 @@ def test_a_split_takes_its_producer(fn, saved: int, plans) -> None:
     assert own.num_bytes - least.num_bytes == pytest.approx(saved * size, rel=0.06)
 
 
+def test_a_sum_that_is_not_split_has_its_producer_in_each_order(plans) -> None:
+    # The mean of c is its sum times 1 / 8, a node that could join the sum before c does.
+    # Then the plans that give y to its split would have one launch more than Inductor's.
+    def fn(x, a, b):
+        c = a + b
+        return *_split_first(x), c, c.view(8, -1).mean(0)
+
+    args = cuda_tensor(65536, 384), *(cuda_tensor(1, 8, 64, 128) for _ in range(2))
+    sources = _searched(fn, *args)
+    own, *ordered = plans
+    assert all(plan.launches <= own.launches for plan in ordered)
+    assert any("out0[tile_y, tile_r, tile_x] =" in source for source in sources)
+    (joined,) = [source for source in sources if "out0[:, tile_x] =" in source]
+    assert "torch.sum(" in joined
+
+
 def test_a_tie_keeps_inductors_plan(plans) -> None:
     def fn(x):
         y = x.relu()

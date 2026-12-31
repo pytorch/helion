@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import functools
 import importlib.metadata
+import operator
 import os
 import pathlib
 import pickle
@@ -230,6 +231,7 @@ class TestSourceHash(TestCase):
             "helion._compiler.cute.cute_mma_dag",
             "helion._compiler.cute.cute_warp_mma_gemm",
             "helion._compiler.cute.dense_aligned_n",
+            "helion._compiler.cute.emitters.lane_packets",
             "helion._compiler.cute.inductor_plan",
             "helion._compiler.cute.stage_aligned_operands",
             "helion._compiler.cute.tcgen05.search_plan",
@@ -4363,6 +4365,213 @@ class TestMatmulPlan(TestCase):
         self.assertTrue(transposes(152))
         self.assertFalse(transposes(148))
         self.assertFalse(transposes(152, a_strides=(4096 * 4096, 1, 4096)))
+
+
+@skipUnlessBackends(["cute"])
+class TestUnsplitSums(TestCase):
+    """What a sum over a whole rdim reads is computed in its kernel (whole_sum_takes()),
+    where the backend loads slices of rows about as fast as flat tiles
+    (Backend.loads_slices_fast())."""
+
+    def sources(self, fn, *args, **options):
+        return helion_sources(fn, *args, backend="cute", **options)
+
+    def test_what_they_take(self):
+        def program(compute, *readers):
+            def fn(a, b):
+                c = compute(a, b)
+                return c, *(reader(a, c) for reader in readers)
+
+            return fn
+
+        add = operator.add
+
+        def total(a, c):
+            return c.view(128, -1).float().sum(0)
+
+        def index_values(a, b):
+            return a + torch.arange(128, device=a.device)
+
+        half, few, short, full = (
+            [cuda_tensor(1, r, 64, x, dtype=dtype) for _ in range(2)]
+            for r, x, dtype in (
+                (128, 128, torch.bfloat16),
+                (128, 8, torch.bfloat16),
+                (16, 128, torch.bfloat16),
+                (128, 128, torch.float32),
+            )
+        )
+        for name, fn, args, kernels in (
+            ("add", program(add, total), half, 1),
+            ("scaled", program(lambda a, b: a * 2, total), half, 1),
+            ("two operations", program(lambda a, b: a * b + a, total), half, 1),
+            ("sigmoid", program(lambda a, b: a.sigmoid(), total), half, 1),
+            ("floor", program(add, lambda a, c: total(a, c.floor())), half, 1),
+            # Not another c: of a broadcast, or without a search a small one.
+            ("broadcast", program(lambda a, b: a + b[:, :, :1], total), half, 2),
+            ("few", program(add, total), few, 2),
+            ("short", program(add, lambda a, c: c.view(16, -1).sum(0)), short, 2),
+            # Nor one that reads more than at the index of c: that index or random numbers.
+            ("index", program(index_values, total), half, 2),
+            ("random", program(lambda a, b: a + torch.rand_like(a), total), half, 2),
+            # Nor another reduction, or over another dim than the outermost.
+            ("inner dim", program(add, lambda a, c: c.view(4, 32, -1).sum(1)), half, 2),
+            ("amax", program(add, lambda a, c: c.view(128, -1).amax(0)), half, 2),
+            # Nor a sum that loads c twice.
+            ("squares", program(add, lambda a, c: total(a, c * c)), half, 2),
+            # Nor where something else uses a, b or c: another kernel, one that loads
+            # a single element, or a library call.
+            ("flip", program(add, total, lambda a, c: a.flip(1)), half, 3),
+            ("element", program(add, total, lambda a, c: c[0, 0, 0, 0] * 2), half, 3),
+            ("library", program(add, total, lambda a, c: torch.histc(c)), full, 2),
+        ):
+            with self.subTest(name):
+                self.assertEqual(len(self.sources(fn, *args)), kernels)
+        searched = self.sources(program(add, total), *few, autotune_effort="full")
+        self.assertEqual(len(searched), 1)
+
+    def test_a_binary_search(self):
+        # It reads its edges where the data say. (Without a search search_apart() keeps
+        # it apart.)
+        def fn(x, edges):
+            c = torch.bucketize(x, edges, out_int32=True)
+            return c, c.view(128, -1).sum(0, dtype=torch.int32)
+
+        args = cuda_tensor(1, 128, 64, 128), cuda_tensor(256)
+        self.assertEqual(len(self.sources(fn, *args, autotune_effort="full")), 2)
+
+    def test_how_many_tensors_they_take(self):
+        # The default tiles load slices slower than flat ones, and then the one kernel
+        # loads all of these in slices.
+        def fn(*inputs):
+            c = sum(inputs[1:], inputs[0])
+            return c, c.view(128, -1).sum(0)
+
+        inputs = [cuda_tensor(1, 128, 64, 128) for _ in range(4)]
+        for count, effort, kernels in ((3, "none", 1), (4, "none", 2), (4, "full", 1)):
+            with self.subTest(count=count, effort=effort):
+                sources = self.sources(fn, *inputs[:count], autotune_effort=effort)
+                self.assertEqual(len(sources), kernels)
+
+    def test_sums_over_dims_of_the_add_itself(self):
+        # Inductor makes one kernel of these, whose sum gets c before it is rounded.
+        def scaled(x):
+            c = x * 300
+            return c, c.float().sum(0)
+
+        def permuted(x):
+            c = x * 300
+            return c, c.float().sum((0, 1))
+
+        for fn, sizes in ((scaled, (64, 20480)), (permuted, (8, 16, 9728))):
+            with self.subTest(fn=fn.__name__):
+                (source,) = self.sources(fn, cuda_tensor(*sizes, dtype=torch.float16))
+                self.assertNotIn("tmp3 = tmp2.to(torch.float16)", source)
+        # Without the option Inductor leaves them two, whose sum reads c rounded, and so
+        # does the one that whole_sum_takes() makes of them.
+        with torch._inductor.config.patch(loop_ordering_after_fusion=False):
+            (source,) = self.sources(
+                scaled, cuda_tensor(64, 20480, dtype=torch.float16)
+            )
+            self.assertIn("tmp3 = tmp2.to(torch.float16)", source)
+
+    def test_types_of_the_add_that_they_take(self):
+        # The sum gets c as its buffer holds it (round_stores()):
+        #     tmp4 = tmp2.to(torch.bfloat16).to(torch.float32)
+        # Only where the kernel of the sum loads the rows of c in packets.
+        def fn(a, b):
+            c = a + b
+            return c, c.view(128, -1).sum(0, dtype=summed)
+
+        for dtype, summed, x, packets in (
+            (torch.bfloat16, torch.float32, 128, True),
+            (torch.float16, torch.int32, 128, True),
+            (torch.float32, torch.int32, 128, True),
+            (torch.int32, torch.float32, 128, True),
+            (torch.int16, torch.int64, 128, True),
+            (torch.float64, torch.float64, 128, False),
+            (torch.int64, torch.int64, 128, False),
+            (torch.uint8, torch.int64, 128, False),
+            (torch.bfloat16, torch.float32, 2 * 77, True),
+            (torch.bfloat16, torch.float32, 77, False),
+        ):
+            with self.subTest(dtype=dtype, summed=summed, x=x):
+                a, b = (cuda_tensor(1, 128, 77, x, dtype=dtype) for _ in range(2))
+                sources = self.sources(fn, a, b)
+                if not packets:
+                    self.assertEqual(len(sources), 2)
+                    continue
+                (source,) = sources
+                self.assertRegex(source, r"out0\[:, tile_x\] = ")
+                rounded = f"tmp3 = tmp2.to({dtype})\n" in source
+                self.assertEqual(rounded, dtype in (torch.bfloat16, torch.float16))
+
+    def test_an_input_that_a_library_call_updates(self):
+        # The scatter copies x and writes into the copy, which c reads. (Its node has no
+        # layout to ask for where the copy starts.)
+        def fn(x, index, src):
+            c = x.scatter_reduce(1, index, src, "prod") * 2
+            return c, c.view(128, -1).sum(0)
+
+        x, src = cuda_tensor(1, 128, 64, 128), cuda_tensor(1, 1, 64, 128)
+        index = cuda_tensor(1, 1, 64, 128, dtype=torch.int64)
+        self.assertEqual(len(self.sources(fn, x, index, src)), 3)
+
+    def test_a_frozen_buffer_that_starts_off_a_packet(self):
+        # A module's buffer is a constant of the graph then.
+        class Shifted(torch.nn.Module):
+            def __init__(self, start):
+                super().__init__()
+                b = cuda_tensor(start + 128 * 8192)[start:].view(1, 128, 64, 128)
+                self.register_buffer("b", b)
+
+            def forward(self, x):
+                c = x + self.b
+                return c, c.view(128, -1).sum(0)
+
+        x = cuda_tensor(1, 128, 64, 128)
+        for start in (0, 1):
+            with torch.no_grad(), torch._inductor.config.patch(freezing=True):
+                sources = self.sources(Shifted(start).eval(), x)
+            self.assertEqual(len(sources), 1 if start == 0 else 2)
+
+    def test_inputs_without_packets_of_16_bytes(self):
+        # Those of uint32, and those that start at an element that is no multiple of
+        # them in its storage.
+        def fn(a):
+            c = a.float() * 2
+            return c, c.view(128, -1).sum(0)
+
+        for dtype, start, packets in (
+            (torch.int32, 0, True),
+            (torch.uint32, 0, False),
+            (torch.float32, 1, False),
+            (torch.float32, 2, False),
+            (torch.float32, 4, True),
+            (torch.bfloat16, 4, False),
+            (torch.bfloat16, 8, True),
+        ):
+            with self.subTest(dtype=dtype, start=start):
+                a = cuda_tensor(start + 128 * 8192, dtype=dtype)[start:]
+                sources = self.sources(fn, a.view(1, 128, 64, 128))
+                self.assertEqual(len(sources), 1 if packets else 2)
+
+
+@skipUnlessBackends(["triton"])
+class TestUnsplitSumsOfTriton(TestCase):
+    def test_keep_what_they_read_apart(self):
+        # Backend.loads_slices_fast() is False.
+        def fn(a, b):
+            c = a + b
+            return c, c.view(128, -1).sum(0)
+
+        args = [cuda_tensor(1, 128, 64, 128) for _ in range(2)]
+        for effort in ("none", "full"):
+            with self.subTest(effort=effort):
+                sources = helion_sources(
+                    fn, *args, backend="triton", autotune_effort=effort
+                )
+                self.assertEqual(len(sources), 2)
 
 
 class TestTwoStepVariance(TestCase):

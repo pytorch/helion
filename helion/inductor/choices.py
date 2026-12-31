@@ -46,6 +46,7 @@ from torch._inductor.utils import decompose_index
 from torch._inductor.utils import is_view
 from torch._inductor.utils import sympy_product
 from torch._inductor.utils import sympy_subs
+from torch._inductor.utils import tensor_is_aligned
 from torch._inductor.virtualized import V
 from torch.fx.operator_schemas import normalize_function
 from torch.utils._ordered_set import OrderedSet
@@ -603,7 +604,7 @@ class ProducerOrder(enum.Enum):
 
 
 @dataclasses.dataclass
-class SplitReindex:
+class TriedReindex:
     """What a trial of reindex_onto_reduction() found for one pair."""
 
     score: FusionScore
@@ -616,8 +617,9 @@ class OrderedFusion:
 
     # None for that of the scores.
     order: ProducerOrder | None
-    # By the pair of a producer and a split, until the two fuse.
-    reindexes: dict[tuple[BaseSchedulerNode, BaseSchedulerNode], SplitReindex] = (
+    # By the pair of a producer and a split, or a sum that whole_sum_takes() gives it to,
+    # until the two fuse.
+    reindexes: dict[tuple[BaseSchedulerNode, BaseSchedulerNode], TriedReindex] = (
         dataclasses.field(default_factory=dict)
     )
     # The sums over x, by name, that only mix_order.join_sums_over_x() puts into a loop:
@@ -665,6 +667,143 @@ def ordered_fusion(
 def is_split(node: SchedulerNode) -> bool:
     """Whether this is the first kernel of a split reduction."""
     return isinstance(node.node, ComputedBuffer) and node.node._split_size is not None
+
+
+# whole_sum_takes() without a search: how many elements of c each SM has to have. The
+# default config of the sum's kernel suits a sum, with few threads along the rows, or
+# blocks that leave SMs idle. For c = a.abs().sqrt() of [16, 4864] in fp32 the two kernels
+# take 4.4 us and the one kernel 10.5 us (GB300, CuTe).
+WHOLE_SUM_DEFAULT_ELEMENTS = 4096
+
+# And how many tensors c may be computed from. The default tiles load slices slower than
+# flat ones, and the two kernels load only c in slices. For a + b + .. of [1536, 65536] in
+# fp32 the one kernel is 1.46x as fast as the two with 2 tensors, 1.15x with 3, 0.95x with
+# 4 and 0.70x with 6 (GB300, CuTe). After a search 6 give 1.06x to 1.33x.
+WHOLE_SUM_DEFAULT_READS = 3
+
+
+def round_stores(body: LoopBody) -> None:
+    """Round what `body` stores to the type of its buffer ahead of the store, as
+    Inductor's lowering.to_dtype() does. A node behind it in the kernel gets the stored
+    value from the CSE store cache, and so what the buffer holds:
+
+        tmp3 = tmp2.to(torch.bfloat16)
+        tmp4 = tmp3.to(torch.float32)
+        out0[:, tile_x] = tmp4.to(torch.bfloat16)
+        tmp5 = torch.sum(tmp4, -2)"""
+    graph = body.root_block.graph
+    for store in graph.find_nodes(op="call_method", target="store"):
+        ops, name, index, value, *mode = store.args
+        dtype = V.graph.get_dtype(cast("str", name))
+        if dtype not in (torch.float16, torch.bfloat16):
+            continue
+        with graph.inserting_before(store):
+            for use_compute_types in (False, True):
+                value = graph.call_method(
+                    "to_dtype", (ops, value, dtype, None, use_compute_types)
+                )
+                body.op_counts["to_dtype"] += 1
+        store.args = (ops, name, index, value, *mode)
+
+
+def loads_rows_fast(columns: int, buffers: Iterable[str]) -> bool:
+    """Whether a kernel that sums over a whole rdim, and so loads slices in0[:, tile_x],
+    loads rows of `columns` elements of `buffers` about as fast as one of flat tiles does.
+
+    Each buffer has to start at a multiple of 16 bytes in its storage. From another
+    element on, as in data[1:], packets are narrower or there are none: for c = a * 2 in
+    int16 of [256, 65536] two kernels take 18.8 us and the one 42.3 us (GB300, CuTe, after
+    a search)."""
+    backend = get_backend(config.backend)
+    constants = V.graph.constants  # (Inductor notes no start of theirs.)
+    return all(
+        backend.loads_slices_fast(V.graph.get_dtype(name), columns)
+        and name not in V.graph.unaligned_buffers
+        and (name not in constants or tensor_is_aligned(constants[name]))
+        for name in buffers
+    )
+
+
+def whole_sum_takes(
+    scheduler: Scheduler, pointwise: BaseSchedulerNode, reduction: SchedulerNode
+) -> bool:
+    """Whether a sum over its whole rdim in one kernel takes the node that writes what it
+    sums. For a and b of [1, 1536, 256, 256] in fp32,
+
+        c = a + b
+        return c, c.view(1536, -1).sum(0)
+
+        for tile_x in hl.tile(65536):
+            tmp2 = in0[:, tile_x] + in1[:, tile_x]
+            out0[:, tile_x] = tmp2
+            out1[tile_x] = torch.sum(tmp2, -2)
+
+    does not read c back, but loads tile_x's slices of a and b, which a kernel of their
+    own loads in flat tiles. That pays where the slices load as fast (loads_rows_fast()):
+    where the rdim is the outermost in memory and all tensors are read and written at one
+    index, so not for x[:, 1:] + y, for every second element or for a gather.
+
+    How c is computed does not count, though a costly c can lose. For a GELU backward of
+    [2048, 10240] in bf16 two kernels take 30.1 us and the one 34.7 us, for one of
+    [1024, 16384] 24.8 us and 23.8 us (GB300, CuTe, after searches).
+
+    Not where the pointwise node has more than loads and stores. For the values of an
+    index, as in c = a + torch.arange(256), the kernel keeps the dims of x apart, in tiles
+    [tile_y, tile_x] of [77, 256] that CuTe loads an element at a time: 113.2 us, and 65.4
+    us in two kernels (a of [256, 77, 256] in bf16, B200, untuned). torch.bucketize()
+    reads its edges where the data say.
+
+    Not where another node reads or writes a, b or c: it would load them in a kernel of
+    its own either way, or share that kernel with the pointwise node.
+
+    In two kernels the sum reads c rounded to its type, and so it does in the one
+    (round_stores())."""
+    loops = reduction._body
+    loads = loops.memory_usage[MemoryUsageType.LOAD]
+    if (
+        not isinstance(reduction.node, ComputedBuffer)
+        or reduction.node.get_reduction_type() != "sum"
+        or not isinstance(pointwise, SchedulerNode)
+        or [load.buffer_name for load in loads] != [*pointwise.get_buffer_names()]
+    ):
+        return False
+    (load,) = loads
+    # The rdim outermost in c, x within it, in as many loops as Inductor has.
+    order = memory_order(
+        loops.indexing_exprs[load.index_name],
+        [*loops.iter_vars, *loops.reduce_vars],
+        loops.var_ranges,
+    )
+    reduced = [v in loops.reduce_vars for v in order or ()]
+    if True not in reduced or reduced != sorted(reduced, reverse=True):
+        return False
+    elements = math.prod(int(loops.var_ranges[v]) for v in loops.iter_vars)
+    buffers = pointwise.used_buffer_names()
+    if config.autotune_effort == "none":
+        device = cast("torch.device", reduction.get_device())
+        sms = DeviceProperties.create(device).multi_processor_count
+        reads = len(buffers - pointwise.get_buffer_names())
+        rows = math.prod(int(loops.var_ranges[v]) for v in loops.reduce_vars)
+        if (
+            rows * elements < WHOLE_SUM_DEFAULT_ELEMENTS * sms
+            or reads > WHOLE_SUM_DEFAULT_READS
+        ):
+            return False
+    body = pointwise._body
+    indices = {
+        body.indexing_exprs[entry.index_name]
+        if kind in (MemoryUsageType.LOAD, MemoryUsageType.STORE)
+        else None
+        for kind, entries in body.memory_usage.items()
+        for entry in entries
+    }
+    if None in indices or len(indices) != 1 or not loads_rows_fast(elements, buffers):
+        return False
+    return not any(
+        buffers & node.used_buffer_names()
+        for node in scheduler.nodes
+        if node is not pointwise and node is not reduction
+    )
 
 
 def reindex_onto_reduction(
@@ -766,13 +905,15 @@ def reindex_onto_reduction(
     # marks it, _split_size, with config.triton.mix_order_reduction on, its
     # default outside fbcode): its chunks give the fused kernel a tile_r loop
     # and the grid of a pointwise kernel. A reduction over its whole rdim in
-    # one kernel keeps its producer apart, whatever reads its result: the GELU
+    # one kernel keeps its producer apart, whatever reads its result, unless
+    # whole_sum_takes() takes it. That is not without loss: the GELU
     # backward and sums over y of better-benchmark's sum_139a3020e8bf over
     # [2048, 10240] fused into one persistent kernel that loads all of y for
     # each tile_x (in0[:, tile_x]) of both inputs and took 37.0 us, against
     # 25.3 us for the pointwise kernel and 5.0 us for the sums over y that
     # read its output back (GB300).
-    if not is_split(reduction):
+    whole = not is_split(reduction)
+    if whole and not whole_sum_takes(scheduler, pointwise, reduction):
         return 0
     # The reindex sticks once the pair passes can_fuse(), which the scheduler
     # asks of every candidate pair before it picks one: a pointwise node that
@@ -853,6 +994,12 @@ def reindex_onto_reduction(
     if plan is None:
         return 0
     shared, red_order, pw_vars, pw_order = plan
+    pw_ranges = snodes[0]._body.var_ranges
+    if whole and [pw_ranges[v] for v in pw_order] == [red_ranges[v] for v in red_order]:
+        # A sum over dims of c itself: Inductor permutes the loops on its own.
+        # (Without config.loop_ordering_after_fusion it does not, and it has merged the
+        # loops of c by then: these two become one here.)
+        return 0
     original = PointwiseLoops(pointwise)
 
     def restore() -> int:
@@ -879,6 +1026,9 @@ def reindex_onto_reduction(
             return restore()
         if to_reduction != sorted(to_reduction):
             sn.apply_new_loop_order(to_reduction)
+        if whole:
+            # (In place: the reindex has traced a graph for this body alone.)
+            round_stores(sn._body)
     inner_loop = shared_inner_loop(snodes, shared)
     if inner_loop is None or any(
         transposes_onto(sn, shared, inner_loop) for sn in snodes
@@ -900,7 +1050,7 @@ def reindex_onto_reduction(
         return restore()
     if run is not None:
         ranking = InductorChoices.score_fusion(scheduler, node1, node2)
-        run.reindexes[node1, node2] = SplitReindex(
+        run.reindexes[node1, node2] = TriedReindex(
             cast("FusionScore", ranking), original
         )
         return score
@@ -3560,27 +3710,29 @@ class HelionChoices(InductorChoices):
         tie so both readers can use the dot tile. For a returned matmul
         epilogue read by a row reduction, break ties with the proximity
         score only (reduce_matmul_side_output()). In a run with an order for
-        the splits, a producer of a split has the score of its trial, ranked
-        by the order (ProducerOrder.rank())."""
+        the splits, a producer has the score of its trial, and that of a split
+        is ranked by the order (ProducerOrder.rank()). The producer of a sum
+        that Inductor does not split (whole_sum_takes()) would share nothing
+        with it by the loops that it has outside of the trial, and the mean of
+        c.view(8, -1).mean(0) would join its sum before c does."""
         run = ordered_fusion(scheduler, node1, node2)
-        if (
-            run is not None
-            and node1.get_operation_names() & node2.ancestors
-            and any(
+        if run is not None and node1.get_operation_names() & node2.ancestors:
+            trial = run.reindexes.get((node1, node2))
+            if any(
                 isinstance(sn, SchedulerNode) and is_split(sn)
                 for sn in node2.get_nodes()
-            )
-        ):
-            trial = run.reindexes.get((node1, node2))
-            score = (
-                trial.score
-                if trial is not None
-                else cast(
-                    "FusionScore",
-                    InductorChoices.score_fusion(scheduler, node1, node2),
+            ):
+                score = (
+                    trial.score
+                    if trial is not None
+                    else cast(
+                        "FusionScore",
+                        InductorChoices.score_fusion(scheduler, node1, node2),
+                    )
                 )
-            )
-            return score if run.order is None else run.order.rank(score)
+                return score if run.order is None else run.order.rank(score)
+            if trial is not None:
+                return trial.score
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
