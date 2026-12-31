@@ -80,7 +80,10 @@ def bias_add_online_softmax(scores: torch.Tensor, bias: torch.Tensor) -> torch.T
     block_k = hl.register_block_size(k_len)
     for tile_b, tile_h, tile_q in hl.tile([batch, heads, q_len]):
         row_max = hl.full([tile_b, tile_h, tile_q], float("-inf"), dtype=torch.float32)
-        row_sum = hl.zeros([tile_b, tile_h, tile_q], dtype=torch.float32)
+        # The running sum and the factor that rescales it are fp64
+        # (PORTING.md, "Long split sums"): neither rounds in fp32, however
+        # many blocks the row is folded in.
+        row_sum = hl.zeros([tile_b, tile_h, tile_q], dtype=torch.float64)
         for tile_k in hl.tile(k_len, block_size=block_k):
             x = scores[tile_b, tile_h, tile_q, tile_k].to(torch.float32) + bias[
                 tile_b, tile_h, tile_q, tile_k
@@ -91,15 +94,16 @@ def bias_add_online_softmax(scores: torch.Tensor, bias: torch.Tensor) -> torch.T
             # combine counts its elements; its probabilities are NaN either
             # way, as in eager.
             shift = torch.where(new_max == float("-inf"), 0.0, new_max)
-            row_sum = row_sum * torch.exp(row_max - shift) + torch.sum(
-                torch.exp(x - shift[:, :, :, None]), dim=-1
-            )
+            row_sum = row_sum * torch.exp(
+                row_max.to(torch.float64) - shift
+            ) + torch.sum(torch.exp(x - shift[:, :, :, None]), dim=-1)
             row_max = new_max
+        total = row_sum.to(torch.float32)
         for tile_k in hl.tile(k_len, block_size=block_k):
             x = scores[tile_b, tile_h, tile_q, tile_k].to(torch.float32) + bias[
                 tile_b, tile_h, tile_q, tile_k
             ].to(torch.float32)
-            probs = torch.exp(x - row_max[:, :, :, None]) / row_sum[:, :, :, None]
+            probs = torch.exp(x - row_max[:, :, :, None]) / total[:, :, :, None]
             out[tile_b, tile_h, tile_q, tile_k] = probs.to(out.dtype)
     return out
 

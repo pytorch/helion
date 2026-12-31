@@ -22,6 +22,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.autotune.search_surface import cute_store_policy_choices
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
@@ -1350,6 +1351,7 @@ def forward(inputs: list) -> tuple[torch.Tensor, ...]:
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @skipUnlessBackends(["cute"])
+@skipIfRefEagerMark("ref eager mode binds no config spec")
 def test_the_polish_of_a_two_kernel_port_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1371,12 +1373,14 @@ def test_the_polish_of_a_two_kernel_port_end_to_end(
     with torch.no_grad():
         default.forward([x, y])
     decorators = {}
+    store_choices = {}
     for name, kernel in common.port_kernels(default).items():
         bound = common._bound_kernel(name, kernel)
         pick = bound.config_spec.normalized_config(
             {**bound._config.config, "cute_vector_widths": [4, 4]}
         )
         decorators[name] = bound.format_kernel_decorator(pick, bound.settings)
+        store_choices[name] = list(cute_store_policy_choices(bound.config_spec))
     searched = common.load_port(_TWO_KERNEL_PORT, "cute", pinned=decorators)
     with torch.no_grad():
         assert torch.equal(searched.forward([x, y])[0], expected[0])
@@ -1417,12 +1421,15 @@ def test_the_polish_of_a_two_kernel_port_end_to_end(
     assert 0.0 < own["watched_s"] <= whole["watched_s"]
     if whole["unknown_samples"] == 0 and common.activity_coverage_issue(job) is None:
         assert common.activity_coverage_issue(log) is None
-    # both kernels load and store 32 MB, and have a store policy to move
+    # both kernels load and store 32 MB, and have a store policy to move:
+    # the streaming store on every target, and the evict-last one where the
+    # target has its descriptor (an SM103 device under CUDA 13)
     for name, loads in (("add", ["x", "y"]), ("double", ["x"])):
         hints = log["kernels"][name]
         assert [load["tensor"] for load in hints["loads"]] == loads
         assert [store["nbytes"] for store in hints["stores"]] == [32 << 20]
-        assert hints["store_choices"] == ["default", "streaming"]
+        assert hints["store_choices"][:2] == ["default", "streaming"]
+        assert hints["store_choices"] == store_choices[name]
         assert not hints["skipped"]
     # the spread of the searched picks, in both regimes
     first = log["spreads"][0]

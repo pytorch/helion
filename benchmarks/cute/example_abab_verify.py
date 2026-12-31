@@ -9,12 +9,21 @@ thermal drift hits both sides equally and configs never share a process.
       --b triton:helion --b-pin-from after/raw/00004.json
 
 ``--a`` / ``--b`` are ``provider:impl``; ``--a-pin-from`` / ``--b-pin-from``
-pin Helion kernels from saved records (baselines need no pin). The JSONL
+pin Helion kernels from saved records, as ``example_case_bench.py --pin-from``
+does (baselines need no pin; a Helion side without one runs as
+``example_case_bench.py --mode default`` does: each kernel at the config or
+configs its example gives it, among several of which every reading searches,
+else at its config_spec default). The JSONL
 output has one line per reading and a final ``summary`` line with the median
 of each side and ``ratio = median_b / median_a`` (>1 means A is faster), on
 the catalogue's primary latency (``graph_long_ms``: the sustained per-call
 time of a CUDA graph of at least ``--graph-calls`` calls, grown until one
-replay takes 400 us); the other timings are recorded too.
+replay takes 400 us); the other timings are recorded too. A reading with a
+failed graph (``graph_error`` of the single-call graph, ``graph_calls_error``
+of the batched ones) is reported and left out, whatever it timed: the medians
+of both sides are of ``graph_long_ms`` alone, of readings whose graphs all
+passed their output checks. Without a reading of both sides there is no
+ratio: the summary line carries an ``error`` instead and the exit status is 1.
 """
 
 from __future__ import annotations
@@ -97,6 +106,7 @@ def run_side(
                 graph_state_warmup=data.get("graph_state_warmup"),
                 event_ms=data.get("event_ms"),
                 graph_error=data.get("graph_error"),
+                graph_calls_error=data.get("graph_calls_error"),
                 bound_kernels=data.get("bound_kernels"),
             )
         else:
@@ -104,29 +114,85 @@ def run_side(
         return record
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+# Where a reading's record names a CUDA graph that failed: one of the batched
+# graphs, or the single-call graph (a capture that failed, or an output check).
+GRAPH_ERRORS = ("graph_calls_error", "graph_error")
+
+
+def sustained_ms(record: dict) -> float | None:
+    """The reading of a record: its ``graph_long_ms``, unless one of its
+    graphs failed. Such a record can still hold timings.
+    ``example_case_bench.py`` goes on to the batched graphs after a
+    single-call graph that failed its output check, or whose capture failed
+    though a graph can hold the call (the sweep's worker fails such a job).
+    And ``measure_batched`` times the ``--graph-calls`` graph before it
+    captures and checks the grown one, which leaves ``graph_calls_ms`` alone:
+    another quantity than the other side's ``graph_long_ms`` (the catalogue's
+    report compares one field per row, ``example_report.latency_field``)."""
+    if any(record.get(field) for field in GRAPH_ERRORS):
+        return None
+    return record.get("graph_long_ms")
+
+
+def failure(record: dict) -> str:
+    """Why a reading's record has no sustained graph latency to compare."""
+    if "stderr_tail" in record:
+        lines = record["stderr_tail"].strip().splitlines()
+        cause = lines[-1] if lines else "no output on stderr"
+        return f"exit status {record['returncode']}: {cause}"
+    for field in GRAPH_ERRORS:
+        if record.get(field):
+            return f"{field}: {record[field]}"
+    return "its result has no graph_long_ms"
+
+
+def record_path(text: str) -> Path:
+    """A saved record to pin from, absolute: the readings run from the
+    repository root, and a missing record fails before the first of them."""
+    path = Path(text).resolve()
+    if not path.is_file():
+        raise argparse.ArgumentTypeError(f"no file {path}")
+    return path
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    # A flag this tool does not have is an error, not a prefix of one it has
+    # (``--a-pin`` is not ``--a-pin-from``): every run that parses uses a GPU.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--gpu", required=True)
     parser.add_argument("--module", required=True)
     parser.add_argument("--shape", required=True, type=int)
     parser.add_argument("--case", default="00_forward")
     parser.add_argument("--a", required=True, help="provider:impl, e.g. cute:helion")
     parser.add_argument("--b", required=True, help="provider:impl")
-    parser.add_argument("--a-pin-from", type=Path, default=None)
-    parser.add_argument("--b-pin-from", type=Path, default=None)
+    parser.add_argument("--a-pin-from", type=record_path, default=None)
+    parser.add_argument("--b-pin-from", type=record_path, default=None)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument(
         "--graph-calls",
         type=int,
         default=16,
-        help="Minimum calls per CUDA graph for the sustained per-call timing "
-        "(graph_calls_ms; graph_long_ms grows it until a replay takes 400 us)",
+        help="Minimum calls per CUDA graph for the sustained per-call timing, "
+        "at least 2 (graph_calls_ms; graph_long_ms grows it until a replay "
+        "takes 400 us)",
     )
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.graph_calls < 2:
+        # ``example_case_bench.py`` times the batched graphs from two calls
+        # on: below that no record has a ``graph_long_ms``.
+        parser.error(
+            "--graph-calls must be at least 2: a reading times a batched graph"
+        )
+    return args
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     readings: dict[str, list[float]] = {"a": [], "b": []}
+    last_failure: dict[str, str] = {}
     graph_states: dict[str, list[str | None]] = {"a": [], "b": []}
     with args.output.open("a") as stream:
         stream.write(
@@ -152,9 +218,7 @@ def main() -> None:
                 record = run_side(args, side, spec, pin)
                 stream.write(json.dumps(record) + "\n")
                 stream.flush()
-                reading = record.get("graph_long_ms")
-                if reading is None:
-                    reading = record.get("graph_calls_ms")
+                reading = sustained_ms(record)
                 if reading is not None:
                     readings[side].append(reading)
                     graph_states[side].append(record.get("graph_state_warmup"))
@@ -166,6 +230,13 @@ def main() -> None:
                     f"rc={record['returncode']}",
                     flush=True,
                 )
+                if reading is None:
+                    last_failure[side] = failure(record)
+                    print(
+                        f"FAILED reading of {side} {spec}: {last_failure[side]}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         summary: dict[str, object] = {"summary": True}
         if readings["a"] and readings["b"]:
             med_a = statistics.median(readings["a"])
@@ -175,7 +246,7 @@ def main() -> None:
                 for side in ("a", "b")
             }
             summary.update(
-                field="graph_long_ms (graph_calls_ms where a record lacks it)",
+                field="graph_long_ms",
                 median_a_ms=med_a,
                 median_b_ms=med_b,
                 ratio=med_b / med_a,
@@ -200,8 +271,22 @@ def main() -> None:
                     f"{len(readings['b'])}): a side failed in some rounds",
                     file=sys.stderr,
                 )
+        else:
+            summary.update(
+                error="no ratio: "
+                + "; ".join(
+                    f"{side} {spec} has no reading"
+                    + (f" ({last_failure[side]})" if side in last_failure else "")
+                    for side, spec in (("a", args.a), ("b", args.b))
+                    if not readings[side]
+                ),
+                readings_a=readings["a"],
+                readings_b=readings["b"],
+            )
         stream.write(json.dumps(summary) + "\n")
     print(json.dumps(summary))
+    if "error" in summary:
+        raise SystemExit(f"FAILED: {summary['error']}")
 
 
 if __name__ == "__main__":

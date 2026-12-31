@@ -9,12 +9,15 @@ kernels Inductor generates for the same repros.
 
 The better-benchmark checkout is found through `BETTER_BENCHMARK_ROOT`
 (default: `../better-benchmark` next to this repository). `selection.json`
-pins better-benchmark commit `f65c998a8bcee982ccbf67b52fd9788bbae7b1bb` (its
+pins better-benchmark commit `7dbded25ee47dd1b2446b67383424a7a3b7e93e0` (its
 `better_benchmark_commit`): the ports read the repros' inputs by position,
 and the scripts warn when the checkout is at another commit. The first 51
 ports were made against `824c970f25f052de6cf66a4c634df246af00bb1e`, the other
-199 against the pinned commit; `repros/` and the model accounting are the same
-at both.
+199 against `f65c998a8bcee982ccbf67b52fd9788bbae7b1bb`; `repros/` and the model
+accounting are the same at all three. Metal Track 3
+(`benchmarks/metal/campaign/track3`) reads the same checkout and stays on
+`f65c998a`, the commit of its published numbers: its campaign refuses another
+commit, and at that one these scripts warn.
 
 ## Layout
 
@@ -32,6 +35,10 @@ at both.
   (`scripts/bench_parallel.py repros/canonical --all-shapes --output ...`) and
   better-benchmark's B200 model accounting. Without `--shape`, the scripts
   use a repro's point from it (a repro outside it: its first shape point).
+- `excluded_baselines.json`: the baselines of those points that are
+  incorrect in the general case, each with a class and a reason. They are
+  timed and shown, and do not set the bar that decides a point's standing
+  (Excluded baselines, below).
 - `common.py`: loading repros, inputs, ports and pinned configs; numerics checks.
 - `inductor_code.py`: dump the Triton code Inductor generates for a repro.
 - `inductor_pretuned.py`: write one `inductor_pretuned/` file: compile the
@@ -145,7 +152,9 @@ at both.
   run's seeds; contaminated and unsampled records are listed and left out
   of the aggregates, a section says how many kernels were tuned behind
   the earlier kernels of their port, and another which records the
-  cache-hint polish changed.
+  cache-hint polish changed. Every row also holds the port's speedup over
+  the fastest baseline, Inductor or oracle, with and without the excluded
+  baselines (Excluded baselines, below).
 - `audit_activity.py`: list a run's records whose activity samples do not
   cover their jobs (no samples, too many failed ones, a long stretch without
   one, or a sampling thread that died), with the numbers it went by.
@@ -1591,6 +1600,116 @@ ends on a pick that takes 12 to 13% less time than either compile with the
 max-autotune options (668 us against 767 and 764 us on the first), as in the
 study's runs, and `inductor_noassert` has those options.
 
+### Excluded baselines
+
+A baseline is a bar only if it computes the point's graph. Some of the
+repros' hand-written oracles compute it for the inputs the harness generates
+and not for others: one never loads an input whose generated values it
+assumes, three use an index unwrapped that `aten.index` accepts negative,
+two lose a reassociated loss in fp32 where the logits are large, two carry
+constants fitted to the generated values, and thirteen take the variance as
+`E[x^2] - mean^2` in fp32 where the graph accumulates squared deviations.
+Such a baseline passes the gate, which judges the generated inputs, and can
+be faster than any correct kernel.
+
+`excluded_baselines.json` lists them. The standard, as the file states it
+(`standard`): the general case of a point is any input values with the
+shapes, dtypes, strides and shape parameters of the benchmarked point for
+which eager `Repro.forward` is defined. A baseline is listed when, on such
+an input of ordinary or large finite values or of index values the operator
+accepts, it returns something else than eager beyond the suite's own gate
+(`common.AnchoredGate`), omits an output, or reads or writes memory it must
+not, while the Helion port passes that input. Not listed: a deviation that
+exists only where an fp32 or bf16 intermediate overflows or only for NaN or
+infinite inputs, shape specialisation, fused kernels and skipped
+intermediates. One reading the file's text does not spell out: a correct
+sum accumulated in another order than eager's lists nothing either (on a
+cancelling input that difference is conditioning, by which the ports are
+read as well).
+
+The file (schema 1; `common.read_excluded_baselines` holds it to the
+format, `common.excluded_baselines` is the suite's reader):
+
+```json
+{
+ "schema": 1,
+ "description": "...",
+ "standard": "...",
+ "better_benchmark_commit": "7dbded25ee47dd1b2446b67383424a7a3b7e93e0",
+ "classes": {"index_range": "index values the operator accepts ..."},
+ "excluded": [
+  {"harness": "better_benchmark", "repro": "amax_sum_821fb95bd167",
+   "shape": "b57df06f", "baseline": "oracle", "class": "index_range",
+   "reason": "the relative-position index is used unwrapped ..."}
+ ]
+}
+```
+
+An entry names a point of `selection.json`, one of its baselines
+(`common.BASELINE_IMPLS`: an Inductor compile or `oracle`), a class the
+file explains and a reason of one line (at most 300 characters). The
+format also serves comparison harnesses other than this suite, whose
+entries name what they compare in place of `repro` and `shape`
+(`common.EXCLUSION_SCOPES`): `benchmarks/cute/excluded_baselines.json` holds
+those of the attention-gym harness, which marks its rows by them
+(`compare_attngym_backends.py`), and of the example catalogue. The suite's
+file holds its own points only.
+
+What it changes:
+
+- Nothing in `bench.py` or `campaign.py`, and no bench record: an excluded
+  baseline is timed and gated like the others. `report.py` applies the list
+  when it runs, so records made before an entry existed are read by it too.
+- A point's bar is the fastest of its baselines in each bench process, an
+  Inductor compile or the oracle, and the port's speedup over it is the
+  median of the per-process ratios (the rule of Baseline, above, with the
+  oracle among the candidates). Every row of `report.json` holds it two
+  ways: `cute_vs_best` over every baseline, with the baseline that sets it
+  in the median process (`best_baseline`), and `cute_vs_best_general` over
+  the baselines that are not excluded (`best_baseline_general`). The second
+  is the bar that decides a point's standing (`deciding_bar`), and both are
+  there for every point: one number where a point has no excluded baseline,
+  where its bench did not time it and where it failed the gate.
+  `excluded_baselines` in the row gives the point's entries
+  (`{implementation: {"class", "reason"}}`), `excluded_us` the time of
+  those the bench timed (an oracle in every process of a repeated bench or
+  in none, as its own ratio). The aggregates hold the geomeans of the two
+  (`cute_vs_best`, `cute_vs_best_general`) and the oracle's geomean over the
+  oracles that are not excluded (`cute_vs_oracle_general`) beside the one
+  over all of them.
+- In `report.md`, a timer (`cold_us`, `bb_us`) by which the run timed an
+  excluded baseline marks an excluded oracle's time with an asterisk in its
+  per-kernel table and has the columns `cute/best` and `cute/best general`
+  there and their geomeans in its aggregates. The section "Excluded
+  baselines" lists each such baseline once, by `cold_us` where that timed
+  it and else by `bb_us`, with its class, the timer, its time, both
+  speedups, the baseline behind each and its reason. A run that timed none
+  prints the report it printed before.
+- The speedup over Inductor, the aggregates over it and the `--goal` file
+  are what they were: the oracle never was part of them. An Inductor
+  compile can be listed too and then leaves the second bar; none is, and
+  the headline would still count it. Such a compile has no column of its
+  own to mark (the `inductor` column is the fastest compile's time): the
+  section lists it.
+
+The 21 entries are oracles: all 250 `oracle.py` were read against their
+`repro.py` at the commit the file names (`better_benchmark_commit`, the one
+`selection.json` pins; a test holds the two together) and run on a GB300 on
+input variants built to expose what the reading found, with the port and
+the default Inductor compile beside them. Each listed oracle is outside the
+gate on a valid input that its port passes. A repaired oracle is a bar
+again: when better-benchmark fixes one and the pin moves, read the listed
+oracles at the new commit, drop the entries that no longer hold and set the
+commit. Until then the list is by point and not by the oracle's code:
+`report.py` applies an entry to every record of its point, whatever
+checkout the bench took the oracle from (the record's
+`versions.better_benchmark_git`), so the report of a run on a checkout
+with a repaired oracle marks that oracle too.
+To add an entry, show the failing input first (eager, the baseline
+and the port on it, judged by the gate), then add the point with a class
+and the one-line reason; `test/test_better_benchmark.py` holds the file to
+the format and to the selection.
+
 ## Unwritten outputs
 
 `torch.empty` hands a call the block that an earlier call just freed, with
@@ -1850,8 +1969,10 @@ without the port and without `--configs-from`
 A baseline's kernel that fails to compile, or fails the gate, is an error
 or a `FAIL` of that Inductor compile in the record, like any other. Two
 things differ from a stock run. The numerics gate anchors on the process's
-own default Inductor compile, so that compile fails it only where its
-output is not finite where the reference is, whatever else the baseline's
+own default Inductor compile, so that compile fails it where its
+output is not finite where the reference is (or where its difference from
+a float64 reference overflows) and where its output differs from an
+infinity or a NaN of the reference, not for whatever else the baseline's
 Triton made of it, and a port is judged against that compile's error. And
 where the default compile does not compile (`libdevice.expm1` has no Tile
 IR lowering: the SELU kernel of pointwise_b6d762cd3d81) or is refused,

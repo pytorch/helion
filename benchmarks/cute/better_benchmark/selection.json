@@ -1,7 +1,7 @@
 {
  "description": "Pick a time-weighted, family-stratified sample of better-benchmark kernels.",
  "sweep": "artifacts/bb-sweep-2026-11-07/inductor_all_shapes.json",
- "better_benchmark_commit": "f65c998a8bcee982ccbf67b52fd9788bbae7b1bb",
+ "better_benchmark_commit": "7dbded25ee47dd1b2446b67383424a7a3b7e93e0",
  "params": {
   "count": 100,
   "top_fraction": 1.0,

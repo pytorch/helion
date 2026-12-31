@@ -28,15 +28,19 @@ a LayerNorm and two InstanceNorms that split like the BatchNorms and whose
 fp64 statistics end at the fp32 mean and m2 that their combine stores
 (``SPLITS``).
 
-One port sums in fp64 without taking statistics (``LONG_SPLIT_SUM``): its
-split kernels add the fp32 terms of blocks of 55797 elements to fp64
-accumulators, because fp32 accumulators fail the anchored gate at configs
-the search can pick, and
+One port's split kernels sum in fp64 without taking statistics
+(``LONG_SPLIT_SUM``): they add the fp32 terms of blocks of 55797 elements to
+fp64 accumulators, because fp32 accumulators fail the anchored gate at
+configs the search can pick, and
 ``test_the_long_split_blocks_sum_to_their_float64_sums_rounded_once`` holds
 every cell of its workspaces to the float64 sum of its block's terms,
 rounded once, at three configs: the default one, one whose CuTe threads fold
 several lanes and are summed across threads, and one that adds a block's
-terms in order.
+terms in order. (The ports that fold an online softmax hold its running sum
+in fp64 by the same rule of PORTING.md, "Long split sums"; their tests run
+on the CPU, in ``test_better_benchmark.py``:
+``test_an_online_softmax_port_rounds_its_running_sum_once`` and
+``test_a_port_holds_the_sums_it_rescales_in_fp64``.)
 
 The split kernels of the BatchNorm backward ports in ``PADDED_SPLIT_SUMS``
 multiply a gradient by an input shifted by a saved mean, in blocks whose last

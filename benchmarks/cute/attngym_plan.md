@@ -25,12 +25,12 @@ closure tensor.
 | 8 | global-sw | mask + gather | abs(d)<=512 OR is_global[q] OR is_global[kv] | B8 H16 S8192 D64 fp16 |
 | 9 | document | mask + gather (jagged) | same-doc AND causal, 12 docs in 32768 | B1 H16 S32768 D64 fp16 |
 | 10 | natten2d | mask (div/mod 2D) | 128x128 canvas, 13x13 kernel | B4 H16 S16384 D64 fp16 |
-| 11 | sta2d | mask (block-aligned tiles) | canvas 128x128, tile 16x16, kernel 48x48 | B4 H16 S16384 D64 fp16 |
+| 11 | sta2d | mask (block-aligned tiles) | canvas 128x128, tile 16x16, kernel 64x64 | B4 H16 S16384 D64 fp16 |
 | 12 | block-diffusion | mask (block diag+causal) | S=4096 blk128, seq 8192 | B4 H16 S8192 D64 fp16 |
 | 13 | gqa-causal | structure | causal, Hq32 Hkv8 | B4 H32/8 S8192 D128 bf16 |
 | 14 | gemma2 | combo (softcap+SWA+GQA) | 50*tanh(s/50), causal AND d<=1024, Hq16 Hkv8 | B4 H16/8 S8192 D128 bf16 |
-| 15 | shared-prefix | mask + gather | shared system prompt across docs | B1 H16 S16384 D64 fp16 |
-| 16 | flamingo-xattn | rectangular M!=N + gather | text->image cross attn, M8192 N4096 | B4 H16 D64 fp16 |
+| 15 | shared-prefix | mask + gather | shared system prompt across docs | B2 H16 S16384 D64 fp16 |
+| 16 | flamingo | rectangular M!=N + gather | text->image cross attn, M8192 N4096 | B8 H16 D64 fp16 |
 
 Diversity axes covered: transcendental score mods (2,4,14), gathers in mods/masks
 (3,8,9,15,16), div/mod index math (10,11,12), no-full-block sparsity (6), GQA (13,14),
@@ -46,6 +46,38 @@ bf16+D128 (4,13,14), rectangular M!=N (16), jagged/data-dependent (9,15).
 
 Best baseline per variant = max throughput among the above (same FLOP accounting:
 4*D*unmasked_pairs, identical for all impls of a variant).
+
+Mask tables (added 2026-12): on the four variants whose mask reads a closure
+tensor (8, 9, 15, 16: global-sw, document, shared-prefix, flamingo) the Helion
+kernel takes the tables as arguments of the call, while the flex impls above
+build the BlockMask once, before timing, from the tables' values. Their timed
+call is specialised to those values: with other valid tables it is wrong in
+6.8M to 20.2M elements and right again with a rebuilt mask. So on these
+variants flex-triton and flex-triton-ma are no bar, and neither is any other
+impl whose row fails the table check below (flex-cute builds its BlockMask
+the same way and has not been run). They are still timed, and
+`excluded_baselines.json` lists the two with the reason (their rows carry
+it). The baseline in their place is the same compiled flex call with the
+BlockMask built inside the timed call from the tables of that call:
+
+- flex-triton-general, flex-triton-ma-general, flex-cute-general: only on those
+  four variants (a SKIP row elsewhere: a mask without a table is general with a
+  prebuilt BlockMask).
+
+`compare_attngym_backends.py --table-check` (on by default) runs the check
+behind this on every impl of the four variants that passes the correctness
+check, before the timing: other values written in place into the tables the
+impl was prepared with, one call, judged against the reference for those
+values. Observed on a GB300: flex-triton and flex-triton-ma fail it, and
+their general forms and both Helion backends, on their default configs, pass
+(flex-cute, flex-cute-general and a Helion kernel on a tuned config have not
+been run). A row notes where that verdict and the record disagree.
+
+The two sides are not given the tables in one form: the general flex impls
+build their BlockMask in the timed call from the tables as the variant
+defines them, while the Helion kernel takes per-token tables that
+`attngym_kernels.extras_from_tables` derives from those before the call
+(gathers for shared-prefix and flamingo), outside the timing.
 
 ## Architecture decision
 

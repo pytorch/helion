@@ -12675,6 +12675,65 @@ inputs with two seeds, six element layouts and three loop layouts.
   (the staged mean's product with the reciprocal, (3)); none for (1) and
   (2).
 
+## cute-float-sum-in-one-chain-per-thread
+
+- Area: the CuTe backend's float `sum` reductions where one thread adds
+  many lanes: a rolled reduction (`reduction_loops`; the `{name}_acc`
+  accumulator that `LoopedReductionStrategy.codegen_reduction` names and
+  `CuteLoopedReductionEmitter` adds the lanes to) and a lane loop over a
+  tile wider than its threads (`{name}_lane_acc`, `lane_loops/split.py`),
+  at a config with few threads along the reduced dim. That count is the
+  config's and the kernel's: the block a reduction shares with the other
+  loops of its row, as in the reproducer, or a searched `num_threads`.
+- What is wrong: the thread holds one scalar fp32 accumulator and adds
+  every lane of every trip to it in sequence, so a row of `n` elements on
+  `t` threads is `t` chains of `n / t` adds, and the rounding error grows
+  with the chain. For a `[8192, 262144]` bf16 `x` and fp32 `row_sum_out`
+  and `prob_sums` of 8192 elements:
+
+      m, n = x.shape
+      block_n = hl.register_block_size(32, n)
+      for tile_m in hl.tile(m):
+          vals = x[tile_m, :].to(torch.float32)
+          row_max = torch.amax(vals, dim=-1)
+          row_sum = torch.sum(torch.exp(vals - row_max[:, None]), dim=-1)
+          row_sum_out[tile_m] = row_sum
+          acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
+          for tile_n in hl.tile(n, block_size=block_n):
+              probs = torch.exp(x[tile_m, tile_n].to(torch.float32) - row_max[:, None])
+              acc = acc + probs / row_sum[:, None]
+          prob_sums[tile_m] = torch.sum(acc, dim=-1)
+
+  The full-slice reductions share the row's block with the loop that
+  tiles the same dim by 32, so at the default config
+  (`block_sizes=[32, 1]`, `reduction_loops=[4096]`) the kernel launches
+  `block=(32, 32, 1)`: 32 threads along the row, each adding 128 lanes in
+  each of 64 trips, 8192 adds a thread. `row_sum_out` is then 4.6 from
+  eager's at 2.27e5 and 8.9 at 2.62e5 on rows of nearly equal values
+  (`x[:, 1::2] = -0.3125` over zeros, and `1e-4 * randn`: the
+  better-benchmark audit's `two_level_columns` and `g_tiny_1e-4` inputs
+  of `amax_sum_sum_4325c394b077`; 2.0 and 3.4 times the harness's gate of
+  1e-5 of the largest value), where eager is 0.04 and 0.05 from the
+  float64 sum; measured on a GB300. The first three statements of the row
+  loop alone, without the second loop, launch `block=(1024, 1, 1)` at
+  their default config: 1024 threads of 256 adds, 0.14 and 0.03 from
+  eager, inside the gate. The Triton backend is 0.08 and 0.03 from eager
+  on both kernels (0.03 and 0.01 of that gate). The terms are positive,
+  so the sum's condition number is 1: the error is the chain's, not the
+  input's.
+  `benchmarks/cute/better_benchmark/PORTING.md` ("Long split sums") works
+  around the same accumulator with fp64 in one port.
+- Since: on `main` when the entry was added.
+- Why deferred: the fix is another accumulation structure in the
+  emitters (a trip's lanes into a partial and the partial into the
+  accumulator, and a one-trip fold of more than about 128 lanes in
+  chunks). It changes the generated code and the last bits of every CuTe
+  kernel whose thread adds more than one lane a trip, the statement forms
+  that the lane passes match (lane pairs, vector widths, lane unroll, the
+  reduction sequences), and the time of the reductions, which takes the
+  CuTe lanes and measurements on an idle GPU to judge.
+- Pinned by: none.
+
 ## cute-reduction-in-a-serial-loop-inside-the-lanes
 
 - Area: the CuTe backend, a reduction over a dim of a tile in a device loop

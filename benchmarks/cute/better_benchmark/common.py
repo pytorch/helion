@@ -65,14 +65,20 @@ KERNELS_DIR = PACKAGE_DIR / "kernels"
 # pinned to tuned configs (inductor_pretuned.py writes them).
 INDUCTOR_PRETUNED_DIR = PACKAGE_DIR / "inductor_pretuned"
 SELECTION_PATH = PACKAGE_DIR / "selection.json"
+# The baselines of the selection's points that are incorrect in the general
+# case (``excluded_baselines``; README, Excluded baselines).
+EXCLUDED_BASELINES_PATH = PACKAGE_DIR / "excluded_baselines.json"
 BB_ROOT = Path(
     os.environ.get("BETTER_BENCHMARK_ROOT", REPO_ROOT.parent / "better-benchmark")
 )
 _PATTERN_HASH = re.compile(r"_([0-9a-f]{12})$")
 
 
-def bb_path() -> Path:
-    """The better-benchmark checkout, put on ``sys.path`` for its modules."""
+def bb_path(pinned: str | None = None) -> Path:
+    """The better-benchmark checkout, put on ``sys.path`` for its modules.
+    ``pinned`` is the commit of a caller that holds the checkout to one of
+    its own (Metal Track 3): its warning is about that commit, not about
+    the one ``selection.json`` pins."""
     if not (BB_ROOT / "repro_harness.py").exists():
         raise FileNotFoundError(
             f"better-benchmark checkout not found at {BB_ROOT}; "
@@ -80,23 +86,30 @@ def bb_path() -> Path:
         )
     if str(BB_ROOT) not in sys.path:
         sys.path.insert(0, str(BB_ROOT))
-    _check_bb_revision()
+    _check_bb_revision(pinned)
     return BB_ROOT
 
 
 @functools.cache
-def _check_bb_revision() -> None:
-    """Warn, once, when the checkout is not at the commit the ports and
-    ``selection.json`` were made against: a re-captured repro can reorder or
-    reshape the inputs the ports read by position.  Uncommitted changes
-    (``git_revision``'s ``-dirty``) do not move it off the commit."""
-    pinned = json.loads(SELECTION_PATH.read_text()).get("better_benchmark_commit")
+def _check_bb_revision(own: str | None) -> None:
+    """Warn, once, when the checkout is not at the commit ``selection.json``
+    pins (the README names the commits the ports were made against): a
+    re-captured repro can reorder or reshape the inputs the ports read by
+    position.  Uncommitted changes (``git_revision``'s ``-dirty``) do not
+    move it off the commit.  ``own`` is the pin of a caller that has one
+    (``bb_path``): the check is then against that commit, once as well."""
+    if own:
+        pinned, why = own, f"this tool is pinned to {own}"
+    else:
+        pinned = json.loads(SELECTION_PATH.read_text()).get("better_benchmark_commit")
+        why = (
+            f"selection.json pins {pinned}, and the ports read its repros' "
+            "inputs by position"
+        )
     have = git_revision(BB_ROOT)
     if pinned and have and have.removesuffix("-dirty") != pinned:
         warnings.warn(
-            f"better-benchmark checkout {BB_ROOT} is at {have}; the ports and "
-            f"selection.json were made against {pinned}",
-            stacklevel=3,
+            f"better-benchmark checkout {BB_ROOT} is at {have}; {why}", stacklevel=3
         )
 
 
@@ -163,6 +176,10 @@ NOASSERT_IMPL = "inductor_noassert"
 # repeated bench: a record holds ``inductor_noassert`` or not, and one
 # without it reads as it did before the compile existed.
 INDUCTOR_IMPLS = (*DEFAULT_INDUCTOR_IMPLS, NOASSERT_IMPL)
+# A point's baselines: Inductor's compiles and the repro's hand-written
+# oracle. ``report.py`` takes the fastest of them in each bench process as
+# the point's bar, and equal timings name the first one in this order.
+BASELINE_IMPLS = (*INDUCTOR_IMPLS, "oracle")
 
 
 # A bounds check as Inductor writes it into a Triton kernel, for an indirect
@@ -504,9 +521,11 @@ FAST_MATH_IMPLS = tuple(
     f"helion_{backend}{FAST_MATH_SUFFIX}" for backend in HELION_BACKENDS
 )
 # Judged by the gate against the default Inductor compile ("inductor"),
-# which the gate judges too: against itself, that fails only an output that
-# is not finite where the reference is (_anchored_leaf). bench.py gates
-# these and report.py shows their verdicts.
+# which the gate judges too. A finite error of that compile is within its
+# own threshold; against itself it fails an output whose error is not finite
+# where the reference is, or that differs from an infinity or a NaN of the
+# reference (_anchored_leaf). bench.py gates these and report.py shows their
+# verdicts.
 GATED_IMPLS = (
     *INDUCTOR_IMPLS,
     "oracle",
@@ -601,6 +620,104 @@ def default_shape(repro_id: str) -> str:
     """The shape point a script uses without ``--shape``: the repro's point in
     ``selection.json``, or its first shape point for a repro outside it."""
     return selected_shapes().get(repro_id) or next(iter(shape_configs(repro_id)))
+
+
+# What an entry of an exclusion record is about, by the harness it names: the
+# keys that an entry of that harness has beside ``harness``, ``baseline``,
+# ``class`` and ``reason``. This suite's record names its points; the record
+# of the other comparison harnesses, ``benchmarks/cute/excluded_baselines.json``,
+# names an attention-gym variant or a module of the example catalogue.
+EXCLUSION_SCOPES = {
+    "better_benchmark": ("repro", "shape"),
+    "attngym": ("variant",),
+    "example_catalogue": ("module",),
+}
+# The longest ``reason`` an entry may give: one line of a report.
+EXCLUSION_REASON_CHARS = 300
+
+
+def read_excluded_baselines(path: Path) -> list[dict[str, str]]:
+    """The entries of an exclusion record (schema 1; README, Excluded
+    baselines): the baselines of a comparison harness that are incorrect in
+    the general case, each with what it is a baseline of (``EXCLUSION_SCOPES``),
+    its ``class`` (a key of the record's ``classes``) and a ``reason`` of one
+    line. A record that does not hold to the format raises ValueError, with
+    the file and, where one is at fault, the entry: a file that is no JSON,
+    a record that is no object, of another schema (the integer 1 alone is
+    schema 1), or without a list ``excluded`` and an object ``classes`` that
+    explains each class in a non-empty string; an entry that is no object,
+    with a key too many or too few for its harness, with a class the record
+    does not explain or with an empty, long or multi-line reason; and two
+    entries for one baseline of one point."""
+    try:
+        record = json.loads(path.read_bytes())
+    except ValueError as error:  # the text's decoding, or JSON's
+        raise ValueError(f"{path}: not JSON: {error}") from error
+    if not isinstance(record, dict):
+        raise ValueError(f"{path}: the record must be an object, not {record!r}")
+    schema = record.get("schema")
+    # True and 1.0 equal 1 and are not the schema's number.
+    if type(schema) is not int or schema != 1:
+        raise ValueError(f"{path}: schema {schema!r}, not 1")
+    classes, excluded = record.get("classes"), record.get("excluded")
+    if not isinstance(classes, dict) or not isinstance(excluded, list):
+        raise ValueError(
+            f'{path}: the record must hold an object "classes" and a list "excluded"'
+        )
+    if not all(isinstance(text, str) and text for text in classes.values()):
+        raise ValueError(f"{path}: {classes} must explain each class in a string")
+    seen: set[tuple[str, ...]] = set()
+    for entry in excluded:
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: the entry {entry!r} must be an object")
+        harness = entry.get("harness")
+        scope = EXCLUSION_SCOPES.get(harness) if isinstance(harness, str) else None
+        if scope is None:
+            raise ValueError(f"{path}: unknown harness in {entry}")
+        keys = {"harness", *scope, "baseline", "class", "reason"}
+        if set(entry) != keys:
+            raise ValueError(f"{path}: {entry} must have the keys {sorted(keys)}")
+        if not all(isinstance(value, str) and value for value in entry.values()):
+            raise ValueError(f"{path}: {entry} must hold non-empty strings")
+        if entry["class"] not in classes:
+            raise ValueError(f"{path}: {entry} names a class the record has not")
+        reason = entry["reason"]
+        if (
+            reason != reason.strip()
+            or len(reason.splitlines()) != 1
+            or len(reason) > EXCLUSION_REASON_CHARS
+        ):
+            raise ValueError(
+                f"{path}: the reason of {entry} must be one line of at most "
+                f"{EXCLUSION_REASON_CHARS} characters"
+            )
+        name = (entry["harness"], *(entry[key] for key in scope), entry["baseline"])
+        if name in seen:
+            raise ValueError(f"{path}: two entries for {name}")
+        seen.add(name)
+    return excluded
+
+
+@functools.cache
+def excluded_baselines() -> dict[tuple[str, str], dict[str, dict[str, str]]]:
+    """``{(repro, shape): {implementation: {"class", "reason"}}}``: the
+    baselines of the selection's points that are incorrect in the general
+    case (``EXCLUDED_BASELINES_PATH``; README, Excluded baselines). A bench
+    times them like any other, and ``report.py`` marks them and leaves them
+    out of the bar that decides a point's standing."""
+    excluded: dict[tuple[str, str], dict[str, dict[str, str]]] = {}
+    for entry in read_excluded_baselines(EXCLUDED_BASELINES_PATH):
+        if (
+            entry["harness"] != "better_benchmark"
+            or entry["baseline"] not in BASELINE_IMPLS
+        ):
+            raise ValueError(
+                f"{EXCLUDED_BASELINES_PATH}: {entry} names no baseline of this "
+                f"suite ({', '.join(BASELINE_IMPLS)})"
+            )
+        point = excluded.setdefault((entry["repro"], entry["shape"]), {})
+        point[entry["baseline"]] = {"class": entry["class"], "reason": entry["reason"]}
+    return excluded
 
 
 def seed_everything(seed: int) -> None:
@@ -2685,12 +2802,18 @@ def pinned_round_trip(
 
 def ulp_of(dtype: Any, magnitude: Any) -> Any:
     """Spacing of ``dtype``'s representable values at ``magnitude`` (a
-    float64 tensor): one unit in the last place, per element."""
+    float64 tensor): one unit in the last place, per element. Only a finite
+    magnitude has one: what an infinity or a NaN gets is not defined (the
+    gate's error is 0 there, :func:`_leaf_second_pass`)."""
     import torch
 
     info = torch.finfo(dtype)
-    # In place on one copy: outputs can have billions of elements.
-    return magnitude.clamp_min(info.tiny).log2_().floor_().exp2_().mul_(info.eps)
+    # The binade is frexp's exponent, which is exact. floor(log2(x)) is not:
+    # CUDA's float64 log2 of 8.0 is 2.9999999999999996 (half the unit, at 24
+    # of the powers of two that a bf16 value can be), and the correctly
+    # rounded log2 of the float64 just below 8.0 is 3.0 (twice the unit).
+    exponent = torch.frexp(magnitude.clamp_min(info.tiny)).exponent
+    return exponent.sub_(1).double().exp2_().mul_(info.eps)
 
 
 def _peak(values: Any) -> float:
@@ -2701,18 +2824,30 @@ def _leaf_first_pass(
     candidate: Any, baseline: Any, reference: Any
 ) -> tuple[int, bool, float, float]:
     """One slice of :func:`_anchored_leaf`'s first pass: the elements where
-    the baseline is not finite but the reference is, whether the candidate's
-    NaN pattern differs from the reference's, and the baseline error and
-    ``|ref|`` maxima over the reference's finite elements."""
+    the baseline's error is not finite but the reference is (the baseline is
+    not finite there, or its difference from the reference overflows
+    float64), whether the candidate's NaN pattern differs from the
+    reference's, and the baseline error and ``|ref|`` maxima over the
+    reference's finite elements."""
     import torch
 
     ref = reference.double()
     finite = torch.isfinite(ref)
-    baseline_nonfinite = int((finite & ~torch.isfinite(baseline)).sum())
+    err = (baseline.double() - ref).abs_()
+    baseline_nonfinite = int((finite & ~torch.isfinite(err)).sum())
     nan_differs = bool((torch.isnan(candidate) != torch.isnan(ref)).any())
-    err_base = _peak((baseline.double() - ref).abs_().where(finite, 0.0))
+    err_base = _peak(err.where(finite, 0.0))
     absmax = _peak(ref.abs().where(finite, 0.0))
     return baseline_nonfinite, nan_differs, err_base, absmax
+
+
+def _gate_threshold(err_base: float, absmax: float) -> float:
+    """better-benchmark's threshold for one output, ``max(3 * baseline_error,
+    1e-5 * max(|ref|max, 1))``, capped at the largest float64. Three times a
+    baseline error above a third of that is infinite, and an infinite
+    threshold would pass an error that is not finite itself: an infinite
+    candidate where the reference is finite, a difference that overflows."""
+    return min(max(3.0 * err_base, 1e-5 * max(absmax, 1.0)), sys.float_info.max)
 
 
 def _leaf_second_pass(
@@ -2748,10 +2883,13 @@ def _anchored_leaf(
     headroom whenever Inductor's output rounds exactly like the reference
     (baseline error 0, common since the reference keeps the graph's casts):
     a different but equally valid fp32 summation order flips the bf16
-    rounding of elements near a rounding midpoint. A baseline that is not
-    finite where the reference is fails the output for every candidate: its
-    error would make the threshold infinite (every candidate passes) or NaN
-    (none does).
+    rounding of elements near a rounding midpoint. A baseline whose error is
+    not finite where the reference is (the baseline is not finite there, or
+    its difference from a float64 reference overflows) fails the output for
+    every candidate: the error would make the threshold infinite (every
+    candidate passes) or NaN (none does). A candidate's error that is not
+    finite never passes: the threshold is a finite number
+    (:func:`_gate_threshold`).
 
     The outputs are compared slice by slice (``CHECK_SLICE_ELEMENTS``), in
     two passes: the threshold needs the whole output's baseline error. A
@@ -2772,12 +2910,13 @@ def _anchored_leaf(
     if baseline_nonfinite:
         return {
             "pass": False,
-            "error": "Inductor's output is not finite where the reference is",
+            "error": "Inductor's output or its error is not finite where the "
+            "reference is",
             "baseline_nonfinite": baseline_nonfinite,
         }, False
     if nan_differs:
         return {"pass": False, "error": "NaN pattern differs from the reference"}, False
-    threshold = max(3.0 * err_base, 1e-5 * max(absmax, 1.0))
+    threshold = _gate_threshold(err_base, absmax)
     err_candidate = 0.0
     one_ulp_flips = 0
     passed = True

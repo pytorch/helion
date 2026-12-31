@@ -3,8 +3,8 @@
 loaded onto MPS with its seeded inputs, the output comparison, the paired
 timing loop and the Inductor options of the Helion arms.
 
-The graphs are better-benchmark's (``repros/canonical/<id>/repro.py`` at the
-commit ``selection.json`` pins, found through ``BETTER_BENCHMARK_ROOT`` as for
+The graphs are better-benchmark's (``repros/canonical/<id>/repro.py`` at
+``BETTER_BENCHMARK_COMMIT``, found through ``BETTER_BENCHMARK_ROOT`` as for
 ``benchmarks/cute/better_benchmark``); the 51 points are the graphs
 ``benchmarks/cute/better_benchmark/inductor_pretuned`` holds, each at the
 shape its ``SHAPE`` line names, sized by ``selection.json``'s ``total_bytes``
@@ -40,7 +40,10 @@ if TYPE_CHECKING:
 GIB = 2**30
 SUITE = bb_common.INDUCTOR_PRETUNED_DIR
 # better-benchmark's commit the graphs, shapes and the large graphs' streamed
-# references were checked against (selection.json's better_benchmark_commit).
+# references were checked against, which pins.json records for the published
+# numbers. Track 3 holds the checkout to it (campaign.better_benchmark_problem)
+# and names it to bb_common.bb_path: selection.json's better_benchmark_commit,
+# the pin of the CuTe ports' scripts, is a later commit with the same repros/.
 BETTER_BENCHMARK_COMMIT = "f65c998a8bcee982ccbf67b52fd9788bbae7b1bb"
 
 # The Helion arms: helion.inductor generating Metal kernels, the stock arm's
@@ -72,7 +75,7 @@ def check_registration() -> None:
 @functools.cache
 def repro_harness() -> types.ModuleType:
     """better-benchmark's ``repro_harness`` (its input and policy readers)."""
-    bb_common.bb_path()
+    bb_common.bb_path(BETTER_BENCHMARK_COMMIT)
     return importlib.import_module("repro_harness")
 
 
@@ -104,7 +107,8 @@ def ram_bytes() -> int:
 
 
 def graph_path(repro_id: str) -> Any:
-    return bb_common.bb_path() / "repros" / "canonical" / repro_id / "repro.py"
+    root = bb_common.bb_path(BETTER_BENCHMARK_COMMIT)
+    return root / "repros" / "canonical" / repro_id / "repro.py"
 
 
 def load(

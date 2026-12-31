@@ -25,6 +25,7 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+# The renders bind on CPU; the tests that launch are marked ``cuda``.
 pytestmark = pytest.mark.cpu_only
 
 # K (head_dim) on the third ``num_threads`` slot: 32 threads x 2 lanes.
@@ -179,6 +180,100 @@ def _scaled_scores(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# The recurrences below: one tile (``dv``) and the full slices of ``w`` (C
+# and D), with D, the K of the dot, on 8 threads x 16 lanes.  ``aux`` is
+# summed in front of the loop: a reduction the config can roll.
+_STATE_LANE_K_CONFIG = {
+    "block_sizes": [1],
+    "num_threads": [1, 8, 0, 0],
+    "cute_collective_mma": True,
+}
+_STATE_SETTINGS = {
+    "backend": "cute",
+    "static_shapes": True,
+    "autotune_effort": "none",
+}
+
+
+@helion.kernel(**_STATE_SETTINGS)
+def _for_fixed_state(
+    w: torch.Tensor, h0: torch.Tensor, aux: torch.Tensor
+) -> torch.Tensor:
+    bh, n, c, _ = w.shape
+    dv = h0.size(2)
+    out = torch.empty([bh, n, c, dv], dtype=torch.float32, device=w.device)
+    for tile_bh, tile_dv in hl.tile([bh, dv], block_size=[1, None]):
+        idx = tile_bh.id
+        state = h0[idx, :, tile_dv].float()
+        total = aux[idx, :].sum()
+        for i in hl.grid(n):
+            out[idx, i, :, tile_dv] = hl.dot(w[idx, i, :, :], state.to(w.dtype)) + total
+    return out
+
+
+@helion.kernel(**_STATE_SETTINGS)
+def _for_carried_state(
+    w: torch.Tensor, h0: torch.Tensor, aux: torch.Tensor
+) -> torch.Tensor:
+    bh, n, c, _ = w.shape
+    dv = h0.size(2)
+    out = torch.empty([bh, n, c, dv], dtype=torch.float32, device=w.device)
+    for tile_bh, tile_dv in hl.tile([bh, dv], block_size=[1, None]):
+        idx = tile_bh.id
+        state = h0[idx, :, tile_dv].float()
+        total = aux[idx, :].sum()
+        for i in hl.grid(n):
+            out[idx, i, :, tile_dv] = hl.dot(w[idx, i, :, :], state.to(w.dtype)) + total
+            state = state + 1.0
+    return out
+
+
+@helion.kernel(**_STATE_SETTINGS)
+def _while_fixed_state(
+    w: torch.Tensor, h0: torch.Tensor, aux: torch.Tensor
+) -> torch.Tensor:
+    bh, _, c, _ = w.shape
+    dv = h0.size(2)
+    out = torch.zeros([bh, c, dv], dtype=torch.float32, device=w.device)
+    for tile_bh, tile_dv in hl.tile([bh, dv], block_size=[1, None]):
+        idx = tile_bh.id
+        state = h0[idx, :, tile_dv].float()
+        total = aux[idx, :].sum()
+        steps = torch.zeros([], device=w.device, dtype=torch.float32)
+        while steps < total:
+            out[idx, :, tile_dv] = hl.dot(w[idx, 0, :, :], state.to(w.dtype))
+            steps = steps + 1.0
+    return out
+
+
+@helion.kernel(**_STATE_SETTINGS)
+def _while_carried_state(
+    w: torch.Tensor, h0: torch.Tensor, aux: torch.Tensor
+) -> torch.Tensor:
+    bh, _, c, _ = w.shape
+    dv = h0.size(2)
+    out = torch.zeros([bh, c, dv], dtype=torch.float32, device=w.device)
+    for tile_bh, tile_dv in hl.tile([bh, dv], block_size=[1, None]):
+        idx = tile_bh.id
+        state = h0[idx, :, tile_dv].float()
+        total = aux[idx, :].sum()
+        steps = torch.zeros([], device=w.device, dtype=torch.float32)
+        while steps < total:
+            out[idx, :, tile_dv] = hl.dot(w[idx, 0, :, :], state.to(w.dtype))
+            state = state + 1.0
+            steps = steps + 1.0
+    return out
+
+
+def _state_render(kernel: helion.Kernel[torch.Tensor], **config: object) -> str:
+    """``kernel`` with K on lanes: bfloat16 ``w`` against bfloat16 ``h0``."""
+    w = torch.empty(2, 3, 64, 128, dtype=torch.bfloat16)
+    h0 = torch.empty(2, 128, 128, dtype=torch.bfloat16)
+    aux = torch.empty(2, 48)
+    bound = cpu_bind(kernel, (w, h0, aux))
+    return bound.to_code(helion.Config(**_STATE_LANE_K_CONFIG, **config))
+
+
 @onlyBackends(["cute"])
 class TestCuteDotLaneFold(unittest.TestCase):
     def test_the_fold_scales_the_operand_before_accumulation(self) -> None:
@@ -244,6 +339,41 @@ class TestCuteDotLaneFold(unittest.TestCase):
         bound = cpu_bind(_e5m2_scores, (q, k))
         with self.assertRaisesRegex(exc.BackendUnsupported, "synthetic lanes"):
             bound.to_code(helion.Config(block_sizes=[64, 32], num_threads=[0, 1, 32]))
+
+    def test_fold_rereads_an_operand_a_loop_leaves_alone(self) -> None:
+        """An operand loaded in front of a loop is the same in every
+        iteration: the fold in the body reads it again from its tensor,
+        through the body's placeholder and through the casts to float32 and
+        back, which change no bfloat16 value.  Rolling the reduction in
+        front of the loop lists the parent graph twice and changes nothing.
+        """
+        for kernel in (_for_fixed_state, _while_fixed_state):
+            for rolled in ({}, {"reduction_loops": [16]}):
+                with self.subTest(kernel=kernel.name, **rolled):
+                    code = _state_render(kernel, **rolled)
+                    self.assertIn("synthetic_lane_2 in range(16)", code)
+                    self.assertRegex(
+                        code, r"_cute_fold_dot\(w\.iterator.*, h0\.iterator"
+                    )
+                    self.assertEqual("roffset_" in code, bool(rolled))
+
+    def test_fold_refuses_an_operand_the_loop_carries(self) -> None:
+        """``state = state + 1.0`` in the body: the placeholder holds the load
+        of ``h0`` in the first iteration only, so a fold that read ``h0``
+        again would compute every later iteration from the initial state.
+        No tensor holds the carried value, and the dot keeps its refusal."""
+        for kernel in (_for_carried_state, _while_carried_state):
+            with (
+                self.subTest(kernel=kernel.name),
+                self.assertRaisesRegex(exc.BackendUnsupported, "synthetic lanes"),
+            ):
+                _state_render(kernel)
+        # The kernel itself compiles: K on threads needs no fold.
+        w = torch.empty(2, 3, 64, 128, dtype=torch.bfloat16)
+        h0 = torch.empty(2, 128, 128, dtype=torch.bfloat16)
+        bound = cpu_bind(_for_carried_state, (w, h0, torch.empty(2, 48)))
+        code = bound.to_code(bound.config_spec.default_config())
+        self.assertNotIn("_cute_fold_dot(", code)
 
     def _check_k_on_lanes_against_thread_k(self, **settings: object) -> None:
         """Compile the K-on-lanes config and the thread-K config of the fp8

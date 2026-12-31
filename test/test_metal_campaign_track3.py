@@ -7,10 +7,13 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+import re
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import warnings
 
 from benchmarks.metal.campaign.track3 import campaign
 from benchmarks.metal.campaign.track3 import common
@@ -56,6 +59,42 @@ class TestPoints(unittest.TestCase):
         ):
             self.assertLessEqual(set(group), ids)
         self.assertLessEqual(set(campaign.LARGE_PREFLIGHTS), ids)
+
+
+class TestBetterBenchmarkPin(unittest.TestCase):
+    def test_the_pin_is_the_published_campaigns(self) -> None:
+        pins = Path(campaign.__file__).parents[1] / "pins.json"
+        published = json.loads(pins.read_text())["pinned_versions"]["better_benchmark"]
+        self.assertEqual(published.split()[0], common.BETTER_BENCHMARK_COMMIT)
+
+    def test_the_checkout_is_checked_against_track3s_own_pin(self) -> None:
+        # Track 3 runs at BETTER_BENCHMARK_COMMIT, whatever selection.json
+        # pins for the CuTe ports' scripts (a later commit): its readers of
+        # the checkout draw no warning there, and off it one that names
+        # Track 3's commit.
+        bb_common = common.bb_common
+        root = _tmpdir(self)
+        (root / "repro_harness.py").write_text("")
+        revisions = [common.BETTER_BENCHMARK_COMMIT, "0" * 40]
+        bb_common._check_bb_revision.cache_clear()
+        self.addCleanup(bb_common._check_bb_revision.cache_clear)
+        with (
+            patch.object(bb_common, "BB_ROOT", root),
+            patch.object(sys, "path", [str(root), *sys.path]),
+            patch.object(bb_common, "git_revision", lambda path: revisions.pop(0)),
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                path = common.graph_path("graph")
+            self.assertEqual([str(w.message) for w in caught], [])
+            self.assertEqual(path, root / "repros" / "canonical" / "graph" / "repro.py")
+            bb_common._check_bb_revision.cache_clear()
+            message = (
+                f"is at {'0' * 40}; this tool is pinned to "
+                f"{common.BETTER_BENCHMARK_COMMIT}"
+            )
+            with self.assertWarnsRegex(UserWarning, re.escape(message)):
+                common.graph_path("graph")
 
 
 class TestRngOracle(unittest.TestCase):

@@ -28,10 +28,14 @@ of all the softmax probabilities. Inductor emits two kernels:
   workspace reduced over its single row).
 
 The online softmax adds one block sum to each running row sum per iteration,
-so its column block is at least a warp (32) wide: one column per iteration
-turns ``sum_1`` into a 262144-term sequential fp32 sum, about 5e-5 relative
-error against the anchored gate's 1e-5 (Inductor's reduction heuristic
-starts this kernel at ``R0_BLOCK=1024``).
+and its column block is at least a warp (32) wide. The running sum and the
+factor that rescales it are fp64 (PORTING.md, "Long split sums"): an fp32
+sum rounds once per block, 8192 times a row at a block of 32, and was up to
+7 times outside the anchored gate's 1e-5 on rows of equal blocks; an fp32
+factor rounds once per rise of the row maximum, and was 1.5 times that 1e-5
+from eager on a row whose maximum rises in 512 blocks (Inductor's kernel
+folds a row in 64 blocks of ``R0_BLOCK=4096``). A row that is all ``-inf``
+returns the NaN sum that eager's ``exp(x - amax)`` has there.
 """
 
 from __future__ import annotations
@@ -54,7 +58,10 @@ def softmax_stats_row_prob_sums(
     block_n = hl.register_block_size(32, n)
     for tile_m in hl.tile(m):
         row_max = hl.full([tile_m], float("-inf"), dtype=torch.float32)
-        row_sum = hl.zeros([tile_m], dtype=torch.float32)
+        # The running sum and the factor that rescales it are fp64
+        # (PORTING.md, "Long split sums"): neither rounds in fp32, however
+        # many blocks the row is folded in.
+        row_sum = hl.zeros([tile_m], dtype=torch.float64)
         for tile_n in hl.tile(n, block_size=block_n):
             vals = x[tile_m, tile_n].to(torch.float32)
             # online_softmax_reduce: the block's max and sum of exp(x - max),
@@ -66,19 +73,23 @@ def softmax_stats_row_prob_sums(
             block_sum = torch.sum(torch.exp(delta), dim=-1)
             # online_softmax_combine_with_sum
             new_max = torch.maximum(row_max, block_max)
-            scale = torch.exp(-torch.abs(row_max - block_max))
+            scale = torch.exp(-torch.abs(row_max.to(torch.float64) - block_max))
             row_scale = torch.where(row_max == new_max, 1.0, scale)
             block_scale = torch.where(block_max == new_max, 1.0, scale)
             new_sum = row_sum * row_scale + block_sum * block_scale
             row_sum = torch.where(new_max == float("inf"), float("nan"), new_sum)
             row_max = new_max
         row_max_out[tile_m] = row_max
-        row_sum_out[tile_m] = row_sum
+        # A row that is still all -inf has no sum: eager's exp(x - amax) is
+        # NaN there, where the blocks above counted the row's elements.
+        row_sum = torch.where(row_max == float("-inf"), float("nan"), row_sum)
+        row_total = row_sum.to(torch.float32)
+        row_sum_out[tile_m] = row_total
         acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
         for tile_n in hl.tile(n, block_size=block_n):
             acc = acc + (
                 torch.exp(x[tile_m, tile_n].to(torch.float32) - row_max[:, None])
-                / row_sum[:, None]
+                / row_total[:, None]
             )
         prob_sums[tile_m] = torch.sum(acc, dim=-1)
     return row_max_out, row_sum_out, prob_sums

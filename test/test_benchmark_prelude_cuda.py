@@ -195,9 +195,12 @@ def _scale_rows(x: torch.Tensor, sums: torch.Tensor) -> torch.Tensor:
 
 
 # Two real searches, each starting its own benchmark worker, outlast the H100
-# job's 60 s per-test timeout when its four xdist workers share the GPU.
+# job's 60 s per-test timeout when its four xdist workers share the GPU. A
+# card with more memory gets more workers (``conftest.py`` sizes them to its
+# free memory and the CPUs, up to 32), and the searches take longer beside
+# them: the timeout leaves room for the slow tier of a GB300.
 @pytest.mark.slow
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(300)
 @skipIfRocm("the benchmark worker's CUDA timers")
 @skipIfRefEagerMark("ref mode runs no autotuner search")
 def test_a_search_inside_timed_behind_times_its_candidates_behind_the_sequence(

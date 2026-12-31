@@ -241,7 +241,8 @@ def campaign(
     assert not git(tree, "status", "--porcelain"), f"{tree} has local changes"
     problem = better_benchmark_problem()
     assert problem is None, problem
-    bb_head = git(common.bb_common.bb_path(), "rev-parse", "HEAD")
+    bb_root = common.bb_common.bb_path(common.BETTER_BENCHMARK_COMMIT)
+    bb_head = git(bb_root, "rev-parse", "HEAD")
     ram = common.ram_bytes()
     deadline = time.monotonic() + budget_s
     base = dict(

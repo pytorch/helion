@@ -15,6 +15,14 @@ built once with B=1, H=1 and expanded where a per-(b, h) layout is needed.
 The Helion implementation vehicle is an output-only copy of
 ``examples/flex_attention.py::helion_flex_attention_kernel`` (LSE elided so
 baselines that skip LSE, like SDPA-style kernels, are comparable).
+
+Four variants have a mask that reads tables (``MASK_TABLES``: global-sw,
+document, shared-prefix, flamingo). A Helion kernel takes those tables as
+arguments of the call, so the general case of such a variant is any valid
+values of them; ``MaskTables`` gives the benchmark's tables, the mask over
+given tables and a second set of valid values, with which the harness
+checks that an implementation follows the tables of the call
+(compare_attngym_backends.py, ``--table-check``).
 """
 
 from __future__ import annotations
@@ -362,16 +370,133 @@ def _mods_prefix_lm(device: torch.device) -> tuple[ScoreMod | None, MaskMod | No
     return None, make_prefix_lm(1024)
 
 
-def _mods_global_sw(device: torch.device) -> tuple[ScoreMod | None, MaskMod | None]:
+@dataclass(frozen=True)
+class MaskTables:
+    """The tables that a variant's mask reads, by name.
+
+    ``make(device)`` builds them with the benchmark's values.
+    ``mask_mod(tables)`` is the variant's mask over given tables: it closes
+    over those tensors, so it reads the values they hold when it is
+    evaluated, also ones written into them in place since. ``other(tables)``
+    returns other valid values, of the same shapes and dtypes, for the
+    tables it names (the rest keep theirs), and ``changed`` says in words
+    what they change.
+    """
+
+    make: Callable[[torch.device], dict[str, torch.Tensor]]
+    mask_mod: Callable[[dict[str, torch.Tensor]], MaskMod]
+    other: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]]
+    changed: str
+
+
+def _tables_global_sw(device: torch.device) -> dict[str, torch.Tensor]:
     is_global = torch.zeros(8192, dtype=torch.bool, device=device)
     is_global[:64] = True
     is_global[::1024] = True
-    return None, make_global_sliding_window(512, is_global)
+    return {"is_global": is_global}
+
+
+def _tables_document(device: torch.device, seed: int = 0) -> dict[str, torch.Tensor]:
+    document_id, offsets = _document_layout(device, 32768, 12, seed=seed)
+    return {"document_id": document_id, "offsets": offsets}
+
+
+def _tables_shared_prefix(device: torch.device) -> dict[str, torch.Tensor]:
+    # 2 groups of (1 shared prefix + 3 continuations), 16384 tokens total.
+    lengths = [2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048]
+    offsets = torch.zeros(9, dtype=torch.int32, device=device)
+    offsets[1:] = torch.cumsum(
+        torch.tensor(lengths, dtype=torch.int32, device=device), dim=0
+    )
+    counts = offsets[1:] - offsets[:-1]
+    document_id = torch.repeat_interleave(
+        torch.arange(8, device=device, dtype=torch.int32), counts.long()
+    )
+    prefix_document_id = torch.tensor(
+        [0, 0, 0, 0, 4, 4, 4, 4], dtype=torch.int32, device=device
+    )
+    return {
+        "document_id": document_id,
+        "offsets": offsets,
+        "prefix_document_id": prefix_document_id,
+    }
+
+
+def _tables_flamingo(device: torch.device) -> dict[str, torch.Tensor]:
+    # 16 images x 256 tokens (N=4096); image i sits at text position i*512 and
+    # stays visible for the next 2048 text tokens ("last 4 images" policy).
+    num_images = 16
+    image_tokens = 256
+    starts = torch.arange(num_images, dtype=torch.int32, device=device) * 512
+    ends = torch.clamp(starts + 2048, max=8192)
+    image_boundaries = torch.repeat_interleave(
+        torch.arange(num_images, device=device, dtype=torch.int32), image_tokens
+    )
+    return {
+        "interval_start": starts,
+        "interval_end": ends,
+        "image_boundaries": image_boundaries,
+    }
+
+
+def _other_flamingo(tables: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    starts = tables["interval_start"] + 256
+    return {
+        "interval_start": starts,
+        "interval_end": torch.clamp(starts + 2048, max=8192),
+    }
+
+
+# The variants whose mask reads tables. sandwich's tables are read by its
+# score mod, which every implementation evaluates in the kernel.
+MASK_TABLES: dict[str, MaskTables] = {
+    "global-sw": MaskTables(
+        _tables_global_sw,
+        lambda t: make_global_sliding_window(512, t["is_global"]),
+        lambda t: {"is_global": torch.roll(t["is_global"], 500)},
+        "is_global rolled by 500 positions (bool[8192], as many global tokens)",
+    ),
+    "document": MaskTables(
+        _tables_document,
+        lambda t: make_document_causal(t["document_id"], t["offsets"]),
+        lambda t: _tables_document(t["document_id"].device, seed=1),
+        "another layout of the 12 documents: _document_layout(seed=1) for seed=0 "
+        "(document_id int32[32768], offsets int32[13])",
+    ),
+    "shared-prefix": MaskTables(
+        _tables_shared_prefix,
+        lambda t: make_shared_prefix(
+            t["document_id"], t["offsets"], t["prefix_document_id"]
+        ),
+        lambda t: {"prefix_document_id": torch.zeros_like(t["prefix_document_id"])},
+        "prefix_document_id = [0]*8 for [0,0,0,0,4,4,4,4] (int32[8]); document_id "
+        "and offsets as they are",
+    ),
+    "flamingo": MaskTables(
+        _tables_flamingo,
+        lambda t: make_flamingo(
+            t["interval_start"], t["interval_end"], t["image_boundaries"]
+        ),
+        _other_flamingo,
+        "interval_start and interval_end shifted by 256 text tokens (int32[16], "
+        "the end clamped at 8192), so that the first 256 text tokens see no "
+        "image; image_boundaries as they are",
+    ),
+}
+
+
+def _table_mask(name: str, device: torch.device) -> MaskMod:
+    """The mask of a variant of ``MASK_TABLES`` over the benchmark's tables."""
+    tables = MASK_TABLES[name]
+    return tables.mask_mod(tables.make(device))
+
+
+def _mods_global_sw(device: torch.device) -> tuple[ScoreMod | None, MaskMod | None]:
+    return None, _table_mask("global-sw", device)
 
 
 def _mods_document(device: torch.device) -> tuple[ScoreMod | None, MaskMod | None]:
-    document_id, offsets = _document_layout(device, 32768, 12, seed=0)
-    return None, make_document_causal(document_id, offsets)
+    return None, _table_mask("document", device)
 
 
 def _mods_natten2d(device: torch.device) -> tuple[ScoreMod | None, MaskMod | None]:
@@ -397,33 +522,11 @@ def _mods_gemma2(device: torch.device) -> tuple[ScoreMod | None, MaskMod | None]
 
 
 def _mods_shared_prefix(device: torch.device) -> tuple[ScoreMod | None, MaskMod | None]:
-    # 2 groups of (1 shared prefix + 3 continuations), 16384 tokens total.
-    lengths = [2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048]
-    offsets = torch.zeros(9, dtype=torch.int32, device=device)
-    offsets[1:] = torch.cumsum(
-        torch.tensor(lengths, dtype=torch.int32, device=device), dim=0
-    )
-    counts = offsets[1:] - offsets[:-1]
-    document_id = torch.repeat_interleave(
-        torch.arange(8, device=device, dtype=torch.int32), counts.long()
-    )
-    prefix_document_id = torch.tensor(
-        [0, 0, 0, 0, 4, 4, 4, 4], dtype=torch.int32, device=device
-    )
-    return None, make_shared_prefix(document_id, offsets, prefix_document_id)
+    return None, _table_mask("shared-prefix", device)
 
 
 def _mods_flamingo(device: torch.device) -> tuple[ScoreMod | None, MaskMod | None]:
-    # 16 images x 256 tokens (N=4096); image i sits at text position i*512 and
-    # stays visible for the next 2048 text tokens ("last 4 images" policy).
-    num_images = 16
-    image_tokens = 256
-    starts = torch.arange(num_images, dtype=torch.int32, device=device) * 512
-    ends = torch.clamp(starts + 2048, max=8192)
-    image_boundaries = torch.repeat_interleave(
-        torch.arange(num_images, device=device, dtype=torch.int32), image_tokens
-    )
-    return None, make_flamingo(starts, ends, image_boundaries)
+    return None, _table_mask("flamingo", device)
 
 
 VARIANTS: dict[str, Variant] = {
@@ -641,26 +744,32 @@ def make_qkv(
     return q, k, v
 
 
-def build_block_mask(
+def block_mask_builder(
     variant: Variant,
-    mask_mod: MaskMod | None,
     device: torch.device,
     block_size: int | tuple[int, int] = 128,
-) -> object:
-    """BlockMask for the variant (broadcast B=1, H=1); noop mask when None."""
+) -> Callable[[MaskMod | None], object]:
+    """A compiled ``create_block_mask`` for the variant (broadcast B=1, H=1):
+    called with a mask mod (None: the noop mask), it builds the BlockMask
+    from what the mask mod returns in that call, so from the values that the
+    tensors it closes over hold then."""
     from torch.nn.attention.flex_attention import create_block_mask
     from torch.nn.attention.flex_attention import noop_mask
 
     compiled = torch.compile(create_block_mask)
-    return compiled(
-        mask_mod if mask_mod is not None else noop_mask,
-        None,
-        None,
-        variant.m,
-        variant.n,
-        device=str(device),
-        BLOCK_SIZE=block_size,
-    )
+
+    def build(mask_mod: MaskMod | None) -> object:
+        return compiled(
+            mask_mod if mask_mod is not None else noop_mask,
+            None,
+            None,
+            variant.m,
+            variant.n,
+            device=str(device),
+            BLOCK_SIZE=block_size,
+        )
+
+    return build
 
 
 @functools.cache

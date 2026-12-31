@@ -6,7 +6,7 @@ Usage::
         [--variants vanilla,delta_rule,gated_delta_rule] [--shapes s0,s1,s2] \\
         [--shape NAME=B,H,T,D,DV] [--impls helion-cute,helion-triton,fla,...] \\
         [--effort full|quick|none] [--seed N] [--pin-configs FILE.json] [--abab K] \\
-        [--sustain-ms N]
+        [--sustain-ms N] [--timing-cpus gpu-node|inherit]
     python benchmarks/cute/compare_linattn_backends.py report --input DIR \\
         [--output FILE.md]
 
@@ -14,20 +14,38 @@ Each (variant, shape, impl) job runs in a fresh subprocess with private compiler
 caches and a recorded autotune seed.  The worker checks the forward output
 against the fp32 recurrent reference and every gradient against the chunked
 reference's autograd, then times forward and forward+backward with
-``triton.testing.do_bench`` (the same timer for every implementation).  Helion
-jobs record their autotune metrics and the configs of all bound engine kernels;
+``triton.testing.do_bench`` (the same timer for every implementation; the
+median of a series is its reading).  Helion jobs record their autotune metrics
+and the configs of all bound engine kernels;
 ``report`` writes them as ``configs/*.json`` plus ``pin_configs.json``, which
 ``run --pin-configs`` replays without autotuning.  ``--abab K`` runs the impls K
-times in round-robin order and reports per-impl medians.  ``--sustain-ms N``
-runs each timed callable back to back for N ms before its do_bench series so
-the GPU is at its power-capped steady-state clock when timing starts (a B200
-steps down from boost 40-60 ms into a series at s2, swinging the means by
-+-15 us between runs); 0 (the default) times exactly as before.
+times in round-robin order and reports per-impl medians.
+
+Two things keep a series from reading the start of the loop or the scheduler
+instead of the implementation (measured on a two-socket GB300 host at s0, where
+a forward is 44 us of device time in a 210 us call):
+
+* ``--sustain-ms N`` (default 2000) runs each timed callable back to back for
+  N ms before its do_bench series.  A series that starts cold reads the first
+  0.3-0.5 s of the loop, which is typically 40-85% slower than its steady
+  state (do_bench's own warmup is 25 ms), by an amount that differs between
+  implementations and processes.  It also puts the GPU at its power-capped
+  steady-state clock (a B200 steps down from boost 40-60 ms into a series at
+  s2, swinging the means by +-15 us between runs).  0 times the cold start.
+* ``--timing-cpus gpu-node`` (the default) restricts the worker's threads to
+  the CPUs of the GPU's NUMA node while it times.  A backward runs on
+  autograd's device thread; left alone, the scheduler ends up with that thread
+  and the main thread on different sockets in more than a third of the
+  processes within a few seconds, and forward+backward then reads 40-70%
+  slower.
+  ``inherit`` keeps the affinity the worker was started with.  The search
+  before the timing always runs with the inherited affinity.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime
 from datetime import timezone
 import gc
@@ -80,7 +98,8 @@ HELION_IMPLS = {"helion-cute": "cute", "helion-triton": "triton"}
 BASELINES = ("fla", "helion-triton", "torch-compile", "aten-chunked")
 TIMER = (
     "triton.testing.do_bench(warmup=25, rep=100, return_mode=all) after "
-    "gc.collect(); gc.freeze(); mean reported, median/min/std recorded"
+    "gc.collect(); gc.freeze() and sustain_ms of back-to-back calls, on "
+    "timing_cpus; median reported, mean/min/std recorded"
 )
 
 
@@ -130,6 +149,59 @@ def make_forward(
         return fn(i.q, i.k, i.v)
 
     return chunked_forward
+
+
+def json_error(error: float) -> float | str:
+    """``error`` as the result file holds it: a NaN or infinite one (an output
+    with NaN in it) as text, which ``write_json`` would refuse as a number."""
+    return error if math.isfinite(error) else repr(error)
+
+
+def worst_error(errors: Iterable[float | str]) -> float | str | None:
+    """The largest of ``json_error`` values; a non-finite one is the worst."""
+    worst: float | str | None = None
+    for error in errors:
+        if isinstance(error, str):
+            return error
+        worst = error if worst is None else max(worst, error)
+    return worst
+
+
+def gpu_node_cpus(device: int, sysfs: Path = Path("/sys")) -> set[int] | None:
+    """CPUs of the NUMA node that CUDA device ``device`` is attached to, or
+    None where the host names none (a single node, no sysfs, a node without
+    CPUs)."""
+    import torch
+
+    props = torch.cuda.get_device_properties(device)
+    address = (
+        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
+    )
+    try:
+        node = int((sysfs / "bus/pci/devices" / address / "numa_node").read_text())
+        cpulist = (sysfs / f"devices/system/node/node{node}/cpulist").read_text()
+    except (OSError, ValueError):
+        return None
+    cpus: set[int] = set()
+    # (A node without CPUs has an empty list.)
+    for part in cpulist.split():
+        for span in part.split(","):
+            first, _, last = span.partition("-")
+            cpus.update(range(int(first), int(last or first) + 1))
+    return cpus or None
+
+
+def restrict_threads(cpus: set[int]) -> None:
+    """Restrict every thread of this process to ``cpus``; threads started
+    later inherit the mask of the thread that starts them."""
+    done: set[str] = set()
+    # Again for the threads that one not yet restricted started meanwhile.
+    while tasks := set(os.listdir("/proc/self/task")) - done:
+        for task in tasks:
+            # (A thread may have exited since the listing.)
+            with contextlib.suppress(ProcessLookupError):
+                os.sched_setaffinity(int(task), cpus)
+        done |= tasks
 
 
 def worker(args: argparse.Namespace) -> None:
@@ -213,9 +285,9 @@ def worker(args: argparse.Namespace) -> None:
             for name, c, r in zip(harness.grad_tensors, c_leaves, r_leaves, strict=True)
         }
         result.update(
-            fwd_error=fwd_error,
+            fwd_error=json_error(fwd_error),
             fwd_pass=fwd_error < ACC_FWD_TOL,
-            bwd_errors=bwd_errors,
+            bwd_errors={name: json_error(e) for name, e in bwd_errors.items()},
             bwd_pass=all(error < ACC_BWD_TOL for error in bwd_errors.values()),
             fwd_tol=ACC_FWD_TOL,
             bwd_tol=ACC_BWD_TOL,
@@ -229,8 +301,8 @@ def worker(args: argparse.Namespace) -> None:
 
         def sustain(fn: Callable[[], None], grad_to_none: Sequence[Any] = ()) -> None:
             """Run the timed callable back to back for ``--sustain-ms`` so the
-            GPU sits at its capped steady-state clock when the series starts
-            (the same per-call grad reset do_bench applies); 0 skips."""
+            series starts with the loop and the GPU clock at steady state (the
+            same per-call grad reset do_bench applies); 0 skips."""
             if args.sustain_ms <= 0:
                 return
             torch.cuda.synchronize()
@@ -240,6 +312,20 @@ def worker(args: argparse.Namespace) -> None:
                     leaf.grad = None
                 fn()
             torch.cuda.synchronize()
+
+        # The search and the checks above ran with the inherited affinity.
+        # From here on the main thread and autograd's device thread share a
+        # socket (see the module docstring).
+        cpus = None
+        if args.timing_cpus == "gpu-node":
+            node = gpu_node_cpus(0)
+            cpus = (node or set()) & os.sched_getaffinity(0)
+        if cpus:
+            restrict_threads(cpus)
+        # The request and what it came to: None where the series ran with the
+        # inherited affinity, asked for or not (``report`` says which).
+        result["timing_cpus"] = args.timing_cpus
+        result["timing_cpu_list"] = sorted(cpus) if cpus else None
 
         # Compilation leaves ~1M tracked objects behind; a gen-2 collection
         # landing inside the timed loop (300+ ms) would dominate a mean of
@@ -258,10 +344,13 @@ def worker(args: argparse.Namespace) -> None:
             triton.testing.do_bench(fwd_bwd, grad_to_none=leaves, return_mode="all"),
         )
         for field, samples in (("fwd_ms", fwd_samples), ("fb_ms", fb_samples)):
-            # The mean stays the reported metric (same value do_bench's
-            # default return_mode gives); the spread is recorded alongside.
-            result[field] = statistics.mean(samples)
-            result[f"{field}_median"] = statistics.median(samples)
+            # The median is the reported metric: one stalled sample (73 ms
+            # in a series of 341 forwards of 0.28 ms) moves the mean of a
+            # 100 ms series by tens of percent.  The mean (do_bench's default
+            # return_mode) and the spread are recorded alongside.
+            result[field] = statistics.median(samples)
+            result[f"{field}_mean"] = statistics.mean(samples)
+            result[f"{field}_median"] = result[field]
             result[f"{field}_min"] = min(samples)
             result[f"{field}_std"] = statistics.pstdev(samples)
             result[f"{field}_samples"] = len(samples)
@@ -351,10 +440,11 @@ def run(args: argparse.Namespace) -> None:
         "shapes": {name: list(shapes[name]) for name in selected},
         "impls": impls,
         "gpu": args.gpu,
-        "gpu_uuid": check_gpu_idle(args.gpu),
+        "gpu_uuid": check_gpu_idle(args.gpu, grace_seconds=30.0),
         "effort": args.effort,
         "abab": args.abab,
         "sustain_ms": args.sustain_ms,
+        "timing_cpus": args.timing_cpus,
         "pin_configs": None if args.pin_configs is None else str(args.pin_configs),
         "autotune_seed": seed,
         "input_seed": INPUT_SEED,
@@ -364,15 +454,22 @@ def run(args: argparse.Namespace) -> None:
     }
 
     def execute(variant: str, shape: str, impl: str, round_index: int) -> None:
-        check_gpu_idle(args.gpu)
+        # By UUID, like the worker below: the GPU that was recorded at the
+        # start, whatever nvidia-smi's index means by now. The previous
+        # worker's CUDA context can take a moment to go.
+        check_gpu_idle(record["gpu_uuid"], grace_seconds=30.0)
         index = len(record["jobs"])
         worker_seed = (seed + index) % (1 << 63)
         key = job_key(impl, variant, shape)
         output = raw / f"{index:05d}.json"
         log = raw / f"{index:05d}.log"
         with tempfile.TemporaryDirectory(prefix="hbench-") as directory:
+            # CUDA's index need not be nvidia-smi's (``--gpu``).
             env = worker_environment(
-                args.gpu, HELION_IMPLS.get(impl, "triton"), Path(directory), worker_seed
+                record["gpu_uuid"],
+                HELION_IMPLS.get(impl, "triton"),
+                Path(directory),
+                worker_seed,
             )
             env["HELION_AUTOTUNE_EFFORT"] = args.effort
             options = {
@@ -383,6 +480,7 @@ def run(args: argparse.Namespace) -> None:
                 "--seed": str(worker_seed),
                 "--output": str(output),
                 "--sustain-ms": str(args.sustain_ms),
+                "--timing-cpus": args.timing_cpus,
             }
             if key in pins:
                 env["HELION_FORCE_AUTOTUNE"] = "0"
@@ -398,18 +496,22 @@ def run(args: argparse.Namespace) -> None:
                     stderr=subprocess.STDOUT,
                     check=False,
                 )
-            result: dict[str, Any] = (
-                json.loads(output.read_text())
-                if output.exists()
-                else {
+            result: dict[str, Any] | None = None
+            if output.exists():
+                try:
+                    result = json.loads(output.read_text())
+                except json.JSONDecodeError:
+                    # Truncated: the worker was killed while it wrote the file.
+                    result = None
+            if result is None or process.returncode:
+                result = {
                     "variant": variant,
                     "shape": shape,
                     "impl": impl,
+                    **(result or {}),
                     "status": "process_error",
+                    "returncode": process.returncode,
                 }
-            )
-            if process.returncode:
-                result.update(status="process_error", returncode=process.returncode)
                 write_json(output, result)
         record["jobs"].append(
             {
@@ -460,10 +562,15 @@ def summarize(record: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, A
                 statuses = [job["status"] for job in runs]
                 if not runs:
                     status = "missing"
-                elif all(status == "ok" for status in statuses):
-                    status = "ok"
+                elif "numerics" in statuses:
+                    status = "numerics"
+                elif any(status != "ok" for status in statuses):
+                    status = next(status for status in statuses if status != "ok")
+                elif len(runs) < (record["abab"] or 1):
+                    # An interrupted run: fewer rounds than it was asked for.
+                    status = "incomplete"
                 else:
-                    status = "numerics" if "numerics" in statuses else statuses[-1]
+                    status = "ok"
                 cells[impl] = {
                     "status": status,
                     "rounds": len(runs),
@@ -473,7 +580,7 @@ def summarize(record: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, A
                         else None
                         for field in ("fwd_ms", "fb_ms")
                     },
-                    "fwd_error": max((j["fwd_error"] for j in timed), default=None),
+                    "fwd_error": worst_error(j["fwd_error"] for j in timed),
                     "bwd_errors": [j["bwd_errors"] for j in timed],
                 }
             row: dict[str, Any] = {
@@ -483,13 +590,16 @@ def summarize(record: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, A
                 "impls": cells,
             }
             for metric in ("fb_ms", "fwd_ms"):
-                baselines = {
-                    impl: cells[impl][metric]
-                    for impl in BASELINES
-                    if impl in cells and cells[impl][metric] is not None
+                # A cell that failed a check or a round keeps its timing and
+                # its `!` in the table, and stays out of the ranking.
+                ranked = {
+                    impl: cell[metric]
+                    for impl, cell in cells.items()
+                    if cell["status"] == "ok" and cell[metric] is not None
                 }
+                baselines = {impl: ranked[impl] for impl in BASELINES if impl in ranked}
                 best = min(baselines, key=baselines.__getitem__) if baselines else None
-                cute = cells.get("helion-cute", {}).get(metric)
+                cute = ranked.get("helion-cute")
                 row[f"best_{metric}"] = best
                 row[f"ratio_{metric}"] = (
                     baselines[best] / cute if best is not None and cute else None
@@ -499,7 +609,17 @@ def summarize(record: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, A
         "rows": rows,
         "geomean_fb": geomean([r["ratio_fb_ms"] for r in rows if r["ratio_fb_ms"]]),
         "geomean_fwd": geomean([r["ratio_fwd_ms"] for r in rows if r["ratio_fwd_ms"]]),
+        # The statistic the cells rank (the text names it) and the protocol.
+        "timer": record["timer"],
         "sustain_ms": record.get("sustain_ms", 0),
+        "timing_cpus": record.get("timing_cpus", "inherit"),
+        # Jobs that asked for the GPU's node and timed with the inherited
+        # affinity: the host names no CPUs for it, or none the job may use.
+        "timing_cpus_not_applied": sum(
+            job.get("timing_cpus") == "gpu-node" and not job.get("timing_cpu_list")
+            for job in jobs
+            if "fb_ms" in job
+        ),
     }
 
 
@@ -517,16 +637,34 @@ def markdown(record: dict[str, Any], summary: dict[str, Any]) -> str:
             f"# Linear attention: {record['gpu_properties']['name']}, "
             f"effort={record['effort']}, rounds={rounds}, "
             f"sustain_ms={record.get('sustain_ms', 0)}, "
+            f"timing_cpus={summary['timing_cpus']}"
+            + (
+                f" (inherited affinity in {summary['timing_cpus_not_applied']} jobs: "
+                "no usable CPUs known for the GPU's NUMA node)"
+                if summary["timing_cpus_not_applied"]
+                else ""
+            )
+            + ", "
             f"commit={record['source_commit']}"
         ),
         "",
         (
             f"Timer: {record['timer']}; cells are medians over rounds in ms; "
-            "`!` marks a correctness or run failure in at least one round "
-            "(details in summary.json). ratio = best baseline / helion-cute "
-            "(>1 means cute is faster)."
+            "`!` marks a timed cell that failed a check or a round, or has "
+            "fewer rounds than asked for, and keeps it out of the ratios; a "
+            "cell without a timing reads its status (details in summary.json). "
+            "ratio = best baseline / helion-cute (>1 means cute is faster)."
         ),
     ]
+    if record["status"] != "complete":
+        lines += [
+            "",
+            (
+                f"**The run did not finish** (status `{record['status']}`): "
+                "cells may hold fewer rounds than asked for (`!`) or none "
+                "(`missing`)."
+            ),
+        ]
     for title, metric, key in (
         ("Forward + backward", "fb_ms", "geomean_fb"),
         ("Forward only", "fwd_ms", "geomean_fwd"),
@@ -560,6 +698,8 @@ def report(args: argparse.Namespace) -> None:
     from benchmarks.cute.compare_example_backends import write_json
 
     record = json.loads((args.input / "results.json").read_text())
+    if record["status"] != "complete":
+        print(f"warning: the run did not finish (status {record['status']})")
     jobs = []
     for entry in record["jobs"]:
         job = json.loads((args.input / entry["path"]).read_text())
@@ -567,6 +707,11 @@ def report(args: argparse.Namespace) -> None:
         jobs.append(job)
     summary = summarize(record, jobs)
     write_json(args.input / "summary.json", summary)
+    if summary["timing_cpus_not_applied"]:
+        print(
+            f"warning: {summary['timing_cpus_not_applied']} jobs asked for "
+            "--timing-cpus gpu-node and timed with the inherited affinity"
+        )
     configs = args.input / "configs"
     configs.mkdir(exist_ok=True)
     pin: dict[str, dict[str, Any]] = {}
@@ -591,8 +736,13 @@ def report(args: argparse.Namespace) -> None:
                 "key": key,
                 "round": job["round"],
                 "status": job["status"],
+                # What ``fwd_ms`` / ``fb_ms`` are (the median; the mean in
+                # records from before ``*_mean`` existed).
+                "timer": job.get("timer"),
                 "fwd_ms": job["fwd_ms"],
                 "fb_ms": job["fb_ms"],
+                "fwd_ms_mean": job.get("fwd_ms_mean", job["fwd_ms"]),
+                "fb_ms_mean": job.get("fb_ms_mean", job["fb_ms"]),
                 "fwd_ms_median": job.get("fwd_ms_median"),
                 "fb_ms_median": job.get("fb_ms_median"),
                 "pinned": job["pinned"],
@@ -632,9 +782,16 @@ def main() -> None:
     runner.add_argument(
         "--sustain-ms",
         type=int,
-        default=0,
+        default=2000,
         help="Run each timed callable for N ms before its do_bench series "
-        "(GPU at its capped steady-state clock); 0 = time as before",
+        "(the loop and the GPU clock at steady state); 0 = time the cold start",
+    )
+    runner.add_argument(
+        "--timing-cpus",
+        choices=["gpu-node", "inherit"],
+        default="gpu-node",
+        help="CPUs the worker's threads may use while timing: the GPU's NUMA "
+        "node (default), or the affinity the worker was started with",
     )
     child = commands.add_parser("worker", help=argparse.SUPPRESS)
     child.add_argument("--variant", required=True, choices=list(VARIANTS))
@@ -644,7 +801,10 @@ def main() -> None:
     child.add_argument("--seed", required=True, type=int)
     child.add_argument("--output", required=True, type=Path)
     child.add_argument("--pin-configs", type=Path)
-    child.add_argument("--sustain-ms", type=int, default=0)
+    child.add_argument("--sustain-ms", type=int, default=2000)
+    child.add_argument(
+        "--timing-cpus", choices=["gpu-node", "inherit"], default="gpu-node"
+    )
     reporter = commands.add_parser(
         "report", help="Print the markdown tables; write summary.json and configs/"
     )

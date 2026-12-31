@@ -21,7 +21,6 @@ define).
 from __future__ import annotations
 
 import argparse
-import contextlib
 import csv
 from datetime import datetime
 from datetime import timezone
@@ -194,6 +193,15 @@ def worker(args: argparse.Namespace) -> None:
             raise RuntimeError("An example used a different Helion backend")
         if not eager_only and result.get("graph_correctness") != "pass":
             raise RuntimeError("CUDA graph measurement or correctness failed")
+        # A batched graph that failed (its capture, or the output check of
+        # the graph of GRAPH_CALLS calls or of the grown one) fails the job
+        # as the single-call graph does. The record can still hold
+        # ``graph_calls_ms``: the report would compare the whole row on that
+        # field, or on ``bench_ms`` where the record has none.
+        if result.get("graph_calls_error"):
+            raise RuntimeError(
+                f"A batched CUDA graph failed: {result['graph_calls_error']}"
+            )
         result["status"] = "ok"
     except Exception:
         result["error"] = traceback.format_exc()
@@ -244,6 +252,9 @@ def worker_environment(
     if GRAPH_WARMUP_ENV in os.environ:
         env[GRAPH_WARMUP_ENV] = os.environ[GRAPH_WARMUP_ENV]
     env.update(
+        # ``gpu`` is the UUID the idle check resolved, or an index of
+        # nvidia-smi's, which CUDA shares at best in this order.
+        CUDA_DEVICE_ORDER="PCI_BUS_ID",
         CUDA_VISIBLE_DEVICES=gpu,
         HELION_BACKEND=provider if provider in {"cute", "triton"} else "triton",
         HELION_AUTOTUNE_EFFORT="full",
@@ -334,7 +345,30 @@ def provenance(gpu: str) -> dict[str, Any]:
     }
 
 
+def _require_default_sigchld() -> None:
+    """Refuse to run workers with ``SIGCHLD`` ignored or handled (an ignored
+    one is inherited from the process that started the driver): the system,
+    or the handler, can then reap a worker before its session is signalled,
+    which ``_wait_unreaped`` rests on."""
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError(
+            "the comparison ends each worker's session before it reaps the "
+            "worker, which needs the default SIGCHLD disposition"
+        )
+
+
+def _wait_unreaped(process: subprocess.Popen[bytes]) -> None:
+    """Wait until ``process`` has exited and leave it unreaped.  A worker
+    leads its session, so its process id names the group for as long as it
+    is taken: until the worker is reaped (``process.wait()``) a signal to
+    the group reaches its descendants and nobody else's processes.  With
+    the default ``SIGCHLD`` (``_require_default_sigchld``) nothing else
+    reaps it."""
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+
+
 def run(args: argparse.Namespace) -> None:
+    _require_default_sigchld()
     from benchmarks.cute.compare_attention_backends import _git_source_snapshot
     from benchmarks.cute.compare_attention_backends import _git_worktree_root_matches
     from benchmarks.cute.example_cases import MODULES
@@ -408,7 +442,9 @@ def run(args: argparse.Namespace) -> None:
     def execute(
         module: str, shape: int, provider: str, case: str = "", impl: str = ""
     ) -> dict[str, Any]:
-        check_gpu_idle(args.gpu, grace_seconds=30.0)
+        # By UUID, like the worker below: the GPU that was recorded at the
+        # start, whatever nvidia-smi's index means by now.
+        check_gpu_idle(record["gpu_uuid"], grace_seconds=30.0)
         index = len(record["jobs"])
         worker_seed = (seed + index) % (1 << 63)
         output = raw / f"{index:05d}.json"
@@ -438,8 +474,9 @@ def run(args: argparse.Namespace) -> None:
             with log.open("w") as stream:
                 process = subprocess.Popen(
                     command,
+                    # CUDA's index need not be nvidia-smi's (``--gpu``).
                     env=worker_environment(
-                        args.gpu, provider, Path(directory), worker_seed
+                        record["gpu_uuid"], provider, Path(directory), worker_seed
                     ),
                     cwd=REPO_ROOT,
                     stdout=stream,
@@ -447,16 +484,22 @@ def run(args: argparse.Namespace) -> None:
                     start_new_session=True,
                 )
                 try:
-                    process.wait()
+                    _wait_unreaped(process)
                 finally:
                     # The autotuner's benchmark subprocess can outlive its
-                    # worker; reap the whole session before the next GPU check.
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-            result = (
-                json.loads(output.read_text())
-                if output.exists()
-                else {
+                    # worker; end the whole session before the next GPU check,
+                    # and reap the worker behind the signal.
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            try:
+                result = json.loads(output.read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                # No file, or a truncated one: the worker was killed while it
+                # wrote it.
+                result = None
+            unreadable = result is None
+            if result is None:
+                result = {
                     "module": module,
                     "shape": shape,
                     "provider": provider,
@@ -464,12 +507,11 @@ def run(args: argparse.Namespace) -> None:
                     "impl": impl,
                     "status": "process_error",
                 }
-            )
-            if process.returncode:
+            if process.returncode or unreadable:
                 # The worker's own record wins when it wrote one before dying
                 # (a correctness ``error`` is a finding, not an unavailable
-                # baseline); only a worker that left no record is classified
-                # here.  A baseline worker that dies without a record (a
+                # baseline); only a worker that left no readable record is
+                # classified here.  A baseline worker that dies without a record (a
                 # host-side reference backward that segfaults, an optional
                 # package's compile pool that aborts) is a baseline this
                 # machine cannot provide.

@@ -15,8 +15,35 @@ See ``perf_gap_findings.md``.
 Each impl runs in a fresh subprocess (so HELION_BACKEND env mutation does not
 leak), with steady-state methodology (10 s thermal warmup, do_bench
 warmup=1 s + rep=500 ms, 5 runs), and reports best plus mom-median ms/TFLOP/s.
-The gate metric is mom-median TFLOP/s: the median of the five do_bench medians.
+The gate metric is mom-median TFLOP/s: the median of the five do_bench means.
 Best-of-N is diagnostic only.
+
+The timer is triton's do_bench loop (``_do_bench``) with its events
+recorded on a stream object fetched once. ``torch.cuda.Event.record()``
+builds a ``torch.cuda.Stream`` on every call, so the stock loop needs 40 to
+56 us of host time per iteration by process (bf16 1024^3 on a GB300 host,
+four processes, a Helion kernel and cuBLAS), against a device period of
+48.6 us: a 5 us kernel read what the device ran in one process (8.3 us)
+and what the host could issue in the next (8.8 to 15.4 us for the Helion
+kernel, 9.4 to 10.7 us for cuBLAS). With the stream fetched once the loop
+needs 27 to 39 us, and the two read 8.19 to 8.47 and 8.20 to 8.58 us in
+the same four processes. What the loop queues on the device is unchanged.
+
+``--timing-cpus gpu-node`` (the default) restricts each implementation's
+process to the CPUs of the GPU's NUMA node before it creates its CUDA
+context; ``inherit`` keeps the affinity the process was started with. On a
+two-socket host the scheduler otherwise decides what a launch-bound target
+reads. Measured on a two-socket GB300 host, GPU on node 1, processes started
+on node 0, pinned configs: bf16 2048^3 reads 16.92 to 16.99 us for the
+Helion kernel and 16.68 to 16.98 us for cuBLAS from the far node, in one of
+two states by process, and 16.43 to 16.66 against 16.38 to 16.54 us from
+the GPU's node; bf16 1024x8192x1024 reads 18.39 to 18.85 against 18.44 to
+18.69 us from the far node and 17.90 to 18.31 against 17.88 to 18.45 us
+from the GPU's. Both the context's memory and the calling thread have to
+be on the node: a context created on the far node and timed from the GPU's
+reads worst (17.3 and 18.97 us), so the restriction covers the whole
+process, an autotune search and its workers included, and is not applied
+just before the timing as compare_linattn_backends.py applies it.
 
 Examples:
 
@@ -64,6 +91,7 @@ import argparse
 import ast
 import csv
 from dataclasses import dataclass
+import functools
 import json
 import math
 from operator import itemgetter
@@ -78,6 +106,7 @@ import time
 from typing import Any
 from typing import Callable
 from typing import Iterable
+from typing import Iterator
 from typing import NamedTuple
 
 import torch
@@ -706,6 +735,13 @@ _NVDISASM_LINE_INFO_RE = re.compile(
 )
 
 
+# The tensors of a problem, as _make_matmul_problem returns them behind the
+# dtype: a, b, bias, residual. They are the inputs of every timed call.
+_MatmulInputs = tuple[
+    torch.Tensor, torch.Tensor, "torch.Tensor | None", "torch.Tensor | None"
+]
+
+
 @dataclass
 class _PreparedHelion:
     backend: str
@@ -716,6 +752,7 @@ class _PreparedHelion:
     active_config: helion.Config
     code: str
     codegen: dict[str, bool]
+    inputs: _MatmulInputs
 
 
 @dataclass
@@ -724,6 +761,7 @@ class _PreparedQuackDirect:
     expected: torch.Tensor
     run: Callable[[], torch.Tensor]
     config: dict[str, Any]
+    inputs: _MatmulInputs
 
 
 def _dtype_from_name(name: str) -> torch.dtype:
@@ -948,35 +986,139 @@ def _matmul_expected(
     residual: torch.Tensor | None,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    # acc is f32; for fp8 inputs the product is computed in f32 to mirror the
-    # tensor-core accumulate before any epilogue (scaled_mm, activation, ...).
-    acc = (a.float() @ b.float()) if _is_fp8(dtype) else (a @ b)
+    # The reference is strict fp32, also in a process whose baseline has
+    # allowed TF32 for its own call (aten at fp32, in the ABAB tool). The
+    # precision is read and put back by name: its three settings do not
+    # survive a round trip through the allow_tf32 flag.
+    precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        # acc is f32; for fp8 inputs the product is computed in f32 to mirror
+        # the tensor-core accumulate before any epilogue (scaled_mm,
+        # activation, ...).
+        acc = (a.float() @ b.float()) if _is_fp8(dtype) else (a @ b)
+    finally:
+        torch.set_float32_matmul_precision(precision)
     return _apply_epilogue(args, acc, bias, residual, dtype)
 
 
-def _check_close(
-    actual: torch.Tensor, expected: torch.Tensor, dtype: torch.dtype
-) -> None:
+def _gate_tolerance(dtype: torch.dtype) -> tuple[float, float]:
+    """(atol, rtol) of the correctness gate for a bf16, fp16 or fp32 result."""
     if dtype == torch.float32:
         # fp32 matmul is benchmarked under Helion's default semantics: fp32
         # data with tf32 tensor-core compute (settings.dot_precision == "tf32",
         # matching triton's tl.dot default). The reference is strict fp32, so
         # allow tf32-level accumulation error (~2^-11 relative per element).
-        torch.testing.assert_close(actual, expected, atol=5e-2, rtol=1e-2)
-    elif _is_fp8(dtype):
+        return 5e-2, 1e-2
+    # bf16/fp16 GEMMs accumulate enough rounding noise that benchmark
+    # smoke tests need a looser threshold than unit tests.
+    return 5e-1, 5e-2
+
+
+def _check_close(
+    actual: torch.Tensor, expected: torch.Tensor, dtype: torch.dtype
+) -> None:
+    if _is_fp8(dtype):
         # fp8 (e4m3) operands carry ~2 decimal digits, so the GEMM accumulates
         # substantial quantization error; use a relative-error tolerance like
         # the scaled_mm unit checks.
         ref_max = expected.float().abs().max().item() + 1e-12
         rel = (actual.float() - expected.float()).abs().max().item() / ref_max
-        if rel > 0.1:
-            raise AssertionError(f"fp8 mismatch: rel_err={rel:.4f} > 0.1")
-    else:
-        # bf16/fp16 GEMMs accumulate enough rounding noise that benchmark
-        # smoke tests need a looser threshold than unit tests.
-        torch.testing.assert_close(
-            actual.float(), expected.float(), atol=5e-1, rtol=5e-2
-        )
+        # (A NaN in the result makes rel NaN, which no comparison rejects.)
+        if math.isnan(rel) or rel > 0.1:
+            raise AssertionError(f"fp8 mismatch: rel_err={rel:.4f}, limit 0.1")
+        return
+    atol, rtol = _gate_tolerance(dtype)
+    if dtype != torch.float32:
+        actual, expected = actual.float(), expected.float()
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
+def _gate_separates(
+    first: torch.Tensor, second: torch.Tensor, dtype: torch.dtype
+) -> bool:
+    """Whether no result can pass the correctness gate against both
+    references: somewhere they are further apart than the two tolerances
+    together."""
+    atol, rtol = _gate_tolerance(dtype)
+    first, second = first.float(), second.float()
+    apart = (first - second).abs() > 2 * atol + rtol * (first.abs() + second.abs())
+    return bool(apart.any())
+
+
+def _changed_input_values(saved: torch.Tensor) -> Iterator[torch.Tensor]:
+    """Values to put in an input's place for ``_check_reads_call_inputs``,
+    one after the other until the reference moves far enough."""
+    yield -saved.flip(*range(saved.ndim))
+    for shift in (4.0, 32.0, 256.0):
+        # Both ways: behind an activation only the one that raises a
+        # result above zero shows.
+        yield saved + shift
+        yield saved - shift
+
+
+def _check_reads_call_inputs(
+    args: argparse.Namespace,
+    impl: str,
+    run: Callable[[], torch.Tensor],
+    inputs: _MatmulInputs,
+    expected: torch.Tensor,
+    dtype: torch.dtype,
+) -> None:
+    """Fail unless ``run``, the callable that gets timed, computes the
+    benchmarked function of the inputs as they are when it is called.
+    ``expected`` is the reference of the inputs as they were prepared.
+
+    A wrapper that prepares part of the result once (a scaled copy of the
+    residual, a table derived from an operand) passes the correctness gate on
+    the values it was prepared with and times less work than the others. So
+    each input is changed in place after preparation and the gate has to
+    pass against the reference of the changed inputs. The input gets its
+    values back afterwards: the timed problem is the one that was prepared.
+
+    The new values have to move the reference so far that no result passes
+    the gate against both references (``_gate_separates``): a call that
+    passed on the prepared values and did not read the change then fails.
+    The first values tried are the old ones in reverse order over every
+    dimension, negated: the same magnitudes. They can leave the reference
+    where it was or too close to it: a small input that is near its own
+    reversal negated (a bias of two elements near each other's negatives,
+    which is added to every row), or a result that an activation holds at
+    zero before and after. So the old values moved by 4, 32 and 256, up
+    and down, follow. An input that none of these makes visible (a result
+    that an activation keeps at zero for all of them) is an error of the
+    check, not of ``run``.
+    """
+    names = ("a", "b", "bias", "residual")
+    a, b, bias, residual = inputs
+    for name, tensor in zip(names, inputs, strict=True):
+        if tensor is None:
+            continue
+        saved = tensor.clone()
+        try:
+            for values in _changed_input_values(saved):
+                tensor.copy_(values)
+                changed = _matmul_expected(args, a, b, bias, residual, dtype)
+                if _gate_separates(expected, changed, dtype):
+                    break
+            else:
+                raise RuntimeError(
+                    f"input check of {impl}: no change of `{name}` moves the "
+                    "reference beyond the gate's tolerances, so the check "
+                    "cannot tell whether the timed call reads it"
+                )
+            actual = run()
+            try:
+                _check_close(actual, changed, dtype)
+            except AssertionError as error:
+                raise AssertionError(
+                    f"{impl}: the timed call does not follow a change of "
+                    f"`{name}` made after it was prepared. Whatever depends "
+                    "on the inputs of a call has to be computed inside the "
+                    "timed call."
+                ) from error
+        finally:
+            tensor.copy_(saved)
 
 
 def _gpu_warmup(duration_ms: int = 10000) -> None:
@@ -1005,6 +1147,99 @@ def _gpu_warmup(duration_ms: int = 10000) -> None:
         torch.cuda.synchronize()
 
 
+def _restrict_timing_cpus(args: argparse.Namespace) -> None:
+    """Restrict this process to the CPUs of the GPU's NUMA node when
+    ``--timing-cpus`` asks for it, and record on ``args`` what the request
+    came to (``timing_cpu_list``: None where the process keeps the affinity
+    it was started with, asked for or not).
+
+    Call it before the process creates its CUDA context (the first tensor
+    on the device): the context's memory is placed by the CPU that creates
+    it, and the module docstring has what a context on the far node costs.
+    Reading the device's PCI address initializes CUDA without a context, and
+    needs a CUDA device: ``main`` calls this in the modes whose launches are
+    timed or profiled in this process (one implementation, the diagnostic
+    sweep, the Nsight Compute target), not in those that start such
+    processes, print their command or report on generated code.
+    """
+    cpus = None
+    if args.timing_cpus == "gpu-node":
+        if str(REPO_ROOT) not in sys.path:
+            # Behind every other entry: nothing importable changes.
+            sys.path.append(str(REPO_ROOT))
+        from benchmarks.cute.compare_linattn_backends import gpu_node_cpus
+        from benchmarks.cute.compare_linattn_backends import restrict_threads
+
+        cpus = (gpu_node_cpus(0) or set()) & os.sched_getaffinity(0)
+        if cpus:
+            restrict_threads(cpus)
+    args.timing_cpu_list = sorted(cpus) if cpus else None
+
+
+def _do_bench(
+    fn: Callable[[], object],
+    *,
+    warmup_ms: int,
+    rep_ms: int,
+    driver: Any = None,  # noqa: ANN401
+) -> float:
+    """``triton.testing.do_bench(fn, warmup, rep)``: the mean, in ms, of the
+    CUDA event times around each call behind an L2 flush. Its statements
+    and what it queues on the device are do_bench's; one thing differs on
+    the host: every event is recorded on a stream object that is fetched
+    once. ``torch.cuda.Event.record()`` without an argument builds a
+    ``torch.cuda.Stream`` for the current stream on every call, and
+    do_bench's two records per iteration then cost more host time than the
+    call they time (the module docstring has the numbers): a kernel shorter
+    than about 10 us read what the host could issue, not what the device
+    ran. ``fn`` must leave the current stream as it found it.
+
+    ``driver`` is Triton's active driver (the default); a test passes its
+    own.
+    """
+    if driver is None:
+        # (Not at module scope: the CPU tests import this module where no
+        # Triton is installed.)
+        from triton import runtime
+
+        driver = runtime.driver.active
+    di = driver.get_device_interface()
+
+    fn()
+    di.synchronize()
+
+    cache = driver.get_empty_cache_for_benchmark()
+    stream = di.current_stream()
+
+    # Estimate the runtime of the function
+    start_event = di.Event(enable_timing=True)
+    end_event = di.Event(enable_timing=True)
+    start_event.record(stream)
+    for _ in range(5):
+        driver.clear_cache(cache)
+        fn()
+    end_event.record(stream)
+    di.synchronize()
+    estimate_ms = start_event.elapsed_time(end_event) / 5
+
+    n_warmup = max(1, int(warmup_ms / estimate_ms))
+    n_repeat = max(1, int(rep_ms / estimate_ms))
+    start_events = [di.Event(enable_timing=True) for _ in range(n_repeat)]
+    end_events = [di.Event(enable_timing=True) for _ in range(n_repeat)]
+    for _ in range(n_warmup):
+        fn()
+    for i in range(n_repeat):
+        driver.clear_cache(cache)
+        start_events[i].record(stream)
+        fn()
+        end_events[i].record(stream)
+    di.synchronize()
+    return statistics.mean(
+        start.elapsed_time(end)
+        for start, end in zip(start_events, end_events, strict=True)
+    )
+
+
 def _bench_steady(
     fn: Callable[[], object],
     *,
@@ -1020,12 +1255,11 @@ def _bench_steady(
        (cute.compile, Triton autotune cache).
     2. Thermal warmup: drive the GPU to stable clock state with continuous
        matmul work (separate from the timed kernel).
-    3. Measurement: ``num_runs`` of triton's do_bench(warmup, rep), each run
-       reports median over rep window. Returns best/mom-median/mean across
-       runs; mom-median is the gate metric.
+    3. Measurement: ``num_runs`` of ``_do_bench(warmup, rep)`` (triton's
+       do_bench loop), each run reports the mean over its rep window.
+       Returns best/mom-median/mean across runs; mom-median is the gate
+       metric.
     """
-    from triton.testing import do_bench
-
     for _ in range(cache_warmup_calls):
         fn()
     torch.cuda.synchronize()
@@ -1034,9 +1268,7 @@ def _bench_steady(
 
     runs: list[float] = []
     for _ in range(num_runs):
-        ms = do_bench(fn, warmup=warmup_ms, rep=rep_ms)
-        assert isinstance(ms, float)
-        runs.append(ms)
+        runs.append(_do_bench(fn, warmup_ms=warmup_ms, rep_ms=rep_ms))
 
     return {
         "best_ms": min(runs),
@@ -1073,6 +1305,8 @@ def _result(
         "best_tflops": _tflops(args.m, args.n, args.k, stats["best_ms"]),
         "median_tflops": _tflops(args.m, args.n, args.k, stats["median_ms"]),
         "mom_median_tflops": _tflops(args.m, args.n, args.k, stats["median_ms"]),
+        "timing_cpus": args.timing_cpus,
+        "timing_cpu_list": args.timing_cpu_list,
     }
     if config is not None:
         payload["config"] = config
@@ -1125,9 +1359,12 @@ def _benchmark_quack(args: argparse.Namespace) -> dict[str, Any]:
         )
     dtype, a, b, bias, residual = _make_matmul_problem(args)
     expected = _matmul_expected(args, a, b, bias, residual, dtype)
-    if not args.skip_correctness:
-        _check_close(gemm(a, b, bias=bias, out_dtype=dtype), expected, dtype)
     fn = lambda: gemm(a, b, bias=bias, out_dtype=dtype)  # noqa: E731
+    if not args.skip_correctness:
+        _check_close(fn(), expected, dtype)
+        _check_reads_call_inputs(
+            args, "quack", fn, (a, b, bias, residual), expected, dtype
+        )
     stats = _bench_steady(
         fn,
         num_runs=args.num_runs,
@@ -1168,6 +1405,57 @@ def _quack_direct_config_candidates(
     return tuple(candidates)
 
 
+@functools.cache
+def _quack_scaled_residual_act_mod(activation: str) -> Callable[..., object]:
+    """Quack's fused GEMM + activation epilogue with a scale on C: a mod that
+    writes ``act(alpha * acc + beta * C + rowvec)`` to the "mAuxOut" buffer.
+
+    ``quack.epilogue.library.linear_act_mod`` adds C unscaled, and the
+    ``bias_residual_gelu`` target scales the residual by 0.5. That multiply
+    belongs to the timed call, which has to read the residual it is given, so
+    this mod does it in the kernel, as Helion's kernel and Quack's own linear
+    epilogue (``linear_epi``: ``alpha * acc + beta * C + ...``) do. It is
+    written with the contract of the library's mods (``gemm_epilogue``) and
+    is ``linear_act_mod``'s function with ``beta``. One mod per activation:
+    Quack keys its compiled kernels by the mod.
+    """
+    # pyrefly: ignore [missing-import]
+    from quack.activation import act_fn_map
+
+    # pyrefly: ignore [missing-import]
+    from quack.epilogue.frontend import gemm_epilogue
+
+    # pyrefly: ignore [missing-import]
+    from quack.epilogue.ops import RowVec
+
+    # pyrefly: ignore [missing-import]
+    from quack.epilogue.ops import Scalar
+
+    # pyrefly: ignore [missing-import]
+    from quack.epilogue.ops import Tile
+
+    act = act_fn_map[activation]
+
+    # (Quack's contract for an epilogue function: unannotated parameters,
+    # each optional one with its port marker as the default.)
+    @gemm_epilogue(outputs=("mAuxOut",))
+    def scaled_residual_act_epi(  # noqa: ANN202
+        acc,  # noqa: ANN001
+        alpha=Scalar(neutral=1.0),  # noqa: ANN001, B008
+        beta=Scalar(neutral=1.0),  # noqa: ANN001, B008
+        c=Tile(),  # noqa: ANN001, B008
+        mRowVecBroadcast=RowVec(),  # noqa: ANN001, B008
+    ):
+        x = acc * alpha if alpha is not None else acc
+        if c is not None:
+            x = x + (c * beta if beta is not None else c)
+        if mRowVecBroadcast is not None:
+            x = x + mRowVecBroadcast
+        return {"D": x, "mAuxOut": act(x)}
+
+    return scaled_residual_act_epi
+
+
 def _prepare_quack_direct(
     args: argparse.Namespace, config: dict[str, Any]
 ) -> _PreparedQuackDirect:
@@ -1188,7 +1476,10 @@ def _prepare_quack_direct(
         # Quack's fused GEMM + activation is an epilogue mod (quack.gemm_act
         # is gone): the mod that quack.gemm_interface.gemm_act calls, entered
         # directly with a pinned config, as gemm_dispatch is below. It writes
-        # act(alpha * acc + C + bias) to the "mAuxOut" buffer.
+        # act(alpha * acc + C + bias) to the "mAuxOut" buffer. The target
+        # that scales its residual (bias_residual_gelu) takes the mod of
+        # _quack_scaled_residual_act_mod instead, which writes
+        # act(alpha * acc + beta * C + bias).
         # pyrefly: ignore [missing-import]
         from quack.cute_dsl_utils import get_device_capacity
 
@@ -1206,7 +1497,12 @@ def _prepare_quack_direct(
                 "quack-direct: Quack's GemmConfig, which pins the activation "
                 "epilogues, has no persistent switch; use --quack-persistent 1."
             )
-        mod = linear_act_mod(activation)
+        scales_residual = args.epilogue == "bias_residual_gelu"
+        mod = (
+            _quack_scaled_residual_act_mod(activation)
+            if scales_residual
+            else linear_act_mod(activation)
+        )
         gemm_config = GemmConfig(
             tile_m=config["tile_m"],
             tile_n=config["tile_n"],
@@ -1223,17 +1519,14 @@ def _prepare_quack_direct(
         if bias is not None:
             operands["mRowVecBroadcast"] = bias
         c_act = None
-        if args.epilogue == "bias_residual_gelu":
+        if scales_residual:
             assert residual is not None
-            # The mod has no C scale: scale the residual once on the host,
-            # outside the timed call, so Quack's timed call is one fused
-            # multiply short of the others'. Halving is exact except where
-            # the half is subnormal (float16: a residual under 2**-13 in
-            # magnitude, which torch.randn draws about once in 10**4
-            # elements), where it rounds by at most one subnormal ulp
-            # (2**-24), far inside the harness's tolerance.
-            c_act = 0.5 * residual
+            # The residual itself goes to the kernel on every call, which
+            # scales it there (_quack_scaled_residual_act_mod): nothing of
+            # the epilogue is computed ahead of the timed call.
+            c_act = residual
             operands["alpha"] = 1.25
+            operands["beta"] = 0.5
 
         def fn() -> torch.Tensor:
             mod(
@@ -1272,7 +1565,13 @@ def _prepare_quack_direct(
             )
             return out[0]
 
-    return _PreparedQuackDirect(dtype=dtype, expected=expected, run=fn, config=config)
+    return _PreparedQuackDirect(
+        dtype=dtype,
+        expected=expected,
+        run=fn,
+        config=config,
+        inputs=(a, b, bias, residual),
+    )
 
 
 def _benchmark_quack_direct(args: argparse.Namespace) -> dict[str, Any]:
@@ -1283,6 +1582,14 @@ def _benchmark_quack_direct(args: argparse.Namespace) -> dict[str, Any]:
         prepared = _prepare_quack_direct(args, config)
         if not args.skip_correctness:
             _check_close(prepared.run(), prepared.expected, prepared.dtype)
+            _check_reads_call_inputs(
+                args,
+                "quack-direct",
+                prepared.run,
+                prepared.inputs,
+                prepared.expected,
+                prepared.dtype,
+            )
 
         stats = _bench_steady(
             prepared.run,
@@ -1380,6 +1687,14 @@ def _make_helion_config_from_args(args: argparse.Namespace) -> helion.Config:
         config[TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY] = args.helion_epilogue_layout
     if args.helion_cubin_lineinfo:
         config[TCGEN05_CUBIN_LINEINFO_CONFIG_KEY] = True
+    if args.helion_backend != "cute":
+        # The tcgen05 fields are the CuTe backend's: helion-triton, which
+        # `--impl all` gives the same fixed config, takes the others.
+        config = {
+            key: value
+            for key, value in config.items()
+            if not key.startswith("tcgen05_")
+        }
     return helion.Config(**config)
 
 
@@ -1716,6 +2031,7 @@ def _prepare_helion(args: argparse.Namespace) -> _PreparedHelion:
         active_config=active_config,
         code=code,
         codegen=codegen,
+        inputs=(a, b, bias, residual),
     )
 
 
@@ -1742,12 +2058,21 @@ def _benchmark_helion(args: argparse.Namespace) -> dict[str, Any]:
             "codegen": prepared.codegen,
         }
 
-    if not args.skip_correctness:
-        _check_close(
-            prepared.bound(*prepared.kernel_args), prepared.expected, prepared.dtype
-        )
-
     fn = lambda: prepared.bound(*prepared.kernel_args)  # noqa: E731
+    if not args.skip_correctness:
+        _check_close(fn(), prepared.expected, prepared.dtype)
+        if args.epilogue != "scaled_mm":
+            # (The fp8 problem keeps its scales outside the tuple the check
+            # walks, and its operands in a dtype without the check's ops.)
+            _check_reads_call_inputs(
+                args,
+                impl_label,
+                fn,
+                prepared.inputs,
+                prepared.expected,
+                prepared.dtype,
+            )
+
     stats = _bench_steady(
         fn,
         num_runs=args.num_runs,
@@ -1806,6 +2131,8 @@ def _build_subprocess_cmd(args: argparse.Namespace, impl: str) -> list[str]:
         str(args.seed),
         "--skip-correctness",
         str(int(args.skip_correctness)),
+        "--timing-cpus",
+        args.timing_cpus,
         "--json",
     ]
     if args.quack_path:
@@ -4320,6 +4647,8 @@ def _build_two_cta_ncu_profile_command(
             str(args.ncu_warmup_launches),
             "--ncu-profile-launches",
             str(args.ncu_profile_launches),
+            "--timing-cpus",
+            args.timing_cpus,
             "--json",
         ]
     )
@@ -6072,6 +6401,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--skip-correctness", type=int, choices=(0, 1), default=0)
     parser.add_argument(
+        "--timing-cpus",
+        choices=("gpu-node", "inherit"),
+        default="gpu-node",
+        help=(
+            "gpu-node: restrict each implementation's process to the CPUs of "
+            "the GPU's NUMA node before it creates its CUDA context; inherit: "
+            "keep the affinity the process was started with."
+        ),
+    )
+    parser.add_argument(
         "--print-codegen",
         action="store_true",
         help=("(helion-* only) Compile, print codegen markers, exit without timing."),
@@ -6631,6 +6970,7 @@ def main() -> None:
     args = parse_args()
     _validate_args(args)
     if args.helion_two_cta_ncu_target:
+        _restrict_timing_cpus(args)
         payload = _run_helion_two_cta_ncu_target(args)
         if args.json:
             print(json.dumps(payload))
@@ -6663,6 +7003,7 @@ def main() -> None:
         return
 
     if args.helion_two_cta_diagnostic_sweep:
+        _restrict_timing_cpus(args)
         payload = _run_helion_two_cta_diagnostic_sweep(args)
         if args.json:
             print(json.dumps(payload))
@@ -6678,6 +7019,7 @@ def main() -> None:
             _print_summary(payload)
         return
 
+    _restrict_timing_cpus(args)
     result = _run_impl(args)
     if args.json:
         print(json.dumps(result))

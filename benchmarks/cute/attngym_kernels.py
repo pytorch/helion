@@ -35,16 +35,16 @@ NEG_SENTINEL = -1e30
 
 
 def _shared_baseline(*args: object) -> torch.Tensor:
-    """True-output baseline for autotune accuracy checks (any variant)."""
+    """True-output baseline for autotune accuracy checks (any variant), for
+    the table arguments of the call (``reference_mods``)."""
     from attngym_variants import VARIANTS  # pyrefly: ignore [missing-import]
     from attngym_variants import reference_output  # pyrefly: ignore [missing-import]
 
     stage = next(a for a in args if callable(a))
     name = stage.__variant__  # type: ignore[attr-defined]
     q, k, v = args[0], args[1], args[2]
-    variant = VARIANTS[name]
-    score_mod, mask_mod = variant.make_mods(q.device)  # type: ignore[union-attr]
-    return reference_output(variant, q, k, v, score_mod, mask_mod)  # type: ignore[arg-type]
+    mods = reference_mods(name, q.device, args[3:-1])  # type: ignore[union-attr]
+    return reference_output(VARIANTS[name], q, k, v, *mods)  # type: ignore[arg-type]
 
 
 _BASELINE_KWARGS: dict[str, object] = {
@@ -619,34 +619,20 @@ def _alibi_slopes2(num_heads: int, device: torch.device) -> torch.Tensor:
     return torch.exp2(-((h + 1) * 8.0 / num_heads)) * LOG2E
 
 
-def make_extras(name: str, device: torch.device) -> tuple[torch.Tensor, ...]:
-    """Host-side extra tensor args for the variant's Helion kernel."""
-    from attngym_variants import _document_layout  # pyrefly: ignore [missing-import]
-    from attngym_variants import _sandwich_tables  # pyrefly: ignore [missing-import]
-
-    if name == "alibi":
-        return (_alibi_slopes2(16, device),)
-    if name == "sandwich":
-        rel_bias, head_scale, _offset = _sandwich_tables(device, 16, 8192)
-        return (rel_bias * LOG2E, head_scale)
+def extras_from_tables(
+    name: str, tables: dict[str, torch.Tensor]
+) -> tuple[torch.Tensor, ...]:
+    """The extra tensor args of the Helion kernel of a variant whose mask
+    reads tables, from those tables (``attngym_variants.MASK_TABLES``): the
+    per-token form in which the kernel's stage reads them."""
     if name == "global-sw":
-        is_global = torch.zeros(8192, dtype=torch.bool, device=device)
-        is_global[:64] = True
-        is_global[::1024] = True
-        return (is_global,)
+        return (tables["is_global"],)
     if name == "document":
-        document_id, _offsets = _document_layout(device, 32768, 12, seed=0)
-        return (document_id.to(torch.int32),)
+        return (tables["document_id"].to(torch.int32),)
     if name == "shared-prefix":
-        lengths = torch.full((8,), 2048, dtype=torch.int32, device=device)
-        offsets = torch.zeros(9, dtype=torch.int32, device=device)
-        offsets[1:] = torch.cumsum(lengths, dim=0)
-        doc_of_tok = torch.repeat_interleave(
-            torch.arange(8, device=device, dtype=torch.int64), 2048
-        )
-        prefix_doc = torch.tensor(
-            [0, 0, 0, 0, 4, 4, 4, 4], device=device, dtype=torch.int64
-        )
+        offsets = tables["offsets"]
+        doc_of_tok = tables["document_id"].to(torch.int64)
+        prefix_doc = tables["prefix_document_id"].to(torch.int64)
         doc_start_tok = offsets[doc_of_tok].to(torch.int32)
         own_prefix = prefix_doc[doc_of_tok]
         is_continuation = own_prefix != doc_of_tok
@@ -659,14 +645,83 @@ def make_extras(name: str, device: torch.device) -> tuple[torch.Tensor, ...]:
         ).to(torch.int32)
         return (doc_start_tok, prefix_start_tok, prefix_end_tok)
     if name == "flamingo":
-        num_images = 16
-        image_tokens = 256
-        starts = torch.arange(num_images, dtype=torch.int32, device=device) * 512
-        ends = torch.clamp(starts + 2048, max=8192)
-        image_of_tok = torch.repeat_interleave(
-            torch.arange(num_images, device=device, dtype=torch.int64), image_tokens
+        image_of_tok = tables["image_boundaries"].to(torch.int64)
+        return (
+            tables["interval_start"][image_of_tok].contiguous(),
+            tables["interval_end"][image_of_tok].contiguous(),
         )
-        return (starts[image_of_tok].contiguous(), ends[image_of_tok].contiguous())
+    raise KeyError(f"{name} has no mask tables")
+
+
+# What the stages with table arguments compute from them, in torch (hl.load
+# written as an index): the keys a mask stage keeps, and the bias a score
+# stage adds, taken from the stage's base-2 space back to natural-log space.
+TABLE_KEEPS: dict[str, Callable[..., torch.Tensor]] = {
+    "global-sw": lambda q, kv, is_global: (
+        (torch.abs(q - kv) <= 512) | is_global[q] | is_global[kv]
+    ),
+    "document": lambda q, kv, doc: (doc[q] == doc[kv]) & (q >= kv),
+    "shared-prefix": lambda q, kv, start, prefix_start, prefix_end: (
+        ((kv >= start[q]) & (q >= kv))
+        | ((kv >= prefix_start[q]) & (kv < prefix_end[q]))
+    ),
+    "flamingo": lambda q, kv, start, end: (q >= start[kv]) & (q < end[kv]),
+}
+TABLE_BIASES: dict[str, Callable[..., torch.Tensor]] = {
+    "alibi": lambda h, q, kv, slopes2: (kv - q) * (slopes2[h] / LOG2E),
+    "sandwich": lambda h, q, kv, rel_bias2, head_scale: (
+        rel_bias2[q - kv + 8191] / LOG2E * head_scale[h]
+    ),
+}
+
+
+def reference_mods(
+    name: str, device: torch.device, extras: tuple[torch.Tensor, ...]
+) -> tuple[Callable[..., torch.Tensor] | None, Callable[..., torch.Tensor] | None]:
+    """The ``(score_mod, mask_mod)`` of the reference of a variant for the
+    table arguments ``extras`` of a call of its kernel: what the variant's
+    stage reads from those arguments is read from them here (``TABLE_KEEPS``,
+    ``TABLE_BIASES``), the rest is the variant's own. The autotune baseline
+    is the reference over these, so that it is the truth for the tables of
+    the call and not for the benchmark's alone."""
+    from attngym_variants import VARIANTS  # pyrefly: ignore [missing-import]
+
+    score_mod, mask_mod = VARIANTS[name].make_mods(device)
+    if name in TABLE_KEEPS:
+        keep = TABLE_KEEPS[name]
+
+        def mask_mod(
+            b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
+        ) -> torch.Tensor:
+            return keep(q_idx, kv_idx, *extras)
+
+    if name in TABLE_BIASES:
+        bias = TABLE_BIASES[name]
+
+        def score_mod(
+            score: torch.Tensor,
+            b: torch.Tensor,
+            h: torch.Tensor,
+            q_idx: torch.Tensor,
+            kv_idx: torch.Tensor,
+        ) -> torch.Tensor:
+            return score + bias(h, q_idx, kv_idx, *extras)
+
+    return score_mod, mask_mod
+
+
+def make_extras(name: str, device: torch.device) -> tuple[torch.Tensor, ...]:
+    """Host-side extra tensor args for the variant's Helion kernel."""
+    from attngym_variants import MASK_TABLES  # pyrefly: ignore [missing-import]
+    from attngym_variants import _sandwich_tables  # pyrefly: ignore [missing-import]
+
+    if name == "alibi":
+        return (_alibi_slopes2(16, device),)
+    if name == "sandwich":
+        rel_bias, head_scale, _offset = _sandwich_tables(device, 16, 8192)
+        return (rel_bias * LOG2E, head_scale)
+    if name in MASK_TABLES:
+        return extras_from_tables(name, MASK_TABLES[name].make(device))
     return ()
 
 

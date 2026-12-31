@@ -20,8 +20,10 @@ For --baseline quack-direct, pass --quack-config '{"tile_m": 256, ...}'.
 
 --timer picks what a round reads:
 
-- ``event`` (the default): triton.testing.do_bench, the harness's timer, a
-  CUDA event on either side of each call behind an L2 flush.
+- ``event`` (the default): the harness's timer (its ``_do_bench``:
+  triton.testing.do_bench's loop with the events recorded on a stream
+  fetched once), a CUDA event on either side of each call behind an L2
+  flush.
 - ``kernel``: helion.autotuner.benchmarking.do_bench(l2_flush_mode="kernel"),
   the timer the autotuner ranks kernels under 64 us by. Every call follows
   the same L2 flush, and a sample is the device time of the kernels the call
@@ -44,7 +46,12 @@ the same process read 0.951 to 1.006 of cuBLAS. The trace leaves out what
 the event reading holds beside the kernels (the launch's latency on the
 device, and host time once the host is slower than the device), so it
 settles implementations whose event readings sit in one step, not a call
-whose host side is the slow one.
+whose host side is the slow one. (The event readings by parameter size in
+this docstring were taken from processes that the scheduler placed: on
+that host the far NUMA node of the GPU. From the GPU's node, where
+``--timing-cpus gpu-node`` now puts this tool, the size moves the reading
+about half as far: 448, 576, 640, 896 and 1856 bytes read 16.26 to 16.60 us
+there and 16.52 to 16.98 us from the far node.)
 
 The stream timer settles such a pair by the whole call. Its wall time over
 thousands of iterations repeats to 0.01 us, and it does not see the launch's
@@ -211,10 +218,18 @@ def main() -> None:
         "--timer", choices=("event", "kernel", "stream"), default="event"
     )
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--timing-cpus",
+        choices=("gpu-node", "inherit"),
+        default="gpu-node",
+        help="As compare_matmul_backends.py --timing-cpus.",
+    )
     args = parser.parse_args()
+    # Before the first tensor on the device: the context has to be created
+    # on the GPU's node as well.
+    harness._restrict_timing_cpus(args)
 
     from triton import runtime
-    from triton.testing import do_bench
 
     def bench(fn: Callable[[], torch.Tensor]) -> float:
         if args.timer == "kernel":
@@ -222,7 +237,7 @@ def main() -> None:
                 fn, warmup=args.warmup_ms, rep=args.rep_ms, l2_flush_mode="kernel"
             )
         else:
-            ms = do_bench(fn, warmup=args.warmup_ms, rep=args.rep_ms)
+            ms = harness._do_bench(fn, warmup_ms=args.warmup_ms, rep_ms=args.rep_ms)
         assert isinstance(ms, float)
         return ms
 
@@ -241,6 +256,8 @@ def main() -> None:
     helion_fn = lambda: bound(*kernel_args)  # noqa: E731
 
     baseline_fn: Callable[[], torch.Tensor]
+    # The tensors the baseline's call reads (the input check changes them).
+    baseline_inputs = (a, b, bias, residual)
     qcfg: dict[str, Any] | None = None
     if args.baseline == "aten":
         if dtype == torch.float32:
@@ -252,11 +269,18 @@ def main() -> None:
         if args.quack_config is None:
             parser.error("--baseline quack-direct needs --quack-config")
         qcfg = json.loads(args.quack_config)
-        # The harness's own quack-direct call (same seed: the same problem).
-        baseline_fn = harness._prepare_quack_direct(args, qcfg).run
+        # The harness's own quack-direct call (same seed: the same problem,
+        # in tensors of its own).
+        prepared = harness._prepare_quack_direct(args, qcfg)
+        baseline_fn = prepared.run
+        baseline_inputs = prepared.inputs
 
-    for fn in (helion_fn, baseline_fn):
+    for impl, fn, inputs in (
+        ("helion-cute", helion_fn, (a, b, bias, residual)),
+        (args.baseline, baseline_fn, baseline_inputs),
+    ):
         harness._check_close(fn(), expected, dtype)
+        harness._check_reads_call_inputs(args, impl, fn, inputs, expected, dtype)
         for _ in range(3):
             fn()
     torch.cuda.synchronize()
@@ -324,6 +348,8 @@ def main() -> None:
         "warmup_ms": args.warmup_ms,
         "rep_ms": args.rep_ms,
         "seed": args.seed,
+        "timing_cpus": args.timing_cpus,
+        "timing_cpu_list": args.timing_cpu_list,
         **provenance,
         "helion_median_ms": hmed,
         "baseline_median_ms": bmed,

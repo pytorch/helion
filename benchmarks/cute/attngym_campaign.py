@@ -27,10 +27,16 @@ sys.path.insert(0, str(REPO_ROOT / "benchmarks" / "cute"))
 
 from attngym_variants import VARIANTS  # noqa: E402  # pyrefly: ignore [missing-import]
 
+# The -general impls build their BlockMask in the timed call; they run on the
+# variants whose mask reads tables and are skipped on the others
+# (compare_attngym_backends.py, Mask tables).
 DEFAULT_IMPLS = (
     "flex-triton",
+    "flex-triton-general",
     "flex-triton-ma",
+    "flex-triton-ma-general",
     "flex-cute",
+    "flex-cute-general",
     "sdpa",
     "fa4",
     "helion-triton",
