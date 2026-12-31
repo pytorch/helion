@@ -265,9 +265,9 @@ class _Evaluator:
         self.inline: frozenset[Node] = frozenset()
         # A 16-bit ``convert_element_type`` whose rounding a consumer that
         # rounds itself (a pack) performs: while ``unrounded_scope`` holds,
-        # the nodes above it (views) are evaluated as their unrounded fp32
-        # values under separate memo keys, and the convert itself as its
-        # input (see ``unrounded_pair``).
+        # the nodes above it (views) are evaluated as their unrounded values
+        # under separate memo keys, and the convert itself as its input, in
+        # the dtype of that (see ``unrounded_pair``).
         self.skip_round: Node | None = None
         self.unrounded_scope = False
 
@@ -343,7 +343,13 @@ class _Evaluator:
             cached = self._lookup(key)
             if cached is None:
                 inner = self.evaluate(source, coords)
-                fill = em.constant(node.args[1], node.meta["val"].dtype)
+                dtype = node.meta["val"].dtype
+                if self.unrounded_scope:
+                    # The convert below, under views, yields its input: an int64
+                    # for w.to(int64).to(bfloat16).T. The consumer rounds fp32.
+                    dtype = torch.float32
+                    inner = f"cutlass.Float32({inner})"
+                fill = em.constant(node.args[1], dtype)
                 cached = em.bind("md_v", f"{inner} if {bounds} else {fill}")
                 self.scopes[-1][key] = cached
             return cached
