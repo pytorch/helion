@@ -57,6 +57,7 @@ from helion._testing.cute_dense_tcgen05 import scale_bias_mm_into
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_args
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
 from helion._testing.cute_operand_prologue_kernels import k_gather_rows_a
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 pytestmark = pytest.mark.skipif(
@@ -1392,6 +1393,22 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
                 out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
+    def test_an_odd_number_of_64_deep_k_tiles_runs_on_pairs(self) -> None:
+        # K = 9 * 64 on both edges: 64-deep tiles have no tail, and 128-deep ones do.
+        a = torch.randint(-3, 4, (1000, 576), device=DEVICE).bfloat16()
+        b = torch.randint(-3, 4, (3000, 576), device=DEVICE).bfloat16().T
+        out = torch.empty(1000, 3000, device=DEVICE, dtype=torch.bfloat16)
+        bound = plain_mm_into.bind((a, b, out))
+        seeded = ConfigGeneration(bound.config_spec).seed_flat_config_pairs()
+        tiles = {}
+        for _, config in seeded:
+            if config.config.get("tcgen05_cluster_m") == 2:
+                tiles.setdefault(tuple(config.config["block_sizes"]), config)
+        for tile in ((256, 256, 64), (128, 128, 64)):
+            out.fill_(float("nan"))
+            bound.compile_config(tiles[tile])(a, b, out)
+            self.assertTrue(torch.equal(out, (a.float() @ b.float()).bfloat16()))
+
     def test_partial_tiles_take_the_wide_subtile_rounds(self) -> None:
         # A plain pair GEMM whose output rows straddle L2 lines (20488
         # columns: 40976-byte rows) seeds 64-column epilogue subtiles, two to
@@ -2598,9 +2615,8 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             )
 
     def test_k_tail_defaults_above_the_sm_gate_match_torch(self) -> None:
-        # The edge + K-tail default on grids that fill the machine: the
-        # 128-deep two-stage pair (bf16 3000x3000x2880, FP8 3000x3000x3008)
-        # and the 64-deep deep-ring pair (bf16 2048x2560x8008).
+        # The edge + K-tail default on grids that fill the machine: the 64-deep
+        # deep-ring pair, with a tail in K (8008) and without (2880, 3008).
         @helion.kernel(static_shapes=True)
         def fp8_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             m, k = a.size()
@@ -2614,17 +2630,17 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             return out
 
         cases = (
-            (_gemm, (3000, 3000, 2880), torch.bfloat16, 128),
-            (_gemm, (2048, 2560, 8008), torch.bfloat16, 64),
-            (fp8_gemm, (3000, 3000, 3008), torch.float8_e4m3fn, 128),
+            (_gemm, (3000, 3000, 2880), torch.bfloat16),
+            (_gemm, (2048, 2560, 8008), torch.bfloat16),
+            (fp8_gemm, (3000, 3000, 3008), torch.float8_e4m3fn),
         )
-        for kernel, (m, n, k), dtype, bk in cases:
+        for kernel, (m, n, k), dtype in cases:
             with self.subTest(shape=(m, n, k), dtype=dtype):
                 a = (torch.randn(m, k, device=DEVICE) * 0.5).to(dtype)
                 b = (torch.randn(n, k, device=DEVICE) * 0.5).to(dtype).T
                 bound = kernel.bind((a, b))
                 config = bound.config_spec.default_config()
-                self.assertEqual(config.block_sizes, [256, 256, bk])
+                self.assertEqual(config.block_sizes, [256, 256, 64])
                 self.assertEqual(config.config["tcgen05_cluster_m"], 2)
                 bound.set_config(config)
                 torch.testing.assert_close(

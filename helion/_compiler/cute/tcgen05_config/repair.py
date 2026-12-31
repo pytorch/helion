@@ -2088,7 +2088,8 @@ def cluster_m2_bk_is_valid(
     if constraints.allow_edge_k_tail_family:
         # bk=64 halves the per-stage AB SMEM so a 16-bit edge kernel can
         # run a 5-deep AB pipeline (bf16 5000^3: 948 vs 815 TFLOP/s at the
-        # bk=128 seed); the K tail stays a clamped TMA box either way.
+        # bk=128 seed); a K tail stays a clamped TMA box either way. An odd
+        # number of 64s is a tail for tiles of 128 only.
         return (
             bk
             in (
@@ -2097,7 +2098,6 @@ def cluster_m2_bk_is_valid(
                 TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_K,
             )
             and constraints.static_k > bk
-            and constraints.static_k % bk != 0
             and (constraints.static_k + bk - 1) // bk <= constraints.max_k_tiles
         )
     if constraints.static_k % bk == 0:
