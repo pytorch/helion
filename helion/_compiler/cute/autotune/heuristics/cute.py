@@ -7147,6 +7147,27 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         seeds += cls._transposed_seeds(env, device_ir, plan, vec)
         return dedupe_configs(seeds)
 
+    @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        """The shared hook's facts and, where a transposed tensor may give the kernel a
+        seed, the SM count.  It can be the only seed of a loop of few rows, and it needs
+        CTAs that fill the SMs: ``CACHE_SPECIALIZATION_FACTS`` does not reach a binding
+        without a seed, which would serve a device of fewer SMs too."""
+        facts = super().register_facts(env, device_ir)
+        load = cls._column_load(env, device_ir)
+        if (
+            env.settings.disable_autotuner_heuristics
+            or load is None
+            or not cls._transposed_axes(env, device_ir, load.column_block_id)[0]
+        ):
+            return facts
+        sm_count: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+            {"device_num_sm"}
+        )
+        return facts | sm_count
+
     # A CTA of ``_transposed_seeds``: neighbours of the transposed tensor (of an axis with
     # the least values, or more), packets of the columns, rows of a thread, and threads at
     # most.
@@ -7188,11 +7209,21 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         the columns in every tensor.  In ``[r, z, y, c]`` a CTA wants several values of z
         too.  With few rows, searches end there, and with many at the columns alone.  One
         that starts from the seed stays at y: over 47 random loops 1.05x, with 13 slower
-        and 15 faster by over 10%."""
+        and 15 faster by over 10%.
+
+        No axis counts where the rows or an axis have no single length: those of
+        ``hl.tile(count[0])``, or of two loops of different lengths over one block."""
         nest = _device_loop_reduction(env, device_ir)
         if nest is None:
             return [], []
         grid_blocks, reduced_block_id, calls = nest
+        lengths = {
+            block_id: env.size_hint(size)
+            for block_id in (*grid_blocks, reduced_block_id)
+            if isinstance(size := env.block_sizes[block_id].size, (int, torch.SymInt))
+        }
+        if len(lengths) <= len(grid_blocks):
+            return [], []
         grid = {
             _symint_sympy_expr(env.block_sizes[block_id].var): block_id
             for block_id in grid_blocks
@@ -7232,7 +7263,7 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                 for block_id, stride in blocks.items()
                 if block_id != column_block_id
                 # (two or three values are few neighbours for a CTA to read)
-                and env.block_sizes[block_id].size_hint() >= cls.TRANSPOSED_LEAST
+                and lengths[block_id] >= cls.TRANSPOSED_LEAST
                 and stride == 1
             )
             for axis in grid_blocks:
@@ -7241,7 +7272,7 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                     for block_id, stride in blocks.items()
                     if block_id not in (axis, column_block_id)
                     and stride != 0
-                    and env.block_sizes[block_id].size_hint() > 1
+                    and lengths[block_id] > 1
                 ]
                 inner = [strides[rows], blocks[column_block_id], blocks[axis]]
                 if outer and (
@@ -7254,7 +7285,7 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                 inside_out = sorted(blocks, key=lambda block_id: blocks[block_id] or 0)
                 for depth, block_id in enumerate(inside_out):
                     depths[block_id] += depth * tensor.dtype.itemsize
-        if env.block_sizes[reduced_block_id].size_hint() not in cls.TRANSPOSED_LOOPS:
+        if lengths[reduced_block_id] not in cls.TRANSPOSED_LOOPS:
             axes -= beside_inner
         return (
             [block_id for block_id in grid_blocks if block_id in axes],
@@ -7299,6 +7330,8 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         # once.  (``tile_r.index % 2`` can meet one twice, and a tensor that is expanded
         # along the rows has one for all.)
         accesses: list[tuple[bool, str, object]] = []
+        # Whether a load reads what the pointers of a stack tensor point to: any tensor.
+        anywhere = False
         loops = {node.graph for node in calls}
         for node in nested(calls):
             write = memory_write_target(node) is not None
@@ -7309,6 +7342,7 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                 if write:
                     return True
                 # (``tile_r.index[None, :]`` is a load too, but reads no memory)
+                anywhere |= reaches_through_pointers(tensor)
                 continue
             if write and node.graph not in loops:
                 return True
@@ -7346,6 +7380,8 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                     free = unordered_stores(loop, device_ir.graphs, [reduced_block_id])
                 if not placed[loop.graph] <= free:
                     return True
+        if anywhere and any(write for write, _name, _at in accesses):
+            return True
         apart = proven_apart(env, device_ir, tensors) or set()
         for later, (write, name, at) in enumerate(accesses):
             for before, other, place in accesses[:later]:
