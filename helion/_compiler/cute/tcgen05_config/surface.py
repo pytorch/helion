@@ -2074,6 +2074,42 @@ def prologue_precopy_enabled(state: CuteTcgen05Config) -> bool:
     )
 
 
+def ragged_pair_searched(state: CuteTcgen05Config) -> bool:
+    """Whether a search samples CTA pairs of a 16-bit product because its extents may
+    have a partial tile (``repair._clipped_pair_supported``).
+
+    The extents are no part of it, as ``autotune_multi`` takes only bindings with the
+    same choices. The other searches with pairs have them on the tiles of their
+    families.
+
+    Pairs launch persistent. A search of one CTA leaves that out where the extents have
+    a partial tile, but a product in a loop of the tile loop, say, cannot run so."""
+    extents = state.matmul_compile_time_static_extents
+    return (
+        state.matmul_input_dtype in (torch.float16, torch.bfloat16)
+        and extents is not None
+        and None not in extents
+        and TCGEN05_TWO_CTA_SEED_PID_TYPE
+        in (
+            *state.allowed_pid_types,
+            *facts._two_cta_restorable_persistent_pids(state),
+        )
+        and state.matmul_operands_tma_provable
+        and not state.matmul_has_leading_passthrough
+        and not state.prologue_active
+        and not state.has_reduction_sink
+        # Both CTAs of a pair run a tile's epilogue, and would add twice.
+        and not state.kernel_has_atomics
+        and not state.contraction_under_device_if
+        and state.member_count == 1
+        and state.cluster_m2_search_constraints is None
+        and not state.full_tile_added_pairing
+        and state.n_edge_cluster_schedule_facts is None
+        and not paired_pipeline_search_enabled(state)
+        and not state.config_spec.has_explicit_pdl
+    )
+
+
 def optional_fragments(
     state: CuteTcgen05Config, *, for_search: bool = False
 ) -> dict[str, ConfigSpecFragment]:
@@ -2102,18 +2138,23 @@ def optional_fragments(
     two_cta_regions = (not flat_only or region_chain) and not (
         for_search and state.config_spec.has_explicit_pdl
     )
+    # (its samples set their own pid type)
+    ragged_pair = for_search and ragged_pair_searched(state)
     dense_swap_ab_two_cta = (
         dense_swap_ab_search_enabled(state)
         and state.matmul_input_dtype in (torch.float16, torch.bfloat16)
         and state.matmul_compile_time_static_extents is not None
         and state.matmul_compile_time_static_extents[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M
     )
-    if (
-        paired_search
-        or state.full_tile_added_pairing
-        or state.n_edge_cluster_schedule_facts is not None
-        or dense_swap_ab_two_cta
-    ) and two_cta_regions:
+    if ragged_pair or (
+        (
+            paired_search
+            or state.full_tile_added_pairing
+            or state.n_edge_cluster_schedule_facts is not None
+            or dense_swap_ab_two_cta
+        )
+        and two_cta_regions
+    ):
         cluster_m_choices = tuple(dict.fromkeys((*cluster_m_choices, 2)))
     # cluster_n=2 (the Quack-canonical 4-CTA cluster: A multicast across
     # its two CTA pairs, B staying inside each pair) is searchable on every
@@ -2231,7 +2272,9 @@ def optional_fragments(
     all_aligned_widths = tuple(
         dict.fromkeys((*aligned_widths, *swapped_aligned_widths))
     )
-    if state.pipeline_smem_facts is not None and (not for_search or paired_search):
+    if state.pipeline_smem_facts is not None and (
+        not for_search or paired_search or ragged_pair
+    ):
         ab_stages_max = max(
             ab_stages_max, paired_pipeline_max_ab_stages(state.pipeline_smem_facts)
         )
@@ -2261,6 +2304,7 @@ def optional_fragments(
         TCGEN05_CTA_GROUP_CONFIG_KEY: EnumFragment(
             TCGEN05_CTA_GROUP_CHOICES
             if not for_search
+            or ragged_pair
             or (paired_search and two_cta_regions)
             # The 128-row pairs of the edge and one-wave families run the
             # 2-CTA MMA only when asked for explicitly (``auto`` keeps bf16

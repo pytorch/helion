@@ -3240,13 +3240,11 @@ def _keep_persistent_pid_types_out(
             "pid type is available. Disable forced/distributed "
             f"persistent-only mode or {instead}."
         )
-    for pid_type in config_spec.allowed_pid_types:
-        if pid_type not in non_persistent_pid_types:
-            config_spec.disallowed_pid_type_reasons.setdefault(
-                pid_type,
-                f"CuTe tcgen05 {kernels} do not support "
-                f"persistent pid types yet ({why})",
-            )
+    reason = f"CuTe tcgen05 {kernels} do not support persistent pid types yet ({why})"
+    for pid_type in ("persistent_blocked", "persistent_interleaved"):
+        # Another restriction may have taken it out before, and be lifted later.
+        config_spec.disallowed_pid_type_causes.setdefault(pid_type, set()).add(reason)
+        config_spec.disallowed_pid_type_reasons.setdefault(pid_type, reason)
     config_spec.allowed_pid_types = non_persistent_pid_types
 
 
