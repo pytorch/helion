@@ -255,6 +255,60 @@ def test_transposed_operands_and_fp32() -> None:
     assert "acc=acc" not in _sum(_bind(_added, x, w, out, dot_precision="ieee"))
 
 
+def _stored(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for i, j in hl.tile([x.size(0), w.size(1)]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = hl.dot(x[i, k], w[k, j], acc=acc)
+        out[i, j] = acc
+
+
+def _stored_by_another_name(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> None:
+    for i, j in hl.tile([x.size(0), w.size(1)]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = hl.dot(x[i, k], w[k, j], acc=acc)
+        result = acc
+        out[i, j] = result
+
+
+def _stored_transposed(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for i, j in hl.tile([x.size(0), w.size(1)]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = hl.dot(x[i, k], w[k, j], acc=acc)
+        out[j, i] = acc.T
+
+
+def _transposed_by_another_name(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> None:
+    for i, j in hl.tile([x.size(0), w.size(1)]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = hl.dot(x[i, k], w[k, j], acc=acc)
+        result = acc
+        out[j, i] = result.T
+
+
+def test_an_fp32_sum_stored_by_another_name() -> None:
+    # Nothing is computed between the sum and its store, not even a conversion.
+    for dtype in (torch.float32, torch.bfloat16):
+        x, w, out = _matrices(512, 200, 256, dtype)
+        out = out.to(torch.float32)
+        for plain, renamed, args in (
+            (_stored, _stored_by_another_name, (x, w, out)),
+            (_stored_transposed, _transposed_by_another_name, (x, w, out.T.clone())),
+        ):
+            stored = _bind(plain, *args)
+            config = stored.config_spec.default_config()
+            code = _kernel_code(stored, config)
+            assert "nvgpu.tcgen05" in code
+            assert _kernel_code(_bind(renamed, *args), config) == code
+
+
 def test_products_that_plain_loops_compute_faster_stay() -> None:
     fp32 = torch.float32
     for m, k, n, dtype, stays in (
@@ -456,6 +510,7 @@ def test_a_tensor_like_an_item_of_a_list_has_no_known_rank() -> None:
     ("kernel", "dtype", "k", "n"),
     [
         (_added, torch.float32, 1024, 64),
+        (_stored_by_another_name, torch.float32, 1024, 64),
         (_converted, torch.bfloat16, 200, 42),
         (_columns_first, torch.float16, 200, 42),
     ],

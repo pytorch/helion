@@ -4908,6 +4908,8 @@ def _pure_epilogue_ancestors(value_node: torch.fx.Node) -> tuple[torch.fx.Node, 
             torch.ops.aten.unsqueeze.default,
             torch.ops.aten.view.default,
             torch.ops.aten.reshape.default,
+            # A second name of the value (``result = acc``).
+            _tracing_ops._new_var,
         ):
             pass
         elif not _cute_pointwise(target) or (
@@ -4993,7 +4995,9 @@ def _try_splice_tcgen05_unary_epilogue(
     store value has a backing FX node, the store target is a 2-D
     ``torch.Tensor``, and the chain analyzer accepts the value chain
     (returning ``(chain, anchor)`` for a chain rooted at a tcgen05
-    matmul that has steps or ends in a dtype conversion). Chains the
+    matmul). A chain without steps is spliced where it ends in a dtype
+    conversion or is another name of the matmul (``result = acc``); the
+    caller stores the matmul itself. Chains the
     analyzer declines (unsupported aux load shapes, reductions, index
     remapping, unsupported store destinations, etc.) leave the analyzer
     returning ``None`` and the splice does not fire — the loud-failure
@@ -5049,11 +5053,12 @@ def _try_splice_tcgen05_unary_epilogue(
     chain, anchor = analyzed
     # A terminal conversion alone can have a non-name scalar lowering,
     # e.g. Uint8(Int64(acc)). The fragment cast belongs to the store even
-    # when there are no pointwise steps before it.
-    if (
-        not chain.steps
-        and unwrapped_value_node.target
-        is not torch.ops.prims.convert_element_type.default
+    # when there are no pointwise steps before it. So does the copy that a
+    # second name is (``result = acc``): the store's value is not ``acc`` by
+    # name, which the caller looked up.
+    if not chain.steps and unwrapped_value_node.target not in (
+        torch.ops.prims.convert_element_type.default,
+        _tracing_ops._new_var,
     ):
         return None
     if is_store_transposed and chain.auxiliary_tensor_loads:
