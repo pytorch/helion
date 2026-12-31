@@ -26,7 +26,9 @@ from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_ep
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_offline import compile_offline
 from helion._testing.cute_row_reduction import full_width_store
 from helion._testing.cute_row_reduction import grouped_config
 from helion._testing.cute_row_reduction import grouped_rotary
@@ -821,6 +823,56 @@ def test_mxfp8_subgroup_1cta_and_2cta_codegen() -> None:
         )
         assert "tcgen05_st_sf_ptr" not in code_tail
         assert "cutlass.Int32(15)" in code_tail
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_softmax(
+    x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    (m, k), n = x.shape, w.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = torch.softmax(acc * scale[tile_m][:, None], -1)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("kernel", "m", "n"),
+    # Several tiles of rows, one tile that holds all of them, and a partial last tile
+    # of columns.
+    [
+        (_scaled_softmax, 300, 128),
+        (_scaled_softmax, 100, 128),
+        (_mxfp8_wide_kernel, 512, 480),
+    ],
+)
+def test_int64_indices_past_the_end_have_one_type(kernel, m, n, tmp_path) -> None:
+    # Rows past the last of 300 load the scale of row 0:
+    #     scale[select_(row < 300, row, 0)]
+    # With HELION_INDEX_DTYPE=int64 a row is an Int64, but an Int32 if one tile has all
+    # rows, and a select of two types does not compile.
+    x = torch.empty((m, 256), dtype=torch.bfloat16)
+    w = torch.empty((256, n), dtype=x.dtype)
+    rows = kernel is _scaled_softmax
+    args = x, w, torch.empty(m if rows else n, dtype=torch.float32 if rows else x.dtype)
+    with gb300_target(), forbid_cuda_work():
+        bound = with_index_type(kernel, torch.int64)._bind_isolated(args)
+        config = {
+            **bound.config_spec.default_config().config,
+            "block_sizes": [128, 64] if rows else [128, 128, 64],
+            "pid_type": "flat" if rows else "persistent_blocked",
+            "tcgen05_cluster_m": 1,
+        }
+        bound.config_spec.normalize(config, _fix_invalid=True)
+        assert config["block_sizes"][0] == 128
+        code = bound.to_code(helion.Config(**config))
+    assert re.search(
+        r"cutlass\.select_\(.*, cutlass\.Int64\(.*\), cutlass\.Int64\(0\)", code
+    )
+    compile_offline(bound, args, code, tmp_path)
 
 
 def test_nvfp4_subgroup_nibble_pack_codegen() -> None:

@@ -35,6 +35,7 @@ from helion._compiler.cute.tcgen05_config import facts as tcgen05_facts
 from helion._compiler.cute.tcgen05_schedule_facts import analyze_native_gemm
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
@@ -1168,6 +1169,19 @@ def test_lanes_ownership_same_row_mask_matches_partial_shape() -> None:
         r"tcgen05_red_same_row_\d+ = cute\.make_rmem_tensor\(tcgen05_red_\d+\.shape, cutlass\.Boolean\)",
         code,
     )
+
+
+def test_lanes_hold_their_other_row_in_the_type_of_the_indices() -> None:
+    # The DSL refuses a variable that is Int32 on one path and Int64 on another:
+    #     other_row = cutlass.Int32(-1)
+    #     if c0[i][0] != row:
+    #         other_row = c0[i][0]
+    (m, n, k), block_n, overrides = _OWNERSHIP["lanes"]
+    for dtype, name in ((torch.int32, "Int32"), (torch.int64, "Int64")):
+        kernel = with_index_type(mm_acc_stats, dtype)
+        code = _code(kernel._bind_isolated(_stats_args(m, n, k, block_n)), **overrides)
+        types = re.findall(r"tcgen05_red_other_row_?\d* = cutlass\.(\w+)\(", code)
+        assert types == [name, name]
 
 
 def test_colvec_fx_subgraph_rsqrt_hoists_once_per_row_before_subtile_loop() -> None:

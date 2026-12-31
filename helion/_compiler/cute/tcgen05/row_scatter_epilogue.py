@@ -68,6 +68,7 @@ from ..emitters.memory_access import _cute_tile_begin_expr
 from ..strategies import tcgen05_resolve_epilogue_tile
 from .row_reduction_epilogue import _ownership
 from .row_reduction_epilogue import _refusal as _row_reduction_refusal
+from .row_reduction_epilogue import other_row_lines
 
 if TYPE_CHECKING:
     import ast
@@ -360,10 +361,7 @@ def codegen_tcgen05_row_scatters(
     if ownership == "lanes":
         body += [
             f"{n['c0']} = {n['tTR_cC']}[(None, None, None, 0)]",
-            f"{n['row1']} = cutlass.Int32(-1)",
-            f"for _tcgen05_scat_ri in cutlass.range_constexpr(cute.size({n['c0']})):",
-            f"    if {n['c0']}[_tcgen05_scat_ri][0] != {n['row']}:",
-            f"        {n['row1']} = {n['c0']}[_tcgen05_scat_ri][0]",
+            *other_row_lines(n["row1"], n["c0"], n["row"]),
         ]
     for sink in sinks:
         dest = sink.store.args[0].meta["val"]  # pyrefly: ignore [missing-attribute]

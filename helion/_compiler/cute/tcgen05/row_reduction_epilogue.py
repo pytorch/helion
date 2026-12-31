@@ -1645,6 +1645,21 @@ def _row_stores(
     return lines
 
 
+def other_row_lines(other: str, coords: str, row: str) -> list[str]:
+    """Find the row of ``coords`` that is not ``row``, or -1, where a thread holds
+    elements of two rows (``"lanes"`` ownership).
+
+    A coordinate has the type of the kernel's indices, and is Int32 if one tile has all
+    rows. The DSL refuses a variable with one type on one path and another on another."""
+    index = CompileEnvironment.current().index_type()
+    return [
+        f"{other} = {index}(-1)",
+        f"for _{other}_i in cutlass.range_constexpr(cute.size({coords})):",
+        f"    if {coords}[_{other}_i][0] != {row}:",
+        f"        {other} = {index}({coords}[_{other}_i][0])",
+    ]
+
+
 def _lane_row_stores(
     state: CodegenState,
     sinks: Sequence[Tcgen05RowReductionSink],
@@ -1667,13 +1682,11 @@ def _lane_row_stores(
     lines = [
         f"{c0} = {coords}[(None, None, None, 0)]",
         f"{same} = cute.make_rmem_tensor({partials[0]}.shape, cutlass.Boolean)",
-        f"{other} = cutlass.Int32(-1)",
         (
             f"for _tcgen05_red_i in cutlass.range_constexpr(cute.size({same})):\n"
-            f"    {same}[_tcgen05_red_i] = {c0}[_tcgen05_red_i][0] == {row}\n"
-            f"    if {c0}[_tcgen05_red_i][0] != {row}:\n"
-            f"        {other} = {c0}[_tcgen05_red_i][0]"
+            f"    {same}[_tcgen05_red_i] = {c0}[_tcgen05_red_i][0] == {row}"
         ),
+        "\n".join(other_row_lines(other, c0, row)),
         f"{lane} = cute.arch.lane_idx()",
         f"{lead} = cutlass.Boolean(True)",
     ]
