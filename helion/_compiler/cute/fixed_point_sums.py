@@ -1,7 +1,7 @@
-"""Take the fp64 sums of 16-bit floats' deviations, and of their squares, in
-integers (``cute_fixed_point_sums``).
+"""Take the fp64 sums of narrower floats' deviations, and of their squares,
+in integers (``cute_fixed_point_sums``).
 
-A statistics kernel that wants more than fp32 widens its bf16 or fp16
+A statistics kernel that wants more than fp32 widens its bf16, fp16 or fp32
 elements to fp64 and sums their deviations from a pivot and the squares of
 those deviations::
 
@@ -62,6 +62,35 @@ What does not fit the window stays with the kernel's statements:
 - ``fx_finish`` adds the integer moments to what the fp64 accumulators
   hold.  A pivot off the grid (far below the window's top) splits into its
   part on the grid and a remainder that enters in fp64.
+- A masked lane enters a group as the pivot where the pivot has the
+  element's 16-bit type (``_Site.filled``), and as a zero that is not
+  counted otherwise.  An element equal to the pivot adds nothing to either
+  sum, so every lane of such a group counts and the group's count is a
+  constant; a counted validity costs each lane a compare, a select and
+  adds (on a GB300 the row partials of a split BatchNorm, whose blocks of
+  680 or 888 rows are no multiple of a trip: 60.4 us to 51.4 over [401408,
+  144] bf16 and 121.5 to 113.4 over [524288, 256], the same bits; level
+  where a kernel's lanes are seldom masked).  The counts are still handed
+  over, and read out of line alone: behind a pivot that is an infinity or
+  a NaN (``forced``) the masked lanes stay out (``fx_slow``), since such a
+  pivot's deviation from itself is a NaN.
+
+An fp32 element (or a 16-bit one beside an fp32 pivot) has a 24-bit
+significand, and its square needs more than 64 bits.  Such a site keeps the
+same sums in limbs (``fxw_group``): on a thread's grid an element is an
+integer ``X`` below ``2**55`` (a window of 32 binades), split into two
+limbs of 28 and 27 bits on the fp32 unit (one multiply by a power of two
+and two conversions, all exact), and the thread holds ``sum(X)`` and
+``sum(X * X)`` as five 64-bit sums: the limbs' own, by 32-bit adds, and
+their three products', one ``mul.wide`` each.  (The limbs by integer
+instructions on the element's bits and five ``mul.wide`` leave the fp32
+unit idle and bind a kernel whose elements are in L2 by its integer
+instructions: 29.5 us for 22.4 on a GB300 for the row partials of a
+BatchNorm over [512, 196, 192] fp32.)  The pivot enters when the thread converts,
+in 128 bits: ``sum((X - P)**2) = sum(X * X) - P * sum(X) - P * sum(X - P)``,
+rounded once (a sum of such squares can hold more bits than fp64 keeps).
+The window, the group's one test and the paths out of line are those of
+the 16-bit elements; a zero is in every window, a subnormal in none.
 
 So every result is the kernel's sum with part of it taken exactly and the
 adds of the rest in another order; an infinity or a NaN among the elements
@@ -82,10 +111,15 @@ The pass is structural.  It takes the fp64 accumulators that
   cutlass.Float64(0)``) with ``d = cutlass.Float64(load) - pivot`` or
   ``cutlass.Float64(load)``, the two accumulators of a block sharing
   ``load``, ``pivot`` and ``mask``;
-- whose ``load`` is a bf16 or fp16 element (a scalar load of such a tensor,
-  a lane of its packets, either under a mask or out of a loads-first list),
-  and whose ``pivot`` is ``cutlass.Float64`` of such an element, bound once
-  ahead of the loop, the element keeping its value until the loop is over;
+- whose ``load`` is a bf16, fp16 or fp32 element (a scalar load of such a
+  tensor, a lane of its packets, either under a mask or out of a loads-first
+  list; for fp32 also a value the lanes compute: a conversion to fp32 (of
+  such an element, of a mask, of a number), or a sum, a difference, a
+  product or a fused multiply-add of fp32 values and Python numbers that
+  the CuTe DSL converts to the fp32 type they meet: floats, and integers
+  of 32 bits), and whose
+  ``pivot`` is ``cutlass.Float64`` of such an element, bound once ahead of
+  the loop, the element keeping its value until the loop is over;
 - whose ``load`` and ``mask`` keep their values between where each term
   reads them and the block's first accumulation, where the lane's entry
   stands and the rewrite reads them again, once for both sums; and whose
@@ -118,26 +152,46 @@ if TYPE_CHECKING:
 
 _FP64 = "cutlass.Float64"
 _NARROW = frozenset({"cutlass.BFloat16", "cutlass.Float16"})
-_NARROW_DTYPES = (torch.bfloat16, torch.float16)
+_WIDE = "cutlass.Float32"
+_ELEMENTS = _NARROW | {_WIDE}
+_FMA = "cute.math.fma"
+# The element loads that carry a cache hint (``cache_policy_loads``).
+_HINTED_LOADS = frozenset({"_cute_scalar_policy_load", "_cute_element_policy_load"})
+# What ``_Typer`` makes of a Python number (a literal, or a name bound to
+# one): no element, and an operand of fp32 arithmetic.  Only a number the
+# CuTe DSL converts to fp32 where it meets an fp32 value is one: a float,
+# or an integer of 32 bits (``Numeric._from_python_value``: a wider one is
+# an ``Int64``, and the fp32 value it meets is widened to fp64 with it).
+_NUMBER = "number"
+_INT32 = range(-(1 << 31), 1 << 31)
+_ELEMENT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 BEGIN_HELPER = "_cute_fx_begin"
 GROUP_HELPER = "_cute_fx_group"
 FINISH_HELPER = "_cute_fx_finish"
+WIDE_BEGIN_HELPER = "_cute_fxw_begin"
+WIDE_GROUP_HELPER = "_cute_fxw_group"
+WIDE_FINISH_HELPER = "_cute_fxw_finish"
 _RUNTIME = "helion._compiler.cute.fixed_point_sums_runtime"
 HELPER_IMPORTS = {
     BEGIN_HELPER: f"from {_RUNTIME} import fx_begin as {BEGIN_HELPER}",
     GROUP_HELPER: f"from {_RUNTIME} import fx_group as {GROUP_HELPER}",
     FINISH_HELPER: f"from {_RUNTIME} import fx_finish as {FINISH_HELPER}",
+    WIDE_BEGIN_HELPER: f"from {_RUNTIME} import fxw_begin as {WIDE_BEGIN_HELPER}",
+    WIDE_GROUP_HELPER: f"from {_RUNTIME} import fxw_group as {WIDE_GROUP_HELPER}",
+    WIDE_FINISH_HELPER: f"from {_RUNTIME} import fxw_finish as {WIDE_FINISH_HELPER}",
 }
 
 _SUMS = frozenset({torch.ops.aten.sum.dim_IntList, torch.ops.aten.sum.default})
 
 
-def has_fixed_point_sum_sites(device_ir: DeviceIR) -> bool:
-    """Whether the kernel traces an fp64 sum and reads a bf16 or fp16 tensor:
-    what offers ``cute_fixed_point_sums`` to the autotuner.  Structure only;
-    the pass proves each sum on the generated code, and a kernel with none
-    renders the same either way."""
+def has_fixed_point_sum_sites(
+    device_ir: DeviceIR, dtypes: tuple[torch.dtype, ...] = _ELEMENT_DTYPES
+) -> bool:
+    """Whether the kernel traces an fp64 sum and holds a bf16, fp16 or fp32
+    tensor value (one of ``dtypes``): what offers ``cute_fixed_point_sums``
+    to the autotuner.  Structure only; the pass proves each sum on the
+    generated code, and a kernel with none renders the same either way."""
     fp64_sum = False
     narrow = False
     for info in device_ir.graphs:
@@ -145,7 +199,7 @@ def has_fixed_point_sum_sites(device_ir: DeviceIR) -> bool:
             value = node.meta.get("val")
             if not isinstance(value, torch.Tensor):
                 continue
-            if value.dtype in _NARROW_DTYPES:
+            if value.dtype in dtypes:
                 narrow = True
             elif (
                 value.dtype is torch.float64
@@ -154,6 +208,43 @@ def has_fixed_point_sum_sites(device_ir: DeviceIR) -> bool:
             ):
                 fp64_sum = True
     return fp64_sum and narrow
+
+
+def fixed_point_sums_follow_a_store(device_ir: DeviceIR) -> bool:
+    """Whether a sweep of a reduction that stores a tensor and takes no fp64
+    sum runs ahead of a sweep that takes one (a residual add that is stored
+    ahead of a normalization's moments).  The first sweep then loads and
+    keeps the elements, and the sums run on the kept ones, scalar lanes
+    whatever packets the first sweep loads.  Structure only, as
+    ``has_fixed_point_sum_sites``: the sweeps are the kernel's reduction
+    loop graphs in the order they were traced."""
+    from ...language.memory_ops import store
+    from ..device_ir import ReductionLoopGraphInfo
+
+    stored = False
+    for info in device_ir.graphs:
+        if not isinstance(info, ReductionLoopGraphInfo):
+            continue
+        calls = [node for node in info.graph.nodes if node.op == "call_function"]
+        if any(
+            node.target in _SUMS
+            and isinstance(value := node.meta.get("val"), torch.Tensor)
+            and value.dtype is torch.float64
+            for node in calls
+        ):
+            if stored:
+                return True
+        elif any(node.target is store for node in calls):
+            stored = True
+    return False
+
+
+def has_fixed_point_fold_sites(device_ir: DeviceIR) -> bool:
+    """Whether the kernel traces an fp64 sum and holds an fp32 tensor value:
+    what offers ``cute_fixed_point_fold`` to the autotuner, which folds the
+    limb sums of fp32 values (``fixed_point_fold``).  Structure only, as
+    ``has_fixed_point_sum_sites``."""
+    return has_fixed_point_sum_sites(device_ir, (torch.float32,))
 
 
 @dataclasses.dataclass(eq=False)
@@ -284,7 +375,8 @@ _SELF = "self"
 
 
 class _Typer:
-    """The 16-bit float type of an element expression, None when unknown."""
+    """The float type of an element expression (bf16, fp16 or fp32), None
+    when unknown."""
 
     def __init__(self, kernel: _Kernel, tensor_dtypes: Mapping[str, str]) -> None:
         self.kernel = kernel
@@ -293,7 +385,7 @@ class _Typer:
 
     def name(self, name: str) -> str | None:
         kind = self._name(name)
-        return None if kind == _SELF else kind
+        return kind if kind in _ELEMENTS else None
 
     def _name(self, name: str) -> str | None:
         if name in self.active:
@@ -317,24 +409,86 @@ class _Typer:
             self.active.discard(name)
 
     def _expr(self, node: ast.expr) -> str | None:
+        number = self._number(node)
+        if number is not None:
+            # A Python number, by its value at trace time: the CuTe DSL
+            # sees ``-2147483648`` and ``65536 * 65536`` as Python has
+            # evaluated them.
+            if isinstance(number, float) or number in _INT32:
+                return _NUMBER
+            return None
         if isinstance(node, ast.Name):
             return self._name(node.id)
         if isinstance(node, ast.IfExp):
             return _one({self._expr(node.body), self._expr(node.orelse)})
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
             return self._list_item(node.value.id)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return _fp32_value({self._expr(node.operand)})
+        if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult)
+        ):
+            return _fp32_value({self._expr(node.left), self._expr(node.right)})
         if not isinstance(node, ast.Call) or node.keywords:
             return None
         path = call_path_str(node.func)
         if path in _NARROW and len(node.args) == 1:
             inner = node.args[0]
             return path if _is_zero(inner) or self._expr(inner) == path else None
+        if path == _WIDE and len(node.args) == 1:
+            # An fp32 value, whatever the conversion takes: a 16-bit float
+            # widened, an fp32 value again, a Boolean (a mask as 0.0 or
+            # 1.0), a number.
+            return _WIDE
+        if path == _FMA and len(node.args) == 3:
+            return _fp32_value({self._expr(arg) for arg in node.args})
+        if path in _HINTED_LOADS and len(node.args) == 3:
+            # ``helper(tensor.iterator + ..., cutlass.T, policy)``: an element
+            # load with a cache hint.
+            kind = self._pointer(node.args[0])
+            return kind if kind == call_path_str(node.args[1]) else None
         if isinstance(node.func, ast.Attribute):
             if node.func.attr == "bitcast" and len(node.args) == 1:
                 kind = call_path_str(node.args[0])
-                return kind if kind in _NARROW else None
+                return kind if kind in _ELEMENTS else None
             if node.func.attr == "load" and not node.args:
                 return self._pointer(node.func.value)
+        return None
+
+    def _number(self, node: ast.expr) -> int | float | None:
+        """The Python number ``node`` is at trace time: a literal, a name
+        bound once to one, and negations, sums, differences and products of
+        such; None for anything else."""
+        if isinstance(node, ast.Constant):
+            value = node.value
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return value
+        if isinstance(node, ast.Name):
+            if node.id in self.active:
+                return None
+            value = self.kernel.binding(node.id)
+            if value is None:
+                return None
+            self.active.add(node.id)
+            try:
+                return self._number(value)
+            finally:
+                self.active.discard(node.id)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            operand = self._number(node.operand)
+            return None if operand is None else -operand
+        if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult)
+        ):
+            left, right = self._number(node.left), self._number(node.right)
+            if left is None or right is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            return left * right
         return None
 
     def _pointer(self, node: ast.expr) -> str | None:
@@ -347,7 +501,7 @@ class _Typer:
             and isinstance(node.value, ast.Name)
         ):
             kind = self.tensor_dtypes.get(node.value.id)
-            return kind if kind in _NARROW else None
+            return kind if kind in _ELEMENTS else None
         return None
 
     def _list_item(self, name: str) -> str | None:
@@ -373,6 +527,16 @@ class _Typer:
                 elif not _reads_item(statement, node):
                     return None
         return _one(kinds) if kinds else None
+
+
+def _fp32_value(kinds: set[str | None]) -> str | None:
+    """The type of a negation, a sum, a difference, a product or a fused
+    multiply-add of operands of ``kinds``: an fp32 value where one of them
+    is an fp32 value and the others are fp32 values and Python numbers
+    (``_NUMBER``: those the CuTe DSL converts to fp32 where they meet an
+    fp32 value).  (Arithmetic of numbers alone is a number, which
+    ``_Typer._expr`` reads by its value.)"""
+    return _WIDE if _WIDE in kinds and kinds <= {_WIDE, _NUMBER} else None
 
 
 def _one(kinds: set[str | None]) -> str | None:
@@ -505,9 +669,9 @@ class _Block:
         return None
 
     def _element(self, node: ast.expr, at: int) -> tuple[str, int] | None:
-        """The 16-bit float name ``node`` widens, and where it is read:
-        ``cutlass.Float64(load)``, directly or through the names the block
-        binds to it."""
+        """The bf16, fp16 or fp32 name ``node`` widens, and where it is
+        read: ``cutlass.Float64(load)``, directly or through the names the
+        block binds to it."""
         for _ in range(4):
             if isinstance(node, ast.Name):
                 bound = self.bound(node.id, at)
@@ -595,11 +759,18 @@ class _Site:
     block: list[ast.stmt]
     terms: list[_Term]
     load: str
-    # The element type of ``load`` (``cutlass.BFloat16`` or ``cutlass.Float16``).
+    # The element type of ``load`` (``cutlass.BFloat16``, ``cutlass.Float16``
+    # or ``cutlass.Float32``).
     kind: str
+    # Whether the element or the pivot is fp32: the sums are kept in limbs
+    # (``fxw_group``), which hold a 24-bit significand.
+    wide: bool
     pivot: str | None
     pivot_load: str | None
     mask: ast.expr | None
+    # Whether a masked lane enters as the pivot: the site has a mask and a
+    # pivot of the element's 16-bit type.
+    filled: bool
     # The statement list that initializes the accumulators, and its
     # statement that holds the lane block (behind every initialization).
     home: list[ast.stmt]
@@ -679,16 +850,19 @@ def _site(
     if kind is None:
         return None
     pivot_load = None
+    pivot_kind = None
+    wide = kind == _WIDE
     if first.pivot is not None:
         value = kernel.binding(first.pivot)
         if not (
             value is not None
             and _is_call(value, _FP64)
             and isinstance(inner := value.args[0], ast.Name)  # type: ignore[attr-defined]
-            and typer.name(inner.id) is not None
+            and (pivot_kind := typer.name(inner.id)) is not None
         ):
             return None
         pivot_load = inner.id
+        wide = wide or pivot_kind == _WIDE
     holder_chain = kernel.chain(block[0])
     home: list[ast.stmt] | None = None
     init = -1
@@ -762,9 +936,11 @@ def _site(
         terms=terms,
         load=first.load,
         kind=kind,
+        wide=wide,
         pivot=first.pivot,
         pivot_load=pivot_load,
         mask=first.mask,
+        filled=first.mask is not None and not wide and pivot_kind == kind,
         home=home,
         holder=home[holder],
     )
@@ -809,9 +985,10 @@ def _is_counted_lane_loop(loop: ast.stmt) -> bool:
     )
 
 
-def _group(kernel: _Kernel, site: _Site) -> tuple[list[ast.stmt], int, int]:
-    """``(block, start, stop)``: the statements ``block[start:stop]`` are one
-    group of lanes, the outermost trace-time loop around the lane block
+def _group(kernel: _Kernel, site: _Site) -> tuple[list[ast.stmt], int, int, int | None]:
+    """``(block, start, stop, lanes)``: the statements ``block[start:stop]``
+    are one group of ``lanes`` lanes (None where a trip count is no
+    literal), the outermost trace-time loop around the lane block
     that is inside the sums' statement list (``site.home``) or, without
     one, the lane block's statements from its first to its last
     accumulation.  A trace-time loop around that list walks the thread's
@@ -842,7 +1019,37 @@ def _group(kernel: _Kernel, site: _Site) -> tuple[list[ast.stmt], int, int]:
         place = kernel.place(owner)
         block, start, stop = place.block, place.index, place.index + 1
         owner = place.owner
-    return block, start, stop
+    return block, start, stop, lanes
+
+
+# The lanes that one group of fp32 elements holds.  A lane's element stays
+# in its register until the group's one test, for the path that hands it to
+# the fp64 statements, beside the five 64-bit sums: a GB300 kernel whose
+# thread keeps its 64 elements in one group spills registers (26.8 us; 24.6
+# us in groups of 16, 25.0 in groups of 32, and 28.0 in groups of 8, which
+# pay the test and its branch too often).
+_WIDE_GROUP_LANES = 16
+
+
+def _split(
+    site: _Site, group_block: list[ast.stmt], start: int, lanes: int | None
+) -> tuple[ast.For, int, int] | None:
+    """``(loop, every, trips)`` when the group of an fp32 site is the
+    trace-time loop ``loop`` of ``trips`` trips and holds more than
+    ``_WIDE_GROUP_LANES`` lanes: its lanes are summed ``every`` trips at a
+    time instead."""
+    if not site.wide or group_block is site.block or lanes is None:
+        return None
+    loop = group_block[start]
+    if not (
+        isinstance(loop, ast.For)
+        and isinstance(loop.target, ast.Name)
+        and is_constexpr_range(loop)
+        and (trips := _literal_trips(loop)) is not None
+    ):
+        return None
+    every = _WIDE_GROUP_LANES // (lanes // trips)
+    return (loop, every, trips) if 1 <= every < trips else None
 
 
 def fixed_point_sums(
@@ -874,8 +1081,36 @@ def _rewrite(body: list[ast.stmt], site: _Site, prefix: str) -> None:
         "acc2": accs.get(True, prefix + "spare2"),
         "pivot": "None" if site.pivot_load is None else site.pivot_load,
         "load": site.load,
-        "kind": site.kind,
+        "fill": f"{site.kind}(0)",
     }
+    if site.filled:
+        assert site.pivot_load is not None
+        names["fill"] = site.pivot_load
+    # The integer sums a thread keeps, and its window, as the helpers take
+    # and return them: two sums of 16-bit elements, five limb sums of fp32.
+    if site.wide:
+        integers = {
+            "xh": "cutlass.Int64",
+            "xl": "cutlass.Int64",
+            "hh": "cutlass.Uint64",
+            "hl": "cutlass.Uint64",
+            "ll": "cutlass.Uint64",
+        }
+        window = "base"
+        begin_helper, group_helper, finish_helper = (
+            WIDE_BEGIN_HELPER,
+            WIDE_GROUP_HELPER,
+            WIDE_FINISH_HELPER,
+        )
+    else:
+        integers = {"sx": "cutlass.Int64", "sxx": "cutlass.Int64"}
+        window = "k"
+        begin_helper, group_helper, finish_helper = (
+            BEGIN_HELPER,
+            GROUP_HELPER,
+            FINISH_HELPER,
+        )
+    state = ", ".join(f"{prefix}{name}" for name in (*integers, "n", window))
     mask = expr_from_string("None") if site.mask is None else site.mask
 
     def render(template: str) -> list[ast.stmt]:
@@ -888,15 +1123,18 @@ def _rewrite(body: list[ast.stmt], site: _Site, prefix: str) -> None:
             statements.append(statement_from_string(chunk, **placeholders))
         return statements
 
-    group_block, start, stop = _group(kernel, site)
+    group_block, start, stop, group_lanes = _group(kernel, site)
+    split = _split(site, group_block, start, group_lanes)
     group_first = group_block[start]
     group_last = group_block[stop - 1]
     # The lane: the first accumulation becomes the element's entry in the
     # group's trace-time lists and the other one goes, with the fp64 values
-    # only they read.  A masked lane enters as a zero that is not counted,
-    # selected here, where its mask is at hand: the group's sums come behind
-    # the group's last load, and a mask kept until then costs a register and
-    # its test again.
+    # only they read.  A masked lane enters as a zero that is not counted
+    # (as the pivot where the site is ``filled``: ``fx_group`` then counts
+    # every lane and reads the counts out of line alone), selected here,
+    # where its mask is at hand: the group's sums come behind the group's
+    # last load, and a mask kept until then costs a register and its test
+    # again.
     ordered = sorted(site.terms, key=lambda term: kernel.place(term.statement).index)
     lane = render(
         """
@@ -906,7 +1144,7 @@ def _rewrite(body: list[ast.stmt], site: _Site, prefix: str) -> None:
 """
         if site.mask is None
         else """
-<p>lanes.append(<load> if {MASK} else <kind>(0))
+<p>lanes.append(<load> if {MASK} else <fill>)
 
 <p>valids.append(cutlass.Int32(1) if {MASK} else cutlass.Int32(0))
 """
@@ -925,21 +1163,20 @@ def _rewrite(body: list[ast.stmt], site: _Site, prefix: str) -> None:
 <p>valids = []
 """
     )
-    end = render(
-        "<acc1>, <acc2>, <p>used, <p>sx, <p>sxx, <p>n, <p>k = _cute_fx_group(<acc1>, <acc2>, <p>used, <p>sx, <p>sxx, <p>n, <p>k, <p>forced, <pivot>, <p>lanes, <p>valids)"
-    )
+    # (the limb sums take no filled lanes)
+    filled = "" if site.wide else f", {site.filled}"
+    group_call = f"<acc1>, <acc2>, <p>used, {state} = {group_helper}(<acc1>, <acc2>, <p>used, {state}, <p>forced, <pivot>, <p>lanes, <p>valids{filled})"
+    end = render(group_call)
     # The sums: zero ahead of the statement that holds the lane block, the
     # conversion behind it.  First, so that a group that is that statement
     # itself keeps its own statements next to it.
     holder = site.home.index(site.holder)
     site.home[holder + 1 : holder + 1] = render(
-        "<acc1>, <acc2> = _cute_fx_finish(<acc1>, <acc2>, <p>used, <p>sx, <p>sxx, <p>n, <p>k, <pivot>)"
+        f"<acc1>, <acc2> = {finish_helper}(<acc1>, <acc2>, <p>used, {state}, <pivot>)"
     )
     sums = render(
-        """
-<p>sx = cutlass.Int64(0)
-
-<p>sxx = cutlass.Int64(0)
+        "\n\n".join(f"<p>{name} = {kind}(0)" for name, kind in integers.items())
+        + """
 
 <p>n = cutlass.Int32(0)
 
@@ -953,21 +1190,38 @@ def _rewrite(body: list[ast.stmt], site: _Site, prefix: str) -> None:
     # loop that starts the sums again, which then keeps the window its
     # earlier trips found) or, without a pivot, ahead of the kernel's
     # statement that holds the sums.
-    window = render("<p>k, <p>forced = _cute_fx_begin(<pivot>)")
+    placed = render(f"<p>{window}, <p>forced = {begin_helper}(<pivot>)")
     if site.pivot is None:
         outermost = kernel.chain(site.holder)[-1]
         index = body.index(outermost)
-        body[index:index] = window
+        body[index:index] = placed
     else:
         bound = kernel.stores[site.pivot][0]
         block = kernel.place(bound).block
         index = block.index(bound) + 1
-        block[index:index] = window
+        block[index:index] = placed
     if group_block is site.block:
         # No trace-time loop: the group is the lane block's own statements.
         stop_index = site.block.index(lane[-1]) + 1
         site.block[stop_index:stop_index] = end
         site.block[0:0] = begin
+    elif split is not None:
+        # The loop's lanes a few trips at a time: the sums behind every
+        # ``every``-th trip, which starts the lists again, and behind the
+        # loop for the trips that are left.
+        loop, every, trips = split
+        assert isinstance(loop.target, ast.Name)
+        flush = statement_from_string(
+            f"if cutlass.const_expr({loop.target.id} % {every} == {every - 1}):\n    pass"
+        )
+        assert isinstance(flush, ast.If)
+        flush.body = [*end, *render("<p>lanes = []\n\n<p>valids = []")]
+        loop.body.append(flush)
+        stop_index = group_block.index(group_last) + 1
+        if trips % every:
+            group_block[stop_index:stop_index] = render(group_call)
+        start_index = group_block.index(group_first)
+        group_block[start_index:start_index] = begin
     else:
         stop_index = group_block.index(group_last) + 1
         group_block[stop_index:stop_index] = end

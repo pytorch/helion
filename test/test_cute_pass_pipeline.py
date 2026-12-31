@@ -191,6 +191,10 @@ KERNEL_DEF_PASS_NAMES = [
     # The statements behind a cross-warp fold on the fold's owner lanes
     # (``cute_owner_epilogue``), with the barriers a section replaces.
     "owner_epilogue",
+    # The conversion of a cell's fixed-point sums and its two folds as
+    # one fold in integers (``cute_fixed_point_fold``), behind the pass that
+    # reads the kernel's folds and marks the ones only their owners read.
+    "fixed_point_fold",
     # Last, over final names: the sine and the cosine of one value.
     "share_sincos",
 ]

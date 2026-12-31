@@ -765,6 +765,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .cached_gathers import has_loaded_index_gathers
     from .compensated_sums import has_compensated_sum_sites
     from .early_sweep_loads import has_late_read_operands
+    from .fixed_point_sums import has_fixed_point_fold_sites
     from .fixed_point_sums import has_fixed_point_sum_sites
     from .guarded_lanes import has_gathered_store_sites
     from .guarded_lanes import has_guarded_lane_sites
@@ -880,9 +881,12 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # past the end of theirs: ending them at once is tunable.
     config_spec.cute_idle_block_sites = has_idle_blocks(device_ir)
 
-    # An fp64 sum in a kernel that reads a bf16 or fp16 tensor: taking the
-    # sums of such elements' deviations in integers is tunable.
+    # An fp64 sum in a kernel that holds a bf16, fp16 or fp32 tensor value:
+    # taking the sums of such elements' deviations in integers is tunable.
     config_spec.cute_fixed_point_sum_sites = has_fixed_point_sum_sites(device_ir)
+    # With an fp32 tensor value among them: the fold of a cell's limb sums in
+    # integers is tunable.
+    config_spec.cute_fixed_point_fold_sites = has_fixed_point_fold_sites(device_ir)
 
     # An fp64 sum of widened fp32 or 16-bit terms: taking such sums in three
     # fp32 registers is tunable.

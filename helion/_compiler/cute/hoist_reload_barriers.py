@@ -49,8 +49,9 @@ What a loop may store is read conservatively, from what its statements say:
 
 The pass runs behind every pass that gives a reload its form (of the passes
 that follow, ``owner_epilogue`` takes a barrier a section holds with the
-section, and ``share_sincos`` reads no load), so the loads keep that form
-behind the barrier: only the barrier moves.
+section, ``fixed_point_fold`` replaces a conversion and its folds and
+touches no load, and ``share_sincos`` reads no load), so the loads keep
+that form behind the barrier: only the barrier moves.
 """
 
 from __future__ import annotations

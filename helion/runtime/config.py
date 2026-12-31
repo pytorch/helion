@@ -275,6 +275,7 @@ class Config(Mapping[str, object]):
         cute_pair_lane_math: bool | None = None,
         cute_end_idle_blocks: bool | None = None,
         cute_fixed_point_sums: bool | None = None,
+        cute_fixed_point_fold: bool | None = None,
         cute_compensated_sums: bool | None = None,
         cute_unswitch_selects: bool | None = None,
         cute_realign_reduction_rows: bool | None = None,
@@ -583,12 +584,13 @@ class Config(Mapping[str, object]):
                 before it loads anything else, so the option can cost a little
                 where no block is idle. On by default where it is part of the
                 kernel's autotune search space.
-            cute_fixed_point_sums: Take the fp64 sums of bf16 or fp16
+            cute_fixed_point_sums: Take the fp64 sums of bf16, fp16 or fp32
                 elements' deviations from a pivot, and of their squares, in
                 64-bit integers: each thread scales the elements it meets
                 onto one grid, sums them exactly and converts once after
                 its loop, where the fp64 statements round at each add past
-                53 bits. Elements outside the thread's window (27 bits wide,
+                53 bits. Elements outside the thread's window (27 bits wide
+                for 16-bit elements, 54 bits in two limbs for fp32 ones,
                 raised over the largest element), infinities and NaNs take
                 the fp64 statements, so every result is the kernel's sum
                 with part of it exact and the adds of the rest in another
@@ -596,10 +598,30 @@ class Config(Mapping[str, object]):
                 integer sums into the fp64 ones in between). For GPUs whose
                 fp64 unit is far slower than their integer units. Disabled
                 by default; offered to the autotuner for kernels with an
-                fp64 sum that read a bf16 or fp16 tensor. A binding whose
-                code an AOT bundle without versions may hold keeps its fp64
-                statements under the option: the integer sums are calls of
-                a runtime module that the bundle's export does not take.
+                fp64 sum that hold a bf16, fp16 or fp32 tensor value. A
+                binding whose code an AOT bundle without versions may hold
+                keeps its fp64 statements under the option: the integer
+                sums are calls of a runtime module that the bundle's export
+                does not take.
+            cute_fixed_point_fold: Under ``cute_fixed_point_sums``, fold the
+                integer sums of fp32 values over a cell's warps in integers
+                and convert the cell's total to fp64 once, where each thread
+                converted its own sums and the kernel folded them in fp64.
+                The threads of a cell start in one window around their pivot
+                (with eight binades more room above it, and as many fewer
+                below), and a warp whose threads still hold one window adds
+                their sums exactly; a warp with a thread that raised its
+                window, or that summed an element in fp64, folds in fp64 as
+                before. A cell's sums are exact and rounded once where its
+                elements lie in that window. An element below it that
+                ``cute_fixed_point_sums`` alone would hold (2**-27 to 2**-20
+                of its pivot's binade) is summed in fp64, as the kernel sums
+                it without either option. For GPUs whose fp64 unit runs one warp
+                instruction at a time, where every warp of a cell pays the
+                conversions and the fp64 adds of the fold. Disabled by
+                default; offered to the autotuner for kernels with an fp64
+                sum that hold an fp32 tensor value, under
+                ``cute_fixed_point_sums``, which it requires.
             cute_compensated_sums: Take the fp64 sums of fp32 terms that a
                 loop adds to one accumulator a thread in three fp32
                 registers: the fp32 sum, the sum of its rounding errors and
@@ -1947,6 +1969,7 @@ class Config(Mapping[str, object]):
             "cute_pair_lane_math": cute_pair_lane_math,
             "cute_end_idle_blocks": cute_end_idle_blocks,
             "cute_fixed_point_sums": cute_fixed_point_sums,
+            "cute_fixed_point_fold": cute_fixed_point_fold,
             "cute_compensated_sums": cute_compensated_sums,
             "cute_unswitch_selects": cute_unswitch_selects,
             "cute_realign_reduction_rows": cute_realign_reduction_rows,
