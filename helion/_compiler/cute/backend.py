@@ -8078,6 +8078,14 @@ class CuteBackend(Backend):
 
         return unroll_register_runs(state, body, runs)
 
+    def rewrites_lane_nest(
+        self, body: list[ast.AST], uniform_comparison: str | None
+    ) -> bool:
+        # These passes replace the reductions over the lanes around it.
+        from .lane_loops.statements import read_placeholders
+
+        return read_placeholders(body, uniform_comparison) is None
+
     def add_lane_nest_barriers(
         self,
         state: DeviceGridState,

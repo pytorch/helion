@@ -114,9 +114,11 @@ loop holding its own reduction shares is rejected without an exact placement.
 An enclosing loop whose children lowered all their reductions can also split
 into two passes. Where neither schedule applies, it keeps its original body
 for compatibility (KNOWN_GAPS.md, cute-enclosing-lane-loop-repeats-accesses).
-An unrolled slice around a vector of rows bypasses grid distribution even
-without a marker. ``place_register_tile_accesses`` checks the scalar form of
-that nest after the split.
+An unrolled slice around a vector of rows (a register tile) keeps its original
+body with a marker, with tensors that may share memory, and also where the
+initial distribution rejects it (KNOWN_GAPS.md,
+cute-register-tile-without-an-order). ``place_register_tile_accesses`` checks
+the scalar form of that nest after the split.
 """
 
 from __future__ import annotations
@@ -1659,6 +1661,7 @@ def distribute_lane_loops(
     keep_exact: bool = False,
     uniform_comparison: str | None = None,
     unnamed_writes_every_tensor: bool = False,
+    proven_disjoint_tensor_pairs: Collection[frozenset[str]] | None = None,
 ) -> list[ast.AST | LanePlacement] | None:
     """Place ``body`` statements inside only the lane loops they depend on.
 
@@ -1693,8 +1696,25 @@ def distribute_lane_loops(
     when the device function has none.  The caller gets it from the backend
     (``Backend.uniform_comparison_placeholder``): this module serves every
     backend with lane loops and reads no backend's state.
+
+    With ``proven_disjoint_tensor_pairs`` a body with two tensors that are not
+    among these pairs keeps its full nest, unchecked.  Accesses are ordered by
+    the name of their tensor, so a statement could move past one that reaches the
+    same memory by another name::
+
+        for lane in cutlass.range_constexpr(8):
+            (a.iterator + row * stride + lane).store(v)
+            (b.iterator + row * stride).store(42.0)  # b = a.view_as(a)
+
+    The second store reads no ``lane``.  Ahead of the loop, its element would end
+    with ``v``.
     """
     if not body or not scopes:
+        return None
+    if proven_disjoint_tensor_pairs is not None and not _tensors_lie_apart(
+        [*body, *(node for scope in scopes for node in scope.attached)],
+        proven_disjoint_tensor_pairs,
+    ):
         return None
     read = _placeholders_read(body, scopes, uniform_comparison)
     if read is None:
@@ -1767,6 +1787,27 @@ def distribute_lane_loops(
         # The placement is the original nest, which the caller emits as is.
         return None
     return placement
+
+
+def _tensors_lie_apart(
+    nodes: list[ast.AST],
+    proven_disjoint_tensor_pairs: Collection[frozenset[str]],
+    *,
+    registers: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether each access in ``nodes`` names its tensor, and every two tensors have
+    storages proven apart.  Two views of one storage, as ``b = a.view(8, 4)``, do not:
+    their subscripts do not tell whether they reach one element.  ``registers`` names
+    packets: ``packet[lane]`` reads no memory."""
+    names = frozenset[str]().union(*map(_tensor_names, nodes)) - registers
+    return all(
+        _addressed_tensors(_address_base(address))
+        for node in nodes
+        for _, address in _plain_accesses(node)
+    ) and all(
+        frozenset(pair) in proven_disjoint_tensor_pairs
+        for pair in itertools.combinations(names, 2)
+    )
 
 
 def _placeholders_read(
@@ -2327,10 +2368,13 @@ def place_register_tile_accesses(
 ) -> list[ast.AST]:
     """Place a slice wrapped around a single vector of rows.
 
-    Register tiles bypass grid distribution. When the outer slice owns
-    no reduction, a column store inside the row loop can still repeat
-    for every column. Only handle a top-level nest of constexpr loops
-    without hoisted packets or flushes, reached by the entire block.
+    Where grid distribution leaves a register tile whole and the outer
+    slice owns no reduction, a column store inside the row loop can still
+    repeat for every column. Or, where no access repeats, a lane can store
+    what a later one has to load: then load the whole tile before the first
+    store. Only handle a top-level nest of constexpr loops without flushes,
+    reached by the entire block. It may hold packets that it does not store
+    to, beside the loop over the rows, where no access repeats.
     """
     result: list[ast.AST] = []
     for stmt in body:
@@ -2379,13 +2423,13 @@ def _place_register_tile(
         or _ascending_lane_loop_form(rows) != ("cutlass.range_constexpr", 1)
         or columns.orelse
         or rows.orelse
-        or len(rows.body) != 2
+        or len(rows.body) < 2
         or not isinstance(columns.target, ast.Name)
         or not isinstance(rows.target, ast.Name)
     ):
         return None
     index = columns.body[0]
-    base, vector = rows.body
+    base, *packets, vector = rows.body
     if (
         not isinstance(vector, ast.For)
         or not isinstance(vector.target, ast.Name)
@@ -2396,6 +2440,9 @@ def _place_register_tile(
         or not _is_proven_relocatable_assignment(index, allow_load=False)
         or not _is_proven_relocatable_assignment(base, allow_load=False)
         or (base_name := assigned_name(base)) is None
+        or not all(
+            _is_proven_relocatable_assignment(p, allow_load=True) for p in packets
+        )
     ):
         return None
 
@@ -2403,15 +2450,20 @@ def _place_register_tile(
     # the row base must be independent and neither can be carried.
     col, row = columns.target.id, vector.target.id
     c, v = frozenset({col}), frozenset({row})
+    held = frozenset(filter(None, map(assigned_name, packets)))
     scopes = [
         LaneScope(
-            row, v | {rows.target.id, base_name}, coordinates=v, counts={row: vform[1]}
+            row,
+            v | held | {rows.target.id, base_name},
+            coordinates=v,
+            counts={row: vform[1]},
         ),
         LaneScope(col, c, coordinates=c, counts={col: form[1]}),
     ]
     flat: list[ast.AST] = [index, *vector.body]
     statements, scopes, attached = _prepare(flat, scopes, renames)
     written = frozenset().union(*(s.writes for s in statements))
+    stored = frozenset().union(*(s.tensors_written for s in statements))
     row_base = _analyze(-1, base, renames)
     if (
         not statements[0].register_only
@@ -2433,19 +2485,22 @@ def _place_register_tile(
         or any(
             isinstance(n, ast.Call) and _is_list_append(n) for n in ast.walk(columns)
         )
-        or any(
-            not _addressed_tensors(_address_base(address))
-            for _, address in _plain_accesses(columns)
-        )
-        or any(
-            frozenset(pair) not in disjoint
-            for pair in itertools.combinations(_tensor_names(columns), 2)
-        )
+        or not _tensors_lie_apart([columns], disjoint, registers=held)
     ):
         return None
-    if _inexact_nest(
-        statements, scopes, attached, full_nest=True, renames=renames
-    ) is None or not _propagate_lanes(statements, scopes, attached):
+    repeats = (
+        _inexact_nest(statements, scopes, attached, full_nest=True, renames=renames)
+        is not None
+    )
+    # The rows of a packet can be loaded again in a second pass, but no store may change
+    # them, by any name of their tensor. (Around an access that a loop repeats the
+    # passes have no such load.)
+    if any(
+        repeats or stored & {renames.get(name, name) for name in _tensor_names(p)}
+        for p in packets
+    ):
+        return None
+    if not _propagate_lanes(statements, scopes, attached):
         return None
 
     scalar_loads = _hinted_scalar_loads(columns)
@@ -2467,7 +2522,7 @@ def _place_register_tile(
                 order,
                 rename_groups=renames,
                 axis_sizes=axis_sizes,
-                definitions=[*prefix, base, *ahead],
+                definitions=[*prefix, base, *packets, *ahead],
                 masks=frozenset(),
                 scalar_loads=scalar_loads,
                 waits=waits,
@@ -2486,7 +2541,7 @@ def _place_register_tile(
                 result.append(item)
             elif item.lane_var == row:
                 tile = deep_clone(rows)
-                inner = tile.body[1]
+                inner = tile.body[-1]
                 assert isinstance(inner, ast.For)
                 inner.body = materialize(item.items)
                 result.append(tile)
@@ -2513,7 +2568,10 @@ def _place_register_tile(
         return loop
 
     def register_sweep(
-        setup: list[_Statement], step: list[_Statement], ahead: list[ast.AST]
+        setup: list[_Statement],
+        step: list[_Statement],
+        ahead: list[ast.AST],
+        saved: int = 1,
     ) -> list[ast.AST] | None:
         from ..unroll_lane_loads import _MAX_UNROLLED_LANES
         from ..unroll_lane_loads import _MAX_UNROLLED_STATEMENTS
@@ -2529,33 +2587,84 @@ def _place_register_tile(
             return [direct]
 
         # A leading load can read a neighbour's element before the
-        # store overwrites it. Save that one input for the whole tile,
-        # then check both parts again with the load and store separated.
-        load = step[0]
+        # store overwrites it. Save that input for the whole tile (with
+        # ``saved`` more than one of them), then check both parts again
+        # with the loads and the store separated.
+        loads, rest = step[:saved], step[saved:]
         count = form[1] * vform[1]
         size = _trace_size(s.node for s in [*setup, *setup, *step])
         if (
             count > _MAX_UNROLLED_LANES
             or size is None
-            or count * (size + 2) > _MAX_UNROLLED_STATEMENTS
-            or not any(load.tensors_read & s.tensors_written for s in step[1:])
-            or not _is_proven_relocatable_assignment(load.node, allow_load=True)
+            or count * (size + 2 * saved) > _MAX_UNROLLED_STATEMENTS
+            or not any(a.tensors_read & s.tensors_written for a in loads for s in rest)
             or _has_extended_scalar_load(columns)
-            or (name := assigned_name(load.node)) is None
         ):
             return None
-        buf = _fresh_names(columns, renames)("tile_values")
+        fresh_name = _fresh_names(columns, renames)
         slot = f"{col} * {vform[1]} + {row}"
-        init = statement_from_string(f"{buf} = [None] * {count}")
-        save = statement_from_string(f"{buf}[{slot}] = {name}")
-        restore = statement_from_string(f"{name} = {buf}[{slot}]")
-        reads = checked_sweep([*indices(), load.node, save], [*ahead, init])
-        writes = checked_sweep(
-            [*indices(), restore, *(s.node for s in step[1:])], [*ahead, init]
-        )
+        init: list[ast.AST] = []
+        save: list[ast.AST] = []
+        restore: list[ast.AST] = []
+        for load in loads:
+            name = assigned_name(load.node)
+            if name is None or not _is_proven_relocatable_assignment(
+                load.node, allow_load=True
+            ):
+                return None
+            buf = fresh_name("tile_values")
+            init.append(statement_from_string(f"{buf} = [None] * {count}"))
+            save.append(statement_from_string(f"{buf}[{slot}] = {name}"))
+            restore.append(statement_from_string(f"{name} = {buf}[{slot}]"))
+        ahead = [*ahead, *init]
+        reads = checked_sweep([*indices(), *(s.node for s in loads), *save], ahead)
+        writes = checked_sweep([*indices(), *restore, *(s.node for s in rest)], ahead)
         if reads is None or writes is None:
             return None
-        return [init, reads, statement_from_string("cute.arch.sync_threads()"), writes]
+        sync = statement_from_string("cute.arch.sync_threads()")
+        return [*init, reads, sync, writes]
+
+    if not repeats:
+        # The nest runs each access as often as the program. A lane can still store
+        # what a later one has to load, here the row that it trades places with::
+        #
+        #     out[row, :] = y[row, :] + out[row.index ^ 1, :]
+        #
+        # Then all lanes load it before the first one stores. One load of these rows
+        # is enough if the others read what the same lane stores.
+        first = min((s.index for s in statements if s.tensors_written), default=0)
+        loads = [s for s in statements[:first] if s.tensors_read & stored]
+        for saved in [*([load] for load in loads), *([loads] if loads[1:] else [])]:
+            kept = {load.index for load in saved}
+            setup: list[_Statement] = []
+            rest: list[_Statement] = []
+            # What each lane computes from a saved load, or from a value that it
+            # computes behind them, stays behind them.
+            behind = frozenset().union(*(load.writes for load in saved))
+            for s in statements:
+                if s.index in kept:
+                    continue
+                if (
+                    s.index < max(kept)
+                    and not s.reads & behind
+                    and _is_proven_relocatable_assignment(
+                        s.node, allow_load=not s.tensors_read & stored
+                    )
+                ):
+                    setup.append(s)
+                else:
+                    rest.append(s)
+                    behind |= s.writes
+            if any(
+                late.index < early.index and _depends(late, early)
+                for early, late in itertools.combinations([*setup, *saved, *rest], 2)
+            ):
+                continue
+            swept = register_sweep(setup, [*saved, *rest], [], len(saved))
+            if swept is not None:
+                # (One loop: the nest as it is keeps the order.)
+                return swept if len(swept) > 1 else None
+        return None
 
     uniform = [s for s in statements if s.tensors and not s.lanes]
     if len(uniform) == 1:
