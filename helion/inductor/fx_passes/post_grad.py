@@ -27,6 +27,7 @@ from ..support import ONLINE_SOFTMAX
 from ..support import emulate_half_erf
 from ..support import native_matmul_enabled
 from ..support import reduced_precision_reductions
+from ..support import staged_row_seeds
 from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
 from .explicit_casts import CONVERT
@@ -362,4 +363,7 @@ class HelionPostGradPass(CustomGraphModulePass):
         division = ieee_division() if helion else None
         # HELION_FAST_MATH also controls the emulated half erf lowering.
         half_erf = emulate_half_erf() if helion else None
-        return (get_hash_for_files((__file__,)), inner, reductions, division, half_erf)
+        # Two settings decide whether CuTe runs sums over x and r in one loop.
+        rows = staged_row_seeds() if helion else None
+        own = get_hash_for_files((__file__,))
+        return (own, inner, reductions, division, half_erf, rows)

@@ -25,6 +25,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 from ..runtime.kernel import _tensor_index_class
+from ..runtime.settings import Settings
 from ..runtime.settings import _env_get_bool
 from . import config as helion_config
 
@@ -50,6 +51,16 @@ def storage_range(buffer: IRNode) -> tuple[sympy.Expr, sympy.Expr]:
     sizes are dynamic (lowering.strided_inputs)."""
     viewed = VIEWED_RANGES.get(V.graph, {}).get(buffer.get_name())
     return viewed or (sympy.S.Zero, buffer.get_layout().storage_size())
+
+
+def stays_in_storage(buffer: IRNode, first: sympy.Expr, last: sympy.Expr) -> bool:
+    """Whether a kernel may read `buffer` from element `first` to `last`, both
+    counted from `buffer`'s own first (storage_range())."""
+    start, stop = storage_range(buffer)
+    sizevars = V.graph.sizevars
+    return sizevars.statically_known_geq(first, start) and sizevars.statically_known_lt(
+        last, stop
+    )
 
 
 def python_wrapper() -> bool:
@@ -109,6 +120,22 @@ def emulate_half_erf() -> bool:
         and helion_config.backend == "cute"
         and not helion_config.fast_math
         and not _env_get_bool("HELION_FAST_MATH", False)
+    )
+
+
+def staged_row_seeds() -> bool:
+    """Whether a search can start a CuTe loop over rows from staged layouts
+    (choices.stages_rows()). These need Int32 indices, which
+    HELION_INDEX_DTYPE=int64 rules out, and HELION_DISABLE_AUTOTUNER_HEURISTICS
+    turns the start configs of every kernel off.
+
+    The kernels follow both settings by their defaults. The key of the graph
+    cache has to hold this choice, as emulate_half_erf().
+    """
+    settings = Settings(backend=helion_config.backend)
+    return helion_config.backend == "cute" and (
+        settings.index_dtype in (None, torch.int32)
+        and not settings.disable_autotuner_heuristics
     )
 
 
@@ -195,16 +222,17 @@ UPCAST_TO_FP32: BackendFeature | None = getattr(BackendFeature, "UPCAST_TO_FP32"
 ONLINE_SOFTMAX: BackendFeature | None = getattr(BackendFeature, "ONLINE_SOFTMAX", None)
 
 
-def mix_order_split(xnumel: int, device: torch.device) -> int | None:
+def mix_order_split(xnumel: int, device: torch.device) -> int:
     """The x indices of each split of a mix-order reduction over `xnumel` of
     them (HelionScheduling.codegen_mix_order_reduction()), whose kernel tiles
     the splits and loops over the x indices of each: a power of two from 16 to
     128 that divides xnumel, the largest of those that leaves 8 splits per SM
     if one does, as Inductor's Triton kernel picks. If none divides it, the
     largest multiple of 4 up to that size that does, else the largest other
-    divisor, else None. CuTe reads 4 rows of a split at once with packets along
-    each row only where 4 divides the split. A split that divides xnumel gives
-    the kernel a [splits, split, r] view of each [x, r] tensor,
+    divisor, else that size, and the last split is shorter
+    (HelionKernel.split_x()). CuTe reads 4 rows of a split at once with packets
+    along each row only where 4 divides the split. A split that divides xnumel
+    gives the kernel a [splits, split, r] view of each [x, r] tensor,
     in0[tile_y, tile_x, :]."""
     splits = DeviceProperties.create(device).multi_processor_count * 8
     target = min(max(last_power_of_2(xnumel // splits), 16), 128)
@@ -212,7 +240,7 @@ def mix_order_split(xnumel: int, device: torch.device) -> int | None:
     return min(
         (size for size in range(target, 15, -1) if xnumel % size == 0),
         key=lambda size: (not is_power_of_2(size), size % 4 != 0),
-        default=None,
+        default=target,
     )
 
 

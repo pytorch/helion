@@ -81,9 +81,13 @@ from .support import MIX_ORDER_FINISHES
 from .support import MIX_ORDER_REDUCTION
 from .support import dot_layouts
 from .support import factory_names_rdim
+from .support import indexes_with_int32
 from .support import mix_order_split
 from .support import native_matmul_enabled
 from .support import python_wrapper
+from .support import staged_row_seeds
+from .support import stays_in_storage
+from .support import storage_range
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1330,6 +1334,94 @@ def cute_keeps_apart(*groups: BaseSchedulerNode, joined: bool) -> bool:
         stores_at_loaded_index(*groups, joined=joined)
         or updates_what_it_loads(*groups, joined=joined)
         or (joined and (shares_what_it_stores(*groups) or not has_fast_rows(*groups)))
+    )
+
+
+def stages_rows(rows: BaseSchedulerNode, other: BaseSchedulerNode) -> bool:
+    """Whether a search has start configs that CuTe compiles for a loop over splits that
+    do not divide x,
+        for tile_x in hl.tile(tile_y.begin, tile_y.end):
+    of a mix-order pair, `rows` with its reductions over r. Where a sum over x reads a
+    reduction of a row, as y.sum(0) for y = x * x.sum(-1, True), CuTe refuses most
+    other configs of such a loop (of 120 random ones for an x of [65537, 384] it takes
+    3), and a search that does not start from these can end without one. These have the
+    reduction schedule "resident" or "pipelined". Beside what any such loop needs
+    (has_fast_rows()) they take rows that the loop loads whole,
+        tmp0 = in0[tile_x, :]
+    Int32 indices, and no atomic add. Rows in pieces have such configs too, and so have
+    rows from the last to the first at some lengths (x.flip(0) for 384 values, not for
+    257). No such loop was timed, and they stay apart.
+
+    This holds for the two nodes that make up the pair. What joins them later is not
+    asked (HelionScheduling._pair_takes()).
+
+    Rows of 128 values or fewer stay in kernels of their own. The backward of a norm over
+    bf16 rows, on a GB300, one loop against those: 0.4x to 0.6x at 16 and 32 values,
+    0.8x to 1.0x at 96 and 128, 0.9x to 1.3x at 160 to 200, 0.9x to 1.5x at 257, and
+    1.1x to 1.6x at 512."""
+    xnumel, rnumel = map(int, MixOrderReduction.get_numel_rnumel(rows))
+    computed = rows.get_buffer_names() | other.get_buffer_names()
+    real = rows.scheduler.mutation_real_name
+
+    def buffer(dep: MemoryDep) -> IRNode:
+        """The array itself where a PyTorch kernel that wrote it stands for it, as in
+        has_fast_rows()."""
+        return V.graph.get_buffer(real.get(dep.name, dep.name))
+
+    def loads_rows(dep: Dep) -> bool:
+        """Whether the kernel can load the loop's rows as a view of the array: 300*d0 +
+        100*d1 + d2 is in0[tile_x, :] over [x, 300]. One row for all x or one value for
+        each has no such view, nor have rows from the last to the first, as of
+        x.flip(0), and rows outside of the storage, as of a pad (affine_view())."""
+        if not isinstance(dep, MemoryDep) or dep.name in computed:
+            return False
+        offset, count = cast("Any", sympy.expand(dep.index)), 1
+        pitch = cast("Any", 0)  # from a row to the next, once there is a whole one
+        for var, size in reversed([*zip(dep.var_names, dep.size, strict=True)]):
+            step = offset.coeff(var)
+            if count == rnumel:
+                pitch = step
+            if step != (count if count < rnumel else pitch * (count // rnumel)):
+                return False
+            offset -= step * var
+            count *= int(size)
+        if count != xnumel * rnumel or not offset.is_Integer or not pitch > 0:
+            return False
+        last = offset + (xnumel - 1) * pitch + rnumel - 1
+        return stays_in_storage(buffer(dep), offset, last)
+
+    nodes = [
+        node
+        for group in (rows, other)
+        for node in group.get_nodes()
+        if isinstance(node, SchedulerNode)
+    ]
+    accesses = OrderedSet(
+        dep
+        for node in nodes
+        for dep in node.read_writes.reads_and_writes()
+        if isinstance(dep, MemoryDep)
+    )
+    # What a view can reach: the last row of x.as_strided((65537, 4096), (32768, 1))
+    # starts 2**31 elements behind the first of x, whose own layout can be shorter.
+    ranges = [storage_range(buffer(dep)) for dep in accesses]
+    reached = [cast("Any", stop) - first for first, stop in ranges]
+    # t[i] loads its rows from a view of [len(t), r]. (v[i], one value for each row, does
+    # not, and counts as well.)
+    tables = [
+        size
+        for node in nodes
+        if node._body is not None
+        for size in node._body.indirect_var_ranges.values()
+    ]
+    return (
+        rnumel > 128
+        and staged_row_seeds()
+        and any(map(loads_rows, rows.read_writes.reads))
+        # Rows of a view can overlap. Then they have more elements than its storage.
+        and all(indexes_with_int32([size, rnumel]) for size in (xnumel, *tables))
+        and all(indexes_with_int32([size]) for size in reached)
+        and all(dep.mode is None for dep in accesses)
     )
 
 
@@ -3560,7 +3652,7 @@ class HelionChoices(InductorChoices):
         mix_order_reductions() lists them, and CuTe's (cute_keeps_apart()). In the run
         for the loops join_sums_over_x() forms those of OrderedFusion.sums. It has more
         conditions than Inductor's check, and takes a split of x that is no power of
-        two."""
+        two or does not divide x."""
         device = node1.get_device()
         assert device is not None
         contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
@@ -3574,15 +3666,19 @@ class HelionChoices(InductorChoices):
         ):
             return False
         xnumel, rnumel = MixOrderReduction.get_numel_rnumel(contiguous)
+        if not (
+            isinstance(xnumel, sympy.Integer) and isinstance(rnumel, sympy.Integer)
+        ):
+            return False
+        split = mix_order_split(int(xnumel), device)
+        divides = xnumel % split == 0
         return (
-            isinstance(xnumel, sympy.Integer)
-            and isinstance(rnumel, sympy.Integer)
             # A sum of [512, 32768] can have the loops of a split one of [16, 1048576],
             # and the two fuse. The pair undoes the split, so it cannot run both.
-            and reduced_sizes(other) == {(rnumel, xnumel)}
+            reduced_sizes(other) == {(rnumel, xnumel)}
             and factory_names_rdim(int(rnumel))
-            and (split := mix_order_split(int(xnumel), device)) is not None
-            and (is_power_of_2(split) or joining)
+            and ((is_power_of_2(split) and divides) or joining)
+            and (divides or config.backend != "cute" or stages_rows(contiguous, other))
             and orders_partials(other)
         )
 
@@ -4143,5 +4239,6 @@ class HelionChoices(InductorChoices):
         # (which helion.inductor registers with Inductor; its _source_hash covers
         # the backends' matmul rules), the device, by its name in the system
         # info, and torch.backends.cuda.matmul.fp32_precision (Inductor's own
-        # cuda_matmul_settings).
+        # cuda_matmul_settings). HelionPostGradPass.uuid() adds the environment
+        # variables that they read (staged_row_seeds()).
         return None

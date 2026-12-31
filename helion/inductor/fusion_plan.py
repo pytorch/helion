@@ -336,9 +336,8 @@ def _mixed_launches(
     readers = [node for node in others if not node.is_reduction()]
     x, r = map(_hint, MixOrderReduction.get_numel_rnumel(pair.node1))
     split = mix_order_split(x, cast("torch.device", pair.get_device()))
-    assert split is not None
     row = torch.float32.itemsize * r
-    partials = row * (x // split)
+    partials = row * ((x + split - 1) // split)
     # One loop runs both, and stores float32 partials of each sum over x: a row for each
     # split of x.
     loop = _moved(rows, [loop_term(node) for node in sums])
