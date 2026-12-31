@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import re
 from typing import TYPE_CHECKING
 
@@ -22,6 +21,7 @@ from helion._testing.cute_scattered_rows import write_kept_rows
 from helion._testing.cute_scattered_rows import write_placed_rows
 from helion._testing.cute_scattered_rows import write_rows
 from helion._testing.cute_scattered_rows import write_scaled_rows
+from helion._testing.cute_source import expanded_guard_terms
 from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
 
@@ -146,31 +146,6 @@ def test_the_whole_chunks_of_a_row_with_a_tail_are_stored_in_packets() -> None:
     assert "not reduction_chunk_full_1" not in code
 
 
-class _ExpandedTerms(ast.NodeVisitor):
-    """The terms of all guards once the DSL has expanded them: what stands left of an
-    ``and`` or ``or`` is there four times."""
-
-    def __init__(self) -> None:
-        self.count = 0
-
-    def visit_BoolOp(self, node: ast.BoolOp) -> None:
-        self.count += self.terms(node)
-
-    def terms(self, node: ast.expr) -> int:
-        if not isinstance(node, ast.BoolOp):
-            return 1
-        total = self.terms(node.values[0])
-        for value in node.values[1:]:
-            total = 4 * total + self.terms(value)
-        return total
-
-
-def _expanded_terms(code: str) -> int:
-    counter = _ExpandedTerms()
-    counter.visit(ast.parse(code))
-    return counter.count
-
-
 @pytest.mark.parametrize("kernel", [scale_rows, scale_placed_rows])
 def test_the_guard_of_a_jammed_row_grows_with_its_lanes_only(
     kernel: Callable[..., torch.Tensor],
@@ -182,7 +157,7 @@ def test_the_guard_of_a_jammed_row_grows_with_its_lanes_only(
     assert code.count("mask_0 = ") == 2
     assert len(PACKET.findall(code)) == 4
     assert (".toint() % 16 == 0" in code) is (kernel is scale_placed_rows)
-    assert _expanded_terms(code) < 1_000
+    assert expanded_guard_terms(code) < 1_000
 
 
 @pytest.mark.parametrize("kernel", [write_placed_rows, write_kept_rows])
@@ -206,7 +181,7 @@ def test_the_guard_of_a_row_with_a_tail_grows_with_its_lanes_only(
     )
     assert len(PACKET.findall(code)) == 4
     assert ("out.iterator.toint() % 16 == 0" in code) is (kernel is write_placed_rows)
-    assert _expanded_terms(code) < 1_000
+    assert expanded_guard_terms(code) < 1_000
 
 
 @pytest.mark.parametrize("computed", [False, True])
@@ -238,7 +213,7 @@ def test_the_guard_of_a_row_grows_little_with_its_masks(
     bound = cpu_bind(write_copies, (x, out, index, keep, computed))
     code = _code(bound, **layout, cute_masked_packets=False)
     assert len(PACKET.findall(code)) == packets
-    assert _expanded_terms(code) < 1_000
+    assert expanded_guard_terms(code) < 1_000
 
 
 def test_a_reduced_row_keeps_its_stores() -> None:

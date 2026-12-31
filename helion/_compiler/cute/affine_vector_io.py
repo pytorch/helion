@@ -988,8 +988,31 @@ def _conjunction(
     return ast.BoolOp(op=ast.And(), values=terms)
 
 
-# The terms of a flat ``and`` that ``_Vectorizer.in_parts`` leaves together.
+# The terms of a flat ``and`` that ``chain_in_parts`` leaves together.
 _GUARD_TERMS = 4
+
+
+def chain_in_parts(
+    chain: ast.BoolOp, prefix: str, fresh: Callable[[str], str]
+) -> tuple[list[ast.stmt], ast.expr]:
+    """``chain`` with at most ``_GUARD_TERMS`` terms, and what runs ahead of it.
+
+    A longer flat ``and`` or ``or`` is computed in parts, each of which starts with
+    the one before.  The DSL evaluates it from left to right too, so every term
+    keeps its type and its place, whatever it is, but the parts ahead of a term are
+    a name where the DSL would repeat them four times (``_conjunction``)."""
+    setup: list[ast.stmt] = []
+    while len(chain.values) > _GUARD_TERMS:
+        name = fresh(f"{prefix}_{len(setup)}")
+        first, rest = chain.values[:_GUARD_TERMS], chain.values[_GUARD_TERMS:]
+        part = ast.Assign(
+            targets=[ast.Name(name, ast.Store())],
+            value=ast.BoolOp(op=chain.op, values=first),
+        )
+        # Located, as the assignments of ``_Vectorizer._emit`` are.
+        setup.append(ast.fix_missing_locations(part))
+        chain = ast.BoolOp(op=chain.op, values=[ast.Name(name, ast.Load()), *rest])
+    return setup, chain
 
 
 def _disjunction(values: list[ast.expr]) -> ast.expr:
@@ -1809,29 +1832,11 @@ class _Vectorizer:
         return name
 
     def in_parts(self, guard: ast.expr) -> tuple[list[ast.stmt], ast.expr]:
-        """``guard`` with at most ``_GUARD_TERMS`` terms, and what runs ahead of it.
-
-        A longer flat ``and`` is computed in parts, each of which starts with
-        the one before.  The DSL evaluates it from left to right too, so every
-        term keeps its type and its place, whatever it is, but the parts ahead
-        of a term are a name where the DSL would repeat them four times
-        (``_conjunction``)."""
-        setup: list[ast.stmt] = []
-        while (
-            isinstance(guard, ast.BoolOp)
-            and isinstance(guard.op, ast.And)
-            and len(guard.values) > _GUARD_TERMS
-        ):
-            name = self.fresh(f"_helion_packet_guard_{len(setup)}")
-            first, rest = guard.values[:_GUARD_TERMS], guard.values[_GUARD_TERMS:]
-            part = ast.Assign(
-                targets=[ast.Name(name, ast.Store())],
-                value=ast.BoolOp(op=ast.And(), values=first),
-            )
-            # Located, as the assignments of ``_emit`` are.
-            setup.append(ast.fix_missing_locations(part))
-            guard = ast.BoolOp(op=ast.And(), values=[ast.Name(name, ast.Load()), *rest])
-        return setup, guard
+        """``guard`` with at most ``_GUARD_TERMS`` terms, and what runs ahead of it
+        (``chain_in_parts``)."""
+        if isinstance(guard, ast.BoolOp) and isinstance(guard.op, ast.And):
+            return chain_in_parts(guard, "_helion_packet_guard", self.fresh)
+        return [], guard
 
     def accesses(self, body: list[ast.stmt]) -> list[_Access]:
         if not (

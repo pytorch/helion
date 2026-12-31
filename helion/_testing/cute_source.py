@@ -77,3 +77,29 @@ def transform_kernel(
     return helion.kernel(
         rebuilt, backend="cute", static_shapes=static_shapes, fast_math=fast_math
     )
+
+
+class _ExpandedTerms(ast.NodeVisitor):
+    """The terms of all guards once the DSL has expanded them: what stands left of an
+    ``and`` or ``or`` is there four times."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        self.count += self.terms(node)
+
+    def terms(self, node: ast.expr) -> int:
+        if not isinstance(node, ast.BoolOp):
+            return 1
+        total = self.terms(node.values[0])
+        for value in node.values[1:]:
+            total = 4 * total + self.terms(value)
+        return total
+
+
+def expanded_guard_terms(code: str) -> int:
+    """What DSL 4.8 makes of the guards of ``code`` (``boolean_guards``)."""
+    counter = _ExpandedTerms()
+    counter.visit(ast.parse(code))
+    return counter.count

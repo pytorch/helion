@@ -12,6 +12,7 @@ import pytest
 from helion._compiler.ast_read_writes import ast_rename
 from helion._compiler.cute import boolean_guards
 from helion._compiler.cute.boolean_guards import reassociate_boolean_guards
+from helion._testing.cute_source import expanded_guard_terms
 
 pytestmark = pytest.mark.cpu_only
 
@@ -154,6 +155,46 @@ def test_unproved_numeric_alias_keeps_value_and_conversion_order(value: float) -
         assert struct.pack("d", actual) == struct.pack("d", expected)
     else:
         assert actual == expected
+
+
+@pytest.mark.parametrize("op", ["and", "or"])
+@pytest.mark.parametrize("place", [0, 9, 16])
+def test_a_long_chain_with_an_unproved_operand_is_computed_in_parts(
+    op: str, place: int
+) -> None:
+    """A mask that no fact proves to be Boolean, ahead of the bounds of a packet's
+    lanes, among them or behind them.  With the parts put back in, it is the chain that
+    it was: the SDK folds both from the left, so each operand keeps its type."""
+    operands = [f"x + {lane} < 12" for lane in range(16)]
+    operands.insert(place, "mask")
+    chain = f" {op} ".join(operands)
+    before, after = _pair(f"mask = first\nmask = value\nresult = {chain}")
+    parts = {ast.unparse(s.targets[0]): s.value for s in after[2:-1]}
+    top, leaves = after[-1].value, []
+    while isinstance(top, ast.BoolOp):
+        assert len(top.values) <= 4 and type(top.op) is type(before[-1].value.op)
+        first, *rest = map(ast.unparse, top.values)
+        leaves[:0], top = rest, parts.pop(first, first)
+    assert [top, *leaves] == operands and not parts
+    codes = [_compile(body) for body in (before, after)]
+    for value in (True, False, 2, 2.5, -0.0, 0.0, float("nan")):
+        for x in (-5, 0, 11, 12):
+            expected, actual = (
+                _run(code, first=1, value=value, x=x)["result"] for code in codes
+            )
+            assert type(actual) is type(expected) and repr(actual) == repr(expected)
+
+
+@pytest.mark.parametrize("op", ["and", "or"])
+def test_a_chain_of_any_length_with_an_unproved_operand_can_be_read_back(
+    op: str,
+) -> None:
+    """Python reads no more than 200 parentheses in one another."""
+    chain = f" {op} ".join(["mask", *(f"x + {n} < 300" for n in range(299))])
+    _, after = _pair(f"mask = first\nmask = value\nif {chain}:\n    result = 1")
+    source = "\n".join(map(ast.unparse, after))
+    assert _dump(ast.parse(source).body) == _dump(after)
+    assert expanded_guard_terms(source) < 10_000
 
 
 @pytest.mark.parametrize(
