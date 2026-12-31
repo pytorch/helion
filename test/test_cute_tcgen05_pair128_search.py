@@ -10,6 +10,7 @@ here on fake SM100 targets (148 SMs; GB300's 152 for the one-wave family).
 from __future__ import annotations
 
 import copy
+import random
 
 import pytest
 import torch
@@ -929,6 +930,23 @@ def test_an_auxiliary_epilogue_keeps_the_narrow_pair_off() -> None:
         assert tcgen05.cluster_m2_search_constraints is not None
         assert "persistent_interleaved" in tcgen05.allowed_pid_types
         assert repair.narrow_n_stream_pair128_width(tcgen05) is None
+
+
+@pytest.mark.parametrize("shape", ((8768, 1152, 3904), (1000, 3000, 576)))
+def test_an_odd_number_of_64_deep_k_tiles_has_pairs_of_both_depths(shape) -> None:
+    """Tiles of 128 in K leave a tail of 64 there, and tiles of 64 none. The search had
+    pairs of the first kind only. With both, one with autotune_effort="full" finds 59 us
+    for 8768 x 1152 x 3904 on a GB300, and found 74 on a tile of one CTA."""
+    random.seed(0)
+    with _sm100_target():
+        spec = _bind(*shape).config_spec
+        constraints = spec.tcgen05.cluster_m2_search_constraints
+        assert constraints is not None and constraints.allow_edge_k_tail_family
+        search = ConfigGeneration(spec)
+        seeded = [config.config for _, config in search.seed_flat_config_pairs()]
+        for configs in (seeded, _samples(search, 60)):
+            pairs = [c for c in configs if c.get("tcgen05_cluster_m") == 2]
+            assert {c["block_sizes"][2] for c in pairs} == {64, 128}
 
 
 def test_double_edges_whole_in_64_deep_k_default_to_the_pairs() -> None:

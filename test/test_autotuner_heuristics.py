@@ -13751,7 +13751,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         self.assertIsNone(seeds.full_tile_direct_entry_seed_config(spec.tcgen05))
 
     @onlyBackends(["cute"])
-    def test_cute_tcgen05_cluster_m2_edge_k_tail_bk_requires_tail(self) -> None:
+    def test_cute_tcgen05_cluster_m2_edge_k_tail_tiles(self) -> None:
         valid_tail = Tcgen05ClusterM2SearchConstraints(
             static_k=5000,
             max_k_tiles=TCGEN05_TWO_CTA_MAX_K_TILES,
@@ -13769,19 +13769,20 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 valid_tail,
             )
         )
-        for static_k in (64, 128, 256):
+        # K = 192 is a tile of 128 and a tail, or three whole tiles of 64.
+        for static_k, valid in ((64, ()), (128, (64,)), (192, (64, 128))):
             with self.subTest(static_k=static_k):
                 constraints = Tcgen05ClusterM2SearchConstraints(
                     static_k=static_k,
                     max_k_tiles=TCGEN05_TWO_CTA_MAX_K_TILES,
                     allow_edge_k_tail_family=True,
                 )
-                self.assertFalse(
-                    repair.cluster_m2_bk_is_valid(
-                        TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
-                        constraints,
-                    )
+                tiles = tuple(
+                    bk
+                    for bk in (32, 64, 128, 256)
+                    if repair.cluster_m2_bk_is_valid(bk, constraints)
                 )
+                self.assertEqual(tiles, valid)
 
         k_fragment = MagicMock()
         k_fragment.low = 16
