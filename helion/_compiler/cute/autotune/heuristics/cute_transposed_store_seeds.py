@@ -532,7 +532,13 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         such a tile 2 KB or less.  Where the loads are alike too, they get one on up to
         two warps: two lines of y, and as many z as fill ``SHORT_ROW_TILE_BYTES``.  Rows
         of 8 bf16: 2 z by 128 y by 8 x.  (With 4 or 8 fp32 a row, that tile is no faster
-        than the others.)
+        than the others.)  Of 3, 5, 7, ... z the last of those tiles would hold one
+        beyond the tensor, and the mask for it keeps all loads out of shared memory.
+        There it is 1 z by 256 y by 8 x, where there are 256 y and the first load along y
+        takes packets of 4 bytes.  (A single z keeps 128 y, which was up to 1.14 times as
+        fast.  Rows of 383 bf16, which load one by one, were up to 1.15 times as fast with
+        2 z by 128 y.  Loads of 4 bytes keep 4 z by 64 y: start configs without shared
+        memory were as fast as either tile.)
 
         Rows that take packets of 8 bytes only, such as 100 bf16, get the tiles above
         with single values, and one more with these packets: a line of y by a line of
@@ -610,7 +616,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         row = next_power_of_2(columns)
         stores_alike = cls._alike(env, device_ir, store, "store")
 
-        def loads(size: int) -> int | None:
+        def loads(
+            size: int, dtypes: Container[torch.dtype] = _CUTE_VECTOR_DTYPES
+        ) -> int | None:
             return cls._packet(
                 env,
                 device_ir,
@@ -620,6 +628,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 size,
                 store.load_masked,
                 store.load_shifted,
+                dtypes,
             )
 
         lined = vector
@@ -646,8 +655,23 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             and cls._alike(env, device_ir, store, "load")
         ):
             height = min(2 * line, tall)
-            z = cls.SHORT_ROW_TILE_BYTES // (itemsize * row * height)
-            tiles.append((max(1, z), height, row, 2 * warp, vector, more))
+            z = max(1, cls.SHORT_ROW_TILE_BYTES // (itemsize * row * height))
+            extent = env.block_sizes[store.batch[-1]].size
+            z_block, y_block = (
+                spec.block_sizes.block_id_lookup(b) for b in (store.batch[-1], y)
+            )
+            if (
+                isinstance(extent, int)
+                and extent > 1
+                and extent % z
+                and store.load_tensor.dtype.itemsize == 2
+                and loads(PACKET_BYTES // 4, _CUTE_VECTOR_UNROLL_DTYPES)
+                and z_block.min_size == 1
+                and z * height <= min(rows, tall, y_block.max_size)
+            ):
+                # The last tile would hold z beyond the tensor.
+                z, height = 1, z * height
+            tiles.append((z, height, row, 2 * warp, vector, more))
         if widest > vector and row * itemsize >= cls.STAGED_LINE_BYTES and stores_alike:
             width = cls.STAGED_LINE_BYTES // itemsize
             tiles.append((1, line, width, 4 * warp, widest, more))
