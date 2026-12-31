@@ -9,6 +9,8 @@ copies are gone.
 from __future__ import annotations
 
 import ast
+from functools import partial
+import itertools
 
 import pytest
 from torch.fx.immutable_collections import immutable_list
@@ -1689,6 +1691,21 @@ def test_exposed_reads_pins_interchanged_store_dce(case: str) -> None:
         statements, defines=_single_assigned, loops="opaque", branches="opaque"
     )
     assert sorted(got) == LEGACY_EXPOSED_TABLE[case]["isd"]
+
+
+def test_exposed_reads_of_one_statement_after_another() -> None:
+    for read, case in itertools.product(
+        (
+            partial(exposed_reads, renames={"y": "Y", "a": "A"}),
+            partial(exposed_reads, defines="writes", loops="runs_once"),
+        ),
+        STATEMENT_CASES.values(),
+    ):
+        statements = ast.parse(case).body
+        after: frozenset[str] = frozenset()
+        for statement in reversed(statements):
+            after = read([statement], after=after)
+        assert after == read(statements), case
 
 
 @pytest.mark.parametrize("case", sorted(STATEMENT_CASES))

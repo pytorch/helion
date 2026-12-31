@@ -936,6 +936,7 @@ def exposed_reads(
     statements: Sequence[ast.AST],
     *,
     defined: Collection[str] = (),
+    after: Collection[str] = (),
     renames: Mapping[str, str] | None = None,
     reads: Callable[[ast.AST], Collection[str]] = _rw_reads,
     defines: DefinesPolicy | Callable[[ast.AST], Collection[str]] = "assign",
@@ -958,6 +959,9 @@ def exposed_reads(
     ``"runs_once"`` visits the body the same way but afterwards defines what
     the loop defines (the body ran at least once).  A ``while`` is only
     visited under ``"may_skip"``.
+
+    ``after`` are names read behind ``statements``, which are exposed unless
+    ``statements`` define them.
     """
     renames = renames or {}
 
@@ -983,7 +987,11 @@ def exposed_reads(
             result |= defined_by(statement)
         return result
 
-    def walk(block: Sequence[ast.AST], defined: frozenset[str]) -> frozenset[str]:
+    def walk(
+        block: Sequence[ast.AST],
+        defined: frozenset[str],
+        after: frozenset[str] = frozenset(),
+    ) -> frozenset[str]:
         exposed: set[str] = set()
         for statement in block:
             if branches == "analyze" and isinstance(statement, ast.If):
@@ -1012,9 +1020,9 @@ def exposed_reads(
             else:
                 exposed |= canonical(reads(statement)) - defined
                 defined |= defined_by(statement)
-        return frozenset(exposed)
+        return frozenset(exposed | (after - defined))
 
-    return walk(statements, frozenset(defined))
+    return walk(statements, frozenset(defined), canonical(after))
 
 
 def live_in(
