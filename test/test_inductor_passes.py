@@ -34,6 +34,7 @@ from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.exc import InductorError
 from torch._inductor.fx_passes import pad_mm
 from torch._inductor.fx_passes import post_grad as inductor_post_grad
 from torch._inductor.graph import GraphLowering
@@ -2890,6 +2891,55 @@ class TestIndependentMatmul(TestCase):
             x = cuda_tensor(m, 4096, dtype=torch.bfloat16)
             (source,) = helion_sources(fn, x, w, u)
             self.assertIn(f"hl.tile({grid})", source)
+
+    def test_one_row_beside_a_reduction(self):
+        # The mean and the product share a kernel, whose tiles have an axis for the one
+        # row of x or channel of q. An operand computed from the mean or softmax has it.
+        def centered(x, v):
+            return x @ (v - v.mean(-1, keepdim=True)).mT
+
+        def attention(q, v):
+            return F.scaled_dot_product_attention(q, v + 1, v + 1)
+
+        for fn, dim, *sizes in (
+            (centered, -3, (2, 3, 1, 408), (2, 3, 64, 408)),
+            (attention, -1, (2, 300, 1), (2, 300, 1)),
+        ):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(fn=fn.__name__, dtype=dtype):
+                    args = [cuda_tensor(*size, dtype=dtype) for size in sizes]
+                    (source,) = helion_sources(fn, *args)
+                    # The dot reads the operand without that axis.
+                    dropped = re.findall(
+                        rf"(tmp\d+) = torch\.amax\(tmp\d+, {dim}\)\n", source
+                    )
+                    dot = re.search(r"torch\.b(?:addb)?mm\((.*)\)", source)[1]
+                    self.assertTrue(set(dropped) & set(dot.split(", ")), source)
+
+        def largest(x, v):
+            return x.amax(-1, keepdim=True).expand(-1, 408) @ v
+
+        # The dot of one column reads the largest of a row as tmp1.expand(tile_y, rdim).
+        # tmp1 is [tile_y, 1]: a dim of 1 has no axis to drop.
+        x, v = cuda_tensor(300, 408), cuda_tensor(408, 1)
+        (source,) = helion_sources(largest, x, v)
+        self.assertRegex(source, r"= torch\.mm\(tmp\d+, tmp\d+\)")
+
+        # An axis of more elements stays. y @ w.t() has rows of both matrices of y on
+        # tile_y, and b a matrix for each: in2[tile_y // 129, tile_r, tile_x]. A
+        # torch.amax over its rows would compile, to wrong products.
+        def batch_beside_shared(x, w, b):
+            y = x * 0.5
+            return y @ w.t(), y @ b
+
+        x = cuda_tensor(2 * 129 * 76).as_strided((2, 129, 76), (9804, 1, 129))
+        w, b = cuda_tensor(128, 76), cuda_tensor(2, 76, 128)
+        try:
+            sources = helion_sources(batch_beside_shared, x, w, b)
+        except InductorError as error:
+            self.assertIn("Cannot broadcast Helion", str(error))
+        else:
+            self.assertNotIn("torch.amax(", "".join(sources))
 
     def test_distinct_weight_views(self):
         def fn(x, w):
