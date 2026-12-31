@@ -7,6 +7,8 @@ from ....._utils import next_power_of_2
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
+from ...lane_memory_order import unversioned_aot_holds_the_code
+from ...lane_memory_order import unversioned_aot_holds_the_code_of
 from ...staged_stores import PACKET_BYTES
 from .cute import _seq_config_list
 
@@ -129,9 +131,10 @@ class CuteTransposedSumSeedsHeuristic(AutotunerHeuristic):
         spec = env.config_spec
         axes = cls._axes(spec)
         # An unversioned AOT bundle launches the code for inputs at any address, where
-        # the packets that fill the image may not be aligned. A cache of such bundles
-        # that takes the binding later has the seeds ranked again.
-        if axes is None or spec.unversioned_aot_code:
+        # the packets that fill the image may not be aligned, a stage's with its
+        # kernel's. A cache of such bundles that takes the binding later has the seeds
+        # ranked again.
+        if axes is None or unversioned_aot_holds_the_code(env):
             return []
         spec.seeds_rest_on_addresses = True
         tile, summed = axes.tile, axes.summed
@@ -261,7 +264,7 @@ def sums_without_an_image(spec: ConfigSpec) -> tuple[dict[str, object], ...]:
     axes = CuteTransposedSumSeedsHeuristic._axes(spec)
     if (
         axes is None
-        or spec.unversioned_aot_code
+        or unversioned_aot_holds_the_code_of(spec)
         or not spec.cute_strided_reduction_sites
     ):
         return ()

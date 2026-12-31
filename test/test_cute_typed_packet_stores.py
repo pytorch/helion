@@ -164,6 +164,15 @@ def test_unversioned_aot_declines_input_backed_typed_store_packet(
     assert "_cute_store_u64_vec" not in code
     assert ").store(" in code
 
+    # A stage of a kernel that such a bundle holds is held with it: its own
+    # config spec does not say so, the waiting kernel's does.
+    with cpu_render_target():
+        held = cpu_bind(_store_by_dtype, (torch.empty(64, dtype=dtype),))
+        held.config_spec.unversioned_aot_owner = True
+        with held.env, held.env.suspend():
+            assert bound.to_code(cfg) == code
+        assert bound.to_code(cfg) != code
+
     # Fresh compiler-allocated outputs stay vectorized under unversioned AOT.
     with cpu_render_target():
         bound_alloc = cpu_bind(
@@ -540,7 +549,9 @@ def test_subwarp_nonpow2_index_group_seeds_full_cta_flattened() -> None:
 
     # Non-power-of-two inner axis that already achieves full 16B vectorization
     # (extent 48 -> vec = 8 == full_vec) or wide inner axis (extent 384 ->
-    # nt = 64 >= 32) does not trigger the sub-warp flattened fallback.
+    # nt = 64 >= 32) does not trigger the sub-warp flattened fallback.  (Its
+    # flattened seeds are the full-packet tiles under proven bounds alone,
+    # another family: ``_proven_flat_tile_seeds``.)
     for inner_x in (48, 384):
         base_skip = torch.empty((16, 4, inner_x * 2), dtype=torch.bfloat16)
         w0 = torch.as_strided(
@@ -556,6 +567,7 @@ def test_subwarp_nonpow2_index_group_seeds_full_cta_flattened() -> None:
             )
             assert not any(
                 s.config.get("flatten_loops") == [True]
+                and not s.config.get("cute_proven_bounds")
                 for s in bound_skip.config_spec.compiler_seed_configs
             )
 

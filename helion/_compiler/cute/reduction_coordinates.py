@@ -37,6 +37,7 @@ from ..inductor_lowering import ReductionLowering
 from ..matmul_utils import matmul_contraction_block_ids
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from .indexing import is_cute_unit_stride_iota_index
+from .lane_memory_order import unversioned_aot_holds_the_code
 from .matmul_utils import SHAPE_QUERY_TARGETS
 
 if TYPE_CHECKING:
@@ -94,11 +95,11 @@ def loads_indexed_packets(config: Config, codegen: GenerateAST, row: int) -> boo
     ``chunk_lanes`` proves them (``cute_indexed_packets``).  A row that is only
     copied, to where an index says, is the affine packet pass's, which stores
     packets through an index as well.  An unversioned AOT bundle launches its code
-    for inputs at any address (``ConfigSpec.unversioned_aot_code``): none there."""
+    for inputs at any address (``unversioned_aot_holds_the_code``): none there."""
     env = CompileEnvironment.current()
     return (
         config.config.get("cute_indexed_packets") is True
-        and not env.config_spec.unversioned_aot_code
+        and not unversioned_aot_holds_the_code(env)
         and env.canonical_block_id(row) not in rows_stored_by_index(codegen)
     )
 

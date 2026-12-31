@@ -59,8 +59,10 @@ from .companion_task_loads import issue_guarded_loads_first
 from .companion_task_loads import keep_rows_in_flight
 from .companion_task_loads import skip_rows_that_store_nothing
 from .device_state import Tcgen05GroupedSchedulerMode
+from .hoist_warp_reduce import refuse_reductions_left_in_a_kernel
 from .materialized_fission_codegen import prepend_missing_imports
 from .state import cute_env_state
+from .state import rendered_lane_reduces
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -898,6 +900,9 @@ def generate_companion_pipeline(
         ]
         consumer_source = roots.consumer.to_code(Config.from_dict(consumer_config))
         plans = list(cute_env_state(roots.consumer.env).resolved_wrapper_plans)
+    # The roots are device functions of one kernel: each root's render has
+    # handed its own to this kernel's.
+    refuse_reductions_left_in_a_kernel(rendered_lane_reduces())
     producers = []
     for producer_source, item in zip(producer_sources, producer_configs, strict=True):
         lane_unroll = item.get("cute_lane_unroll", 1)

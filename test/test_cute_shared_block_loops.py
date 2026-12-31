@@ -177,13 +177,21 @@ def test_every_root_loop_has_packets(sizes: tuple[int, int, int]) -> None:
 
 def test_code_for_any_address_keeps_its_single_elements(tmp_path: Path) -> None:
     # An AOT bundle without versions runs the code for inputs at any address.
-    args = (torch.empty(n, dtype=torch.bfloat16) for n in (256, 256, 132, 132, 64, 64))
-    bound = cpu_bind(_steps, tuple(args))
+    sizes = (256, 256, 132, 132, 64, 64)
+    args = tuple(torch.empty(n, dtype=torch.bfloat16) for n in sizes)
+    bound = cpu_bind(_steps, args)
     bound.config_spec.unversioned_aot_owner = True
     code = bound.to_code(_PACKETS)
     assert "cute.arch.load(" not in code
     assert "_cute_store_u16_vec" not in code
     generate_standalone_file("_steps", [code], "", tmp_path)
+    # A stage of that kernel is a binding of its own, rendered while the kernel's
+    # environment waits: its config spec does not carry the flag, the kernel's does.
+    stage = cpu_bind(_steps, args)
+    assert not stage.config_spec.unversioned_aot_code
+    with bound.env, bound.env.suspend():
+        assert stage.to_code(_PACKETS) == code
+    assert "cute.arch.load(" in stage.to_code(_PACKETS)
 
 
 @helion.kernel(

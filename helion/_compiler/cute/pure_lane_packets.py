@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from .cache_policy_loads import CachePolicy
+    from .lane_memory_order import MemoryFacts
     from .state import UnevenTile
 
 _PACKET_GLOBALS = _GLOBALS | {"ir"}
@@ -297,6 +298,9 @@ class _PacketVectorizer(_Vectorizer):
         renames: Mapping[str, str] | None = None,
         fixed_bases: bool = False,
         uneven_tiles: Mapping[str, UnevenTile] | None = None,
+        extents: dict[str, int] | None = None,
+        memory: MemoryFacts | None = None,
+        moved: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__(
             body,
@@ -317,6 +321,9 @@ class _PacketVectorizer(_Vectorizer):
             renames=renames,
             fixed_bases=fixed_bases,
             uneven_tiles=uneven_tiles,
+            extents=extents,
+            memory=memory,
+            moved=moved,
         )
         self.read_counts = Counter(
             node.id

@@ -21,6 +21,7 @@ from ..tile_strategy import PerThreadFlattenedTileStrategy
 from .coalesced_transpose_copy import _static_extent
 from .coalesced_transpose_copy import _symnode_bid
 from .emitters.memory_access import _cute_scalar_pointer_expr
+from .lane_memory_order import unversioned_aot_holds_the_code
 from .memory_ops import cute_tensor_base_is_aligned
 from .packet_access import render_packet_load
 from .promote_output_axis import _access_tensor
@@ -42,7 +43,7 @@ def direct_row_io(
     from its stand-in during tracing. Keep both on the original paths.
     """
     if (
-        env.config_spec.unversioned_aot_code
+        unversioned_aot_holds_the_code(env)
         or not env.config_spec.pointwise_facts
         or len(ir.root_ids) != 1
     ):

@@ -56,6 +56,31 @@ The contract is the kernel attribute ``DEFER_WAIT_ATTRIBUTE``
 (``pdl_release``): the name of the mode parameter, its position among the
 launch arguments, and the positions of the tensor arguments with whether the
 kernel may write each.
+``cute_pdl_detach`` goes one step further with the same contract. The
+deferred wait only lets a kernel read ahead: it is still launched by the
+kernel before it and completes behind it, so a kernel that follows two small
+ones it has nothing to do with starts two launches late. With the knob the
+contract says ``detach``, and the launcher makes a captured launch depend,
+in the graph, on the nearest launches that it is not independent of (one
+writes a storage the other reads or writes) instead of on the launch
+ahead of it, which it leaves beside it
+(``helion.runtime.cute.capture_pdl``: ``CaptureGuard.detach_plan``). The
+kernel's code is the same either way.
+
+Two launches that leave each other write in an order the stream did not
+give them. No kernel of the graph can tell (whatever writes a storage of
+either, or reads one that either writes, is ordered with it), but a kernel
+that does more than
+load and store can make the order visible outside the graph: an atomic
+with a release ordering publishes what the kernels before it wrote, and a
+remote barrier or copy acts on another device. The contract therefore says
+``plain`` for a kernel whose effects are loads and stores of its tensor
+arguments alone (``only_loads_and_stores``, and no atomic or print in the
+finished kernel: ``calls_more_than_memory``), and only such a launch
+leaves another or is left. A launch of a kernel without it is also one
+that the launch behind it waits for at entry: an atomic that acquires
+what another stream releases orders the kernels behind it by more than
+the storages it writes.
 """
 
 from __future__ import annotations
@@ -66,7 +91,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ...language import atomic_ops
+from ...language import distributed_ops
 from ...language import memory_ops
+from ...language.device_print import device_print
 from ..ast_extension import statement_from_string
 from ..device_function import ConstExprArg
 from ..device_function import SymbolArgument
@@ -79,6 +107,7 @@ from .idle_blocks import END_BLOCK
 from .passes.pdl import _late_pdl_wait_names
 from .passes.pdl import pdl_applies
 from .pdl_release import CUTE_PDL_DEFER_WAIT_KEY
+from .pdl_release import CUTE_PDL_DETACH_KEY
 from .pdl_release import DEFER_WAIT_ATTRIBUTE
 from .register_loads import _host_memory_effects
 from .register_loads import has_opaque_inline_asm
@@ -104,7 +133,23 @@ class DeferredWait:
 
     mode: str
     written: frozenset[str]
+    # Whether the kernel's effects are loads and stores alone
+    # (``only_loads_and_stores``; once ``finalize`` granted the contract,
+    # also of the finished kernel: ``calls_more_than_memory``).
+    plain: bool = False
     granted: bool = False
+
+
+def _graphs_read(graphs: Sequence[GraphInfo]) -> list[GraphInfo]:
+    """The graphs whose effects are the kernel's: those the roots reach
+    through control flow and every helper graph the kernel holds.  A combine
+    function's statements are inlined where its ``hl.reduce`` is lowered
+    (``reduce_ops._inline_combine``), and no control-flow edge leads to
+    them."""
+    return [
+        *reachable_graphs(list(graphs)),
+        *(info for info in graphs if isinstance(info, HelperFunctionGraphInfo)),
+    ]
 
 
 def written_tensor_arguments(
@@ -116,18 +161,8 @@ def written_tensor_arguments(
     memory cannot be named by a tensor argument (a store or a load through
     a stack tensor's pointers: the launcher sees the pointer table, never
     the buffers it points to) or inline assembly outside the scalar envelope
-    could hide one.
-
-    The graphs read are those the roots reach through control flow and
-    every helper graph the kernel holds: a combine function's statements
-    are inlined where its ``hl.reduce`` is lowered
-    (``reduce_ops._inline_combine``), and no control-flow edge leads to
-    them."""
-
-    reachable = [
-        *reachable_graphs(list(graphs)),
-        *(info for info in graphs if isinstance(info, HelperFunctionGraphInfo)),
-    ]
+    could hide one.  The graphs read are ``_graphs_read``'s."""
+    reachable = _graphs_read(graphs)
     if has_opaque_inline_asm(reachable):
         return None
     storages = set()
@@ -149,30 +184,75 @@ def written_tensor_arguments(
     )
 
 
-def _plain_arguments(codegen: GenerateAST) -> bool:
-    """Whether the kernel's arguments are its tensors and plain scalars: no
-    host wrapper plan or wrapper-only parameter, no extra or prologue
-    parameter, no random number stream or scratch argument, no tensor
-    descriptor, no output that a generated epilogue writes (the partial
-    sums of ``cute_host_paired_sum="epilogue"``, whose stores no graph
-    holds), no tensor argument that a lowering added on its own (the
-    semaphore of a persistent kernel's grid barrier, which
+def only_loads_and_stores(graphs: Sequence[GraphInfo]) -> bool:
+    """Whether the kernel's effects are loads and stores of global memory
+    alone: no atomic, no distributed operation (a remote barrier, an
+    asynchronous remote copy) and no device print.
+
+    The order in which two such kernels that are independent write can be
+    told by nothing that is ordered behind them. An atomic with a release
+    ordering publishes the writes of the kernels launched before it to a
+    reader that is not ordered at all (another stream's kernel that spins
+    on it, another device, the host), and one that acquires waits for such
+    a release; a distributed operation acts on another device; a print
+    shows its place among the other kernels' prints. A kernel with any of
+    them keeps its place in the stream (``cute_pdl_detach``), and the
+    kernel behind it waits for it at entry. The graphs read are
+    ``_graphs_read``'s."""
+    return not any(
+        node.op == "call_function"
+        and (
+            node.target in atomic_ops.ATOMIC_OPS
+            or node.target is device_print
+            or getattr(node.target, "__module__", None) == distributed_ops.__name__
+        )
+        for info in _graphs_read(graphs)
+        for node in info.graph.nodes
+    )
+
+
+def calls_more_than_memory(definition: ast.AST) -> bool:
+    """Whether the finished kernel calls an atomic operation or prints:
+    what the kernel's source calls (``only_loads_and_stores`` sees those in
+    the graphs), or what a lowering made of a store. Such a kernel is not
+    one of loads and stores alone either. Told by the names of the
+    functions it calls (``cute.arch.atomic_add``, the ``_cute_atomic_*``
+    helpers, ``cute.printf``)."""
+    for node in ast.walk(definition):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        name = (
+            function.attr
+            if isinstance(function, ast.Attribute)
+            else function.id
+            if isinstance(function, ast.Name)
+            else ""
+        ).lower()
+        if "atomic" in name or name == "printf":
+            return True
+    return False
+
+
+def tensors_are_arguments(codegen: GenerateAST) -> bool:
+    """Whether the kernel reaches the caller's memory through the tensor
+    arguments its graphs name alone: no host wrapper plan or wrapper-only
+    parameter, no extra or prologue parameter, no scratch argument, no
+    tensor descriptor, no output that a generated epilogue writes (the
+    partial sums of ``cute_host_paired_sum="epilogue"``, whose stores no
+    graph holds) and no tensor argument that a lowering added on its own
+    (the semaphore of a persistent kernel's grid barrier, which
     ``program_id`` appends and ``grid_barrier`` adds into with no graph
-    node: ``written_tensor_arguments`` speaks of the tensors the graphs
-    name, ``DeviceFunction.tensor_arg``'s, and of no other), and not the
-    tcgen05 entry-wait path.
-
-    ``reserve`` asks ahead of the launch call and ``finalize`` asks again on
-    the finished kernel: the device-body passes run between the two, and a
-    lowering of theirs can give the kernel a wrapper plan and parameters of
-    its own (the gathered pipeline's TMA descriptors, which
-    ``passes.pipeline`` appends to the signature, behind the mode)."""
-
+    node).  Each of those is a tensor the device function takes under a
+    name that is no ``TensorArg``, or a store ``written_tensor_arguments``
+    does not see: it speaks of the tensors the graphs name,
+    ``DeviceFunction.tensor_arg``'s, and of no other.  The seed buffer of a
+    random number stream is none: the generated wrapper allocates it for
+    the call and the kernel only loads it."""
     fn = codegen.device_function
     traced = {id(argument) for argument in fn._tensor_args.values()}
     return not (
-        fn.cute_state.tcgen05.pdl_entry_wait
-        or any(
+        any(
             isinstance(argument, TensorArg) and id(argument) not in traced
             for argument in fn.arguments
         )
@@ -180,10 +260,27 @@ def _plain_arguments(codegen: GenerateAST) -> bool:
         or fn.wrapper_only_params
         or codegen._extra_params
         or fn.sourceless_prologue_params
-        or fn.has_rng_ops()
         or fn._scratch_args
         or fn._tensor_descriptor_args
         or cute_codegen_state(codegen).partial_sums
+    )
+
+
+def _plain_arguments(codegen: GenerateAST) -> bool:
+    """Whether the kernel's arguments are its tensors and plain scalars
+    (``tensors_are_arguments``), with no random number stream, and not the
+    tcgen05 entry-wait path.
+
+    ``reserve`` asks ahead of the launch call and ``finalize`` asks again on
+    the finished kernel: the device-body passes run between the two, and a
+    lowering of theirs can give the kernel a wrapper plan and parameters of
+    its own (the gathered pipeline's TMA descriptors, which
+    ``passes.pipeline`` appends to the signature, behind the mode)."""
+    fn = codegen.device_function
+    return (
+        tensors_are_arguments(codegen)
+        and not fn.cute_state.tcgen05.pdl_entry_wait
+        and not fn.has_rng_ops()
     )
 
 
@@ -211,7 +308,9 @@ def reserve(codegen: GenerateAST) -> None:
     fn.arguments.append(SymbolArgument(mode, "0"))
     # Only ``finalize`` names it in the body.
     fn.placeholder_args.add(mode)
-    fn.cute_state.lanes.pdl_deferred_wait = DeferredWait(mode, written)
+    fn.cute_state.lanes.pdl_deferred_wait = DeferredWait(
+        mode, written, only_loads_and_stores(codegen.codegen_graphs)
+    )
 
 
 def _mentions(statement: ast.AST, names: frozenset[str]) -> bool:
@@ -328,7 +427,13 @@ def finalize(fn: DeviceFunction, definition: ast.FunctionDef) -> None:
     with SyntheticLocation():
         body.insert(first, statement_from_string(f"if {mode} != 0:\n    {_WAIT}"))
         body[entry] = statement_from_string(f"if {mode} == 0:\n    {_WAIT}")
-    fn.cute_state.lanes.pdl_deferred_wait = dataclasses.replace(deferred, granted=True)
+    fn.cute_state.lanes.pdl_deferred_wait = dataclasses.replace(
+        deferred,
+        granted=True,
+        # (of the finished definition, which ``contract_statements`` is not
+        # given)
+        plain=deferred.plain and not calls_more_than_memory(definition),
+    )
 
 
 def contract_statements(fn: DeviceFunction) -> list[ast.stmt]:
@@ -358,6 +463,10 @@ def contract_statements(fn: DeviceFunction) -> list[ast.stmt]:
         "tensor_idx": [positions[argument.name] for argument in tensors],
         "stored": [argument.name in deferred.written for argument in tensors],
     }
+    if deferred.plain:
+        contract["plain"] = True
+        if fn.config.config.get(CUTE_PDL_DETACH_KEY) is True:
+            contract["detach"] = True
     with SyntheticLocation():
         return [
             statement_from_string(f"{fn.name}.{DEFER_WAIT_ATTRIBUTE} = {contract!r}")

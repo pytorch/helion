@@ -4,8 +4,10 @@ kernel's, and that of a kernel with a deferred dependency wait
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import threading
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
@@ -16,11 +18,24 @@ from .capture_pdl import LaunchEffects
 from .capture_pdl import StorageRange
 from .capture_pdl_cuda import CaptureSnapshot
 from .capture_pdl_cuda import CudaCaptureDriver
+from .capture_pdl_cuda import DetachedLaunch
+from .capture_pdl_cuda import begin_detached_launch
 from .capture_pdl_cuda import finish_capture_launch
+from .capture_pdl_cuda import finish_detached_launch
 from .launch_caches import LAST_LAUNCH_CACHE_ATTRIBUTE
 from .launch_caches import track_cuda_graph_cache_entry
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 _LOCAL = threading.local()
+
+
+def side_launch_stream() -> int | None:
+    """The stream the launch that this thread is enqueuing goes to instead
+    of the current one: the side stream of a detached launch
+    (``PendingCaptureLaunch.enqueuing``), None for every other launch."""
+    return getattr(_LOCAL, "side_stream", None)
 
 
 @dataclass(frozen=True)
@@ -34,6 +49,42 @@ class PendingCaptureLaunch:
     # The launch device's SM count for a kernel that reads its head start
     # from the wait-mode argument, else zero.
     head_start_sms: int = 0
+    # A launch that leaves the launches it is independent of
+    # (``cute_pdl_detach``) is enqueued on a stream of its own
+    # (``enqueuing``); and whether ``effects`` hold every storage the kernel
+    # touches and it does nothing else an observer could tell the order of,
+    # so that a later launch may leave this one. Without the latter (a
+    # kernel with the deferred wait that does more than load and store) the
+    # guard keeps no record of the launch at all, and the launch behind it
+    # waits for it at entry (``anchors``).
+    detached: DetachedLaunch | None = None
+    detachable: bool = False
+    anchors: bool = True
+
+    @contextlib.contextmanager
+    def enqueuing(self) -> Iterator[None]:
+        """Around the enqueue: a detached launch goes to its side stream
+        (``side_launch_stream``, which the launcher asks when it samples
+        the stream of a launch). An enqueue that raises is brought back
+        behind the capturing stream all the same
+        (``finish_detached_launch``, with every edge it was captured with),
+        so that whatever the side stream captured is ordered as on the
+        capturing stream; the guard keeps no record of it."""
+        if self.detached is None:
+            yield
+            return
+        _LOCAL.side_stream = self.detached.side
+        try:
+            yield
+        except BaseException:
+            _LOCAL.side_stream = None
+            with torch.cuda.device(self.device):
+                finish_detached_launch(
+                    self.driver, self.before, self.detached, leave=False
+                )
+            raise
+        finally:
+            _LOCAL.side_stream = None
 
     def finish(self) -> None:
         # Both snapshots and the parameter update must use the launch context,
@@ -46,6 +97,9 @@ class PendingCaptureLaunch:
                 self.effects,
                 self.parameter_sizes,
                 head_start_sms=self.head_start_sms,
+                detached=self.detached,
+                detachable=self.detachable,
+                anchors=self.anchors,
             )
         nodes = self.guard.captures.get(self.before.key)
         if nodes is not None:
@@ -55,6 +109,17 @@ class PendingCaptureLaunch:
             key = self.before.key
             track_cuda_graph_cache_entry(
                 self.guard, "captures", key, nodes, (), key.capture_id
+            )
+        launches = self.guard.launches.get(self.before.key)
+        if launches is not None:
+            # (what later launches of the capture may leave: released with it)
+            track_cuda_graph_cache_entry(
+                self.guard,
+                "launches",
+                self.before.key,
+                launches,
+                (),
+                self.before.key.capture_id,
             )
 
 
@@ -117,6 +182,20 @@ def _deferred_wait_contract(
     ):
         return None
     return mode, tuple(tensors), tuple(stored)
+
+
+def _detach_contract(kernel: object) -> tuple[bool, bool]:
+    """``(detaches, detachable)`` of a kernel with a deferred dependency
+    wait: whether a captured launch of it may leave the launches it is
+    independent of (``cute_pdl_detach``: the contract's ``detach``), and
+    whether a later launch may leave it. Both need the contract's
+    ``plain``: the kernel's only effects are loads and stores of its tensor
+    arguments (``pdl_defer_wait.finalize``), so that the order of its
+    writes among launches it is independent of is not observable."""
+    contract = getattr(cast("Any", kernel), DEFER_WAIT_ATTRIBUTE, None)
+    if not isinstance(contract, dict) or contract.get("plain") is not True:
+        return False, False
+    return contract.get("detach") is True, True
 
 
 def has_capture_contract(kernel: object) -> bool:
@@ -224,13 +303,25 @@ def _prepare_deferred_wait_launch(
         before = driver.snapshot(stream)
     if before is None:
         return None
+    effects = LaunchEffects(tuple(reads), tuple(writes))
+    # Every access of the kernel to global memory is through these tensors
+    # (``pdl_defer_wait.written_tensor_arguments``), so a later launch can
+    # tell whether it is independent of this one.
+    detaches, detachable = _detach_contract(kernel)
+    detached = None
+    if detaches:
+        with torch.cuda.device(device):
+            detached = begin_detached_launch(driver, guard, before, effects)
     return PendingCaptureLaunch(
         driver,
         guard,
         before,
-        LaunchEffects(tuple(reads), tuple(writes)),
+        effects,
         tuple(parameter_sizes),
         device,
+        detached=detached,
+        detachable=detachable,
+        anchors=detachable,
     )
 
 

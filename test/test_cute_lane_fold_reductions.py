@@ -41,6 +41,15 @@ from helion._testing.cute_batch_norm import batch_norm_reference
 from helion._testing.cute_batch_norm import batch_norm_training
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import tcgen05_mma_support
+from helion._testing.cute_lane_fold import centered_rows
+from helion._testing.cute_lane_fold import copy_config as _copy_config
+from helion._testing.cute_lane_fold import copy_inputs as _copy_inputs
+from helion._testing.cute_lane_fold import device_loop_body as _device_loop_body
+from helion._testing.cute_lane_fold import fold_sites as _sites
+from helion._testing.cute_lane_fold import lane_body as _lane_body
+from helion._testing.cute_lane_fold import new_var_factory as _new_var_factory
+from helion._testing.cute_lane_fold import online_softmax_rows_copy
+from helion._testing.cute_lane_fold import online_softmax_rows_two_copies
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -191,25 +200,6 @@ def _config(block_n: int, threads: int, vec: int, **extra: object) -> helion.Con
         cute_lane_layouts=["blocked", "strided"],
         **extra,
     )
-
-
-def _device_loop_body(code: str) -> str:
-    """The text of the ``hl.tile(n)`` device loop."""
-    tree = ast.parse(code)
-    kernel = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
-    )
-    loops = [
-        node
-        for node in ast.walk(kernel)
-        if isinstance(node, ast.For)
-        and isinstance(node.target, ast.Name)
-        and node.target.id.startswith("tile_offset_")
-    ]
-    assert len(loops) == 1, [ast.unparse(loop.target) for loop in loops]
-    return ast.unparse(loops[0])
 
 
 # --------------------------------------------------------------------------
@@ -565,54 +555,6 @@ def test_folded_cluster_sites_keep_two_exchanges(_cpu_only) -> None:
 
 # --------------------------------------------------------------------------
 # The pass on hand-written bodies
-
-
-def _lane_body(extra: str = "", consumer: str = "m = v_2") -> list[ast.stmt]:
-    source = f"""
-for tile_offset_1 in range(0, 16384, 4096):
-    _lane_unroll_loads_0 = []
-    for lane_1 in cutlass.range_constexpr(2):
-        lane_base_1 = tile_offset_1 + (cutlass.Int32(lane_1) * 128 + tid) * 16
-        vec = cute.arch.load(ptr + lane_base_1, ir.VectorType.get([16], cutlass.Uint16.mlir_type))
-        _lane_unroll_loads_0.append(vec)
-    for lane_1 in cutlass.range_constexpr(2):
-        lane_base_1 = tile_offset_1 + (cutlass.Int32(lane_1) * 128 + tid) * 16
-        vec = _lane_unroll_loads_0[lane_1]
-        strided_lane = cutlass.Int32(cute.arch.thread_idx()[0])
-        acc = cutlass.Float32(float('-inf'))
-        for vec_lane_1 in cutlass.range_constexpr(16):
-            v_0 = cutlass.Float32(cutlass.Uint16(vec[vec_lane_1]).bitcast(cutlass.BFloat16))
-            acc = cute.arch.fmax(acc, v_0, nan=True)
-        red = _cute_grouped_reduce_shared_two_stage(acc, 'max', cutlass.Float32(float('-inf')), strided_lane, strided_lane % 128, 0, pre=1, group_span=128, group_count=1)
-        amax = cutlass.Float32(red)
-        v_2 = cute.math.max(cutlass.Float32(m), cutlass.Float32(amax), propagate_nan=True)
-        {extra}
-        {consumer}
-"""
-    return ast.parse(source).body
-
-
-def _sites(body: list[ast.stmt], lane: str = "lane_1") -> dict[str, set[str]]:
-    return {
-        lane: {
-            fold_site_key(node)
-            for stmt in body
-            for node in ast.walk(stmt)
-            if isinstance(node, ast.Call)
-            and ast.unparse(node.func)
-            in ("_cute_grouped_reduce_shared_two_stage", "_cute_grouped_reduce_warp")
-        }
-    }
-
-
-def _new_var_factory():
-    counter = [0]
-
-    def new_var(name: str) -> str:
-        counter[0] += 1
-        return f"{name}{counter[0]}"
-
-    return new_var
 
 
 def test_pass_rewrites_the_compute_loop_only() -> None:
@@ -1165,6 +1107,91 @@ class TestCuteLaneFoldReductionsCuda(TestCase):
         torch.testing.assert_close(
             out, torch.logsumexp(x.float(), dim=-1), rtol=1e-4, atol=1e-3
         )
+
+    @skipIfRefEager("per-config lane counts and generated code")
+    def test_stores_behind_the_reductions_match(self) -> None:
+        """The elements stored behind an online softmax's reductions, in
+        packets of two, four and eight columns with two to eight packets a
+        thread: the stored sums bit for bit, the statistics as eager's."""
+        torch.manual_seed(0)
+        x, bias = _copy_inputs(DEVICE)
+        values = x.float() + bias.float()
+        expected = torch.logsumexp(values, dim=-1)
+        for vec, extra in (
+            (2, {}),
+            (4, {"cute_store_packet_tiers": True, "cute_tail_peel": True}),
+            (8, {"cute_store_packet_tiers": True, "cute_tail_peel": True}),
+            (8, {}),
+        ):
+            code, (lse, out) = code_and_output(
+                helion.kernel(
+                    online_softmax_rows_copy, backend="cute", static_shapes=True
+                ),
+                (x, bias),
+                **_copy_config(vec, **extra).config,
+            )
+            torch.testing.assert_close(lse, expected, rtol=1e-4, atol=1e-3)
+            self.assertTrue(torch.equal(out, values.to(torch.bfloat16)), (vec, extra))
+            loop = _device_loop_body(code) if not extra else code
+            self.assertIn("_cute_store_u16_vec(", loop)
+
+    @skipIfRefEager("per-config lane counts and generated code")
+    def test_two_stores_behind_the_reductions_match_where_they_are_apart(
+        self,
+    ) -> None:
+        """Two outputs stored behind an online softmax's reductions, in
+        packets of two and eight columns with eight and two packets a
+        thread, and of two columns with one packet a thread on four warps
+        a row: each holds its own store's values bit for bit where the two
+        are tensors of their own.  The loop behind the reductions runs both
+        stores of a lane ahead of the next lane's, and with one packet a
+        thread nothing orders one thread's packet store against another's.
+        So two views of one buffer, where an element that both stores write
+        would keep the later lane's value or either thread's, get no such
+        loop: the V-loop keeps its reductions and the config is refused."""
+        torch.manual_seed(0)
+        x, bias = _copy_inputs(DEVICE)
+        values = x.float() + bias.float()
+        expected = torch.logsumexp(values, dim=-1)
+        kernel = helion.kernel(
+            online_softmax_rows_two_copies, backend="cute", static_shapes=True
+        )
+        buffer = torch.empty(16, 4090 + 32, device=DEVICE, dtype=torch.bfloat16)
+        for vec, extra in (
+            (2, {"block_sizes": [8, 256], "num_threads": [0, 128]}),
+            (2, {}),
+            (8, {}),
+        ):
+            config = _copy_config(vec, **extra).config
+            out, negated = torch.empty_like(x), torch.empty_like(x)
+            code, lse = code_and_output(kernel, (x, bias, out, negated), **config)
+            torch.testing.assert_close(lse, expected, rtol=1e-4, atol=1e-3)
+            self.assertTrue(torch.equal(out, values.to(torch.bfloat16)), (vec, extra))
+            self.assertTrue(
+                torch.equal(negated, (-values).to(torch.bfloat16)), (vec, extra)
+            )
+            self.assertEqual(_device_loop_body(code).count("_cute_store_u16_vec("), 2)
+            with self.assertRaisesRegex(exc.BackendUnsupported, "feeds no reduction"):
+                code_and_output(
+                    kernel, (x, bias, buffer[:, :-32], buffer[:, 32:]), **config
+                )
+
+    @skipIfRefEager("per-config lane counts and generated code")
+    def test_elements_centered_on_their_tiles_sum_match(self) -> None:
+        """``v - sum(v)`` with four columns a packet: the sum is the tile's,
+        not one vector lane's."""
+        torch.manual_seed(0)
+        x = torch.randn(64, 64, device=DEVICE, dtype=torch.float32)
+        expected = x - x.view(64, 4, 16).sum(-1).repeat_interleave(16, dim=1)
+        for vec in (1, 4):
+            _code, out = code_and_output(
+                helion.kernel(centered_rows, backend="cute", static_shapes=True),
+                (x,),
+                block_sizes=[16, 1],
+                num_threads=[4, 1],
+                cute_vector_widths=[vec, 1],
+            )
+            torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
 
     @skipIfRefEager("per-config lane counts and generated code")
     def test_online_softmax_rows_match(self) -> None:

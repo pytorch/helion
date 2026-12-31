@@ -641,11 +641,13 @@ def traced_tensor_test() -> Callable[[torch.Tensor], bool]:
         x = pair[limits.which]
 
     No tensor passes in code of an unversioned AOT bundle, which launches it for inputs
-    at any address."""
+    at any address, nor in the code of a stage of such a bundle's kernel
+    (``lane_memory_order.unversioned_aot_holds_the_code``)."""
     from ..host_function import HostFunction
+    from .lane_memory_order import unversioned_aot_holds_the_code
 
     env, host = CompileEnvironment.current(), HostFunction.current()
-    made = None if env.config_spec.unversioned_aot_code else _made_tensors(host)
+    made = None if unversioned_aot_holds_the_code(env) else _made_tensors(host)
 
     def is_traced(tensor: torch.Tensor) -> bool:
         if made is None:

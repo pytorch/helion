@@ -19,6 +19,7 @@ import torch
 
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_launcher import mock_cute_launcher_runtime
+from helion.runtime.cute import capture_pdl_launch
 from helion.runtime.cute import fast_relaunch
 from helion.runtime.cute import launcher
 from helion.runtime.cute.arg_signature import _CuteLastScalarArgGuard
@@ -1289,6 +1290,40 @@ def test_a_packed_relaunch_is_written_out_as_straight_line_code(
     fastpath.cxx_check = None
     assert fastpath.launch(_fresh_launch()) == (True, 0)
     assert [call[2] for call in entry.calls] == [0xE00, 0xE00]
+
+
+@pytest.mark.cpu_only
+def test_a_detached_launch_relaunches_on_its_side_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A captured launch that leaves the launches it is independent of is
+    enqueued on a side stream (``PendingCaptureLaunch.enqueuing``).  The
+    relaunch of a kernel with the capture contract hands the entry that
+    stream, from its straight-line code as from the general method; a
+    kernel without the contract, which no launch detaches, never asks."""
+    fastpath, entry = _hand_built_fastpath(monkeypatch)
+    assert fastpath.capture_contract
+    assert fastpath.relaunch is not _GENERAL
+    assert capture_pdl_launch.side_launch_stream() is None
+    assert fastpath.launch(_fresh_launch()) == (True, 0)
+    monkeypatch.setattr(capture_pdl_launch._LOCAL, "side_stream", 0xF00, raising=False)
+    assert capture_pdl_launch.side_launch_stream() == 0xF00
+    assert fastpath.launch(_fresh_launch()) == (True, 0)
+    assert [call[2] for call in entry.calls] == [0xD00, 0xF00]
+    assert fastpath.last_raw == 0xF00
+    # The general method, which a launch without the C++ check takes.
+    entry.calls.clear()
+    fastpath.cxx_check = None
+    assert fastpath.launch(_fresh_launch()) == (True, 0)
+    fastpath.capture_contract = False
+    assert fastpath.launch(_fresh_launch()) == (True, 0)
+    assert [call[2] for call in entry.calls] == [0xF00, 0xD00]
+    # The launch behind the detached one is on the current stream again.
+    entry.calls.clear()
+    fastpath.capture_contract = True
+    monkeypatch.setattr(capture_pdl_launch._LOCAL, "side_stream", None)
+    assert fastpath.launch(_fresh_launch()) == (True, 0)
+    assert [call[2] for call in entry.calls] == [0xD00]
 
 
 def _relaunch_outcome(

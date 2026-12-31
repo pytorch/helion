@@ -14,7 +14,9 @@ from helion._compiler.ast_extension import convert
 from helion._compiler.cute.lane_invariant_division import LaunchExtents
 from helion._compiler.cute.lane_invariant_division import _Rewriter
 from helion._compiler.cute.lane_invariant_division import divide_vector_bases
+from helion._testing import DEVICE
 from helion._testing import cpu_render_target
+from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_index_math import flat_channel_code
@@ -303,6 +305,71 @@ def test_a_python_remainder_is_the_base_remainder_plus_the_lane(
         " + vec_lane_0"
     )
     assert (rewritten in result) is divided, result
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _padded_copy(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``constant_pad_nd(x, [0, P])`` into ``out``: the input's rows are
+    shorter than the tile's, so a flattened tile reads the row and the
+    column of its flat index."""
+    rows, cols = out.shape
+    for tile_r, tile_c in hl.tile([rows, cols]):
+        inside = (tile_c.index < x.size(1))[None, :]
+        value = hl.load(x, [tile_r, tile_c], extra_mask=inside)
+        out[tile_r, tile_c] = torch.where(inside, value, 0.0)
+    return out
+
+
+_FLAT_PACKETS: dict[str, object] = {
+    "block_sizes": [16, 64],
+    "flatten_loops": [True],
+    "num_threads": [2, 32],
+    "cute_vector_widths": [1, 8],
+}
+
+
+@pytest.mark.parametrize("proven_bounds", [True, False])
+def test_a_flattened_tiles_packet_takes_one_column_remainder(
+    proven_bounds: bool,
+) -> None:
+    """Rows of 56 columns in packets of eight: the column of a packet's
+    lanes is the remainder of its base plus the lane, where each lane took
+    the remainder of its own flat index (``divide_vector_bases`` proves the
+    base nonnegative from the launch's extents).  Under
+    ``cute_proven_bounds`` the base's remainder is spelled unsigned."""
+    with mock_cuda_unavailable(), cpu_render_target():
+        bound = cpu_bind(
+            _padded_copy,
+            (
+                torch.empty(64, 49, dtype=torch.bfloat16),
+                torch.empty(64, 56, dtype=torch.bfloat16),
+            ),
+        )
+        config = helion.Config(**_FLAT_PACKETS, cute_proven_bounds=proven_bounds)
+        code = bound.to_code(bound.config_spec.normalized_config(config))
+    per_packet = (
+        "indices_1 = cutlass.Int32(cutlass.Uint32(lane_base_0_1) % "
+        "cutlass.Uint32(56)) + vec_lane_0_1"
+        if proven_bounds
+        else "indices_1 = lane_base_0_1 % 56 + vec_lane_0_1"
+    )
+    assert per_packet in code
+    assert "indices_1 = offsets_0_1 % 56" not in code
+    assert "cutlass.Uint32(offsets_0_1) %" not in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_flattened_packets_pad_like_eager() -> None:
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(64, 49, generator=generator).to(torch.bfloat16).to(DEVICE)
+    out = torch.full([64, 56], 7.0, dtype=torch.bfloat16, device=DEVICE)
+    bound = _padded_copy.bind((x, out))
+    config = helion.Config(**_FLAT_PACKETS, cute_proven_bounds=True)
+    config = bound.config_spec.normalized_config(config)
+    assert "% cutlass.Uint32(56)) + vec_lane_0_1" in bound.to_code(config)
+    result = bound.compile_config(config)(x, out)
+    assert torch.equal(result, torch.nn.functional.pad(x, [0, 7]))
 
 
 @pytest.mark.parametrize(("row_factor", "divided"), [("hw", True), ("4", False)])

@@ -7382,7 +7382,7 @@ inputs with two seeds, six element layouts and three loop layouts.
   is accepted by `hoist_warp_reduce_from_vloop()` and left as written. Run
   each list inside `for tile_offset_1 in range(0, 16, 16):` after setting
   `tile_end = cutlass.Int32(tile_offset_1 + 16)`. Start `acc`, `acc1`, `acc2`
-  and `row` at 0, `flag` true, `best` at -inf, `vals` empty and `share` at
+  and `row` at 0, `flag` true, `best` at -inf and `share` at
   0.5. Use ones for `_v0` where specified and 1 to 16 otherwise. On a model of
   four threads in lockstep each stores the first value in its
   comment where the program stores the second.
@@ -7417,18 +7417,6 @@ inputs with two seeds, six element layouts and three loop layouts.
       mean_c = s / frag[0]
       acc = acc + (mean_c - acc) * share
       acc1 = acc1 + cutlass.Float32(RED(v * v))
-  # a reduction inlined into a per-element value, ones: vals[0] -3 for -15
-  for vec_lane_1 in cutlass.range_constexpr(4):
-      KEEP
-      d = v - RED(v)
-      vals.append(d)
-      acc = acc + cutlass.Float32(RED(v * v))
-  # a lane's partial stored at an address the same in every lane: out1[row] 58 for 136
-  for vec_lane_1 in cutlass.range_constexpr(4):
-      KEEP
-      s = cutlass.Float32(RED(v))
-      (out1.iterator + row).store(s)
-      acc = acc + cutlass.Float32(RED(v * v))
   # a lane's partial taken by a branch and stored after the loop: out1[row] 58 for 136
   for vec_lane_1 in cutlass.range_constexpr(4):
       KEEP
@@ -7440,11 +7428,53 @@ inputs with two seeds, six element layouts and three loop layouts.
   ```
 
   Some related forms are refused today by `_refuse_unchecked_vloops()`.
+  Also refused: a reduce of a value computed from a reduce's result and
+  from no value of a lane (`sum(amax(v).expand_as(v))`,
+  `_reduces_a_result_alone()`); and a reduce of a lane's values that the
+  pass does not fold (a combine that is none of
+  `reduce_call.DIRECT_COMBINES`) whose result a folded reduce's input, a
+  per-element store or a packet append of the lane reads.
+  A loop whose reduces all hoist is refused where a statement that reads
+  no value of a lane appends to a packet store's list or is an
+  `hl.atomic_add` for each element of the lane
+  (`_try_hoist_one_vloop()`); a store at one address
+  (`row[tile_m] = torch.sum(v, dim=-1)`) hoists and compiles. A loop that
+  stays is refused where an append, a store or an atomic at the lane's
+  address, or a store at one address takes a value computed from a
+  lane's partial (`_stores_a_partial()`), but for the carry as the lane
+  ends stored at one address, which the last lane stores as the
+  statement behind the loop would. An `hl.atomic_add` at one address is
+  judged only where its value spans the lane's axis and the loop holds a
+  reduction over its own block: a split-K matmul's add of each lane's
+  own sum stays, and so does a store of its running sum.
+  Four forms stay open. Three are wrong beside a second store that keeps
+  the loop (`out[tile_m, tile_n] = v * 2`), for `x = torch.randint(-4, 5,
+  (2, 512), generator=torch.Generator().manual_seed(2)).to(torch.float32)`
+  at `block_sizes=[1, 256]`, `num_threads=[0, 32]`,
+  `cute_vector_widths=[1, 8]` and static shapes. A partial taken by a
+  branch (the last list above): `if part > best: best = part` behind
+  `part = torch.sum(v, dim=-1)`, with `best` from -inf, leaves [18, 20]
+  for [-52, 46] in a CPU model of the device. A carry whose update, made
+  once a lane, is not the update made once a tile, stored in a row:
+  `total = total * 0.5 + torch.sum(v, dim=-1)` from 0 leaves
+  [-5.22, 12.41] for [-104, 52], and
+  `top = torch.maximum(top, torch.sum(v, dim=-1))` from -inf leaves
+  [18, 20] for [-52, 46], in the model and on a GB300. An atomic of another
+  operation than an add at one address, of a value computed from a
+  lane's partial: `hl.atomic_max(count, [0], part[:, None].expand_as(v))`
+  behind `part = torch.sum(v, dim=-1)` and `total = total + part`, with
+  `count` from -99, leaves 20 for 46, in the model and on a GB300. The
+  fourth is read from the code and was not run: a partial that reaches a
+  store through memory, or through a call that changes an argument,
+  which the names of the lane body do not show.
 - Since: on `main` when this entry was added; the statement lists were
   measured on a5e5b3a09.
 - Why deferred: the passes decide by text patterns, so fixing these
   forms leaves the next spelling open. It needs a redesign with one
-  parser for every cross-thread reduce and a model of the lane loop.
+  parser for every cross-thread reduce and a model of the lane loop. An
+  atomic of another operation than an add needs a rule that matches its
+  operation with the reduction's and tells a lane's own result from a
+  value the loop carries.
 - Pinned by: the refusals above, test/test_cute_vector_lane_partials.py
   (`test_an_unfoldable_loop_that_keeps_an_own_block_reduction_is_refused`,
   `test_an_own_block_loop_is_refused_wherever_it_stands`,
@@ -7457,8 +7487,92 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_a_reduce_that_reads_a_carried_partial_is_refused_around_a_statement`,
   and under a `while`, a `try` or a `match`
   `test_a_loop_the_walk_does_not_reach_is_refused_for_a_reduce_that_reads_a_partial`
-  and `test_a_loop_the_walk_does_not_reach_stays_where_the_walk_leaves_it`);
+  and `test_a_loop_the_walk_does_not_reach_stays_where_the_walk_leaves_it`),
+  and for a reduce of a reduce's result alone and a reduce the pass
+  does not fold in a fold loop test/test_cute_lane_free_reductions.py
+  (`test_a_reduce_of_a_reduce_result_alone_is_refused`,
+  `test_an_unfolded_reduce_of_a_lane_value_that_reads_a_result_is_refused`,
+  `test_a_lane_value_that_reads_a_reduce_the_pass_does_not_fold_is_refused`,
+  `test_a_partial_of_a_reduce_the_pass_does_not_fold_stored_per_element_is_refused`,
+  `test_a_reduce_the_pass_does_not_fold_of_a_carried_partial_is_refused`),
+  and for a packet store's list test/test_cute_lane_taken_for_block.py
+  (`test_an_append_that_reads_no_lane_is_refused_behind_a_hoisted_loop`,
+  `test_a_lane_free_value_stored_over_the_tile_is_refused_at_vector_lanes`,
+  `test_an_append_of_a_partial_is_refused_in_a_loop_that_stays`,
+  `test_an_append_of_no_partial_stays_in_a_loop_that_stays`,
+  `test_an_element_stored_from_a_partial_is_refused_in_a_loop_that_stays`,
+  `test_a_partial_stored_over_the_tile_is_refused_in_a_loop_that_stays`,
+  `test_a_partial_stored_by_the_element_is_refused_in_a_loop_that_stays`,
+  `test_a_partial_stored_at_one_address_is_refused_in_a_loop_that_stays`,
+  `test_a_partial_stored_in_a_row_is_refused_in_a_loop_that_stays`,
+  `test_a_carry_stored_in_a_row_for_some_lanes_is_refused`,
+  `test_a_carry_updated_under_a_condition_compiles_stored_in_a_row`,
+  `test_carries_changed_under_a_condition_compile_stored_in_rows`,
+  `test_a_maximum_written_as_an_if_compiles_stored_in_a_row`,
+  `test_the_carries_stored_in_rows_behind_their_updates_compile`,
+  `test_the_carries_that_are_linear_in_a_sum_compile_stored_in_rows`,
+  `test_a_split_matmuls_running_sum_stays_at_one_address`,
+  `test_an_atomic_of_a_partial_is_refused_in_a_loop_that_stays`,
+  `test_an_add_of_a_partial_for_each_element_is_refused_in_a_loop_that_stays`,
+  `test_an_add_of_the_maximum_for_each_element_is_refused_behind_hoisted_reductions`,
+  `test_a_maximum_of_each_lanes_own_maximum_compiles`,
+  `test_a_sum_over_another_block_is_added_by_each_lane_of_n`);
   the forms above, none.
+
+## cute-bare-matmul-in-a-k-loop-sums-every-k-tile
+
+- Area: CuTe backend, the scalar matmul fallback (`matmul_fallback.py`,
+  `_cute_running_sum_route()`): a matmul in a loop over K tiles whose
+  result is stored without an accumulator, at configs where a thread
+  holds several elements of the K tile (`block_sizes` above
+  `num_threads` on K, at any `cute_vector_widths`) and K takes several
+  tiles.
+- What is wrong: the store holds the sum over every K tile so far where
+  the program stores the tile's product, so the result depends on the
+  config.
+
+  ```python
+  for tile_m, tile_n in hl.tile([m, n]):
+      for tile_k in hl.tile(k):
+          out[tile_m, tile_n] = x[tile_m, tile_k] @ y[tile_k, tile_n]
+  ```
+
+  The fallback adds each K lane's product to a per-thread running sum
+  (`dot_acc`), which it zeroes once ahead of the K loop, and stores the
+  sum of it across the threads: `_cute_running_sum_route()` names that
+  reduction of the whole K extent as what a stored bare matmul lowers
+  to. With one element a thread there is no K lane loop, and each K
+  tile's product is stored alone. For fp32 `x` of 2 x 256 and `y` of
+  256 x 1, integers of -4..4 from `torch.Generator().manual_seed(2)`
+  (`x` drawn first), with static and dynamic shapes alike, in a model of
+  the device on the CPU (threads in lockstep; nothing was run on a
+  device): at `block_sizes=[1, 1, 128]`, `num_threads=[1, 1, 32]`, two
+  K tiles of four elements a thread, `out` is [46, 23], the contraction
+  over all of K, for the last tile's [88, 71], with
+  `cute_vector_widths=[1, 1, 4]` and `[1, 1, 1]` alike; at
+  `block_sizes=[1, 1, 64]` with `cute_vector_widths=[1, 1, 2]`, four
+  tiles, [46, 23] for [11, 46]; at `block_sizes=[1, 1, 32]`, eight
+  tiles of one element a thread, the program's [21, 26]. With K in one
+  tile (`block_sizes=[1, 1, 256]`, `cute_vector_widths=[1, 1, 8]`) the
+  store is right. A second store in the K loop
+  (`aux[tile_m, tile_k] = x[tile_m, tile_k] * 2`) changes none of these
+  values. The accumulated forms (`acc = acc + x[tile_m, tile_k] @
+  y[tile_k, tile_n]`, `torch.addmm`) are right at these configs.
+- Since: on `main` when the entry was added (57fd9c067).
+- Why deferred: the fallback has a route that sums each K tile, the
+  "owned" one (`_emit_cute_owned_product_sum()`, which completes a
+  tile's sum before its consumers and keeps no running sum), and
+  `_cute_running_sum_route()` sends a bare stored matmul down the
+  "running" one, whose whole-K reduction it states as that lowering.
+  Choosing the owned route for a bare store changes the generated code
+  of the one-tile kernels that are right today (a staged product sum
+  for each tile where the running sum is reduced once), and it refuses
+  every sum but one in fp32, int32 or int64 ("staged matmul sum requires
+  FP32, int32 or int64"), which compile today. Which stored matmuls
+  rely on the whole-K value, and what the other route costs them, takes
+  its own validation and measurements (the tuned matmul records are
+  rendered on a device).
+- Pinned by: none.
 
 ## whole-kept-axis-passes-the-triton-tensor-limit
 
@@ -8151,6 +8265,92 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_aot_autotuning.py` hold the design (the binding that exports
   last writes the file, which serves the calls of other shapes), and
   `test_dynamic_standalone_checks_baked_inputs` its two checks.
+
+## cute-pair-lane-math-in-an-unversioned-aot-export
+
+- Area: CuTe, the standalone export of an unversioned AOT bundle
+  (`aot_compile.generate_standalone_file`) of a kernel whose lanes
+  `cute_pair_lane_math` pairs, at a config that does not turn the option
+  off: fp32 exps in lanes that the config unrolls (`cute_lane_unroll`)
+  were run; by reading, the pass's paired log1ps and exact divisions are
+  calls of helpers in the same way, and so are the packed bf16 and fp16
+  maxima and minima of `pack_half_extremum_folds`, which the same gate
+  turns on.
+- What is wrong: the option is on wherever the kernel offers it
+  (`pipeline._pair_lane_math_on`), and its gate has no condition for a
+  binding whose code such a bundle may hold
+  (`ConfigSpec.unversioned_aot_code`), which the gates of
+  `cute_asm_packets` and `cute_masked_packets` have. A paired exp is a
+  call of `_cute_exp_f32x2_parts`, whose import
+  (`from helion._compiler.cute.device.ptx import exp_f32x2_parts as
+  _cute_exp_f32x2_parts`) is not among the Helion imports that the export
+  takes: it raises `ValueError: unsupported Helion import in standalone
+  AOT input`, where it writes the module of the same config with
+  `cute_pair_lane_math=False`. Reproducer, on the CPU (`cpu_bind` at
+  capability (10, 0), then `config_spec.unversioned_aot_owner = True`):
+  the one statement `out[tile_s, tile_c] = torch.sum(torch.exp(x[tile_s,
+  :, tile_c]), dim=1)` in `for tile_s, tile_c in hl.tile([splits,
+  channels])`, `static_shapes=True`, on an fp32 tensor of 8 x 100 x 48 at
+  `block_sizes=[1, 16]`, `num_threads=[0, 16, 2]`,
+  `reduction_loops=[16]`, `cute_lane_unroll=8`. The code holds one
+  `_cute_exp_f32x2_parts(` call and the import, with the option set and
+  with the option not named, and the export raises; with the option
+  False it writes a module of 60 lines; the binding's default config,
+  which has no lanes to pair, is exported (53 lines). Run on `main` at
+  e073a804c.
+- Since: on `main` when the entry was added.
+- Why deferred: both fixes change what works today, and which one is a
+  decision about the option. The condition that the other two gates have
+  takes a lowering that is on by default from every binding that a bundle
+  may hold and that has lanes to pair, in the process that tunes and runs
+  it as well as in the export, so what it costs those kernels takes
+  measurements on a device. An export that takes the helpers, by their
+  imports or with their source inlined as the Helion-free output of
+  `to_code` inlines its helpers, changes the fixed set of imports that the
+  export's contract is.
+- Pinned by: none.
+
+## cute-packet-helpers-in-an-unversioned-aot-export
+
+- Area: CuTe, the standalone export of an unversioned AOT bundle
+  (`aot_compile.generate_standalone_file`) of a kernel at a config whose
+  lanes store or load packets by a helper: the packet stores of
+  `vec_utils` were run, and the predicated loads of `masked_packet_load`
+  beside them.
+- What is wrong: the export takes no packet helper: it raises
+  `ValueError: unsupported Helion import in standalone AOT input` for the
+  import of `_cute_store_u16_vec` or `_cute_store_u32_vec`
+  (`helion._compiler.cute.vec_utils`). The gates of a binding whose code
+  such a bundle may hold (`ConfigSpec.unversioned_aot_code`) keep out
+  copied rows, and bool, integer, fp64 and FP8 stores into a caller's
+  tensor, but not the fp16, bf16 and fp32 stores of a tile's lanes.
+  Reproducer, on the CPU (`cpu_bind`, then
+  `config_spec.unversioned_aot_owner = True`):
+
+  ```python
+  @helion.kernel(backend="cute", static_shapes=True)
+  def doubled(x):
+      out = torch.empty_like(x)
+      for tile_m, tile_n in hl.tile(x.shape):
+          out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+      return out
+  ```
+
+  on a bf16 or an fp32 tensor of 64 x 1024 at `block_sizes=[1, 256]`,
+  `num_threads=[0, 32]`, `cute_vector_widths=[1, 8]`: the code imports
+  `store_u16_vec` (bf16) or `store_u32_vec` (fp32) and the export raises;
+  at `cute_vector_widths=[1, 1]` and at the default config it writes the
+  module. `rows_of_eight` of `test/test_cute_picked_row_packets.py` at its
+  eight-lane config imports `masked_packet_load.load_v16b_if` as well. Run
+  on `main` at e073a804c.
+- Since: on `main` when the entry was added.
+- Why deferred: both fixes change what works today. Keeping packets out of
+  every binding that a bundle may hold takes the vector lanes from kernels
+  that are tuned and run in process with them, which takes measurements on
+  a device. An export that takes the helpers changes the fixed set of
+  imports that the export's contract is, as for
+  cute-pair-lane-math-in-an-unversioned-aot-export.
+- Pinned by: none.
 
 ## dispatch-does-not-key-guarded-values
 
@@ -12179,6 +12379,167 @@ inputs with two seeds, six element layouts and three loop layouts.
   every dense GEMM takes, and would return the last block's product (or be
   refused) afterwards. Judging that takes the programs that use the form
   and runs of both lowerings on a device.
+- Pinned by: none.
+
+## cute-load-fusion-carries-a-load-across-a-change-it-does-not-see
+
+- Area: the CuTe backend's two-pass load fusion
+  (`helion/_compiler/cute/fuse_two_pass_loads.py`) under the reload
+  policies that fuse (`auto`, `register`, `register_prefetch`, `smem`),
+  on statement lists written by hand. No kernel is known to generate one
+  of the forms below.
+- What is wrong: a later sweep reads the value an earlier sweep loaded,
+  or computed from its load, where the two loads have one key (the load's
+  text with the pure definitions ahead of it inlined,
+  `_canonical_load_text`) and no guard finds a change between them. The
+  guards know a change by its form: a call that may write a tensor the
+  load may read (`_LexicalMemoryOrder`, whose stores are calls and no
+  other statement, and `_tensor_arg_roots`, which resolves an address to
+  the tensor arguments it spells as `name.iterator`), a subscript store
+  or a fragment write where the key subscripts a name
+  (`_stores_elements`, `_subscript_reads`), a name of the key that a
+  sweep or a statement between the sweeps binds (`_unstable_names`). A
+  change in another form is not seen. The 32 forms of 1 to 3 below were
+  each run through `fuse_two_pass_loads` alone (CPU) with
+  `reload_modes={7: "register"}` and every pair of tensors proven
+  disjoint, in one of two bodies; the two of 4 are keys, which
+  `_canonical_load_text` alone was run on:
+
+  ```python
+  BEFORE
+  for synthetic_lane_7 in range(8):
+      seed = (y.iterator + OFFSET).load()
+      word = (x.iterator + synthetic_lane_7).load()
+      mixed = CHAIN(word + seed)
+      acc = acc + mixed
+  CHANGE
+  seed2 = (y.iterator + LATER).load()
+  for synthetic_lane_7 in range(8):
+      word = (x.iterator + synthetic_lane_7).load()
+      mixed = CHAIN(word + seed2)
+      (out.iterator + synthetic_lane_7).store(mixed)
+  ```
+
+  ```python
+  for synthetic_lane_7 in range(8):
+      v = LOAD
+      acc = acc + v
+  BETWEEN
+  for synthetic_lane_7 in range(8):
+      v = LOAD
+      (out.iterator + synthetic_lane_7).store(v)
+  ```
+
+  `CHAIN(v)` is `_cute_inline_asm_elementwise((v,), asm=...,
+  constraints='=r,r', dtype=cutlass.Uint32, is_pure=True)` over eight
+  repeats of `mul.lo.u32 $0, $1, 3449720151; add.u32 $0, $0, 7;`. `LATER`
+  is `OFFSET`, and `LOAD` is `(table.iterator + synthetic_lane_7).load()`,
+  unless a form says otherwise. `x`, `y` and `out` are Uint32 tensors in
+  the first body, `table`, `other` and `out` Float32 tensors in the
+  second. In each of the 32 forms the second sweep of the result reads
+  the first sweep's fragment: the first body's second loop no longer
+  computes the chain, the second body's no longer loads. The same list
+  without the change gives the same result, as it should. With a change
+  the guards know in its place (a `.store(...)` call into `y` or `table`,
+  `table[0] = fresh`, a subscript store through the name the key
+  subscripts, a rebinding of a name the key reads) the second sweep
+  loads again. Under `register_prefetch` the 32 are carried alike; under
+  `smem` the 12 of the second body are, and the first body's value is
+  not carried at all; `gmem` fuses nothing. `auto` fuses neither body,
+  with or without the change: for a reduction's sweeps it does not use
+  the proven disjointness, so the second sweep's store into `out` may
+  write the tensor loaded. With the second body's second sweep adding
+  `v` up instead (`acc2 = acc2 + v`), `auto` carries the 10 forms of 2
+  as well; the two of 3 load again there, their store into `other`
+  being one that may reach `table`.
+  1. The key reads a Python container or a register fragment that is
+     changed in place (the first body; 20 forms). The key inlines a
+     container's definition where one stands ahead (`offs = [0]` and the
+     offset `offs[0]` give the key `y.iterator + [0][0]`), which leaves
+     it no name that a store could be held against; and where the key
+     keeps the container's name, a change that is neither a binding of
+     that name nor a subscript store is not seen.
+     - Through a second name, with `q = offs` ahead and the change
+       `q[0] = 1`: `offs = cute.make_rmem_tensor(1, cutlass.Int32)`
+       (and `q[0] = 0` behind the copy), `offs = [0]` or `offs = [0] +
+       [1]`, each with the offset `offs[0]`; `offs = [0]` with the
+       offset `(offs if flag else spare)[0]`. And `offs = {0: 0}` with
+       the change `q |= {0: 1}` and the offset `offs[0]`.
+     - By `append` or `+=` through a second name of a list that the body
+       does not make (`BEFORE` is `q = offs`): `q.append(1)` with the
+       offset `offs[-1]`, `operator.getitem(offs, -1)`, `len(offs) - 1`,
+       `max(offs)` or `int(bool(offs))`; `q += [1]` with `offs[-1]`.
+       And `offs = q = []` with `q.append(1)` and `int(bool(offs))`. An
+       `append` through the list's own name (`offs.append(1)` and
+       `offs[-1]`) is carried the same way.
+     - By a slice store into an element: `rows = [[]]` with the change
+       `rows[0][0:0] = [1]` and the offset `int(rows == [[]])`.
+     - Through a name that no assignment ties to the name read: `offs =
+       []; q = ident(offs)` or `offs = []; q = (offs,)[0]` with
+       `q.append(1)` and `int(bool(offs))`; `offs = []; r = ident(offs)`
+       with `offs.append(1)` and `int(bool(r))`.
+     - Between two reads saved ahead of both sweeps (`OFFSET` is
+       `before`, `LATER` is `after`, no `CHANGE`): `BEFORE` is `offs =
+       [0]; q = offs; before = int(bool(offs)); q.clear(); after =
+       int(bool(offs))`; or, with `offs = []`, the same around `give =
+       q.append; give(1)` or around `q.__iadd__([1])`.
+  2. Memory written through a subscript (the second body; 10 forms).
+     `BETWEEN` is `(table.iterator + 0)[0] = fresh`; `table.iterator[0] =
+     fresh`; `p = table.iterator; p[0] = fresh`; `g =
+     cute.make_tensor(table.iterator, layout); g[0] = fresh`; `for p in
+     (table.iterator,): p[0] = fresh`; or `for p in ptrs: p[0] = fresh`
+     behind one of `ptrs = []; ptrs.append(table.iterator)`, `ptrs = [];
+     ptrs += [table.iterator]`, `ptrs = []; alias, n = ptrs, 0;
+     alias.append(table.iterator)`, `ptrs = alias = [];
+     alias.append(table.iterator)` and `ptrs = [None]; ptrs[0], =
+     (table.iterator,)`.
+  3. A mask that reads memory, and a store's address (the second body; 2
+     forms). `LOAD` is `(table.iterator + synthetic_lane_7).load() if
+     other[synthetic_lane_7] != 0 else cutlass.Float32(0)` and `BETWEEN`
+     is `(other.iterator + 0).store(fresh)`: the mask's read of `other`
+     is no load to the pass. And `BETWEEN` is `(p +
+     other.iterator.alignment).store(fresh)`: the store counts as one
+     into `other` alone, whatever `p` addresses.
+  4. A key that does not mean what the load's text means (2 forms:
+     `_canonical_load_text` alone, no sweeps and no result of the pass).
+     With `j = 0` defined ahead, the key of a load at
+     `y.iterator + max([j for j in (1,)])` is that of a load at
+     `y.iterator + max([0 for j in (1,)])`: a definition is inlined into
+     a name that a comprehension binds. With the later sweep's
+     `vec_lane_2` spelled as the first sweep's `vec_lane_1`, the key of
+     a load at `y.iterator + max((0, 1), key=lambda vec_lane_1:
+     vec_lane_2)` reads `lambda vec_lane_1: vec_lane_1`: the rename gives
+     a free name of the lambda's body the spelling of its parameter. No
+     carried value was reproduced from either key: in the first body
+     with `j = 0` ahead, the first offset and the second as `LATER`, the
+     second loop still computes the chain, and so it does with the first
+     offset in both places; no body was run for the lambda.
+- Since: on `main` when the entry was added (at `57fd9c067` the 32
+  forms are carried and the two keys read as above).
+- Why deferred: the guards enumerate the forms in which a statement can
+  change what a key reads, and over Python statements that enumeration
+  has no end: what a name holds, and which statement changes it, cannot
+  be read off the name's bindings (a call may return its argument, a
+  container may hold another, a method may be called under any name, a
+  pointer may reach a list by any route). Corrections inside the pass as
+  it is were written and reviewed for 25 of the 34 forms (about 540 lines
+  of guards for the containers a key reads alone), with parametrized
+  tests. Each was right for the forms it was written for, and each of
+  18 review rounds found further forms of the same families. Nine forms
+  are still carried with them: of 2 the last four pointer lists, of 1
+  the three names that no assignment ties and the saved reads around
+  `give(1)` and `q.__iadd__([1])`. The fix is another safety argument
+  for the pass: a rule by evidence (a subscript of a name is a register
+  access, and a name holds a scalar or a tensor, only where every
+  binding of the name says so; a body with a statement outside the forms
+  that the code generators emit is left alone), or a proof of the pass's
+  output against its input. Either changes which bodies the pass fuses
+  under every reload policy that fuses, and so the generated code and
+  the timing of the looped reductions that fuse today, which takes the
+  CuTe lanes and measurements of those kernels to judge. The corrections
+  and their reviews are kept with the work that added this entry (its
+  branch `hc/bb-oracle-load-fusion`, unpublished when the entry was
+  added).
 - Pinned by: none.
 
 ## fp32-quotient-within-2-ulp-or-contracted

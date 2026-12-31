@@ -426,6 +426,14 @@ def test_an_unversioned_aot_bundle_keeps_the_element_stores() -> None:
     assert code == bound.to_code(
         spec.normalized_config(helion.Config.from_dict(_LANES))
     )
+    # A stage of that kernel is a binding of its own, rendered while the
+    # kernel's environment waits: its config spec does not carry the flag,
+    # the kernel's does, and its code is part of the kernel's.
+    stage = cpu_bind(_rounded_rows, _args())
+    assert not stage.config_spec.unversioned_aot_code
+    with bound.env, bound.env.suspend():
+        assert stage.to_code(config) == code
+    assert _PACKET_STORE in stage.to_code(config)
 
 
 def _rounded_lists(

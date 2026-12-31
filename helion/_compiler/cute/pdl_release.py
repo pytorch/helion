@@ -300,6 +300,10 @@ CUTE_PDL_SPREAD_KEY = "cute_pdl_spread"
 # first written tensor where a captured launch proves that safe
 # (``pdl_defer_wait``).
 CUTE_PDL_DEFER_WAIT_KEY = "cute_pdl_defer_wait"
+# ``cute_pdl_detach``: a captured launch of such a kernel leaves, in the
+# graph, the launches ahead of it that it is independent of
+# (``pdl_defer_wait``: the contract's ``detach``).
+CUTE_PDL_DETACH_KEY = "cute_pdl_detach"
 # Shared memory per SM of the sm_90 / sm_100 parts (228 KiB), the default
 # when the device cannot be queried, and the slice of an SM's shared memory
 # the system reserves for every resident CTA.

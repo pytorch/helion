@@ -26,15 +26,20 @@ leaves the record standing.
 
 On the CuTe backend in the port regime two steps follow the searches, each
 on the port's own time, which no search of one kernel reads. The first
-chooses the port's launch forms (``launch_policy.py``; ``--launch-policy
-tuned`` skips it): the tuned port is timed with its kernels launched plainly
-or as programmatic dependents, and where a variant beats the picks, the
-record's ``kernels`` are those of the port built in the chosen forms (the
-searches' picks stay under ``tuned_kernels``), the forms' graph replay is
-judged (against eager PyTorch and the forms' own eager call, and with
-``common.check_written``, as ``bench.py`` judges the replay it times), and
-the record's round trip (above) and ``errors_vs_eager`` are that port's. The
-record's ``launch_policy`` entry names the choice.
+chooses the port's forms in three passes, each from the port as the pass
+before left it: the cache hints its kernels keep (``cache_policy.py``;
+``--cache-policy tuned`` skips it), its launch forms (``launch_policy.py``;
+``--launch-policy tuned`` skips it: the tuned port is timed with its kernels
+launched plainly or as programmatic dependents) and, with both of those, its
+grid forms (``grid_policy.py``; ``--grid-policy tuned`` skips it). Where a
+variant beats the picks, the record's ``kernels`` are those of the port
+built in the chosen forms (the searches' picks stay under
+``tuned_kernels``), the forms' graph replay is judged (against eager
+PyTorch and the forms' own eager call, and with ``common.check_written``, as
+``bench.py`` judges the replay it times), and the record's round trip
+(above) and ``errors_vs_eager`` are that port's. The record's
+``cache_policy``, ``launch_policy`` and ``grid_policy`` entries name the
+choices.
 
 The autotune then ends with the polish of
 the port's cache hints (``polish.py``; ``--no-polish`` skips it): the
@@ -44,8 +49,8 @@ kernels a move was accepted for hold the polished decorator and digests in
 ``kernels`` (the searches' entries stay under ``polish.searched_kernels``).
 A polish that accepts nothing, that fails, or that another process's work on
 the GPU reached (it is discarded; the record still counts as the job's
-samples say) leaves the searches' picks. The polish runs behind the launch
-forms and the round trip, on the record as they left it: where a variant
+samples say) leaves the searches' picks. The polish runs behind the three
+passes and the round trip, on the record as they left it: where a variant
 replaced the picks, what the polish starts from, keeps under
 ``polish.searched_kernels`` and falls back to are the kernels in the chosen
 forms, and a move changes a cache policy of such a kernel and no launch key.
@@ -82,6 +87,7 @@ from pathlib import Path
 import sys
 import time
 import traceback
+from typing import TYPE_CHECKING
 from typing import Any
 
 if __name__ == "__main__":
@@ -97,12 +103,17 @@ if __name__ == "__main__":
         if not os.environ.get(name, "").strip():
             os.environ[name] = value
 
+from benchmarks.cute.better_benchmark import cache_policy
 from benchmarks.cute.better_benchmark import common
+from benchmarks.cute.better_benchmark import grid_policy
 from benchmarks.cute.better_benchmark import launch_policy
 from benchmarks.cute.better_benchmark import polish
 import torch
 
 from helion.autotuner.metrics import register_post_autotune_hook
+
+if TYPE_CHECKING:
+    import types
 
 
 def check(
@@ -249,68 +260,107 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "the port's module, so the harness could not follow them: the "
                 "port regime needs every kernel call (PORTING.md)"
             )
-        if regime == "port" and args.launch_policy == "port":
-            # How the kernels launch behind one another, by the port's own
-            # time: no search's timer sees it (``launch_policy``).
-            policy = launch_policy.choose(
-                port, args.repro_id, shape, args.backend, len(launched)
+        # What no search's timer sees, chosen by the port's own time: the
+        # cache hints its kernels keep (``cache_policy``), then how the
+        # kernels launch behind one another (``launch_policy``), then
+        # whether kernels that run side by side walk their tiles in order
+        # and pin their loads (``grid_policy``), each from the port as the
+        # choice before it left it.
+        passes: list[tuple[str, Any, str, str]] = []
+        if regime == "port" and args.cache_policy == "port":
+            passes.append(
+                (
+                    "cache_policy",
+                    cache_policy.choose,
+                    "cache-hint forms",
+                    "--cache-policy tuned leaves these forms out",
+                )
             )
+        if regime == "port" and args.launch_policy == "port":
+            passes.append(
+                (
+                    "launch_policy",
+                    launch_policy.choose,
+                    "launch forms",
+                    "--launch-policy tuned keeps the picks' launch keys",
+                )
+            )
+        # The grid forms pin loads and take the pad away: a port asked to
+        # keep its searches' hints or their launch keys gets no grid forms.
+        if (
+            regime == "port"
+            and args.grid_policy == "port"
+            and args.cache_policy == "port"
+            and args.launch_policy == "port"
+        ):
+            passes.append(
+                (
+                    "grid_policy",
+                    grid_policy.choose,
+                    "grid forms",
+                    "--grid-policy tuned leaves these forms out",
+                )
+            )
+        for key, choose, forms, opt_out in passes:
+            policy = choose(port, args.repro_id, shape, args.backend, len(launched))
             chosen = policy.pop("decorators", None)
-            record["launch_policy"] = policy
-            if chosen is not None:
-                # The searches' picks stay in the record beside the kernels
-                # the port is pinned to, which are read off the port built
-                # from the chosen decorators as the picks were off theirs.
-                record["tuned_kernels"] = kernels
-                shaped = common.load_port(args.repro_id, args.backend, pinned=chosen)
-                eager = common.forward_on_poisoned_memory(shaped, args.repro_id, shape)
-                kernels = common.bound_kernel_records(shaped)
-                record["kernels"] = kernels
-                # The forms act in a captured graph, the deferred wait only
-                # there, and the round trip below runs eager calls: judge
-                # the replay of the chosen forms too, which is what the
-                # bench times. Against eager PyTorch like the eager outputs,
-                # and against the forms' own eager call with the tolerance
-                # enforced: integer and boolean outputs element for element,
-                # float outputs within the eager check's tolerance (one that
-                # contended float atomics add into comes out in scheduling
-                # order, which a replay need not share with an eager call).
+            record[key] = policy
+            if chosen is None:
+                continue
+            # The searches' picks stay in the record beside the kernels
+            # the port is pinned to, which are read off the port built
+            # from the chosen decorators as the picks were off theirs.
+            record.setdefault("tuned_kernels", kernels)
+            port = common.load_port(args.repro_id, args.backend, pinned=chosen)
+            eager = common.forward_on_poisoned_memory(port, args.repro_id, shape)
+            kernels = common.bound_kernel_records(port)
+            record["kernels"] = kernels
+            # The launch forms act in a captured graph, the deferred wait
+            # only there, and the round trip below runs eager calls: judge
+            # the replay of the chosen forms too, which is what the
+            # bench times. Against eager PyTorch like the eager outputs,
+            # and against the forms' own eager call with the tolerance
+            # enforced: integer and boolean outputs element for element,
+            # float outputs within the eager check's tolerance (one that
+            # contended float atomics add into comes out in scheduling
+            # order, which a replay need not share with an eager call).
 
-                def replay(byte: int = common.POISON_BYTE) -> object:
-                    with torch.no_grad():
-                        return common.replay_on_poisoned_memory(
-                            shaped.forward,
-                            common.make_inputs(args.repro_id, shape),
-                            lambda: common.make_inputs(args.repro_id, shape),
-                            byte,
-                        )
-
-                replayed = replay()
-                # Every element has to be the replay's own, as the bench
-                # asks of the replay it times: the comparisons below take
-                # two NaNs for equal, and the fill of a float output is one
-                # (an element the replay left unwritten where the eager
-                # outputs hold a NaN), and they skip a stochastic output.
-                common.check_written(replayed, replay)
-                # The record's kernels are the chosen forms' now, and so are
-                # its errors: those of the replay that was judged.
-                record["errors_vs_eager"] = common.output_errors(replayed, expected)
-                check(replayed, expected, args, record)
-                try:
-                    common.check_outputs(
-                        replayed,
-                        eager,
-                        rtol=args.rtol,
-                        atol=args.atol,
-                        stochastic=args.stochastic,
+            def replay(
+                byte: int = common.POISON_BYTE, port: types.ModuleType = port
+            ) -> object:
+                with torch.no_grad():
+                    return common.replay_on_poisoned_memory(
+                        port.forward,
+                        common.make_inputs(args.repro_id, shape),
+                        lambda: common.make_inputs(args.repro_id, shape),
+                        byte,
                     )
-                except AssertionError as error:
-                    raise RuntimeError(
-                        f"the chosen launch forms ({policy['chosen']}) return "
-                        "other outputs from their CUDA graph replay than from "
-                        f"their eager call: {error}; --launch-policy tuned "
-                        "keeps the searches' picks"
-                    ) from error
+
+            replayed = replay()
+            # Every element has to be the replay's own, as the bench asks
+            # of the replay it times: the comparisons below take two NaNs
+            # for equal, and the fill of a float output is one (an element
+            # the replay left unwritten where the eager outputs hold a
+            # NaN), and they skip a stochastic output.
+            common.check_written(replayed, replay)
+            # The record's kernels are the chosen forms' now, and so are
+            # its errors: those of the replay that was judged.
+            record["errors_vs_eager"] = common.output_errors(replayed, expected)
+            check(replayed, expected, args, record)
+            try:
+                common.check_outputs(
+                    replayed,
+                    eager,
+                    rtol=args.rtol,
+                    atol=args.atol,
+                    stochastic=args.stochastic,
+                )
+            except AssertionError as error:
+                raise RuntimeError(
+                    f"the chosen {forms} ({policy['chosen']}) return "
+                    "other outputs from their CUDA graph replay than from "
+                    f"their eager call: {error}; {opt_out}"
+                ) from error
         # Round trip: rebuild from the recorded decorators, as bench.py will.
         record["pin_roundtrip"] = common.pinned_round_trip(
             args.repro_id,
@@ -377,20 +427,43 @@ def main() -> None:
         "event-timed searches were not measured in the port regime)",
     )
     parser.add_argument(
+        "--cache-policy",
+        choices=("port", "tuned"),
+        default="port",
+        help="which cache hints a port's kernels keep: 'port' times the tuned "
+        "port with its kernels' load and store hints taken away in a few "
+        "forms and keeps the fastest (the port regime only; cache_policy.py); "
+        "'tuned' leaves that pass out, and the grid forms, which pin loads "
+        "(the polish behind the passes still moves cache hints: --no-polish)",
+    )
+    parser.add_argument(
         "--launch-policy",
         choices=("port", "tuned"),
         default="port",
         help="how a port's kernels launch behind one another: 'port' times "
         "the tuned port in a few dependent-launch forms and keeps the fastest "
-        "(the port regime only; launch_policy.py); 'tuned' keeps what the "
-        "searches picked, as the port regime did before",
+        "(the port regime only; launch_policy.py); 'tuned' keeps the launch "
+        "keys the searches picked, as the port regime did before, and leaves "
+        "out the grid forms, which set launch keys",
+    )
+    parser.add_argument(
+        "--grid-policy",
+        choices=("port", "tuned"),
+        default="port",
+        help="whether a port's kernels that run side by side walk their tiles "
+        "from persistent CTAs and pin their loads: 'port' times the tuned "
+        "port in those forms where a kernel is launched to detach and keeps "
+        "the fastest (the port regime only; grid_policy.py); 'tuned' leaves "
+        "that pass out (the polish behind the passes still moves cache "
+        "hints: --no-polish)",
     )
     parser.add_argument(
         "--no-polish",
         action="store_true",
-        help="end with the searches and the launch forms: no polish of the "
-        "cache hints on the port's own time (polish.py; it runs on the CuTe "
-        "backend, a port's fast-math mode included, in the port regime)",
+        help="end with the searches and the port's cache, launch and grid "
+        "forms: no polish of the cache hints on the port's own time "
+        "(polish.py; it runs on the CuTe backend, a port's fast-math mode "
+        "included, in the port regime)",
     )
     args = parser.parse_args()
     if common.fast_math_mode(args.backend):

@@ -1496,6 +1496,15 @@ def test_an_unversioned_aot_bundle_gets_no_masked_packet_helper() -> None:
     code = bound.to_code(masked)
     assert helper not in code and "_cute_load_v16b_if(" not in code
     assert code == bound.to_code(plain)
+    # Nor does a stage of that kernel get it, a binding of its own that is
+    # rendered while the kernel's environment waits: its config spec does
+    # not carry the flag, the kernel's does, and its code is part of the
+    # kernel's.
+    stage = cpu_bind(_gather_rows, _gather_args())
+    assert not stage.config_spec.unversioned_aot_code
+    with bound.env, bound.env.suspend():
+        assert stage.to_code(masked) == code
+    assert helper in stage.to_code(masked)
 
 
 def test_a_store_some_launches_need_leaves_the_other_its_packets() -> None:

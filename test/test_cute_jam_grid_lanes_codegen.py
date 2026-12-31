@@ -31,15 +31,20 @@ from helion._compiler.cute.autotune.heuristics.cute import (
     CuteJammedColumnStoreHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute import CuteReductionLaneJamHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteSharedLoadLaneJamHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute import _cached_sweep_values
 from helion._compiler.device_ir import ReductionLoopGraphInfo
 from helion._testing import cpu_render_target
+from helion._testing.cute_codegen import codes_not_held_to_the_storage_facts
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_grid_lane_jam_kernels import CENTERED_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import HEAD_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import ROW_NORM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import SCALAR_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import SCATTER_CONFIG
+from helion._testing.cute_grid_lane_jam_kernels import SHARED_LOADS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import TRANSPOSED_SUM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import bias_softmax
 from helion._testing.cute_grid_lane_jam_kernels import bucket_grad_scatter
@@ -47,6 +52,8 @@ from helion._testing.cute_grid_lane_jam_kernels import bucket_grad_scatter_twice
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows_transposed
 from helion._testing.cute_grid_lane_jam_kernels import doubled_rows_plus_one
+from helion._testing.cute_grid_lane_jam_kernels import gained_bias_softmax_into
+from helion._testing.cute_grid_lane_jam_kernels import gathered_bias_softmax
 from helion._testing.cute_grid_lane_jam_kernels import head_bias
 from helion._testing.cute_grid_lane_jam_kernels import head_bias_softmax_bwd
 from helion._testing.cute_grid_lane_jam_kernels import head_quotients
@@ -68,7 +75,9 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from typing import Any
 
+    from helion._compiler.cute.lane_memory_order import MemoryFacts
     from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
@@ -979,13 +988,17 @@ def _jam_seed(bound: BoundKernel) -> helion.Config | None:
     return heuristic.get_seed_config(bound.env, host.device_ir)
 
 
-def _assert_reaches_the_search(bound: BoundKernel, seed: helion.Config) -> None:
-    """``seed`` is a compiler seed that survives the search's transfer."""
+def _assert_reaches_the_search(
+    bound: BoundKernel, seed: helion.Config
+) -> helion.Config:
+    """``seed`` is a compiler seed that survives the search's transfer;
+    returns the config the search starts from."""
     assert seed in bound.config_spec.compiler_seed_configs
     generation = ConfigGeneration(bound.config_spec)
     surviving = [config for _flat, config in generation.seed_flat_config_pairs()]
     _flat, roundtrip = generation.canonicalize_flat(generation.flatten(seed))
     assert roundtrip in surviving
+    return roundtrip
 
 
 def test_the_head_rows_seed_reaches_the_search_jammed() -> None:
@@ -1890,3 +1903,379 @@ def test_no_column_store_seed_without_a_store_along_a_grid_axis() -> None:
             bound.env, bound.host_function.device_ir
         )
         assert plan is None
+
+
+@contextlib.contextmanager
+def _gathered_bias_bound(
+    *,
+    batch: int = 8,
+    heads: int = 4,
+    queries: int = 6,
+    keys: int = 49,
+    static_shapes: bool = True,
+) -> Iterator[BoundKernel]:
+    """``gathered_bias_softmax`` bound on CPU to ``[batch, heads, queries,
+    keys]`` bf16 scores, a ``[queries, keys]`` position index into a
+    ``[13, heads]`` table and the masks of four windows."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        kernel = helion.kernel(
+            gathered_bias_softmax, backend="cute", static_shapes=static_shapes
+        )
+        yield cpu_bind(
+            kernel,
+            (
+                torch.empty(batch, heads, queries, keys, dtype=torch.bfloat16),
+                torch.empty(queries, keys, dtype=torch.int64),
+                torch.empty(13, heads, dtype=torch.bfloat16),
+                torch.empty(4, queries, keys, dtype=torch.bfloat16),
+            ),
+        )
+
+
+def _gathered_bias_code(**knobs: object) -> str:
+    with _gathered_bias_bound() as bound:
+        return bound.to_code(
+            bound.config_spec.normalized_config(
+                helion.Config(**{**SHARED_LOADS_CONFIG, **knobs})
+            )
+        )
+
+
+def _loads_of(code: str, tensor: str) -> int:
+    return sum(f"{tensor}.iterator" in line for line in code.splitlines())
+
+
+def test_batch_lanes_share_the_caches_they_fill_alike() -> None:
+    # Four batches a thread: the position index is that of the row's query,
+    # so its load runs once and its register cache stays the cache the rolled
+    # loop allocates, while each lane gets copies of the caches of its own
+    # scores and mask row.  The bias gathered through the index is no cached
+    # value (each sweep gathers it again), and the same for every batch: a
+    # sweep gathers it once for the four lanes.
+    rolled = _gathered_bias_code(cute_grid_lane_jam=False)
+    assert "for lane_0 in range(4)" in rolled
+    code = _gathered_bias_code(cute_grid_lane_jam=True)
+    assert "for lane_0 in range(4)" not in code
+    assert (_loads_of(code, "index"), _loads_of(code, "table")) == (1, 3)
+    assert (_loads_of(code, "scores"), _loads_of(code, "mask")) == (4, 4)
+    assert "_fuse_cache_0 = cute.make_rmem_tensor(" in code
+    assert "_fuse_cache_0_lane" not in code
+    for cache in ("_fuse_cache_1", "_fuse_cache_2"):
+        assert f"{cache} = cute.make_rmem_tensor(" not in code
+        for lane in range(4):
+            assert f"{cache}_lane{lane} = cute.make_rmem_tensor(4, " in code
+    # The budget counts the copies alone.  A row on eight threads takes seven
+    # trips: each lane's copies hold two values of seven trips, fourteen
+    # elements a lane and 56 of the 64 the lanes may hold together, where the
+    # index's cache copied with them would make 84.  Eight lanes' copies
+    # would hold 112, so their loop stays rolled.
+    seven_trips = {"reduction_loops": [8], "cute_grid_lane_jam": True}
+    four = _gathered_bias_code(num_threads=[2, 1, 1, 8], **seven_trips)
+    assert "for lane_0 in range(4)" not in four
+    assert "_fuse_cache_0 = cute.make_rmem_tensor(7, " in four
+    assert "_fuse_cache_1_lane3 = cute.make_rmem_tensor(7, " in four
+    eight = _gathered_bias_code(num_threads=[1, 1, 1, 8], **seven_trips)
+    assert "for lane_0 in range(8)" in eight
+
+
+def test_the_jam_is_given_every_tensor_of_the_device_function(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A cache is shared by the facts of the device function, read when the
+    # pass runs: all its tensor arguments, the pairs proven disjoint (the
+    # output is the kernel's own allocation) and the arguments its device IR
+    # stores through.
+    from helion._compiler.cute import jam_grid_lanes as jam_module
+
+    given: list[MemoryFacts] = []
+    jam = jam_module.jam_grid_lanes
+
+    def record(body: list[ast.stmt], **facts: Any) -> list[ast.stmt]:
+        given.append(facts["memory"])
+        return jam(body, **facts)
+
+    monkeypatch.setattr(jam_module, "jam_grid_lanes", record)
+    _gathered_bias_code(cute_grid_lane_jam=True)
+    (memory,) = given
+    inputs = {"scores", "index", "table", "mask"}
+    assert memory.tensors == inputs | {"out"}
+    assert memory.written == frozenset({"out"})
+    assert {frozenset({"out", name}) for name in inputs} <= set(memory.disjoint)
+    assert memory.proven_apart(["out"])
+
+
+def test_a_cache_is_not_shared_beside_a_tensor_the_lanes_do_not_load() -> None:
+    # The logits' gain is loaded ahead of the keys' sweeps, so the lanes'
+    # device loops name it nowhere.  Where it is a column behind the
+    # output's rows in the output's buffer, the output is not proven apart
+    # from every other tensor of the kernel: each lane keeps its copy of the
+    # index's cache and gathers its own bias, as without shared caches.
+    # Where it is a column of the buffer the scores are a view of, nothing
+    # is stored through either, and the cache is shared.
+    dtype = torch.bfloat16
+    batch, heads, queries, keys = 8, 4, 6, 49
+    index = torch.empty(queries, keys, dtype=torch.int64)
+    table = torch.empty(13, heads, dtype=dtype)
+    mask = torch.empty(4, queries, keys, dtype=dtype)
+    padded = [torch.empty(batch, heads, queries, keys + 1, dtype=dtype) for _ in "so"]
+    scores, out = (tensor[:, :, :, :keys] for tensor in padded)
+    for gain, shared in (
+        (torch.empty(heads, queries, dtype=dtype), True),
+        (padded[0][0, :, :, keys], True),
+        (padded[1][0, :, :, keys], False),
+    ):
+        with cpu_render_target(reduction_smem_budget_bytes=232448):
+            kernel = helion.kernel(
+                gained_bias_softmax_into, backend="cute", static_shapes=True
+            )
+            bound = cpu_bind(kernel, (scores, index, table, mask, gain, out))
+            code = bound.to_code(
+                bound.config_spec.normalized_config(
+                    helion.Config(**SHARED_LOADS_CONFIG, cute_grid_lane_jam=True)
+                )
+            )
+        assert "for lane_0 in range(4)" not in code
+        assert ("_fuse_cache_0 = cute.make_rmem_tensor(" in code) is shared
+        assert ("_fuse_cache_0_lane0 = cute.make_rmem_tensor(" in code) is not shared
+        # (a sweep gathers the bias once for the four lanes, or once a lane)
+        assert (_loads_of(code, "table") == 3) is shared
+
+
+def test_a_cache_is_shared_only_in_code_whose_calls_are_held_to_the_proof() -> None:
+    # The output is the caller's and lies apart from every input at the
+    # bind: the bound kernel's own launches, which dispatch holds to the
+    # storage spans of its key, share the index's cache.  A module exported
+    # without its storage facts and an Inductor graph launch the same
+    # binding's code for calls that nothing holds to those spans: there
+    # each lane keeps its copy, also where the graph copies every tensor.
+    dtype = torch.bfloat16
+    batch, heads, queries, keys = 8, 4, 6, 49
+    args = (
+        torch.empty(batch, heads, queries, keys, dtype=dtype),
+        torch.empty(queries, keys, dtype=torch.int64),
+        torch.empty(13, heads, dtype=dtype),
+        torch.empty(4, queries, keys, dtype=dtype),
+        torch.empty(heads, queries, dtype=dtype),
+        torch.empty(batch, heads, queries, keys, dtype=dtype),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        kernel = helion.kernel(
+            gained_bias_softmax_into, backend="cute", static_shapes=True
+        )
+        bound = cpu_bind(kernel, args)
+        config = bound.config_spec.normalized_config(
+            helion.Config(**SHARED_LOADS_CONFIG, cute_grid_lane_jam=True)
+        )
+        codes = {"the bound kernel's own launches": bound.to_code(config)}
+        for name, context in codes_not_held_to_the_storage_facts(bound).items():
+            with context():
+                codes[name] = bound.to_code(config)
+    assert len(codes) == 4
+    for name, code in codes.items():
+        shared = name == "the bound kernel's own launches"
+        assert ("_fuse_cache_0 = cute.make_rmem_tensor(" in code) is shared, name
+        assert ("_fuse_cache_0_lane0 = cute.make_rmem_tensor(" in code) is not shared
+    # A kernel that stores into its own allocation keeps the shared cache
+    # in every code: no call can hand it that tensor under another name.
+    with _gathered_bias_bound() as own:
+        own_config = own.config_spec.normalized_config(
+            helion.Config(**SHARED_LOADS_CONFIG, cute_grid_lane_jam=True)
+        )
+        code = own.to_code(own_config)
+        assert "_fuse_cache_0 = cute.make_rmem_tensor(" in code
+        for context in codes_not_held_to_the_storage_facts(own).values():
+            with context():
+                assert own.to_code(own_config) == code
+
+
+def _shared_load_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+    """``cute_shared_load_lane_jam``'s seeds for ``bound``, none where the
+    heuristic does not apply."""
+    host = bound.host_function
+    assert host is not None
+    heuristic = CuteSharedLoadLaneJamHeuristic
+    if not heuristic.is_eligible(bound.env, host.device_ir):
+        return []
+    seeds = heuristic.get_seed_configs(bound.env, host.device_ir)
+    assert seeds is not None
+    assert seeds[0] == heuristic.get_seed_config(bound.env, host.device_ir)
+    return [seed.config for seed in seeds]
+
+
+def test_rows_that_share_their_gathered_bias_seed_jammed_batch_lanes() -> None:
+    # Swin's layout, [512, 16, 49, 49]: the batches share the index and the
+    # bias (the heads share the index and the mask: as many loads, on the
+    # shorter axis).  Four batches a thread; the seed counts a lane's scores,
+    # mask row and exponentials for each trip (the exponentials, computed
+    # from the gathered bias, are counted though no sweep caches them), so
+    # at most five trips fit the jam's 64 elements and the row's 49 keys
+    # take four on 16 threads; eight lane threads fill a CTA of 128.  Eight
+    # batches a thread leave two trips, on a warp.
+    with _gathered_bias_bound(batch=512, heads=16, queries=49) as bound:
+        first, second = _shared_load_seeds(bound)
+    assert first == {
+        "block_sizes": [32, 1, 1],
+        "num_threads": [8, 1, 1, 16],
+        "reduction_loops": [16],
+        "cute_reduction_reloads": ["register"],
+        "cute_grid_lane_jam": True,
+    }
+    assert second == {**first, "num_threads": [4, 1, 1, 32], "reduction_loops": [32]}
+
+
+def test_the_shared_load_seeds_reach_the_search_jammed() -> None:
+    with _gathered_bias_bound() as bound:
+        first, second = _shared_load_seeds(bound)
+        # Eight batches: four lanes on two threads, the config
+        # test_batch_lanes_share_the_caches_they_fill_alike renders, or eight
+        # on one.
+        assert first == {**SHARED_LOADS_CONFIG, "cute_grid_lane_jam": True}
+        assert second == {
+            **first,
+            "num_threads": [1, 1, 1, 32],
+            "reduction_loops": [32],
+        }
+        for seed in (first, second):
+            searched = _assert_reaches_the_search(bound, helion.Config(**seed))
+            for key, value in seed.items():
+                assert searched.config[key] == value
+        code = bound.to_code(bound.config_spec.normalized_config(searched))
+    assert "for lane_0 in range(8)" not in code
+    assert (_loads_of(code, "index"), _loads_of(code, "table")) == (1, 3)
+    assert _loads_of(code, "scores") == 8
+
+
+@pytest.mark.parametrize(
+    ("shape", "seeds"),
+    [
+        # Rows of 128 keys take four trips on a warp; eight lanes may take
+        # two, which a warp does not cover, and rows of 129 keys five: those
+        # take cute_reduction_lane_jam's chunk on 128 threads.
+        (
+            {"keys": 128},
+            [([8, 1, 1], [2, 1, 1, 32], [32]), ([8, 1, 1], [1, 1, 1, 128], [128])],
+        ),
+        (
+            {"keys": 129},
+            [([4, 1, 1], [1, 1, 1, 128], [256]), ([8, 1, 1], [1, 1, 1, 128], [256])],
+        ),
+        # Seven keys fit the search's smallest chunk: a persistent row.
+        (
+            {"keys": 7},
+            [([8, 1, 1], [2, 1, 1, 8], [None]), ([8, 1, 1], [1, 1, 1, 8], [None])],
+        ),
+        # Six batches take two lanes (the lane index must be unmasked), and
+        # the second seed's four are the first's two again; an odd count
+        # takes one lane, which jams nothing and keeps the knob searchable.
+        ({"batch": 6}, [([2, 1, 1], [1, 1, 1, 16], [16])]),
+        ({"batch": 5}, [([1, 1, 1], [1, 1, 1, 16], [16])]),
+    ],
+    ids=[
+        "a_warp_of_trips",
+        "past_a_warp",
+        "a_persistent_row",
+        "six_batches",
+        "odd_batches",
+    ],
+)
+def test_the_shared_load_seeds_follow_the_extents(
+    shape: dict[str, int], seeds: list[tuple[list[int], list[int], list[int | None]]]
+) -> None:
+    with _gathered_bias_bound(**shape) as bound:
+        planted = _shared_load_seeds(bound)
+        for seed in planted:
+            # The search starts from the seed as planted.
+            searched = _assert_reaches_the_search(bound, helion.Config(**seed))
+            for key, value in seed.items():
+                assert searched.config[key] == value
+    assert [
+        (seed["block_sizes"], seed["num_threads"], seed["reduction_loops"])
+        for seed in planted
+    ] == seeds
+    assert all(seed["cute_reduction_reloads"] == ["register"] for seed in planted)
+
+
+def test_a_row_whose_lanes_fit_no_trip_reloads_from_memory() -> None:
+    # Eight lanes of nine values each would hold 72 elements a trip, past
+    # the jam's 64: the row takes cute_reduction_lane_jam's chunk and
+    # threads and reloads from memory.  For seven keys that chunk, 8, covers
+    # the row and is no full-extent chunk the search keeps: a persistent row.
+    with _gathered_bias_bound(keys=7) as bound:
+        layout = CuteSharedLoadLaneJamHeuristic._layout(bound.env, 0, 9, 8)
+    assert layout == (8, 1, 8, None, "gmem")
+
+
+def test_the_shared_load_seed_opens_one_search_space_at_every_static_shape() -> None:
+    # The seed is what makes cute_grid_lane_jam searchable, and autotune_multi
+    # needs one search space for the shapes it tunes together: whatever the
+    # extents, some seed sets the knob.  A dynamic shape proves no unmasked
+    # lanes and gets none.
+    for shape in ({}, {"batch": 5}, {"batch": 6}, {"keys": 7}, {"keys": 129}):
+        with _gathered_bias_bound(**shape) as bound:
+            assert _shared_load_seeds(bound)
+            (entry,) = [
+                entry
+                for entry in bound.config_spec.structural_fingerprint()
+                if entry[0] == "cute_grid_lane_jam"
+            ]
+            # The values and, behind "search", the ones the search takes.
+            assert entry[1:] == ("enum", "False", "True", "search", "False", "True")
+    with _gathered_bias_bound(static_shapes=False) as bound:
+        assert _shared_load_seeds(bound) == []
+
+
+def _tensor_bounded_queries(
+    scores: torch.Tensor,
+    index: torch.Tensor,
+    table: torch.Tensor,
+    mask: torch.Tensor,
+    queries: torch.Tensor,
+) -> torch.Tensor:
+    """``gathered_bias_softmax`` over the first ``queries`` (a 0-d tensor)
+    query rows: the query tile has no static size."""
+    batch, heads, _, _ = scores.shape
+    windows = mask.size(0)
+    out = torch.zeros_like(scores)
+    for tile_b, tile_h, tile_q in hl.tile([batch, heads, queries]):
+        position = index[tile_q, :]
+        bias = table[position[None, :, :], tile_h.index[:, None, None]]
+        x = (
+            scores[tile_b, tile_h, tile_q, :].to(torch.float32)
+            + bias.to(torch.float32)[None, :, :, :]
+        )
+        x = x + mask[tile_b.index % windows, tile_q, :].to(torch.float32)[:, None, :, :]
+        unnormalized = torch.exp(x - torch.amax(x, dim=-1, keepdim=True))
+        out[tile_b, tile_h, tile_q, :] = (
+            unnormalized / torch.sum(unnormalized, dim=-1, keepdim=True)
+        ).to(out.dtype)
+    return out
+
+
+def test_a_tensor_bounded_axis_is_no_lane_axis() -> None:
+    # The query tile's end is a tensor, so the axis has no extent to rank:
+    # it is skipped, and the batches still seed their lanes.
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(
+            helion.kernel(_tensor_bounded_queries, backend="cute", static_shapes=True),
+            (
+                torch.empty(8, 4, 6, 49, dtype=torch.bfloat16),
+                torch.empty(6, 49, dtype=torch.int64),
+                torch.empty(13, 4, dtype=torch.bfloat16),
+                torch.empty(4, 6, 49, dtype=torch.bfloat16),
+                torch.tensor(6),
+            ),
+        )
+        seeds = _shared_load_seeds(bound)
+    assert [seed["block_sizes"][0] for seed in seeds] == [8, 8]
+    assert all(seed["cute_grid_lane_jam"] for seed in seeds)
+
+
+def test_rows_that_share_no_load_get_no_shared_load_seed() -> None:
+    # T5's bias softmax loads scores and bias of every (batch, head, query)
+    # row, and its keys run in device loops; the heads-innermost bias rows
+    # have ``cute_reduction_lane_jam``'s seed.
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        assert _shared_load_seeds(_bind(256)) == []
+    with _head_rows_bound(head_bias(8, 4, 512, "cpu")) as bound:
+        assert _jam_seed(bound) is not None
+        assert _shared_load_seeds(bound) == []

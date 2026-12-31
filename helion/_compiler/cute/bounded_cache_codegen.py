@@ -28,8 +28,11 @@ from .bounded_loop_cache import attach_variant
 from .bounded_loop_cache import cache_single_tile_loads
 from .bounded_loop_cache import specialize_single_tile_sweeps
 from .duplicate_tile_maxima import deduplicate_bounded_maxima
+from .hoist_warp_reduce import reduce_left_once_a_lane
+from .state import collect_lane_reduces
 from .state import cute_codegen_state
 from .state import cute_env_state
+from .state import lane_reduce_lists
 from .tensor_layout_relations import TensorLayoutRelation
 from .tensor_layout_relations import prove_tensor_layout_relations
 from .thread_block_projection import literal_launch_block
@@ -173,6 +176,20 @@ class BoundedCacheRequest:
             return body
         return [*(relation.assignment() for relation in self.relations), *body]
 
+    def decline_lane_partials(
+        self, body: list[ast.stmt], lane_fold_sites: Mapping[str, Collection[str]]
+    ) -> None:
+        """Decline the variant whose finished body keeps a cross-thread
+        reduce once a lane (``reduce_left_once_a_lane``).
+
+        ``cache_single_tile_loads`` walks a cached lane under a counter of
+        its own, so the lane fold, which looks for the lane variable's
+        loop, folds nothing there: ``top = amax(v)`` kept the last lane's
+        maximum.  The fallback kernel folds its lanes and is launched for
+        every extent."""
+        if reduce_left_once_a_lane(body, lane_fold_sites):
+            self.completed = False
+
 
 def generate_bounded_cache(
     host: HostFunction, config: Config, emit_repro_caller: bool
@@ -197,7 +214,11 @@ def generate_bounded_cache(
     request = BoundedCacheRequest(
         use_layout_relations=config.get("cute_reduction_sequence") == "bounded_layout"
     )
-    fast = generate_ast(host, scalar, emit_repro_caller, _bounded_cache_request=request)
+    # The variant's device function is the kernel's once it is attached.
+    with collect_lane_reduces() as variant:
+        fast = generate_ast(
+            host, scalar, emit_repro_caller, _bounded_cache_request=request
+        )
     if not request.completed or request.plan is None:
         return original
     kernel_name = f"_helion_{host.name}"
@@ -212,6 +233,7 @@ def generate_bounded_cache(
     )
     if source is None:
         return original
+    lane_reduce_lists()[-1].extend(variant)
     result = ast.parse(source)
     kernels = [
         node.name

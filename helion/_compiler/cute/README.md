@@ -37,7 +37,7 @@ grep for it.
 | `runtime_hooks.py`, `launch_shape.py`, `standalone.py` | the host-side hooks, the structural launch-shape check, the standalone exporter |
 | `target_facts.py`, `_codegen_modules.py` | the target model and the per-CTA SMEM probes, the op-handler modules registered through `@_decorators.codegen(op, "cute")` |
 | `smem_footprint.py` | the shared memory a rendered kernel allocates (its reduce helpers' buffers and unrolled copies included), the per-block check, the `cute_pdl_spread` pad's input |
-| `pdl_release.py`, `pdl_defer_wait.py`, `passes/pdl.py` | where a `cute_pdl` kernel waits and releases its dependents; `cute_pdl_defer_wait`: a wait-mode argument and a second wait ahead of the first written tensor, with the contract the launcher's capture guard reads (`helion/runtime/cute/capture_pdl*.py`) |
+| `pdl_release.py`, `pdl_defer_wait.py`, `passes/pdl.py` | where a `cute_pdl` kernel waits and releases its dependents; `cute_pdl_defer_wait`: a wait-mode argument and a second wait ahead of the first written tensor, with the contract the launcher's capture guard reads (`helion/runtime/cute/capture_pdl*.py`); `cute_pdl_detach`: the contract's `detach` and `plain` (a kernel of loads and stores alone), by which a captured launch leaves the launches it is independent of: it is captured on a side stream and its edges are moved before the capturing stream depends on it (`CaptureGuard.detach_plan`, `capture_pdl_cuda.finish_detached_launch`) |
 | `helion/runtime/cute/` | `launcher.py`, `host_wrappers/`, the launch caches and descriptors, the compile cache |
 
 ## 2. The compile pipeline, hook by hook
@@ -2100,7 +2100,9 @@ everything the passes read besides the body, built once per render
 leader thread of the launch axes claimed after it, lowers the collective
 matmuls and decides the launch shape; `freeze_pass_context` seals it;
 `DEVICE_BODY_PASSES` (from `expand_packet_scans` to `guard_valid_copies`)
-rewrite the body; `KERNEL_DEF_PASSES` run
+rewrite the body, and the two entries behind them check the statements they
+leave (`refuse_reductions_left_in_their_lanes`, then
+`bounded_cache_decline_lane_partials`); `KERNEL_DEF_PASSES` run
 after `ast_rename` over the `FunctionDef`; `test/test_cute_pass_pipeline.py`
 pins the three tables' order.  Every entry is a
 `DeviceBodyPass(name, gate, run, requires, provides)`; `requires` / `provides`

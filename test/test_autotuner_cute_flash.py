@@ -8225,6 +8225,8 @@ class TestCuteAutotuner(TestCase):
         # Resident packet controls are explicit CuTe config fields; unseeded
         # configs retain their false-only search domains.  On sm_100 the
         # fp32 adds can pair into packed instructions.
+        # ``cute_realign_packet_loads`` is offered to a pointwise kernel
+        # that loads rows of a packet dtype along its tile.
         pair_lane_math = (
             {"cute_pair_lane_math"}
             if gen.config_spec.cute_pair_lane_math_sites
@@ -8245,6 +8247,7 @@ class TestCuteAutotuner(TestCase):
                 "cute_min_blocks_per_mp",
                 "cute_proven_bounds",
                 "cute_packet_prefetch",
+                "cute_realign_packet_loads",
                 "cute_independent_reduction",
                 "cute_cluster_warp_online",
                 "cute_register_row",

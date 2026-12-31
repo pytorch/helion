@@ -33,16 +33,21 @@ tensor copy declines without a shape.
 
 Stages.  ``DEVICE_BODY_PROLOGUE`` runs over the context built from the
 rendered body (the launch shape still the strategies' raw inference); its
-first entry issues each atomic on the leader thread of the launch axes
-claimed after it (``guard_atomics_on_later_thread_axes``), and its other
-entries lower the collective matmuls and decide the launch shape (the
+first entry refuses a kernel with a reduction over a vectorized lane loop's
+block that stands outside that loop (``refuse_reductions_outside_their_lanes``,
+first because the emitter's record tells its reduces apart by their inputs,
+which the passes rewrite), the next issues each atomic on the leader thread
+of the launch axes claimed after it (``guard_atomics_on_later_thread_axes``),
+and the others lower the collective matmuls and decide the launch shape (the
 gathered-MMA extension of the signature, the owned block dims, the bounded
 cache plan's block).  ``freeze_pass_context`` then seals the launch shape, the
 block grid (after the collective lowering, which may hand the launch to a host
 wrapper with its own grid) and the final signature into the context every
 ``DEVICE_BODY_PASSES`` entry reads; ``KERNEL_DEF_PASSES`` reads the same
 context after ``ast_rename`` (``DeviceBodyContext.pass_context`` carries it
-across).
+across).  The last ``DEVICE_BODY_PASSES`` entry rewrites nothing: it takes a
+bounded-cache variant back whose finished body keeps a reduction once a lane
+(``bounded_cache_decline_lane_partials``).
 
 Every entry is ``(name, gate, run, requires, provides)``: ``gate`` reads the
 per-render state and decides whether ``run`` executes; ``run`` rewrites the
@@ -95,6 +100,8 @@ from ..fragment_mma_dot import FRAGMENT_MMA_KEY
 from ..ring_mma_dot import RING_MMA_KEY
 from ..state import cute_codegen_state
 from ..state import cute_env_state
+from ..state import lane_reduce_lists
+from ..state import rendered_lane_reduces
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -105,6 +112,7 @@ if TYPE_CHECKING:
     from ...device_function import DeviceFunction
     from ..bounded_loop_cache import OwnedFragment
     from ..lane_invariant_division import LaunchExtents
+    from ..lane_memory_order import MemoryFacts
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -470,6 +478,9 @@ class _DeviceBodyState:
         self.sinking = False
         self.fold_sites: dict[str, set[str]] = {}
         self.folded_lanes: frozenset[str] = frozenset()
+        # The refusals that ``hoist_warp_reduce``'s loops of their own stand
+        # in for, asked again by ``refuse_reductions_left_in_their_lanes``.
+        self.lifted_refusals: list[str] = []
         # ``_scratch_tensor_names``, once a step asked for them.
         self.scratch_tensor_names: frozenset[str] | None = None
 
@@ -575,35 +586,54 @@ def _names_no_helper(s: _KernelDefState, helpers: Iterable[str]) -> bool:
     return names.isdisjoint(helpers)
 
 
+def _unversioned_aot_holds_the_code(s: _DeviceBodyState | _KernelDefState) -> bool:
+    """Whether an unversioned AOT bundle may hold the code being generated
+    (``lane_memory_order.unversioned_aot_holds_the_code``, asked of the
+    pass's environment): the binding's own, or the code of a kernel whose
+    stage this is (a companion root's code is the kernel's).  A standalone
+    export of such a
+    bundle takes a fixed set of Helion imports, so a pass whose calls need
+    another one leaves the kernel as it is there.  No exported stage
+    carries a knob of such a pass today (a bundle refuses the companion
+    pipeline, and the stages of a split-K and a ragged-K GEMM, which a
+    bundle does export, are rendered at configs that name none, and
+    compute no extremum whose type the lane pairs, which need no knob,
+    could read): a stage is asked so that it generates what its kernel
+    generates, as the gate of ``cute_realign_packet_loads`` asks it."""
+    from ..lane_memory_order import unversioned_aot_holds_the_code
+
+    return unversioned_aot_holds_the_code(s.ctx.env)
+
+
 def _fixed_point_sums_on(s: _KernelDefState) -> bool:
-    """``cute_fixed_point_sums``, but not in a binding whose code an
-    unversioned AOT bundle may hold (``ConfigSpec.unversioned_aot_code``: the
-    sums are calls of ``fixed_point_sums_runtime``, imports that a standalone
-    export of such a bundle does not take), nor for a kernel with a name of its
-    own for one of the helpers the pass calls (``fixed_point_sums.HELPER_IMPORTS``,
+    """``cute_fixed_point_sums``, but not in code that an unversioned AOT
+    bundle may hold (``_unversioned_aot_holds_the_code``: the sums are calls
+    of ``fixed_point_sums_runtime``, imports that a standalone export of
+    such a bundle does not take), nor for a kernel with a name of its own
+    for one of the helpers the pass calls (``fixed_point_sums.HELPER_IMPORTS``,
     ``_names_no_helper``).  Such a kernel keeps its fp64 statements."""
     from ..fixed_point_sums import HELPER_IMPORTS
 
     if not s.ctx.config.get("cute_fixed_point_sums", False):
         return False
-    if s.ctx.env.config_spec.unversioned_aot_code:
+    if _unversioned_aot_holds_the_code(s):
         return False
     return _names_no_helper(s, HELPER_IMPORTS)
 
 
 def _lane_quotients_on(s: _KernelDefState) -> bool:
-    """``cute_lane_quotients``, but not in a binding whose code an
-    unversioned AOT bundle may hold (``ConfigSpec.unversioned_aot_code``:
-    the pair is a call of ``lane_quotients_runtime``, an import that a
-    standalone export of such a bundle does not take, where it took the
-    kernel's code with its two divisions), nor for a kernel with a name of
-    its own for the helper the pass calls (``lane_quotients.HELPER_IMPORTS``,
+    """``cute_lane_quotients``, but not in code that an unversioned AOT
+    bundle may hold (``_unversioned_aot_holds_the_code``: the pair is a call
+    of ``lane_quotients_runtime``, an import that a standalone export of
+    such a bundle does not take, where it took the kernel's code with its
+    two divisions), nor for a kernel with a name of its own for the helper
+    the pass calls (``lane_quotients.HELPER_IMPORTS``,
     ``_names_no_helper``).  Such a kernel keeps its two divisions."""
     from ..lane_quotients import HELPER_IMPORTS
 
     if not s.ctx.config.get("cute_lane_quotients", False):
         return False
-    if s.ctx.env.config_spec.unversioned_aot_code:
+    if _unversioned_aot_holds_the_code(s):
         return False
     return _names_no_helper(s, HELPER_IMPORTS)
 
@@ -649,6 +679,18 @@ def _has_exact_thread_block_dims(s: _DeviceBodyState) -> bool:
 # Prologue: the atomics' leader guards, the collective lowerings and the
 # launch shape
 # ---------------------------------------------------------------------------
+
+
+def _has_lane_fold_sites(s: _DeviceBodyState) -> bool:
+    return bool(s.fn.cute_state.lanes.lane_fold_site_identities)
+
+
+def _refuse_reductions_outside_their_lanes(s: _DeviceBodyState) -> None:
+    from ..fold_lane_reductions import refuse_reductions_outside_their_lanes
+
+    refuse_reductions_outside_their_lanes(
+        s.kernel_body, s.fn.cute_state.lanes.lane_fold_site_identities
+    )
 
 
 def _guard_atomics_on_later_thread_axes(s: _DeviceBodyState) -> None:
@@ -971,6 +1013,17 @@ def _only_loaded(s: _DeviceBodyState) -> dict[str, torch.Tensor]:
     }
 
 
+def _lane_memory_facts(s: _DeviceBodyState) -> MemoryFacts:
+    """The device function's tensor arguments, all of them, the pairs
+    proven disjoint and the arguments the kernel may store through, for the
+    passes that change the order of accesses between threads
+    (``MemoryFacts.proven_apart``): the loops of their own behind a lane
+    loop's reductions, the shared cache of jammed grid lanes."""
+    from ..lane_memory_order import device_memory_facts
+
+    return device_memory_facts(s.fn, s.ctx.proven_disjoint_tensor_pairs, s.kernel_body)
+
+
 def _hoist_warp_reduce_from_vloop(s: _DeviceBodyState) -> None:
     # Hoist warp reductions out of constexpr V-loops to collapse
     # 4 per-V-lane warp reductions into 1 V-fold + 1 warp reduce.
@@ -991,7 +1044,25 @@ def _hoist_warp_reduce_from_vloop(s: _DeviceBodyState) -> None:
             s.ctx.tensor_arg_names, frozenset(s.ctx.proven_disjoint_tensor_pairs)
         ),
         own_block_sites=s.fn.cute_state.lanes.lane_fold_site_identities,
+        memory=_lane_memory_facts(s),
+        lifted=s.lifted_refusals,
     )
+
+
+def _refuse_reductions_left_in_their_lanes(s: _DeviceBodyState) -> None:
+    from ..hoist_warp_reduce import refuse_reductions_left_in_their_lanes
+
+    # The kernel's device functions so far (a launch of ordered phases, a
+    # root of the companion pipeline, the kernel beside its bounded variant)
+    # and this one for those behind it: ``refuse_reductions_left_in_a_kernel``.
+    left = refuse_reductions_left_in_their_lanes(
+        s.kernel_body,
+        s.fn.cute_state.lanes.lane_fold_reduce_sites,
+        s.lifted_refusals,
+        s.fn.cute_state.lanes.unfoldable_vec_lanes,
+        earlier=rendered_lane_reduces(),
+    )
+    lane_reduce_lists()[-1].append((tuple(s.lifted_refusals), left))
 
 
 def _insert_deferred_barriers(s: _DeviceBodyState) -> None:
@@ -1048,14 +1119,16 @@ def _peel_vector_tails(s: _DeviceBodyState) -> None:
 def _copied_rows(s: _DeviceBodyState) -> frozenset[str]:
     """The lanes of the full slices that nothing reduces, scans or contracts.
 
-    None in a binding whose code an unversioned AOT bundle may hold
-    (``ConfigSpec.unversioned_aot_code``): the bundle launches the code for
+    None in code that an unversioned AOT bundle may hold
+    (``unversioned_aot_holds_the_code``: the binding's own, or a stage of a
+    kernel that such a bundle holds): the bundle launches the code for
     inputs at any base residue, and its export has no import of the packet
     stores."""
+    from ..lane_memory_order import unversioned_aot_holds_the_code
     from ..reduction_coordinates import combined_block_ids
 
     env = s.ctx.env
-    if env.config_spec.unversioned_aot_code:
+    if unversioned_aot_holds_the_code(env):
         return frozenset()
     combined = combined_block_ids(s.fn.codegen)
     return frozenset(
@@ -1078,7 +1151,7 @@ def _indexed_lanes(s: _DeviceBodyState) -> dict[str, str]:
     if (
         not rows
         or not _config_flag("cute_indexed_packets")(s)
-        or s.ctx.env.config_spec.unversioned_aot_code
+        or _unversioned_aot_holds_the_code(s)
     ):
         return {}
     from ..reduction_coordinates import rows_stored_by_index
@@ -1096,6 +1169,7 @@ def _indexed_lanes(s: _DeviceBodyState) -> dict[str, str]:
 def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     from ..affine_vector_io import _moved_tensors
     from ..affine_vector_io import vectorize_affine_tile_lanes
+    from ..lane_memory_order import unversioned_aot_holds_the_code
     from ..promote_output_axis import launches_traced_tensors
 
     copied_rows = _copied_rows(s)
@@ -1126,20 +1200,31 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
         and s.ctx.env.settings.static_shapes
         and s.ctx.env.index_dtype == torch.int32
     )
-    # Not in a binding whose code an unversioned AOT bundle may hold
-    # (``ConfigSpec.unversioned_aot_code``): the bundle launches the code
-    # for inputs at any base residue, where a lane loop with assembly
-    # stored single elements, at any address, before the knob.
-    inline_asm = (
-        s.ctx.config.cute_asm_packets and not s.ctx.env.config_spec.unversioned_aot_code
-    )
+    # Not in code that an unversioned AOT bundle may hold
+    # (``unversioned_aot_holds_the_code``: the binding's own, or a stage of
+    # a kernel that such a bundle holds): the bundle launches the code for
+    # inputs at any base residue, where a lane loop with assembly stored
+    # single elements, at any address, before the knob.
+    held = unversioned_aot_holds_the_code(s.ctx.env)
+    inline_asm = s.ctx.config.cute_asm_packets and not held
     # Nor is a packet conditioned on its own mask there: its predicated load
     # is a helper of ``masked_packet_load``, an import that a standalone
     # export of such a bundle does not take, where the same loop's packets
     # were plain loads before the knob.
-    masked_packets = (
-        s.ctx.config.cute_masked_packets
-        and not s.ctx.env.config_spec.unversioned_aot_code
+    masked_packets = s.ctx.config.cute_masked_packets and not held
+    # Nor is a load realigned there: its packets are a helper of
+    # ``realigned_packet_load``, such an import too, and rest on the tensor's
+    # base residue for rows that ran the scalar loop before the knob.  Nor
+    # in a kernel with a tensor that not every launch has with the layout
+    # of the trace (``launches_traced_tensors``): ``fixed_bases`` holds
+    # both.  The knob takes the guard of the loaded rows away, the loop's
+    # other packets rest on the traced strides, and a realigned load reads
+    # up to the traced end of its tensor, where the trace has as a literal
+    # what the wrapper reads at each call to make a tensor by a value that
+    # the key does not hold, to pick one or to resize one (KNOWN_GAPS.md,
+    # dispatch-does-not-key-guarded-values).
+    realign_loads = (
+        bool(s.ctx.config.get("cute_realign_packet_loads", False)) and fixed_bases
     )
     if s.bounded_cache_request is not None:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -1161,6 +1246,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             # any address.
             rounded_products=fixed_bases,
             uneven_tiles=uneven_tiles,
+            realign_loads=realign_loads,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -1181,6 +1267,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             # any address.
             rounded_products=fixed_bases,
             uneven_tiles=uneven_tiles,
+            realign_loads=realign_loads,
         )
 
 
@@ -1527,6 +1614,8 @@ def _fold_lane_reductions(s: _DeviceBodyState) -> None:
         s.kernel_body,
         {lane: keys for lane, keys in s.fold_sites.items() if lane in s.folded_lanes},
         s.ctx.new_var,
+        s.ctx.rename_groups,
+        _lane_memory_facts(s),
     )
 
 
@@ -1988,6 +2077,14 @@ def _bounded_cache_finalize(s: _DeviceBodyState) -> None:
     s.kernel_body = request.finalize(s.kernel_body)
 
 
+def _bounded_cache_decline_lane_partials(s: _DeviceBodyState) -> None:
+    request = s.bounded_cache_request
+    assert request is not None
+    request.decline_lane_partials(
+        s.kernel_body, s.fn.cute_state.lanes.lane_fold_reduce_sites
+    )
+
+
 def _lower_full_tile_bounds(s: _DeviceBodyState) -> None:
     from ..full_tile_bounds import lower_full_tile_bounds
 
@@ -2162,6 +2259,7 @@ def _jam_grid_lanes(s: _DeviceBodyState) -> None:
         constexpr_values=ctx.constexpr_values,
         env=ctx.env,
         new_var=ctx.new_var,
+        memory=_lane_memory_facts(s),
     )
 
 
@@ -2409,10 +2507,10 @@ def _pair_lane_math(s: _KernelDefState) -> None:
             and call_path_str(argument.annotation) == constexpr
         ),
         hoisted=frozenset(s.hoisted_lane_values),
-        # A binding whose code an unversioned AOT bundle may hold keeps the
-        # pairs it had: each pair of a log1p, an erf or a tanh is a helper
-        # that the bundle's standalone export does not take.
-        typed_extrema=not s.ctx.env.config_spec.unversioned_aot_code,
+        # Code that an unversioned AOT bundle may hold keeps the pairs it
+        # had: each pair of a log1p, an erf or a tanh is a helper that the
+        # bundle's standalone export does not take.
+        typed_extrema=not _unversioned_aot_holds_the_code(s),
         exact_division=s.ctx.exact_division,
     )
 
@@ -2621,15 +2719,17 @@ def _stage_cta_loads(s: _KernelDefState) -> None:
     renamed = s.ctx.rename_groups
     env = s.ctx.env
     arguments = _staged_pass_arguments(s)
-    # (An unversioned AOT bundle launches the code for inputs at any address.)
-    addresses_are_traced = not env.config_spec.unversioned_aot_code and all(
+    # (An unversioned AOT bundle launches the code for inputs at any address, a
+    # stage's with its kernel's.)
+    unversioned = _unversioned_aot_holds_the_code(s)
+    addresses_are_traced = not unversioned and all(
         map(traced_base_test(env), arguments["tensors"].values())
     )
     reductions = env.config_spec.cute_transposed_sum_sites
     if reductions:
         from ..smem_footprint import kernel_smem_footprint
 
-        if env.config_spec.unversioned_aot_code:
+        if unversioned:
             return
 
         def reduction_smem() -> int | None:
@@ -2766,6 +2866,13 @@ LAUNCH_SHAPE = "launch_shape"
 RENAMED = "renamed"
 
 DEVICE_BODY_PROLOGUE: tuple[DeviceBodyPass, ...] = (
+    # First: the emitter tells its reduces apart by their inputs, which the
+    # passes rewrite.
+    DeviceBodyPass(
+        "refuse_reductions_outside_their_lanes",
+        _has_lane_fold_sites,
+        _refuse_reductions_outside_their_lanes,
+    ),
     DeviceBodyPass(
         "guard_atomics_on_later_thread_axes",
         _always,
@@ -3159,6 +3266,28 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         # between the lane loops a tile loop holds directly, inlines that
         # loop, and hoists only a scalar load that both copies run.
         requires=("carried_values_cut",),
+    ),
+    DeviceBodyPass(
+        "refuse_reductions_left_in_their_lanes",
+        _always,
+        _refuse_reductions_left_in_their_lanes,
+        # A check row, behind every pass that folds a lane into a reduce or
+        # rewrites a lane loop: of the statements they leave.  Ahead of the
+        # final rename and ``KERNEL_DEF_PASSES``, which take no reduce into
+        # a loop and rewrite a vector lane loop that keeps one into forms
+        # this check does not read (``pair_lane_math``'s loop of lane
+        # pairs, ``select_native_warp_reductions``' helpers).
+        requires=("warp_reduces_hoisted", "bounded_cache_cached"),
+    ),
+    DeviceBodyPass(
+        "bounded_cache_decline_lane_partials",
+        _has_bounded_cache_request,
+        _bounded_cache_decline_lane_partials,
+        # A check row, of the device body as its passes leave it: behind
+        # the passes that fold a lane into a reduce and the one that
+        # rewrites the cached lane loops.  The final rename and
+        # ``KERNEL_DEF_PASSES`` run behind it.
+        requires=("warp_reduces_hoisted", "bounded_cache_cached"),
     ),
 )
 

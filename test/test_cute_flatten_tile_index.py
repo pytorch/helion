@@ -198,19 +198,29 @@ def test_a_narrow_packet_axis_that_reads_tile_index_keeps_the_tile_seeds() -> No
     """A stride-1 axis that takes packets but not a CTA of them (128 fp32
     columns: 4-wide packets) flattens its pointwise seed, or gets a flat
     twin of it; for a power-of-two or unmasked kernel that reads tile.index,
-    the tile seeds stay, with no flat twin."""
+    the tile seeds stay, with no flat twin.  Behind them come the flattened
+    tiles under proven bounds alone (``_proven_flat_tile_seeds``)."""
     args = (torch.empty(64, 128), torch.empty(64, 128))
 
-    def flattened(fn: Callable[..., torch.Tensor]) -> list[bool]:
+    def flattened(fn: Callable[..., torch.Tensor]) -> list[tuple[bool, bool]]:
         bound = _bind(fn, args)
         seeds = CutePointwiseVecHeuristic.get_seed_configs(
             bound.env, bound.host_function.device_ir
         )
         assert seeds
-        return [seed.config.get("flatten_loops") == [True] for seed in seeds]
+        return [
+            (
+                seed.config.get("flatten_loops") == [True],
+                bool(seed.config.get("cute_proven_bounds")),
+            )
+            for seed in seeds
+        ]
 
-    assert any(flattened(_plus_one))
-    assert not any(flattened(_plus_column))
+    assert any(flat for flat, _ in flattened(_plus_one))
+    seeds = flattened(_plus_column)
+    assert len(seeds) > 2
+    assert seeds[-2:] == [(True, True)] * 2
+    assert not any(flat for flat, _ in seeds[:-2])
 
 
 def test_a_partial_access_defers_only_its_loops_flatten_choice() -> None:

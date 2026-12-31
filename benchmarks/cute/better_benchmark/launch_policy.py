@@ -6,21 +6,27 @@ tuned"), which cannot see how a kernel launches behind the kernel before it:
 a programmatic dependent launch (``cute_pdl``) hides part of a kernel's
 launch behind its predecessor's tail, a kernel whose wait is deferred
 (``cute_pdl_defer_wait``) reads and computes while a predecessor that writes
-none of its operands still runs, and a dependent's CTAs can pack onto the
-SMs its primary left idle unless its shared memory is padded
-(``cute_pdl_spread``). In a search these knobs tie, and a pick has them or
-not by the tie; in the port they are worth microseconds either way.
+none of its operands still runs, a kernel that leaves the kernels it is
+independent of (``cute_pdl_detach``: neither writes what the other reads
+or writes) is launched by the kernel it does depend on and runs beside
+them, and a dependent's CTAs can pack onto the SMs its primary left idle
+unless its shared memory is padded (``cute_pdl_spread``). In a search
+these knobs tie, and a pick has them or not by the tie; in the port they
+are worth microseconds either way.
 
 So once every kernel of a port is tuned, ``choose`` times the port itself,
 the way ``bench.py`` times ``cold_us`` (the autotuner's ``interleaved_bench``:
 the port's ``forward`` replayed from a CUDA graph behind an L2 flush), with
 its kernels in each of a few launch forms and keeps the fastest:
 
-- the picks as the searches left them (``TUNED``);
+- the picks as it finds them (``TUNED``): the searches', with the cache
+  hints ``cache_policy`` chose where ``autotune.py`` ran that first;
 - every kernel in one form (``FORMS``): launched plainly, launched as a
-  dependent with the pad, or as a dependent without it;
+  dependent with the deferred wait, the detachment and the pad, or as that
+  without the pad;
 - from the fastest of those (the picks, unless one form for every kernel
-  gains ``MIN_GAIN`` on them), one kernel at a time in each other form, a
+  gains ``MIN_GAIN`` on them), one kernel at a time in each other form and,
+  where that fastest is a form for every kernel, as its search left it, a
   step taken when it gains as much again.
 
 A reading is the mean of the medians of a comparison's forward-order and
@@ -48,10 +54,16 @@ leaves the picks in place, with the error in the record.
 Readings are the variants' in one process on one set of inputs: every
 variant reads the same tensors at the same addresses, so the comparison is
 of the launch forms alone, and it is not the bench's timing of the port.
+
+The comparisons are ``choose_forms``, which takes the forms as a ``Family``:
+``cache_policy`` chooses the cache hints a port's kernels keep with the same
+steps, ahead of the launch forms.
 """
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import statistics
 import traceback
 from typing import TYPE_CHECKING
@@ -76,25 +88,30 @@ FORMS: dict[str, dict[str, object]] = {
         "cute_pdl_release": None,
         "cute_pdl_spread": None,
         "cute_pdl_defer_wait": None,
+        "cute_pdl_detach": None,
     },
     "dependent": {
         "cute_pdl": True,
         "cute_pdl_release": "auto",
         "cute_pdl_spread": True,
         "cute_pdl_defer_wait": True,
+        "cute_pdl_detach": True,
     },
     "dependent_unpadded": {
         "cute_pdl": True,
         "cute_pdl_release": "auto",
         "cute_pdl_spread": False,
         "cute_pdl_defer_wait": True,
+        "cute_pdl_detach": True,
     },
 }
 # The variant that is the searches' picks.
 TUNED = "tuned"
 # What a variant has to gain on the picks, as a share of their time, to
-# replace them: two readings of one port in one process differ by a few
-# tenths of a percent, and the forms move a port by 1 to 14%.
+# replace them. It is below what one process resolves (the same port in
+# four slots of one process read up to 4% apart: README, Timers), so a
+# choice near it does not repeat; ``cache_policy.MIN_GAIN`` says why that
+# pass asks for 5%, as the grid forms do in their final comparison.
 MIN_GAIN = 0.01
 # Timed rounds of a comparison (an even number: the variants run in forward
 # order in even rounds and in reverse order in odd ones) and the samples of
@@ -210,6 +227,33 @@ def _time(
     return readings
 
 
+@dataclasses.dataclass(frozen=True)
+class Family:
+    """The forms of one kind that ``choose_forms`` times a tuned port in:
+    what a record lists as its ``forms``, the kernels of a port that a form
+    can set (``shaped_kernels``), the decorators of the port with some
+    kernels in a form each (``decorators_of``), and why a port has nothing
+    to choose: on another backend (``foreign``), without a kernel a form
+    can set (``unshaped``), with the timer's graph replay turned off
+    (``no_replay``).
+
+    ``sweep``: the comparisons displace, after every flush, the L2 lines
+    that earlier calls loaded or stored with an evict-last hint
+    (``helion.autotuner.benchmarking.l2_flush_sweep``). Such lines outlive
+    the flush, so a variant that pins its loads reads part of its operands
+    warm from its own earlier call, which no model gives it: a family whose
+    forms add pins is timed with the sweep, so that a form is chosen for
+    what its kernels share within one call."""
+
+    forms: dict[str, Any]
+    shaped_kernels: Callable[[types.ModuleType], list[str]]
+    decorators_of: Callable[[types.ModuleType, dict[str, str]], dict[str, str]]
+    foreign: str
+    unshaped: str
+    no_replay: str
+    sweep: bool = False
+
+
 def choose(
     port: types.ModuleType,
     repro_id: str,
@@ -222,40 +266,93 @@ def choose(
     min_gain: float = MIN_GAIN,
 ) -> dict[str, Any]:
     """Time the tuned ``port`` (``forward`` has run: every kernel is bound to
-    its pick) in its launch forms and say which to keep.
+    its pick) in its launch forms and say which to keep (``choose_forms``
+    has the record)."""
+    family = Family(
+        FORMS,
+        shaped_kernels,
+        decorators_of,
+        foreign="the dependent-launch forms are the CuTe backend's",
+        unshaped="no kernel's pick names cute_pdl",
+        no_replay=(
+            "HELION_BENCHMARK_CUDAGRAPH turns the timer's graph replay off: "
+            "the forms act between the kernels of one captured graph"
+        ),
+    )
+    return choose_forms(
+        family,
+        port,
+        repro_id,
+        shape,
+        backend,
+        launches,
+        rounds=rounds,
+        repeat=repeat,
+        min_gain=min_gain,
+    )
+
+
+def choose_forms(
+    family: Family,
+    port: types.ModuleType,
+    repro_id: str,
+    shape: str,
+    backend: str,
+    launches: int,
+    *,
+    rounds: int = ROUNDS,
+    repeat: int = REPEAT,
+    min_gain: float = MIN_GAIN,
+    final_gain: float | None = None,
+) -> dict[str, Any]:
+    """Time the tuned ``port`` (``forward`` has run: every kernel is bound to
+    its pick) in the forms of ``family`` and say which to keep.
+
+    A step is taken when it gains ``min_gain``, and the variant the steps
+    end on replaces the picks when it gains ``final_gain`` on them in the
+    final comparison (``min_gain`` where none is given; the record names it
+    where it is another).
 
     Returns the record of the choice: ``status`` (``chosen``: a variant
     replaces the picks; ``kept``: the picks stay; ``not applicable``, with a
     ``reason``), the variants timed (``variants``: per variant its kernels'
     forms, its readings of each comparison and their median, or the error
-    that kept it out), the comparisons in the order they ran (``steps``),
-    ``chosen``, where a final comparison ran the variant it held against the
-    picks (``candidate``) with its ``gain`` on them there (None where one of
-    the two readings is no timing), and for a replacement its
-    ``decorators``. ``launches`` is the number of kernel calls the port's
-    ``forward`` made."""
+    that kept it out, or the earlier variant with the same decorators it
+    was timed as, ``same_as``), the comparisons in the order they ran
+    (``steps``), ``chosen``, where a final comparison ran the variant it
+    held against the picks (``candidate``) with its ``gain`` on them there,
+    for a replacement its ``decorators``, and ``sweep`` where the
+    comparisons swept the pinned lines out after every flush
+    (``Family.sweep``, or a sweep that the caller has entered).
+    ``launches`` is the number of kernel calls the port's ``forward``
+    made."""
+    forms_of = family.forms
+    decorators_of = family.decorators_of
     record: dict[str, Any] = {
         "status": "not applicable",
-        "forms": FORMS,
+        "forms": forms_of,
         "min_gain": min_gain,
         "rounds": rounds,
         "repeat": repeat,
     }
+    if final_gain is None:
+        final_gain = min_gain
+    else:
+        record["final_gain"] = final_gain
+    if family.sweep or benchmarking.l2_flush_sweep_enabled():
+        record["sweep"] = True
     if common.helion_backend(backend) != "cute":
-        record["reason"] = "the dependent-launch forms are the CuTe backend's"
+        record["reason"] = family.foreign
         return record
     if launches < 2:
         record["reason"] = "the port launches one kernel: nothing runs behind another"
         return record
-    shaped = shaped_kernels(port)
+    shaped = family.shaped_kernels(port)
     if not shaped:
-        record["reason"] = "no kernel's pick names cute_pdl"
+        record["reason"] = family.unshaped
         return record
     if not graph_replay_enabled():
-        record["reason"] = (
-            "HELION_BENCHMARK_CUDAGRAPH turns the timer's graph replay off: "
-            "the forms act between the kernels of one captured graph"
-        )
+        record["reason"] = family.no_replay
         return record
     record["kernels"] = shaped
     inputs = common.make_inputs(repro_id, shape)
@@ -294,7 +391,14 @@ def choose(
     def compare(names: list[str], what: str) -> dict[str, float]:
         timed = {name: calls[name] for name in names}
         try:
-            readings = _time(timed, rounds, repeat)
+            # (a family without the sweep is timed as its caller says: an
+            # enclosing ``l2_flush_sweep`` block stays in force)
+            with (
+                benchmarking.l2_flush_sweep(True)
+                if family.sweep
+                else contextlib.nullcontext()
+            ):
+                readings = _time(timed, rounds, repeat)
         except Exception as error:
             raise ComparisonFailed(what) from error
         # (the rounds alternate the variants' order: a reading is balanced
@@ -306,6 +410,17 @@ def choose(
         for name, values in readings.items():
             variants[name].setdefault("cold_us", {})[what] = values
         steps.append({"step": what, "median_us": medians})
+        # A round without a positive sample reads infinite (the timer's flush
+        # subtraction). ``gains`` takes no step on a median that is none,
+        # but a median can hide one such round: the comparison is then still
+        # one in which a variant was not timed, and it fails.
+        unread = sorted(
+            name
+            for name, values in readings.items()
+            if not all(common.is_timing(value) for value in values)
+        )
+        if unread:
+            raise ComparisonFailed(f"{what}: no timing for {unread}")
         return medians
 
     # The picks are the port as it stands: its kernels are bound and warm.
@@ -329,7 +444,7 @@ def choose(
     record["status"] = "kept"
     try:
         uniform = [TUNED] + [
-            form for form in FORMS if add(form, dict.fromkeys(shaped, form))
+            form for form in forms_of if add(form, dict.fromkeys(shaped, form))
         ]
         medians = compare(uniform, "uniform")
         best = min(medians, key=medians.__getitem__)
@@ -340,14 +455,28 @@ def choose(
             base = dict(variants[best]["kernels"])
             if not base:
                 # (the picks: forms kernel by kernel are named from scratch)
-                trials = [(f"{kernel}={form}", {kernel: form}) for form in FORMS]
+                trials = [(f"{kernel}={form}", {kernel: form}) for form in forms_of]
             else:
                 trials = [
                     (f"{best}+{kernel}={form}", {**base, kernel: form})
-                    for form in FORMS
+                    for form in forms_of
                     if form != base.get(kernel)
                 ]
+                if kernel in base:
+                    # ... and as the searches left it: one form for every
+                    # kernel may win by what it does to the others.
+                    as_picked = {k: form for k, form in base.items() if k != kernel}
+                    trials.append((f"{best}+{kernel}={TUNED}", as_picked))
             built = [name for name, forms in trials if add(name, forms)]
+            # (a trial that is a variant timed before, the picks for one,
+            # is compared under that variant's name)
+            built += [
+                twin
+                for name, _forms in trials
+                if (twin := variants[name].get("same_as")) in calls
+                and twin != best
+                and twin not in built
+            ]
             if not built:
                 continue
             medians = compare([best, *built], f"kernel {kernel}")
@@ -357,12 +486,12 @@ def choose(
         if best != TUNED:
             medians = compare([TUNED, best], "final")
             record["candidate"] = best
-            record["gain"] = (
-                1.0 - medians[best] / medians[TUNED]
-                if all(common.is_timing(medians[name]) for name in (best, TUNED))
-                else None
-            )
-            if gains(medians, best, TUNED, min_gain):
+            # (every reading of a comparison is a timing: ``compare``
+            # raises otherwise)
+            record["gain"] = 1.0 - medians[best] / medians[TUNED]
+            # (the rule of the steps: a reading exactly at the threshold is
+            # no gain of more than it)
+            if gains(medians, best, TUNED, final_gain):
                 record["status"] = "chosen"
                 record["chosen"] = best
                 record["decorators"] = decorators[best]

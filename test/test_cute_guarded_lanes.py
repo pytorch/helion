@@ -2092,7 +2092,9 @@ def test_guarded_lanes_witnesses_ride_on_seeds_with_a_partial_tile() -> None:
     """A seed whose tiles all divide their extents masks nothing, so it
     carries no ``cute_guarded_lanes`` witness (it does carry one of
     ``cute_fmnmx_extrema``, which changes its maxima whatever the tiles);
-    with 48 channels the seeds' 64-wide lane tile is partial and they do."""
+    with 48 channels the seeds' 64-wide lane tile is partial and they do.
+    The flattened tiles under proven bounds (``_proven_flat_tile_seeds``)
+    end the grid on a partial tile at either width and carry one each."""
     kernel = helion.kernel(
         window_max.fn, backend="cute", static_shapes=True, autotune_effort="full"
     )
@@ -2104,7 +2106,8 @@ def test_guarded_lanes_witnesses_ride_on_seeds_with_a_partial_tile() -> None:
 
     with mock_cuda_unavailable():
         whole = spec_of(64)
-        assert _witness_carriers(whole, "cute_guarded_lanes") == []
+        flat = [([2, 16, 64], [1, 1, 8])] * 2
+        assert _witness_carriers(whole, "cute_guarded_lanes") == flat
         assert (
             _witness_carriers(whole, "cute_fmnmx_extrema")
             == [([1, 1, 64], [1, 1, 8])] * 4

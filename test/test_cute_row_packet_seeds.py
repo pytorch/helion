@@ -18,6 +18,9 @@ import torch
 import helion
 from helion._compiler.cute.autotune.heuristics import cute_row_packets
 from helion._compiler.cute.autotune.heuristics.cute import CuteReductionTileHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteSharedLoadLaneJamHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteEvictFirstRowsHeuristic,
 )
@@ -976,6 +979,20 @@ def _render(bound: BoundKernel, seed: Config) -> str:
     return bound.to_code(normalized)
 
 
+def _lane_jams(bound: BoundKernel) -> list[Config]:
+    """The two seeds of ``CuteSharedLoadLaneJamHeuristic`` for a kernel whose
+    grid lanes share a load: they stand ahead of the rows in the kernel's
+    seeds, as the heuristic stands ahead of the row families, and no row
+    family leads with them."""
+    jams = CuteSharedLoadLaneJamHeuristic.get_seed_configs(
+        bound.env, bound.host_function.device_ir
+    )
+    assert len(jams) == 2
+    assert all(seed.config["cute_grid_lane_jam"] is True for seed in jams)
+    assert not any(seed in bound.config_spec.autotuner_lead_seeds for seed in jams)
+    return jams
+
+
 def _seeds(
     heuristic: type[
         CuteSubwarpRowHeuristic
@@ -1641,7 +1658,7 @@ def test_packet_rows_hold_every_tile_axis_at_its_floor() -> None:
     assert seed.config["reduction_loops"] == [128]
     assert _row_entry(bound, seed, "cute_vector_widths") == 16
     assert seed.config["loop_orders"] == [[2, 1, 0]]
-    assert spec.compiler_seed_configs == [seed]
+    assert spec.compiler_seed_configs == [*_lane_jams(bound), seed]
     assert spec.autotuner_lead_seeds == [seed]
     code = _render(bound, seed)
     assert "block=(8, 4, 2)" in code
@@ -1652,7 +1669,7 @@ def test_packet_rows_hold_every_tile_axis_at_its_floor() -> None:
     crowded = _bound(masked_softmax_over_heads, (64, 64, 64, 128), (64, 64, 128))
     assert _floors(crowded) == [2, 2, 2]
     assert _seeds(CuteFlooredPacketRowHeuristic, crowded) == []
-    assert crowded.config_spec.compiler_seed_configs == []
+    assert crowded.config_spec.compiler_seed_configs == _lane_jams(crowded)
 
 
 def test_packet_rows_follow_the_16_byte_warp_rows() -> None:
@@ -1723,7 +1740,7 @@ def test_packet_row_that_is_a_warp_row_is_not_seeded_twice() -> None:
     warp_rows = _seeds(CuteFlooredWarpRowHeuristic, heads)
     assert _values(warp_rows, "num_threads") == [[0, 0, 2, 32], [0, 0, 4, 32]]
     assert _seeds(CuteFlooredPacketRowHeuristic, heads) == []
-    assert spec.compiler_seed_configs == warp_rows
+    assert spec.compiler_seed_configs == [*_lane_jams(heads), *warp_rows]
     assert spec.autotuner_lead_seeds == []
 
 
@@ -1769,7 +1786,7 @@ def test_rows_no_packet_tiles_take_trips_of_four_threads() -> None:
     assert seed.config["block_sizes"] == [4, 4, 1]
     assert seed.config["num_threads"] == [4, 4, 1, 4]
     assert seed.config["loop_orders"] == [[2, 1, 0]]
-    assert spec.compiler_seed_configs == [seed]
+    assert spec.compiler_seed_configs == [*_lane_jams(bound), seed]
     code = _render(bound, seed)
     assert "block=(4, 4, 4)" in code
     assert "VectorType.get([4]" in code
@@ -1793,7 +1810,7 @@ def test_packet_starts_on_the_rows_of_every_stream() -> None:
     contiguous = _window_sums(128, 8, pitch=49)
     assert _floors(contiguous) == [4, 1, 1]
     assert _seeds(CuteFlooredPacketRowHeuristic, contiguous) == []
-    assert contiguous.config_spec.compiler_seed_configs == []
+    assert contiguous.config_spec.compiler_seed_configs == _lane_jams(contiguous)
 
 
 def test_packet_starts_on_the_rows_of_integer_streams() -> None:
@@ -1832,7 +1849,7 @@ def test_rows_without_a_stream_get_no_packet_rows() -> None:
     assert _floors(bound) == [4, 4]
     assert CuteFlooredPacketRowHeuristic.row_trip(128, 16) == (8, 128)
     assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
-    assert bound.config_spec.compiler_seed_configs == []
+    assert bound.config_spec.compiler_seed_configs == _lane_jams(bound)
     assert bound.config_spec.autotuner_lead_seeds == []
 
 
@@ -2032,7 +2049,7 @@ def test_floor_that_does_not_divide_its_axis_gets_no_packet_rows() -> None:
     bound = _window_sums(128, 16)
     assert _floors(bound) == [4, 1, 2]
     assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
-    assert bound.config_spec.compiler_seed_configs == []
+    assert bound.config_spec.compiler_seed_configs == _lane_jams(bound)
     # Nor do the rows a CTA is missing go to an axis they do not divide:
     # 25218 rows in blocks of four.
     bound = _layernorm(25218, 256)

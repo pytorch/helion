@@ -163,15 +163,17 @@ def addresses_are_traced(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     Where a tensor starts that the wrapper places, ``buf.as_strided(size, stride, 5)`` or
     ``a.as_strided_(size, stride, a.storage_offset() // 4)``, the trace may not know
     (see ``input_view_layout.record_view_placements``), and an unversioned AOT
-    bundle launches the code for inputs at any address.  Seeds that rest on this set
+    bundle launches the code for inputs at any address, that of a stage of its kernel
+    with it (``unversioned_aot_holds_the_code``).  Seeds that rest on this set
     ``ConfigSpec.seeds_rest_on_addresses``: a cache of such bundles that takes the binding
     later has the seeds ranked again."""
+    from ...lane_memory_order import unversioned_aot_holds_the_code
     from ...promote_output_axis import traced_base_test
 
     accesses = host_tensor_accesses(device_ir, include_atomics=True)
     return (
         accesses is not None
-        and not env.config_spec.unversioned_aot_code
+        and not unversioned_aot_holds_the_code(env)
         and all(map(traced_base_test(env), accesses.tensors.values()))
     )
 

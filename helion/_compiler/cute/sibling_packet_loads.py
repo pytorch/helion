@@ -28,6 +28,7 @@ from .fragment_vector_io import load_register_packet
 from .fragment_vector_io import packet_lanes
 from .fragment_vector_io import static_int
 from .fragment_vector_io import static_strides
+from .lane_memory_order import unversioned_aot_holds_the_code
 from .memory_ops import input_base_was_aligned
 from .register_loads import has_opaque_inline_asm
 from .row_carry_terms import empty_if
@@ -125,8 +126,9 @@ class SiblingPacketLoads:
     def __init__(self, env: CompileEnvironment, graphs: Sequence[GraphInfo]) -> None:
         self.members: dict[Node, tuple[Node, int]] = {}
         self.packets: dict[Node, tuple[list[ast.AST], str, str]] = {}
-        # Unversioned AOT bundles can reuse code at a different input residue.
-        if env.config_spec.unversioned_aot_code or has_opaque_inline_asm(graphs):
+        # Unversioned AOT bundles can reuse code at a different input residue;
+        # a stage of a held kernel is held to it (``unversioned_aot_holds_the_code``).
+        if unversioned_aot_holds_the_code(env) or has_opaque_inline_asm(graphs):
             return
         for info in graphs:
             if not isinstance(info, RootGraphInfo):

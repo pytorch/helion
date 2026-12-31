@@ -111,6 +111,14 @@ def test_an_unversioned_bundle_keeps_its_stores(tmp_path: Path) -> None:
     code = _code(bound, **fields)
     assert not PACKET.findall(code)
     generate_standalone_file("write_rows", [code], "", tmp_path)
+    # A stage of that kernel is a binding of its own, rendered while the
+    # kernel's environment waits: its config spec does not carry the flag,
+    # the kernel's does, and its code is part of the kernel's.
+    stage = cpu_bind(write_rows, _args(512, dtype=torch.float32))
+    assert not stage.config_spec.unversioned_aot_code
+    with bound.env, bound.env.suspend():
+        assert _code(stage, **fields) == code
+    assert PACKET.findall(_code(stage, **fields))
 
 
 def test_a_row_held_in_several_vectors_is_stored_in_packets() -> None:

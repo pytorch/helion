@@ -34,9 +34,8 @@ import torch
 from ... import exc
 from .capture_pdl_cuda import CudaCaptureDriver
 
-# CU_USER_OBJECT_NO_DESTRUCTOR_SYNC and CU_GRAPH_USER_OBJECT_MOVE.
+# CU_USER_OBJECT_NO_DESTRUCTOR_SYNC.
 _NO_DESTRUCTOR_SYNC = 1
-_MOVE = 1
 # More than a sem_t of any libc.
 _SEMAPHORE_BYTES = 64
 
@@ -90,7 +89,7 @@ def lease_capturing_graph(device: torch.device) -> int:
     semaphore = _semaphore(libc)
     holder = ctypes.c_void_p()
     with torch.cuda.device(device):
-        capture = driver.stream_capture(torch.cuda.current_stream().cuda_stream)
+        capture = driver.capture_identity(torch.cuda.current_stream().cuda_stream)
         graph = None if capture is None else capture[1]
         failed = graph is None or driver.library.cuUserObjectCreate(
             ctypes.byref(holder),
@@ -102,7 +101,7 @@ def lease_capturing_graph(device: torch.device) -> int:
         if failed:
             libc.sem_destroy(semaphore)
             libc.free(semaphore)
-        elif driver.library.cuGraphRetainUserObject(graph, holder, 1, _MOVE):
+        elif not driver.retain_user_object(graph, holder):
             # CUDA destroys the object, whose destructor posts: the
             # semaphore has to stay.
             failed = True

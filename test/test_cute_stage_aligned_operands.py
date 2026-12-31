@@ -896,6 +896,12 @@ def test_an_unversioned_aot_bundle_keeps_the_constant_pad() -> None:
     assert "_cute_padded_rows" not in code
     assert "helion.runtime.cute.staged_operand" not in code
     assert "_helion__ordinary_gemm._helion_cute_host_staging_copies = 1" in code
+    # A stage of that kernel keeps the constant pad too: a binding of its
+    # own, rendered while the kernel's environment waits, whose config spec
+    # was not given the flag.
+    with bound.env, bound.env.suspend():
+        assert copied.to_code(copied.config_spec.default_config()) == code
+    assert copied.to_code(copied.config_spec.default_config()) == with_the_copy
     with tempfile.TemporaryDirectory() as directory:
         exported = generate_standalone_file(
             "_ordinary_gemm", [code], "", Path(directory)

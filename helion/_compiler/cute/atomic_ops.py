@@ -33,6 +33,7 @@ from ...language.atomic_ops import atomic_xor
 from ..ast_extension import _STATEMENT_LIST_FIELDS
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import HELION_ATOMIC_ADD_VALUE_LANES_ATTR
 from ..ast_read_writes import HELION_ATOMIC_THREAD_AXES_ATTR
 from ..ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from ..ast_read_writes import HELION_FENCE_BARRIER_ATTR
@@ -524,6 +525,11 @@ def _cute_atomic_predicates(
         atomic_expr,
         HELION_ATOMIC_UNIFORM_LANES_ATTR,
         _cute_uniform_lane_vars(state, indexed_block_ids),
+    )
+    setattr(
+        atomic_expr,
+        HELION_ATOMIC_ADD_VALUE_LANES_ATTR,
+        _cute_added_value_lane_vars(state),
     )
     from .emitters.memory_access import numeric_index_bound
 
@@ -1900,12 +1906,47 @@ def _cute_uniform_lane_vars(
     own partial, and the loop is left out
     (``CuteDeviceFunctionState.per_lane_atomic_lane_vars``).
     """
-    from ..compile_environment import CompileEnvironment
-    from ..tile_strategy import DeviceLoopState
-
     if indexed_block_ids is None:
         return frozenset()
     per_lane_vars = _cute_per_lane_atomic_lane_vars(state)
+    return frozenset(
+        lane_var
+        for lane_var, block_ids in _cute_lane_loop_blocks(state).items()
+        if lane_var not in per_lane_vars and not block_ids & indexed_block_ids
+    )
+
+
+def _cute_added_value_lane_vars(state: CodegenState) -> frozenset[str]:
+    """The lane loops (by lane variable) whose tile axis the update value of
+    an ``hl.atomic_add`` spans (``_cute_atomic_value_tile_blocks``); none
+    for any other atomic.
+
+    The program adds the value once for every element of such an axis, so
+    the add runs in every lane of the loop.  Recorded on the atomic call for
+    the reduction hoist (``cute/hoist_warp_reduce.py``), which refuses such
+    an add where a reduction left in the loop gives it one lane's partial
+    for the tile's value, and where the hoisted reductions would leave it to
+    run once for all lanes.  A value that does not span the axis is not
+    recorded: the partial sum of a lane-split scalar matmul
+    (``_cute_per_lane_atomic_lane_vars``) is added once a K lane, and the
+    lanes' sums add up to the contraction.
+    """
+    if state.fx_node is None or state.fx_node.target is not atomic_add:
+        return frozenset()
+    value_blocks = _cute_atomic_value_tile_blocks(state)
+    return frozenset(
+        lane_var
+        for lane_var, block_ids in _cute_lane_loop_blocks(state).items()
+        if block_ids & value_blocks
+    )
+
+
+def _cute_lane_loop_blocks(state: CodegenState) -> dict[str, set[int]]:
+    """The lane loops around the statement being generated, by lane variable,
+    each with the resolved ids of the tile axes it walks."""
+    from ..compile_environment import CompileEnvironment
+    from ..tile_strategy import DeviceLoopState
+
     lane_loop_block_ids: dict[str, frozenset[int]] = {}
     grid_state = state.codegen.current_grid_state
     if grid_state is not None:
@@ -1916,17 +1957,14 @@ def _cute_uniform_lane_vars(
                 lane_loop_block_ids.update(loop_state.lane_loop_block_ids)
     env = CompileEnvironment.current()
     fx_graph = state.fx_node.graph if state.fx_node is not None else None
-    return frozenset(
-        lane_var
-        for lane_var, block_ids in lane_loop_block_ids.items()
-        if lane_var not in per_lane_vars
-        and not any(
-            block_id >= 0
-            and env.resolve_codegen_block_id(block_id, state.codegen, fx_graph)
-            in indexed_block_ids
+    return {
+        lane_var: {
+            env.resolve_codegen_block_id(block_id, state.codegen, fx_graph)
             for block_id in block_ids
-        )
-    )
+            if block_id >= 0
+        }
+        for lane_var, block_ids in lane_loop_block_ids.items()
+    }
 
 
 def _cute_per_lane_atomic_lane_vars(state: CodegenState) -> set[str]:
@@ -2464,6 +2502,11 @@ def _codegen_tensor_index_loop_common_cute(
         atomic_expr,
         HELION_ATOMIC_UNIFORM_LANES_ATTR,
         _cute_uniform_lane_vars(state, covered_block_ids),
+    )
+    setattr(
+        atomic_expr,
+        HELION_ATOMIC_ADD_VALUE_LANES_ATTR,
+        _cute_added_value_lane_vars(state),
     )
     leader_axes = _cute_unindexed_leader_axes(state, covered_block_ids, atomic_expr)
     _cute_refuse_packed_leader(state, leader_axes)

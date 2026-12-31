@@ -674,6 +674,8 @@ def namedtuple_fields(record: tuple[object, ...]) -> dict[str, object]:
 
 class _TLS(threading.local):
     env: CompileEnvironment | None = None
+    # The environments left by ``CompileEnvironment.suspend``, innermost first.
+    suspended: tuple[CompileEnvironment, ...] = ()
 
 
 tls = _TLS()
@@ -1999,7 +2001,9 @@ class CompileEnvironment:
         kernel that stores through a stack tensor by ``hl.store`` under an
         ``extra_mask``, which a capture refuses, and the other, a grouped
         worklist's alias plan, judges a graph's code by the graph's own fact
-        (``inputs_are_graph_buffers``).
+        (``inputs_are_graph_buffers``).  So does the memory-order rule of
+        the CuTe lane loops, which reads both
+        (``lane_memory_order.pairs_proven_for_the_calls``).
         """
         return self._storage_facts_enforced.get()
 
@@ -2080,9 +2084,12 @@ class CompileEnvironment:
         graph hands the kernel a copy, made for the call, of each of its
         inputs in ``cloned``.
 
-        What the code reads of this adds a check to a launch and refuses no
-        config, so the caches of tuned configs do not key by it
-        (``BoundKernel.extra_cache_key``).
+        What the code reads of the copies adds a check to a launch and
+        refuses no config, so the caches of tuned configs do not key by them
+        (``BoundKernel.extra_cache_key``).  A rule that leaves or refuses a
+        config reads only that the code is a graph's
+        (``inputs_are_graph_buffers``), which those caches key by with the
+        render's other facts.
         """
         token = self._graph_cloned_inputs.set(
             frozenset(tensor.untyped_storage() for tensor in cloned)
@@ -6453,13 +6460,29 @@ class CompileEnvironment:
 
     @contextlib.contextmanager
     def suspend(self) -> typing.Iterator[None]:
-        """Temporarily leave this environment while compiling an owned stage."""
+        """Temporarily leave this environment while compiling an owned stage
+        (``owners`` names it to the stage's environment)."""
         assert tls.env is self
         self.__exit__(None, None, None)
+        outer = tls.suspended
+        tls.suspended = (self, *outer)
         try:
             yield
         finally:
+            tls.suspended = outer
             self.__enter__()
+
+    @staticmethod
+    def owners() -> tuple[CompileEnvironment, ...]:
+        """The environments that were left for the current one
+        (``suspend``), innermost first.  The code being generated is a
+        stage of theirs and serves the calls that their code serves.  What
+        an owner says of those calls (``storage_facts_enforced``,
+        ``inputs_are_graph_buffers``, its config spec's
+        ``unversioned_aot_code``) is not set on the stage's environment,
+        which no call is dispatched to: a rule that reads it for the stage
+        asks the owners."""
+        return tls.suspended
 
     def __exit__(
         self,

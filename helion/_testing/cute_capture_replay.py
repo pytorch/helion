@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from helion.runtime.cute.capture_pdl import LaunchEffects
     from helion.runtime.cute.capture_pdl_cuda import CaptureDriver
     from helion.runtime.cute.capture_pdl_cuda import CaptureSnapshot
+    from helion.runtime.cute.capture_pdl_cuda import DetachedLaunch
     from helion.runtime.kernel import BoundKernel
 
 _Outputs = TypeVar("_Outputs", bound="Sequence[torch.Tensor | None]")
@@ -55,9 +56,23 @@ def observed_wait_modes() -> Iterator[list[WaitMode]]:
         before: CaptureSnapshot,
         effects: LaunchEffects,
         parameter_sizes: tuple[int, ...],
-        **options: int,
+        *,
+        head_start_sms: int = 0,
+        detached: DetachedLaunch | None = None,
+        detachable: bool = False,
+        anchors: bool = True,
     ) -> WaitMode:
-        mode = finish(driver, guard, before, effects, parameter_sizes, **options)
+        mode = finish(
+            driver,
+            guard,
+            before,
+            effects,
+            parameter_sizes,
+            head_start_sms=head_start_sms,
+            detached=detached,
+            detachable=detachable,
+            anchors=anchors,
+        )
         modes.append(mode)
         return mode
 

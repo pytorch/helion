@@ -25,6 +25,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute import fixed_point_sums
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
@@ -606,7 +607,14 @@ def test_an_unversioned_aot_bundle_keeps_the_fp64_statements(tmp_path: Path) -> 
     # The integer sums are calls of ``fixed_point_sums_runtime``, an import
     # that a standalone export of an unversioned AOT bundle does not take:
     # a binding whose code such a bundle may hold renders the knob-off code
-    # for a config that names the knob, and the export takes it.
+    # for a config that names the knob, and the export takes it.  A stage
+    # of such a kernel, which is rendered in an environment of its own
+    # while the kernel's waits (``CompileEnvironment.owners``: a companion
+    # root's code is the kernel's), generates what the kernel generates.
+    # No exported stage carries the knob today (a bundle refuses the
+    # companion pipeline, and the stages of a split-K and a ragged-K GEMM
+    # are rendered at configs that do not name it): the stage here is a
+    # second binding, rendered while the held one's environment waits.
     args = (torch.empty(*_shape("unroll8"), dtype=torch.bfloat16),)
     with mock_cuda_unavailable(), forbid_native_compile():
         bound = cpu_bind(_moments, args)
@@ -615,12 +623,53 @@ def test_an_unversioned_aot_bundle_keeps_the_fp64_statements(tmp_path: Path) -> 
         held = cpu_bind(_moments, args)
         held.config_spec.unversioned_aot_owner = True
         assert held.config_spec.unversioned_aot_code
+        stage = cpu_bind(_moments, args)
+        with held.env, held.env.suspend():
+            assert CompileEnvironment.owners() == (held.env,)
+            staged = stage.to_code(_config("unroll8"))
+            assert staged == stage.to_code(_config("unroll8", on=False))
+        assert "_cute_fx" not in staged and stage.to_code(_config("unroll8")) == on
         code = held.to_code(_config("unroll8"))
         assert "_cute_fx" not in code and "fixed_point_sums_runtime" not in code
         assert code == held.to_code(_config("unroll8", on=False))
     generate_standalone_file("_moments", [code], "", tmp_path)
     with pytest.raises(ValueError, match="unsupported Helion import"):
         generate_standalone_file("_moments", [on], "", tmp_path)
+
+
+def test_a_tensor_named_like_a_helper_keeps_its_kernel_exportable(
+    tmp_path: Path,
+) -> None:
+    # The helpers of the integer sums and of the lane quotients are imported
+    # under the names their calls have.  A kernel that gives its tensors
+    # those names calls none of them, and its module imports none: the host
+    # function reads its own parameters, and the export takes the module.
+    def add(
+        _cute_fx_begin: torch.Tensor,
+        _cute_fx_group: torch.Tensor,
+        _cute_fx_finish: torch.Tensor,
+        _cute_lane_quotients: torch.Tensor,
+    ) -> torch.Tensor:
+        out = torch.empty_like(_cute_fx_begin)
+        for tile in hl.tile(out.size(0)):
+            out[tile] = (
+                _cute_fx_begin[tile]
+                + _cute_fx_group[tile]
+                + _cute_fx_finish[tile]
+                + _cute_lane_quotients[tile]
+            )
+        return out
+
+    kernel = helion.kernel(
+        add, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    with mock_cuda_unavailable(), forbid_native_compile():
+        held = cpu_bind(kernel, tuple(torch.empty(1 << 10) for _ in range(4)))
+        held.config_spec.unversioned_aot_owner = True
+        code = held.to_code(held.config_spec.default_config())
+    assert "def add(_cute_fx_begin: torch.Tensor, _cute_fx_group: " in code
+    assert "from helion._compiler" not in code, code
+    generate_standalone_file("add", [code], "", tmp_path)
 
 
 def test_the_knob_is_offered_where_an_fp64_sum_reads_16_bit_floats() -> None:

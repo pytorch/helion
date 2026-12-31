@@ -45,6 +45,7 @@ from ._ast_pass_utils import is_name_assign
 from .analysis.elementwise_kernel import computes_each_element
 from .analysis.elementwise_kernel import slices_in_packets
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
+from .lane_memory_order import unversioned_aot_holds_the_code_of
 from .reduction_lanes import fits_row_packets
 from .scalar_recipe import _clone
 
@@ -178,7 +179,7 @@ def plan_packet_scan(
     size = config_spec.cute_static_reduction_extents.get(block_id)
     if (
         block_id not in config_spec.cute_packet_scan_block_ids
-        or config_spec.unversioned_aot_code
+        or unversioned_aot_holds_the_code_of(config_spec)
         or size is None
         # (An argmin or argmax combines over one warp.)
         or block_id in config_spec.cute_indexed_reduction_block_ids

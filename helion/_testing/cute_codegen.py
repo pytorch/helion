@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
     from collections.abc import Sequence
+    from contextlib import AbstractContextManager
     from pathlib import Path
     from types import ModuleType
     from typing import Any
@@ -372,6 +373,43 @@ def cpu_bind(
         raise SkipTest(reason)
     with patch_target_facts(capability=capability, num_sm=num_sm, is_hip=is_hip):
         return kernel._bind_isolated(args)
+
+
+def codes_not_held_to_the_storage_facts(
+    bound: BoundKernel[object],
+) -> dict[str, Callable[[], AbstractContextManager[None]]]:
+    """The code that ``bound`` generates for calls which its dispatch does
+    not hold to the storage facts of its key, by what serves them, each as
+    a function that returns the context such code is generated in: the
+    ahead-of-time cache's standalone module without a structural policy
+    (its static variants), and an Inductor graph's calls, without a copy
+    and with a copy, made by the graph for the call, of every tensor the
+    kernel is handed."""
+    from .._compiler._dynamo.variables import _bind_param_tensors
+    from .._compiler._inductor.template_buffer import inductor_call_facts
+
+    env = bound.env
+    host_function = bound.host_function
+    assert host_function is not None
+    handed = tuple(_bind_param_tensors(host_function))
+    assert handed
+
+    @contextmanager
+    def exported() -> Generator[None, None, None]:
+        # As ``AOTAutotuneCache._compile_current_static_shape`` enters them.
+        with env.without_storage_facts(), env.without_per_call_facts(static_aot=True):
+            yield
+
+    def graph(cloned: Sequence[str]) -> AbstractContextManager[None]:
+        return inductor_call_facts(
+            bound, symbolic_input_layouts=False, cloned_inputs=cloned
+        )
+
+    return {
+        "a module exported without its storage facts": exported,
+        "an Inductor graph's calls": lambda: graph(()),
+        "an Inductor graph's calls on its copies": lambda: graph(handed),
+    }
 
 
 def with_index_type(

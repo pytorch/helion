@@ -1268,6 +1268,13 @@ def test_an_unversioned_aot_bundle_pairs_no_log1p_by_an_extremums_type() -> None
         held = cpu_bind(_log1p_below_a_floored_maximum, args)
         held.config_spec.unversioned_aot_owner = True
         assert helper not in held.to_code(config)
+        # A stage of that kernel is a binding of its own, rendered while the
+        # kernel's environment waits: it keeps the scalar log1p as well.
+        stage = cpu_bind(_log1p_below_a_floored_maximum, args)
+        assert not stage.config_spec.unversioned_aot_code
+        with held.env, held.env.suspend():
+            assert helper not in stage.to_code(config)
+        assert helper in stage.to_code(config)
 
 
 @pytest.mark.parametrize(

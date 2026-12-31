@@ -24,6 +24,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute import lane_quotients
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
@@ -522,7 +523,14 @@ def test_an_unversioned_aot_bundle_keeps_the_two_divisions() -> None:
     # standalone export of an unversioned AOT bundle does not take, where
     # the kernel's code without the knob holds the launcher's import alone
     # and is exported.  A binding whose code such a bundle may hold renders
-    # the knob-off code for a config that names the knob.
+    # the knob-off code for a config that names the knob.  A stage of such
+    # a kernel, which is rendered in an environment of its own while the
+    # kernel's waits (``CompileEnvironment.owners``: a companion root's code
+    # is the kernel's), generates what the kernel generates.  No exported
+    # stage carries the knob today (a bundle refuses the companion
+    # pipeline, and the stages of a split-K and a ragged-K GEMM are
+    # rendered at configs that do not name it): the stage here is a
+    # second binding, rendered while the held one's environment waits.
     runtime = "from helion._compiler.cute.lane_quotients_runtime import"
     launcher = "from helion.runtime import default_cute_launcher"
     plain = _render("group8", on=False)
@@ -536,8 +544,16 @@ def test_an_unversioned_aot_bundle_keeps_the_two_divisions() -> None:
         held.config_spec.unversioned_aot_owner = True
         assert held.config_spec.unversioned_aot_code
         code = held.to_code(_config("group8"))
+        stage = cpu_bind(_mean_var, _args())
+        assert not stage.config_spec.unversioned_aot_code
+        with held.env, held.env.suspend():
+            assert CompileEnvironment.owners() == (held.env,)
+            staged = stage.to_code(_config("group8"))
+        own = stage.to_code(_config("group8"))
     assert _helion_imports(code) == [only]
     assert code == plain
+    assert staged == plain
+    assert own == _render("group8")
 
 
 # --------------------------------------------------------------------------

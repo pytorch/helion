@@ -195,6 +195,11 @@ def test_aot_guarded_helper_and_unversioned_fallback(tmp_path: Path) -> None:
     fallback = bound.to_code(cfg)
     assert "_helion_blocked_prefix" not in fallback
     generate_standalone_file("_flat", [fallback], "", tmp_path)
+    # A stage of that kernel is held with it.
+    stage = cpu_bind(_flat, args)
+    with bound.env, bound.env.suspend():
+        assert stage.to_code(cfg) == fallback
+    assert "_helion_blocked_prefix" in stage.to_code(cfg)
 
 
 @pytest.mark.parametrize("case", ["moved", "cloned", "strided"])

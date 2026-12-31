@@ -23,6 +23,7 @@ from typing import Any
 from .._compiler.cute.affine_vector_io import _register_tensor_accesses
 from .._compiler.cute.affine_vector_io import _Vectorizer
 from .._compiler.cute.affine_vector_io import integer_element_load_names
+from .._compiler.cute.lane_memory_order import MemoryFacts
 from .binding_state import with_binding_state
 
 if TYPE_CHECKING:
@@ -120,6 +121,22 @@ def predicated_vector_load(
     return [Uint32(0)] * vector_type[0][0]
 
 
+def realigned_vector_load(
+    pointer: Pointer, shift: int, lanes: int, carrier: type
+) -> list[Uint32]:
+    """``realigned_packet_load``: the ``lanes`` elements at ``pointer``, which
+    is ``shift`` elements past a packet boundary, from the two packets on
+    their own boundaries that cover them (the first one again where
+    ``shift`` is zero)."""
+    assert carrier is Uint32 and 0 <= shift < lanes
+    aligned = pointer + -shift
+    packets = [
+        *vector_load(aligned, ([lanes], carrier)),
+        *vector_load(aligned + (lanes if shift else 0), ([lanes], carrier)),
+    ]
+    return packets[shift : shift + lanes]
+
+
 def vector_store(pointer: Pointer, values: Sequence[Uint32]) -> None:
     pointer.stats["vector_stores"] += 1
     assert pointer.offset >= 0 and pointer.offset + len(values) <= len(pointer.values)
@@ -166,6 +183,9 @@ def rewrite(
     fixed_bases: bool = True,
     rounded_products: bool = False,
     uneven_tiles: Mapping[str, UnevenTile] | None = None,
+    extents: dict[str, int] | None = None,
+    other_tensors: frozenset[str] = frozenset(),
+    memory: MemoryFacts | None = None,
 ) -> tuple[ast.Module, int]:
     """``integer_parameters``: the kernel's parameters that hold integers
     (the device function's integer arguments); ``renames``: its rename
@@ -173,7 +193,11 @@ def rewrite(
     hint the packets of a tensor take; ``fixed_bases``: every launch has the
     tensors at the residues of the trace; ``rounded_products``: a loop with
     ``mul.rn`` takes packets; ``uneven_tiles``: the tiles that their lanes do
-    not divide, by lane variable."""
+    not divide, by lane variable; ``extents``: the elements of each
+    tensor with a static layout, which turns ``cute_realign_packet_loads``
+    on; ``other_tensors``: tensor arguments of the kernel beside ``src``,
+    ``out`` and the integer tensors, none of them proven apart from
+    another; ``memory``: the kernel's facts where they are not those."""
     tree = ast.parse(source) if isinstance(source, str) else source
     function = tree.body[0]
     assert isinstance(function, ast.FunctionDef)
@@ -182,13 +206,14 @@ def rewrite(
     tensor_ranks = dict.fromkeys({"src", "out", *integer_tensors}, 1)
     for name, axis in strides or {}:
         tensor_ranks[name] = max(tensor_ranks.get(name, 0), axis + 1)
+    proven = {frozenset(("src", "out"))} if disjoint else set()
     rewriter = _Vectorizer(
         function.body,
         tensor_ranks=tensor_ranks,
         strides=strides if strides is not None else {("src", 0): 1, ("out", 0): 1},
         alignments={"src": 16 if aligned else 1, "out": 16},
         dtypes={"src": "cutlass.Float32", "out": "cutlass.Float32"},
-        disjoint={frozenset(("src", "out"))} if disjoint else set(),
+        disjoint=proven,
         constexpr={},
         parameter_names=frozenset(arg.arg for arg in function.args.args),
         non_integer_constexprs=frozenset(
@@ -220,6 +245,13 @@ def rewrite(
         fixed_bases=fixed_bases,
         rounded_products=rounded_products,
         uneven_tiles=uneven_tiles,
+        extents=extents,
+        memory=memory
+        or MemoryFacts(
+            tensors=frozenset({"src", "out", *integer_tensors, *other_tensors}),
+            disjoint=proven,
+            written=frozenset(),
+        ),
     )
     function.body = rewriter.body(function.body)
     return ast.fix_missing_locations(tree), rewriter.changed

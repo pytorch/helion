@@ -71,6 +71,52 @@ that is not a recorded site, a side effect in the lane body, or a reduction
 that no fold knows (``_FOLD_OPS``) rejects the config
 (``BackendUnsupported``) rather than keeping the per-lane form.
 
+Stores behind the reductions.  One side effect has a place: a
+lane-dependent statement behind the last reduction that stores lane values
+to memory (``out[tile] = x`` behind the reductions over ``x``: an element's
+``pointer.store``, a packet's ``_cute_store_*_vec``, bare or under branches
+on lane values).  The tile program stores once per element after the tile's
+reductions, so the statement runs in the trailing lane loop with the
+statements that define what it reads, each name from the nearest statement
+before it that binds the name whenever it runs: the folds of the reductions
+bind the same lane temporaries and are not run again.  The list that
+collects a packet store's lanes (``affine_vector_io``) is started in that
+loop, once per lane.  The config is rejected where the loop would not
+compute what the statement computes in place: a name it reads on some path
+is bound under a condition, or per lane and once for all lanes, or
+redefined behind it (compared through the final rename, which folds a
+carried value's loop-output name into the name its readers use); a lane
+value, or a name the loop reads or binds, has another spelling in the body
+that the rename folds into it (which statements are per lane is decided on
+the names as written); the list is not started empty for the store alone;
+a name the loop binds is bound once for all lanes too, or a name it reads
+is written at or behind its reader (a value carried across the lanes, whose
+updates the folds have run); the lane variable is bound again in the lane
+body; another lane value is kept for a reader
+outside the loop; a tensor the kernel may store through, the loop's stores
+among them, is not proven disjoint from every other tensor the device
+function can reach (``lane_memory_order.MemoryFacts.stores_proven_apart``:
+every tensor argument, whatever the kernel does with it; the trailing loop
+reads a lane's values after the lanes before it stored and runs every
+store of a lane ahead of the next lane's, where the program finishes one
+store of a tile before it begins the next, and the barriers placed while
+the nest was lowered order the accesses of one tensor name only, so the
+next tile's packets may be loaded ahead of the stores); a lane-invariant
+statement behind the store reads
+memory or is a barrier (it would run ahead of the store); an assignment for
+all lanes ahead of the store, a reduction's beside its own call too, calls
+for an effect (an atomic's old value, a call that is not known: it runs once
+where the body runs it once a lane);
+or a read of the
+lane body, a reduction's alone too, goes through a tensor the stores go
+through or through an address that names no tensor argument
+(``MemoryFacts.reads_a_stored_tensor``).  A store is rejected as before in
+a lane body that holds a kind of statement the emitters do not write
+(``lane_statements.emitted_forms_only``).
+Stores
+before the last reduction, atomics and subscript stores outside the register
+caches are rejected as before.
+
 Sites are recorded on every path that emits a cross-thread reduce inside a
 vectorized lane loop: the grouped strided helpers and the direct single-warp
 ``cute.arch.warp_reduction_*`` (``CuteReductionEmitter.record_lane_fold_site``).
@@ -98,11 +144,14 @@ from typing import TYPE_CHECKING
 from ... import exc
 from ..ast_extension import iter_statements
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import target_names
 from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import reparse_expr
 from .analysis.online_pair import _strip_maximum_casts
+from .lane_memory_order import MemoryFacts
+from .lane_statements import emitted_forms_only
 from .reduce_call import LANE_FOLD_REDUCES
 from .reduce_call import direct_reduction_op
 from .reduce_call import extremum_identity
@@ -124,6 +173,9 @@ _DIRECT_REDUCES = {
     "cute.arch.warp_reduction_min": "min",
 }
 _DIRECT_GENERIC = "cute.arch.warp_reduction"
+# The ops that give a value back when every element holds it: such a
+# reduction is the same over one copy a thread as over the block.
+_IDEMPOTENT_OPS = frozenset({"max", "min", "any"})
 _FOLD_OPS = frozenset({"sum", "max", "min", "prod", "any"})
 # The identity literal of each op (``hoist_warp_reduce`` writes the
 # per-lane accumulator's initialization as ``<dtype>(<literal>)``).
@@ -209,6 +261,78 @@ def _reduce_calls(node: ast.AST) -> list[ast.Call]:
         for child in ast.walk(node)
         if isinstance(child, ast.Call) and _reduce_helper(child) is not None
     ]
+
+
+def _reduce_op(call: ast.Call) -> str | None:
+    """The op of the reduce ``call`` as its emitter names it (``sum``,
+    ``max``, ``min``, ``prod``, ``any``), or None for a combiner that is
+    none of the emitted ones."""
+    helper = _reduce_helper(call)
+    if helper in _DIRECT_REDUCES:
+        return _DIRECT_REDUCES[helper]
+    op = call.args[1] if len(call.args) > 1 else None
+    if helper in LANE_FOLD_REDUCES:
+        value = op.value if isinstance(op, ast.Constant) else None
+        return value if isinstance(value, str) else None
+    return direct_reduction_op(op) if op is not None else None
+
+
+def refuse_reductions_outside_their_lanes(
+    body: list[ast.stmt], identities: Mapping[str, Collection[tuple[str, str]]]
+) -> None:
+    """Refuse a kernel in which a reduce recorded over a vectorized lane
+    loop's block (``identities``: lane variable -> the
+    ``fold_site_identity`` of each reduce emitted in its loop) stands
+    outside that loop in ``body`` and is no maximum, minimum or ``any``.
+    ``body`` is a kernel as the device-body passes receive it, before one
+    of them rewrites a reduce's input, which tells two reduces of one shape
+    apart.
+
+    The lane-loop split moves a statement that reads no lane value out of
+    the loop, a reduce like any other: ``torch.sum(torch.ones_like(v),
+    dim=-1)``, or the sum of a row operand expanded over the tile, then
+    stands at the tile's head and combines one value a thread, where the
+    block has one for every element of the thread's packets.  The value is
+    the same in every lane, so its maximum, its minimum and its ``any`` are
+    what they are over the block (``_IDEMPOTENT_OPS``); a sum or a product
+    is short by the thread's lanes, and no later pass folds a lane into a
+    reduce that stands in no lane loop."""
+    recorded = {identity for sites in identities.values() for identity in sites}
+
+    def outside(node: ast.AST, lanes: frozenset[str]) -> ast.Call | None:
+        if isinstance(node, ast.For):
+            owner = getattr(node, HELION_VEC_LANE_OF_ATTR, None)
+            lanes = lanes.union(
+                (
+                    name.id
+                    for name in ast.walk(node.target)
+                    if isinstance(name, ast.Name)
+                ),
+                () if owner is None else (owner,),
+            )
+        elif (
+            isinstance(node, ast.Call)
+            and node.args
+            and _reduce_helper(node) is not None
+            and _reduce_op(node) not in _IDEMPOTENT_OPS
+            and (identity := fold_site_identity(node)) in recorded
+            and not any(identity in identities.get(lane, ()) for lane in lanes)
+        ):
+            return node
+        for child in ast.iter_child_nodes(node):
+            if (found := outside(child, lanes)) is not None:
+                return found
+        return None
+
+    for stmt in body:
+        if (found := outside(stmt, frozenset())) is not None:
+            raise exc.BackendUnsupported(
+                "cute",
+                "reduction over a vector lane loop's block left outside the "
+                f"loop: {ast.unparse(found)} reduces a value that is the "
+                "same in every lane once a thread, and is no maximum, "
+                "minimum or any",
+            )
 
 
 def _site_operation(call: ast.Call) -> tuple[str, ast.expr | None]:
@@ -798,12 +922,92 @@ def _exits_lane(node: ast.AST) -> bool:
     return any(_exits_lane(child) for child in ast.iter_child_nodes(node))
 
 
-def _is_pure(stmt: ast.AST, caches: frozenset[str] = frozenset()) -> bool:
-    """Register arithmetic, casts, packet reads and loads only, stored to
-    names or to the register caches in ``caches``."""
+def _is_tensor_store(call: ast.Call) -> bool:
+    """A generated store of register values to memory: an element's
+    ``pointer.store(value)`` or a packet's ``_cute_store_*_vec(pointer,
+    lanes)``."""
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.attr == "store"
+    return (
+        isinstance(func, ast.Name)
+        and func.id.startswith("_cute_store_")
+        and func.id.endswith("_vec")
+    )
+
+
+def _is_list_append(call: ast.Call) -> bool:
+    """``name.append(value)``: a lane collected in a trace-time list."""
+    func = call.func
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "append"
+        and isinstance(func.value, ast.Name)
+    )
+
+
+def _stores_to_memory(stmt: ast.AST) -> bool:
+    """Whether ``stmt`` holds a tensor store or collects a packet store's
+    lanes (``_is_tensor_store``, ``_is_list_append``)."""
+    return any(
+        isinstance(node, ast.Call) and (_is_tensor_store(node) or _is_list_append(node))
+        for node in ast.walk(stmt)
+    )
+
+
+# (of the statements the emitters write, ``lane_statements``: no ``while``
+# and no ``with``)
+_STORING_STATEMENTS = (ast.Assign, ast.For, ast.If, ast.Expr, ast.Pass)
+
+
+def _appended_lists(stmt: ast.AST) -> set[str]:
+    """Names of the trace-time lists ``stmt`` appends to
+    (``name.append(value)``: the lanes of a packet store)."""
+    return {
+        node.func.value.id  # type: ignore[union-attr]
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Call) and _is_list_append(node)
+    }
+
+
+def _empty_list_target(stmt: ast.stmt) -> str | None:
+    """``name`` when ``stmt`` is ``name = []``."""
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and isinstance(stmt.value, ast.List)
+        and not stmt.value.elts
+    ):
+        return stmt.targets[0].id
+    return None
+
+
+def _is_pure(
+    stmt: ast.AST,
+    caches: frozenset[str] = frozenset(),
+    *,
+    stores: bool = False,
+    loads: bool = True,
+    apart: ast.Call | None = None,
+) -> bool:
+    """Register arithmetic, casts, packet reads and (with ``loads``) loads
+    only, stored to names or to the register caches in ``caches``.  With
+    ``stores``, tensor stores of such values too (``_is_tensor_store``),
+    bare or under branches on them, and the appends that collect a packet
+    store's lanes in a trace-time list (``_appended_lists``).  ``apart`` is
+    a call of ``stmt`` that is not asked (a reduction's own call; its
+    arguments are)."""
     from ._ast_pass_utils import _is_proven_relocatable_call
 
-    if not isinstance(
+    if stores:
+        if not all(
+            isinstance(node, _STORING_STATEMENTS)
+            for node in ast.walk(stmt)
+            if isinstance(node, ast.stmt)
+        ):
+            return False
+    elif not isinstance(
         stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.For, ast.If)
     ):
         return False
@@ -817,9 +1021,13 @@ def _is_pure(stmt: ast.AST, caches: frozenset[str] = frozenset()) -> bool:
     }
     for node in ast.walk(stmt):
         if isinstance(node, ast.Call):
+            if node is apart:
+                continue
             if id(node) in iterators or ast.unparse(node.func) in _PURE_CALLS:
                 continue
-            if not _is_proven_relocatable_call(node, allow_load=True):
+            if stores and (_is_tensor_store(node) or _is_list_append(node)):
+                continue
+            if not _is_proven_relocatable_call(node, allow_load=loads):
                 return False
         elif isinstance(node, ast.Assign):
             if not all(_pure_target(target, caches) for target in node.targets):
@@ -1163,10 +1371,14 @@ class _LaneFolder:
         sites_by_lane: Mapping[str, frozenset[str]],
         new_var: Callable[[str], str],
         caches: frozenset[str],
+        rename_groups: Mapping[str, str],
+        memory: MemoryFacts,
         unlisted: frozenset[str] = frozenset(),
     ) -> None:
         self.sites_by_lane = sites_by_lane
         self.new_var = new_var
+        self.rename_groups = rename_groups
+        self.memory = memory
         # Names bound to ``cute.make_rmem_tensor`` anywhere in the kernel:
         # the per-thread register caches a lane body may fill (a two-pass
         # kernel's row cache for its second device loop is allocated outside
@@ -1175,6 +1387,10 @@ class _LaneFolder:
         # Those of them the kernel uses other than codegen does
         # (``_unlisted_caches``).
         self.unlisted = unlisted
+
+    def canonical(self, name: str) -> str:
+        """The name the final rename gives ``name``."""
+        return self.rename_groups.get(name, name)
 
     def visit_block(
         self, statements: list[ast.stmt], outer_reads: frozenset[str] = frozenset()
@@ -1256,7 +1472,21 @@ class _LaneFolder:
         # ``_lane_carries`` refuses below.  Every other lane body takes the
         # analysis this pass had before that form, which folds what it folded
         # then, less five forms it folded wrong (``refuse_plain_carries``).
-        guarded = any(isinstance(stmt, ast.If) for stmt in body)
+        # An ``if`` behind the last reduction that stores to memory is no
+        # such form: a packet store's guard over its element loop, which
+        # runs in the trailing lane loop under the checks of the stores
+        # behind the reductions (below).  Those checks read the names the
+        # lane body binds, so they are of a body that holds nothing but
+        # what the emitters write (``lane_statements.emitted_forms_only``):
+        # in any other body a store is the effect of a lane it was before
+        # the trailing loop took stores, which rejects the config.
+        last_site = max(sites)
+        storing = emitted_forms_only(body)
+        guarded = any(
+            isinstance(stmt, ast.If)
+            and not (storing and index > last_site and _stores_to_memory(stmt))
+            for index, stmt in enumerate(body)
+        )
         if guarded:
             problem = _lane_body_problem(body)
             if problem is not None:
@@ -1612,10 +1842,106 @@ class _LaneFolder:
         else:
             refuse_plain_carries()
 
-        # Every lane-dependent statement is pure and feeds a reduction.
+        # Every lane-dependent statement is pure and feeds a reduction, but
+        # for those behind the last reduction that store lane values to
+        # tensors (``out[tile] = x`` behind the reductions over ``x``): the
+        # tile program stores once per element after the tile's reductions,
+        # so they run in the trailing lane loop.  A lane body with an ``if``
+        # of its own has none: its analysis (the fixpoint, ``_lane_carries``)
+        # is of register work alone and the checks of these stores are of a
+        # plain lane body, so a store behind its reductions is refused below
+        # as any other effect of a lane, and so is one in a body that holds
+        # more than the emitters write (``storing``).
         caches = self.caches
+        trailing_stores = (
+            set()
+            if guarded or not storing
+            else {
+                index
+                for index in range(last_site + 1, len(body))
+                if dependent[index]
+                and _is_pure(body[index], caches, stores=True)
+                and _stores_to_memory(body[index])
+            }
+        )
+        # The trailing lane loop takes the stores apart from the reductions
+        # and runs them, and what they read, lane by lane: only where
+        # every tensor the kernel may store through is proven disjoint
+        # from every other tensor the device function can reach
+        # (``MemoryFacts.proven_apart``).
+        for index in sorted(trailing_stores):
+            if not self.memory.stores_proven_apart([body[index]]):
+                raise _reject(
+                    f"{ast.unparse(body[index]).splitlines()[0]} depends on "
+                    f"{lane} and stores in a kernel with a stored tensor that "
+                    "is not proven disjoint from every other tensor"
+                )
+        # With such a store, an assignment for all lanes ahead of it runs
+        # once where the body runs it once a lane, ahead of every lane's
+        # stores: register work and loads (one through a stored tensor is
+        # refused at the end), with no call for an effect (an atomic's old
+        # value, a call that is not known).  A reduction's statement is one
+        # of them, its own call apart: what stands beside the call and
+        # among its arguments runs once as well.
+        for index in range(min(trailing_stores, default=0)):
+            if (
+                not dependent[index]
+                and isinstance(body[index], ast.Assign)
+                and not _is_pure(body[index], caches, apart=sites.get(index))
+            ):
+                raise _reject(
+                    f"{ast.unparse(body[index]).splitlines()[0]} runs once a "
+                    f"lane ahead of a store of {lane}'s values and is not a "
+                    "register computation"
+                )
+        # The lane-invariant statements behind such a store run ahead of the
+        # trailing lane loop, so none of them may read memory or be a
+        # barrier: it would run before the stores it follows.
+        for index in range(min(trailing_stores, default=len(body)), len(body)):
+            if not dependent[index] and (
+                not _is_pure(body[index], caches, loads=False)
+                or self.memory.reads(body[index])
+            ):
+                raise _reject(
+                    f"{ast.unparse(body[index]).splitlines()[0]} follows a store "
+                    f"of {lane}'s values and is not a register computation"
+                )
+        # A packet store collects its lanes in a trace-time list that the
+        # body starts empty (``affine_vector_io``): started once per lane
+        # with the statements that fill and store it.
+        # (A list that a statement starts itself is that statement's own.)
+        appended = [
+            _appended_lists(stmt) & reads[index] for index, stmt in enumerate(body)
+        ]
+        for name in sorted(
+            set().union(*(appended[index] for index in trailing_stores))
+        ):
+            starts = [
+                index
+                for index, stmt in enumerate(body)
+                if name in rw[index].writes or _empty_list_target(stmt) == name
+            ]
+            users = {
+                index
+                for index in range(len(body))
+                if name in reads[index] or name in appended[index]
+            }
+            if (
+                len(starts) != 1
+                or _empty_list_target(body[starts[0]]) != name
+                or starts[0] > min(users)
+                or not users <= trailing_stores
+                or name in outside_reads
+            ):
+                raise _reject(
+                    f"the lanes of a store behind the reductions in {lane} are "
+                    f"collected in {name}, which the body does not start empty "
+                    "for them alone"
+                )
+            dependent[starts[0]] = True
+            lane_dependent.add(name)
         for index, stmt in enumerate(body):
-            if not dependent[index]:
+            if not dependent[index] or index in trailing_stores:
                 continue
             if not _is_pure(stmt, caches):
                 raise _reject(
@@ -1803,12 +2129,188 @@ class _LaneFolder:
         # inputs are all defined by then, provided none of them is redefined
         # by a later statement of the body (the per-lane form read the
         # earlier value).
+        if trailing_stores:
+            # The stores join the trailing lane loop with what they read
+            # (below): they are no lane values kept for a reader, and the
+            # list that collects a packet store's lanes is per lane by now.
+            tail = set()
+            for index in range(len(body)):
+                if (
+                    dependent[index]
+                    and index not in in_slices
+                    and index not in trailing_stores
+                    and writes[index] & all_reads
+                ):
+                    tail.update(backward_slice(index + 1, set(writes[index])))
+        # Names compare through the final rename: a carried value is written
+        # under its loop-output name, which the rename folds into the name
+        # its readers use.
+        canonical = self.canonical
+        written_as = [
+            {canonical(name) for name in rw[i].writes} for i in range(len(body))
+        ]
+        # What a statement of the trailing loop may read before binding it,
+        # on some path through it.
+        path_reads: dict[int, set[str]] = {}
+
+        def reads_on_a_path(index: int) -> set[str]:
+            if index not in path_reads:
+                path_reads[index] = {
+                    canonical(name) for name in _exposed_reads(body[index])
+                }
+            return path_reads[index]
+
+        if trailing_stores:
+            # A ``for`` binds its target, which ``ReadWrites`` leaves out of
+            # what the loop's statement writes: the checks below, which
+            # compare the names statements write, do not follow it.  They
+            # need not where a target stays inside its loop.  One that is
+            # read outside the loop that binds it, by a statement of the
+            # lane body or behind the lane loop, would be read ahead of the
+            # trailing loop that binds it, or as another lane left it.
+            targets = {canonical(name) for stmt in body for name in _loop_targets(stmt)}
+            if canonical(lane) in targets.union(*written_as):
+                # The folds' loops and the trailing loop bind the lane
+                # variable lane by lane; in place the statements behind
+                # such a statement run with what it left.
+                raise _reject(
+                    f"{lane} is bound again in its lane body beside a store "
+                    "behind the reductions"
+                )
+            escaped = sorted(
+                targets
+                & {
+                    *(canonical(name) for name in outside_reads),
+                    *(
+                        name
+                        for index in range(len(body))
+                        for name in reads_on_a_path(index)
+                    ),
+                }
+            )
+            if escaped:
+                raise _reject(
+                    f"{escaped[0]}, the target of a loop in {lane}, is read "
+                    "outside that loop beside a store behind the reductions"
+                )
+        store_tail: set[int] = set()
+        for index in sorted(trailing_stores):
+            # The statements that define what the store reads: for each
+            # name the nearest one before it that binds the name whenever
+            # it runs (the V-folds of the reductions bind the same lane
+            # temporaries and are not among them).  A lane-invariant one
+            # runs ahead of the loop; the name then has no per-lane
+            # definition the loops of the folds would leave behind.
+            needs = set(reads_on_a_path(index))
+            store_tail.add(index)
+            for earlier in range(index - 1, -1, -1):
+                written = written_as[earlier] & needs
+                if not written:
+                    continue
+                if not written <= {
+                    canonical(name) for name in _definite_writes([body[earlier]])
+                }:
+                    raise _reject(
+                        f"{min(written)}, which a store behind the reductions "
+                        f"in {lane} reads, is bound under a condition"
+                    )
+                needs -= written
+                if dependent[earlier]:
+                    store_tail.add(earlier)
+                    needs |= reads_on_a_path(earlier)
+                elif any(
+                    dependent[other] and written & written_as[other]
+                    for other in range(len(body))
+                ):
+                    raise _reject(
+                        f"{min(written)}, which a store behind the reductions "
+                        f"in {lane} reads, is bound per lane and once for all"
+                    )
+        if store_tail:
+            # Which statements are per lane was decided on the names as
+            # written: a name of the loop that the final rename folds
+            # together with another name of the body may be neither.
+            spellings: dict[str, set[str]] = {}
+            for index in range(len(body)):
+                for name in set(rw[index].reads) | set(rw[index].writes):
+                    spellings.setdefault(canonical(name), set()).add(name)
+            shared = sorted(
+                {
+                    name
+                    for index in store_tail
+                    for name in reads_on_a_path(index) | written_as[index]
+                    if len(spellings.get(name, ())) > 1
+                }
+                | {
+                    name
+                    for name, spelled in spellings.items()
+                    if len(spelled) > 1 and spelled & lane_dependent
+                }
+            )
+            if shared:
+                raise _reject(
+                    f"{shared[0]}, a value of {lane} or one that a store behind "
+                    "its reductions reads or binds, has another name in the "
+                    "lane body"
+                )
+            # A name the loop binds that a lane-invariant statement binds
+            # too: the invariant runs ahead of the loop, so the value that
+            # survives would be the loop's.
+            rebound = sorted(
+                name
+                for index in store_tail
+                for other in range(len(body))
+                if not dependent[other]
+                for name in written_as[index] & written_as[other]
+            )
+            if rebound:
+                raise _reject(
+                    f"{rebound[0]}, which a store behind the reductions in "
+                    f"{lane} binds, is bound once for all lanes too"
+                )
+            # The loop holds the stores and what they read, nothing else:
+            # a lane value kept for a reader outside the loop (a register
+            # cache's fill) would run beside the stores unchecked.
+            if not tail <= store_tail:
+                other = min(tail - store_tail)
+                raise _reject(
+                    f"{ast.unparse(body[other]).splitlines()[0]} depends on "
+                    f"{lane} and is kept beside a store behind its reductions"
+                )
+            # A value carried from one lane to the next: the folds of the
+            # reductions have run its updates already.
+            for index in sorted(store_tail):
+                carried = sorted(
+                    name
+                    for later in range(index, len(body))
+                    for name in reads_on_a_path(index) & written_as[later]
+                )
+                if carried:
+                    raise _reject(
+                        f"{carried[0]}, which a store behind the reductions "
+                        f"in {lane} reads, is carried across the lanes"
+                    )
+        tail |= store_tail
+        # The trailing loop reads a lane's values after the lanes before it
+        # stored: no read of the body, a reduction's alone too, may go
+        # through a tensor the stores go through (one tensor in place; the
+        # other tensors are proven apart above).
+        if trailing_stores and self.memory.reads_a_stored_tensor(
+            body, [body[index] for index in sorted(trailing_stores)]
+        ):
+            raise _reject(
+                f"a store behind the reductions in {lane} may write memory "
+                "that the lane body reads"
+            )
         if tail:
             for index in sorted(tail):
                 for later in range(index + 1, len(body)):
-                    redefined = (
-                        writes[later] & reads[index] if not dependent[later] else set()
-                    )
+                    if dependent[later]:
+                        redefined: set[str] = set()
+                    elif index in store_tail:
+                        redefined = written_as[later] & reads_on_a_path(index)
+                    else:
+                        redefined = writes[later] & reads[index]
                     if redefined:
                         raise _reject(
                             f"{ast.unparse(body[index]).splitlines()[0]} depends on "
@@ -2054,10 +2556,16 @@ def fold_lane_reductions(
     body: list[ast.stmt],
     sites: Mapping[str, Collection[str]],
     new_var: Callable[[str], str],
+    rename_groups: Mapping[str, str] | None = None,
+    memory: MemoryFacts | None = None,
 ) -> list[ast.stmt]:
     """Fold the recorded per-lane reductions (lane variable -> the
     ``fold_site_key`` of each reduce recorded in its loop) across their
-    trace-time lane loops; see the module docstring."""
+    trace-time lane loops; see the module docstring.  ``rename_groups``
+    maps a name to the name the final rename gives it; ``memory`` holds the
+    device function's tensor arguments and the pairs of them proven
+    disjoint (without it no store is proven apart from the kernel's other
+    tensors, and a store behind the reductions rejects the config)."""
     if not sites:
         return body
     caches = _register_caches(body)
@@ -2065,6 +2573,8 @@ def fold_lane_reductions(
         {lane: frozenset(keys) for lane, keys in sites.items()},
         new_var,
         caches,
+        rename_groups or {},
+        memory or MemoryFacts.of(body),
         _unlisted_caches(body, caches),
     )
     return folder.visit_block(body)

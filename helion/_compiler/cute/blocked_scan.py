@@ -18,6 +18,7 @@ from ..compile_environment import CompileEnvironment
 from ..emitter_protocols import RootEmitter
 from ..runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from ..variable_origin import GridOrigin
+from .lane_memory_order import unversioned_aot_holds_the_code
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -259,7 +260,7 @@ class BlockedScanEmitter(RootEmitter):
         ):
             return None
         env = CompileEnvironment.current()
-        if not env.config_spec.cute_scan_sites or env.config_spec.unversioned_aot_code:
+        if not env.config_spec.cute_scan_sites or unversioned_aot_holds_the_code(env):
             return None
         ir = codegen.host_function.device_ir
         if ir.root_ids != [root.graph_id]:
