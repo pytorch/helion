@@ -76,7 +76,7 @@ def packed_grid_block(
     pack = config.get("cute_tiles_per_block", 1)
     if type(pack) is not int or pack <= 1:
         return None
-    if config.get("pid_type", "flat") != "flat":
+    if config.get("pid_type", config_spec.allowed_pid_types[0]) != "flat":
         return None
     if config.get("cute_cluster_n", 1) != 1:
         return None

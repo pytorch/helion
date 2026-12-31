@@ -177,6 +177,11 @@ def test_tile_pack_is_refused_under_l2_grouping() -> None:
         spec.normalize(
             helion.Config(block_sizes=[64], l2_groupings=[2], cute_tiles_per_block=2)
         )
+    # Written as a list for each loop it is the same grouping.
+    with pytest.raises(InvalidConfig, match="L2 grouping"):
+        spec.normalize(
+            helion.Config(block_sizes=[64], l2_groupings=[[2]], cute_tiles_per_block=2)
+        )
     grouped = helion.Config(block_sizes=[64], l2_groupings=[2], cute_tiles_per_block=2)
     spec.normalize(grouped, _fix_invalid=True)
     assert grouped.config["cute_tiles_per_block"] == 1
@@ -187,6 +192,35 @@ def test_tile_pack_is_refused_under_l2_grouping() -> None:
             _row_scale.fn, backend="cute", static_shapes=True, config=config
         )
         torch.testing.assert_close(kernel(x, s), expected, rtol=0, atol=0)
+
+
+def _sum_rows(x: torch.Tensor, out: torch.Tensor, one: int) -> None:
+    for row in hl.tile(x.size(0), block_size=hl.register_block_size(one, one)):
+        total = hl.zeros([row], dtype=torch.float32)
+        for col in hl.tile(x.size(1)):
+            total = total + x[row, col].sum(-1)
+        out[row] = total
+
+
+@pytest.mark.parametrize("rows", [1, 4])
+def test_only_tiles_of_one_element_are_packed(rows: int) -> None:
+    """A config that names 4 rows for a block with the range (1, 1) once left 48 of the
+    64 sums out: a packed tile stores its first row."""
+    x = torch.randint(-4, 5, (64, 64), device=DEVICE, dtype=torch.float32)
+    config = helion.Config(block_sizes=[rows, 8], cute_tiles_per_block=4)
+    kernel = helion.kernel(_sum_rows, backend="cute", static_shapes=True, config=config)
+    out = torch.full((64,), -999.0, device=DEVICE)
+    spec = kernel.bind((x, out, 1)).config_spec
+    assert spec.cute_tile_pack_counts == {0: 64}
+    # A config can give each loop a list of its own.
+    for sizes in ([rows, 8], [[rows, 8]], [[rows], [8]]):
+        runs = spec.normalized_config(
+            helion.Config(block_sizes=sizes, cute_tiles_per_block=4)
+        )
+        assert runs.block_sizes == [rows, 8]
+        assert runs.config["cute_tiles_per_block"] == (4 if rows == 1 else 1)
+    kernel(x, out, 1)
+    assert torch.equal(out, x.sum(1))
 
 
 def _add_one_per_row(x: torch.Tensor) -> torch.Tensor:

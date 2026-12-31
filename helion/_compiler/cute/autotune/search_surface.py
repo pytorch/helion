@@ -267,6 +267,8 @@ from ..tcgen05_tma_rn import TMA_RN as CUTE_MMA_F32_TMA_RN
 from ..tcgen05_tma_rn import WARP_RAW as CUTE_MMA_F32_WARP_RAW
 from ..thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from ..thread_budget import MAX_THREAD_BLOCK_DIMS
+from ..tile_packing import TILES_PER_BLOCK_CHOICES
+from ..tile_packing import packed_grid_block
 from ..unpadded_rows import unpadded_row_layout
 from ..warp_carry_packet import has_carry_packet
 from ..warp_carry_packet import uses_warp_carry
@@ -3780,10 +3782,10 @@ def _normalize_cute_tiles_per_block(
     """``cute_tiles_per_block`` packs that many one-element grid tiles per
     CTA as thread sub-groups: a flat pid type, no CTA cluster split, no L2
     grouping (its pid decode has no pack term), and a packable root-grid
-    axis whose static tile count it divides."""
+    axis whose static tile count it divides.  Tiles of more elements along
+    that axis are not packed.  Reads the flat block sizes and groupings, so it
+    runs behind the normalization of the sequences."""
     from ..scalar_fragment_assertion import requires_assertion_owner
-    from ..tile_packing import TILES_PER_BLOCK_CHOICES
-    from ..tile_packing import l2_grouped
 
     pack = config.get("cute_tiles_per_block", 1)
     if type(pack) is not int or pack not in TILES_PER_BLOCK_CHOICES:
@@ -3792,14 +3794,8 @@ def _normalize_cute_tiles_per_block(
                 f"cute_tiles_per_block must be one of {TILES_PER_BLOCK_CHOICES}"
             )
         pack = 1
-    if pack > 1 and not (
-        config.get("pid_type", "flat") == "flat"
-        and config.get("cute_cluster_n", 1) == 1
-        and not l2_grouped(config)
-        and any(
-            count % pack == 0 for count in config_spec.cute_tile_pack_counts.values()
-        )
-    ):
+    packed = packed_grid_block(config_spec, config)
+    if pack > 1 and packed is None:
         if not fix_invalid:
             raise InvalidConfig(
                 "cute_tiles_per_block needs a flat pid type, no cluster split, "
@@ -3807,6 +3803,16 @@ def _normalize_cute_tiles_per_block(
                 "it divides"
             )
         pack = 1
+    if packed is not None:
+        # A packed tile stores one element along that axis.  A config from elsewhere
+        # can name 4 for a block with the range (1, 1), as for an argument n of 1 in
+        #     for tile in hl.tile(64, block_size=hl.register_block_size(n, n)):
+        #         out[tile] = x[tile, :].sum(-1)
+        # and only the first sum of each tile would be stored.  Such tiles run in
+        # blocks of their own.
+        sizes = cast("list[int]", config["block_sizes"])
+        if config_spec.block_sizes.config_get(sizes, packed[0], 1) > 1:
+            pack = 1
     if pack > 1 and requires_assertion_owner(config_spec):
         if not fix_invalid:
             raise InvalidConfig(
@@ -6306,7 +6312,6 @@ def normalize_knobs(
     _normalize_cute_pdl(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_fragment_mma(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_ring_mma(config_spec, config, fix_invalid=fix_invalid)
-    _normalize_cute_tiles_per_block(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_packet_prefetch(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_register_chain(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_simt_mma(config_spec, config, fix_invalid=fix_invalid)
@@ -6458,6 +6463,7 @@ def normalize_before_sequences(
 def normalize_after_sequences(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    _normalize_cute_tiles_per_block(config_spec, config, fix_invalid=fix_invalid)
     # Config accepts nested per-loop block sizes; inspect the flattened tiles.
     blocks = config.get("block_sizes")
     if config.get("cute_fragment_row_carry"):
@@ -8853,8 +8859,6 @@ def cute_flat_fields(
             and config_spec.cute_tile_pack_counts
             and not config_spec.matmul_facts
         ):
-            from ..tile_packing import TILES_PER_BLOCK_CHOICES
-
             fields["cute_tiles_per_block"] = EnumFragment(
                 choices=TILES_PER_BLOCK_CHOICES,
                 search_choices=(1,) if assertion else None,
