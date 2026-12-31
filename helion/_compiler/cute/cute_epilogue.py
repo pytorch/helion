@@ -4275,8 +4275,9 @@ def _analyze_tcgen05_unary_epilogue_chain_impl(
     )
     if matmul_anchor is not None:
         # Preserve the distinction between a valid identity store and an
-        # unsupported chain. Store codegen leaves the empty-chain case to its
-        # existing ast.Name fast path, while preflight callers can admit it.
+        # unsupported chain. Store codegen has a fast path for the name of the
+        # matmul and splices a conversion or a second name of it; preflight
+        # callers can admit the empty chain.
         return Tcgen05UnaryEpilogueChain(steps=()), matmul_anchor
 
     # The chain carrier's expected tile shape and tile-id symbol
