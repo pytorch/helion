@@ -47,8 +47,10 @@ from __future__ import annotations
 import ast
 import copy
 import functools
+import itertools
 import random
 import re
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -58,6 +60,7 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.cute import merged_roots
+from helion._compiler.cute import shared_tile_body
 from helion._compiler.cute.autotune.heuristics.cute_materialized import (
     CuteMaterializedMmaHeuristic,
 )
@@ -1459,7 +1462,7 @@ def test_merged_launch_walks_the_concatenated_tiles() -> None:
     assert f"min({sum(tiles)}, max(1, _NUM_SM // 2))" in stage
     assert "_helion_cute_launches" not in code
     # Each role's scheduler walks the tiles of all roots, two CTAs per tile,
-    # and each tile runs under the root that owns it.
+    # and each tile counts from the first one of the root that owns it.
     problem = f"PersistentTileSchedulerParams(({2 * sum(tiles)}, 1, 1), (2, 1, 1))"
     roles = stage.count("while tcgen05_role_local_")
     assert roles == 3
@@ -1471,9 +1474,8 @@ def test_merged_launch_walks_the_concatenated_tiles() -> None:
         )
         == 1
     )
-    for end in (tiles[0], tiles[0] + tiles[1]):
-        assert stage.count(f"tcgen05_merged_tile < cutlass.Int32({end})") == roles
     for start in (tiles[0], tiles[0] + tiles[1]):
+        assert stage.count(f"tcgen05_merged_tile >= cutlass.Int32({start})") == roles
         assert (
             stage.count(f"virtual_pid = tcgen05_merged_tile - cutlass.Int32({start})")
             == roles
@@ -1492,6 +1494,159 @@ def test_merged_launch_walks_the_concatenated_tiles() -> None:
     ]
     assert [plan["d_idx"] for plan in d] == [2, 4, 6]
     assert [plan["n_size"] for plan in ab] == list(ns)
+
+
+def _roles(stage: str) -> list[str]:
+    """The tile loops of the load, the MMA and the epilogue warps."""
+    return re.split(r"while tcgen05_role_local_\d_work_tile", stage)[1:]
+
+
+def test_products_with_unlike_ends_run_one_body() -> None:
+    # The rows of a product end where its last tile does, 308 or 64, and TMA copies with
+    # the descriptors of its own matrices:
+    #
+    #     tcgen05_root_end = cutlass.Int32(308)
+    #     tma_atom_a_at = _helion_tc_pro.descriptor_address(tma_atom_a_r0, tma_atom_a_r0)
+    #     if tcgen05_merged_tile >= cutlass.Int32(24):
+    #         tcgen05_root_end = cutlass.Int32(64)
+    #         tma_atom_a_at = _helion_tc_pro.descriptor_address(tma_atom_a_r1, tma_atom_a_r0)
+    #
+    # With a body for each, the launch takes longer the more code the products have.
+    bound = _bound_independent(((308, 1024, 512), (64, 512, 256)))
+    (stage,) = stage_sources(_render(bound, _merged_seed(bound)))
+    load, mma, epilogue = _roles(stage)
+    assert mma.count("cute.gemm(") == 1
+    assert epilogue.count("cute.copy(tcgen05_tma_store_atom_r") == 1
+    assert not re.search(r"cute\.copy\(tma_atom_[ab]_r1", load)
+    for atom, role in (("tma_atom_a", load), ("tcgen05_tma_store_atom", epilogue)):
+        for root in range(2):
+            assert (
+                f"{atom}_at = _helion_tc_pro.descriptor_address({atom}_r{root}, "
+                in role
+            )
+        copies = re.findall(rf"cute\.copy\({atom}_r0, .*", role)
+        assert copies
+        for line in copies:
+            assert f"tma_desc_ptr=_helion_tc_pro.descriptor_at({atom}_at)" in line
+    for end in (308, 64):
+        assert f"tcgen05_root_end = cutlass.Int32({end})" in load
+
+
+def test_an_axis_with_tiles_in_one_product_alone_runs_the_same_body() -> None:
+    # The 64 columns of the first product are one tile. Its coordinate tensor has no stride
+    # along them, and with that every tile of the second one would load the first columns
+    # of its matrix. So the body reads the coordinates of the second.
+    bound = _bound_independent(((1024, 64, 512), (1024, 512, 512)))
+    seed = next(
+        seed
+        for seed in _seeds(bound)
+        if seed.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) and seed.block_sizes[1] == 64
+    )
+    (stage,) = stage_sources(_render(bound, seed))
+    load = _roles(stage)[0]
+    assert "tma_gB = tma_gB_all_r1[" in load
+    assert "tma_gB = tma_gB_all_r0[" not in load
+    assert "same_coordinates(tma_gB_all_r1, tma_gB_all_r0)" in load
+
+
+def test_products_with_epilogues_of_their_own_keep_a_body_each() -> None:
+    # A bias row is a tensor of the product, and no descriptor stands for it. The load and
+    # the MMA are the same for both.
+    load, mma, epilogue = _roles(_merged_stage("biased", 1024, 512, (1024, 512)))
+    assert mma.count("cute.gemm(") == 1
+    assert not re.search(r"cute\.copy\(tma_atom_[ab]_r1", load)
+    assert epilogue.count("cute.copy(tcgen05_tma_store_atom_r") == 2
+    assert "tcgen05_tma_store_atom_at" not in epilogue
+
+
+def _tile_root(root: int, rows: int) -> shared_tile_body.TileRoot:
+    return shared_tile_body.TileRoot(
+        own={f"out_r{root}": "out", f"tma_atom_a_r{root}": "tma_atom_a"},
+        extents=(rows, 64, 512, 1),
+        tile=(128, 64, 64, 1),
+        plans="",
+    )
+
+
+_BODY = "pid = virtual_pid\noffset = pid * _BLOCK_SIZE_0\n"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["same", "constant", "own_tensor", "carried", "atom", "picked", "int64"],
+)
+def test_one_body_needs_the_same_code(case: str) -> None:
+    """Which statements two roots may share, on code of a few lines."""
+    line = {
+        "same": "x = offset < cutlass.Int32({end})",
+        # A tile of 64 or 128 can be a constant expression of CuTe.
+        "constant": "x = cute.local_tile(t, ({end}, 64))",
+        "own_tensor": "x = out_r{root}[offset]",
+        # A count that every tile adds to is one variable of both roots.
+        "carried": "count = count + cutlass.Int32({end})",
+        "atom": "x = tma_atom_a_r{root}.smem_layout",
+        "picked": "cute.copy(tma_atom_a_r{root}, t, t, tma_desc_ptr=other)",
+        "int64": "x = offset < cutlass.Int64({end})",
+    }[case]
+    bodies = [
+        ast.parse(_BODY + line.format(root=root, end=64 * (root + 1))).body
+        for root in range(2)
+    ]
+    codes = shared_tile_body.shared_bodies(
+        "unit",
+        [0, 2],
+        bodies,
+        [_tile_root(root, 256) for root in range(2)],
+        {"count", "cute", "cutlass", "t", "other"},
+        str,
+        "rt",
+    )
+    assert bool(codes) == (case == "same")
+
+
+@pytest.mark.parametrize("order", ([0, 1, 2], [2, 1, 0], [1, 2, 0]))
+def test_the_tiles_of_unlike_roots_run_their_own_code(order: list[int]) -> None:
+    # Roots 0 and 2 share a code, and root 1 stores into a tensor of its own. The one
+    # test finds the tiles of 0 and 2 on both sides of those of 1:
+    #
+    #     if (unit >= cutlass.Int32(0) and unit < cutlass.Int32(2)) or (
+    #         unit >= cutlass.Int32(5) and unit < cutlass.Int32(9)
+    #     ):
+    counts, ends = [2, 3, 4], [200, 300, 500]
+    lines = [f"seen.append((offset, offset < cutlass.Int32({end})))" for end in ends]
+    lines[1] = "seen.append((offset, out_r1))"
+    # (A root's code reads this name, so that the end of the tiles gets another.)
+    lines = [f"{line}\nseen.append(tcgen05_root_end)" for line in lines]
+    taken = {"tcgen05_root_end"}
+    code = merged_roots._unit_decode(
+        "unit",
+        order,
+        counts,
+        [ast.parse(_BODY + line).body for line in lines],
+        list(itertools.starmap(_tile_root, enumerate(ends))),
+        merged_roots._Renames([{}, {}, {}], taken).fresh,
+        "rt",
+    )
+    source = ast.unparse(ast.Module(body=code, type_ignores=[]))
+    assert source.count("virtual_pid = unit") == 3
+    assert source.count(" and unit < ") == (2 if order[1] == 1 else 0)
+    unit = 0
+    for root in order:
+        for tile in range(counts[root]):
+            seen: list[object] = []
+            names = {
+                "unit": unit,
+                "seen": seen,
+                "cutlass": SimpleNamespace(Int32=int),
+                "_BLOCK_SIZE_0": 128,
+                "out_r1": "own",
+                "tcgen05_root_end": "the kernel's",
+            }
+            exec(source, names)
+            offset = 128 * tile
+            own = "own" if root == 1 else offset < ends[root]
+            assert seen == [(offset, own), "the kernel's"]
+            unit += 1
 
 
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
@@ -1695,7 +1850,7 @@ def test_bias_rows_run_the_merged_launch() -> None:
     assert all(f.rows for f in state.materialized_pipeline_facts)
     seed = _merged_seed(bound)
     assert seed.config["tcgen05_aux_load_placement"] == "pre_acc_wait"
-    (stage,) = stage_sources(_render(bound, seed))
+    stage = _merged_stage("biased", 1024, 512, (1024, 512))
     (kernel,) = _kernel_defs(stage)
     params = [arg.arg for arg in kernel.args.args]
     assert params[:7] == ["x", "w0", "y0", "b0", "w1", "y1", "b1"]
@@ -2456,7 +2611,7 @@ def test_merged_clc_launch_deals_every_roots_units() -> None:
         assert (
             f"tcgen05_merged_tile = tcgen05_role_local_{role}_mailbox[0] >> cutlass.Int32(1)"
         ) in stage
-    assert "if tcgen05_merged_tile < cutlass.Int32(64):" in stage
+    assert "if tcgen05_merged_tile >= cutlass.Int32(64):" in stage
     assert "virtual_pid = tcgen05_merged_tile - cutlass.Int32(64)" in stage
     assert ", (2, 1, 192), " in stage
 
@@ -2476,9 +2631,11 @@ def test_merged_clc_launch_deals_the_longest_k_first() -> None:
     config = dict(seed)
     bound.config_spec.normalize(config)
     (stage,) = stage_sources(_render(bound, helion.Config.from_dict(config)))
-    first = stage.index("if tcgen05_merged_tile < cutlass.Int32(24):")
-    assert stage.index("virtual_pid = tcgen05_merged_tile\n", first) > first
-    assert "virtual_pid = tcgen05_merged_tile - cutlass.Int32(24)" in stage
+    # The K loop of the first 24 tiles ends at 4096, and that of the others at 384.
+    long, short = stage.split("if tcgen05_merged_tile >= cutlass.Int32(24):", 2)[:2]
+    ends = r"tcgen05_root_end(?:_\d)? = cutlass\.Int32\((\d+)\)"
+    assert re.findall(ends, long) == ["384", "4096"]
+    assert re.findall(ends, short)[:2] == ["4096", "384"]
 
 
 def test_skewed_roots_seed_a_clc_merged_launch() -> None:
