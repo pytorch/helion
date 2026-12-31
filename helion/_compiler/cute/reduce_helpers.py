@@ -6,9 +6,8 @@ import operator
 import cutlass
 import cutlass.cute as cute
 
-from .device.sync import store_shared_remote_f32
+from .device.sync import store_shared_remote
 from .device.sync import store_shared_remote_f32x2
-from .device.sync import store_shared_remote_i64
 from .reduce_routing import cooperative_column_share
 from .reduce_routing import cooperative_column_slots
 from .reduce_routing import use_interleaved_shared_reduce
@@ -165,13 +164,11 @@ def _resolve_ops(
     reduction_type: str,
     *,
     fp32_redux: bool = False,
-    allowed: tuple[str, ...] | None = None,
 ) -> tuple[object, object]:
-    """``(warp_op, combine)`` of ``reduction_type`` (restricted to ``allowed``
-    when given); ``fp32_redux`` selects the native fp32 ``redux.sync`` warp
-    extrema where they exist."""
+    """``(warp_op, combine)`` of ``reduction_type``; ``fp32_redux`` selects the
+    native fp32 ``redux.sync`` warp extrema where they exist."""
     entry = _OP_TABLE.get(reduction_type)
-    if entry is None or (allowed is not None and reduction_type not in allowed):
+    if entry is None:
         raise ValueError(f"unsupported CuTe reduction type: {reduction_type!r}")
     warp_op, combine = entry
     if fp32_redux and reduction_type in _NATIVE_FP32_WARP_DISPATCH:
@@ -1201,10 +1198,9 @@ def _cute_argreduce_index(
 
 def _cluster_exchange_slot_bytes(dtype: type) -> int:
     """Bytes of one partial of ``dtype`` in a cluster exchange's receive
-    buffer, which is what its remote store adds to the mbarrier's
-    transaction count: Float32 (``store_shared_remote_f32``) or Int64
-    (``store_shared_remote_i64``)."""
-    if dtype is cutlass.Float32:
+    buffer, which is what its remote store (``store_shared_remote``) adds to
+    the mbarrier's transaction count."""
+    if dtype in (cutlass.Float32, cutlass.Int32):
         return 4
     if dtype is cutlass.Int64:
         return 8
@@ -1244,8 +1240,8 @@ def _cute_grouped_reduce_cluster_body(
     live before the first remote store (the device-function codegen emits
     this once for all sites).
 
-    ``identity``'s dtype must be Float32 or Int64: the exchange stores every
-    partial as that type (four or eight bytes of the transaction count), and
+    ``identity``'s dtype must be Float32, Int32 or Int64: the exchange stores
+    every partial as that type (four or eight bytes of the transaction count), and
     the emitters of a cluster reduce refuse any other accumulator dtype
     (``CLUSTER_EXCHANGE_DTYPES``).
     """
@@ -1265,20 +1261,12 @@ def _cute_grouped_reduce_cluster_body(
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive_and_expect_tx(mbar, slots * slot_bytes)
     if lane < cluster_n:
-        if cutlass.const_expr(slot_bytes == 8):
-            store_shared_remote_i64(
-                cutlass.Int64(warp_partial),
-                buf.iterator + (rank * warps + warp),
-                mbar,
-                lane,
-            )
-        else:
-            store_shared_remote_f32(
-                cutlass.Float32(warp_partial),
-                buf.iterator + (rank * warps + warp),
-                mbar,
-                lane,
-            )
+        store_shared_remote(
+            type(identity)(warp_partial),
+            buf.iterator + (rank * warps + warp),
+            mbar,
+            lane,
+        )
     cute.arch.mbarrier_wait(mbar, phase=0)
     result = identity
     if cutlass.const_expr(slots <= 8):
@@ -1310,11 +1298,7 @@ def _cute_grouped_reduce_cluster(
     cluster_n: int,
     fp32_redux: bool = False,
 ) -> cute.Numeric:
-    # The exchange carries fp32 or int64 partials of a sum, max or min: no
-    # product form.
-    warp_op, combine = _resolve_ops(
-        reduction_type, fp32_redux=fp32_redux, allowed=("sum", "max", "min")
-    )
+    warp_op, combine = _resolve_ops(reduction_type, fp32_redux=fp32_redux)
     return _cute_grouped_reduce_cluster_body(
         input_value,
         warp_op,

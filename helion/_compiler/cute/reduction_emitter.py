@@ -338,12 +338,11 @@ def _cute_blocks_share_a_value(
 
 # The accumulator dtypes a cluster exchange carries
 # (``_cute_grouped_reduce_cluster``): its receive buffer holds the partials
-# in the accumulator's own type, four bytes of fp32 or eight of int64 (a
-# count of the valid elements beside an fp32 sum).  The exchange has a remote
-# store for these two types only (``store_shared_remote_f32``,
-# ``store_shared_remote_i64``), so its emitters refuse every other
-# accumulator.
-CLUSTER_EXCHANGE_DTYPES = (torch.float32, torch.int64)
+# in the accumulator's own type, four bytes of fp32 or of int32 (a flag, or an
+# int32 maximum) or eight of int64 (a count of the valid elements beside an fp32
+# sum).  The exchange has a remote store for these types only
+# (``store_shared_remote``), so its emitters refuse every other accumulator.
+CLUSTER_EXCHANGE_DTYPES = (torch.float32, torch.int32, torch.int64)
 
 
 def _cute_cluster_reduce_smem_vars(
@@ -3277,18 +3276,12 @@ class CuteLoopedReductionEmitter(
                     "cute_cluster_n > 1 requires a whole-CTA reduce group "
                     "for the rolled reduction",
                 )
-            if reduction_type not in ("sum", "max", "min"):
-                raise exc.BackendUnsupported(
-                    "cute",
-                    f"cute_cluster_n > 1 does not support {reduction_type!r} "
-                    "rolled reductions",
-                )
             if dtype not in CLUSTER_EXCHANGE_DTYPES:
                 # The cluster exchange has a remote store for these types
                 # only (see _cute_grouped_reduce_cluster).
                 raise exc.BackendUnsupported(
                     "cute",
-                    "cute_cluster_n > 1 requires an fp32 or int64 reduction "
+                    "cute_cluster_n > 1 requires an fp32, int32 or int64 reduction "
                     f"accumulator, got {dtype}",
                 )
             return self._emit_rolled_cluster_reduce(
@@ -5036,7 +5029,7 @@ class CuteBlockReductionEmitter(
                 # only (see _cute_grouped_reduce_cluster).
                 raise exc.BackendUnsupported(
                     "cute",
-                    "cute_cluster_n > 1 requires an fp32 or int64 reduction "
+                    "cute_cluster_n > 1 requires an fp32, int32 or int64 reduction "
                     f"accumulator, got {acc_dtype}",
                 )
             buf_var, mbar_var = _cute_cluster_reduce_smem_vars(
