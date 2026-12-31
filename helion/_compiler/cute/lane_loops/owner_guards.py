@@ -33,6 +33,7 @@ from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
 from .._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
 from .._ast_pass_utils import HELION_ROW_COPY_ATTR
+from .._ast_pass_utils import HELION_STORE_SLICE_LOOP_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import block_uniform_scalar
 from .._ast_pass_utils import call_path_str
@@ -757,7 +758,9 @@ def _pointer_first_operands(call: ast.Call) -> tuple[ast.AST, ast.AST] | None:
     return None
 
 
-def _is_isolated_store_statement(stmt: ast.AST, store: ast.Call) -> bool:
+def _is_isolated_store_statement(
+    stmt: ast.AST, store: ast.Call, *, allow_slice_loops: bool = False
+) -> bool:
     """Whether wrapping *stmt* predicates only one otherwise isolated store."""
     if any(isinstance(node, ast.NamedExpr) for node in ast.walk(stmt)):
         return False
@@ -765,6 +768,16 @@ def _is_isolated_store_statement(stmt: ast.AST, store: ast.Call) -> bool:
         if not isinstance(node, ast.stmt):
             continue
         if isinstance(node, (ast.If, ast.Pass)):
+            continue
+        # The store emitter walks a broadcast slice with a fresh local
+        # coordinate and a uniform bound. The same threads own the store
+        # throughout. Passes moving individual stores still require a
+        # single write.
+        if (
+            allow_slice_loops
+            and isinstance(node, ast.For)
+            and getattr(node, HELION_STORE_SLICE_LOOP_ATTR, False)
+        ):
             continue
         if isinstance(node, ast.Expr) and node.value is store:
             continue
@@ -1275,7 +1288,9 @@ def _store_thread_axes(
     )
 
 
-def _validated_owner_store(stmt: ast.AST) -> ast.Call | None:
+def _validated_owner_store(
+    stmt: ast.AST, *, allow_slice_loops: bool = True
+) -> ast.Call | None:
     """Return the only isolated store, rejecting unsafe ownership rewrites."""
     if _contains_sync_threads(stmt):
         raise exc.BackendUnsupported(
@@ -1325,7 +1340,9 @@ def _validated_owner_store(stmt: ast.AST) -> ast.Call | None:
             "cute", "cannot infer unique ownership for this memory write"
         )
     store = stores[0]
-    if not _is_isolated_store_statement(stmt, store):
+    if not _is_isolated_store_statement(
+        stmt, store, allow_slice_loops=allow_slice_loops
+    ):
         raise exc.BackendUnsupported(
             "cute", "cannot predicate a compound statement containing a store"
         )
@@ -1482,7 +1499,7 @@ def _validated_idempotent_store(stmt: ast.AST) -> ast.Call | None:
     unknown purity are deliberately rejected: changing any of those from once
     per synthetic lane to once per chunk is not semantics-preserving.
     """
-    store = _validated_owner_store(stmt)
+    store = _validated_owner_store(stmt, allow_slice_loops=False)
     if store is None:
         return None
     if any(

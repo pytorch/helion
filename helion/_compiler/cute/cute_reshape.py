@@ -41,6 +41,7 @@ from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..indexing_strategy import _get_tile_with_offset_info
 from ..indexing_strategy import compute_slice_size
+from ..indexing_strategy import value_dim_positions
 from ..rebound_dims import REBOUND_CHECK_TARGETS
 from ..rebound_dims import VIEW_TARGETS
 from ..rebound_dims import block_extent
@@ -54,6 +55,7 @@ from ..tile_strategy import DeviceGridState
 from ..tile_strategy import DeviceLoopState
 from ..tile_strategy import PerThreadFlattenedTileStrategy
 from ..tile_strategy import _stepped_grid_block
+from ..utils import indexed_dims
 from ..variable_origin import BlockSizeOrigin
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import reach_matmul_anchors
@@ -2080,7 +2082,11 @@ def _subscript_slot_dims(
             block_id = None
             if not env.known_equal(size, 1):
                 block_id = _cute_resolve_active_slice_block_id(
-                    state, size, used_block_ids
+                    state,
+                    size,
+                    used_block_ids,
+                    for_store=state.fx_node is not None
+                    and state.fx_node.target is store,
                 )
                 if block_id is not None:
                     used_block_ids.add(block_id)
@@ -2369,6 +2375,38 @@ def cute_lane_loops_active(cg: GenerateAST) -> bool:
     )
 
 
+def describe_store_slices(node: Node, first: int, second: int) -> str:
+    target = node.args[0]
+    name = (
+        f"stack tensor like {target[0]}" if isinstance(target, tuple) else str(target)
+    )
+    return f"store to {name} along dims {first} and {second}"
+
+
+def store_slice_context(
+    state: CodegenState, tensor: torch.Tensor, subscript: Sequence[object]
+) -> str:
+    """Name a repeated slice pair when an exchange is refused before emission."""
+    node = state.fx_node
+    if (
+        node is None
+        or node.target is not store
+        or sum(isinstance(idx, slice) for idx in subscript) < 2
+    ):
+        return ""
+    _, blocks = _subscript_slot_dims(state, tensor, subscript)
+    dims = indexed_dims(tensor.ndim, subscript)
+    seen: dict[int, int] = {}
+    for pos, block in zip(value_dim_positions(subscript), blocks, strict=False):
+        dim = dims[pos]
+        if dim is None or block is None or not isinstance(subscript[pos], slice):
+            continue
+        if block in seen:
+            return f"{describe_store_slices(node, seen[block], dim)}: "
+        seen[block] = dim
+    return ""
+
+
 def check_memory_mask_rebound(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -2397,6 +2435,7 @@ def check_memory_mask_rebound(
     if rebound:
         raise exc.BackendUnsupported(
             "cute",
+            f"{store_slice_context(state, tensor, subscript)}"
             f"{what} mask of {list(mask_val.shape)} re-binds "
             f"{describe_rebound_block_dims(rebound)}; the mask must be held by "
             "the thread that owns the addressed lane",
@@ -2572,6 +2611,7 @@ def codegen_cute_store_rebound_value(
     ):
         raise exc.BackendUnsupported(
             "cute",
+            f"{store_slice_context(state, tensor, subscript)}"
             "a store exchange requires independent coordinates for its destination slots",
         )
     value_node = state.fx_node.args[2] if state.fx_node is not None else None
