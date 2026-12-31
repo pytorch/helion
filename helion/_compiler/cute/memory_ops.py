@@ -243,6 +243,54 @@ _CUTE_ALIGNMENT_MAX_BYTES = 32
 _CUTE_BYTE_PACKED_DTYPES = frozenset({torch.uint8, torch.int8, torch.float4_e2m1fn_x2})
 
 
+# The widest packet one load or store instruction moves.
+_CUTE_ROW_PACKET_BYTES = 16
+
+
+def _has_off_grid_rows(tensor: torch.Tensor) -> bool:
+    """Whether rows of ``tensor`` along its last dim can start off a packet
+    boundary: one of its other static strides is no multiple of a 16-byte
+    packet of its elements (a static size-1 dim exempt)."""
+    packet = _CUTE_ROW_PACKET_BYTES // tensor.dtype.itemsize
+    if packet < 2:
+        return False
+    for dim in range(tensor.ndim - 1):
+        size, stride = tensor.shape[dim], tensor.stride(dim)
+        if isinstance(size, int) and size == 1:
+            continue
+        if isinstance(stride, int) and stride % packet:
+            return True
+    return False
+
+
+def rolled_reduction_row_blocks(
+    env: CompileEnvironment, device_ir: DeviceIR, config_spec: ConfigSpec
+) -> tuple[frozenset[int], frozenset[int]]:
+    """The reduction blocks that ``reduction_loops`` may roll along the last
+    dim of a tensor of several dims that a load reads, and those of them
+    whose tensor's rows can start off a 16-byte packet boundary
+    (``_has_off_grid_rows``).  The first is the kernel's structure, the
+    same at every shape: where ``cute_realign_reduction_rows`` is offered.
+    The second is the binding's layout: where the knob can change the
+    code.  Not the block of an argmin/argmax: the loop's first chunk starts
+    ahead of the row, and a masked lane there has an index below every
+    element's, which wins a tie on the identity (a row that is all ``-inf``)
+    where the loop as written, whose masked lanes lie past the row, returns
+    the first element.  Called while the kernel's environment and host
+    function are current (``_reduction_row_blocks``)."""
+    indexed = frozenset(config_spec.cute_indexed_reduction_block_ids)
+    return (
+        _reduction_row_blocks(
+            env, device_ir, config_spec, lambda t: t.ndim > 1, rolled_only=True
+        )
+        - indexed,
+        _reduction_row_blocks(
+            env, device_ir, config_spec, _has_off_grid_rows, rolled_only=True
+        )
+        - indexed,
+    )
+
+
 def bool_reduction_row_blocks(
     env: CompileEnvironment, device_ir: DeviceIR, config_spec: ConfigSpec
 ) -> frozenset[int]:
@@ -256,7 +304,24 @@ def bool_reduction_row_blocks(
     symbol, and a slot-less row also by its static extent, which is what a
     load of a power-of-two row is traced with.  Called while the kernel's
     environment and host function are current, as the subscript mapping it
-    asks needs them."""
+    asks needs them (``_reduction_row_blocks``)."""
+    return _reduction_row_blocks(
+        env, device_ir, config_spec, lambda tensor: tensor.dtype is torch.bool
+    )
+
+
+def _reduction_row_blocks(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    config_spec: ConfigSpec,
+    admits: Callable[[torch.Tensor], bool],
+    *,
+    rolled_only: bool = False,
+) -> frozenset[int]:
+    """The reduction blocks along which a load reads the last dim of a
+    tensor that ``admits`` takes: the blocks that ``reduction_loops`` may
+    roll and, unless ``rolled_only``, the persistent rows without a slot
+    there that take a vector width (``bool_reduction_row_blocks``)."""
     rows = {
         env.block_sizes[spec.block_id].symbol(): spec.block_id
         for spec in config_spec.reduction_loops
@@ -265,6 +330,8 @@ def bool_reduction_row_blocks(
     slots = set(config_spec.reduction_loops.valid_block_ids())
     extents: dict[int, int] = {}
     for block_id in config_spec.cute_vector_widths.valid_block_ids():
+        if rolled_only:
+            break
         if block_id in config_spec.reduction_block_ids and block_id not in slots:
             rows[env.block_sizes[block_id].symbol()] = block_id
             numel = env.block_sizes[block_id].numel
@@ -281,7 +348,7 @@ def bool_reduction_row_blocks(
             if not (
                 isinstance(source, torch.fx.Node)
                 and isinstance(tensor := source.meta.get("val"), torch.Tensor)
-                and tensor.dtype is torch.bool
+                and admits(tensor)
                 and isinstance(value, torch.Tensor)
                 and value.ndim
                 and isinstance(index, (list, tuple))
@@ -2105,6 +2172,17 @@ def _cute_register_unroll_vec_hoist(
             if row_guard := row_thread_guard(state.codegen, strategy):
                 guard_terms.append(row_guard)
             guard_terms.append(strategy.cute_chunk_in_bounds_expr(state))
+        on_grid = _cute_row_phase_term(
+            strategy,
+            tensor,
+            tensor_name,
+            definitions.index_exprs,
+            lane_pos,
+            width,
+            definitions.uniform_mask,
+        )
+        if on_grid is not None:
+            guard_terms.append(on_grid)
         guard = " and ".join(f"({term})" for term in guard_terms) or None
         predicated = predicated and guard is not None
         anchor_ptr_expr = (
@@ -2154,6 +2232,140 @@ def _cute_register_unroll_vec_hoist(
             scalar_load = f"cutlass.Uint8({scalar_load})"
         return f"({extract} if {chunk_full_var} else {scalar_load})", hoist_vars, False
     return extract, hoist_vars, predicated
+
+
+def _cute_wrapper_may_move(state: CodegenState, tensor: torch.Tensor) -> bool:
+    """Whether a launch may have ``tensor`` at another base residue than
+    the trace proved (``affine_vector_io._moved_tensors``)."""
+    from .affine_vector_io import _moved_tensors
+
+    device_function = state.device_function
+    return device_function.tensor_arg(tensor).name in _moved_tensors(
+        CompileEnvironment.current(), device_function
+    )
+
+
+def _cute_row_phase_is_static(
+    env: CompileEnvironment, tensor: torch.Tensor, lane_dim: int, vec_width: int
+) -> bool:
+    """Whether the phase of ``tensor``'s rows along ``lane_dim`` is a term
+    of the row's indices alone (``_cute_row_phase_term``): every other
+    stride is a static integer or a proven multiple of ``vec_width``."""
+    return all(
+        dim == lane_dim
+        or isinstance(tensor.stride(dim), int)
+        or cute_vector_strides_aligned(env, tensor, lane_dim, vec_width, dims=[dim])
+        for dim in range(tensor.ndim)
+    )
+
+
+# ``_cute_row_phase_term``: the row's phase reads a value of the lane body.
+ROW_PHASE_UNPLACED = "<unplaced>"
+
+
+class _RowShift(str):
+    """The phase that ``_cute_row_phase_term(register=False)`` would give a
+    shifted loop as its shift: the caller sets it once the access is a
+    packet (``_cute_accept_row_phase``)."""
+
+    __slots__ = ()
+
+
+def _cute_accept_row_phase(context: LaneLoopContext, phase: str | None) -> None:
+    """Take what ``_cute_row_phase_term(register=False)`` returned for an
+    access that has become a packet: the loop's shift, or the access's
+    term of the whole-chunk predicate."""
+    if isinstance(phase, _RowShift):
+        assert context.row_shift_stmt is not None
+        context.row_shift_stmt.value = cast("ast.expr", expr_from_string(phase))
+        context.row_shift_set = True
+        context.row_shift_phase = str(phase)
+    elif phase is not None and phase not in context.row_phase_terms:
+        context.row_phase_terms.append(phase)
+
+
+def _cute_row_phase_term(
+    strategy: LoopedReductionStrategy,
+    tensor: torch.Tensor,
+    tensor_name: str,
+    index_exprs: list[str],
+    lane_pos: int,
+    vec_width: int,
+    non_lane: str | None = None,
+    *,
+    register: bool = True,
+) -> str | None:
+    """Whether the packets of an access are on their boundary in a looped
+    reduction whose row loop is shifted (``cute_realign_reduction_rows``),
+    as source; None where they always are (no shift, or an access whose
+    row has the phase the shift is taken from).
+
+    With ``register`` false nothing of the loop changes: the caller hands
+    what this returns (the shift the access would give the loop, or its
+    term under its own mask) to ``_cute_accept_row_phase`` once the access
+    is a packet, and gets ``ROW_PHASE_UNPLACED`` where the row is addressed
+    by a value that the lane body binds, which the statements ahead of the
+    V-loop cannot read.
+
+    The loop's chunks start ``shift`` elements ahead of the row, at
+    multiples of ``vec_width`` from there, so an access's packets are
+    aligned exactly where its row starts ``shift`` elements past a packet
+    boundary of its tensor (whose base is aligned).  The first access whose
+    row is addressed by values from around the loop gives the loop its
+    shift; every other access compares its own row's phase with it, and the
+    comparison joins the loop's whole-chunk predicate (unless ``non_lane``,
+    the access's own mask over the chunk, is false: it then loads no
+    packet), so a chunk moves by element where an access is off its grid.
+
+    A phase is the row's offset modulo the packet (Python's modulo: an
+    index under a mask may be negative), over the dims whose strides are no
+    multiple of it; a static stride counts by its residue, so the term
+    reads no layout and names only the indices that move the phase.
+    """
+    context = strategy.lane_context
+    shift = context.row_shift_var
+    if shift is None:
+        return None
+    env = CompileEnvironment.current()
+    terms: list[str] = []
+    for dim, index in enumerate(index_exprs):
+        if dim == lane_pos or cute_vector_strides_aligned(
+            env, tensor, lane_pos, vec_width, dims=[dim]
+        ):
+            continue
+        stride = tensor.stride(dim)
+        # (``_cute_vector_load_ctx`` admits no other tensor to a shifted row)
+        assert isinstance(stride, int)
+        terms.append(f"cutlass.Int32({index}) * {stride % vec_width}")
+    if terms:
+        row = " + ".join(terms)
+        phase = f"_cute_python_mod({row}, {vec_width})"
+        statement = context.row_shift_stmt
+        assert statement is not None and context.lane_body is not None
+        written: set[str] = set()
+        for stmt in context.lane_body:
+            written.update(ReadWrites.from_ast(stmt).writes)
+        in_lane = bool(set(ReadWrites.from_ast(expr_from_string(row)).reads) & written)
+        if not context.row_shift_set and not in_lane:
+            if not register:
+                return _RowShift(phase)
+            statement.value = cast("ast.expr", expr_from_string(phase))
+            context.row_shift_set = True
+            context.row_shift_phase = phase
+        if phase == context.row_shift_phase:
+            return None
+        if in_lane and not register:
+            return ROW_PHASE_UNPLACED
+        term = f"{phase} == {shift}"
+    else:
+        # Every row of the tensor starts on a boundary.
+        term = f"{shift} == 0"
+    whole = term if non_lane is None else f"not ({non_lane}) or {term}"
+    if not register:
+        return whole
+    if whole not in context.row_phase_terms:
+        context.row_phase_terms.append(whole)
+    return term
 
 
 def _cute_reduction_packet_fill_is_dead(
@@ -7324,6 +7536,7 @@ def _(state: CodegenState) -> ast.AST:
                     ):
                         branch_vec_store_candidate = (vec_block_id, _vec_width)
                 tail_store: ast.stmt | None = None
+                store_phase: str | None = None
                 flush_mask = flush_guard
                 if can_vectorize:
                     assert isinstance(red_strategy, LoopedReductionStrategy)
@@ -7347,6 +7560,24 @@ def _(state: CodegenState) -> ast.AST:
                             if flush_guard is not None
                             else None
                         )
+                        # (a shifted row: the store's own phase joins the
+                        # whole-chunk predicate once the store is a packet;
+                        # a store whose row the lane body addresses stays
+                        # single elements)
+                        store_phase = _cute_row_phase_term(
+                            red_strategy,
+                            tensor,
+                            site.tensor_name,
+                            site.index_exprs,
+                            vec_ctx.lane_axis_pos
+                            if vec_ctx.lane_axis_pos is not None
+                            else len(site.index_exprs) - 1,
+                            _vec_width,
+                            non_lane,
+                            register=False,
+                        )
+                        if store_phase == ROW_PHASE_UNPLACED:
+                            can_vectorize = False
                         flush_mask = (
                             f"({non_lane}) and ({chunk_full})"
                             if non_lane is not None
@@ -7390,6 +7621,7 @@ def _(state: CodegenState) -> ast.AST:
                         picked=picked,
                     )
                 if append_stmt is not None:
+                    _cute_accept_row_phase(red_strategy.lane_context, store_phase)
                     state.add_statement(append_stmt)
                     if tail_store is not None:
                         state.add_statement(tail_store)
@@ -10976,7 +11208,25 @@ def _cute_vector_load_ctx(
         ):
             # The rolled hoist addresses each packet from the row start; a
             # V-misaligned base or row stride would fault the vector access.
-            return None
+            # A shifted row (``cute_realign_reduction_rows``) runs on the
+            # packets' grid of the row its shift is taken from, and each
+            # access checks its own row against that at run time
+            # (``_cute_row_phase_term``): only the base has to be aligned.
+            # The proof of the base is for the pointer the trace saw, and
+            # these rows loaded single elements at any base: a tensor that
+            # the wrapper may have moved since (``_cute_wrapper_may_move``)
+            # keeps them.
+            if (
+                strategy.lane_context.row_shift_var is None
+                or not cute_tensor_base_is_aligned(
+                    env, tensor, vec_width * tensor.dtype.itemsize
+                )
+                or not _cute_row_phase_is_static(
+                    env, tensor, stride1_tensor_dim, vec_width
+                )
+                or _cute_wrapper_may_move(state, tensor)
+            ):
+                return None
         if strategy._cute_reduction_lane_extent <= 0:
             return None
         if not (

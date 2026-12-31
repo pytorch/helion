@@ -117,6 +117,8 @@ import dataclasses
 import re
 from typing import TYPE_CHECKING
 
+import torch
+
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import loop_target_names
@@ -130,12 +132,12 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Mapping
-
-    import torch
+    from collections.abc import Sequence
 
     from ...autotuner.config_spec import ConfigSpec
     from ..compile_environment import CompileEnvironment
     from ..device_function import DeviceFunction
+    from ..device_ir import GraphInfo
 
 _PACKET_LOAD = "cute.arch.load"
 # The generated code's name of ``realigned_packet_load``
@@ -604,6 +606,99 @@ def device_memory_facts(
         else None,
         fn.variable_renames(),
     )
+
+
+def device_ir_stores_stand_alone(graphs: Sequence[GraphInfo]) -> bool:
+    """For an emitter that would give a loop the packets' order of accesses
+    (every load of a chunk ahead of its stores, a packet store behind its
+    lanes) and decides before the kernel's statements are written and
+    before the device function has every argument: whether no access of
+    ``graphs`` (the kernel's device IR) can tell that order from the
+    program's.
+
+    Each host tensor that a store or an atomic of the kernel may reach is
+    proven disjoint, for the calls of the code being generated
+    (``pairs_proven_for_the_calls``), from every other host tensor that the
+    kernel names, whatever it does with it, as ``MemoryFacts.proven_apart``
+    asks of every tensor argument of the finished kernel: loads it, stores
+    through it, names its shape, or takes it as a subscript's coordinate (a
+    rank-zero tensor, which the lanes load in a statement that no
+    ``hl.load`` of the device IR names: ``implicit_index_reads``).  The
+    pairs are the bind's, by the rule the device function's are
+    (``tensor_pairs_with_proven_disjoint_storage``).  And each stored
+    tensor is reached at one address: every load and store of it in the
+    kernel has the same subscript, no atomic reaches it and no subscript
+    takes it as a coordinate.  One tensor used in place
+    at one subscript is the lane's own element.  A second subscript of a
+    stored tensor (two planes of one output, a load of another row) is an
+    access that a packet store may not flush behind and that keeps a
+    rolled loop's stores from returning to their lanes
+    (``memory_ops.demote_reordered_tile_vec_stores``).  No where an access
+    names no host tensor (a stack tensor's members) or inline assembly
+    outside the scalar envelope could hide a store."""
+    from ...language import _tracing_ops
+    from ...language import memory_ops
+    from ..compile_environment import CompileEnvironment
+    from ..device_ir import find_calls
+    from ..host_function import HostFunction
+    from ..loop_dependency_checker import implicit_index_reads
+    from ..runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
+    from .pdl_defer_wait import _graphs_read
+    from .register_loads import _host_memory_effects
+    from .register_loads import has_opaque_inline_asm
+
+    reachable = _graphs_read(graphs)
+    if has_opaque_inline_asm(reachable):
+        return False
+    host = HostFunction.current()
+    names: dict[int, str] = {}
+    tensors: dict[str, torch.Tensor] = {}
+    subscripts: dict[str, list[object]] = {}
+    written: set[str] = set()
+
+    def named(tensor: torch.Tensor) -> str:
+        name = names.setdefault(id(tensor), str(len(names)))
+        tensors[name] = tensor
+        return name
+
+    def reached(tensor: torch.Tensor, subscript: object) -> str:
+        name = named(tensor)
+        subscripts.setdefault(name, []).append(subscript)
+        return name
+
+    for info in reachable:
+        for node in find_calls(info.graph, (_tracing_ops._host_tensor,)):
+            value = node.meta.get("val")
+            if isinstance(value, torch.Tensor):
+                named(value)
+    for effect, tensor in _host_memory_effects(reachable, loads=True):
+        if tensor is None:
+            return False
+        plain = effect.target in (memory_ops.load, memory_ops.store)
+        subscript = effect.args[1] if plain and len(effect.args) > 1 else None
+        name = reached(
+            tensor, tuple(subscript) if isinstance(subscript, (list, tuple)) else None
+        )
+        if effect.target is not memory_ops.load:
+            written.add(name)
+        for coordinate in implicit_index_reads(effect, host):
+            # (no subscript of its own: a stored tensor that is also read
+            # as a coordinate is not reached at one)
+            reached(coordinate, None)
+    if any(
+        subscript is None or subscript != subscripts[name][0]
+        for name in written
+        for subscript in subscripts[name]
+    ):
+        return False
+    env = CompileEnvironment.current()
+    return MemoryFacts(
+        frozenset(tensors),
+        pairs_proven_for_the_calls(
+            env, tensors, tensor_pairs_with_proven_disjoint_storage(env, tensors)
+        ),
+        written=frozenset(written),
+    ).proven_apart()
 
 
 @dataclasses.dataclass(frozen=True)

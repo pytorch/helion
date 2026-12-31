@@ -782,6 +782,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .share_row_invariant_operands import has_row_invariant_operands
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
+    from .unswitch_selects import has_invariant_select_sites
 
     config_spec.tcgen05.multi_root_kernel = len(
         device_ir.root_ids
@@ -880,6 +881,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # fp32 registers is tunable.
     config_spec.cute_compensated_sum_sites = has_compensated_sum_sites(device_ir)
 
+    # A select, inside a loop, on a condition from around the loop: running
+    # the loop once per value of the condition is tunable.
+    config_spec.cute_invariant_select_sites = has_invariant_select_sites(device_ir)
+
     # Two fp64 divisions: taking a pair of them behind a reduction's fold by
     # one division is tunable.
     config_spec.cute_lane_quotient_sites = has_lane_quotient_sites(device_ir)
@@ -919,6 +924,21 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         frozenset()
         if config_spec.matmul_facts
         else bool_reduction_row_blocks(env, device_ir, config_spec)
+    )
+    # The reductions that may roll along the rows of a tensor of several
+    # dims: their row loop on the packets' grid of its row is tunable
+    # (``cute_realign_reduction_rows``), not in a kernel with a matmul; and
+    # those whose rows can start off a packet boundary in this layout, where
+    # the knob is not read as off.
+    from .memory_ops import rolled_reduction_row_blocks
+
+    (
+        config_spec.cute_rolled_reduction_row_blocks,
+        config_spec.cute_off_grid_reduction_row_blocks,
+    ) = (
+        (frozenset(), frozenset())
+        if config_spec.matmul_facts
+        else rolled_reduction_row_blocks(env, device_ir, config_spec)
     )
     # A device loop over a static extent that loads a float tensor along its
     # tile: running its complete tiles apart, their lanes in packets, is

@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from .cute_simt_gemv import CuteSimtGemvMatch
     from .cute_warp_mma_gemm import CuteWarpMmaGemmMatch
     from .dependent_phases import DependentPhasePlan
+    from .dependent_sweep_fission import DependentSweepFissionPlan
     from .device_state import CuteDeviceFunctionState
     from .device_state import CuteTcgen05MatmulPlan
     from .device_state import CuteTcgen05StoreValue
@@ -205,6 +206,9 @@ class CuteEnvState:
     # Scale the difference only after subtracting that center.
     guarded_online_softmax: bool = False
     fission_plan: MaterializedFissionPlan | None = None
+    # The two roots that replace a loop whose slice store needs a reduction
+    # of the slice (``dependent_sweep_fission``), planned at bind time.
+    dependent_sweep_fission: DependentSweepFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
     active_merged_phase_sync: MergedPhaseSyncPlan | None = None
     # How many operands ``stage_aligned_operands`` re-lays out on the host in

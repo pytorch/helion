@@ -230,6 +230,24 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     is planted by the kernel's structure (``_rolled_stores``) at every
     static shape, so that the knob it opens is searchable at each of them:
     where no packet divides the rows it asks for fewer lanes, down to one.
+
+    Where that search ends is its draw: the form it found there is two
+    moves from the seed, and each move alone is slower.  On a GB300 three
+    cold searches of that kernel ended on 1024 threads of one element (438
+    us), on 128 threads of four (372 us) and on 512 threads of two (354 us;
+    the kernel's hand-written oracle takes 362 us).  ``ROLLED_PACKET_SHAPE``'s
+    seed (``_rolled_packet_seed``) plants the last one beside the first
+    seed, where the jam stores two packets of rows: two packets a thread as
+    lanes, two elements of the row a thread and trip (a 4-byte packet of a
+    16-bit row, which a warp loads and stores as two whole cache lines) on
+    half the threads, strided, and two trips of them a chunk.  The trips
+    are part of the form: with one trip a chunk the loop issues the next
+    chunk's packets ahead (``pipeline_inner_loads``), which keeps the
+    bounds predicates of the row's partial last chunk in every chunk (620
+    us for 355 at the seed's other settings).  At the seed's settings 16
+    rows of four elements on 128 threads read 382 us, of two on 256 threads
+    426 us, of two on 1024 threads 1656 us, and eight rows of two on 512
+    threads 528 us.
     """
 
     name = "cute_transposed_store_seeds"
@@ -259,6 +277,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     # contiguous dim each thread takes as jammed lanes (one of the jam's
     # packets) and threads along the reduced dim (one element each).
     ROLLED_SHAPE = (_CUTE_VECTOR_MAX_BYTES, 1024)
+    # The same store with the rows' own packets: packets of the store's
+    # contiguous dim each thread takes as jammed lanes, elements of the
+    # reduced dim a thread takes per trip, threads along the reduced dim and
+    # trips of them a chunk of the loop.
+    ROLLED_PACKET_SHAPE = (2, 2, 512, 2)
     # A batched layout change with staged stores: the bytes a row of packet
     # threads reads side by side (a cache line), and the elements of the
     # store's tile a thread takes, a packet of the load's tile for each.
@@ -1492,8 +1515,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         row reduction, and its twin under ``cute_proven_bounds`` where the
         row's chunks leave a partial last one (the complete chunks then run
         apart and lose their bounds predicates, ``peel_partial_chunks``:
-        620 instead of 642 us in GPTNeo's backward); none for a symbolic
-        count of rows.
+        620 instead of 642 us in GPTNeo's backward), and behind them
+        ``ROLLED_PACKET_SHAPE``'s seed where it has one
+        (``_rolled_packet_seed``); none for a symbolic count of rows.
 
         The rows of a thread are one thread's scalar lanes (``num_threads``
         1 on the tile, vector width 1, blocked: the jam takes the lane
@@ -1547,9 +1571,89 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 "cute_grid_lane_jam": True,
             }
         )
-        if not spec.cute_proven_bounds_enabled or row <= chunk or row % chunk == 0:
-            return [seed]
-        return [seed, Config.from_dict({**seed.config, "cute_proven_bounds": True})]
+        seeds = [seed]
+        if spec.cute_proven_bounds_enabled and row > chunk and row % chunk:
+            seeds.append(Config.from_dict({**seed.config, "cute_proven_bounds": True}))
+        packets = cls._rolled_packet_seed(env, device_ir, store, lanes)
+        if packets is not None:
+            seeds.append(packets)
+        return seeds
+
+    @classmethod
+    def _rolled_packet_seed(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: RolledTransposedStore,
+        packet: int,
+    ) -> Config | None:
+        """``ROLLED_PACKET_SHAPE``'s seed for the transposed ``store`` of a
+        looped row reduction whose jam stores ``packet`` rows a packet
+        (``_rolled_lanes``): two such packets a thread as lanes, and the
+        rows themselves in packets of two elements a thread and trip, on
+        strided lanes, two trips a chunk.  With ``cute_proven_bounds`` where
+        the row's chunks leave a partial last one (as the first seed's twin:
+        the lanes' bounds predicates are what the seed is slow by without
+        it).  None where the jam stores no whole packet, where two packets
+        are no lanes of it (the rows they have to divide, the tile's
+        begin), where the reduced dim takes no vector of two elements, and
+        for a row shorter than the seed's chunk, which has no complete chunk
+        to run in two trips."""
+        spec = env.config_spec
+        tensor = store.tensor
+        packets, width, threads, trips = cls.ROLLED_PACKET_SHAPE
+        if (
+            tensor.dtype not in _CUTE_VECTOR_UNROLL_CARRIER
+            or packet != cls.ROLLED_SHAPE[0] // tensor.dtype.itemsize
+        ):
+            return None
+        lanes = packets * packet
+        rows = env.block_sizes[store.contiguous].numel
+        if int(rows) % lanes or not root_tile_begins_at_multiple(
+            env, device_ir, store.contiguous, lanes
+        ):
+            return None
+        if (
+            store.reduced not in spec.cute_vector_widths.valid_block_ids()
+            or store.reduced not in spec.cute_lane_layouts.valid_block_ids()
+            or width
+            not in spec.cute_vector_widths.block_id_lookup(store.reduced)
+            ._fragment(spec)
+            .choices
+        ):
+            return None
+        loop = spec.reduction_loops[0]
+        row = loop.size_hint
+        chunk = trips * width * threads
+        if row < chunk or explicit_reduction_chunk(spec, loop, chunk) != chunk:
+            return None
+        cached = max(1, _cached_sweep_values(device_ir, loop.block_id))
+        # A thread meets ``trips * width`` elements of each chunk of a lane.
+        elements = lanes * cached * -(-row // chunk) * trips * width
+        reload = "register" if elements <= MAX_PRIVATE_CACHE_ELEMENTS else "gmem"
+        values: dict[str, object] = {
+            "block_sizes": _seq_config_list(
+                spec.block_sizes, {store.contiguous: lanes}
+            ),
+            "num_threads": _seq_config_list(
+                spec.num_threads, {store.contiguous: 1, store.reduced: threads}
+            ),
+            "reduction_loops": [chunk],
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths, {store.contiguous: 1, store.reduced: width}
+            ),
+            "cute_lane_layouts": _seq_config_list(
+                spec.cute_lane_layouts,
+                {store.contiguous: "blocked", store.reduced: "strided"},
+            ),
+            "cute_reduction_reloads": _seq_config_list(
+                spec.cute_reduction_reloads, {loop.block_id: reload}
+            ),
+            "cute_grid_lane_jam": True,
+        }
+        if spec.cute_proven_bounds_enabled and row % chunk:
+            values["cute_proven_bounds"] = True
+        return Config.from_dict(values)
 
     @classmethod
     def _gathered_stores(

@@ -301,6 +301,7 @@ class _PacketVectorizer(_Vectorizer):
         extents: dict[str, int] | None = None,
         memory: MemoryFacts | None = None,
         moved: frozenset[str] = frozenset(),
+        resized: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__(
             body,
@@ -324,6 +325,7 @@ class _PacketVectorizer(_Vectorizer):
             extents=extents,
             memory=memory,
             moved=moved,
+            resized=resized,
         )
         self.read_counts = Counter(
             node.id

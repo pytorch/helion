@@ -77,7 +77,11 @@ def test_complete_tiles_load_packets_and_the_last_tile_keeps_its_masks() -> None
     off = _code(logits)
     on = _code(logits, cute_tail_peel=True)
     assert len(_vocab_loops(off)) == 1
-    assert _PACKET not in off
+    # Without the knob the one loop loads a lane's packet where all eight
+    # columns are inside the row (``affine_vector_io``'s guard, which the
+    # lanes' maximum does not keep from it) and its elements elsewhere.
+    assert _PACKET in off and "< 1003" in off
+    assert ").load() if mask_1" in off
     loops = _vocab_loops(on)
     assert len(loops) == 2
     assert "cutlass.Int32(768)" in loops[0] and "cutlass.Int32(768)" in loops[1]

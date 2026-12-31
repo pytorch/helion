@@ -2882,13 +2882,31 @@ def _centered_rows_scattered(
     return out_t
 
 
-def _rolled_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+def _jam_seeds(bound: BoundKernel) -> list[dict[str, object]]:
     """The seeds that jam the rows of a looped reduction's tile."""
     return [
         dict(seed.config)
         for seed in bound.config_spec.compiler_seed_configs
         if seed.config.get("cute_grid_lane_jam")
     ]
+
+
+def _takes_row_packets(seed: dict[str, object]) -> bool:
+    """Whether a jam seed's threads take packets of the reduced dim
+    (``ROLLED_PACKET_SHAPE``'s seed; ``ROLLED_SHAPE``'s take one element)."""
+    return max(cast("list[int]", seed["cute_vector_widths"])) > 1
+
+
+def _rolled_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+    """``ROLLED_SHAPE``'s seeds: a packet of rows and one element of the
+    reduced dim a thread."""
+    return [seed for seed in _jam_seeds(bound) if not _takes_row_packets(seed)]
+
+
+def _rolled_packet_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+    """``ROLLED_PACKET_SHAPE``'s seeds: two packets of rows and a packet of
+    the reduced dim a thread."""
+    return [seed for seed in _jam_seeds(bound) if _takes_row_packets(seed)]
 
 
 def _transposed_rows(
@@ -3084,6 +3102,7 @@ def test_a_rolled_seed_with_a_partial_last_chunk_has_a_proven_bounds_twin(
                 )
                 if seed.config.get("cute_grid_lane_jam")
             ]
+        seeds = [seed for seed in seeds if not _takes_row_packets(seed)]
         if not twin:
             assert seeds == [plain]
             return
@@ -3093,6 +3112,134 @@ def test_a_rolled_seed_with_a_partial_last_chunk_has_a_proven_bounds_twin(
     # The complete chunks' packet and the masked last chunk's.
     assert _transposed_stores(code) == (1, 0)
     assert _transposed_stores(peeled) == (2, 0)
+
+
+def test_a_rolled_transposed_store_gets_a_seed_of_row_packets() -> None:
+    """Beside the seed of one element a thread: two packets of rows a
+    thread (16 bf16 lanes), two elements of the row a thread and trip on
+    512 strided threads, two trips a chunk.  A warp then loads and stores
+    128 consecutive bytes of each row, and the jam stores every column's
+    rows as two packets."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_centered_rows_transposed, _transposed_rows(columns=4096))
+        spec = bound.config_spec
+        (seed,) = _rolled_packet_seeds(bound)
+        assert seed == {
+            "block_sizes": [16],
+            "num_threads": [1, 512],
+            "reduction_loops": [2048],
+            "cute_vector_widths": [2, 1],
+            "cute_lane_layouts": ["strided", "blocked"],
+            # Sixteen lanes of two chunks of four elements a thread do not
+            # fit the jam's registers: the second sweep reloads.
+            "cute_reduction_reloads": ["gmem"],
+            "cute_grid_lane_jam": True,
+        }
+        # It stands behind the seeds of one element a thread, and survives
+        # its transfer to the search.
+        assert _jam_seeds(bound) == [*_rolled_seeds(bound), seed]
+        generation = ConfigGeneration(spec)
+        config = helion.Config(**seed)
+        _flat, roundtrip = generation.canonicalize_flat(generation.flatten(config))
+        assert roundtrip in [seed for _, seed in generation.seed_flat_config_pairs()]
+        code = _rolled_code(bound, seed)
+    assert "block=(512, 1, 1)" in code
+    # Two trips of the threads a chunk, a packet of two elements each.
+    assert "for reduction_lane_1 in range(2):" in code
+    assert "cutlass.Int32(cute.arch.thread_idx()[0]) * 2" in code
+    assert _transposed_stores(code) == (2, 0)
+    lines = [line.strip() for line in code.splitlines()]
+    # The rows' own stores are packets too, one a lane.
+    assert sum("_cute_store_u16_vec(out.iterator" in line for line in lines) == 16
+
+
+@pytest.mark.parametrize(
+    ("columns", "bounds", "reload"),
+    [(2048, False, "register"), (2500, True, "gmem"), (50257, True, "gmem")],
+)
+def test_the_row_packet_seed_peels_a_partial_last_chunk(
+    columns: int, bounds: bool, reload: str
+) -> None:
+    """Where the kernel has ``cute_proven_bounds`` and the row's chunks of
+    2048 leave a partial last one, the seed is its form under the knob (the
+    lanes' bounds predicates are what it would be slow by): the complete
+    chunks run apart.  It has no twin without the knob."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_centered_rows_transposed, _transposed_rows(columns=columns))
+        host = bound.host_function
+        assert host is not None
+        with bound.env:
+            enable_cute_proven_bounds(bound.config_spec)
+            seeds = [
+                dict(seed.config)
+                for seed in CuteTransposedStoreSeedsHeuristic.get_seed_configs(
+                    bound.env, host.device_ir
+                )
+                if seed.config.get("cute_grid_lane_jam")
+            ]
+        (seed,) = [seed for seed in seeds if _takes_row_packets(seed)]
+        assert seed.get("cute_proven_bounds", False) is bounds
+        assert seed["reduction_loops"] == [2048]
+        assert seed["cute_reduction_reloads"] == [reload]
+        code = _rolled_code(bound, seed)
+    # The complete chunks' two packets, and the masked last chunk's.
+    assert _transposed_stores(code) == ((4, 0) if bounds else (2, 0))
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        # A row shorter than the seed's chunk has no complete chunk.
+        _transposed_rows(columns=2000),
+        # Rows that two packets do not divide: 72 and 8 of them.
+        _transposed_rows(72, columns=4096),
+        _transposed_rows(8, columns=4096),
+        # The jam stores no whole packet: columns of ``out_t`` 68 elements
+        # apart, elements of eight bytes.
+        _transposed_rows(
+            columns=4096, out_t=torch.empty(4096, 68, dtype=torch.bfloat16)[:, :64]
+        ),
+        _transposed_rows(columns=4096, dtype=torch.float64),
+    ],
+    ids=["short_row", "72_rows", "8_rows", "odd_stride", "fp64"],
+)
+def test_no_row_packet_seed_where_two_packets_are_no_lanes(
+    args: tuple[torch.Tensor, ...],
+) -> None:
+    """The seed is planted where the jam stores two whole packets of rows a
+    thread and the row has a complete chunk; the seed of one element a
+    thread stands either way, and the search space is the same (but for
+    ``cute_staged_load``, which is offered by the dtype of a transposed
+    sum: ``staged_load_offered``)."""
+
+    def space(bound: BoundKernel) -> list[object]:
+        return [
+            field
+            for field in bound.config_spec.structural_fingerprint()
+            if field != ("cute_staged_load",)
+        ]
+
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        reference = cpu_bind(_centered_rows_transposed, _transposed_rows(columns=4096))
+        bound = cpu_bind(_centered_rows_transposed, args)
+        assert _rolled_packet_seeds(bound) == []
+        assert len(_rolled_seeds(bound)) == 1
+        assert space(bound) == space(reference)
+
+
+def test_fp32_rows_take_two_packets_of_four_rows() -> None:
+    """An fp32 packet of the store's contiguous dim is four rows: the seed
+    jams eight, with two elements of the row a thread."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(
+            _centered_rows_transposed,
+            _transposed_rows(columns=4096, dtype=torch.float32),
+        )
+        (seed,) = _rolled_packet_seeds(bound)
+        assert seed["block_sizes"] == [8]
+        assert seed["cute_vector_widths"] == [2, 1]
+        code = _rolled_code(bound, seed)
+    assert _transposed_stores(code) == (2, 0)
 
 
 def test_rows_copied_transposed_are_seeded_without_a_reduction() -> None:

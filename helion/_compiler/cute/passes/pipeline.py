@@ -1242,6 +1242,25 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     realign_loads = (
         bool(s.ctx.config.get("cute_realign_packet_loads", False)) and fixed_bases
     )
+    # Nor are a flat tile's coordinates joined there: the packets of a part
+    # of a concatenation load under their part's mask, through that helper
+    # too, where the same loop loaded single elements before the knob.  As
+    # for the realigned loads, the binding is the one whose code this is
+    # (``_unversioned_aot_holds_the_code``), and every tensor of the kernel
+    # one that each launch has with the layout of the trace
+    # (``launches_traced_tensors``): ``fixed_bases`` holds both.
+    merged_flat = (
+        bool(s.ctx.config.get("cute_merged_flat_packets", False)) and fixed_bases
+    )
+    # The lane loops ``fold_lane_reductions`` folds (planned behind this
+    # pass, from these sites) keep the lanes of an extremum as they are,
+    # and their loads the one guard they have.
+    fold_sites = s.fn.cute_state.lanes.lane_fold_reduce_sites
+    # Nor does a loop that loaded single elements there take packets: the
+    # narrower tiers of a load under ``cute_store_packet_tiers`` and the
+    # lanes of an extremum rest on the tensor's base residue, as a
+    # realigned load does.
+    unversioned_aot = _unversioned_aot_holds_the_code(s)
     if s.bounded_cache_request is not None:
         s.kernel_body = vectorize_affine_tile_lanes(
             s.kernel_body,
@@ -1263,6 +1282,9 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             rounded_products=fixed_bases,
             uneven_tiles=uneven_tiles,
             realign_loads=realign_loads,
+            merged_flat=merged_flat,
+            fold_sites=fold_sites,
+            unversioned_aot=unversioned_aot,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -1284,6 +1306,9 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             rounded_products=fixed_bases,
             uneven_tiles=uneven_tiles,
             realign_loads=realign_loads,
+            merged_flat=merged_flat,
+            fold_sites=fold_sites,
+            unversioned_aot=unversioned_aot,
         )
 
 
@@ -2132,6 +2157,7 @@ def _lower_scalar_epilogue(s: _DeviceBodyState) -> None:
 
 
 def _lower_philox_packets(s: _DeviceBodyState) -> None:
+    from ..affine_vector_io import _moved_tensors
     from ..affine_vector_io import vectorize_affine_tile_lanes
     from ..philox_packets import lower_philox_packets
     from ..promote_output_axis import launches_traced_tensors
@@ -2140,11 +2166,17 @@ def _lower_philox_packets(s: _DeviceBodyState) -> None:
     constexpr_values = s.ctx.constexpr_values
     # A packet's stores are packed by this call of the affine vectorizer
     # (the ``vectorize_affine_tile_lanes`` pass declines a lane loop with a
-    # random call), so it takes ``cute_store_packet_tiers`` as that pass does.
+    # random call), so it takes ``cute_store_packet_tiers`` as that pass
+    # does, with what that pass says of the code: the tensors the wrapper
+    # may have moved, and whether an unversioned AOT bundle may hold it.
+    # (It hands the vectorizer one loop, behind ``fold_lane_reductions``:
+    # no folded lane loop encloses it.)
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     uneven_tiles = fn.cute_state.lanes.uneven_tiles
     if uneven_tiles and not launches_traced_tensors(fn):
         uneven_tiles = {}
+    moved = _moved_tensors(s.ctx.env, fn)
+    unversioned_aot = _unversioned_aot_holds_the_code(s)
     s.kernel_body = lower_philox_packets(
         s.kernel_body,
         seed_exprs=fn.cute_state.explicit_rng_seed_exprs,
@@ -2161,6 +2193,8 @@ def _lower_philox_packets(s: _DeviceBodyState) -> None:
             numeric_scope=s.kernel_body,
             store_tiers=store_tiers,
             uneven_tiles=uneven_tiles,
+            moved=moved,
+            unversioned_aot=unversioned_aot,
         ),
     )
 
@@ -2490,6 +2524,21 @@ def _compensated_sums(s: _KernelDefState) -> None:
     )
 
 
+def _unswitch_selects(s: _KernelDefState) -> None:
+    from ..unswitch_selects import unswitch_selects
+
+    s.definition.body = unswitch_selects(
+        s.definition.body,
+        frozenset(argument.arg for argument in s.definition.args.args),
+    )
+
+
+def _whole_chunk_arms(s: _KernelDefState) -> None:
+    from ..whole_chunk_arms import whole_chunk_arms
+
+    s.definition.body = whole_chunk_arms(s.definition.body)
+
+
 def _lane_quotients(s: _KernelDefState) -> None:
     from ..lane_quotients import lane_quotients
 
@@ -2744,9 +2793,14 @@ def _staged_pass_arguments(s: _KernelDefState) -> dict[str, Any]:
 def _stage_cta_loads(s: _KernelDefState) -> None:
     from ..promote_output_axis import traced_base_test
     from ..staged_loads import stage_cta_loads
+    from ..staged_span_loads import stage_cta_span_loads
 
     renamed = s.ctx.rename_groups
     env = s.ctx.env
+    policies = {
+        renamed.get(name, name): policy
+        for name, policy in s.fn.cute_state.element_packet_policies.items()
+    }
     arguments = _staged_pass_arguments(s)
     # (An unversioned AOT bundle launches the code for inputs at any address, a
     # stage's with its kernel's.)
@@ -2767,14 +2821,44 @@ def _stage_cta_loads(s: _KernelDefState) -> None:
             return None if used.high is None else used.high + used.padding
 
         arguments["reduction_smem"] = reduction_smem
-    stage_cta_loads(
+    # The box of a transposed load first; where that stages nothing, the span
+    # of overlapping loads (a window's taps).  No span in code that an
+    # unversioned AOT bundle may hold (``_unversioned_aot_holds_the_code``):
+    # the bundle launches the code for inputs at any base residue, and the
+    # span's fill loads packets from the base the binding proved aligned
+    # where a config with ``cute_staged_load`` and no box loaded every tap
+    # by element.
+    if stage_cta_loads(
         s.definition.body,
         addresses_are_traced=addresses_are_traced,
         reductions=reductions,
-        packet_policies={
-            renamed.get(name, name): policy
-            for name, policy in s.fn.cute_state.element_packet_policies.items()
-        },
+        packet_policies=policies,
+        **arguments,
+    ):
+        return
+    # Nor in a kernel with a transposed sum (``cute_transposed_sum_sites``):
+    # its staging counts the shared memory that the reductions take
+    # (``reduction_smem``), which the span's does not.
+    if unversioned or reductions:
+        return
+    # Nor the span of a tensor that the wrapper may have moved since the
+    # trace, whose base that proof is not for (``_moved_tensors``), or of
+    # a tensor that not every launch has with the layout of the trace
+    # (``_untraced_tensors``): the fill addresses the span by the traced
+    # strides, where the taps load by the launched ones.
+    from ..affine_vector_io import _moved_tensors
+    from ..affine_vector_io import _untraced_tensors
+
+    stage_cta_span_loads(
+        s.definition.body,
+        packet_policies=policies,
+        moved=frozenset(
+            renamed.get(name, name)
+            for name in (
+                *_moved_tensors(s.ctx.env, s.fn),
+                *_untraced_tensors(s.fn),
+            )
+        ),
         **arguments,
     )
 
@@ -3551,6 +3635,28 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # in (``_widen_lane_words_on``).
         # Before ``insert_spread_pad`` and ``check_smem_budget`` (the
         # backend's finalize step), which count its images.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "unswitch_selects",
+        _config_flag("cute_unswitch_selects"),
+        _unswitch_selects,
+        # Behind the passes above that rewrite a loop's statements: the
+        # copies it makes bind one name in both, each with its own side's
+        # value, and those passes read a name by its one binding.  It reads
+        # the finished statements (the hinted and predicated loads, the
+        # packed pairs), which its effect proofs know.  The lookahead
+        # behind it finds its loop as this pass left it, and refuses one
+        # that was copied (a second loop, a loop in a branch, a name bound
+        # twice).
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "whole_chunk_arms",
+        _config_flag("cute_realign_reduction_rows"),
+        _whole_chunk_arms,
+        # Behind ``unswitch_selects``, which reads a name by its one binding:
+        # the two statement lists this pass makes bind one name in both.
         requires=(RENAMED,),
     ),
     KernelDefPass(

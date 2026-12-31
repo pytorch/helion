@@ -109,7 +109,9 @@ def test_loads_without_packets_seed_a_scalar_lane_tile() -> None:
             strided_window_max, (torch.zeros(8192, 55, 55, dtype=torch.bfloat16),)
         )
         spec = bound.config_spec
-        seeds = _seeds(bound)
+        # The window's own seeds (whole planes, ``cute_staged_load``) are
+        # ``CuteWindowSpanSeedsHeuristic``'s.
+        seeds = [seed for seed in _seeds(bound) if not seed.get("cute_staged_load")]
         scalar = [seed for seed in seeds if seed["cute_vector_widths"] == [1, 1, 1]]
         shapes = set()
         for seed in scalar:

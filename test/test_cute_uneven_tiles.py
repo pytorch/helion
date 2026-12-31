@@ -650,6 +650,53 @@ def test_a_guard_of_many_lane_bounds(
     assert _accesses(code) == (({"x"}, {"out"}) if packets else (set(), set()))
 
 
+def _maximum_of_rows(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for tile in hl.tile(out.size(0)):
+        total = hl.zeros([tile], dtype=torch.float32)
+        for row in hl.static_range(x.size(0)):
+            total = total + x[row, tile.index + row + 1]
+        out[tile] = torch.maximum(total, y[tile])
+
+
+@pytest.mark.usefixtures("_cpu")
+def test_a_guard_too_long_keeps_the_single_elements_of_an_extremum() -> None:
+    # Lowered again without its mark, the loop of nine loads still calls an fp32 maximum,
+    # which the vectorizer reads as a value in any lane loop.  The guard of its packets
+    # has as many terms without the mark, so it keeps its single elements.
+    args = (torch.empty(9, 1040), torch.empty(1021), torch.empty(1021))
+    bound = _bind(_maximum_of_rows, *args)
+    code = bound.to_triton_code(_config(bound, 16, cute_fmnmx_extrema=True))
+    assert "cute.arch.fmax(" in code
+    assert _accesses(code) == (set(), set())
+
+
+def _maximum_in_place(x: torch.Tensor, y: torch.Tensor) -> None:
+    for tile_y, tile_x in hl.tile(x.shape):
+        x[tile_y, tile_x] = torch.maximum(x[tile_y, tile_x], y[tile_y, tile_x])
+
+
+def _maximum_of_a_view(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    rows = x[1:]
+    for tile_y, tile_x in hl.tile(out.shape):
+        out[tile_y, tile_x] = torch.maximum(rows[tile_y, tile_x], y[tile_y, tile_x])
+
+
+@pytest.mark.usefixtures("_cpu")
+def test_an_extremum_keeps_the_packets_of_a_marked_tile() -> None:
+    # A lane loop that calls an fp32 extremum takes packets in any tile, but not where
+    # it updates a tensor in place or loads a view that the wrapper makes.  A tile with
+    # the mark had its packets before that rule, and keeps them in both.
+    args = (torch.empty(1021, 1021), torch.empty(1021, 1021))
+    bound = _bind(_maximum_in_place, *args)
+    code = bound.to_triton_code(_config(bound, 4, cute_fmnmx_extrema=True))
+    assert "cute.arch.fmax(" in code
+    assert _accesses(code) == ({"x", "y"}, {"x"})
+    bound = _bind(_maximum_of_a_view, torch.empty(1022, 1021), *args)
+    code = bound.to_triton_code(_config(bound, 4, cute_fmnmx_extrema=True))
+    assert "cute.arch.fmax(" in code
+    assert _accesses(code) == ({"y"}, {"out"})
+
+
 def _scale_of_fixed_sizes(x: torch.Tensor, out: torch.Tensor) -> None:
     hl.specialize(x.shape)
     hl.specialize(out.shape)

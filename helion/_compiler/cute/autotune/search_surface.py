@@ -5034,6 +5034,82 @@ def realign_packet_loads_offered(config_spec: ConfigSpec) -> bool:
     return any(True for _load in _row_loads(config_spec))
 
 
+def _flat_row_loads(config_spec: ConfigSpec) -> Iterator[tuple[MemoryOpFact, int]]:
+    """``(load, block)`` of each row load of a pointwise kernel
+    (``_row_loads``) whose last subscript is the last block of a tile loop
+    over two or more blocks that can flatten: the block a flattened tile's
+    vector lanes run along.  Structure only."""
+    last_blocks = {
+        spec.block_ids[-1]
+        for spec in config_spec.flatten_loops
+        if len(spec.block_ids) >= 2 and not spec.pinned
+    }
+    for access, block in _row_loads(config_spec):
+        if block in last_blocks and access.subscript_block_ids[-1] == block:
+            yield access, block
+
+
+def merged_flat_packets_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_merged_flat_packets`` is offered: a pointwise kernel
+    whose tile loop over two or more blocks can flatten and loads a row of
+    a packet dtype along its last block (``_flat_row_loads``).  Structure
+    only, so the knob is offered at every shape of such a kernel.  Whether
+    a packet of a flattened tile crosses a row, and whether a tensor is
+    contiguous across its rows, are facts of the layout and the config:
+    where the knob joins no coordinates and proves no pointer prefix an
+    integer that was not one as written (``affine_vector_io``: a flat
+    tile's store into an output it does not cover) the code is the
+    config's without it, and the search drops the candidate as a duplicate
+    source.  (So it is in every loop with a tensor that the kernel's
+    wrapper may have moved, ``affine_vector_io``, and in every kernel with
+    a tensor that not every launch has with the layout of the trace,
+    ``promote_output_axis.launches_traced_tensors``.)
+    The coverage witnesses ride on the seeds whose packets cross
+    the rows of a tensor that is contiguous across them
+    (``_flattens_a_row_load``): where the loads can change, not everywhere
+    the code can.
+    """
+    return any(True for _load in _flat_row_loads(config_spec))
+
+
+def _flattens_a_row_load(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    """Whether ``config`` flattens some tile loop that loads rows along its
+    last block (``_flat_row_loads``) with vector lanes that the block's
+    static extent is no multiple of, from a tensor whose static strides say
+    that its rows follow one another without a gap (the stride of the
+    subscript before the last is the extent times the last one's): where
+    ``cute_merged_flat_packets`` can join the coordinates of a load, and so
+    where its witnesses are planted.  A kernel or a loop that the knob
+    leaves alone there keeps its code (``merged_flat_packets_offered``),
+    and the knob can change a config beyond these (the packed store)."""
+    flatten = _as_sequence(config.get("flatten_loops"))
+    widths = _as_sequence(config.get("cute_vector_widths"))
+    sized = set(config_spec.block_sizes.valid_block_ids())
+    for access, block in _flat_row_loads(config_spec):
+        strides = access.subscript_strides
+        if (
+            block not in sized
+            or len(strides) < 2
+            or not all(type(stride) is int for stride in strides)
+        ):
+            continue
+        extent = config_spec.block_sizes.block_id_lookup(block).size_hint
+        width = config_spec.cute_vector_widths.config_get(widths, block, 1)
+        spec = next(
+            spec for spec in config_spec.flatten_loops if spec.block_ids[-1] == block
+        )
+        if (
+            config_spec.flatten_loops.config_get(flatten, spec.block_id, False) is True
+            and isinstance(width, int)
+            and width >= 2
+            and type(extent) is int
+            and extent % width
+            and strides[-2] == extent * strides[-1]
+        ):
+            return True
+    return False
+
+
 def realigned_load_lanes(config_spec: ConfigSpec) -> dict[int, int]:
     """For each block whose tile loads rows that start off a full packet's
     boundary, the fewest vector lanes the packet helper shifts: the tile
@@ -6247,6 +6323,29 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_unswitch_selects",
+        enabled=config_spec.cute_invariant_select_sites,
+        requirement="a select, inside a loop, on a condition from around the loop",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_realign_reduction_rows",
+        enabled=bool(config_spec.cute_off_grid_reduction_row_blocks),
+        requirement=(
+            "a reduction that may roll along rows that can start off a "
+            "16-byte packet boundary"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+        # The gate is the binding's layout, not the kernel's structure: a
+        # config tuned at rows off the grid stays valid at a shape whose
+        # rows start on it, where the knob reads as off.
+        default=True,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_lane_quotients",
         enabled=config_spec.cute_lane_quotient_sites,
         requirement="two fp64 divisions",
@@ -6451,6 +6550,19 @@ def normalize_knobs(
             "an hl.tile loop that loads along its tile from a float16, "
             "bfloat16, float32, int32 or uint32 tensor of two or more "
             "dimensions, in a pointwise kernel (no reduction, matmul or atomic)"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_merged_flat_packets",
+        enabled=merged_flat_packets_offered(config_spec),
+        requirement=(
+            "an hl.tile loop over two or more dimensions that can flatten "
+            "and loads along its last dimension from a float16, bfloat16, "
+            "float32, int32 or uint32 tensor of two or more dimensions, in a "
+            "pointwise kernel (no reduction, matmul or atomic)"
         ),
         fix_invalid=fix_invalid,
         fill=False,
@@ -8727,7 +8839,9 @@ def cute_flat_fields(
             # another dim than another tensor of a reduction
             # (``transposed_sum_sites``), in a kernel with static shapes.
             # Where the generated kernel is not proven to read a box of rows
-            # per block (a masked load, a gather) the code stays as it is
+            # per block (a masked load, a gather), a block whose loads overlap
+            # stages the span they read (a window's taps:
+            # ``staged_span_loads``), and otherwise the code stays as it is
             # (``staged_loads``).
             fields["cute_staged_load"] = BooleanFragment()
         if (
@@ -8797,6 +8911,17 @@ def cute_flat_fields(
             # coverage group (``register_realign_packet_loads_coverage``)
             # keeps it off in the random initial population.
             fields["cute_realign_packet_loads"] = BooleanFragment()
+        if merged_flat_packets_offered(config_spec):
+            # A flattened tile's loads in packets where a packet crosses the
+            # tile's innermost dim and the tensor is contiguous across it
+            # (a part of a concatenation): addressed by the remainder of the
+            # flat offset; the same values.  A config that joins no
+            # coordinates and packs no store by the prefix rule renders its
+            # code without the knob (``merged_flat_packets_offered``).  Its
+            # coverage group
+            # (``register_merged_flat_packets_coverage``) keeps it off in
+            # the random initial population.
+            fields["cute_merged_flat_packets"] = BooleanFragment()
         if config_spec.cute_store_tier_blocks:
             # A lane loop's stores in narrower packets where a row fails the
             # full packet's alignment guard, instead of the scalar loop;
@@ -8854,6 +8979,21 @@ def cute_flat_fields(
             # there are inputs on which the fp64 statements are exact and
             # the registers are not (``compensated_sums.py``).
             fields["cute_compensated_sums"] = BooleanFragment()
+        if config_spec.cute_invariant_select_sites:
+            # A loop copied under a condition it does not change, each copy
+            # with the loads and the arithmetic of the side it takes.
+            fields["cute_unswitch_selects"] = BooleanFragment()
+        if config_spec.cute_rolled_reduction_row_blocks:
+            # A rolled reduction's row loop on the packets' grid of its row:
+            # whole packets for rows that start off a packet boundary, the
+            # row's first and last chunks by element.  Offered by structure
+            # (a reduction that may roll along a tensor's rows: the search
+            # space is the same at every shape); the normalization reads it
+            # off where every such row starts on the grid
+            # (``cute_off_grid_reduction_row_blocks``), and its coverage
+            # group (``register_realign_reduction_rows_coverage``) keeps it
+            # off in the random rows.
+            fields["cute_realign_reduction_rows"] = BooleanFragment()
         if config_spec.cute_lane_quotient_sites:
             # Two fp64 quotients of a reduction's thread group by one
             # division, in the two halves of the group's lanes; the same

@@ -3434,7 +3434,13 @@ class CuteBackend(Backend):
         from .online_to_3pass import rewrite_online_to_3pass
 
         state = cute_env_state(CompileEnvironment.current())
-        rewritten = rewrite_online_to_3pass(hf, state=state)
+        # Planned on the kernel as written, so ahead of the other rewrites.
+        sweep = state.dependent_sweep_fission
+        if sweep is not None:
+            from .dependent_sweep_fission import apply_dependent_sweep_fission
+
+            apply_dependent_sweep_fission(hf, sweep)
+        rewritten = rewrite_online_to_3pass(hf, state=state) or sweep is not None
         plan = state.fission_plan
         if plan is not None:
             from .materialized_fission import apply_materialized_fission

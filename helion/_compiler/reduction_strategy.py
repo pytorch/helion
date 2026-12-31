@@ -1427,7 +1427,11 @@ class LoopedReductionStrategy(ReductionStrategy):
         )
         if self._cute_reduction_chunk_uniform_mask:
             return f"{base_var} < {numel_expr}"
-        return f"{base_var} + {self._cute_reduction_vec_width - 1} < {numel_expr}"
+        whole = f"{base_var} + {self._cute_reduction_vec_width - 1} < {numel_expr}"
+        if self.lane_context.row_shift_var is not None:
+            # A shifted row's first chunk starts ahead of the row.
+            return f"{base_var} >= 0 and {whole}"
+        return whole
 
     def codegen_device_loop(self, state: CodegenState) -> DeviceLoopState:
         env = CompileEnvironment.current()

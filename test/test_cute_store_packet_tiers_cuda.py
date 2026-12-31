@@ -8,8 +8,10 @@ base is on an 8-byte boundary, on none, or whose columns are every other
 element, with the elements around the view left alone; a loop that begins
 at a caller's column and stores a value it loads per row (the narrower
 tiers' own packet offsets); a loop that stores bf16 and fp32 rows at once,
-the fp32 rows aligned or as unaligned as the bf16 ones; and a Philox
-packet's stores."""
+the fp32 rows aligned or as unaligned as the bf16 ones; a Philox
+packet's stores; loads from rows at the stored rows' phases, which narrow
+with the store (from a caller's column too, and beside a load of padded
+rows that does not); and lanes that fold a row maximum beside the store."""
 
 from __future__ import annotations
 
@@ -18,13 +20,17 @@ import torch
 
 import helion
 from helion._testing import DEVICE
+from helion._testing.stored_row_kernels import biased_rows_running_max
 from helion._testing.stored_row_kernels import doubled_rows
+from helion._testing.stored_row_kernels import doubled_rows_from_into
 from helion._testing.stored_row_kernels import doubled_rows_into
 from helion._testing.stored_row_kernels import doubled_rows_into_two_dtypes
+from helion._testing.stored_row_kernels import doubled_rows_running_max
 from helion._testing.stored_row_kernels import planted_rows
 from helion._testing.stored_row_kernels import random_rows_into
 from helion._testing.stored_row_kernels import row_fill_from
 from helion._testing.stored_row_kernels import row_view
+from helion._testing.stored_row_kernels import summed_rows
 
 
 @pytest.mark.parametrize(
@@ -59,6 +65,161 @@ def test_rows_stored_in_tiers_match_eager(
         out = kernel(x)
         assert out.shape == (19, columns) and out.is_contiguous()
         assert torch.equal(out.view(integer), (x * 2.0).view(integer))
+
+
+def _contiguous_rows(rows: int, columns: int, dtype: torch.dtype) -> torch.Tensor:
+    """``planted_rows`` copied into rows ``columns`` elements apart: the
+    loaded rows are then at the stored rows' phases."""
+    return planted_rows(rows, columns, dtype, DEVICE).contiguous()
+
+
+@pytest.mark.parametrize(
+    ("dtype", "columns", "width"),
+    [
+        (torch.bfloat16, 1021, 8),
+        (torch.bfloat16, 1018, 16),
+        (torch.float32, 1021, 4),
+        (torch.float32, 1022, 8),
+    ],
+)
+def test_rows_loaded_in_tiers_match_eager(
+    dtype: torch.dtype, columns: int, width: int
+) -> None:
+    """The loaded rows are as far apart as the stored ones, so every tier
+    loads the packets it stores (and the scalar loop its elements at an odd
+    row length): each writes the element the scalar code writes."""
+    x = _contiguous_rows(19, columns, dtype)
+    integer = torch.int16 if dtype is torch.bfloat16 else torch.int32
+    for tiers in (True, False):
+        kernel = helion.kernel(
+            doubled_rows.fn,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[4, 32 * width],
+                num_threads=[0, 32],
+                cute_vector_widths=[1, width],
+                cute_store_packet_tiers=tiers,
+            ),
+        )
+        code = kernel.bind((x,)).to_code()
+        assert ("ir.VectorType.get([2]" in code) is tiers
+        out = kernel(x)
+        assert torch.equal(out.view(integer), (x * 2.0).view(integer)), tiers
+
+
+@pytest.mark.parametrize("start", [2, 3, 4])
+def test_rows_loaded_from_a_callers_column_match_eager(start: int) -> None:
+    """The tiles begin at a caller's column, so every fragment is ``start``
+    past a multiple of its lanes: a narrower tier's load packets each take
+    the offset of their own first lane, as its store packets do.  The
+    columns ahead of ``start`` stay zero."""
+    x = _contiguous_rows(19, 1018, torch.bfloat16)
+    expected = torch.zeros_like(x)
+    expected[:, start:] = x[:, start:] * 2.0
+    for tiers in (True, False):
+        kernel = helion.kernel(
+            doubled_rows_from_into.fn,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[4, 256],
+                num_threads=[0, 32],
+                cute_vector_widths=[1, 8],
+                cute_store_packet_tiers=tiers,
+            ),
+        )
+        out = torch.zeros_like(x)
+        code = kernel.bind((x, out, start)).to_code()
+        assert ("cute.arch.load" in code and "ir.VectorType.get([2]" in code) is tiers
+        kernel(x, out, start)
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), tiers
+
+
+def test_two_loads_of_different_row_strides_match_eager() -> None:
+    """``out = x + y`` with ``x`` a view of padded rows (its packet is whole
+    in every tier) and ``y`` and ``out`` 1018 elements apart."""
+    x = planted_rows(19, 1018, torch.bfloat16, DEVICE)
+    y = torch.randn(19, 1018, device=DEVICE, dtype=torch.bfloat16)
+    for tiers in (True, False):
+        kernel = helion.kernel(
+            summed_rows.fn,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[4, 256],
+                num_threads=[0, 32],
+                cute_vector_widths=[1, 8],
+                cute_store_packet_tiers=tiers,
+            ),
+        )
+        out = kernel(x, y)
+        assert torch.equal(out.view(torch.int16), (x + y).view(torch.int16)), tiers
+
+
+@pytest.mark.parametrize("columns", [1018, 1021, 1024])
+def test_rows_with_a_running_maximum_match_eager(columns: int) -> None:
+    """A lane loop that stores along its tile and folds the row's maximum:
+    its packets hold the elements the scalar code loads, and the maximum
+    keeps a NaN and a row of ``-inf`` (``planted_rows``)."""
+    x = _contiguous_rows(19, columns, torch.bfloat16)
+    x[3, 5] = float("nan")
+    x[4, columns - 1] = float("nan")
+    expected = torch.amax(x.to(torch.float32), dim=-1)
+    # Rows of 1024 elements are all aligned: the knob has nothing to do
+    # there and the normalization drops it, so one config covers them.
+    for tiers in (True, False) if columns % 8 else (False,):
+        kernel = helion.kernel(
+            doubled_rows_running_max.fn,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[4, 256],
+                num_threads=[0, 32],
+                cute_vector_widths=[1, 8],
+                cute_store_packet_tiers=tiers,
+            ),
+        )
+        code = kernel.bind((x,)).to_code()
+        assert "cute.arch.load(" in code
+        out, row_max = kernel(x)
+        doubled = (x.to(torch.float32) * 2.0).to(torch.bfloat16)
+        same = (out == doubled) | (out.isnan() & doubled.isnan())
+        assert bool(same.all()), tiers
+        assert bool(
+            ((row_max == expected) | (row_max.isnan() & expected.isnan())).all()
+        ), tiers
+        assert bool(row_max[3].isnan()) and bool(row_max[4].isnan())
+        assert float(row_max[2]) == float("-inf")
+
+
+@pytest.mark.parametrize("columns", [1018, 1021])
+def test_rows_of_two_element_sizes_match_eager(columns: int) -> None:
+    """bf16 rows beside an fp32 bias with the bf16 packet's eight lanes
+    (the seed ``cute_tile_vec_warp_reduce`` adds for such a tile): the row
+    loads one packet, the bias two, and the store narrows with its rows."""
+    x = planted_rows(19, columns, torch.bfloat16, DEVICE)
+    bias = torch.randn(columns, device=DEVICE)
+    sums = x.to(torch.float32) + bias
+    for tiers in (True, False):
+        kernel = helion.kernel(
+            biased_rows_running_max.fn,
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[1, 256],
+                num_threads=[0, 32],
+                cute_vector_widths=[1, 8],
+                cute_store_packet_tiers=tiers,
+            ),
+        )
+        code = kernel.bind((x, bias)).to_code()
+        assert "ir.VectorType.get([4], cutlass.Uint32" in code
+        out, row_max = kernel(x, bias)
+        assert torch.equal(
+            out.view(torch.int16), sums.to(torch.bfloat16).view(torch.int16)
+        ), tiers
+        assert torch.equal(row_max, torch.amax(sums, dim=-1)), tiers
 
 
 @pytest.mark.parametrize(

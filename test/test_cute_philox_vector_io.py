@@ -20,7 +20,9 @@ from test.test_cute_philox_stream import cpu_only  # noqa: F401
 import helion
 from helion._compiler.ast_read_writes import ast_rename
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.cute import affine_vector_io
 from helion._compiler.cute.affine_vector_io import _Vectorizer
+from helion._compiler.cute.passes import pipeline
 from helion._compiler.cute.passes.pipeline import _lower_philox_packets
 from helion._compiler.cute.philox_packets import lower_philox_packets
 from helion._compiler.cute.philox_stream import PACKET_ASM
@@ -159,6 +161,7 @@ def test_generated_philox_callback_preserves_float_and_induction_kinds():
             ),
             codegen=SimpleNamespace(module_statements=[]),
         )
+        env = vectorizer_env()
         state = SimpleNamespace(
             fn=fn,
             kernel_body=function.body,
@@ -167,10 +170,18 @@ def test_generated_philox_callback_preserves_float_and_induction_kinds():
                 constexpr_values={},
                 rename_groups=renames,
                 float_scalar_names=frozenset({"limit", "p", "scale"}),
+                env=env,
             ),
         )
-        env = vectorizer_env()
-        with patch.object(CompileEnvironment, "current", return_value=env):
+        # (The lowering asks the binding which tensors the wrapper may have
+        # moved and whether an AOT bundle may hold the code: neither here.)
+        with (
+            patch.object(CompileEnvironment, "current", return_value=env),
+            patch.object(affine_vector_io, "_moved_tensors", return_value=frozenset()),
+            patch.object(
+                pipeline, "_unversioned_aot_holds_the_code", return_value=False
+            ),
+        ):
             _lower_philox_packets(state)
         text = ast.unparse(
             ast.fix_missing_locations(

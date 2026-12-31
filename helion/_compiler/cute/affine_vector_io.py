@@ -22,15 +22,15 @@ packet relies on.  Where a packet of the row may cross the row's end,
 whose lanes then load their elements instead (``reduction_chunk_full_1``,
 ``CuteLaneState.whole_chunk_flags``), the arm is for the whole chunks.
 
-Store tiers (``cute_store_packet_tiers``).  A store whose packet alignment
-is not proven is guarded at run time, and a fragment that fails the guard
-runs the scalar loop: one element per store and one scalar load per element.
-An output whose row stride is no multiple of the packet (a ``[rows, 30522]``
-bf16 tensor: its rows are 61044 bytes apart, so three rows in four start 4,
-8 or 12 bytes past a sixteen-byte boundary) then stores most of its rows
-that way.  With the knob on, the fragment that fails a store's guard is
-vectorized again with the same loads and the store split into packets of
-half the lanes, down to two lanes (``_tiers``; eight bf16 lanes here)::
+Store tiers (``cute_store_packet_tiers``).  A store or a load whose packet
+alignment is not proven is guarded at run time, and a fragment that fails
+the guard runs the scalar loop: one element per store and one scalar load
+per element.  A tensor whose row stride is no multiple of the packet (a
+``[rows, 30522]`` bf16 tensor: its rows are 61044 bytes apart, so three rows
+in four start 4, 8 or 12 bytes past a sixteen-byte boundary) then moves most
+of its rows that way.  With the knob on, the fragment that fails a guard is
+vectorized again with the guarded access split into packets of half the
+lanes, down to two lanes (``_tiers``; eight bf16 lanes here)::
 
     if <masks> and row * stride % 8 == 0:    # one 16-byte packet
     elif <masks> and row * stride % 4 == 0:  # two 8-byte packets
@@ -40,25 +40,64 @@ half the lanes, down to two lanes (``_tiers``; eight bf16 lanes here)::
 Every tier proves what the first one does, at its own packet: all lanes
 active, the tensor base aligned to the full packet, every pointer prefix and
 the lane-zero offset a multiple of the tier's lanes (proven, or a guard of
-that tier).  A tier whose stores need no guard ends the chain.  Loads keep
-their full packets in every tier, so a fragment whose load guard fails falls
-through to the scalar loop as before.
+that tier).  A tier whose accesses need no guard ends the chain.
 
-The stores of one loop step through their tiers together, each only as far
-as its own alignment asks (``_store_tier``): in arm ``k`` of the chain a
-store is at its ``k``-th tier, or at the first one that proves its alignment
-without a guard (it is not narrowed for another store's sake), or at its
-last one.  Stores of different element sizes have chains of different
-lengths (sixteen lanes: four tiers of a 16-bit dtype, down to 4-byte
-packets; three of a 32-bit one, down to 8-byte packets).  The chain goes on
-while a store that this tier guards has a narrower tier.
+The stores and the loads of one loop step through their tiers together,
+each only as far as its own alignment asks (``_store_tier``): in arm ``k``
+of the chain an access is at its ``k``-th tier, or at the first one that
+proves its alignment without a guard (it is not narrowed for another
+access's sake: a load of padded rows keeps its whole packet beside a store
+into rows that are not), or at its last one.  Accesses of different element
+sizes have chains of different lengths (sixteen lanes: four tiers of a
+16-bit dtype, down to 4-byte packets; three of a 32-bit one, down to 8-byte
+packets).  The chain goes on while an access that this tier guards has a
+narrower tier.  A load takes the tiers where its packet is a plain one: a
+realigned load (below) needs no guard, and a stride-2 pair, a load through
+a device pointer and a load under a predicate of its own keep the whole
+packet and its guard, behind which the fragment runs the scalar loop as
+without the knob.  A fragment that failed a load's guard ran the element
+loop, one load and one store at a time, and with a narrower load it takes
+the packets' order, every load ahead of its stores: so a loop that both
+loads and stores narrows its loads only where every tensor the kernel may
+store through is proven disjoint from every other tensor the device
+function can reach (``MemoryFacts.proven_apart``, as for the realigned
+loads below), and no loop does in code that an unversioned AOT bundle may
+hold (``ConfigSpec.unversioned_aot_code``), which is launched for inputs
+at any base residue.  (The caller says which code that is,
+``unversioned_aot``: the lane loops' pass, and the random-number packets'
+own call, ``pipeline._lower_philox_packets``, whose loops narrow their
+loads and pack an extremum's lanes by the same rules.)
+The loads of such a loop keep their whole packets,
+as before the tiers reached them.  The lanes that accumulate an fp32
+extremum (``cute.arch.fmax(acc, x, nan=True)``) take packets under the
+same two conditions, with or without the knob: elsewhere such a loop is
+the element loop it was.  A loop that loads and stores one tensor (an
+update in place, the loop's own output read back) keeps its whole-packet
+load.  A narrower load and the packets of an extremum's
+lanes rest on their tensor as the trace saw it, its base and its strides,
+like every packet, and the loops that take them loaded single elements,
+which is right for any tensor: so a loop with a tensor that the wrapper
+may have moved since the trace (``_moved_tensors``) narrows no
+load and gives an extremum's lanes no packets, as the realigned loads
+below leave it alone.  Nor does a loop with a tensor that not every launch
+has with the layout of the trace (``_untraced_tensors``; KNOWN_GAPS.md,
+dispatch-does-not-key-guarded-values), whose rows may not be the
+traced stride apart: what the wrapper picks, resizes or makes by a value
+that the key of the binding does not hold, it may by a value that it
+reads at each call and the trace has as a literal.  These limits are for
+the loops that the extremum's calls newly admit: a private fragment's loop
+and the lanes of a tile that its lanes do not divide
+(``CuteLaneState.uneven_tiles``) had their packets before and keep them,
+in place and beside such a tensor too.  A loop that the calls admit also
+declines where the guard of its packets has more terms than a marked
+tile's may (``_UNEVEN_GUARD_TERMS``).
 
 A fragment whose first lane's offset is a multiple of all its lanes cannot
 cross the Int32 wrap of that offset, which is why the whole loop's packets
 are pointer steps from the first one.  A narrower tier aligns the first lane
 to its own packet only, so where the whole-loop alignment is not proven each
-of its packets takes the offset the scalar code computes for the packet's
-first lane.
+of its packets, stored or loaded, takes the offset the scalar code computes
+for the packet's first lane.
 
 Device pointers (``cute_pointer_packets``).  A stack tensor
 (``hl.stacktensor_like``) is accessed through an address the kernel read on
@@ -228,6 +267,47 @@ shifts) the loop is the one the config generates without it.  Without the knob t
 keeps its one guard: unswitched alone, a concatenation of rows off the
 packet boundary takes packets for the few rows that pass the alignment
 guard, which measured slower than the scalar loop for all of them.
+
+Merged flat coordinates (``cute_merged_flat_packets``).  A flattened tile
+decodes every dim's coordinate from one flat offset, and a tensor it does
+not cover (a part of a concatenation) is addressed coordinate by
+coordinate.  Where the innermost extent is no multiple of the lanes (rows
+of 3025 elements) a packet crosses rows, so no coordinate is the lane's
+base plus the lane and the loop declines, in its copy with the lane
+quotients divided too.  With the knob on that copy also joins the
+coordinates across which a tensor is contiguous into the remainder of the
+offset, and compares a bound on a coordinate on the base's remainder
+(``flat_coordinates``; ``lane_invariant_division.uniform_load_predicates``
+makes the copy): integer identities, after which the pointers step by one
+from an aligned base and the parts' masks are one value a fragment, so
+each part loads its packet under its own mask (the predicated loads of
+masks that differ, above).  The copy's outer coordinate is a quotient of
+the lane's base, a name of the enclosing scope, in the pointer's prefix:
+with the knob a prefix is an integer by that scope's definitions
+(``pointer_prefix_guards``).  The loop as written is tried first, so a
+loop that takes packets without the knob takes the same ones with it.
+The packets the knob adds rest on their tensor as the trace saw it, its
+base and its strides, as every packet does, and where the wrapper may have
+moved a tensor since the trace (``_moved_tensors``) the launch is not
+proven to be that tensor:
+so a loop that accesses such a tensor is the one the config generates
+without the knob, as for the realigned loads above, and so is every loop
+of a kernel with a tensor that not every launch has with the layout of the
+trace (``promote_output_axis.launches_traced_tensors``).
+That rule for a prefix holds for the loop as written too, so the knob can
+change a loop that joins nothing: the elements a flat tile stores into an
+output it does not cover (more channels than the tile walks) become one
+packet, behind loads that were packets without the knob.
+A loop that both loads and stores ran the element loop where it declined,
+one load and one store at a time, and as packets it loads every lane ahead
+of its stores.  So what the knob adds (the copy that joined coordinates,
+the prefix read by the scope's definitions) is for a loop that only loads
+or only stores, and for one that does both only where every tensor the
+kernel may store through, the loop's stores among them, is proven disjoint
+from every other tensor the device function can reach
+(``MemoryFacts.proven_apart``, as for the realigned loads above): any other
+loop is the one the config generates without the knob, by the copy that
+only divides where the proof makes one without the knob.
 """
 
 from __future__ import annotations
@@ -257,6 +337,7 @@ from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import CachePolicy
 from .cache_policy_loads import element_packet_policy
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
+from .fold_lane_reductions import folds_lane_loop
 from .lane_invariant_division import LaunchExtents
 from .lane_invariant_division import uniform_load_predicates
 from .lane_memory_order import REALIGNED_PACKET_LOAD
@@ -290,6 +371,7 @@ from .state import cute_env_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Set as AbstractSet
@@ -358,6 +440,11 @@ _COMPARISON_CALLS = frozenset(COMPARISON_CALLS)
 # rewrites exp/division into (``exp2((x - m) * log2e, fastmath=True)``,
 # ``div(a, b, approx=True, ftz=True)``): all pure, so a body using them still
 # vectorizes its loads and stores.
+# The fp32 extrema of the DSL (``cute.arch.fmax(a, b, nan=True)``, the form
+# an ``amax`` or ``amin`` over the lanes accumulates in): a value of their
+# operands, like the ``cute.math`` calls below (``_Vectorizer.accesses``
+# says where a loop with one takes packets).
+_EXTREMA = frozenset(("cute.arch.fmax", "cute.arch.fmin"))
 _PURE = frozenset(
     f"cute.math.{name}"
     for name in (
@@ -1595,6 +1682,36 @@ def _conjuncts(
     return [term]
 
 
+def _float_literal(node: ast.Call) -> bool:
+    """Whether ``node`` is ``float('-inf')``, ``float('inf')`` or
+    ``float('nan')``: the identity of an extremum as the scalar lowering
+    spells it, a constant."""
+    return (
+        isinstance(node.func, ast.Name)
+        and node.func.id == "float"
+        and len(node.args) == 1
+        and not node.keywords
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value in ("-inf", "inf", "nan")
+    )
+
+
+def _holds_extremum(body: list[ast.stmt]) -> bool:
+    """Whether ``body`` calls an fp32 extremum of the DSL or spells the
+    identity of one (``_EXTREMA``, ``_float_literal``): what
+    ``_Vectorizer.accesses`` reads as a value outside a private fragment,
+    so that a lane loop which accumulates an extremum takes packets.  The
+    test goes by the call and the constant, not by their role: a pointwise
+    loop that fills or masks with ``float('-inf')`` takes packets by it
+    too, under the same conditions."""
+    return any(
+        isinstance(node, ast.Call)
+        and (ast.unparse(node.func) in _EXTREMA or _float_literal(node))
+        for statement in body
+        for node in ast.walk(statement)
+    )
+
+
 def _constant_test(node: ast.expr) -> bool | None:
     if isinstance(node, ast.Constant) and type(node.value) is bool:
         return node.value
@@ -1827,8 +1944,13 @@ class _Vectorizer:
         fixed_bases: bool = False,
         rounded_products: bool = False,
         uneven_tiles: Mapping[str, UnevenTile] | None = None,
+        resized: frozenset[str] = frozenset(),
         extents: dict[str, int] | None = None,
         memory: MemoryFacts | None = None,
+        merged_flat: bool = False,
+        joined: Mapping[int, ast.For | None] | None = None,
+        fold_sites: Mapping[str, Collection[str]] | None = None,
+        unversioned_aot: bool = False,
     ) -> None:
         self.store_tiers = store_tiers
         self.copied_rows = copied_rows
@@ -1837,6 +1959,36 @@ class _Vectorizer:
         self.unplaced = unplaced
         self.fixed_bases = fixed_bases
         self.uneven_tiles = dict(uneven_tiles or {})
+        # The tensors whose traced strides a call may not have
+        # (``_untraced_tensors``): a loop that accesses one narrows no
+        # load and gives an extremum's lanes no packets.
+        self.resized = resized
+        # Whether an unversioned AOT bundle may hold the code
+        # (``ConfigSpec.unversioned_aot_code``).  Such a bundle launches it
+        # for inputs at any base residue, so a loop that loaded single
+        # elements there keeps them: its loads take no narrower tier
+        # (``_emit``) and the lanes of an extremum no packets
+        # (``accesses``).
+        self.unversioned_aot = unversioned_aot
+        # ``CuteLaneState.lane_fold_reduce_sites``: the reduces recorded in
+        # each lane loop, by which ``fold_lane_reductions`` knows the loops
+        # it folds, and how many such loops enclose the statements ``body``
+        # is rewriting (``accesses``).
+        self.fold_sites = fold_sites or {}
+        self._folded_lane_depth = 0
+        # ``cute_merged_flat_packets``: the copy of a loop that is tried
+        # where the loop declines joins a flat tile's coordinates
+        # (``flat_coordinates``; ``joined``: the ``id`` of each copy that
+        # joined some, with the copy of its loop that only divides), and a
+        # pointer prefix that the copy leaves as a quotient of the lane's
+        # base is an integer by the enclosing scope's definitions
+        # (``pointer_prefix_guards``).  Both for the loop being emitted only
+        # where ``_emit`` allows them (``_merged_flat_loop``): a loop that
+        # loads and stores needs its storage proven apart, and without the
+        # proof takes the copy that only divides.
+        self.merged_flat = merged_flat
+        self.joined = joined or {}
+        self._merged_flat_loop = False
         self._allow_partial_loads = False
         # ``integer_element_load_names``: the variables that only ever hold
         # a loaded integer element, integers on evidence (``integer_valued``).
@@ -2072,13 +2224,26 @@ class _Vectorizer:
 
     def accesses(self, body: list[ast.stmt], lane: str) -> list[_Access]:
         uneven = lane in self.uneven_tiles
+        # An extremum over the lanes (``acc = cute.arch.fmax(acc, x,
+        # nan=True)`` from the identity ``float('-inf')``) is a value of
+        # its operands, so a loop that accumulates one takes packets.  Not
+        # inside a lane loop whose reductions ``fold_lane_reductions`` folds
+        # across its lanes: that pass reads straight-line lane bodies, and
+        # the guard of a packet arm around the accumulate is not one.  (A
+        # private fragment's loop is no such body.)  Nor in code that an
+        # unversioned AOT bundle may hold, where such a loop loaded single
+        # elements; ``_emit`` asks the storage proof of the loops this
+        # admits (``_holds_extremum``).
+        extrema = bool(self.private_accesses) or not (
+            self._folded_lane_depth or self.unversioned_aot
+        )
         if not (
-            self.private_accesses
-            or self.register_accesses
+            self.register_accesses
             or self.unshadowed_abs
             or self.inline_asm
             or self.rounded_products
             or uneven
+            or extrema
         ):
             return _accesses(body)
         # ``pure_lane_packets`` builds on this module.
@@ -2099,15 +2264,8 @@ class _Vectorizer:
                 and len(call.args) == 1
                 and not isinstance(call.args[0], ast.Starred)
                 and not call.keywords
-                or (uneven or bool(self.private_accesses))
-                and (
-                    ast.unparse(call.func) in {"cute.arch.fmax", "cute.arch.fmin"}
-                    or ast.unparse(call.func) == "float"
-                    and len(call.args) == 1
-                    and not call.keywords
-                    and isinstance(call.args[0], ast.Constant)
-                    and call.args[0].value in {"-inf", "inf", "nan"}
-                )
+                or (uneven or extrema)
+                and (ast.unparse(call.func) in _EXTREMA or _float_literal(call))
                 # The RNG scalar comparison is still an operator call here;
                 # these are exactly the already supported ast.Compare forms.
                 or bool(self.register_accesses)
@@ -2354,11 +2512,30 @@ class _Vectorizer:
             or not isinstance(node.op, ast.Add)
             or set(ReadWrites.from_ast(node.right).reads) & (writes | {lane})
             or not _i32_offset(node.right, int32_names | frozenset(self.constexpr))
-            or not _integer_expression(
-                node.right,
-                lane,
-                int32_names | self.constexpr.keys(),
-                integer_tensors=self.integer_tensors,
+            or not (
+                _integer_expression(
+                    node.right,
+                    lane,
+                    int32_names | self.constexpr.keys(),
+                    integer_tensors=self.integer_tensors,
+                )
+                # A flat tile's outer coordinate is a quotient of the lane's
+                # base once its lanes share it (``indices_0 = lane_base //
+                # 387200``), and the base is a name of the enclosing scope:
+                # an integer by what that scope binds it to.  (The kind is
+                # all the definitions are read for: the prefix reads nothing
+                # the loop writes, so its value is the one it has there.)
+                # Only where the prefix as written is not proven: a prefix
+                # that is an integer without the knob is one with it.
+                or (
+                    self._merged_flat_loop
+                    and _integer_expression(
+                        _expand(node.right, definitions, lane),
+                        lane,
+                        int32_names | self.constexpr.keys() | self.integer_parameters,
+                        integer_tensors=self.integer_tensors,
+                    )
+                )
             )
         ):
             raise _Decline
@@ -2710,16 +2887,74 @@ class _Vectorizer:
             # and extent, where the element loop is right for any.  Nor is a
             # loop that updates a tensor in place (``_updates_in_place``),
             # whose packets are the fragment's own.
-            realign = (
-                self.realign_loads
-                and not in_place
-                and self.moved.isdisjoint(roots)
-                and self.memory.proven_apart(
-                    None if index in devices else roots[index]
-                    for index, site in enumerate(sites)
-                    if site.store
-                )
+            as_traced = self.moved.isdisjoint(roots)
+            stores_apart = self.memory.proven_apart(
+                None if index in devices else roots[index]
+                for index, site in enumerate(sites)
+                if site.store
             )
+            realign = self.realign_loads and not in_place and as_traced and stores_apart
+            # ``cute_merged_flat_packets`` gives the same order to a loop
+            # that declined without it and holds loads beside its stores,
+            # by the copy that joined coordinates or by a prefix read by
+            # the enclosing scope's definitions, so it asks the same proof
+            # there.  A loop that only loads has no such order to change,
+            # and one that only stores is moved towards the program's:
+            # where two of its stores overlap, the packets finish one store
+            # of the fragment before the next begins, which the element
+            # loop does lane by lane (KNOWN_GAPS.md,
+            # cute-lane-loop-runs-accesses-lane-by-lane).  And the knob
+            # leaves a loop with a tensor the wrapper may have moved alone,
+            # as the realigned loads do: its packets rest on the traced
+            # base and strides too.
+            # (A loop that updates a tensor in place holds a load beside
+            # a store of one tensor, which a proof about the other tensors
+            # does not cover: it keeps the packets it has.)
+            reorders = in_place or (
+                not stores_apart
+                and any(site.store for site in sites)
+                and not all(site.store for site in sites)
+            )
+            self._merged_flat_loop = self.merged_flat and as_traced and not reorders
+            if id(unmarked) in self.joined and not self._merged_flat_loop:
+                # The copy the knob joined holds what the proof divides
+                # without it too: where it is refused, the copy of the same
+                # loop that only divides is tried in its place, as without
+                # the knob.
+                divided = self.joined[id(unmarked)]
+                if divided is None:
+                    return None
+                return self._emit(
+                    divided, outer, multiples, int32_names, tier, switches
+                )
+            # So do the narrower tiers of a load under
+            # ``cute_store_packet_tiers`` (a fragment that failed a load's
+            # guard ran the element loop) and the packets of an extremum's
+            # lanes (``accesses``: such a loop declined), neither of them in
+            # code that an unversioned AOT bundle may hold, nor in a loop
+            # with a tensor the wrapper may have moved, nor in one with a
+            # tensor that not every launch has with the layout of the trace
+            # (``resized``): both rest on the traced strides, where the loop
+            # they replace tested the launched ones or moved single elements.
+            # Nor do the loads narrow inside a lane loop whose reductions
+            # ``fold_lane_reductions`` folds: a chain of tiers is an ``if``
+            # in an ``else``, and that pass reads straight-line lane bodies.
+            as_it_was = reorders or not as_traced or not self.resized.isdisjoint(roots)
+            load_tiers = (
+                self.store_tiers
+                and not self.unversioned_aot
+                and not as_it_was
+                and not self._folded_lane_depth
+            )
+            # (the loops that the extremum's calls newly admit: a private
+            # fragment's and the lanes of an uneven tile took them before)
+            extremum_lanes = (
+                not self.private_accesses
+                and lane not in self.uneven_tiles
+                and _holds_extremum(loop.body)
+            )
+            if as_it_was and extremum_lanes:
+                return None
             if realign and switches < _MAX_MASK_SWITCHES:
                 unswitched = self._unswitch(
                     original,
@@ -3184,6 +3419,41 @@ class _Vectorizer:
                             multiples,
                             int32_names,
                         )
+                    # A load steps through the tiers as a store does
+                    # (``_store_tier``), so a row that fails its guard loads
+                    # narrower packets instead of elements.  Not a realigned
+                    # load, which needs no guard, a stride-2 pair or a load
+                    # through a device pointer, and not a load that takes a
+                    # predicated packet (its own condition, or the one
+                    # predicate of loads whose masks differ): those have no
+                    # form at every packet size.
+                    tiered_load = (
+                        load_tiers
+                        and not site.store
+                        and realigned is None
+                        and device is None
+                        and s2_info is None
+                        and condition is None
+                        and not predicate_loads
+                    )
+                    if tiered_load:
+                        tiers = self._tiers(width, memory_width)
+                        index = self._store_tier(
+                            tiers,
+                            tier,
+                            pointer,
+                            lane,
+                            writes,
+                            outer,
+                            multiples,
+                            int32_names,
+                        )
+                        aligned_width, memory_width = tiers[index]
+                        splittable = index + 1 < len(tiers)
+                    # The lanes the site's packets are aligned to.
+                    guard_width = (
+                        aligned_width if site.store or tiered_load else site_width
+                    )
                     site_prefix_guards: list[ast.expr] = []
                     # (not proven: a realigned load takes no predicate below)
                     aligned = False
@@ -3203,7 +3473,7 @@ class _Vectorizer:
                     else:
                         site_prefix_guards = self.pointer_prefix_guards(
                             eff_pointer.left,
-                            site_width if not site.store else aligned_width,
+                            guard_width,
                             lane,
                             writes,
                             outer,
@@ -3211,12 +3481,7 @@ class _Vectorizer:
                         )
                         site_narrower_tier |= splittable and bool(site_prefix_guards)
                         site_prefix.extend(site_prefix_guards)
-                        aligned = self.divisible(
-                            offset,
-                            site_width if not site.store else aligned_width,
-                            outer,
-                            multiples,
-                        )
+                        aligned = self.divisible(offset, guard_width, outer, multiples)
                         if not aligned:
                             site_inactive_proven = False
                             site_narrower_tier |= splittable
@@ -3225,13 +3490,7 @@ class _Vectorizer:
                                     left=ast.BinOp(
                                         left=_clone_expr(offset),
                                         op=ast.Mod(),
-                                        right=ast.Constant(
-                                            value=(
-                                                site_width
-                                                if not site.store
-                                                else aligned_width
-                                            )
-                                        ),
+                                        right=ast.Constant(value=guard_width),
                                     ),
                                     ops=[ast.Eq()],
                                     comparators=[ast.Constant(value=0)],
@@ -3390,6 +3649,8 @@ class _Vectorizer:
                     key = ast.dump(base, include_attributes=False) + dtype
                     if s2_info is not None:
                         key += f":s2:{site_width}"
+                    if tiered_load:
+                        key += f":tier:{memory_width}"
                     key += policy.suffix
                     # What the packet loads under, zeros where it is false: the
                     # site's own condition, or the one predicate of loads whose
@@ -3400,16 +3661,49 @@ class _Vectorizer:
                         key += ast.dump(under, include_attributes=False)
                     if condition is not None:
                         zero_selects[id(site.call)] = (site.mask, dtype)
+                    # The packets of a narrower tier are pointer steps from
+                    # the first only where the whole loop's alignment is
+                    # proven, as a store's are (above): elsewhere each takes
+                    # the offset the scalar code computes for its first lane.
+                    stepped = (
+                        not tiered_load
+                        or aligned_width == width
+                        or self.divisible(offset, width, outer, multiples)
+                    )
+                    if not stepped:
+                        fragments[position] = [
+                            (
+                                ast.unparse(
+                                    ast.BinOp(
+                                        left=_clone_expr(eff_pointer.left),
+                                        op=ast.Add(),
+                                        right=_expand(
+                                            eff_pointer.right,
+                                            {},
+                                            lane,
+                                            ast.Constant(value=start),
+                                        ),
+                                    )
+                                ),
+                                memory_width * itemsize,
+                            )
+                            for start in range(0, site_width, memory_width)
+                        ]
                     loaded = vectors.get(key)
                     if loaded is None:
                         loaded = []
                         vectors[key] = loaded
-                        for start in range(0, site_width, memory_width):
+                        for piece, start in enumerate(
+                            range(0, site_width, memory_width)
+                        ):
                             vector = self.fresh(AFFINE_PACKET_NAME)
                             loaded.append(vector)
-                            pointer = ast.unparse(base)
-                            if start:
-                                pointer = f"({pointer}) + {start}"
+                            if not stepped:
+                                pointer = fragments[position][piece][0]
+                            else:
+                                pointer = ast.unparse(base)
+                                if start:
+                                    pointer = f"({pointer}) + {start}"
                             plain = (
                                 render_packet_load(
                                     pointer,
@@ -3648,6 +3942,11 @@ class _Vectorizer:
                 return self._emit(
                     unmarked, outer, multiples, int32_names, tier, switches
                 )
+            if extremum_lanes and len(terms) > _UNEVEN_GUARD_TERMS:
+                # A loop that the extremum's calls admit declined before, and
+                # does where its guard is that long (KNOWN_GAPS.md,
+                # cute-guard-of-many-boolean-terms-nests-too-deep).
+                return None
             guard_setup: list[ast.stmt] = []
 
             def in_parts(whole_guard: ast.expr) -> tuple[list[ast.stmt], ast.expr]:
@@ -4538,12 +4837,17 @@ class _Vectorizer:
                         )
                         if start is not None and step is not None:
                             child_multiples[statement.target.id] = math.gcd(start, step)
-                statement.body = self.body(
-                    statement.body,
-                    child_definitions,
-                    child_multiples,
-                    frozenset(child_int32_names),
-                )
+                folded = folds_lane_loop(statement, self.fold_sites)
+                self._folded_lane_depth += folded
+                try:
+                    statement.body = self.body(
+                        statement.body,
+                        child_definitions,
+                        child_multiples,
+                        frozenset(child_int32_names),
+                    )
+                finally:
+                    self._folded_lane_depth -= folded
             elif isinstance(statement, ast.If):
                 statement.body = self.body(
                     statement.body,
@@ -4714,6 +5018,26 @@ def _moved_tensors(
     )
 
 
+def _untraced_tensors(device_function: DeviceFunction) -> frozenset[str]:
+    """The tensors that a call may have with other strides than the trace
+    did: each that fails ``promote_output_axis.traced_tensor_test``, asked
+    with the host function current.  What the wrapper picks, resizes or
+    makes by a value that the key of the binding does not hold, it may by
+    a value that it reads at each call and the trace has as a literal: a
+    module's attribute (``torch.empty((m, limits.pitch))``), or a plain
+    number argument, which a binding keys by its type alone (KNOWN_GAPS.md,
+    dispatch-does-not-key-guarded-values)."""
+    from ..device_function import TensorArg
+    from .promote_output_axis import traced_tensor_test
+
+    is_traced = traced_tensor_test()
+    return frozenset(
+        argument.name
+        for argument in device_function.arguments
+        if isinstance(argument, TensorArg) and not is_traced(argument.fake_value)
+    )
+
+
 def static_tensor_extent(tensor: torch.Tensor) -> int | None:
     """The elements from ``tensor``'s first to one past its last, when its
     sizes and strides are static, no stride is negative and every offset
@@ -4753,10 +5077,21 @@ def vectorize_affine_tile_lanes(
     rounded_products: bool = False,
     uneven_tiles: Mapping[str, UnevenTile] | None = None,
     realign_loads: bool = False,
+    merged_flat: bool = False,
+    fold_sites: Mapping[str, Collection[str]] | None = None,
+    unversioned_aot: bool = False,
 ) -> list[ast.stmt]:
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
-    a store's alignment guard stores narrower packets instead of scalars
-    (see the module docstring).  ``launch``: the launch's proven extents,
+    an alignment guard moves narrower packets instead of elements
+    (see the module docstring).  ``fold_sites``
+    (``CuteLaneState.lane_fold_reduce_sites``): the reduces recorded in each
+    lane loop; a loop that ``fold_lane_reductions`` folds keeps the lanes
+    that accumulate an extremum as they are (``_Vectorizer.accesses``) and
+    narrows no load (``_Vectorizer._emit``).
+    ``unversioned_aot``: whether an unversioned AOT bundle may hold the
+    code, which then keeps its element loads where a load's guard fails
+    and in the lanes of an extremum (see the module docstring).
+    ``launch``: the launch's proven extents,
     which bound the lane offsets ``uniform_load_predicates`` proves
     nonnegative.  ``device_pointers`` (``cute_pointer_packets``): the
     accesses through a device pointer take packets too, guarded at run time
@@ -4773,7 +5108,10 @@ def vectorize_affine_tile_lanes(
     ``uneven_tiles``: the tiles whose lane loops keep element loads beside packet stores
     (``CuteLaneState.uneven_tiles``).  ``realign_loads``
     (``cute_realign_packet_loads``): a load off a packet boundary takes the
-    two aligned packets that cover it (see the module docstring)."""
+    two aligned packets that cover it (see the module docstring).
+    ``merged_flat`` (``cute_merged_flat_packets``): the copy of a loop that
+    is tried where the loop declines also joins the coordinates a flat tile
+    decodes from its offset (see the module docstring)."""
     from ..device_function import ConstExprArg
     from ..device_function import TensorArg
     from .scalar_integer import integer_address_parameter_kinds
@@ -4791,15 +5129,29 @@ def vectorize_affine_tile_lanes(
     # packets (``MemoryFacts.proven_apart``).  A site's tensor is the
     # argument whose name its address spells, so the facts are built from
     # the kernel's statements: a kernel that binds such a name again has
-    # no known stores.
+    # no known stores.  ``cute_merged_flat_packets`` asks the same of a
+    # loop that loads and stores, and so do the narrower tiers of a load
+    # (``store_tiers``) and the packets of an extremum's lanes, which need
+    # no knob (``_Vectorizer._emit``).
     memory = None
-    if realign_loads:
+    if (
+        realign_loads
+        or merged_flat
+        or not unversioned_aot
+        and (store_tiers or _holds_extremum(body))
+    ):
         memory = device_memory_facts(device_function, disjoint, body)
     # The tensors the wrapper may have moved since the trace: a copied
     # row's arm tests their launched pointers, and in either vectorizer a
-    # loop that accesses one takes no realigned packets.
-    if not copied_rows and not realign_loads:
+    # loop that accesses one takes no realigned packets, nothing that
+    # ``cute_merged_flat_packets`` adds, no packets for an extremum's lanes
+    # and no load at a narrower tier (the loops that ``memory`` is built
+    # for).
+    if not copied_rows and memory is None:
         moved = frozenset()
+    # ... and the tensors whose traced strides a call may not have, for the
+    # last two of those.
+    resized = _untraced_tensors(device_function) if memory is not None else frozenset()
     for arg in device_function.arguments:
         if not isinstance(arg, TensorArg) or arg.fake_value.dtype not in PACKET_DTYPES:
             continue
@@ -4864,6 +5216,7 @@ def vectorize_affine_tile_lanes(
         packetizer = _PacketVectorizer(
             body,
             moved=moved,
+            resized=resized,
             strides=strides,
             alignments=alignments,
             dtypes=dtypes,
@@ -4949,6 +5302,10 @@ def vectorize_affine_tile_lanes(
 
     caches = private_register_caches(body)
     private_accesses = private_accesses.union(*caches.values())
+    # The ``id`` of each copy whose coordinates ``cute_merged_flat_packets``
+    # joined, with the copy of its loop that only divides, filled as the
+    # copies are made (``uniform_load_predicates``).
+    joined: dict[int, ast.For | None] = {}
     vectorizer = _Vectorizer(
         body,
         strides=strides,
@@ -5000,6 +5357,8 @@ def vectorize_affine_tile_lanes(
             constexpr_values=constexpr_values,
             rename_groups=renames,
             launch=launch,
+            merged_flat_strides=strides if merged_flat else None,
+            joined=joined,
         ),
         device_pointers=device_pointers,
         inline_asm=inline_asm,
@@ -5019,8 +5378,13 @@ def vectorize_affine_tile_lanes(
         fixed_bases=fixed_bases,
         rounded_products=rounded_products,
         uneven_tiles=uneven_tiles,
+        resized=resized,
         extents=extents,
         memory=memory,
+        merged_flat=merged_flat,
+        joined=joined,
+        fold_sites=fold_sites,
+        unversioned_aot=unversioned_aot,
     )
     result = vectorizer.body(body)
     _unsplit_chunked_lanes(result, originals, copied_rows)

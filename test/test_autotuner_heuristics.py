@@ -4608,6 +4608,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_transposed_sum",
     "cute_carried_fold",
     "cute_shared_load_lane_jam",
+    "cute_window_span_seeds",
 )
 
 

@@ -80,6 +80,20 @@ class LaneLoopContext:
     lane_axis_pos: int | None = None
     flat_multi: bool = False
     chunk_full_var: str | None = None
+    # A looped reduction whose row loop is shifted onto its packets' grid
+    # (``cute_realign_reduction_rows``): the elements the row's first
+    # element is past a packet boundary, and the statement that binds them
+    # (zero until an access names the row it is taken from).
+    row_shift_var: str | None = None
+    row_shift_stmt: ast.Assign | None = None
+    row_shift_set: bool = False
+    row_shift_phase: str | None = None
+    # The statement that binds ``chunk_full_var`` in such a loop, and the
+    # comparisons of the other accesses' row phases with the shift: a chunk
+    # is whole where it lies inside the row and every access's packet is on
+    # its tensor's boundary there.
+    chunk_full_stmt: ast.Assign | None = None
+    row_phase_terms: list[str] = dataclasses.field(default_factory=list)
     vec_loads: dict[tuple[str, str, str | None, int], tuple[str, torch.dtype]] = (
         dataclasses.field(default_factory=dict)
     )

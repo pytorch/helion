@@ -85,6 +85,7 @@ def plan_bound_kernel(
     if rewrite_ast and (
         settings.cute_region_fission or settings.cute_materialize_transformed_operands
     ):
+        from .dependent_sweep_fission import plan_dependent_sweep_fission
         from .materialize_operand import plan_operand_materialization
         from .materialized_fission import plan_materialized_fission
         from .row_stats_fission import plan_row_stats_fission
@@ -105,6 +106,10 @@ def plan_bound_kernel(
                 )
             if env_state.fission_plan is None:
                 env_state.fission_plan = plan_row_stats_fission(bound.kernel, args, env)
+            if env_state.fission_plan is None:
+                env_state.dependent_sweep_fission = plan_dependent_sweep_fission(
+                    bound.kernel, args, env
+                )
 
 
 def record_host_structural_facts(
