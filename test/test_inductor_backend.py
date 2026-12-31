@@ -3743,16 +3743,59 @@ class TestInductorCute(InductorBackendTestCase):
 
     @needs_native_matmul
     def test_outer_product_overflow(self):
-        def overflow(a, b):
+        def isinf_of_product(a, b):
+            return torch.isinf(a @ b)
+
+        def overflow(a, b, inf):
             return (
                 torch.isinf(a @ b),
+                a @ b == inf,
                 torch.isinf(torch.mm(a, b, out_dtype=torch.float16)),
                 torch.isinf(torch.mm(a, b, out_dtype=torch.float32)),
             )
 
         a = torch.full((1, 1), 400.0, dtype=torch.float16, device=DEVICE)
         b = a.expand(1, 128).contiguous()
-        self.compile(overflow, a, b, expected=overflow(a, b), backend="cute")
+        args = a, b, b * torch.inf
+        self.compile(overflow, *args, expected=overflow(*args), backend="cute")
+        # 3.402e38, which FP32 holds and BF16 does not.
+        a = torch.full((64, 1), 181 * 2.0**57, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.full((1, 64), 181 * 2.0**56, dtype=torch.bfloat16, device=DEVICE)
+        self.assertTrue(bool(torch.isinf(a @ b).all()))
+        self.compile(
+            isinf_of_product, a, b, expected=torch.isinf(a @ b), backend="cute"
+        )
+
+    @needs_native_matmul
+    def test_overflow_of_a_product(self):
+        # The infinities of the FP16 product, which the kernel holds in FP32.
+        def fn(x, w):
+            y = x @ w
+            finite = torch.where(torch.isfinite(y), y, 0)
+            return torch.nan_to_num(y), finite, y.masked_fill(y == torch.inf, 1)
+
+        x, w = (randn(64, 64, dtype=torch.float16) * 100 for _ in range(2))
+        self.assertGreater(int((x @ w).isinf().sum()), 100)
+        expected = fn(x, w)
+        self.compile(fn, x, w, expected=expected, rtol=1e-2, atol=1, backend="cute")
+
+    def test_overflow_in_training(self):
+        # The derivative of nan_to_num is 0 where the FP16 value is infinite.
+        def step(fn, x):
+            x = x.clone().requires_grad_()
+            y = fn(x)
+            y.sum().backward()
+            return y.detach(), x.grad
+
+        def fn(x):
+            return torch.nan_to_num(x * 40)
+
+        x = randn(4096, dtype=torch.float16) * 2000
+        with helion_config.patch(backend="cute"):
+            got = step(self.torch_compile(fn, fullgraph=True), x)
+        value, grad = step(fn, x)
+        self.assertGreater(int((grad == 0).sum()), 1000)
+        self.assertEqual(got, (value, grad))
 
     @needs_native_matmul
     def test_singleton_bmm(self):

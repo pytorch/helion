@@ -8,21 +8,21 @@ from __future__ import annotations
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 
 import sympy
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
 from torch._inductor.lowering import lowerings
-from torch._inductor.lowering import make_pointwise
 from torch._inductor.lowering import user_lowerings
 from torch._inductor.virtualized import V
-from torch._inductor.virtualized import ops
 
 from .. import config as helion_config
 from ..choices import HelionChoices
 from ..fx_passes.cat_reductions import STORAGE_OPS
 from ..fx_passes.cat_reductions import UNMARKED_VIEWS
+from ..fx_passes.explicit_casts import round_to
 from .strided_inputs import AS_STRIDED
 
 if TYPE_CHECKING:
@@ -196,13 +196,6 @@ def computed_in_kernel(node: ir.IRNode) -> bool:
     return isinstance(storage.data, ir.ComputedBuffer)
 
 
-def rounded_to_dtype(value: ir.IRNode) -> Any:  # noqa: ANN401
-    dtype = value.get_dtype()
-    return make_pointwise(
-        lambda x: ops.to_dtype(ops.to_dtype(x, dtype, use_compute_types=False), dtype)
-    )(value)
-
-
 def _register_product(
     packet: torch._ops.OpOverloadPacket,
     lower_default: Callable[..., Any],
@@ -237,7 +230,7 @@ def _register_product(
             ):
                 product = lowerings[op](mat1, mat2, *args, **kwargs)
                 if product.get_dtype() == mat1.get_dtype():
-                    return rounded_to_dtype(product)
+                    return round_to(product, product.get_dtype())
                 return product
             return None
 
@@ -256,7 +249,7 @@ def _pad_of_product(other: ir.IRNode, operand: int, size: list[Any]) -> Any:  # 
     order gives -0. `other` is read as the dot reads it, rounded to its dtype,
     where the kernel may compute it in fp32 (computed_in_kernel())."""
     if computed_in_kernel(other):
-        other = rounded_to_dtype(other)
+        other = round_to(cast("ir.TensorBox", other), other.get_dtype())
     zeros = lowerings[aten.mul](lowerings[aten.abs](other), 0)
     # K is mat1's dim 1 and mat2's dim 0
     return lowerings[aten.expand](lowerings[aten.sum](zeros, [operand], True), size)
