@@ -2155,6 +2155,9 @@ class _Vectorizer:
                 )
                 is not None
                 and form[0] == 1
+                # (12 lanes from a multiple of 12 on can lie on both sides of 2**31,
+                # where the index wraps)
+                and width & (width - 1) == 0
                 and _i32_offset(
                     _expand(term.left, outer, lane),
                     int32_names
