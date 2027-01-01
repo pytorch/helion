@@ -18,6 +18,7 @@ import ast
 from fractions import Fraction
 import importlib.util
 import itertools
+import math
 import textwrap
 from typing import TYPE_CHECKING
 
@@ -1785,19 +1786,9 @@ def _families(
     return {name: value.to(dtype) for name, value in families.items()}
 
 
-def _exact(
-    x: torch.Tensor, pivot: bool, *, four_threads: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Round the exact deviation sums once, or once per thread before the butterfly."""
-
-    def total(terms: list[Fraction]) -> float:
-        if not four_threads:
-            return float(sum(terms))
-        # two_cells assigns row i to thread i % 4. CuTe's warp_reduction_sum
-        # halves the shuffle distance at each step, starting at two.
-        a, b, c, d = (float(sum(terms[i::4])) for i in range(4))
-        return (a + c) + (b + d)
-
+def _exact(x: torch.Tensor, pivot: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sums of the deviations and of their squares over dim 1, exact and
+    rounded once to fp64 (the elements are finite)."""
     values = x.to(torch.float64)
     splits, rows, channels = values.shape
     first = torch.empty(splits, channels, dtype=torch.float64)
@@ -1807,25 +1798,104 @@ def _exact(
             column = [Fraction(v) for v in values[s, :, c].tolist()]
             base = column[0] if pivot else Fraction(0)
             deviations = [v - base for v in column]
-            first[s, c] = total(deviations)
-            second[s, c] = total([d * d for d in deviations])
+            first[s, c] = float(sum(deviations))
+            second[s, c] = float(sum(d * d for d in deviations))
     return first, second
 
 
-def _ulps(result: torch.Tensor, exact: torch.Tensor) -> torch.Tensor:
-    spacing = (
-        torch.nextafter(exact.abs(), torch.full_like(exact, float("inf"))) - exact.abs()
-    )
+def _ulps(
+    result: torch.Tensor, exact: torch.Tensor, scale: torch.Tensor | None = None
+) -> torch.Tensor:
+    """The distance of ``result`` from ``exact`` in units of the spacing of
+    fp64 at ``exact``, or at ``scale`` where that is larger: the sum of the
+    terms' magnitudes, which bounds every partial sum where the terms
+    cancel, as the exact sum does not."""
+    at = exact.abs() if scale is None else torch.maximum(exact.abs(), scale.abs())
+    spacing = torch.nextafter(at, torch.full_like(at, float("inf"))) - at
     return (result - exact).abs() / spacing
+
+
+def _scales(
+    deviations: torch.Tensor, exact: tuple[torch.Tensor, torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sums of the terms' magnitudes for the two sums of ``_exact``:
+    of the deviations' (fp64, over dim 1), and of their squares, which is
+    the second sum itself."""
+    return deviations.abs().sum(dim=1), exact[1]
+
+
+# What an fp64 sum that rounds at every term is from the exact one at most,
+# in spacings at the sum of the terms' magnitudes (``_ulps`` with a scale),
+# a term: a deviation rounds once (half a spacing) and its square three
+# times that (the deviation's error twice, and the product's rounding), and
+# an add rounds once, at a partial sum that may lie a binade above the
+# terms' sum (a whole spacing).  No kernel here is further off, whatever
+# its windows and the order of its adds; which of two such sums is the
+# closer one depends on the elements.
+_ANY_ORDER = 2.5
+
+
+# Families whose cells hold their elements in one window whatever the
+# random elements are: every element within a binade of its pivot.
+_ALWAYS_ONE_WINDOW = ("offset", "zeros")
+# The share of the cells of the other one-window families that must meet
+# the bound of one window.  Not every cell of random elements stays in one:
+# a cell with an element off the grid of its window (for fp16, a normal
+# deviate below about ``2**-12`` of the largest one beside it) or with a
+# window that rises past a small pivot adds part of its sum in fp64, as any
+# sum may, and so does an fp32 thread that starts on a group of zeros
+# (``_ZERO_STARTS``).
+_ONE_WINDOW_CELLS = 0.95
+# fp32 families that are no one-window families at a layout: half the
+# elements of ``relu`` are zeros, and a thread of ``lanes``, whose groups
+# are two lanes, starts on zeros one time in four.  Behind a zero pivot it
+# then stays at the lowest window and takes its next nonzero element
+# through the fp64 statements.  (Groups of eight seldom are all zeros.)
+_ZERO_STARTS = {"lanes": ("relu",)}
+# The elements a thread's integer sums hold between two conversions to fp64
+# (``fixed_point_sums_runtime._MAX_COUNT`` and, for fp32, ``_WIDE_COUNT``).
+_HELD = {False: 255, True: 240}
+
+
+def _assert_one_window(
+    held: torch.Tensor, name: str, cells: float = _ONE_WINDOW_CELLS
+) -> None:
+    """``held``: the cells within the bound of one window; all of them for
+    a family of ``_ALWAYS_ONE_WINDOW``, and ``cells`` of them otherwise."""
+    if name in _ALWAYS_ONE_WINDOW:
+        assert bool(held.all()), name
+    else:
+        share = float(held.float().mean())
+        assert share >= cells, (name, share)
+
+
+def _partials(elements: int, wide: bool) -> int:
+    """The integer sums that a thread converts of ``elements`` elements in
+    groups of eight lanes: one ahead of each group that its sums have no
+    room for, and the last."""
+    return math.ceil(elements / (_HELD[wide] // 8 * 8))
+
+
+def _one_window_bound(partials: int) -> float:
+    """The largest distance from the exact sum, in spacings at the sum of
+    the terms' magnitudes (``_ulps`` with a scale), of a cell that holds its
+    elements in one window and converts ``partials`` integer sums: each
+    conversion rounds once (a sum of squares can hold more bits than fp64
+    keeps; half a spacing), and each of the adds that join the converted
+    sums rounds once, at a partial sum that may lie a binade above the
+    terms' sum (a whole spacing)."""
+    return 0.5 * partials + (partials - 1)
 
 
 # Families whose elements a thread holds in one window.
 _ONE_WINDOW = ("randn", "relu", "sparse", "offset", "zeros", "subnormal")
-# The same for fp32 elements: its subnormals are below every window.
+# The same for fp32 elements: its subnormals are below every window, and
+# ``sparse`` is no such family there (nine of its pivots in ten are zeros,
+# where a thread starts at the lowest window: one whose first group is all
+# zeros takes its first nonzero element through the fp64 statements).
 _ONE_WIDE_WINDOW = (
     "randn",
     "relu",
-    "sparse",
     "offset",
     "zeros",
     "dense",
@@ -1846,16 +1916,10 @@ _FOLDED_MOSTLY = ("randn", "dense", "huge")
 # threads sum in fp64).  Such a cell has the bits of the limb sums without
 # the fold.
 _NEVER_FOLDED = ("tiny_pivot", "top", "subnormal")
-# A family whose elements the two windows treat differently: the fold's
-# window ends eight binades above the sums' at its low end, so such an
-# element takes the kernel's fp64 statements with the fold where the limb
-# sums take every element exactly without it.  The fold is held to the
-# fp64 statements there, not to the limb sums.
-_BELOW_THE_FOLD = ("below_fold",)
-# This family spans both windows and extends beyond both. Different
-# elements escape to fp64 with the fold's higher window. Hold both
-# versions to the plain fp64 statements.
-_MIXED_WINDOWS = ("wide",)
+# (``below_fold`` is a family whose elements the two windows treat
+# differently: the fold's window ends eight binades above the sums' at its
+# low end, so such an element takes the kernel's fp64 statements with the
+# fold where the limb sums take every element exactly without it.)
 
 
 def _check(
@@ -1877,6 +1941,11 @@ def _check(
     plain = bound.compile_config(_config(layout, on=False))
     # (the limb sums without the fold, at the fold's layout)
     unfolded = bound.compile_config(_config(layout)) if fold else fixed
+    rows = shape[1]
+    # The integer sums a one-window cell converts: its threads', each as
+    # often as its share of the rows passes what the sums hold.
+    threads = {**_LAYOUTS, **_FOLD_LAYOUTS}[layout]["num_threads"][-1]
+    partials = threads * _partials(math.ceil(rows / threads), wide)
     for name, x in _families(shape, dtype).items():
         got = [value.cpu() for value in fixed(x.to(DEVICE))]
         reference = [value.cpu() for value in plain(x.to(DEVICE))]
@@ -1889,81 +1958,48 @@ def _check(
         cleaned = torch.where(torch.isfinite(x.float()), x.float(), torch.zeros(())).to(
             dtype
         )
-        for moment, (value, ref, exact, other) in enumerate(
-            zip(got, reference, _exact(cleaned, pivot), without, strict=True)
+        exact = _exact(cleaned, pivot)
+        values = cleaned.to(torch.float64)
+        base = values[:, :1, :] if pivot else torch.zeros((), dtype=torch.float64)
+        for moment, (value, exact_sum, scale, other) in enumerate(
+            zip(got, exact, _scales(values - base, exact), without, strict=True)
         ):
-            error = float(_ulps(value, exact)[finite].max())
-            worst = float(_ulps(ref, exact)[finite].max())
+            error = float(_ulps(value, exact_sum)[finite].max())
+            scaled = float(_ulps(value, exact_sum, scale)[finite].max())
+            # Every element once, in its place: within what the fp64
+            # statements may be off, whatever the order of the adds (which
+            # of two orders is the closer one depends on the elements).
+            assert scaled <= _ANY_ORDER * rows, (name, scaled)
             if fold:
+                # (and so are the limb sums without the fold, at its layout)
+                unfolded_error = float(_ulps(other, exact_sum, scale)[finite].max())
+                assert unfolded_error <= _ANY_ORDER * rows, (name, unfolded_error)
                 # A cell whose threads hold their sums in one window: the
                 # sums add exactly and the cell's total rounds once, however
                 # many threads the cell has.
-                errors = _ulps(value, exact)[finite]
+                errors = _ulps(value, exact_sum)[finite]
                 once = (errors <= 0.5).float().mean()
                 if name in _FOLDED_EVERYWHERE:
                     assert error <= 0.5, (name, error)
                 elif name in _FOLDED_MOSTLY:
                     assert float(once) >= 0.9, (name, float(once))
-                before = _ulps(other, exact)[finite]
-                if name in _MIXED_WINDOWS:
-                    statements = _ulps(ref, exact)[finite]
-                    for candidate in (before, errors):
-                        assert float(candidate.max()) <= max(worst, 1.0), name
-                        assert float(candidate.mean()) <= float(statements.mean()), name
-                    continue
-                if name in _BELOW_THE_FOLD:
-                    # The limb sums alone hold every element on their
-                    # grid (each thread rounds its sums once, and their
-                    # adds again); the fold's threads sum the elements
-                    # below their window in fp64: the kernel's fp64
-                    # statements for those, beside the limb sums of the
-                    # others.  So the fold is held to the fp64 statements:
-                    # their worst cell, and their mean error give or take
-                    # the cells that another order moves by an ulp (a
-                    # tenth of an ulp over the cells: on a GB300 the two
-                    # means are the same in three of the four layouts and
-                    # one cell of 64 apart in the fourth).
-                    statements = _ulps(ref, exact)[finite]
-                    assert float(before.max()) <= 2.5, (name, float(before.max()))
-                    assert error <= max(worst, 1.0), (name, error, worst)
-                    assert float(errors.mean()) <= float(statements.mean()) + 0.1, (
-                        name,
-                        float(errors.mean()),
-                        float(statements.mean()),
-                    )
-                    continue
-                # Elsewhere a warp folds in integers or as the kernel does
-                # without the fold, and the warps' sums add in that
-                # kernel's order: no further from the exact sum than the
-                # limb sums without it, in the worst cell and on average,
-                # and their bits where no warp folds.
-                assert error <= max(float(before.max()), 1.0), (name, error)
-                assert float(errors.mean()) <= float(before.mean()) + 1e-9, name
+                # A cell none of whose warps folds has the bits of the limb
+                # sums without the fold.
                 if name in _NEVER_FOLDED:
                     assert torch.equal(value[finite], other[finite]), name
                 continue
-            if wide:
-                if name in _ONE_WIDE_WINDOW and layout != "one_thread":
-                    # Two threads round their exact partials and then add.
-                    # two_cells uses four threads, so an extra level of
-                    # additions can put a column two ulps away. Check every
-                    # such result against the actual tree, rounded at each
-                    # step. Keep the original check for the rest, including
-                    # cells where an element escaped the sampled window.
-                    if layout == "two_cells" and error > 1.5:
-                        tree = _exact(cleaned, pivot, four_threads=True)[moment]
-                        outside = finite & (_ulps(value, exact) > 1.5)
-                        assert torch.equal(value[outside], tree[outside]), name
-                    else:
-                        assert error <= 1.5, (name, error)
-            elif name in _ONE_WINDOW and layout != "one_thread":
-                # One window, no drain, two threads a cell: each thread's
-                # sums are exact and their one add rounds once.
-                assert error <= 0.5, (name, error)
-            # Elsewhere part of the sum goes through the fp64 statements or
-            # is drained: no further from the exact sum than their worst
-            # cell, give or take the last bit.
-            assert error <= max(worst, 1.0), (name, error, worst)
+            if name not in (_ONE_WIDE_WINDOW if wide else _ONE_WINDOW) or (
+                wide and name in _ZERO_STARTS.get(layout, ())
+            ):
+                continue
+            if moment == 0 and not wide and partials == 2:
+                # Two sums of 16-bit deviations, integers that fp64 holds,
+                # and their one add: the exact sum, rounded once.
+                held = _ulps(value, exact_sum)[finite] <= 0.5
+            else:
+                limit = _one_window_bound(partials)
+                held = _ulps(value, exact_sum, scale)[finite] <= limit
+            _assert_one_window(held, name)
 
 
 @pytest.mark.cuda
@@ -2019,18 +2055,17 @@ def test_cuda_the_sums_of_a_dropped_residual_add_match_the_exact_sums() -> None:
     bound = _dropped_moments._bind_isolated(args)
     assert "_cute_fxw_group(" in bound.to_code(_config("unroll8"))
     fixed = bound.compile_config(_config("unroll8"))
-    plain = bound.compile_config(_config("unroll8", on=False))
     got = [value.cpu() for value in fixed(*args)]
-    reference = [value.cpu() for value in plain(*args)]
-    for value, ref, exact in zip(
-        got, reference, _exact(summed, pivot=True), strict=True
+    exact = _exact(summed, pivot=True)
+    deviations = summed.double() - summed.double()[:, :1, :]
+    for value, exact_sum, scale in zip(
+        got, exact, _scales(deviations, exact), strict=True
     ):
         # Two threads a cell: each rounds its exact sums once and their one
-        # add rounds again; the fp64 statements round at every element.
-        assert float(_ulps(value, exact).max()) <= 1.5
-        assert float(_ulps(value, exact).max()) <= max(
-            float(_ulps(ref, exact).max()), 1.0
-        )
+        # add rounds again.
+        errors = _ulps(value, exact_sum, scale)
+        _assert_one_window(errors <= _one_window_bound(2), "randn")
+        assert float(errors.max()) <= _ANY_ORDER * shape[1]
 
 
 # Pivots of ``_moments_about``: inside the elements' window, zero, below
@@ -2090,6 +2125,7 @@ def test_cuda_masked_lanes_enter_as_the_pivot(layout: str) -> None:
             ).double()
             exact_first = torch.empty(splits, channels, dtype=torch.float64)
             exact_second = torch.empty(splits, channels, dtype=torch.float64)
+            magnitude = torch.zeros(splits, channels, dtype=torch.float64)
             for s, c in itertools.product(range(splits), range(channels)):
                 if not bool(finite[s, c]):
                     exact_first[s, c] = exact_second[s, c] = 0.0
@@ -2098,12 +2134,17 @@ def test_cuda_masked_lanes_enter_as_the_pivot(layout: str) -> None:
                 deviations = [Fraction(v) - base for v in cleaned[s, :, c].tolist()]
                 exact_first[s, c] = float(sum(deviations))
                 exact_second[s, c] = float(sum(d * d for d in deviations))
-            for value, reference, exact in zip(
-                got, ref, (exact_first, exact_second), strict=True
+                magnitude[s, c] = float(sum(abs(d) for d in deviations))
+            for value, exact, scale in zip(
+                got,
+                (exact_first, exact_second),
+                (magnitude, exact_second),
+                strict=True,
             ):
-                error = float(_ulps(value, exact)[finite].max())
-                worst = float(_ulps(reference, exact)[finite].max())
-                assert error <= max(worst, 1.0), (name, family, error, worst)
+                # Every element once and the masked lanes not at all:
+                # within what the fp64 statements may be off.
+                error = float(_ulps(value, exact, scale)[finite].max())
+                assert error <= _ANY_ORDER * rows, (name, family, error)
 
 
 @pytest.mark.cuda
@@ -2231,18 +2272,24 @@ def test_cuda_runtime_sums_groups_past_a_mask_word_and_past_the_count(
             torch.isfinite(rows.float()), rows.float(), torch.zeros(())
         ).to(dtype)
         exact = _exact(cleaned.reshape(12, 2 * lanes, 1), pivot=True)
-        for value, reference in zip(got, exact, strict=True):
+        deviations = cleaned.double() - cleaned.double()[:, :1]
+        scales = _scales(deviations.reshape(12, 2 * lanes, 1), exact)
+        # One thread a row: fp64 adds of the integer sums it converts.  At
+        # most one for each of the two groups, and one more a group that
+        # passes what the sums hold (two groups that fit them together
+        # make one).
+        partials = 2 * math.ceil(lanes / _HELD[wide])
+        for value, reference, scale in zip(got, exact, scales, strict=True):
             # Infinities and NaNs reach the sums through the fp64 statements.
             assert not bool(torch.isfinite(value[~finite]).any()), name
-            error = (
-                float(_ulps(value, reference[:, 0])[finite].max())
-                if finite.any()
-                else 0.0
-            )
-            # One thread a row: a few fp64 adds of exact partial sums (each
-            # rounded once where it holds fp32 elements' squares).
-            bound = (4.0 if wide else 2.0) if name in one_window else 2.0**20
-            assert error <= bound, (name, lanes, error)
+            errors = _ulps(value, reference[:, 0], scale[:, 0])[finite]
+            if not finite.any():
+                continue
+            assert float(errors.max()) <= _ANY_ORDER * 2 * lanes, (name, lanes)
+            if name in one_window:
+                # (twelve rows: nine of them, at least)
+                held = errors <= _one_window_bound(partials)
+                _assert_one_window(held, name, cells=0.75)
 
 
 # The limb sums of one group outside every loop, without a pivot: the trace

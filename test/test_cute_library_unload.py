@@ -331,8 +331,11 @@ def _launch_that_raises(kernel: object, device: int, events: list[str]) -> None:
 @contextlib.contextmanager
 def _callers_stream() -> Iterator[None]:
     """The stream ``cute_cuda_graph`` notes at entry and sets again when
-    its capture raises, without a device."""
+    its capture raises, without a device; and no hook of a real capture
+    ahead of it, which would make driver calls on the devices the process
+    has used (``cute_capture_gate.capture_stand_ins``)."""
     with (
+        patch.object(launch_caches, "_BEFORE_CAPTURE", []),
         patch.object(torch.cuda, "current_stream", lambda: None),
         patch.object(torch.cuda, "set_stream", lambda stream: None),
     ):

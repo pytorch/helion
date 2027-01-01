@@ -372,6 +372,9 @@ def test_capture_that_raises_leaves_the_callers_stream_current(
 
     mock_graph_timer(launch_caches.cute_cuda_graph, lambda: None, lambda: None)
     monkeypatch.setattr(launch_caches, "CuteCUDAGraph", Graph)
+    # (no hook of a real capture ahead of one whose stream is a stand-in:
+    # it would make driver calls on the devices the process has used)
+    monkeypatch.setattr(launch_caches, "_BEFORE_CAPTURE", [])
     monkeypatch.setattr(torch.cuda, "graph", TorchGraph)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: current[-1])
     monkeypatch.setattr(torch.cuda, "set_stream", current.append)
@@ -397,6 +400,8 @@ def test_capture_whose_stream_read_raises_marks_no_graph_as_captured(monkeypatch
         raise RuntimeError("the device is gone")
 
     monkeypatch.setattr(launch_caches, "CuteCUDAGraph", Graph)
+    # (as above: the hooks read the stream too, on a real device)
+    monkeypatch.setattr(launch_caches, "_BEFORE_CAPTURE", [])
     monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
     assert launch_caches.ACTIVE_CUDA_GRAPH.get() is None
     with (
