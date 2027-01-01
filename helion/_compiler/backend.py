@@ -3255,11 +3255,21 @@ class Backend(abc.ABC):
         when every tile loop claims its own axes."""
         return ()
 
+    def config_live_graph_ids(
+        self, device_ir: DeviceIR, graphs: Sequence[GraphInfo], config: Config
+    ) -> frozenset[int] | None:
+        """Graphs lowered for this projected config, or None if no branch is pruned."""
+        return None
+
     def constexpr_live_graph_ids(self, fn: DeviceFunction) -> frozenset[int] | None:
         """Graph ids reachable without entering the untaken side of a branch
         whose test is a constant for this config; ``None`` when no branch test
         is such a constant."""
-        return None
+        from .host_function import HostFunction
+
+        return self.config_live_graph_ids(
+            HostFunction.current().device_ir, fn.codegen.codegen_graphs, fn.config
+        )
 
     def constexpr_live_block_ids(
         self, fn: DeviceFunction, live_graph_ids: frozenset[int]

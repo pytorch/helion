@@ -15,6 +15,7 @@ import torch
 
 import helion
 from helion._compiler.autotuner_heuristics import compiler_seed_specialization_facts
+from helion._compiler.cute.autotune.heuristics.cute import _seed_memory_op_facts
 from helion._compiler.cute.autotune.heuristics.cute_low_grid_cluster import (
     CuteLowGridClusterHeuristic,
 )
@@ -504,3 +505,44 @@ def test_the_seed_renders_one_exchange_across_the_cluster() -> None:
     assert "block=(128, 1, 1)" in code
     assert code.count("_cute_grouped_reduce_cluster(") == 1
     assert "cluster_n=16" in code
+
+
+@pytest.mark.parametrize("rows", [32, 1024])
+def test_undefined_one_row_condition_does_not_break_binding(rows: int) -> None:
+    # A grid smaller than the SM count also offers cluster packet seeds.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def branch(
+        x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        for tile in hl.tile(x.size(0)):
+            total = torch.sum(x[tile, :] * weight[tile, :], dim=-1)
+            if 37 % (tile.block_size - 1) == 5:
+                out[tile] = total
+            else:
+                out[tile] = total * 2.0
+        return out
+
+    x = torch.empty(rows, 4096)
+    bound = cpu_bind(branch, (x, torch.empty_like(x), torch.empty(rows)))
+    spec = bound.config_spec
+    cfg = spec.normalized_config({"block_sizes": [2], "reduction_loops": [1024]})
+    assert "2.0" in bound.to_code(cfg)
+    assert bound.host_function is not None
+    ir = bound.host_function.device_ir
+    with bound.env:
+        # The condition needs the row count. Neither an incomplete proposal
+        # nor the undefined one-row case rules out the next candidate.
+        for fields in ({}, {"block_sizes": []}, {"block_sizes": [1]}):
+            seed = helion.Config.from_dict({"reduction_loops": [1024], **fields})
+            assert _seed_memory_op_facts(ir, seed) is None
+        facts = _seed_memory_op_facts(ir, cfg)
+        assert facts is not None
+        assert [op.tensor_name for op in facts if op.kind == "load"] == ["x", "weight"]
+        # A compiler error outside condition evaluation must still surface.
+        with (
+            patch.object(
+                ir, "build_codegen_graphs", side_effect=ValueError("broken pass")
+            ),
+            pytest.raises(ValueError, match="broken pass"),
+        ):
+            _seed_memory_op_facts(ir, cfg)

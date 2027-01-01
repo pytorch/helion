@@ -2116,9 +2116,9 @@ class DeviceIRAnalysis:
         Code generation numbers the ``indexing`` and ``load_eviction_policies``
         slots in the order it lowers the loads and stores
         (``codegen_node_order``): a root's loads ahead of a nested loop take
-        their slots before the loop's.  This is the order of the configs that
-        roll no reduction; ``DeviceIR.config_memory_op_facts`` gives the
-        order of any config.  Codegen lowers a ``while`` condition ahead of the
+        their slots before the loop's. This is the order before rolling
+        reductions and folding branches. ``DeviceIR.config_memory_op_facts``
+        gives the order for a config. Codegen lowers a ``while`` condition ahead of the
         loop and again at the end of its body: a load there has a fact for
         each, unless the backend's loads keep their slots when lowered again
         (``Backend.relowered_memory_ops_take_new_slots``).  A load of a
@@ -2134,6 +2134,7 @@ class DeviceIRAnalysis:
         lowering emits only the live branch: the loads of the other branch
         take no ``load_eviction_policies`` slots in its code, and the loads
         after them take earlier ones than here.
+        ``DeviceIR.config_memory_op_facts`` uses those live slots.
         """
         from ..language import memory_ops
         from .device_ir import MEMORY_OP_FACT_META

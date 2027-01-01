@@ -38,6 +38,7 @@ from .benchmark_provider import _installing_shared_winner
 from .benchmark_provider import _materialize_multi_shape_config
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmarking import l2_flush_sweep
+from .block_id_sequence import flattened_entries
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -553,7 +554,9 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         if isinstance(self.args, _MultiShapeAutotuneArgs):
             if self.args.search_started and not self.args.found_valid_config:
                 raise exc.NoConfigFound
-            config = _materialize_multi_shape_config(self.autotuner.config_spec, config)
+            config = _materialize_multi_shape_config(
+                self.autotuner.config_spec, config, self.args
+            )
             if self.args.search_started and not _has_valid_multi_shape_measurement(
                 self.args,
                 self.autotuner.config_spec,
@@ -605,6 +608,16 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         # (The other binding can have a search space of its own.)
         with contextlib.suppress(exc.InvalidConfig), _installing_shared_winner():
             here = _materialize_multi_shape_config(self.autotuner.config_spec, config)
+            if isinstance(self.args, _MultiShapeAutotuneArgs):
+                # Neither normalizing at this anchor nor fitting to the
+                # earlier workload on a hit may resize a measured block.
+                sizes = flattened_entries(
+                    config.get("block_sizes", config.get("block_size"))
+                )
+                if (sizes and sizes != here.block_sizes) or not self.args.admits_blocks(
+                    here
+                ):
+                    return
             self._put_unlaunched(here, original=config)
 
     def _put_unlaunched(self, config: Config, *, original: Config) -> None:

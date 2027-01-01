@@ -1471,6 +1471,7 @@ def codegen_node_order(
     *,
     repeat_conditions: bool | None = None,
     unreached: bool = True,
+    live_graph_ids: frozenset[int] | None = None,
 ) -> Iterator[tuple[int, torch.fx.Node]]:
     """The nodes of ``graphs``, with their graph ids, in the order code
     generation lowers them, which is the order loads and stores take their
@@ -1484,7 +1485,8 @@ def codegen_node_order(
     does the same, by default where the current backend's loads and stores
     take new slots each time they are lowered
     (``Backend.relowered_memory_ops_take_new_slots``); otherwise it walks
-    each graph once.  With ``unreached``, the graphs no root runs follow in
+    each graph once. With ``live_graph_ids``, the walk omits branches the
+    config does not lower. With ``unreached``, the graphs no root runs follow in
     list order, each called graph once: the loop graphs reduction rolling
     registers, whose loads and stores take the slots the configs that roll
     can use (a config that rolls has its own order,
@@ -1501,6 +1503,8 @@ def codegen_node_order(
     walked: set[torch.fx.Graph] = set()
 
     def walk(info: GraphInfo, every_call: bool) -> Iterator[tuple[int, torch.fx.Node]]:
+        if live_graph_ids is not None and info.graph_id not in live_graph_ids:
+            return
         walked.add(info.graph)
         for node in info.graph.nodes:
             yield info.graph_id, node
@@ -1551,6 +1555,7 @@ def memory_op_slots(
     *,
     repeat_conditions: bool | None = None,
     unreached: bool = True,
+    live_graph_ids: frozenset[int] | None = None,
 ) -> list[tuple[int, torch.fx.Node, int]]:
     """The loads, stores and atomics of ``graphs`` in ``codegen_node_order``,
     each with its graph id and the config slot code generation numbers it:
@@ -1567,7 +1572,11 @@ def memory_op_slots(
     ops = [
         (graph_id, node)
         for graph_id, node in codegen_node_order(
-            graphs, root_ids, repeat_conditions=repeat_conditions, unreached=unreached
+            graphs,
+            root_ids,
+            repeat_conditions=repeat_conditions,
+            unreached=unreached,
+            live_graph_ids=live_graph_ids,
         )
         if node.op == "call_function"
         and (
@@ -1603,7 +1612,10 @@ def memory_op_slots(
 
 
 def codegen_memory_op_fact_pairs(
-    graphs: Sequence[GraphInfo], root_ids: Sequence[int]
+    graphs: Sequence[GraphInfo],
+    root_ids: Sequence[int],
+    *,
+    live_graph_ids: frozenset[int] | None = None,
 ) -> list[tuple[MemoryOpFact, MemoryOpFact]]:
     """``DeviceIR.config_memory_op_fact_pairs`` of the config whose codegen
     graphs are ``graphs``: the loads and stores of ``memory_op_slots`` with
@@ -1614,7 +1626,9 @@ def codegen_memory_op_fact_pairs(
     pairs: list[tuple[MemoryOpFact, MemoryOpFact]] = []
     times: dict[torch.fx.Node, int] = {}
     eviction_slots = itertools.count()
-    for _graph_id, node, slot in memory_op_slots(graphs, root_ids, unreached=False):
+    for _graph_id, node, slot in memory_op_slots(
+        graphs, root_ids, unreached=False, live_graph_ids=live_graph_ids
+    ):
         if node.target not in (memory_ops.load, memory_ops.store):
             continue
         # A pass that splits a load copies its meta to the split nodes too.
@@ -3687,22 +3701,34 @@ class DeviceIR:
         renumbered to the config, whose ``indexing_index`` and
         ``eviction_index`` are the slots that code gives it.
 
-        ``config_spec.memory_op_facts`` follows the slot order of the configs
-        that roll no reduction.  Rolling one reorders the slots: the loads its
+        ``config_spec.memory_op_facts`` follows the slot order before
+        rolling reductions and folding branches. Rolling reorders the slots: the loads its
         loop does not need can land ahead of the loop, and a load whose value
         a later loop needs is lowered again there, under a slot of its own.  A
         seed that sets per-slot values for a config that rolls reads them
         here.  As in ``memory_op_slots``, the loads that take no ``indexing``
         slot have the slots after the others.
 
-        Both branches of an ``if`` count, as in ``memory_op_facts``: where the
-        config's block sizes decide the condition, the CuTe lowering emits
-        only the branch taken, so the loads after it take earlier
-        ``load_eviction_policies`` slots than these facts give them.
+        A backend that lowers just the taken branch of a constant
+        condition skips the other branch before numbering slots. Both
+        branches still count in the configuration-independent facts.
         """
-        return codegen_memory_op_fact_pairs(
-            self.config_codegen_graphs(config), self.root_ids
-        )
+        backend = CompileEnvironment.current().backend
+        config = backend.codegen_config(config)
+        graphs = self._projected_codegen_graphs(config)
+        # The condition can read physical block sizes. Use the same projection
+        # as the graph passes, with the host's block-size origins in scope.
+        with self.host_function or contextlib.nullcontext():
+            try:
+                live = backend.config_live_graph_ids(self, graphs, config)
+            except (ArithmeticError, ValueError, KeyError, IndexError) as error:
+                # A partial seed can omit a size or make a reached test
+                # undefined. Treat it as an invalid candidate here only.
+                # Explicit code generation retains its original error.
+                raise exc.InvalidConfig(
+                    f"Cannot evaluate branches for this config: {error}"
+                ) from error
+        return codegen_memory_op_fact_pairs(graphs, self.root_ids, live_graph_ids=live)
 
     def host_scalar_checks(self) -> Iterator[HostScalarCheck]:
         """The checks that ``settle_host_scalar_checks`` kept, in the order
@@ -3724,10 +3750,15 @@ class DeviceIR:
         their order: these graphs unless it rolls a reduction (the pieces of
         a subtiled store and the hoisted polls keep their slots), else its
         codegen graphs (``build_codegen_graphs``)."""
-        env = CompileEnvironment.current()
-        config = env.backend.codegen_config(config)
+        return self._projected_codegen_graphs(
+            CompileEnvironment.current().backend.codegen_config(config)
+        )
+
+    def _projected_codegen_graphs(self, config: Config) -> list[GraphInfo]:
+        """Memory-op graphs for an already projected codegen config."""
         if not self._rolled_reduction_block_ids(config):
             return self.graphs
+        env = CompileEnvironment.current()
         assert self.host_function is not None
         # A roll asks for the storage facts of the bound inputs (a store
         # between two sweeps may alias the row the later one reloads), and

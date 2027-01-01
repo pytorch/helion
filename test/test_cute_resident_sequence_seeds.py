@@ -11,6 +11,7 @@ import torch
 from test.cute_population_contracts import checked_initial_population
 
 import helion
+from helion._compiler.cute.autotune.heuristics.cute import CuteSiblingRowHeuristic
 from helion._compiler.cute.autotune.heuristics.cute_resident_sequence import (
     CuteResidentSequenceHeuristic,
 )
@@ -305,6 +306,40 @@ def test_wide_seeds_keep_owned_lane_and_tile_constraints(
             )
     finally:
         block.max_size = original_max
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_reread_policies_follow_the_live_row_passes(offset: int) -> None:
+    # At one row the first choice drops the extra load. The second choice
+    # makes that candidate invalid and must still keep the four-row seeds.
+    def centered(
+        x: torch.Tensor, y: torch.Tensor, shift: hl.constexpr = offset
+    ) -> torch.Tensor:
+        out = torch.empty_like(x)
+        m, n = x.size()
+        for tm in hl.tile(m):
+            acc = hl.zeros([tm], dtype=torch.float32)
+            if 37 % (tm.block_size - shift) != 0:
+                acc = acc + y[tm, 0].float()
+            for tn in hl.tile(n):
+                acc = acc + torch.sum(x[tm, tn].float(), -1)
+            for tn in hl.tile(n):
+                out[tm, tn] = (x[tm, tn].float() - acc[:, None]).to(x.dtype)
+        return out
+
+    bound, _ = _bind(256, 1024, fn=centered)
+    assert bound.host_function is not None
+    with bound.env:
+        seeds = CuteSiblingRowHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+    hinted = [s for s in seeds if s.get("load_eviction_policies")]
+    assert {s.block_sizes[0] for s in hinted} == ({1, 4} if offset == 0 else {4})
+    for seed in hinted:
+        pair = ["l1_l2_last", "l1_l2_first"]
+        assert seed.get("load_eviction_policies") == (
+            [*pair, ""] if seed.block_sizes[0] == 1 else ["", *pair]
+        )
 
 
 def test_full_population_reaches_two_level_cache_reload_seed() -> None:

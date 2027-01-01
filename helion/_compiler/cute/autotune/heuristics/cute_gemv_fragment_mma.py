@@ -28,10 +28,12 @@ from ..flash_surface import pdl_searched
 from ..search_surface import _cute_fragment_k_widths
 from ..search_surface import _cute_fragment_mma_searchable
 from ..search_surface import cute_fragment_mma_fact
+from .cute import _seed_load_policies
 from .cute import _seq_config_list
 
 if TYPE_CHECKING:
     from .....autotuner.config_spec import MatmulFact
+    from .....autotuner.config_spec import MemoryOpFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
 
@@ -98,10 +100,10 @@ class CuteGemvFragmentMmaHeuristic(AutotunerHeuristic):
         # Read-only evict-first packets for the row operand. A search
         # turning off PDL can use them. A dependent launch keeps ordinary
         # loads even for operands this kernel never writes.
-        eviction: list[object] | None = None
-        if spec.load_eviction_policies.length > 0:
+
+        def lhs_policies(facts: list[MemoryOpFact]) -> list[str]:
             eviction = [""] * spec.load_eviction_policies.length
-            for memory_fact in spec.memory_op_facts:
+            for memory_fact in facts:
                 if (
                     memory_fact.kind == "load"
                     and memory_fact.matmul_operand == "lhs"
@@ -109,6 +111,9 @@ class CuteGemvFragmentMmaHeuristic(AutotunerHeuristic):
                     and 0 <= memory_fact.eviction_index < len(eviction)
                 ):
                     eviction[memory_fact.eviction_index] = "nc_l2_first"
+            return eviction
+
+        policies = _seed_load_policies(env, device_ir, lhs_policies)
         seeds: list[Config] = []
         seen: set[tuple[int, int, int]] = set()
         for rows, chunk, unroll in _SEED_SHAPES:
@@ -153,15 +158,19 @@ class CuteGemvFragmentMmaHeuristic(AutotunerHeuristic):
                         if block_id in spec.cute_lane_layouts.valid_block_ids()
                     },
                 )
-            if eviction is not None:
-                values["load_eviction_policies"] = list(eviction)
             if spec.supports_config_key("cute_min_blocks_per_mp"):
                 # ptxas keeps the hoisted packets in flight only with the
                 # launch bound (without it the loads sink next to the MMAs).
                 values["cute_min_blocks_per_mp"] = 1
             if pdl_searched(spec):
                 values["cute_pdl"] = True
-            seeds.append(Config.from_dict(deepcopy(values)))
+            seed = Config.from_dict(deepcopy(values))
+            if spec.load_eviction_policies.length:
+                eviction = policies(seed)
+                if eviction is None:
+                    continue
+                seed.config["load_eviction_policies"] = list(eviction)
+            seeds.append(seed)
         return seeds
 
 

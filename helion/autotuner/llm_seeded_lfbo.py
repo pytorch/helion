@@ -24,6 +24,7 @@ from typing import cast
 
 from .. import exc
 from .._dist_utils import all_gather_object
+from ..runtime.config import _config_key
 from .base_search import BaseSearch
 from .base_search import PopulationBasedSearch
 from .benchmark_provider import LocalBenchmarkProvider
@@ -414,7 +415,7 @@ class LLMSeededSearch(BaseSearch):
 
     def _stage_measurement(
         self, config: Config
-    ) -> dict[str, tuple[tuple[float, ...], float, tuple[str, ...]]]:
+    ) -> dict[object, tuple[tuple[float, ...], float, tuple[str, ...]]]:
         """What a stage measured for ``config`` over several shapes, under
         its key in the measurements the stages and this search share. Empty
         for a search of one shape.
@@ -427,13 +428,15 @@ class LLMSeededSearch(BaseSearch):
         back (``_keep_stage_measurement``)."""
         if not isinstance(self.args, _MultiShapeAutotuneArgs):
             return {}
-        key = repr(_materialize_multi_shape_config(self.kernel.config_spec, config))
+        key = _config_key(
+            _materialize_multi_shape_config(self.kernel.config_spec, config, self.args)
+        )
         measured = self.args.measurements.get(key)
         return {} if measured is None else {key: measured}
 
     def _keep_stage_measurement(
         self,
-        measured: dict[str, tuple[tuple[float, ...], float, tuple[str, ...]]],
+        measured: dict[object, tuple[tuple[float, ...], float, tuple[str, ...]]],
     ) -> None:
         """Put a stage's measurement of a config back
         (``_stage_measurement``)."""

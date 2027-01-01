@@ -38,6 +38,7 @@ from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from .cute import CuteReductionTileHeuristic
+from .cute import _seed_memory_op_facts
 from .cute_launch_bounds import MIN_BLOCKS_KEY
 
 if TYPE_CHECKING:
@@ -175,11 +176,10 @@ def packed_register_row_seed_configs(
             normalized = spec.normalized_config(seed)
         except InvalidConfig:
             continue
-        loads = [
-            fact
-            for fact in device_ir.config_memory_op_facts(normalized)
-            if fact.kind == "load"
-        ]
+        facts = _seed_memory_op_facts(device_ir, normalized)
+        if facts is None:
+            continue
+        loads = [fact for fact in facts if fact.kind == "load"]
         if not loads or any(
             fact.dtype is None or fact.dtype.itemsize != 2 for fact in loads
         ):

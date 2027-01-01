@@ -12,9 +12,13 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.autotune.heuristics.coalesced_transpose_copy import (
+    CuteCoalescedTransposeCopyHeuristic,
+)
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -337,6 +341,12 @@ def _swizzle_batches(x: torch.Tensor, out: torch.Tensor, one: int) -> None:
         out[g, k, r, :] = x[g, r, k, :].transpose(1, 2)
 
 
+def _swizzle_columns(x: torch.Tensor, out: torch.Tensor, one: int) -> None:
+    column = hl.register_block_size(one, one)
+    for k, r in hl.tile([16, 32], block_size=[column, None]):
+        out[k, r, :] = x[r, k, :].transpose(0, 1)
+
+
 def _swizzle_planes(x: torch.Tensor, out: torch.Tensor, one: int) -> None:
     plane = hl.register_block_size(one, one)
     for k, r in hl.tile([16, 32], block_size=[1, None]):
@@ -368,6 +378,104 @@ def test_block_swizzle_takes_tiles_of_one_element(
             )
             source = bound.to_code(config)
             assert ("_cute_ctc_stg_u32x4(" in source) is (size == 1)
+
+
+@pytest.mark.parametrize(
+    ("fn", "shapes"),
+    [
+        (_swizzle_batches, ((3, 32, 16, 16), (3, 16, 32, 16))),
+        (_swizzle_columns, ((32, 16, 16), (16, 32, 16))),
+        (_swizzle_planes, ((4, 32, 16, 4), (16, 32, 4, 4))),
+    ],
+)
+def test_registered_unit_swizzle_uses_packing_only_at_aligned_addresses(fn, shapes):
+    kernel = helion.kernel(fn, backend="cute", static_shapes=True)
+
+    def view(shape, offset):
+        storage = torch.empty(torch.Size(shape).numel() + offset, dtype=torch.uint8)
+        return storage[offset:].view(shape)
+
+    with gb300_target(), forbid_cuda_work():
+        for a, b in ((0, 0), (1, 0), (0, 1), (0, 0)):
+            inputs = (view(shapes[0], a), view(shapes[1], b), 1)
+            bound = cpu_bind(kernel, inputs)
+            spec = bound.config_spec
+            config = spec.default_config()
+            aligned = a == b == 0
+            assert (config.get("cute_tiles_per_block", 1) == 8) is aligned
+            assert (
+                any(
+                    seed.get("cute_tiles_per_block", 1) == 8
+                    and seed.block_sizes == [1, 32]
+                    for seed in spec.compiler_seed_configs
+                )
+                is aligned
+            )
+            assert ("_cute_ctc_stg_u32x4(" in bound.to_code(config)) is aligned
+
+
+def _literal_swizzle(x: torch.Tensor, out: torch.Tensor) -> None:
+    for k, r in hl.tile([16, 32], block_size=[1, None]):
+        out[k, r, :] = x[r, k, :].transpose(0, 1)
+
+
+def _extra_slot(x: torch.Tensor, out: torch.Tensor) -> None:
+    _extra = hl.register_block_size(4, 16)
+    for k, r in hl.tile([16, 32], block_size=[1, None]):
+        out[k, r, :] = x[r, k, :].transpose(0, 1)
+
+
+def test_swizzle_uses_only_its_own_slots_and_binding_addresses(tmp_path):
+    with gb300_target(), forbid_cuda_work():
+        storage = torch.empty(32 * 16 * 16 + 1, dtype=torch.uint8)
+        out = torch.empty((16, 32, 16), dtype=torch.uint8)
+        aligned, shifted = (
+            storage[i : i + out.numel()].view(32, 16, 16) for i in (0, 1)
+        )
+        kernel = helion.kernel(_literal_swizzle, backend="cute", static_shapes=True)
+        for x in (aligned, shifted):
+            spec = cpu_bind(kernel, (x, out)).config_spec
+            assert (spec.default_config().get("cute_tiles_per_block", 1) == 8) is (
+                x is aligned
+            )
+        extra = helion.kernel(_extra_slot, backend="cute", static_shapes=True)
+        spec = cpu_bind(extra, (aligned, out)).config_spec
+        assert spec.default_config().block_sizes[0] >= 4
+        assert spec.default_config().get("cute_tiles_per_block", 1) == 1
+
+        kernel = helion.kernel(_swizzle_columns, backend="cute", static_shapes=True)
+        args = (aligned, out, 1)
+        bound = cpu_bind(kernel, args)
+        spec = bound.config_spec
+        assert spec.seeds_rest_on_addresses
+        spec.unversioned_aot_owner = True
+        bound._rank_compiler_seeds_again(args)
+        code = bound.to_code(spec.default_config())
+        assert "_cute_ctc_stg_u32x4(" not in code
+        generate_standalone_file("_swizzle_columns", [code], "", tmp_path)
+
+
+def test_unversioned_export_of_a_tiled_transpose(tmp_path):
+    args = (torch.empty((256, 256)),)
+    with gb300_target(), forbid_cuda_work():
+        bound = cpu_bind(_transpose_2d_copy, args)
+        spec = bound.config_spec
+        spec.unversioned_aot_owner = True
+        bound._rank_compiler_seeds_again(args)
+        code = bound.to_code(spec.default_config())
+        generate_standalone_file("_transpose_2d_copy", [code], "", tmp_path)
+
+
+def test_primary_transpose_seed_matches_the_ranked_candidates():
+    with gb300_target(), forbid_cuda_work():
+        bound = cpu_bind(_transpose_2d_copy, (torch.empty((256, 256)),))
+        with bound.env:
+            ir = bound.host_function.device_ir
+            family = CuteCoalescedTransposeCopyHeuristic
+            assert (
+                family.get_seed_config(bound.env, ir)
+                == family.get_seed_configs(bound.env, ir)[0]
+            )
 
 
 @pytest.mark.cuda

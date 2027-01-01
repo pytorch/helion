@@ -369,7 +369,7 @@ def build_handoff(
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=False)
     config = (
-        _materialize_multi_shape_config(search.config_spec, point.config)
+        _materialize_multi_shape_config(search.config_spec, point.config, multi)
         if multi
         else point.config
     )

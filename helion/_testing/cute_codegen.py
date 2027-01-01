@@ -474,12 +474,13 @@ def multi_shape_fingerprint(
     bound_kernel: BoundKernel[Any], *beside: BoundKernel[Any]
 ) -> tuple[tuple[str | int, ...], ...]:
     """What ``Kernel.autotune_multi`` compares of ``bound_kernel`` in a search with the
-    bindings ``beside`` it, without overrides."""
+    bindings ``beside`` it, without overrides. Alone, it keeps its own lane choices."""
+    specs = [bound.config_spec for bound in (bound_kernel, *beside)]
     optional: set[str] = set()
-    for bound in (bound_kernel, *beside):
-        spec = bound.config_spec
+    for spec in specs:
         optional |= spec.search_surface.multi_shape_optional_fields(spec)
-    fingerprint = bound_kernel.config_spec.structural_fingerprint()
+    with specs[0].search_surface.multi_shape_search(specs):
+        fingerprint = specs[0].structural_fingerprint()
     return tuple(row for row in fingerprint if row[0] not in optional)
 
 

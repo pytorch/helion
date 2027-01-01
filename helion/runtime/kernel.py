@@ -6892,6 +6892,11 @@ class Kernel(Generic[_R]):
         on every set, then reduced with a geometric mean or maximum. ``relative_to``
         optionally optimizes per-shape latency relative to each shape's default config
         or custom baseline. Only the supplied bound specializations are configured.
+        For differing registered block ranges, the search uses the intersection
+        after raising each upper bound to the backend minimum. Matmul tiles
+        can exceed their registered search range. An empty intersection or a
+        conflicting block-size override raises InvalidAPIUsage. Application
+        configs selected with force=False keep their explicit sizes.
 
         Every argument set must bind normally to the same exact, current accelerator
         device. Distributed processes are not supported. A non-empty ``cache_tag`` is
@@ -7089,6 +7094,7 @@ class Kernel(Generic[_R]):
         takes it out of ``arg_sets``."""
         from ..autotuner.benchmark_provider import _has_valid_multi_shape_measurement
         from ..autotuner.benchmark_provider import _installing_shared_winner
+        from ..autotuner.benchmark_provider import _joint_block_bounds
         from ..autotuner.benchmark_provider import _materialize_multi_shape_config
         from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
         from ..autotuner.benchmark_provider import _resident_baseline_graphs
@@ -7262,8 +7268,6 @@ class Kernel(Generic[_R]):
                 file=sys.stderr,
             )
 
-        others: list[int] = []
-        anchor_fingerprint = effective_fingerprint(anchor)
         for case_index, (bound_kernel, _) in zip(arg_sets, cases, strict=True):
             if bound_kernel.env.process_group_name is not None:
                 raise exc.InvalidAPIUsage(
@@ -7283,22 +7287,6 @@ class Kernel(Generic[_R]):
                 raise exc.InvalidAPIUsage(
                     "autotune_multi requires every case to have the same device capability"
                 )
-            fingerprint = effective_fingerprint(bound_kernel)
-            if fingerprint != anchor_fingerprint:
-                if restarted:
-                    # It shared the anchor's binding until the code of a config told them
-                    # apart, which no caller can know.
-                    others.append(case_index)
-                    continue
-                raise exc.InvalidAPIUsage(
-                    "autotune_multi requires structurally compatible ConfigSpec "
-                    f"instances; arg_sets[{case_index}] is incompatible with the anchor"
-                )
-        if others:
-            without_config(others, "which has another search space")
-            for case_index in others:
-                del arg_sets[case_index]
-            raise _ArgumentsLeftBinding(None)
         allow_resident_timing = relative_to == "baseline" and _resident_baseline_graphs(
             self.settings, canonical_device, anchor.env.backend
         )
@@ -7311,15 +7299,65 @@ class Kernel(Generic[_R]):
             cache_tag,
             tuple(case_keys),
         )
-        ephemeral = anchor.env.backend.make_ephemeral_cache()
-        ctx = ephemeral if ephemeral is not None else contextlib.nullcontext()
-        # (The generation that the cases were bound and keyed at, not one that another
-        # thread has published since.)
-        assert generation is not None
-        searched = self._searched_cases(cases, generation)
-        assert searched is not None
-        anchor._selected_from_cache = None
-        with ctx, _searching_for(searched):
+        specs = [bound.config_spec for bound in unique_bound_kernels]
+        with contextlib.ExitStack() as contexts:
+            contexts.enter_context(
+                anchor.config_spec.search_surface.multi_shape_search(specs)
+            )
+            others: list[int] = []
+            anchor_fingerprint = effective_fingerprint(anchor)
+            for case_index, (bound_kernel, _) in zip(arg_sets, cases, strict=True):
+                fingerprint = effective_fingerprint(bound_kernel)
+                if fingerprint != anchor_fingerprint:
+                    if restarted:
+                        # A config separated cases that shared a binding.
+                        others.append(case_index)
+                        continue
+                    raise exc.InvalidAPIUsage(
+                        "autotune_multi requires structurally compatible ConfigSpec "
+                        f"instances; arg_sets[{case_index}] is incompatible with the anchor"
+                    )
+            if others:
+                without_config(others, "which has another search space")
+                for case_index in others:
+                    del arg_sets[case_index]
+                raise _ArgumentsLeftBinding(None)
+            given = self._selects_given_config(force=force)
+            block_bounds = () if given else _joint_block_bounds(specs)
+            forced_fields = frozenset()
+            if block_bounds:
+                from ..autotuner.block_id_sequence import flattened_entries
+
+                forced = (
+                    {}
+                    if self._fixed_config_kind(force=force) == "default"
+                    else self.settings.autotune_config_overrides or {}
+                )
+                forced_fields = frozenset(
+                    anchor.config_spec.effective_overrides(forced)
+                )
+                for name in ("block_size", "block_sizes"):
+                    requested = flattened_entries(forced.get(name))
+                    for index, low, high in block_bounds:
+                        if (
+                            index < len(requested)
+                            and isinstance(size := requested[index], int)
+                            and not low <= size <= high
+                        ):
+                            raise exc.InvalidAPIUsage(
+                                f"autotune_config_overrides forces {name} at slot {index} "
+                                f"to {size}, outside the common range [{low}, {high}]"
+                            )
+                workload_key = (*workload_key, ("registered_blocks", block_bounds))
+            ephemeral = anchor.env.backend.make_ephemeral_cache()
+            # Use the generation at which the cases were bound and keyed.
+            assert generation is not None
+            searched = self._searched_cases(cases, generation)
+            assert searched is not None
+            anchor._selected_from_cache = None
+            if ephemeral is not None:
+                contexts.enter_context(ephemeral)
+            contexts.enter_context(_searching_for(searched))
             while True:
                 multi_args = _MultiShapeAutotuneArgs(
                     cases=tuple(cases),
@@ -7328,6 +7366,8 @@ class Kernel(Generic[_R]):
                     cache_tag=cache_tag,
                     workload_key=workload_key,
                     allow_resident_timing=allow_resident_timing,
+                    block_bounds=block_bounds,
+                    forced_fields=forced_fields,
                     arg_set_indices=tuple(arg_sets),
                 )
                 try:
@@ -7377,8 +7417,7 @@ class Kernel(Generic[_R]):
             config,
         ):
             raise exc.NoConfigFound
-        winner = _materialize_multi_shape_config(anchor.config_spec, config)
-        given = self._selects_given_config(force=force)
+        winner = _materialize_multi_shape_config(anchor.config_spec, config, multi_args)
         if given:
             # The application's own config: every binding compiles it as
             # written, as the backend's autotune returned it.
@@ -7424,9 +7463,34 @@ class Kernel(Generic[_R]):
         ] = {}
 
         def install(bound_kernel: BoundKernel[_R], compiled: Config) -> None:
-            had = bound_kernel._install_config(compiled, was_set=set_aside)
-            if stored:
-                before[bound_kernel] = had
+            before[bound_kernel] = bound_kernel._install_config(
+                compiled, was_set=set_aside
+            )
+
+        def restore() -> None:
+            for bound_kernel, (run, config_in_place, installed_here) in before.items():
+                # Leave a concurrent install or a retired binding alone.
+                if bound_kernel._config_in_place is installed_here:
+                    bound_kernel._run = run
+                    bound_kernel._config_in_place = config_in_place
+
+        def blocks_still_fit(current: Sequence[BoundKernel[_R]]) -> bool:
+            # Compare with the anchor even when every case moved. A single
+            # new binding can have a narrower symbolic registration. A
+            # different slot layout still decides for itself at compile time.
+            slots = len(anchor.config_spec.block_sizes)
+            matching = [
+                bound.config_spec
+                for bound in dict.fromkeys((anchor, *current))
+                if len(bound.config_spec.block_sizes) == slots
+            ]
+            try:
+                bounds = _joint_block_bounds(matching)
+            except exc.InvalidAPIUsage:
+                # A restart checks structural compatibility before reporting
+                # an empty intersection among the cases that remain.
+                return False
+            return all(low <= winner.block_sizes[i] <= high for i, low, high in bounds)
 
         retune = False
         try:
@@ -7471,7 +7535,17 @@ class Kernel(Generic[_R]):
                         # stays where it is installed.)
                         stored = False
                         raise
-                    for bound_kernel in dict.fromkeys(bindings):
+                    current = list(dict.fromkeys(bindings))
+                    if (
+                        not given
+                        and any(bound not in installed for bound in current)
+                        and not blocks_still_fit(current)
+                    ):
+                        # Resizing here would install a config the search
+                        # neither filtered nor measured. Rebuild its workload.
+                        restore()
+                        raise _ArgumentsLeftBinding(searched.cache)
+                    for bound_kernel in current:
                         if bound_kernel in installed or bound_kernel in refused:
                             continue
                         try:
@@ -7498,12 +7572,7 @@ class Kernel(Generic[_R]):
             # exceptions of ``BoundKernel.autotune``: no binding keeps it.
             if not stored:
                 raise
-            for bound_kernel, (run, config_in_place, installed_here) in before.items():
-                # (Not over what another thread has set since, and not where a key has
-                # retired the binding, which has no config then.)
-                if bound_kernel._config_in_place is installed_here:
-                    bound_kernel._run = run
-                    bound_kernel._config_in_place = config_in_place
+            restore()
             if os.environ.get("HELION_ASSERT_CACHE_HIT") == "1":
                 raise
             # One search answers for a workload, whose key is the entry's:
@@ -10016,12 +10085,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         requested_config = config
         config = self._normalize_config(config)
         run = self.env.backend.guard_launches(self, self.compile_config(config))
-        replaced, in_place = (self._run, self._config_in_place), (config, was_set)
         if (
             self.settings.autotune_config_filter is not None
             or self.settings.autotune_benchmark_fn is not None
         ):
             self.kernel._has_callback_selection = True
+        replaced, in_place = (self._run, self._config_in_place), (config, was_set)
         self._run, self._config_in_place = run, in_place
         repro_config = (
             requested_config

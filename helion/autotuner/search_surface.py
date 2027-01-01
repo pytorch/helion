@@ -39,6 +39,7 @@ and must not move.  Normalization runs the phases in this order::
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -120,6 +121,12 @@ class BackendSearchSurface:
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment] | None:
         """The complete ordered flat-field table, or None for the generic table."""
         return None
+
+    def multi_shape_search(
+        self, specs: Sequence[ConfigSpec]
+    ) -> contextlib.AbstractContextManager[None]:
+        """Scope any joint search choices to the current multi-shape tuning."""
+        return contextlib.nullcontext()
 
     def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
         """Fields used to propose configs in which another binding of the kernel may

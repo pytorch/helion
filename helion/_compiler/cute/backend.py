@@ -3120,13 +3120,12 @@ class CuteBackend(Backend):
             HostFunction.current().device_ir, fn.codegen.codegen_graphs
         )
 
-    def constexpr_live_graph_ids(self, fn: DeviceFunction) -> frozenset[int] | None:
-        from ..host_function import HostFunction
+    def config_live_graph_ids(
+        self, device_ir: DeviceIR, graphs: Sequence[GraphInfo], config: Config
+    ) -> frozenset[int] | None:
         from .loop_nesting import constexpr_live_graph_ids
 
-        return constexpr_live_graph_ids(
-            HostFunction.current().device_ir, fn.codegen.codegen_graphs, fn.config
-        )
+        return constexpr_live_graph_ids(device_ir, graphs, config)
 
     def constexpr_live_block_ids(
         self, fn: DeviceFunction, live_graph_ids: frozenset[int]

@@ -290,6 +290,7 @@ from .cute_nest_storage import proven_apart
 log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
@@ -3576,7 +3577,11 @@ def _row_refuses_tile_threads(
     host_function = device_ir.host_function
     assert host_function is not None
     with host_function:
-        live = constexpr_live_graph_ids(device_ir, device_ir.graphs, normalized)
+        try:
+            live = constexpr_live_graph_ids(device_ir, device_ir.graphs, normalized)
+        except (ArithmeticError, ValueError):
+            # A test can be undefined at this tile size alone.
+            return True
     reduced = innermost_loop_reduction_blocks(device_ir, device_ir.graphs, live)
     if row not in reduced:
         return False
@@ -4929,15 +4934,63 @@ def _half_atomic_output(device_ir: DeviceIR) -> bool:
     return False
 
 
+def _seed_memory_op_facts(
+    device_ir: DeviceIR, config: Config
+) -> list[MemoryOpFact] | None:
+    """Live memory ops for a candidate, or None if the config is invalid.
+
+    A reached branch may need a value a partial seed omits, or have an
+    undefined condition at these block sizes. Skip only that candidate.
+    """
+    try:
+        return device_ir.config_memory_op_facts(config)
+    except InvalidConfig:
+        return None
+
+
+def _has_branch(device_ir: DeviceIR) -> bool:
+    from ....device_ir import IfGraphInfo
+
+    return any(isinstance(graph, IfGraphInfo) for graph in device_ir.graphs)
+
+
+def _seed_load_policies(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    choose: Callable[[list[MemoryOpFact]], list[str] | None],
+) -> Callable[[Config | Mapping[str, object]], list[str] | None]:
+    """Choose policies once when all seeds use the same slots, otherwise
+    from the live loads of each normalized seed. A dead load must not count
+    toward a tensor's reuse or the budget for keeping inputs in cache."""
+    # These families seed persistent rows or explicit tile loops. Keep the
+    # original vectors (including unused slots for rolled copies) when no
+    # branch can move a slot.
+    spec = env.config_spec
+    if not _has_branch(device_ir):
+        policies = choose(spec.memory_op_facts)
+        return lambda seed: policies
+
+    def for_seed(seed: Config | Mapping[str, object]) -> list[str] | None:
+        with contextlib.nullcontext() if env.has_current() else env:
+            try:
+                config = spec.normalized_config(seed)
+            except InvalidConfig:
+                return None
+            facts = _seed_memory_op_facts(device_ir, config)
+            return choose(facts) if facts is not None else None
+
+    return for_seed
+
+
 def _cute_reread_cache_policies(
-    spec: ConfigSpec, inner_block_ids: tuple[int, ...]
+    spec: ConfigSpec, inner_block_ids: tuple[int, ...], facts: list[MemoryOpFact]
 ) -> list[str]:
     # A repeated input benefits from retention on the earlier passes and
     # eviction on the last. Seed this alongside ordinary cache policies;
     # the compiler never infers a cache choice from a kernel name or size.
     cache_policies = [""] * spec.load_eviction_policies.length
     tensor_passes: dict[str, list[tuple[int, int]]] = {}
-    for fact in spec.memory_op_facts:
+    for fact in facts:
         axes = set(fact.subscript_block_ids).intersection(inner_block_ids)
         if (
             fact.kind == "load"
@@ -4985,14 +5038,13 @@ def _cute_streaming_input_cache_policies(
     stride-1 dim another axis indexes gets no policy: its CTA reads one
     element per line, or the whole reduced extent, which the seed does not
     size.)  The slots are numbered as the code for ``config`` lowers the
-    loads (``cute_row_stream_retention._code_load_facts``): a reduction
+    loads (``DeviceIR.config_memory_op_facts``): a reduction
     rolled in several passes loads its input again in each,
     rolling lowers a per-channel weight, which every CTA of a channel tile
     shares, ahead of the loop, and of an ``if`` that the config's block
     sizes decide only the branch taken is lowered, so the loads behind it
-    take the slots that follow that branch's (the facts that count both
-    branches, ``DeviceIR.config_memory_op_facts``, would put the policy on
-    another load); a config whose code does not compile gets no policy.
+    take the slots that follow the live branch. An invalid seed gets no
+    policy.
     Two views keep the policy where neighbors
     read lines marked evict-first again from DRAM: one whose CTAs read the
     same elements (an ``as_strided`` batch stride below the rows inside it;
@@ -5007,14 +5059,13 @@ def _cute_streaming_input_cache_policies(
     inside the kernel: 27.7 against 24.0 us for a channels-last spatial mean
     over 127 MB of bf16 on B200, where the evict-first stream writes back
     4-9 MB instead of 45-49 MB (ncu)."""
-    # (that module imports this one)
-    from .cute_row_stream_retention import _code_load_facts
-
     grid_block_ids = {item.block_id for item in spec.block_sizes}
     policies = [""] * spec.load_eviction_policies.length
-    facts = _code_load_facts(
-        CompileEnvironment.current(), device_ir, spec.normalized_config(config)
-    )
+    try:
+        normalized = spec.normalized_config(config)
+    except InvalidConfig:
+        return policies
+    facts = _seed_memory_op_facts(device_ir, normalized)
     if facts is None:
         return policies
     loads = collections.Counter(
@@ -5224,7 +5275,9 @@ class CuteSiblingRowHeuristic(AutotunerHeuristic):
             candidates.append((1, wide_chunk, wide_chunk // vec))
         candidates.extend(((1, 32 * vec, 32), (4, 32 * vec, 32)))
 
-        cache_policies = _cute_reread_cache_policies(spec, inner_block_ids)
+        reread = _seed_load_policies(
+            env, device_ir, partial(_cute_reread_cache_policies, spec, inner_block_ids)
+        )
 
         seeds: list[Config] = []
         proven_bounds = spec.cute_proven_bounds_enabled and not jagged
@@ -5258,11 +5311,15 @@ class CuteSiblingRowHeuristic(AutotunerHeuristic):
             }
             if proven_bounds and rows == 1 and columns == row_extent:
                 seed_dict["cute_proven_bounds"] = True
-            seeds.append(Config.from_dict(seed_dict))
+            seed = Config.from_dict(seed_dict)
+            cache_policies = reread(seed)
+            if cache_policies is None:
+                continue
+            seeds.append(seed)
             if any(cache_policies):
                 seeds.append(
                     Config.from_dict(
-                        {**seeds[-1].config, "load_eviction_policies": cache_policies}
+                        {**seed.config, "load_eviction_policies": list(cache_policies)}
                     )
                 )
         packet_seeds: list[Config] = []
@@ -17586,7 +17643,9 @@ def _device_l2_bytes(env: CompileEnvironment) -> int:
     return target_facts.l2_bytes(env.device)
 
 
-def _resident_input_eviction_policies(env: CompileEnvironment) -> list[str] | None:
+def _resident_input_eviction_policies(
+    env: CompileEnvironment, facts: list[MemoryOpFact]
+) -> list[str] | None:
     """``l2_last`` on the loads of inputs that fit in L2, default on the big streams.
 
     Back-to-back calls of a bandwidth-bound kernel re-read the same inputs; an
@@ -17608,7 +17667,7 @@ def _resident_input_eviction_policies(env: CompileEnvironment) -> list[str] | No
         return None
     l2_bytes = _device_l2_bytes(env)
     by_tensor: dict[str, tuple[int, list[int]]] = {}
-    for fact in spec.memory_op_facts:
+    for fact in facts:
         if (
             fact.kind != "load"
             or fact.eviction_index is None
@@ -18782,7 +18841,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 seeds.append(Config(**streaming_seed))
         # Resident-input alternate: l2_last only on the inputs that fit in L2
         # (a quarter each, half in total), default on the large streams.
-        resident = _resident_input_eviction_policies(env)
+        resident = _seed_load_policies(
+            env, device_ir, partial(_resident_input_eviction_policies, env)
+        )(primary)
         if resident is not None and resident != primary.config.get(
             "load_eviction_policies"
         ):
@@ -20534,7 +20595,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # axis. Back-to-back calls re-read the small inputs from L2 and the
         # large streams walk DRAM in memory order (rope backward s2: 29.5 ->
         # 27.1 us per call against 28.3 for the Triton winner).
-        resident = _resident_input_eviction_policies(env)
+        resident_policies = _seed_load_policies(
+            env, device_ir, partial(_resident_input_eviction_policies, env)
+        )
         reversed_orders = _reversed_root_loop_orders(env)
         seeds: list[Config] = []
         if not others:
@@ -20588,6 +20651,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 # Every sibling owns its lists: the search mutates configs in
                 # place, so seeds must not alias each other's values.
                 variants: list[dict[str, Any]] = [seed]
+                resident = resident_policies(seed)
                 if resident is not None:
                     with_resident = deepcopy(seed)
                     with_resident["load_eviction_policies"] = list(resident)

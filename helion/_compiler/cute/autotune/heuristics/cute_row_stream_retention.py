@@ -29,21 +29,17 @@ value.
 from __future__ import annotations
 
 from copy import deepcopy
-import itertools
 from typing import TYPE_CHECKING
 
-import sympy
 import torch
 
 from .....exc import InvalidConfig
-from .....language import _tracing_ops
-from .....language.memory_ops import load as language_load
-from .....language.memory_ops import store as language_store
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ...cutedsl_compat import readonly_packet_load_supported
 from .cute import CuteReductionTileHeuristic
 from .cute import _device_l2_bytes
+from .cute import _seed_memory_op_facts
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -167,115 +163,6 @@ def _keeps_row_in_registers(carrier: Config) -> bool:
     return isinstance(loops, list) and None in loops
 
 
-def _code_load_facts(
-    env: CompileEnvironment, device_ir: DeviceIR, config: Config
-) -> list[MemoryOpFact] | None:
-    """The facts of the loads and stores the code for ``config`` lowers, in
-    its order, each with the ``load_eviction_policies`` slot that code gives
-    it (``eviction_index``; the other fields are the fact's own); ``None``
-    where the lowering could not compile ``config`` (a branch test on its
-    path does not evaluate at its block sizes).
-
-    ``DeviceIR.config_memory_op_facts`` counts the loads of both branches of
-    every ``if``.  That is the code's own numbering where the condition is a
-    run-time value: the lowering emits both branches, the ``if`` side first.
-    Where the condition reads block sizes alone it is a constant of the
-    config (``DeviceFunction.evaluate_constexpr_condition``): the lowering
-    emits the live branch only and numbers the loads as it emits them, so
-    every load behind the ``if`` takes an earlier slot than that fact names,
-    by the slots of the dead branch, and a policy set at the fact's slot
-    would land on another tensor.  Here the dead branches' loads are left
-    out and the rest keep the code's slots: the body of
-    ``device_ir.codegen_memory_op_fact_pairs`` over the graphs the code
-    runs, which it must follow.  So what a tensor's loads are, and with it
-    which tensors are streams (``row_streams``), is read from the carrier's
-    code as well: a load in a branch the carrier does not take says nothing
-    about its tensor.
-    """
-    # The lowering imports the runtime that registers these heuristics.
-    from ....device_ir import MEMORY_OP_FACT_META
-    from ....device_ir import control_flow_child_graph_ids
-    from ....device_ir import memory_op_slots
-    from ....variable_origin import BlockSizeOrigin
-
-    host_function = device_ir.host_function
-    assert host_function is not None
-    origins = host_function.expr_to_origin
-    graphs = device_ir.config_codegen_graphs(config)
-    by_id = {info.graph_id: info.graph for info in graphs}
-
-    def taken(test: object) -> bool | None:
-        # ``DeviceFunction.evaluate_constexpr_condition`` as the CuTe ``_if``
-        # lowering asks it (without tunables), for ``config``: the side a
-        # test over constants and block sizes takes, None for a test decided
-        # when the kernel runs.  Keep the two alike.
-        value = test.meta.get("val") if isinstance(test, torch.fx.Node) else test
-        if isinstance(value, (bool, int)):
-            return bool(value)
-        if not isinstance(value, torch.SymBool):
-            return None
-        expr = value._sympy_()
-        if not isinstance(expr, sympy.Basic):
-            return None
-        sizes: dict[sympy.Basic, sympy.Basic] = {}
-        for symbol in expr.free_symbols:
-            origin = origins.get(symbol)
-            if origin is None or not isinstance(origin.origin, BlockSizeOrigin):
-                return None
-            size = env.block_sizes[origin.origin.block_id].from_config(config)
-            if not isinstance(size, int):
-                return None
-            sizes[symbol] = sympy.Integer(size)
-        resolved = expr.xreplace(sizes)
-        return None if resolved.free_symbols else bool(resolved)
-
-    # The graphs the code runs: from the roots through every control-flow
-    # call, but only into the branch a decided ``if`` takes, so a test inside
-    # a dead branch is never evaluated.  A branch graph is called by its
-    # ``if`` alone (and by the copies of that ``if`` rolling makes, which
-    # share its test), so a graph is live or dead as a whole.
-    live: set[int] = set()
-    pending = list(device_ir.root_ids)
-    while pending:
-        graph_id = pending.pop()
-        if graph_id in live or graph_id not in by_id:
-            continue
-        live.add(graph_id)
-        for node in by_id[graph_id].nodes:
-            children = control_flow_child_graph_ids(node)
-            if node.target is _tracing_ops._if and len(children) == 2:
-                try:
-                    side = taken(node.args[0])
-                except (ArithmeticError, ValueError):
-                    # A test undefined at these block sizes, as torch's sympy
-                    # functions report it when rebuilt: ``37 % (block_size -
-                    # 8)`` or ``1 << (block_size - 9)`` at eight rows.  The
-                    # lowering evaluates the same test and fails on it.
-                    return None
-                if side is not None:
-                    children = children[:1] if side else children[1:]
-            pending.extend(children)
-
-    # ``codegen_memory_op_fact_pairs`` over the live graphs.
-    facts: list[MemoryOpFact] = []
-    times: dict[torch.fx.Node, int] = {}
-    slots = itertools.count()
-    for graph_id, node, _slot in memory_op_slots(
-        graphs, device_ir.root_ids, unreached=False
-    ):
-        if graph_id not in live or node.target not in (language_load, language_store):
-            continue
-        node_facts = node.meta[MEMORY_OP_FACT_META]
-        times[node] = times.get(node, 0) + 1
-        fact = node_facts[min(times[node], len(node_facts)) - 1]
-        facts.append(
-            fact._replace(
-                eviction_index=None if fact.eviction_index is None else next(slots)
-            )
-        )
-    return facts
-
-
 def row_stream_retention_seed_configs(
     env: CompileEnvironment,
     device_ir: DeviceIR,
@@ -302,7 +189,7 @@ def row_stream_retention_seed_configs(
     is at least
     ``MIN_STREAM_BYTES`` and fits in L2 (no policy keeps a larger one
     resident).  The slots are those of the carrier's own code
-    (``_code_load_facts``: where its block sizes decide an ``if``, the loads
+    (``_seed_memory_op_facts``: where its block sizes decide an ``if``, the loads
     of the branch it does not take have none).  A seed that does not
     normalize (the search repairs or skips it) is no carrier; neither is one
     whose code the lowering could not make; and neither is a row held in
@@ -346,7 +233,7 @@ def row_stream_retention_seed_configs(
             normalized = spec.normalized_config(carrier)
         except InvalidConfig:
             continue
-        facts = _code_load_facts(env, device_ir, normalized)
+        facts = _seed_memory_op_facts(device_ir, normalized)
         if facts is None:
             continue
         streams = row_streams(spec, facts)

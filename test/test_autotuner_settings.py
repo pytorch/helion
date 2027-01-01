@@ -69,6 +69,7 @@ from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.render_pool import RenderFuture
 from helion.autotuner.search_space_logger import canonical_config_id
 import helion.language as hl
+from helion.runtime.config import _config_key
 from helion.runtime.config_cache import ConfigSet
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
@@ -916,7 +917,7 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(first._benchmark_function.call_count, 3)
         self.assertEqual(second._benchmark_function.call_count, 6)
         self.assertEqual(
-            provider.args.measurements[repr(configs[1])],
+            provider.args.measurements[_config_key(configs[1])],
             ((5.0, 12.0), 12.0, ("deduplicated", "ok")),
         )
         # Ordinary exploration still uses its original measurements.

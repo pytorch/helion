@@ -33,6 +33,7 @@ from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import cute_lane_carry_row
 from .cute import _cute_static_block_extent
 from .cute import _device_l2_bytes
+from .cute import _seed_memory_op_facts
 from .cute import _seq_config_list
 from .cute_launch_bounds import keeps_default
 from .cute_nest_storage import accessed_place
@@ -1081,7 +1082,9 @@ class CuteLaneCarryOneWaveHeuristic(AutotunerHeuristic):
             normalized = spec.normalized_config(seed)
         except InvalidConfig:
             return None
-        facts = device_ir.config_memory_op_facts(normalized)
+        facts = _seed_memory_op_facts(device_ir, normalized)
+        if facts is None:
+            return None
         itemsizes = {
             fact.tensor_name: fact.dtype.itemsize
             for fact in facts

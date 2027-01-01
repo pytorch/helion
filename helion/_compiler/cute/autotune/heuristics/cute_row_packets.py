@@ -49,6 +49,7 @@ on wide 16-bit rows read twice alongside a shared vector.
 
 from __future__ import annotations
 
+import contextlib
 from copy import deepcopy
 from itertools import combinations
 import math
@@ -86,6 +87,7 @@ from .cute import _cute_tile_inner_block_dtype
 from .cute import _cute_tile_seed_vec_width_for_dtype
 from .cute import _device_l2_bytes
 from .cute import _device_num_sm
+from .cute import _has_branch
 from .cute import _has_one_sized_reduction_loop
 from .cute import _loads_32_byte_packets
 from .cute import _memory_accesses
@@ -94,6 +96,7 @@ from .cute import _reversed_root_loop_orders
 from .cute import _row_starts_aligned
 from .cute import _row_tile_axes
 from .cute import _row_tile_groups
+from .cute import _seed_memory_op_facts
 from .cute import _seq_config_list
 from .cute_column_per_sm import _reads_own_base
 from .cute_row_stream_retention import row_streams
@@ -1159,7 +1162,7 @@ def _reads_rows_once(
 
 
 def _streamed_gather_slots(
-    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int, seed: Config
 ) -> list[int]:
     """The ``load_eviction_policies`` slots of the row's gathers that read
     each element once: the loads along the row ``block_id`` that feed its
@@ -1167,9 +1170,8 @@ def _streamed_gather_slots(
     (``MemoryOpFact.row_gather`` is ``None``), whose index gives every row
     of their root loop (every axis of it, those no block size tunes
     included) and every lane an element of its own (``_reads_rows_once``),
-    of tensors that no other load reads.  Read off the load nodes' facts
-    (``MEMORY_OP_FACT_META``), whose slots are those of a config that rolls
-    no reduction, this row's."""
+    of tensors that no other live load reads. This row rolls no reduction,
+    but folding a branch can still shift a gather's slot."""
     # The heuristics are imported while ``device_ir`` still is.
     from ....device_ir import MEMORY_OP_FACT_META
 
@@ -1177,12 +1179,24 @@ def _streamed_gather_slots(
     grid = env.config_spec.kernel_grid_fact
     if extent is None or grid is None:
         return []
+    spec = env.config_spec
+    if _has_branch(device_ir):
+        with contextlib.nullcontext() if env.has_current() else env:
+            try:
+                pairs = device_ir.config_memory_op_fact_pairs(
+                    spec.normalized_config(seed)
+                )
+            except InvalidConfig:
+                return []
+    else:
+        pairs = [(fact, fact) for fact in spec.memory_op_facts]
     loads: dict[str | None, int] = {}
-    for graph_info in device_ir.graphs:
-        for node in graph_info.graph.nodes:
-            if node.op == "call_function" and node.target is language_load:
-                for fact in node.meta[MEMORY_OP_FACT_META]:
-                    loads[fact.tensor_name] = loads.get(fact.tensor_name, 0) + 1
+    live_slots: dict[int, int] = {}
+    for original, fact in pairs:
+        if fact.kind == "load":
+            loads[fact.tensor_name] = loads.get(fact.tensor_name, 0) + 1
+            if original.eviction_index is not None and fact.eviction_index is not None:
+                live_slots[original.eviction_index] = fact.eviction_index
     along = set(_loads_along_row(env, device_ir, extent))
     host_function = device_ir.host_function
     assert host_function is not None
@@ -1195,22 +1209,20 @@ def _streamed_gather_slots(
                     continue
                 indices = _index_tensors(node)
                 facts = node.meta[MEMORY_OP_FACT_META]
+                if len(indices) != 1 or len(facts) != 1:
+                    continue
+                (fact,) = facts
                 if (
-                    len(indices) != 1
-                    or len(facts) != 1
-                    or loads[facts[0].tensor_name] != 1
-                    or not _reads_rows_once(
+                    fact.eviction_index is not None
+                    and fact.eviction_index in live_slots
+                    and loads[fact.tensor_name] == 1
+                    and fact.reductions_fed
+                    and fact.row_gather is None
+                    and _reads_rows_once(
                         env, indices[0], extent, grid.group_for_graph(graph_id)
                     )
                 ):
-                    continue
-                slots.extend(
-                    fact.eviction_index
-                    for fact in facts
-                    if fact.eviction_index is not None
-                    and fact.reductions_fed
-                    and fact.row_gather is None
-                )
+                    slots.append(live_slots[fact.eviction_index])
     return slots
 
 
@@ -1415,15 +1427,16 @@ class CuteLooplessVectorRowHeuristic(AutotunerHeuristic):
                 spec.num_threads, {row_block: rows, block_id: threads}
             ),
         }
-        streamed = _streamed_gather_slots(env, device_ir, block_id)
+        seed = Config.from_dict(values)
+        streamed = _streamed_gather_slots(env, device_ir, block_id, seed)
         if streamed and "streaming" in (
             spec.load_eviction_policies.inner.search_values() or ()
         ):
             policies = spec.load_eviction_policies.default()
             for slot in streamed:
                 policies[slot] = "streaming"
-            values["load_eviction_policies"] = policies
-        return Config.from_dict(values)
+            seed.config["load_eviction_policies"] = policies
+        return seed
 
 
 class CuteLaneSplitCtaRowHeuristic(AutotunerHeuristic):
@@ -2010,7 +2023,9 @@ class CuteEvictFirstRowsHeuristic(AutotunerHeuristic):
         if any(config.config.get(k) != v for k, v in values.items()):
             return None
         # Rolling can duplicate a load or change its eviction slot.
-        facts = device_ir.config_memory_op_facts(config)
+        facts = _seed_memory_op_facts(device_ir, config)
+        if facts is None:
+            return None
         loads = [fact for fact in facts if fact.kind == "load"]
         if len(loads) != 1 or not row_streams(spec, facts):
             return None
@@ -2102,7 +2117,9 @@ class CuteWideRowReloadHeuristic(AutotunerHeuristic):
         if any(seed.config.get(k) != v for k, v in values.items()):
             return None
 
-        facts = device_ir.config_memory_op_facts(seed)
+        facts = _seed_memory_op_facts(device_ir, seed)
+        if facts is None:
+            return None
         streams = row_streams(spec, facts)
         if len(streams) != 1:
             return None
@@ -2289,7 +2306,9 @@ def streamed_row_default(
         != packet // dtype.itemsize
     ):
         return None
-    facts = device_ir.config_memory_op_facts(Config.from_dict(values))
+    facts = _seed_memory_op_facts(device_ir, Config.from_dict(values))
+    if facts is None:
+        return None
     streams = row_streams(spec, facts)
     if len(streams) != 1:
         return None

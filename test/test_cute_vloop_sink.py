@@ -70,6 +70,7 @@ from helion._testing import onlyBackends
 from helion._testing import patch_target_facts
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import multi_shape_fingerprint
 from helion._testing.cute_vloop_sink_kernels import FRAGMENT_REDUCE
 from helion._testing.cute_vloop_sink_kernels import TWO_STAGE_REDUCE
 from helion._testing.cute_vloop_sink_kernels import _sink_config
@@ -5112,6 +5113,12 @@ def test_column_reduction_heuristic_seeds_the_coalesced_layout(
             seed.config.get("cute_vloop_sink")
             for seed in declined.config_spec.compiler_seed_configs
         )
+        if kernel is col_reduce_sum_dynamic:
+            # Only the aligned shape opens the sink. Both orders of a joint
+            # search see the same choices without changing either binding.
+            assert multi_shape_fingerprint(bound) != multi_shape_fingerprint(declined)
+            joint = multi_shape_fingerprint(bound, declined)
+            assert joint == multi_shape_fingerprint(declined, bound)
     # Even column extents that do not divide 8 take the widest aligned sub-16B
     # vector width (2 for 4002, 4 for 4004), scale grid threads to keep 32-64B
     # per row, and still sink.

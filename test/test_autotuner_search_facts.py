@@ -28,6 +28,7 @@ from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmark_provider import UnmeasuredConfigValue
 from helion.autotuner.benchmark_provider import _categorical_config_values
+from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.benchmark_provider import _unset_fn
 from helion.autotuner.benchmark_worker import BenchmarkTimeout
 from helion.autotuner.logger import AutotuningLogger
@@ -229,6 +230,13 @@ class TestUnmeasuredConfigValues(TestCase):
         )
         provider = MultiShapeBenchmarkProvider.__new__(MultiShapeBenchmarkProvider)
         provider.children = [first, second]
+        provider.args = _MultiShapeAutotuneArgs(
+            cases=(),
+            aggregation="geomean",
+            relative_to=None,
+            cache_tag=None,
+            workload_key=(),
+        )
         self.assertEqual(
             provider.unmeasured_config_values(),
             [

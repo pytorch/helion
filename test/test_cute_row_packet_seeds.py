@@ -3352,6 +3352,32 @@ def test_one_warp_gathered_rows_take_a_two_row_twin() -> None:
     assert "load_eviction_policies" not in gathered[-1].config
 
 
+def test_gather_twin_ignores_a_dead_read_of_the_same_input() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="full")
+    def gather(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        rows, width = out.shape
+        for tile in hl.tile(rows):
+            rdim = hl.zeros([tile, width]).size(1)
+            start = width * tile.index.reshape([tile, 1])
+            if tile.block_size > 2:
+                hl.device_print("first", x[0])
+            row = x[start + hl.arange(rdim)].to(torch.float32)
+            out[tile, :] = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+        return out
+
+    bound = cpu_bind(
+        gather,
+        (
+            torch.empty(16 * 512, dtype=torch.bfloat16),
+            torch.empty(16, 512, dtype=torch.bfloat16),
+        ),
+    )
+    twin = _seeds(CuteLooplessVectorRowHeuristic, bound)[-1]
+    assert twin in bound.config_spec.compiler_seed_configs
+    assert twin.block_sizes == [2]
+    assert twin.get("load_eviction_policies") == ["streaming", ""]
+
+
 def test_twin_streams_only_gathers_proven_to_read_once() -> None:
     # ``streaming`` goes to a gather whose index gives every row and lane an
     # element of its own (``_reads_rows_once``): row i reading row i of a

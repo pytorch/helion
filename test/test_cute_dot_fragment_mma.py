@@ -654,6 +654,34 @@ def _offers(spec: Any, key: str) -> bool:
     return offered
 
 
+def test_fragment_seeds_hint_the_live_lhs() -> None:
+    def with_bias(w: Tensor, x: Tensor, bias: Tensor) -> Tensor:
+        m, k = w.size()
+        x2 = x.view(k, 1)
+        out = torch.empty([m, 1], dtype=x.dtype, device=x.device)
+        for tm in hl.tile(m):
+            acc = hl.zeros([tm, 1], dtype=torch.float32)
+            for tk in hl.tile(k):
+                if tk.block_size > 2048:
+                    acc = acc + bias[tm, :]
+                acc = hl.dot(w[tm, tk], x2[tk, :], acc=acc)
+            out[tm, :] = acc
+        return out
+
+    args = (
+        torch.empty(256, 4096, dtype=torch.bfloat16),
+        torch.empty(4096, dtype=torch.bfloat16),
+        torch.empty(256, 1),
+    )
+    spec = _cpu_spec(with_bias, args)
+    seeds = [s for s in spec.compiler_seed_configs if s.get("cute_dot_fragment_mma")]
+    assert {s.block_sizes[1] for s in seeds} == {2048, 4096}
+    for seed in seeds:
+        expected = ["", "", ""]
+        expected[int(seed.block_sizes[1] > 2048)] = "nc_l2_first"
+        assert seed.get("load_eviction_policies") == expected
+
+
 def test_search_offers_the_fragments_where_a_config_takes_them() -> None:
     """The fragment knob is searched and seeded for rows the rewrite reads on
     the target.  Signed bytes need the vector's 32-byte packet (16 elements),
