@@ -637,7 +637,9 @@ def device_memory_facts(
     )
 
 
-def device_ir_stores_stand_alone(graphs: Sequence[GraphInfo]) -> bool:
+def device_ir_stores_stand_alone(
+    graphs: Sequence[GraphInfo], *, one_index: bool = False
+) -> bool:
     """For an emitter that would give a loop the packets' order of accesses
     (every load of a chunk ahead of its stores, a packet store behind its
     lanes) and decides before the kernel's statements are written and
@@ -664,7 +666,10 @@ def device_ir_stores_stand_alone(graphs: Sequence[GraphInfo]) -> bool:
     rolled loop's stores from returning to their lanes
     (``memory_ops.demote_reordered_tile_vec_stores``).  No where an access
     names no host tensor (a stack tensor's members) or inline assembly
-    outside the scalar envelope could hide a store."""
+    outside the scalar envelope could hide a store.
+
+    With ``one_index`` each element of a stored tensor must have a single index,
+    too: ``x.as_strided((128, 100), (98, 1))`` has ``x[1, 0]`` at ``x[0, 98]``."""
     from ...language import _tracing_ops
     from ...language import memory_ops
     from ..compile_environment import CompileEnvironment
@@ -721,6 +726,10 @@ def device_ir_stores_stand_alone(graphs: Sequence[GraphInfo]) -> bool:
     ):
         return False
     env = CompileEnvironment.current()
+    if one_index and not all(
+        env.layout_is_non_overlapping(tensors[name]) for name in written
+    ):
+        return False
     return MemoryFacts(
         frozenset(tensors),
         pairs_proven_for_the_calls(

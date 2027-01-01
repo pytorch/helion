@@ -233,6 +233,7 @@ from .statements import _defining_load
 from .statements import _dependent_names
 from .statements import _disjoint
 from .statements import _guarded_statements
+from .statements import _hinted_scalar_loads
 from .statements import _is_device_loop
 from .statements import _names_mentioned
 from .statements import _nested_statements
@@ -248,6 +249,7 @@ from .statements import _thread_axis_reads
 from .statements import _Update
 from .statements import is_barrier
 from .statements import runs_once_outside_lane
+from .statements import tensors_apart
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1033,7 +1035,8 @@ def add_thread_barriers(
     enclosing device loops and lane loops: their variables are one value
     each throughout the body, within the bounds of their headers,
     ``AddressMaps``). ``scalar_loads`` gives the call ids of hinted loads
-    known to access one element in a scalar register tile.
+    known to access one element in a scalar register tile. Where the elements of
+    the tensors lie apart (``tensors_apart``) they do so in any nest.
     Two statements accessing one tensor, at least one
     writing it, whose threads may differ along an axis shared by several
     threads (the address mappings of the two accesses do not force the
@@ -1417,16 +1420,21 @@ def add_thread_barriers(
         tuple[ast.AST, Mapping[int, tuple[str, str]], dict[str, list[_Access]]],
     ] = {}
 
+    apart_tensors = tensors_apart()
+
     def access_addresses(
         node: ast.AST, packets: Mapping[int, tuple[str, str]] | None = None
     ) -> dict[str, list[_Access]]:
         packets = packets or {}
         key = (id(node), id(packets) if packets else 0)
         if key not in addresses:
+            single = scalar_loads
+            if apart_tensors:
+                single = {*single, *_hinted_scalar_loads(node)}
             addresses[key] = (
                 node,
                 packets,
-                _access_addresses(node, packets, scalar_loads=scalar_loads),
+                _access_addresses(node, packets, scalar_loads=single),
             )
         return addresses[key][2]
 
@@ -1445,6 +1453,7 @@ def add_thread_barriers(
         loaded=loaded_names,
         constants=constants or {},
         outer_loops=loop_headers,
+        apart=apart_tensors,
         loads=loads,
         carried=carried_values,
         written=written_tensors,

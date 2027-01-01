@@ -7,10 +7,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._dynamo.exc import BackendCompilerFailed
 
 import helion
 from helion import exc
 from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler.cute.backend import CuteBackend
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
@@ -22,6 +24,8 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from helion.runtime.kernel import BoundKernel
 
 # (a PyTorch without the lowering has no module for it)
 if supports_torch_compile_template_lowering():
@@ -59,8 +63,10 @@ def _kernel(**settings: object) -> helion.Kernel:
     return helion.kernel(_add_into, **{**options, **settings})
 
 
-def _tensors() -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.zeros(3887, 256), torch.zeros(3887, 256)
+def _tensors(dtype: torch.dtype = torch.float64) -> tuple[torch.Tensor, torch.Tensor]:
+    """(CuTe refuses packets of FP64 in an update in place.  Those of FP32 run, if no two
+    elements of ``out`` lie at one address.)"""
+    return torch.zeros(3887, 256, dtype=dtype), torch.zeros(3887, 256, dtype=dtype)
 
 
 def _blocks(bound: object) -> list[int]:
@@ -99,7 +105,7 @@ def test_every_way_to_an_unsearched_config_falls_back() -> None:
         called = _kernel()._bind_isolated(args)
         spec = called.config_spec
         reference, default = spec.autotune_reference_config(), spec.default_config()
-        assert default.block_sizes != reference.block_sizes
+        assert default != reference
         with pytest.raises(exc.BackendUnsupported, match=_REFUSAL):
             called.to_code(default)
         called.ensure_config_exists(args)
@@ -134,6 +140,44 @@ def test_a_compiled_function_falls_back_as_the_call_does() -> None:
         rows, columns = reference.block_sizes
         (code,) = _rendered(call, *_tensors())
         assert f"block=({rows}, {columns}, 1)" in code
+
+
+@needs_graph
+def test_a_graph_chooses_again_for_a_config_that_only_calls_can_run() -> None:
+    """A call may know that no two elements of its tensors lie at one address, and then
+    its search can pick a config that is refused without that.  A graph took the config
+    as it was, and raised.  One that the application has set still raises."""
+    args = _tensors(torch.float32)
+
+    def call(x, out):
+        kernel(x, out)
+        return out + 1
+
+    def searched(
+        backend: object, bound: BoundKernel, args: object, **kwargs: object
+    ) -> helion.Config:
+        return bound.config_spec.autotune_reference_config()
+
+    with cpu_render_target(), patch.object(CuteBackend, "autotune", searched):
+        kernel = _kernel(autotune_effort="quick")
+        bound = kernel.bind(args)
+        rows, columns = bound.config_spec.autotune_reference_config().block_sizes
+        assert [rows, columns] != _PACKETS.block_sizes
+        bound._config_in_place = _PACKETS, False
+        bound.to_code(_PACKETS)
+        (code,) = _rendered(call, *args)
+        assert f"block=({rows}, {columns}, 1)" in code
+        # The calls keep theirs.
+        assert bound._config_in_place == (_PACKETS, False)
+        bound._config_in_place = _PACKETS, True
+        with pytest.raises(BackendCompilerFailed, match=_REFUSAL):
+            _rendered(call, *args)
+        # No code is generated to ask, where it does not depend on the graph.
+        bound._config_in_place = _PACKETS, False
+        bound.reads_inductor_call_facts = False
+        with patch.object(HelionTemplateBuffer, "_renders") as renders:
+            _rendered(call, *args)
+        renders.assert_not_called()
 
 
 def test_a_config_of_the_application_is_not_replaced() -> None:

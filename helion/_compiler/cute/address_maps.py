@@ -113,6 +113,7 @@ import sympy
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+    from collections.abc import Container
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -549,7 +550,9 @@ class AddressMaps:
     constants, ``axis_sizes`` the launch thread count along each axis,
     ``grid`` the launch's CTA count along each axis where it is known and
     ``carried`` the names whose value a loop around the body carries, which
-    their definition ahead of the loop does not give.
+    their definition ahead of the loop does not give.  ``apart`` holds the
+    tensors whose elements have one index and one name each
+    (``tensors_apart``).
     """
 
     def __init__(
@@ -563,6 +566,7 @@ class AddressMaps:
         loaded: Iterable[str],
         constants: Mapping[str, int],
         outer_loops: Sequence[ast.For] = (),
+        apart: Container[str] = (),
         loads: Mapping[str, Load] | None = None,
         written: Iterable[str] = (),
         carried: Iterable[str] = (),
@@ -579,6 +583,7 @@ class AddressMaps:
         self.loaded = frozenset(loaded)
         self.loads = dict(loads or {})
         self.written = frozenset(written)
+        self.apart = apart
         # Whether a loaded name is one value on every thread and lane
         # (``uniform_load``), by name.
         self._uniform: dict[str, bool] = {}
@@ -1012,6 +1017,17 @@ class AddressMaps:
                     node, nonnegative=any(signs) if either else all(signs)
                 )
             return self._arithmetic(node.op, left, right)
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "iterator"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in self.apart
+        ):
+            # The tensor starts at one address for every thread and lane. As an
+            # unknown of each statement, the load and the store of one packet
+            # would never be the same elements:
+            #     x.iterator + (tile_offset_0 + lane_base_0)
+            return uniform_symbol(f"{node.value.id}.iterator")
         if isinstance(node, ast.Call):
             return self._call(node, local, active, bounded)
         if isinstance(node, ast.Subscript):

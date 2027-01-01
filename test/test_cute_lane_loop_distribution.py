@@ -100,10 +100,13 @@ from helion._testing import import_example
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import codes_not_held_to_the_storage_facts
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import is_barrier
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import smem_allocations
+from helion._testing.cute_epilogue import gb300_render_target
 from helion._testing.cute_thread_model import execute_thread_program
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
@@ -17216,3 +17219,262 @@ def _run_register_tile(
     execute_thread_program(code, args)
     for value, reference in zip(args, expected, strict=True):
         assert torch.equal(value, reference), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _double_in_place(x: torch.Tensor) -> None:
+    for i, j in hl.tile(x.size()):
+        x[i, j] = x[i, j] * 2
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _center_in_place(x: torch.Tensor) -> None:
+    for i in hl.tile(x.size(0)):
+        mean = torch.sum(x[i, :], -1) / x.size(1)
+        x[i, :] = x[i, :] - mean[:, None]
+
+
+_FLAT_PACKETS = {
+    "block_sizes": [32, 32],
+    "num_threads": [16, 16],
+    "flatten_loops": [True],
+    "cute_vector_widths": [1, 2],
+}
+_HINTED_ELEMENTS = {
+    "block_sizes": [32, 32],
+    "num_threads": [4, 16],
+    "load_eviction_policies": ["streaming"],
+}
+_HINTED_ROWS = {
+    "block_sizes": [32],
+    "num_threads": [8, 8],
+    "load_eviction_policies": ["last"] * 4,
+}
+# Refused before: "an access of x (gathered, or another lane's element) conflicts with
+# another access of it across the lanes".
+_IN_PLACE_CONFIGS = [
+    # A packet: x.iterator + Int32(lane_base_0_1).
+    pytest.param(_double_in_place, _FLAT_PACKETS, id="flattened packets"),
+    # One element: cute.arch.load(x.iterator + ..., cutlass.Float32, cop='cs').
+    pytest.param(_double_in_place, _HINTED_ELEMENTS, id="hinted elements"),
+    pytest.param(_center_in_place, _HINTED_ROWS, id="hinted rows"),
+]
+
+
+@pytest.mark.parametrize("kernel, config", _IN_PLACE_CONFIGS)
+def test_a_lane_updates_its_own_elements_in_place(
+    kernel: helion.Kernel, config: dict[str, object]
+) -> None:
+    with cpu_render_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated((torch.empty(128, 100),))
+        code = bound.to_code(helion.Config.from_dict(config))
+    # No thread reads what another one writes, so none has to wait.
+    lanes = code[code.index("for lane_") :]
+    assert "x.iterator" in lanes
+    assert "sync_threads()" not in lanes
+
+
+@pytest.mark.parametrize("shape", [(64, 256, 512), (3887, 256)])
+def test_the_default_of_an_update_in_place_compiles(shape: tuple[int, ...]) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def add(x: torch.Tensor, out: torch.Tensor) -> None:
+        for tiles in hl.tile(out.size()):
+            out[tiles] = out[tiles] + x[tiles]
+
+    with gb300_render_target(), forbid_cuda_work():
+        bound = add._bind_isolated((torch.empty(shape), torch.empty(shape)))
+        config = bound._unsearched_default_config()
+        code = bound.to_code(config)
+    assert config.config["flatten_loops"] == [True]
+    assert "_cute_store_" in code
+
+
+def _from_the_next_column(memory: torch.Tensor) -> None:
+    x = memory.view(128, 100)
+    for i, j in hl.tile([128, 99]):
+        x[i, j] = x[i, j + 1] * 2
+
+
+def _from_the_next_row(memory: torch.Tensor) -> None:
+    x = memory.view(128, 100)
+    for i in hl.tile(127):
+        x[i, :] = x[i + 1, :] * 2
+
+
+def _over_rows_that_overlap(memory: torch.Tensor) -> None:
+    x = memory.as_strided((128, 100), (98, 1))  # x[0, 98] is x[1, 0]
+    for i, j in hl.tile(x.size()):
+        x[i, j] = x[i, j] * 2
+
+
+def _through_two_views(memory: torch.Tensor) -> None:
+    x = memory.view(128, 100)
+    above, below = x[:-1], x[1:]  # above[1, 0] is below[0, 0]
+    for i, j in hl.tile(above.size()):
+        above[i, j] = below[i, j] * 2
+
+
+def _refused_for_a_conflict(
+    function: Callable[..., None],
+    args: tuple[object, ...],
+    config: dict[str, object],
+    calls: str | None = None,
+) -> bool:
+    """Whether ``config`` has accesses that no barrier orders, in the code of the
+    binding's own calls or of the ``calls`` that its key does not hold."""
+    kernel = helion.kernel(
+        function, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    with cpu_render_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(args)
+        others = codes_not_held_to_the_storage_facts(bound)
+        with others[calls]() if calls is not None else contextlib.nullcontext():
+            try:
+                bound.to_code(helion.Config.from_dict(config))
+            except helion.exc.BackendUnsupported as error:
+                assert "conflicts with another access" in str(error)
+                return True
+    return False
+
+
+@pytest.mark.parametrize(
+    "function, config",
+    [
+        (_from_the_next_column, _FLAT_PACKETS),
+        (_from_the_next_column, _HINTED_ELEMENTS),
+        (_from_the_next_row, _HINTED_ROWS),
+        (_over_rows_that_overlap, _HINTED_ELEMENTS),
+        (_through_two_views, _FLAT_PACKETS),
+        (_through_two_views, _HINTED_ELEMENTS),
+    ],
+)
+def test_a_lane_that_reads_what_another_one_stores_is_refused(
+    function: Callable[..., None], config: dict[str, object]
+) -> None:
+    """Also where the element that both reach has two indices or two names."""
+    assert _refused_for_a_conflict(function, (torch.empty(12800),), config)
+
+
+def _beside_a_pointer(x: torch.Tensor, row: torch.Tensor, at: torch.Tensor) -> None:
+    for i, j in hl.tile(x.size()):
+        x[i, j] = x[i, j] * 2 + hl.stacktensor_like(row, at[0])[i, j]
+
+
+def _beside_one_tensor(x: torch.Tensor, y: torch.Tensor) -> None:
+    for i, j in hl.tile(x.size()):
+        x[i, j] = x[i, j] * y[i, j]
+
+
+def _beside_two_tensors(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> None:
+    for i, j in hl.tile(x.size()):
+        x[i, j] = x[i, j] * 2
+        y[i, j] = z[i, j] + 1
+
+
+def _beside_two_rows(x: torch.Tensor, rows: torch.Tensor) -> None:
+    y, z = rows[:-1], rows[1:]
+    for i, j in hl.tile(x.size()):
+        x[i, j] = x[i, j] * 2
+        y[i, j] = z[i, j] + 1
+
+
+def _beside_an_update(x: torch.Tensor, y: torch.Tensor) -> None:
+    for i, j in hl.tile(x.size()):
+        x[i, j] = x[i, j] * 2
+        y[i, j] = y[i, j] + 1
+
+
+def _beside_a_list(x: torch.Tensor, others: list[torch.Tensor]) -> None:
+    for i, j in hl.tile(x.size()):
+        x[i, j] = x[i, j] * 2
+        others[0][i, j] = others[1][i, j] + 1
+
+
+_MEMORY = torch.empty(129, 64)
+_X, _Y, _Z = torch.empty(128, 64), torch.empty(128, 64), torch.empty(128, 64)
+_OVERLAPPING = torch.empty(62 * 127 + 64).as_strided((128, 64), (62, 1))
+
+
+# (Both configs: each has a rule of its own, and either one alone would admit any of
+# these kernels.)
+@pytest.mark.parametrize("config", [_FLAT_PACKETS, _HINTED_ELEMENTS])
+@pytest.mark.parametrize(
+    "function, args",
+    [
+        pytest.param(
+            _beside_a_pointer,
+            (_X, _Y, torch.empty(1, dtype=torch.uint64)),
+            id="memory behind a pointer",
+        ),
+        pytest.param(
+            _beside_one_tensor, (_MEMORY[:-1], _MEMORY[1:]), id="its next rows"
+        ),
+        pytest.param(_beside_one_tensor, (_X, _X), id="itself"),
+        pytest.param(
+            _beside_two_tensors, (_X, _MEMORY[:-1], _MEMORY[1:]), id="two that overlap"
+        ),
+        pytest.param(_beside_two_rows, (_X, _MEMORY), id="two views that overlap"),
+        pytest.param(_beside_an_update, (_X, _OVERLAPPING), id="rows that overlap"),
+        pytest.param(_beside_a_list, (_X, [_MEMORY[:-1], _MEMORY[1:]]), id="a list"),
+    ],
+)
+def test_an_update_beside_memory_that_may_be_shared_is_refused(
+    function: Callable[..., None], args: tuple[object, ...], config: dict[str, object]
+) -> None:
+    """Also where the other tensors overlap each other alone: their accesses have the
+    same lanes as the ones of ``x``."""
+    assert _refused_for_a_conflict(function, args, config)
+
+
+@pytest.mark.parametrize("config", [_FLAT_PACKETS, _HINTED_ELEMENTS])
+def test_an_update_beside_tensors_of_their_own_memory_compiles(
+    config: dict[str, object],
+) -> None:
+    assert not _refused_for_a_conflict(_beside_one_tensor, (_X, _Y), config)
+    assert not _refused_for_a_conflict(_beside_two_tensors, (_X, _Y, _Z), config)
+    # Two tensors that nothing stores may share their memory, and rows that overlap.
+    assert not _refused_for_a_conflict(_beside_one_tensor, (_X, _OVERLAPPING), config)
+    # Nothing holds these calls to what the binding knows of ``x`` and ``y``.
+    for calls in (
+        "a module exported without its storage facts",
+        "an Inductor graph's calls",
+    ):
+        assert _refused_for_a_conflict(_beside_one_tensor, (_X, _Y), config, calls)
+        assert not _refused_for_a_conflict(_double_in_place.fn, (_X,), config, calls)
+
+
+def test_rows_moved_through_two_views_wait_for_each_other() -> None:
+    """``above`` and ``below`` start at two addresses, which no index tells."""
+    kernel = helion.kernel(
+        _through_two_views, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    config = {
+        "block_sizes": [32, 64],
+        "num_threads": [8, 64],
+        "flatten_loops": [True],
+        "cute_vector_widths": [1, 4],
+    }
+    with cpu_render_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated((torch.empty(12800),))
+        code = bound.to_code(helion.Config.from_dict(config))
+    load, barrier, store = (
+        code.index(text)
+        for text in ("below.iterator", "sync_threads()", "above.iterator")
+    )
+    assert load < barrier < store
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("kernel, config", _IN_PLACE_CONFIGS)
+def test_an_update_in_place_matches_eager(
+    kernel: helion.Kernel, config: dict[str, object]
+) -> None:
+    x = torch.randn(128, 100, device=CUDA_DEVICE)
+    if kernel is _double_in_place:
+        expected = x * 2
+    else:
+        expected = x - x.sum(-1, keepdim=True) / 100
+    bound = kernel._bind_isolated((x,))
+    bound.compile_config(helion.Config.from_dict(config))(x)
+    torch.testing.assert_close(x, expected)

@@ -48,6 +48,8 @@ from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_LANE_ORDERED_ATTR
 from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
+from ...device_function import DeviceFunction
+from ...host_function import NoCurrentFunction
 from .._ast_pass_utils import HELION_ROW_COPY_ALIASES_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import _rw_reads
@@ -60,8 +62,10 @@ from .._ast_pass_utils import names_read
 from ..access_regions import access_address
 from ..address_maps import Load
 from ..cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from ..lane_memory_order import device_ir_stores_stand_alone
 from ..packet_access import match_packet_access
 from ..reduce_call import CLUSTER_REDUCES
+from ..state import cute_codegen_state
 from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import _find_lane_reduce_call
 from .markers import _is_lane_reduce_marker_assign
@@ -970,8 +974,37 @@ def _scope_packet(scope: LaneScope) -> tuple[str, str] | None:
     return None
 
 
+def tensors_apart() -> frozenset[str]:
+    """The tensor arguments of a kernel each of whose stored elements has one index
+    and one name, else none.
+
+    The proofs over two accesses compare indices of one tensor.  An element that
+    another index or another tensor reaches as well looks like two:
+
+        x = memory.as_strided((128, 100), (98, 1))  # x[0, 98] is x[1, 0]
+        above, below = x[:-1], x[1:]                # above[1, 0] is below[0, 0]
+
+    One such tensor is enough for none, also where the other ones have no such
+    element: a config that is refused for ``x`` can have the accesses of ``below``
+    and ``above`` in the wrong order as well.
+    """
+    try:
+        function = DeviceFunction.current()
+    except NoCurrentFunction:
+        return frozenset()  # The passes' own unit tests.
+    known = cute_codegen_state(function.codegen)
+    if known.stored_elements_lie_apart is None:
+        known.stored_elements_lie_apart = device_ir_stores_stand_alone(
+            function.codegen.codegen_graphs, one_index=True
+        )
+    if not known.stored_elements_lie_apart:
+        return frozenset()
+    # (One that a lowering added is a workspace that the host wrapper allocates.)
+    return frozenset(argument.name for argument in function._tensor_args.values())
+
+
 def _hinted_scalar_loads(node: ast.AST) -> frozenset[int]:
-    """Cache-hinted single-element loads in a scalar register tile.
+    """Cache-hinted loads of a single element.
 
     The emitter spells a scalar pointer load with a hint as cute.arch.load.
     Unsigned carriers can hold several packed elements.

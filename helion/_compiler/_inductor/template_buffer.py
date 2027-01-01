@@ -858,8 +858,25 @@ class HelionTemplateBuffer(TemplateBuffer):
                 bk_cache[fusion_key] = cfg
         else:
             # A config the binding already has (an eager call tuned or set it)
-            # stays, as before, though the render may refuse it.
-            cfg = self._taken(bk._config_in_place)
+            # stays, unless no one set it and the render refuses it: a call may
+            # know more of its tensors than a graph of its inputs, as that no two
+            # of them overlap, and its search may try configs that the graph
+            # cannot run.
+            _, was_set = in_place = bk._config_in_place
+            cfg = self._taken(in_place)
+            if (
+                cfg is not None
+                and not was_set
+                and bk.reads_inductor_call_facts
+                and not self._renders(cfg)
+            ):
+                log.info(
+                    "This compiled function cannot have the config of the calls of "
+                    "%s, %s, and chooses another one",
+                    self._helion_kernel.name,
+                    cfg,
+                )
+                cfg = None
             tuned = self._tuned_config_cache.get(bk)
             if cfg is None and tuned is not None:
                 cfg = tuned.get(facts)

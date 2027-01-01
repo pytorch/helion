@@ -42,6 +42,12 @@ def _total_in_place(x: torch.Tensor) -> None:
         x[r, :] = torch.cumsum(x[r, :], dim=1)
 
 
+def _total_beside_a_stored_element(x: torch.Tensor, out: torch.Tensor) -> None:
+    """Every column of ``out`` reads the first one, which the row's store writes."""
+    for r in hl.tile(x.size(0)):
+        out[r, :] = torch.cumsum(x[r, :], dim=1) + out[r, 0][:, None]
+
+
 def _plus(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """The sum, by a keyword."""
     return torch.sub(a, b, alpha=-1)
@@ -274,15 +280,25 @@ def test_values_that_the_threads_keep_for_a_reduction(threads: int) -> None:
 
 def test_a_kernel_refused_with_packets_keeps_its_lanes() -> None:
     """300 columns on 512 threads: an element to a thread, or packets.  A loop over the
-    elements of a thread is refused for a row that is loaded with a policy and stored in
-    place."""
-    bound = _bound(_total_in_place, 300)
-    refused = _config(bound, 512, 4, 2, load_eviction_policies=["first"])
+    elements of a thread is refused where all of them read an element that one of them
+    stores."""
+    bound = _bound(_total_beside_a_stored_element, 300)
+    refused = _config(bound, 512, 4, 2)
     assert _plan(bound, refused) == (64, 4, 2, 1)
     code = _device_code(bound, refused)
     assert "scan_prefixes" not in code and "range" not in code
     # The kernels after it are generated with packets again.
+    bound = _bound(_total, 300)
     assert "scan_prefixes" in _device_code(bound, _config(bound, 512, 4, 2))
+
+
+@pytest.mark.parametrize("policy", ["", "first"])
+def test_a_row_loaded_with_a_policy_and_stored_in_place_takes_packets(
+    policy: str,
+) -> None:
+    bound = _bound(_total_in_place, 300)
+    config = _config(bound, 512, 4, 2, load_eviction_policies=[policy])
+    assert "scan_prefixes" in _device_code(bound, config)
 
 
 def test_the_seeds_and_the_default_scan_in_packets() -> None:

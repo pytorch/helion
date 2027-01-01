@@ -401,6 +401,9 @@ class CuteCodegenState:
     # The storages that the kernel only loads from, None until the first question
     # (``memory_ops._cute_only_loaded``).
     storages_never_written: frozenset[torch.UntypedStorage] | None = None
+    # Whether each element that the kernel stores has one index and one name, None
+    # until the first question (``lane_loops.statements.tensors_apart``).
+    stored_elements_lie_apart: bool | None = None
     # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
     # emptied when the host wrapper does not bake the tensor layouts
     # (``CuteBackend.finalize_host_statements``).

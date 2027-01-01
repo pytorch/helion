@@ -469,9 +469,12 @@ _X = torch.empty(3, 64)
         ),
         # The last chunk has a store for each element behind the packets.
         pytest.param(_a_row_behind_the_next_elements, _rows_of(70), id="a_last_chunk"),
-        # A single element with a hint is no plain load, which the lane checks know.
+        # The lane checks know the element of a load with a hint only if no other one
+        # lies at its address. The last 4 of each row are the first ones of the next.
         pytest.param(
-            _a_reload_with_a_cache_hint, (_X, torch.empty(3, 64)), id="a_cache_hint"
+            _a_reload_with_a_cache_hint,
+            (torch.empty(184).as_strided((3, 64), (60, 1)), torch.empty(3, 64)),
+            id="a_cache_hint",
         ),
     ],
 )
@@ -483,6 +486,25 @@ def test_a_row_that_may_miss_the_store_is_refused(
         bound = cpu_bind(kernel, args)
         with pytest.raises(exc.BackendUnsupported, match="barrier order"):
             bound.to_code(config)
+
+
+def test_an_element_with_a_cache_hint_loads_behind_its_store() -> None:
+    config = helion.Config.from_dict({**_WHOLE_ROWS, "block_sizes": [4]})
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_a_reload_with_a_cache_hint, (_X, torch.empty(3, 64)))
+        code = bound.to_code(config)
+    assert _accesses(code, "x") == "packet load, store, load"
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_an_element_with_a_cache_hint_matches_eager() -> None:
+    x, y = torch.randn(3, 64, device=DEVICE), torch.empty(3, 64, device=DEVICE)
+    expected = -x
+    config = helion.Config.from_dict({**_WHOLE_ROWS, "block_sizes": [4]})
+    _a_reload_with_a_cache_hint.bind((x, y)).compile_config(config)(x, y)
+    assert torch.equal(x, expected)
+    assert torch.equal(y, expected)
 
 
 @pytest.mark.cuda
