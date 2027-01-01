@@ -1182,7 +1182,8 @@ class Settings(_Settings):
         ),
         "autotune_accuracy_check": (
             "If True, validate candidate configs against the baseline kernel output "
-            "before accepting them during autotuning. Unless autotune_baseline_fn is "
+            "before accepting them during autotuning. Checked and unchecked searches "
+            "have separate cache keys. Unless autotune_baseline_fn is "
             "set, the baseline is the output of the config the kernel runs by default "
             "(a compiler-promoted default when there is one, else the conservative "
             "autotuning reference, which is also the fallback when the promoted "

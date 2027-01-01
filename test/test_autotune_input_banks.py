@@ -915,7 +915,9 @@ def test_bank_timing_version_rekeys_every_bank_search_and_no_other(monkeypatch, 
         monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", regime)
         monkeypatch.setenv("HELION_AUTOTUNE_FINAL_L2_FLUSH", regime)
         search = SimpleNamespace(
-            settings=Settings(autotune_benchmark_input_banks=count),
+            settings=Settings(
+                autotune_benchmark_input_banks=count, autotune_accuracy_check=True
+            ),
             cache_policy=lambda: flash_policy(count),
             _benchmark_provider_cls=LocalBenchmarkProvider,
             _benchmark_prelude=None,
@@ -933,8 +935,13 @@ def test_bank_timing_version_rekeys_every_bank_search_and_no_other(monkeypatch, 
             else f"helion.benchmark_input_banks.v1:{count}"
         )
         stamp = b"" if version is None else b"helion.bank_timing.v%d\0" % version
-        return hashlib.sha256(
+        digest = hashlib.sha256(
             b"helion.input_clone.v6\0" + stamp + payload.encode()
+        ).hexdigest()
+        if flash:
+            return digest
+        return hashlib.sha256(
+            b"helion.input_clone.v6\0helion.accuracy.default.v1\0" + digest.encode()
         ).hexdigest()
 
     current = local_cache._BANK_TIMING_VERSION

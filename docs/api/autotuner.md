@@ -479,9 +479,14 @@ An ordinary kernel's entry in the default cache, `LocalAutotuneCache` (and in
 `autotune_config_filter` or an `autotune_benchmark_fn`. It is not keyed by what they do:
 after an edit of one, tune the kernel again with `kernel.autotune(args)`.
 
-That entry is not keyed by the search either. A result that
-`LFBOTreeSearch` stored there at `quick` effort is still a hit and is used as stored;
-the new default runs when a kernel is tuned for the first time or again
+For ordinary kernels, default and unchecked searches used to share a key.
+Both now miss the old key because it could name an unchecked winner.
+Retune affected kernels once. Use an empty directory for a new AOT
+collection. CuTe flash searches already recorded the accuracy setting.
+
+An entry written under the current policy can serve another search algorithm.
+For example, a result that `LFBOTreeSearch` stored at `quick` effort can still
+be a hit. The new default runs when a kernel is tuned for the first time or again
 (`HELION_FORCE_AUTOTUNE=1`, `kernel.autotune(args)`, another `HELION_CACHE_DIR`). A CuTe
 kernel with the flash search surface keys its entry by the search and its arguments:
 where its default search is now `HeuristicSearch` it is tuned once more, and its

@@ -417,15 +417,20 @@ def test_best_of_k_rebench_and_aot_measure_time_inside_the_block() -> None:
 def test_searches_with_the_sweep_keep_their_winners_apart() -> None:
     def key(sweep: bool, **kwargs: object) -> str:
         search = SimpleNamespace(
-            settings=Settings(autotune_l2_flush_sweep=sweep),
+            settings=Settings(
+                autotune_l2_flush_sweep=sweep, autotune_accuracy_check=True
+            ),
             _benchmark_provider_cls=LocalBenchmarkProvider,
             _benchmark_prelude=None,
             _search_policy_cacheable=True,
         )
         return _search_policy_hash(search, cute_flash_search_enabled=False, **kwargs)
 
-    # every key of a search without the sweep stays what it was
-    assert key(False) == _hash_search_policy(b"")
+    # Without a sweep the only extra partition is the accuracy check.
+    checked = _hash_search_policy(
+        b"helion.accuracy.default.v1\0" + _hash_search_policy(b"").encode()
+    )
+    assert key(False) == checked
     assert key(True) != key(False)
     assert key(True) == key(True)
     # an explicit AOT artifact keeps its stable identifier

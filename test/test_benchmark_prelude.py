@@ -2115,7 +2115,9 @@ def test_a_search_behind_a_prelude_reads_in_the_worker(
         prelude: BenchmarkPrelude | None, regime: str = "flush"
     ) -> tuple[str, bool]:
         stand_in = SimpleNamespace(
-            settings=Settings(autotune_prelude_regime=regime),
+            settings=Settings(
+                autotune_prelude_regime=regime, autotune_accuracy_check=True
+            ),
             _benchmark_provider_cls=LocalBenchmarkProvider,
             _benchmark_prelude=prelude,
             _search_policy_cacheable=True,
@@ -2123,11 +2125,14 @@ def test_a_search_behind_a_prelude_reads_in_the_worker(
         key = _search_policy_hash(stand_in, cute_flash_search_enabled=False)
         return key, stand_in._search_policy_cacheable
 
-    # A search without a prelude keeps its key (the one-bank key of every
-    # default search); one behind a prelude whose function has no source to
+    # A search without a prelude uses the checked one-bank key.
+    # One behind a prelude whose function has no source to
     # name it by (a builtin) gets a key of its own each time and stays out
     # of the automatic cache.
-    assert policy(None) == (_hash_search_policy(b""), True)
+    checked = _hash_search_policy(
+        b"helion.accuracy.default.v1\0" + _hash_search_policy(b"").encode()
+    )
+    assert policy(None) == (checked, True)
     assert policy(prelude)[0] != policy(None)[0]
     assert policy(prelude)[0] != policy(prelude)[0]
     assert not policy(prelude)[1]

@@ -71,8 +71,9 @@ def test_accuracy_policy_composes_with_bank_and_finalist_keys(
     assert strict_key != key(loose)
     assert strict_key != key(None)
     assert strict_key != key(strict, bank_count=3 if banks == 1 else 1)
-    assert key(strict, enabled=False) == key(None)
-    assert key(loose, enabled=False) == key(None)
+    unchecked = key(None, enabled=False)
+    assert unchecked != key(None)
+    assert key(strict, enabled=False) == key(loose, enabled=False) == unchecked
 
 
 @pytest.mark.parametrize("explicit_aot", [False, True])
@@ -95,7 +96,18 @@ def test_default_key_excludes_explicit_tolerances_and_custom_baselines(explicit_
     }
     keys = {default, key(**custom), *(key(**{k: v}) for k, v in custom.items())}
     assert len(keys) == 4
-    assert default == hashlib.sha256(b"helion.input_clone.v6\0").hexdigest()
+    legacy = hashlib.sha256(b"helion.input_clone.v6\0").hexdigest()
+    disabled = key(autotune_accuracy_check=False)
+    assert len({legacy, default, disabled}) == 3
+    # Both policies can still reuse their own entries in later searches.
+    for enabled, expected in ((False, disabled), (True, default)):
+        fresh = _search(None, banks=1, enabled=enabled)
+        assert (
+            _search_policy_hash(
+                fresh, cute_flash_search_enabled=False, explicit_aot=explicit_aot
+            )
+            == expected
+        )
     assert (
         len(
             {
@@ -177,18 +189,33 @@ def test_accuracy_check_preserves_clone_and_timing_partitions(monkeypatch):
     assert _search_policy_hash(search, cute_flash_search_enabled=False) not in keys
 
     # The clone version protects one-bank searches even without AccuracyCheck.
-    # Disabling a configured check reaches that same current policy.
+    # Both policies must miss the old entry, which could be unchecked.
     baseline = _search(None, banks=1)
-    expected = hashlib.sha256(b"helion.input_clone.v6\0").hexdigest()
-    assert _search_policy_hash(baseline, cute_flash_search_enabled=False) == expected
+    legacy = hashlib.sha256(b"helion.input_clone.v6\0").hexdigest()
+
+    def expected(policy):
+        return hashlib.sha256(
+            b"helion.input_clone.v6\0helion.accuracy."
+            + policy
+            + b".v1\0"
+            + legacy.encode()
+        ).hexdigest()
+
+    assert _search_policy_hash(baseline, cute_flash_search_enabled=False) == expected(
+        b"default"
+    )
     baseline.settings = baseline.settings.copy(
         autotune_accuracy_check=False,
         autotune_baseline_accuracy_check_fn=check,
     )
-    assert _search_policy_hash(baseline, cute_flash_search_enabled=False) == expected
+    assert _search_policy_hash(baseline, cute_flash_search_enabled=False) == expected(
+        b"disabled"
+    )
 
     baseline.settings = baseline.settings.copy(
         autotune_accuracy_check=True,
         autotune_baseline_accuracy_check_fn=lambda actual, reference: None,
     )
-    assert _search_policy_hash(baseline, cute_flash_search_enabled=False) != expected
+    assert _search_policy_hash(baseline, cute_flash_search_enabled=False) != expected(
+        b"default"
+    )
