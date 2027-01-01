@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -463,7 +464,13 @@ def test_a_repeated_value_is_added_once_per_lane_of_both_loops() -> None:
         bound = cpu_bind(repeated_and_own_row_sums, args)  # pyrefly: ignore[bad-argument-type]
         source = bound.to_code(column_tile_config(8, 4))
     outer = [loop for loop in _vector_loops(source) if "range_constexpr(8)" in loop]
-    assert any("_cute_lane_value(load_1, lane_1, vec_lane_1)" in loop for loop in outer)
+    # The order in which the operands were traced can rename the load.
+    # Check that the value indexed by the outer loop reaches the inner one.
+    assert any(
+        (read := re.search(r"(\w+) = _lane_unroll_loads_\d+\[lane_1\]", loop))
+        and f"_cute_lane_value({read[1]}, lane_1, vec_lane_1)" in loop
+        for loop in outer
+    )
 
 
 def test_a_sequence_of_reductions_folds_a_repeated_value_by_itself() -> None:

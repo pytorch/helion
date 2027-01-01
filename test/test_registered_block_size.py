@@ -75,7 +75,7 @@ def _one_call_for_a_constant_or_an_argument(x: torch.Tensor, k: int) -> None:
     sizes = WIDTH, k, k
     for _ in hl.grid(1):
         for step in hl.static_range(1, 3):
-            # The call is typed with ``WIDTH``, and each step asks for ``k``.
+            # Both steps select k. The unselected WIDTH cannot fix the size.
             n = sizes[step]
             block = hl.register_block_size(n, n)
             for tile in hl.tile(x.size(0), block_size=block):

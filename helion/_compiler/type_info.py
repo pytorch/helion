@@ -667,15 +667,71 @@ def _register_host_operator_allocation(inputs: object, result: object) -> None:
 
 
 @functools.cache
-def _native_schema_allocates(name: str) -> bool:
-    # Exclude conditional-copy/view schemas even when their traced result copied.
-    schemas = [
+def _non_out_schemas(name: str) -> tuple[torch.FunctionSchema, ...]:
+    return tuple(
         schema
         for schema in torch._C._jit_get_schemas_for_operator(f"aten::{name}")
         if not any(argument.is_out for argument in schema.arguments)
-    ]
+    )
+
+
+@functools.cache
+def _native_schema_allocates(name: str) -> bool:
+    # Exclude conditional-copy/view schemas even when their traced result copied.
+    schemas = _non_out_schemas(name)
     return bool(schemas) and all(
         result.alias_info is None for schema in schemas for result in schema.returns
+    )
+
+
+def _tensor_updates_only_self(fn: object) -> bool:
+    """A native update whose other operands are read without escaping."""
+    if type(fn) is not types.MethodDescriptorType:
+        return False
+    name = fn.__name__
+    # set_ writes only self in the schema but can install the source
+    # operand's storage. Later writes would then reach that operand.
+    if name == "set_" or getattr(_NATIVE_TENSOR_CLASS, name, None) is not fn:
+        return False
+    schemas = _non_out_schemas(name)
+    return bool(schemas) and all(
+        schema.arguments
+        and (receiver := schema.arguments[0].alias_info) is not None
+        and receiver.is_write
+        and all(arg.alias_info is None for arg in schema.arguments[1:])
+        for schema in schemas
+    )
+
+
+def _tensor_call_reads(fn: object, *, result_read: bool) -> bool:
+    """A native call without out= that cannot mutate or expose its inputs.
+
+    If only the result's value is used, views and conditional copies are
+    safe too. Otherwise every possible overload must return fresh storage.
+    """
+    if fn is abs:
+        return True
+    if type(fn) is _NATIVE_OP_OVERLOAD:
+        op = cast("OpOverload", fn)
+        if not _registry_unpatched(op) or not _dispatches_natively(op):
+            return False
+        schemas = (op._schema,)
+    else:
+        if type(fn) is types.BuiltinFunctionType:
+            if getattr(torch._C._VariableFunctions, fn.__name__, None) is not fn:
+                return False
+        elif type(fn) is types.MethodDescriptorType:
+            if getattr(_NATIVE_TENSOR_CLASS, fn.__name__, None) is not fn:
+                return False
+            if result_read and fn.__name__ in HOST_DTYPE_CASTS:
+                return True
+        else:
+            return False
+        schemas = _non_out_schemas(fn.__name__)
+    return bool(schemas) and all(
+        not schema.is_mutable
+        and (result_read or all(r.alias_info is None for r in schema.returns))
+        for schema in schemas
     )
 
 
@@ -745,7 +801,7 @@ _HELPER_METADATA = frozenset(
 
 
 @functools.lru_cache(maxsize=256)
-def _stride_helper_body(code: types.CodeType) -> tuple[ast.AST, ...]:
+def _helper_body(code: types.CodeType) -> tuple[ast.AST, ...]:
     """Inspect the code we call, without following user __wrapped__ attributes."""
     try:
         tree = ast.parse(dedent(getsource(code)))
@@ -760,6 +816,23 @@ def _stride_helper_body(code: types.CodeType) -> tuple[ast.AST, ...]:
     return ()
 
 
+def _torch_global(
+    fn: types.FunctionType, local_names: set[str], node: ast.expr
+) -> object:
+    """Resolve a global or a torch attribute without invoking user code."""
+    if isinstance(node, ast.Name) and node.id not in local_names:
+        return fn.__globals__.get(node.id, fn.__builtins__.get(node.id))
+    if isinstance(node, ast.Attribute):
+        owner = _torch_global(fn, local_names, node.value)
+        if (
+            owner is torch
+            or owner is _NATIVE_TENSOR_CLASS
+            or any(type(owner) is cls for cls in _TORCH_OPS_LOOKUP_TYPES)
+        ):
+            return getattr_static(owner, node.attr, None)
+    return None
+
+
 def _is_stride_arithmetic(fn: types.FunctionType) -> bool:
     """Allow arithmetic on known operands and direct metadata reads.
 
@@ -767,7 +840,7 @@ def _is_stride_arithmetic(fn: types.FunctionType) -> bool:
     expose its type even in a helper that also calls native tensor methods.
     """
     code = fn.__code__
-    body = _stride_helper_body(code)
+    body = _helper_body(code)
     if (
         not body
         or type(fn.__globals__) is not dict
@@ -776,19 +849,6 @@ def _is_stride_arithmetic(fn: types.FunctionType) -> bool:
         return False
 
     local_names = {*code.co_varnames, *code.co_freevars}
-
-    def global_value(node: ast.expr) -> object:
-        if isinstance(node, ast.Name) and node.id not in local_names:
-            return fn.__globals__.get(node.id, fn.__builtins__.get(node.id))
-        if isinstance(node, ast.Attribute):
-            owner = global_value(node.value)
-            if (
-                owner is torch
-                or owner is _NATIVE_TENSOR_CLASS
-                or any(type(owner) is cls for cls in _TORCH_OPS_LOOKUP_TYPES)
-            ):
-                return getattr_static(owner, node.attr, None)
-        return None
 
     def dimension(node: ast.expr) -> bool:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
@@ -806,7 +866,7 @@ def _is_stride_arithmetic(fn: types.FunctionType) -> bool:
             case ast.Attribute(value=value, attr="shape" | "ndim"):
                 return arithmetic(value)
             case ast.Call(func=func, args=args, keywords=keywords):
-                callee = global_value(func)
+                callee = _torch_global(fn, local_names, func)
                 if any(callee is op for op in (min, max, abs, sum)):
                     return not keywords and all(map(arithmetic, args))
                 if args and any(callee is read for read in _STRIDE_READS):
@@ -1236,7 +1296,7 @@ _RESTRIDES = frozenset(
 )
 
 
-class _HostWrites(TorchDispatchMode):
+class _TensorWrites(TorchDispatchMode):
     """Collect actual mutable operands, including out= and Python wrappers, and the
     storages of the tensors that a call restrides."""
 
@@ -1366,7 +1426,7 @@ def _called_on_proxies(
     reads = _TensorsReadAsNumbers() if host_tensors else None
     with (
         reads or contextlib.nullcontext(),
-        _HostWrites(env.host_written_tensors, env.restrided_storages)
+        _TensorWrites(env.host_written_tensors, env.restrided_storages)
         if origin.is_host()
         else contextlib.nullcontext(),
     ):
@@ -1548,6 +1608,12 @@ class TypeInfo:
                 origin,
                 cls._unpack_example(enumerate(value), origin),
                 original_value=value,
+            )
+        if type(value) is _GeneratorTuple:
+            return GeneratorType(
+                origin,
+                tuple(cls._unpack_example(enumerate(value), origin)),
+                value._identity,
             )
         if type(value) is tuple:
             # TODO(jansel): track specializations
@@ -4094,6 +4160,11 @@ class CollectionType(TypeInfo):
             for child in self._nested_collections()
         )
 
+    def contains_generator(self) -> bool:
+        return isinstance(self, GeneratorType) or any(
+            child.contains_generator() for child in self._nested_collections()
+        )
+
     def mark_approximate_contents(
         self, *, length_projection_safe: bool | None = None
     ) -> None:
@@ -4487,7 +4558,8 @@ class SequenceType(CollectionType):
             if nested is not None:
                 return nested
             return functools.reduce(lambda a, b: a.merge(b), items)
-        # Tuple/List indexing with non-literal indices (e.g., from hl.static_range)
+        # Static iteration already supplies a literal index. An index
+        # computed at runtime still needs a uniform element type.
         if self.python_type in (tuple, list) and isinstance(key, SymIntType):
             env = CompileEnvironment.current()
             if _symint_free_symbols(key.value) <= env.specialized_vars:
@@ -4565,6 +4637,95 @@ class SequenceType(CollectionType):
         return self._preserve_identity(
             self._maybe_tuple([x.tree_map(fn) for x in self.element_types])
         )
+
+
+class _GeneratorIdentity:
+    """Which generator a ``_GeneratorTuple`` is.  pytree keeps it
+    as the context of the node, so that the copies of a generator that a
+    branch or a loop on the device lifts are the same generator.  Any two
+    compare equal: pytree compares the contexts of two trees to match their
+    structure, and generators at the same places match."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _GeneratorIdentity)
+
+    def __hash__(self) -> int:
+        return hash(_GeneratorIdentity)
+
+
+# A tuple subclass keeps an attribute of its own only in a ``__dict__``:
+# nonempty ``__slots__`` are not supported for it.
+class _GeneratorTuple(tuple):  # noqa: SLOT001
+    """Materialized device generator, with Python truth and identity.
+
+    The elements still run at construction (KNOWN_GAPS.md,
+    generator-expression-evaluated-where-it-is-written). Rebuilding
+    this value through a pytree preserves its identity.
+    """
+
+    _identity: _GeneratorIdentity
+
+    def __new__(
+        cls, values: Iterable[object], identity: _GeneratorIdentity | None = None
+    ) -> Self:
+        result = super().__new__(cls, values)
+        result._identity = _GeneratorIdentity() if identity is None else identity
+        return result
+
+    def __bool__(self) -> bool:
+        return True
+
+    def same_generator(self, other: object) -> bool:
+        return isinstance(other, _GeneratorTuple) and other._identity is self._identity
+
+    def __eq__(self, other: object) -> bool:
+        return self.same_generator(other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self.same_generator(other)
+
+    def __hash__(self) -> int:
+        return id(self._identity)
+
+
+class GeneratorType(SequenceType):
+    """Keep the identity of an eager device generator across proxy calls."""
+
+    def __init__(
+        self,
+        origin: Origin,
+        element_types: tuple[TypeInfo, ...],
+        identity: _GeneratorIdentity | None = None,
+    ) -> None:
+        super().__init__(origin, element_types)
+        self.identity = _GeneratorIdentity() if identity is None else identity
+
+    def _maybe_tuple(self, x: list[_T]) -> _GeneratorTuple:
+        return _GeneratorTuple(x, self.identity)
+
+    def truth_value(self) -> bool:
+        return True
+
+    def propagate_unary(self, op: ast.unaryop, origin: Origin) -> TypeInfo:
+        if isinstance(op, ast.Not):
+            return LiteralType(origin, False)
+        return super().propagate_unary(op, origin)
+
+    def propagate_setitem(
+        self, key: TypeInfo, value: TypeInfo, origin: Origin
+    ) -> TypeInfo:
+        raise exc.TypeInferenceError(
+            "TypeError: 'generator' object does not support item assignment"
+        )
+
+    def merge(self, other: TypeInfo, var_name: str | None = None) -> TypeInfo:
+        # Each pass constructs a fresh value. Keep aliases of this pass
+        # together, including inside containers.
+        if isinstance(other, GeneratorType):
+            return other
+        return super().merge(other, var_name)
 
 
 class DictType(CollectionType):
@@ -5702,6 +5863,10 @@ def _item_pairs(left: object, right: object) -> list[tuple[object, object]] | No
     with them, whichever pair Python reaches first."""
     if left is right:
         return []
+    if type(left) is _GeneratorTuple or type(right) is _GeneratorTuple:
+        return (
+            [] if type(left) is _GeneratorTuple and left.same_generator(right) else None
+        )
     sequences = [isinstance(value, (tuple, list)) for value in (left, right)]
     if all(sequences):
         assert isinstance(left, (tuple, list)) and isinstance(right, (tuple, list))

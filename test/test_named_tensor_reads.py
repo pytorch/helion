@@ -21,6 +21,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.host_function import CompilerState
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -31,9 +32,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-# Every test reads a kernel's generated code: it compares the code with a
-# twin's or runs it in Triton's CPU interpreter.  Reference mode builds no
-# code: it runs the kernel's Python, where a name is the tensor.
+# These tests inspect tensor provenance or the code generated from it.
+# Reference mode runs the kernel's Python, where a name is the tensor.
 pytestmark = [
     pytest.mark.cpu_only,
     skipIfRefEagerMark("reads generated code, which ref mode does not build"),
@@ -42,6 +42,30 @@ pytestmark = [
 # One render a kernel, tensor and shape mode: twins are shared between the
 # cases.
 _CODES: dict[tuple[str, str, bool], tuple[str, str]] = {}
+
+
+def test_a_join_can_revisit_a_copy_but_must_distinguish_views() -> None:
+    state = CompilerState()
+    source = value = torch.empty(4)
+    for _ in range(8):
+        # An in-place method in a branch returns its copy of the input.
+        copy = torch.empty_like(value)
+        state.record_ssa_copy(copy, (value,))
+        state.named_copies[copy.untyped_storage()] = copy
+        joined = torch.empty_like(value)
+        state.record_ssa_copy(joined, (value, copy))
+        value = joined
+    assert state.ssa_source(value) is source
+    assert state.named_tensor(value) is source
+
+    # These leaves have one storage but are different tensor objects.
+    other = source.view_as(source)
+    mixed = torch.empty_like(value)
+    state.record_ssa_copy(mixed, (value, other))
+    assert state.ssa_source(mixed) is None
+    assert state.named_tensor(mixed) is mixed
+    # The later ambiguous join also invalidates its inputs.
+    assert state.ssa_source(value) is None
 
 
 def _vector() -> torch.Tensor:

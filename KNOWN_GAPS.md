@@ -1216,23 +1216,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   e += x[tile_m, 1]  # c keeps the old value: `+=` is lowered as `e = e + y`
   ```
 
-  A `for` loop over a tuple or list display binds its target by an
-  assignment of the first kind where the element is a name, so an update
-  through the target does not reach the element:
-
-  ```python
-  f = x[tile_m, 1] + 0.0
-  for v in (e, f):
-      v.add_(1.0)  # e and f keep their values
-  ```
-
-  Measured on the generated code at the default config, executed on the CPU
-  (Triton in its interpreter, CuTe through the scalar stand-ins of
-  `helion/_testing/cute_scalar_threads.py`) on an 8 x 5 input, whose odd
-  row stride keeps CuTe from loading two columns as one vector, which the
-  stand-ins do not run: `c` in the first two forms, `e` and `f` in the
-  third, differ in 8 of 8 rows on both backends from reference mode, which
-  runs the kernel's Python and gives eager's values.
+  In both forms `c` differs from reference mode in 8 of 8 rows on both
+  backends. The generated code ran at the default config in Triton's CPU
+  interpreter and through the CuTe scalar stand-ins in
+  `helion/_testing/cute_scalar_threads.py`. The odd row stride of the
+  8 x 5 input avoids vector loads that the stand-ins do not implement.
 
   An in-place method that compiles is lowered as its functional form, by
   a twin's lowering or by a decomposition, which rebinds the one name the
@@ -1259,83 +1247,34 @@ inputs with two seeds, six element layouts and three loop layouts.
   of `+=`: a redesign of how values are kept. For a view of the tensor
   the same lowering of `+=` is
   `augmented-assignment-does-not-reach-a-views-aliases`.
-- Pinned by: `update_through_the_target_mirrored_by_an_assignment` of
-  `test/test_static_loop_elements.py`, a loop that is right because its
-  target is a copy.
-
-## static-loop-elements-evaluated-per-iteration
-
-- Area: static loop unrolling (`StaticLoopUnroller._unroll_loop`), host and
-  device code, every backend and config.
-- What is wrong: `for v in (a, b): <body>` over a tuple or list display is
-  unrolled into `v = a; <body>; v = b; <body>`, so an element is evaluated
-  where its iteration starts, behind the earlier bodies. Python evaluates
-  every element ahead of the first body. A body that changes what a later
-  element reads changes that element. Inside `for tile_m in hl.tile(m):`,
-  with `x` fp32 of m x n, `e = x[tile_m, 0] + 0.0`, `f = x[tile_m, 1] + 0.0`
-  and `acc = hl.zeros([tile_m], dtype=torch.float32)`:
-
-  ```python
-  for v in (e, f):
-      f = f * 2.0
-      acc = acc + v  # the second v is the doubled f
-  ```
-
-  ```python
-  for v in (x[tile_m, 1], e * 2.0, x[tile_m, 2] + e):
-      e = e + 1.0  # the second and the third v are computed from this e
-      acc = acc + v
-  ```
-
-  ```python
-  for v in (e, f * 2.0):
-      acc = acc + v
-      f.add_(1.0)  # or f += 1.0: the second v is (f + 1) * 2
-  ```
-
-  ```python
-  for v in (x[tile_m, 1], out[tile_m, 0]):
-      out[tile_m, 0] = v + 1.0  # the second v is loaded behind the store
-  ```
-
-  The same in host code, with `step = 3`:
-
-  ```python
-  for k in (1, step, step + 1):  # Python: 1, 3, 4
-      step = step * 2  # compiled: 1, 6, 13; with `step += 1`: 1, 4, 6
-  ```
-
-  And an assignment expression in the iterable is evaluated where its
-  element is: in `for k in (1, (step := step + 1)):` a first body that reads
-  `step` has the old one.
-
-  Measured on the generated code at the default config, executed on the CPU
-  (Triton in its interpreter, CuTe through the scalar stand-ins of
-  `helion/_testing/cute_scalar_threads.py`) against reference mode on an
-  8 x 5 input, whose odd row stride keeps CuTe from loading two columns as
-  one vector, which the stand-ins do not run: what the kernel computes from
-  the elements differs in 8 of 8 rows on both backends in each form (the
-  third with `add_` and with `+=`, the host loop with `=` and with `+=`),
-  but for the load behind a store, which differs in 8 of 8 rows on Triton
-  (the stand-ins do not run its CuTe code).
-
-  The late evaluation is right where Python's element follows the body: an
-  element that is a tensor the body updates in place, or a view of it
-  (`for v in (e, f):` or `for v in (e, f.view(-1)):` with `f += 1.0` or
-  `f.add_(1.0)` in the body).
-- Since: on `main` when this entry was added.
-- Why deferred: The unroller runs ahead of type propagation and knows
-  neither types nor aliases. Both local fixes were built and measured, and
-  each breaks loops that are right today, such as an element that must
-  follow an in-place update. A fix needs unrolling during or after type
-  propagation.
-- Pinned by: none. `test/test_static_loop_elements.py` holds the loops
-  named here that are right today, which a fix has to keep right.
+- Pinned by: none for general aliases. The loop-target case now passes
+  `target_updates_display_elements` in `test/test_static_loop_elements.py`.
+  Static iteration holds references to the tensors in a display. The
+  counted-while unroller also preserves references to a tracked scalar
+  `torch.zeros([])` counter when an alias can change the trip count.
+  See `aliased_tensor_counters`, `read_only_counter_calls` and
+  `tensor_counters_after_rebinding` in that module. For a functional
+  increment in a skipped loop, see `second-holder-reads-the-rebound-value`.
+  Other tensors still have the problem above.
 
 ## generator-expression-evaluated-where-it-is-written
 
 - Area: generator expressions in device code, every backend
-  (`WalkDeviceAST._handle_comprehension_unrolling`).
+  (`WalkDeviceAST.visit_GeneratorExp`). Nonempty generators still need a
+  common type for the iteration target and a body that types with it.
+  For example, `(x[tile] for _ in (x[tile], 1))` fails type inference.
+  A loop that holds a generator must also type with its common index,
+  so `item = (x, 1)[i]` feeding a saved generator in `hl.static_range(2)`
+  still fails, even through a helper. This check also applies when a
+  helper reads a generator nested in a tuple, list or dict, including
+  through argument expansion. Examples include `sum(*held)` for
+  `held = (g,)` and `consume(*held)` for `held = ((g,),)` when the
+  helper calls `sum(box[0])`. A generator passed directly to `sum`,
+  `tuple` or `list` as its sole argument is consumed immediately.
+  The host binding check applies to generator targets. With
+  `i = 7` on the host, `(x[tile] for i in (1, 2))` on the device raises
+  `CannotModifyHostVariableOnDevice`. A target bound from a sequence
+  of host values can still shadow a host name.
 - What is wrong: Python computes a generator's elements once, when
   something iterates it. Device code computes them where the expression
   stands and keeps them as a tuple. Inside
@@ -1352,35 +1291,30 @@ inputs with two seeds, six element layouts and three loop layouts.
   This ends in an `InternalError` (`ZeroDivisionError`) where Python
   computes `x + 2`. With `g = (x[tile] for _ in hl.static_range(2))`,
   `sum(g) + sum(g)` gives `x * 4` for Python's `x * 2`, and `len(g)` and
-  `g[0]` compute where Python raises `TypeError`. Measured with the kernel
-  bound on the CPU and its Triton code run in Triton's CPU interpreter.
-- Since: on `main` when this entry was added.
+  `g[0]` compute where Python raises `TypeError`. The same materialized
+  elements are also used on both paths through a branch and on every
+  trip of a runtime loop. For example, starting with `acc = x[tile]`,
+  `for j in range(2): acc = acc + sum(g)` gives `5 * x` for eager's
+  `3 * x`. Rebinding a free name before a branch consumes the generator
+  has no effect on its elements. The common index check can already
+  accept a tuple of records. With `item = ((x[tile],), (1,))[i]` and
+  `g = (v for v in item)`, adding `sum(g) + sum(g)` to `x[tile]` over
+  `hl.static_range(2)` gives `3*x + 2` for eager's `2*x + 1`. Measured
+  with Triton's CPU interpreter.
+- Since: reproduced on `main` at `003ebefee`, including the record case.
 - Why deferred: A fix holds the generator as a lazy iterator that is used
   up. Every consumer in the device walk and its type in type propagation
-  must then take elements one at a time, which is a redesign.
-- Pinned by: none.
-
-## comprehension-value-held-as-a-tuple
-
-- Area: list comprehension and generator expression values in device code,
-  every backend (`TypePropagation._compare`,
-  `WalkDeviceAST._handle_comprehension_unrolling`).
-- What is wrong: Type propagation types the value as a list of its
-  elements and folds `==` by elements, while device code holds a tuple.
-  In Python a list never equals a tuple and a generator equals only
-  itself. Inside a tile loop, `if [1 for _ in (1,)] == (1,)` around
-  `acc = acc + 1` adds 1 where Python adds nothing, and `== [1]` adds
-  nothing where Python adds 1. `(None for _ in (1,)) == (None,)` is true.
-  `values[0] = 2` on a comprehension value is refused where Python
-  assigns. Measured with Triton code in Triton's CPU interpreter.
-- Since: on `main` when this entry was added.
-- Why deferred: Sequence types need the kind and the generator identity of
-  their value, kept wherever a type is rebuilt. Three partial fixes were
-  built and measured, and each made the fold and the device code disagree
-  on kernels that compile and are right today.
-- Pinned by: `test/test_generate_ast.py::TestItemThatAStaticIndexSelects::
-  test_item_assignment_to_a_comprehension_value_is_refused` (the refusal
-  of the item assignment); none for the comparisons.
+  must then take elements one at a time. The position can depend on a
+  runtime branch or loop, so it must also cross graph boundaries and
+  agree for aliases of the generator. Refusing a generator consumed
+  inside a loop would break working kernels with zero or one trip.
+- Pinned by: `test_materialized_generator_compatibility` in
+  `test/test_generate_ast.py` covers the existing length and index reads.
+  `test_materialized_generator_requires_a_common_element_type`,
+  `test_materialized_generator_requires_common_enclosing_types`
+  and `test_materialized_generator_keeps_host_binding_check` there keep
+  the two-trip cases with heterogeneous inputs or a device target that
+  shadows a host name from reaching this bug.
 
 ## tensor-storage-property-taken-at-trace-time
 
@@ -2742,6 +2676,39 @@ inputs with two seeds, six element layouts and three loop layouts.
   splits that put the elements in order, those with a factor per row ran at
   0.65x to 1.63x (H100).
 - Pinned by: none.
+
+## tensor-times-a-comparison-in-a-counted-while
+
+- Area: Shared type propagation for unrolled loops, reproduced during
+  Triton CPU binding with static shapes.
+- What is wrong: For a 4 by 3 float32 tensor, this should add 4 to
+  column zero. Binding raises `TorchOpTracingError` with
+  `GuardOnDataDependentSymNode` on the second trip. The comparison
+  becomes symbolic when the type of `count` joins across iterations.
+  Addition instead of multiplication, or passing the comparison to a
+  helper for the multiplication, gives the same error.
+
+  ```python
+  for rows in hl.tile(x.size(0)):
+      i = torch.zeros([], dtype=torch.int32, device=x.device)
+      acc = x[rows, 0]
+      count = 0
+      while i < 3:
+          acc = acc + i * (count < 2)
+          i += 1
+          count += 1
+      out[rows, 0] = acc + count
+  ```
+
+- Since: Reproduced on main at `003ebefee` and `5419b83c6`.
+- Why deferred: Typing a fresh body on each trip made this bind but
+  changed a nested loop's block sizes from `[8, 2, 4, 8]` to
+  `[8, 2, 4]`. Per-trip values need to be separated from the shared
+  declaration walk without losing configuration slots for skipped
+  branches or changing their order.
+- Pinned by: None for the bind error. The configuration order is
+  covered by `test_nested_counted_whiles_keep_saved_config_positions`
+  in `test/test_cartesian_grid_codegen.py`.
 
 ## symbolic-bool-number-taken-at-a-hint
 
@@ -4557,6 +4524,39 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: none. The nonzero five-element example was reproduced on
   GB300 and compared with reference execution.
 
+## tensor-identity-after-runtime-rebinding
+
+- Area: Tensor `is` and `is not` across a device branch or loop.
+- What is wrong: With eight rows of ones and an int32 flag, Triton's
+  CPU interpreter returns negative ones for both signs. Eager returns
+  positive ones for a positive flag because no new tensor was assigned.
+
+  ```python
+  for rows in hl.tile(x.size(0)):
+      a = x[rows, 0]
+      (b,) = (a,)
+      if flag[0] < 0:
+          a = a + 1
+      out[rows, 0] = x[rows, 0] if a is b else -x[rows, 0]
+  ```
+
+  The same happens with a scalar counter initialized by
+  `i = torch.zeros([], dtype=torch.int32, device=x.device)`, then
+  `(alias,) = (i,)`, `i.add_(flag[0].int())` and
+  `while i < flag[1]: i = i + 1`, for `flag[1] = 0`.
+  With a literal bound of zero the old unroller skipped the whole
+  loop for both signs. That gave the right identity for `flag=[1]`
+  by accident. Keeping the runtime loop exposes the same identity
+  error as the dynamic bound.
+- Since: Reproduced the branch and dynamic loop on main at
+  `e07098a54` and `5419b83c6`.
+- Why deferred: A merge creates one proxy for both paths. Python
+  compares its identity while tracing, before the device chooses a
+  path. Correct identity needs a separate path-dependent relation
+  across aliases and loop iterations, plus lowering of the two
+  arms of a conditional expression with a device predicate.
+- Pinned by: none.
+
 ## second-holder-reads-the-rebound-value
 
 - Area: code generation for the merge behind a loop or branch (`_phi` in
@@ -4583,6 +4583,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   and writes through squeezed, unsqueezed and transposed views. An
   update between saving the view and binding the reduction can also
   leave two live names for the same storage.
+  The same tracking covers functional updates of a scalar counter.
+  In `skipped_counter_rebinding` in `test/test_static_loop_elements.py`,
+  `i = i + 1` separates the counter from its alias only if the loop runs.
 - What is wrong: the merge behind a loop or branch makes the old and the
   new value of a name that the statement rebinds one variable, which the
   statement writes. A second holder of the old value that is read later
@@ -8745,24 +8748,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   needs its own reach and timing study.
 - Pinned by: none.
 
-## unrolled-sequence-index-types-a-library-call-with-an-unselected-mapping
-
-- Area: shared type inference, all backends, for a device library call
-  whose keyword mapping is selected by an `hl.static_range` index.
-- What is wrong: with `options = ({"unused_keyword": 1}, {}, {})`,
-  `torch.sum(x[t], **options[i])` in `for i in hl.static_range(1, 3)`
-  should receive an empty mapping on both iterations. The type pass models
-  `options[i]` with the first mapping and raises `TorchOpTracingError` for
-  an unexpected keyword before the device walk. Binding on a CPU under
-  Triton and CuTe reports that error.
-- Since: reproduced on main at `64b6f8405` before checked keyword expansion.
-- Why deferred: arbitrary library calls can dispatch on keyword values
-  such as `dim` or `keepdim`, so dropping representative keywords can
-  infer another shape. A fix must type each selected iteration, which
-  changes compile-time specialization of working kernels.
-- Pinned by: `test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop`
-  in `test/test_cartesian_grid_codegen.py` (expected failure).
-
 ## torch-compile-unmarked-output-layout
 
 - Area: ordinary Triton and CuTe HOP results that refer to globals or
@@ -8821,7 +8806,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: device tracing of augmented assignment
   (`WalkDeviceAST.visit_AugAssign`, `helion/_compiler/device_ir.py`),
-  every backend.
+  every backend. A tracked scalar counter now handles a same-dtype
+  view with only unit axes before a counted `while`, as in
+  `tensor_counters_after_rebinding` in `test/test_static_loop_elements.py`.
 - What is wrong: device code traces `alias += y` as `alias = alias + y`,
   which rebinds the name, where eager's `Tensor.__iadd__` updates `alias` in
   place, and so the tensor it views and that tensor's other views. The

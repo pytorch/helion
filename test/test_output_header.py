@@ -118,10 +118,12 @@ _MODULES = [
         ),
         ["import math"],
     ),
-    # The variable of a comprehension or of a lambda is not followed, nor is
-    # a name that the function binds by an import: the import stays.
-    ("def f(x):\n    return [math for math in x]\n", ["import math"]),
+    # The target of a comprehension is private to it. Its first iterable
+    # and a read after the comprehension still use the outer name.
+    ("def f(x):\n    return [math for math in x]\n", []),
     ("def f(x):\n    return [math for math in math.items()]\n", ["import math"]),
+    ("def f(x):\n    return [math for math in x], math.pi\n", ["import math"]),
+    # The lambda argument and the import are not followed here.
     ("def f(x):\n    return (lambda math: math)(x)\n", ["import math"]),
     (
         "def f(x):\n    import math\n    return math.sqrt(x), [y for y in x]\n",

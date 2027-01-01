@@ -62,6 +62,13 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
 
     current: dict[str, tuple[int, ...]] = {"block": (0, 0, 0), "thread": (0, 0, 0)}
 
+    def maximum(left: float, right: float, *, propagate_nan: bool) -> float:
+        if math.isnan(left):
+            return left if propagate_nan else right
+        if math.isnan(right):
+            return right if propagate_nan else left
+        return max(left, right)
+
     def launcher(
         kernel: Callable[..., None],
         grid: tuple[int, ...],
@@ -104,7 +111,11 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
         "cute": SimpleNamespace(
             kernel=lambda function: function,
             math=SimpleNamespace(
-                ceil=math.ceil, floor=math.floor, trunc=math.trunc, roundeven=round
+                max=maximum,
+                ceil=math.ceil,
+                floor=math.floor,
+                trunc=math.trunc,
+                roundeven=round,
             ),
             arch=SimpleNamespace(
                 block_idx=lambda: current["block"],

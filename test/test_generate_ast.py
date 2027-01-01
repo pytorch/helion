@@ -374,6 +374,10 @@ def _jagged_tile_loop_in_a_function_that_device_code_calls(
     return out
 
 
+def _consume_box(box):
+    return sum(box[0])
+
+
 def _bind_and_interpret(fn, *args: object) -> tuple[str, torch.Tensor | None]:
     """The code generated for ``fn`` bound on the CPU and, for Triton, what
     it computes when it runs through Triton's CPU interpreter."""
@@ -549,6 +553,9 @@ def _generator_over_nothing(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor
         acc = x[tile] * factor
         if form == "device":
             acc = acc + sum(x[tile] for _ in hl.static_range(0))
+            empty = (i for i in ())
+            for i in empty:
+                acc = acc + i
         out[tile] = acc
     return out
 
@@ -888,10 +895,8 @@ def _code_typing_skips_for_the_first_item(
     x: torch.Tensor, form: hl.constexpr
 ) -> torch.Tensor:
     """``x * 2`` in Python: the item that the index selects is empty at
-    ``i = 0`` and has one element at ``i = 1``.  It is typed as the first
-    item, so type propagation skips the body of the ``if`` and the key and
-    the value of the dict comprehension, which the unrolled loop reaches at
-    ``i = 1``."""
+    ``i = 0`` and has one element at ``i = 1``. The second step needs
+    annotations the first one does not."""
     out = torch.empty_like(x)
     groups = ((), (1,))
     for tile in hl.tile(x.size(0)):
@@ -946,8 +951,7 @@ def _truth_of_a_generator(
     """``x + 2`` in Python for the forms that test a generator at each of
     the two steps, as ``"reference"`` adds 1 at each: a generator object is
     true, with elements or without.  The item that the index selects has
-    one element at ``i = 0`` and none at ``i = 1``; the device code holds a
-    generator expression as the tuple of its elements.  The other forms
+    one element at ``i = 0`` and none at ``i = 1``. The other forms
     test values that are not generators (``EXPECTED_TRUTH``)."""
     out = torch.empty_like(x)
     groups = ((1,), ())
@@ -1064,8 +1068,38 @@ def _item_assignment_to_a_comprehension(
             values = [1 for _ in (1,)]
         else:
             values = (1 for _ in (1,))
-        values[0] = 2
+        alias = values
+        alias[0] = 2
         out[tile] = x[tile] + values[0]
+    return out
+
+
+def _comprehension_comparisons(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        values = [1 for _ in (1,)]
+        if values == (1,):
+            acc = acc + 1
+        if values == [1]:
+            acc = acc + 2
+        if values != (1,):
+            acc = acc + 4
+        if values != [1]:
+            acc = acc + 8
+        g = (None for _ in (1,))
+        alias = g
+        if g == (None,):
+            acc = acc + 16
+        if g == alias:
+            acc = acc + 32
+        if g != (None for _ in (1,)):
+            acc = acc + 64
+        if g == [None]:
+            acc = acc + 128
+        if (g,) == (alias,):
+            acc = acc + 256
+        out[tile] = acc
     return out
 
 
@@ -2180,49 +2214,35 @@ class TestLoopsOverNothing(RefEagerTestDisabled, TestCase):
                 ):
                     cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
 
-    def test_loop_over_an_item_that_a_static_index_selects_is_refused(self):
-        """In device code an item that an index of ``hl.static_range``
-        selects is typed as the first item, which is empty here: the
-        unrolled loop reaches a body that the kernel's typing skipped at
-        ``i = 1``, and is refused there, as it was where an empty
-        sequence was refused (before that, an InternalError)."""
+    def test_loop_over_an_item_that_a_static_index_selects(self):
         x = torch.arange(8.0)
         fn = _loop_over_a_selected_item
         for form in ("loop", "static range", "comprehension"):
             with self.subTest(form=form):
                 python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
                 torch.testing.assert_close(python, x * 2, rtol=0, atol=0)
-                with (
-                    cpu_target(),
-                    self.assertRaisesRegex(
-                        exc.TypeInferenceError,
-                        r"^Iteration over SequenceType\(\(\)\) is not supported: "
-                        "it has no elements where the kernel is typed, and 1 "
-                        "where the loop is unrolled",
-                    ),
-                ):
-                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+                _, result = _bind_and_interpret(fn, x, form)
+                if result is not None:
+                    torch.testing.assert_close(result, python)
 
-    def test_generator_expression_over_nothing_is_refused(self):
-        """A generator expression is typed as the sequence of its
-        elements, whose truth is whether it has any, where a generator
-        object is always true; over a sequence without elements it stays
-        refused, in host code and in device code."""
+    def test_generator_expression_over_nothing(self):
         x = torch.arange(8.0)
         fn = _generator_over_nothing
         for form in ("host", "device"):
-            with self.subTest(form=form):
-                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
-                torch.testing.assert_close(python, x * 3, rtol=0, atol=0)
-                with (
-                    cpu_target(),
-                    self.assertRaisesRegex(
-                        exc.TypeInferenceError,
-                        r"^Iteration over SequenceType\(\(\)\) in a generator "
-                        "expression is not supported: it has no elements",
-                    ),
-                ):
-                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+            python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
+            torch.testing.assert_close(python, x * 3, rtol=0, atol=0)
+        with (
+            cpu_target(),
+            self.assertRaisesRegex(
+                exc.TypeInferenceError,
+                r"^Iteration over SequenceType\(\(\)\) in a generator "
+                "expression is not supported: it has no elements",
+            ),
+        ):
+            cpu_bind(helion.kernel(fn, static_shapes=True), (x, "host"))
+        _, result = _bind_and_interpret(fn, x, "device")
+        if result is not None:
+            torch.testing.assert_close(result, x * 3)
 
     def test_loop_over_a_slice_of_run_time_contents_is_refused(self):
         """A slice of a sequence whose contents only the run knows keeps no
@@ -2590,44 +2610,58 @@ class TestDeviceLoopInANestedFunction(RefEagerTestDisabled, TestCase):
 @pytest.mark.cpu_only
 @onlyBackends(["triton", "cute"])
 class TestItemThatAStaticIndexSelects(RefEagerTestDisabled, TestCase):
-    """In device code an item that the index of ``hl.static_range`` selects
-    is typed as the first item, and the loop is unrolled with each item."""
+    def test_static_step_skips_invalid_operands(self):
+        def apply(x):
+            out = torch.empty_like(x)
+            groups = ((1,), ())
+            for t in hl.tile(x.size(0)):
+                acc = x[t]
+                for i in hl.static_range(2):
+                    acc = acc + (groups[i][0] if groups[i] else 0)
+                    acc = acc + sum(groups[i][0] if groups[i] else 0 for _ in (1, 2))
+                    if groups[i] and groups[i][0]:
+                        acc = acc + 2
+                    if not groups[i] or groups[i][0]:
+                        acc = acc + 3
+                out[t] = acc
+            return out
 
-    def test_code_that_typing_did_not_reach_is_refused_where_it_needs_types(
-        self,
-    ):
-        """The unrolled loop reaches code that type propagation skipped for
-        the first item.  A read of a host name, a store, or a tensor
-        subscript that type propagation would complete there ended in an
-        assertion (an InternalError) and is refused with an error of
-        Helion's own, as is a subscript of a host tensor, which typed code
-        loads and which was refused (``BackendUnsupported``).  Code that
-        computes with the loop's own values needs no type: it compiles as
-        before, and items of its tuples and dicts are taken as typed code
-        takes them (refused before)."""
+        x = torch.arange(8.0)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, x + 11)
+
+    def test_static_step_skips_computed_calls(self):
+        def apply(x):
+            out = torch.empty_like(x)
+            groups = ((1,), ())
+            for t in hl.tile(x.size(0)):
+                acc = x[t]
+                for i in hl.static_range(1, -1, -1):
+                    acc = acc + ((min, max)[1](groups[i][0], 0) if groups[i] else 0)
+                    if groups[i] and (min, max)[groups[i][0]](1, 0):
+                        acc = acc + 2
+                    if 0 < len(groups[i]) < (min, max)[1](groups[i][0], 2):
+                        acc = acc + 4
+                out[t] = acc
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_code_that_only_a_later_iteration_reaches_is_typed(self):
         x = torch.arange(8.0)
         fn = _code_typing_skips_for_the_first_item
-        for form, text in (
-            ("dict comprehension", "Reading 'x'"),
-            ("branch", "Reading 'x'"),
-            ("store in a branch", r"Storing to 'out\[tile\]'"),
-            ("unpacking store in a branch", r"Storing to 'out\[tile\]'"),
-            ("subscript in a branch", "Subscripting 'acc'"),
-            ("host tensor in a branch", "Subscripting 'held'"),
-        ):
-            with self.subTest(form=form):
-                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
-                torch.testing.assert_close(python, x * 2, rtol=0, atol=0)
-                with (
-                    cpu_target(),
-                    self.assertRaisesRegex(
-                        exc.TypeInferenceError,
-                        f"^{text} is not supported here: type propagation did "
-                        "not reach this code",
-                    ),
-                ):
-                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
         for form in (
+            "dict comprehension",
+            "branch",
+            "store in a branch",
+            "unpacking store in a branch",
+            "subscript in a branch",
+            "host tensor in a branch",
             "dict comprehension of a constant",
             "dict comprehension of its target",
             "branch of the loop's own values",
@@ -2718,28 +2752,489 @@ class TestItemThatAStaticIndexSelects(RefEagerTestDisabled, TestCase):
             if result is not None:
                 torch.testing.assert_close(result, x + 2, rtol=0, atol=0)
 
-    def test_item_assignment_to_a_comprehension_value_is_refused(self):
-        """Type propagation types a list comprehension's value, and a
-        generator's, as a list, and the device code holds a tuple
-        (KNOWN_GAPS.md, comprehension-value-held-as-a-tuple): assigning to
-        an item ended in an assertion (an InternalError) and is refused
-        with an error of Helion's own."""
+    def test_item_assignment_to_a_comprehension_value(self):
         x = torch.arange(8.0)
         fn = _item_assignment_to_a_comprehension
         python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(
             x, "list comprehension"
         )
-        torch.testing.assert_close(python, x + 2, rtol=0, atol=0)
-        for form in ("list comprehension", "generator"):
+        torch.testing.assert_close(python, x + 2)
+        _, result = _bind_and_interpret(fn, x, "list comprehension")
+        if result is not None:
+            torch.testing.assert_close(result, python)
+        with self.assertRaises(TypeError):
+            helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, "generator")
+        with (
+            cpu_target(),
+            self.assertRaisesRegex(
+                exc.TypeInferenceError, "does not support item assignment"
+            ),
+        ):
+            cpu_bind(helion.kernel(fn, static_shapes=True), (x, "generator"))
+
+    def test_comprehension_item_can_change_type_through_alias(self):
+        def apply(x):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                values = [None for _ in (1,)]
+                alias = values
+                alias[0] = x[tile]
+                out[tile] = values[0] + 1
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_comprehension_comparisons(self):
+        x = torch.arange(8.0)
+        fn = _comprehension_comparisons
+        python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
+        torch.testing.assert_close(python, x + 358)
+        _, result = _bind_and_interpret(fn, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_generator_scopes_and_lifted_elements(self):
+        def apply(x):
+            def terms(factor):
+                return (factor * i for i in (1, 2))
+
+            def scaled(g):
+                total = sum(g)
+                v = 2
+                return total * v
+
+            out = torch.empty_like(x)
+            groups = ((1,), ())
+            for t in hl.tile(x.size(0)):
+                v = x[t] + 1
+                acc = scaled(v * k for k in (1, 2)) + sum(terms(3))
+                # The common type can reach only one arm. Both need annotations.
+                acc = acc + sum(x[t] if groups[i] else x[t] * 2 for i in (0, 1))
+                first = (v * k for k in (1, 2))
+                second = (a * 2 for a in first)
+                alias = second
+                if x[1] > 0:
+                    if alias == second:
+                        acc = acc + sum(second)
+                else:
+                    acc = acc + sum(alias) + 1
+                out[t] = acc
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_materialized_generator_compatibility(self):
+        # Existing kernels can read this materialized sequence. See
+        # generator-expression-evaluated-where-it-is-written in KNOWN_GAPS.md.
+        def apply(x):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                g = (i for i in (7, 8))
+                out[t] = x[t] + len(g) + g[0]
+            return out
+
+        x = torch.arange(8.0)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, x + 9)
+
+    def test_materialized_generator_requires_a_common_element_type(self):
+        # A generator must not gain support for heterogeneous inputs while
+        # each runtime trip would consume the materialized elements again.
+        def apply(x, mixed_inputs: hl.constexpr):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                if mixed_inputs:
+                    g = (x[t] for _ in (x[t], 1))
+                else:
+                    g = (x[t] if k else 1 for k in (0, 1))
+                acc = x[t]
+                for _ in range(2):
+                    acc = acc + sum(g)
+                out[t] = acc
+            return out
+
+        for mixed_inputs in (True, False):
+            with (
+                self.subTest(mixed_inputs=mixed_inputs),
+                cpu_target(),
+                self.assertRaisesRegex(exc.TypeInferenceError, "Can't combine types"),
+            ):
+                cpu_bind(
+                    helion.kernel(apply, static_shapes=True),
+                    (torch.ones(8), mixed_inputs),
+                )
+
+    def test_materialized_generator_requires_common_enclosing_types(self):
+        def apply(x, form: hl.constexpr):
+            def terms(item, idx, t):
+                return (v[t] if idx == 0 else v for v in (item,))
+
+            out = torch.empty_like(x)
+            heterogeneous = (x, 1)
+            for t in hl.tile(x.size(0)):
+                acc = x[t]
+                if form == "consume" or form == "starred":
+                    g = (x[t] for _ in (1, 2))
+                    held = (g,)
+                    values = [
+                        (heterogeneous[i][t] if i == 0 else heterogeneous[i])
+                        + (sum(*held) if form == "starred" else sum(g))
+                        for i in (0, 1)
+                    ]
+                    acc = sum(values)
+                elif form == "boxed" or form == "positional" or form == "keyword":
+                    # A Python helper reads inside its argument without
+                    # the compiler visiting the expression for the item.
+                    g = (x[t] for _ in (1, 2))
+                    args = ((g,),)
+                    kwargs = {"box": [g]}
+                    values = [
+                        (heterogeneous[i][t] if i == 0 else heterogeneous[i])
+                        + (
+                            _consume_box(*args)
+                            if form == "positional"
+                            else _consume_box(**kwargs)
+                            if form == "keyword"
+                            else _consume_box(args[0])
+                        )
+                        for i in (0, 1)
+                    ]
+                    acc = sum(values)
+                elif form == "nested":
+                    g = (x[t] for _ in (1, 2))
+                    held = (g,)
+                    i = 0
+                    while i < 2:
+                        j = i
+                        while j < 2:
+                            j += 1
+                            item = heterogeneous[i]
+                            acc = acc + (item[t] if i == 0 else item) + sum(*held)
+                        i += 1
+                else:
+                    for idx in hl.static_range(2):
+                        item = heterogeneous[idx]
+                        if form == "direct":
+                            acc = acc + sum(v[t] if idx == 0 else v for v in (item,))
+                        else:
+                            g = terms(item, idx, t)
+                            acc = acc + sum(g) + sum(g)
+                out[t] = acc
+            return out
+
+        x = torch.arange(8.0)
+        eager = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)
+        for form, factor in (
+            ("create", 2),
+            ("consume", 3),
+            ("starred", 3),
+            ("boxed", 3),
+            ("positional", 3),
+            ("keyword", 3),
+            ("nested", 5),
+        ):
+            # The old common index check prevents replaying a materialized
+            # generator, whether it was made inside or outside the loop.
+            torch.testing.assert_close(eager(x, form), x * factor + 1)
             with (
                 self.subTest(form=form),
                 cpu_target(),
-                self.assertRaisesRegex(
-                    exc.TypeInferenceError,
-                    "^Assigning to an item of 'values' is not supported in device code",
-                ),
+                self.assertRaisesRegex(exc.TypeInferenceError, "non-literal index"),
             ):
-                cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+                cpu_bind(helion.kernel(apply, static_shapes=True), (x, form))
+        _, direct = _bind_and_interpret(apply, x, "direct")
+        if direct is not None:
+            torch.testing.assert_close(direct, eager(x, "direct"))
+
+    def test_comprehension_target_shadows_host_name(self):
+        def apply(x):
+            i = 7
+            host_items = (3, 4)
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                total = sum([i + 1 for i in (1, 2)])
+                total = total + sum(i for i in host_items)
+                out[t] = x[t] + total + {i: i + 1 for i in (1, 2)}[1] + i
+            return out
+
+        x = torch.arange(8.0)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, x + 21)
+
+    def test_materialized_generator_keeps_host_binding_check(self):
+        def apply(x):
+            i = 7
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                g = (x[t] for i in (1, 2))
+                acc = x[t]
+                for _ in range(2):
+                    acc = acc + sum(g)
+                out[t] = acc + i
+            return out
+
+        # Admitting this generator would replay both values on the second
+        # trip, giving 5*x + 7 where Python gives 3*x + 7.
+        x = torch.ones(8)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        torch.testing.assert_close(python, x * 3 + 7)
+        with (
+            cpu_target(),
+            self.assertRaisesRegex(exc.CannotModifyHostVariableOnDevice, "'i'"),
+        ):
+            cpu_bind(helion.kernel(apply, static_shapes=True), (x,))
+
+    def test_generator_keeps_checks_on_nested_comprehensions(self):
+        def apply(x, shadow: hl.constexpr):
+            i = 7
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                if shadow:
+                    g = (x[t] for _ in [i + 1 for i in (1, 2)])
+                else:
+                    g = (x[t] for _ in [1 for _ in (x[t], 2)])
+                acc = x[t]
+                for _ in range(2):
+                    acc = acc + sum(g)
+                out[t] = acc + i
+            return out
+
+        for shadow, error in (
+            (True, exc.CannotModifyHostVariableOnDevice),
+            (False, exc.TypeInferenceError),
+        ):
+            with self.subTest(shadow=shadow), cpu_target(), self.assertRaises(error):
+                cpu_bind(
+                    helion.kernel(apply, static_shapes=True), (torch.ones(8), shadow)
+                )
+
+    def test_generator_keeps_a_shared_helper_body(self):
+        def apply(x):
+            def double(value):
+                return value + value
+
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                g = (double(x[t].int()) + double(x[t]) for _ in (1, 2))
+                acc = x[t]
+                for _ in range(2):
+                    acc = acc + sum(g)
+                out[t] = acc
+            return out
+
+        with cpu_target(), self.assertRaises(exc.ControlFlowTensorMismatch):
+            cpu_bind(helion.kernel(apply, static_shapes=True), (torch.ones(8),))
+
+    def test_generator_shared_helper_body_reads_both_arms(self):
+        def apply(x):
+            groups = ((1,), ())
+
+            def inner(t):
+                acc = x[t]
+                for i in hl.static_range(2):
+                    acc = acc + (x[t] if groups[i] else 2 * x[t])
+                return acc
+
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = sum(inner(t) for _ in (1,))
+            return out
+
+        x = torch.ones(8)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, 4 * x)
+
+    def test_comprehension_assignment_expressions(self):
+        def apply(x):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                i = 7
+                last = 0
+                values = [(last := last + i) for i in (1, 2)]
+                mapping = {i: (last := last + i) for i in (1, 2)}
+                if last == 6:
+                    out[t] = x[t] + i + sum(values) + mapping[1] + last
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_assignment_expressions_in_calls_and_indices(self):
+        def apply(x):
+            out = torch.zeros_like(x)
+            for t in hl.tile(x.size(0)):
+                v = x[t]
+                result = v.sub(v := v * 2)
+                index = 0
+                value = x[(index := index + 1)]
+                out[(index := index + 1)] = value
+                out[(index := index + 1)] += 1
+                if index < 1 < (index := 5):
+                    index = 6
+                if index == 3:
+                    out[t] = result + value + index
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_longer_sequence_at_second_device_call(self):
+        def apply(x):
+            def add(items, z, t):
+                for item in items:
+                    z = z + item[t].reshape(-1)
+                return z
+
+            out = torch.empty_like(x)
+            column = x[:, None]
+            for t in hl.tile(x.size(0)):
+                value = add((column, column), x[t], t)
+                # The new step has a 1-D input. Reusing a previously
+                # padded subscript would give it an extra trailing slice.
+                out[t] = add((column, column, x), value, t)
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_computed_callee_and_different_names_for_one_helper(self):
+        def apply(x):
+            def double(v):
+                return v + v
+
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                alias = double
+                i = 0
+                value = (min, max)[(i := i + 1)](2, 3 + i)
+                a = (double, alias)[(i := i - 1)](x[t] + i)
+                b = (alias,)[0](x[t].to(torch.int32))
+                out[t] = a + b + value + i
+            return out
+
+        x = torch.arange(8.0) + 0.5
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_computed_loop_callee_precedes_bounds_and_body(self):
+        def apply(x):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                i = 0
+                acc = x[t]
+                for _ in (range, range)[(i := i + 1)](i + 1):
+                    acc = acc + 1
+                for _ in (hl.grid, hl.grid)[(i := i - 1)](2):
+                    acc = acc + i + 1
+                v = x[t] + 1.0
+                # Capture the new tensor as an input to the loop body.
+                for _ in (range, range)[(v := v + 1.0) is None](2):
+                    acc = acc + v
+                out[t] = acc + i
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_static_indices_local_to_runtime_branches(self):
+        def apply(x):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                v = x[t]
+                pairs = enumerate(i for i in (7, 8))
+                if x[1] > 0:
+                    for i, k in pairs:
+                        v = v + i * k
+                else:
+                    for i, k in pairs:
+                        v = v + 2 * i * k
+                out[t] = v
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+
+    def test_generator_assignment_waits_for_lazy_evaluation_support(self):
+        def apply(x):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                last = 0
+                g = ((last := last + i) for i in (1, 2))
+                out[t] = x[t] + last + sum(g)
+            return out
+
+        with (
+            cpu_target(),
+            self.assertRaisesRegex(
+                exc.StatementNotSupported, "assignment expression in a device generator"
+            ),
+        ):
+            cpu_bind(helion.kernel(apply, static_shapes=True), (torch.ones(8),))
+
+    def test_held_augmented_assignment_uses_receiver_dtype(self):
+        def apply(x):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                e = x[t].to(torch.bfloat16)
+                acc = x[t]
+                for v in (e, e):
+                    e += x[t].float()
+                    if e.dtype == torch.float32:
+                        acc = acc + 2
+                    else:
+                        acc = acc + x[t] + v.float()
+                out[t] = acc
+            return out
+
+        def invalid(x):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                e = x[t].to(torch.int32)
+                for v in (e, e):
+                    e += 0.5
+                    out[t] = v
+            return out
+
+        x = torch.arange(8.0)
+        python = helion.kernel(apply, ref_mode=helion.RefMode.EAGER)(x)
+        _, result = _bind_and_interpret(apply, x)
+        if result is not None:
+            torch.testing.assert_close(result, python)
+        with self.assertRaises(RuntimeError):
+            helion.kernel(invalid, ref_mode=helion.RefMode.EAGER)(x)
+        with (
+            cpu_target(),
+            self.assertRaisesRegex(exc.TypeInferenceError, "Cannot cast"),
+        ):
+            cpu_bind(helion.kernel(invalid, static_shapes=True), (x,))
 
 
 def _promoted_sum(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

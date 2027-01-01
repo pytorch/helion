@@ -1253,7 +1253,19 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         return wrapped
 
     def visit_For(self, node: ast.For) -> ast.AST | None:
+        from .type_info import SequenceType
+
         assert isinstance(node, ExtendedAST)
+        if (
+            node._loop_type == LoopType.DEVICE
+            and isinstance(node.iter, ExtendedAST)
+            and isinstance(node.iter._type_info, SequenceType)
+            and not node._host_iteration
+        ):
+            # A device helper can be defined beside the host loops.
+            # Its static steps have already been emitted by the device
+            # walk. There is no host implementation of hl.static_range.
+            return node
         if node._loop_type == LoopType.GRID:
             assert not node.orelse
 

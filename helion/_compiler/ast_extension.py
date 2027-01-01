@@ -66,6 +66,24 @@ class ExtendedAST:
     # A helper can return a literal after testing a symbolic offset.
     # Type propagation consumes this at the enclosing loop bound.
     _reads_storage_offset: bool = False
+    # A static iteration has its own expression types and subscript rewrites,
+    # but a declaration still belongs to its one source site.
+    _static_source: ExtendedAST | None = None
+    _static_steps: list[ast.AST] | None = None
+    # A counted while whose initial value became known during typing.
+    _counted_while_trips: int | None = None
+    # A known start pending the receiver types of calls in the loop.
+    _counter_start: tuple[int, frozenset[str]] | None = None
+    # A scalar tensor whose aliases can change a counted while's start.
+    _aliased_counter: bool = False
+    _host_iteration: bool = False
+    # A skipped declaration can reserve a config position before a live
+    # static step supplies its concrete bounds.
+    _reserved_block_id: int | None = None
+    # AugAssign to a tensor referenced by the current static iterable.
+    _updates_static_element: bool = False
+    # Outer tensors updated in place through an iteration target.
+    _iteration_updates: dict[str, None] | None = None
 
     def __init__(
         self,
@@ -105,6 +123,10 @@ class ExtendedAST:
         )
         if self._observes_host_tensors:
             result._observes_host_tensors = True
+        if self._aliased_counter:
+            result._aliased_counter = True
+        if self._counter_start is not None:
+            result._counter_start = self._counter_start
         return self._location.to_ast(result)
 
     def fields(self) -> dict[str, object]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
+from collections import deque
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from .ast_extension import LoopType
 from .ast_read_writes import _TENSOR_METADATA_ATTRIBUTES
 from .type_info import CallableType
 from .type_info import IterType
+from .type_info import NestedFunctionType
 from .type_info import SequenceType
 from .type_info import TensorType
 from .type_info import TileIndexType
@@ -34,10 +36,36 @@ def resolve_stable_tensor_aliases(host: HostFunction) -> None:
     The storage-use analysis and emitted kernel then see the original operand.
     """
     body = ast.Module(body=host.body, type_ignores=[])
-    nodes = tuple(ast.walk(body))
-    parents = {
-        child: parent for parent in nodes for child in ast.iter_child_nodes(parent)
-    }
+    # A use reachable only in a later static step must be proved and
+    # rewritten too. Its enclosing loop still occupies one suite position.
+    nodes: list[ast.AST] = []
+    parents: dict[ast.AST, ast.AST] = {}
+    pending: deque[ast.AST] = deque([body])
+    while pending:
+        parent = pending.popleft()
+        nodes.append(parent)
+        children = list(ast.iter_child_nodes(parent))
+        if isinstance(parent, ExtendedAST) and parent._static_steps:
+            children.extend(parent._static_steps)
+        if (
+            isinstance(parent, ast.Call)
+            and isinstance(parent.func, ExtendedAST)
+            and isinstance(callee := parent.func._type_info, NestedFunctionType)
+            and isinstance(callee.func_node, ExtendedAST)
+            and callee.func_node._static_source is not None
+            and callee.func_node not in parents
+        ):
+            children.append(callee.func_node)
+        for child in children:
+            if (
+                isinstance(parent, (ast.For, ast.comprehension))
+                and child is parent.iter
+                and child in parents
+            ):
+                # The iterable is evaluated once, before the steps.
+                continue
+            parents[child] = parent
+            pending.append(child)
     positions = {
         statement: (sequence, index)
         for owner in nodes
@@ -194,6 +222,19 @@ def resolve_stable_tensor_aliases(host: HostFunction) -> None:
             if multiple or crosses or simple_source:
                 copied_names.add(name)
                 break
+    # Copies of one assignment in static steps share a source site.
+    # Require each read to be dominated by its own step's assignment.
+    single_site = {
+        name
+        for name, bindings in writes.items()
+        if len(
+            {
+                (n._static_source or n) if isinstance(n, ExtendedAST) else n
+                for n in bindings
+            }
+        )
+        == 1
+    }
     for stmt in nodes:
         if not (
             isinstance(stmt, ast.Assign)
@@ -203,7 +244,7 @@ def resolve_stable_tensor_aliases(host: HostFunction) -> None:
             and isinstance(source, ExtendedAST)
             and isinstance(source._type_info, TensorType)
             and source._type_info.origin.is_host()
-            and len(writes[alias.id]) == 1
+            and alias.id in single_site
             and alias.id not in host.params.arguments
             and alias.id not in private_names
             and source.id not in private_names
@@ -218,7 +259,9 @@ def resolve_stable_tensor_aliases(host: HostFunction) -> None:
             dict.fromkeys(
                 n
                 for n in reads[alias.id]
-                if isinstance(n, ExtendedAST) and n._type_info is not None
+                if isinstance(n, ExtendedAST)
+                and n._type_info is not None
+                and (len(writes[alias.id]) == 1 or dominated(n, stmt, suite, index))
             )
         )
         if not actual:
