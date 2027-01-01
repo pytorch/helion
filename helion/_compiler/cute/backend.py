@@ -4991,6 +4991,7 @@ class CuteBackend(Backend):
             "_cute_join_active": "from helion._compiler.cute.device.active_phase_barrier import join_active as _cute_join_active",
             "_cute_grid_barrier": "from helion._compiler.cute.grid_barrier import grid_barrier as _cute_grid_barrier",
             "_cute_tmem_store_atom": "from helion._compiler.cute.split_k_exchange import tmem_store_atom as _cute_tmem_store_atom",
+            "_cute_lane_value": "from helion._compiler.cute.lane_value import lane_value as _cute_lane_value",
             "_cute_join_cast": "from helion._compiler.cute.join_cast import join_cast as _cute_join_cast",
             "_cute_fold_device_value": "from helion._compiler.cute.fold_valid_groups import device_value as _cute_fold_device_value",
             "_cute_fold_all_hold": "from helion._compiler.cute.fold_valid_groups import all_hold as _cute_fold_all_hold",

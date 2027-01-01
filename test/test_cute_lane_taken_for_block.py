@@ -2327,11 +2327,12 @@ def _render_stored(
     ("function", "packets"),
     [
         (_tile_maximum_stored, 1),
+        (_tile_count_stored, 1),
         (_constant_stored, 1),
         (_constant_stored, 2),
         (_minimum_stored_ahead_of_its_update, 1),
     ],
-    ids=["maximum", "constant", "constant-two-packets", "carry-of-a-minimum"],
+    ids=["maximum", "count", "constant", "constant-two-packets", "carry-of-a-minimum"],
 )
 def test_a_lane_free_value_stored_over_the_tile_is_refused_at_vector_lanes(
     function: types.FunctionType, packets: int
@@ -2355,21 +2356,15 @@ def test_the_twins_of_a_lane_free_store_compile() -> None:
 
 @pytest.mark.parametrize(
     "function",
-    [
-        _maximum_stored_beside_the_elements,
-        _carry_stored_ahead_of_its_update,
-        _tile_count_stored,
-    ],
-    ids=["maximum", "carry-of-the-lanes-before", "count"],
+    [_maximum_stored_beside_the_elements, _carry_stored_ahead_of_its_update],
+    ids=["maximum", "carry-of-the-lanes-before"],
 )
 def test_a_partial_stored_over_the_tile_is_refused_in_a_loop_that_stays(
     function: types.FunctionType,
 ) -> None:
     """The store of ``v * 2`` behind the reduce keeps the vector lane loop,
     and each of its eight lanes would store its own maximum, or the sum of
-    the lanes before it, over its elements.  A sum of ones, which no lane
-    feeds, does not hoist, and each lane would store its 32 threads for
-    the tile's 256 elements."""
+    the lanes before it, over its elements."""
     with pytest.raises(exc.BackendUnsupported, match=_PARTIAL_COLLECTED):
         _render_stored(function, 8, 1)
 
@@ -2410,7 +2405,6 @@ def test_an_atomic_of_a_partial_is_refused_in_a_loop_that_stays() -> None:
     "function",
     [
         _tile_sum_stored_in_a_row,
-        _tile_count_stored_in_a_row,
         _tile_maximum_stored_in_a_row,
         _scaled_tile_product_stored_in_a_row,
         _tile_any_stored_in_a_row,
@@ -2418,7 +2412,6 @@ def test_an_atomic_of_a_partial_is_refused_in_a_loop_that_stays() -> None:
     ],
     ids=[
         "sum",
-        "count",
         "maximum",
         "scaled-product-named-b",
         "any-named-b",
@@ -2431,12 +2424,21 @@ def test_a_partial_stored_in_a_row_is_refused_in_a_loop_that_stays(
     """``row[tile_m] = torch.sum(v, dim=-1)`` beside the store of ``v * 2``
     that keeps the vector lane loop: each of the eight lanes would store
     its own sum at the row's one address, and the last lane's would stand
-    for the tile's.  So would its 32 threads for the tile's 256 elements,
-    its own maximum, and the carry short of the last lane's sum; and its
-    own product or ``any``, also in a variable that is spelled as a
-    parameter of the reduce's combiner (``lambda a, b: a * b``)."""
+    for the tile's.  So would its own maximum, and the carry short of the
+    last lane's sum; and its own product or ``any``, also in a variable
+    that is spelled as a parameter of the reduce's combiner
+    (``lambda a, b: a * b``)."""
     with pytest.raises(exc.BackendUnsupported, match=_PARTIAL_LEFT):
         _render_stored(function, 8, 1)
+
+
+def test_a_count_stored_in_a_row_adds_each_lane() -> None:
+    """``row[tile_m] = torch.sum(torch.ones_like(v), dim=-1)`` beside the store
+    of ``v * 2``: each lane adds its one, and the row is stored once."""
+    code = _render_stored(_tile_count_stored_in_a_row, 8, 1)
+    (loop,) = _lane_loops(code, "vec_lane_1")
+    assert "_cute_lane_value(full, lane_1, vec_lane_1)" in loop
+    assert "warp_reduction_sum" not in loop and "(row.iterator" not in loop
 
 
 def test_a_product_stored_in_a_row_alone_hoists() -> None:

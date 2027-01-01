@@ -152,8 +152,9 @@ class ReductionEmitter(abc.ABC, Generic[S]):
         """Whether the reduction owns a launch thread axis."""
 
     @abc.abstractmethod
-    def mark_cross_block_vec_lanes(self, state: CodegenState) -> None:
-        """Record the enclosing vector lanes of other blocks before the reduce."""
+    def record_reduction(self, state: CodegenState) -> None:
+        """Record the enclosing vector lanes of other blocks, and the
+        reduction's own launch axis, before the reduce."""
 
     @abc.abstractmethod
     def record_axis_branch_path(self, state: CodegenState) -> None:
@@ -403,6 +404,10 @@ class BlockReductionEmitter(ReductionEmitter["BlockReductionStrategy"]):
         default: float | bool,
     ) -> str | None:
         """Two-pass marker for a lane-looped block without a live thread axis."""
+
+    @abc.abstractmethod
+    def lane_element(self, state: CodegenState, input_name: str) -> str:
+        """The value ``input_name`` has in one lane of the reduced block."""
 
     @abc.abstractmethod
     def record_lane_fold_site(self, call_text: str) -> None:
@@ -1742,15 +1747,15 @@ class BlockReductionStrategy(ReductionStrategy):
                 f"{reduction_type} reduction over an axis strided by a tile lane "
                 "loop; this backend does not support lane-loop reductions",
             )
-        if (
-            emitter is not None
-            and (
-                sequence_expr := emitter.emit_sequence_reduction(
-                    state, input_name, reduction_type, acc_dtype, default
-                )
+        sequence_expr = None
+        if emitter is not None:
+            sequence_expr = emitter.emit_sequence_reduction(
+                state, input_name, reduction_type, acc_dtype, default
             )
-            is not None
-        ):
+            if sequence_expr is None:
+                # The marker of a sequence names the lanes that it folds.
+                input_name = emitter.lane_element(state, input_name)
+        if sequence_expr is not None:
             expr = sequence_expr
         elif (
             emitter is not None

@@ -37,6 +37,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 from functools import partial
+from itertools import chain
 from itertools import starmap
 import logging
 import operator
@@ -89,6 +90,7 @@ from ..tile_strategy import PerThreadFlattenedTileStrategy
 from ..tile_strategy import PerThreadNDTileStrategy
 from ..tile_strategy import TileStrategy
 from ..tile_strategy import VecLaneWrapper
+from ..tile_strategy import _cute_lane_coordinates
 from ..tile_strategy import _to_sympy
 from ..utils import compute_slice_size
 from . import thread_budget
@@ -114,6 +116,7 @@ from .lane_loops.markers import _lane_reduce_marker_expr
 from .lane_loops.owner_guards import _has_impure_inline_asm
 from .lane_memory_order import device_ir_stores_stand_alone
 from .lane_memory_order import unversioned_aot_holds_the_code
+from .lane_value import names_a_lane
 from .math_templates import argreduce_candidate_expr
 from .matmul_fallback import _widen_lane_layout_for_barrier_phases
 from .packet_scans import PacketScanRow
@@ -682,6 +685,26 @@ def mark_vec_lanes_of_other_blocks(codegen: GenerateAST, reduced: int) -> None:
             unfoldable.add(context.vec_lane_var)
 
 
+def _merges_tiles(numel: sympy.Expr) -> bool:
+    """Whether a reduced dim of ``numel`` elements is several tiles, merged by a
+    reshape: their block sizes multiplied."""
+    env = CompileEnvironment.current()
+    return (
+        len(numel.free_symbols) >= 2
+        and numel == sympy.prod(numel.free_symbols)
+        and all(env.get_block_id(symbol) is not None for symbol in numel.free_symbols)
+    )
+
+
+def _reduces_repeated_value(state: CodegenState, dim: int) -> bool:
+    """Whether the reduced value is proven to be the same along ``dim``."""
+    # The sum of a mean takes its input in a list:
+    #     mean_extra = _inductor_lowering_extra([_mask_to])
+    #     mean = torch.ops.aten.mean.dim(None, [-1], _extra_args=[mean_extra])
+    inputs = [] if state.fx_node is None else state.fx_node.all_input_nodes
+    return len(inputs) == 1 and explicitly_replicated_axis(inputs[0], dim)
+
+
 class CuteReductionEmitter(ReductionEmitter[S]):
     """The lane-loop reduction machinery every CuTe reduction strategy shares.
 
@@ -720,8 +743,19 @@ class CuteReductionEmitter(ReductionEmitter[S]):
                 state.codegen, self.strategy._get_thread_axis()
             )
 
-    def mark_cross_block_vec_lanes(self, state: CodegenState) -> None:
-        mark_vec_lanes_of_other_blocks(state.codegen, self.strategy.block_index)
+    def record_reduction(self, state: CodegenState) -> None:
+        strategy = self.strategy
+        mark_vec_lanes_of_other_blocks(state.codegen, strategy.block_index)
+        # The launch keeps the axis of the reduction also if no operand reads it,
+        # as of a value that is the same along the reduced dim (a reduction on one
+        # thread has an axis of one, or a tile's).  Of
+        # ``x[i, j, k].reshape(i, -1).sum(-1)`` the elements lie on the threads of
+        # ``j`` and ``k``, and the reduction's own axis has none.
+        block = CompileEnvironment.current().block_sizes[strategy.block_index]
+        if not (isinstance(block.size, torch.SymInt) and _merges_tiles(block.numel)):
+            state.device_function.cute_state.lanes.warp_reduction_axes.add(
+                strategy._get_thread_axis()
+            )
 
     def _vector_lane_loop_var(self) -> str | None:
         """The lane variable of the VECTORIZED device lane loop that
@@ -1495,15 +1529,7 @@ class CutePersistentReductionEmitter(
         return supports_resident_threads(self.strategy.fn, self.strategy.block_index)
 
     def prove_merged_tiled_extent(self, numel: object) -> bool:
-        env = CompileEnvironment.current()
-        return (
-            isinstance(numel, sympy.Expr)
-            and len(numel.free_symbols) >= 2
-            and numel == sympy.prod(numel.free_symbols)
-            and all(
-                env.get_block_id(symbol) is not None for symbol in numel.free_symbols
-            )
-        )
+        return isinstance(numel, sympy.Expr) and _merges_tiles(numel)
 
     def prove_lanes_keep_threads(
         self, threads: int, numel: object, size_hint: int
@@ -3003,11 +3029,7 @@ class CutePersistentReductionEmitter(
                         "cute", "reshape reduction has conflicting physical groups"
                     )
             owner_lane = self._lane_reduce_owner(state, reshape_group=group_params)
-            broadcast_owner = (
-                state.fx_node is not None
-                and isinstance(state.fx_node.args[0], torch.fx.Node)
-                and explicitly_replicated_axis(state.fx_node.args[0], dim)
-            )
+            broadcast_owner = _reduces_repeated_value(state, dim)
             sibling_params = (
                 self._sibling_axis_group_params(state) if group_params is None else None
             )
@@ -3128,19 +3150,6 @@ class CutePersistentReductionEmitter(
             cross_warp = strategy.call_reduction_function(
                 input_name, reduction_type, dim, fake_input, fake_output
             )
-            if (
-                strategy._thread_count > 1
-                and strategy._synthetic_cute_lane_var is None
-                and state.fx_node is not None
-                and isinstance(state.fx_node.args[0], torch.fx.Node)
-                and explicitly_replicated_axis(state.fx_node.args[0], dim)
-            ):
-                # Only a broadcast needs its dead axis kept. A reshape
-                # can use a live tile axis for the shuffle instead of
-                # the logical reduction axis (e.g. MXFP8 windows).
-                strategy.fn.cute_state.lanes.warp_reduction_axes.add(
-                    strategy._get_thread_axis()
-                )
         return expr_from_string(
             strategy.maybe_reshape(cross_warp, dim, fake_input, fake_output)
         )
@@ -4248,6 +4257,72 @@ class CuteBlockReductionEmitter(
                 f"{symbolic_extent} threads are sized by a kernel argument: the "
                 "combine across them needs a static thread extent",
             )
+
+    def lane_element(self, state: CodegenState, input_name: str) -> str:
+        """The value of ``input_name`` in one lane of the reduced block.
+
+        Each lane of the loop that walks the block adds one element.  A value
+        that is the same along the block, ``v`` in
+
+            v = x[t].reshape([t, 1]).expand(t, r)
+            acc = acc + torch.sum(v, -1)
+
+        reads no lane, so that the lane placement ran it once, outside the
+        lanes, and its reduction with it: at ``cute_vector_widths`` 8 the 32
+        threads of a tile of 256 added 32 elements, and the sum was an eighth
+        of what it should be:
+
+            load = (x.iterator + ...).load()
+            for tile_offset_1 in range(0, 4096, 256):
+                sum_1 = cute.arch.warp_reduction_sum(load, threads_in_group=32)
+                acc = acc + sum_1
+
+        Given the names of the lane, one for each loop that walks the block, the
+        value belongs to it, for the placement and for every pass after it:
+
+            for tile_offset_1 in range(0, 4096, 256):
+                for lane_1 in range(1):
+                    fold = 0
+                    for vec_lane_1 in cutlass.range_constexpr(8):
+                        lane_value = _cute_lane_value(load, lane_1, vec_lane_1)
+                        fold = fold + lane_value
+                    sum_1 = cute.arch.warp_reduction_sum(fold, threads_in_group=32)
+                    acc = acc + sum_1
+
+        A value whose code reads the lane stays as it is, and so does one that
+        no lane loop walks.
+        """
+        strategy = self.strategy
+        codegen = strategy._codegen
+        loops = {
+            id(loop): loop
+            for loop in chain(
+                *codegen.active_device_loops.values(), [codegen.current_grid_state]
+            )
+            if isinstance(loop, (DeviceLoopState, DeviceGridState))
+        }
+        names: list[str] = []
+        lanes: set[str] = set()
+        masks: set[str] = set()
+        setup: list[ast.AST] = []
+        for loop in loops.values():
+            for lane_var, blocks in loop.lane_loop_block_ids.items():
+                if strategy.block_index in blocks:
+                    wrapper = loop.vec_lane_wrappers.get(lane_var)
+                    names.append(lane_var)
+                    if wrapper is not None:
+                        names.append(wrapper.vec_lane_var)
+                    lanes |= _cute_lane_coordinates(lane_var, wrapper)
+                    masks |= loop.tile_masks
+                    setup += loop.lane_setup_statements
+        if not names or names_a_lane(
+            input_name, [setup, *codegen.statements_stack[1:]], lanes, masks
+        ):
+            return input_name
+        name = strategy.fn.new_var("lane_value", dce=True)
+        call = f"_cute_lane_value({', '.join([input_name, *names])})"
+        state.add_statement(f"{name} = {call}")
+        return name
 
     def emit_sequence_reduction(
         self,

@@ -884,41 +884,41 @@ def _packets(lanes: int, packets: int, threads: int = 32) -> helion.Config:
     )
 
 
-def test_a_reduction_that_the_lanes_do_not_feed_gets_no_loop_of_its_own() -> None:
+def test_a_reduction_of_a_value_that_reads_no_lane_folds_once_per_lane() -> None:
     """``torch.sum(torch.ones_like(v), dim=-1)``, or the sum of a row
-    operand expanded over the tile, reads no lane value, so the lane-loop
-    split leaves its reduce at the tile's head, where it would combine one
-    value a thread.  Such a kernel is refused at vector lanes before a
-    loop is formed, and the loops of their own for a store of the tile
-    make none of its configs compile: centered on the tile's sum, one
-    packet a thread at eight and at four lanes and on two warps, and every
-    seed of the kernel; stored as it is, two and four packets a thread.
-    The twin that sums a per-lane value in the count's place takes the
-    V-loop of its own."""
+    operand expanded over the tile, reads no lane value.  At the tile's head
+    its reduce would combine one value a thread.  It takes one value a lane,
+    also beside a store of the tile, which runs in a V-loop of its own behind
+    the reductions: centered on the tile's sum, one packet a thread at eight
+    and at four lanes and on two warps, and in every seed that compiles;
+    stored as it is, two and four packets a thread.  The twin sums a per-lane
+    value in the count's place."""
     rows = torch.empty(ROWS, 4096, dtype=torch.bfloat16)
     gain = torch.empty(ROWS, dtype=torch.bfloat16)
     one_packet = [_packets(8, 1), _packets(4, 1), _packets(8, 1, threads=64)]
-    refused = (
+    for kernel, args, configs in (
         (_stored_count_centered, (rows,), one_packet),
         (_stored_gain_centered, (rows, gain), one_packet),
         (_stored_count, (rows,), [_packets(8, 2), _packets(8, 4)]),
-    )
-    for kernel, args, configs in refused:
+    ):
         bound = cpu_bind(kernel, args)
         for config in configs:
-            with pytest.raises(exc.BackendUnsupported, match="left outside the loop"):
-                _device_function(bound, config)
+            function = _device_function(bound, config)
+            assert not _folds_of_nothing(function)
+            loops = [ast.unparse(loop) for loop in _lane_loops(function, "vec_lane")]
+            assert not any("reduc" in loop for loop in loops)
+            assert any("_cute_lane_value(" in loop for loop in loops)
     bound = cpu_bind(_stored_count_centered, (rows,))
     spec = bound.config_spec
+    compiled = 0
     for seed in (*spec.autotuner_lead_seeds, *spec.compiler_seed_configs):
         try:
             function = _device_function(bound, helion.Config(**seed.config))
         except (exc.BackendUnsupported, exc.InvalidConfig):
             continue
-        # (No seed compiles today: each has vector lanes on the columns,
-        # where the count is refused.  A seed of scalar lanes would add the
-        # count lane by lane, and this holds it to that.)
-        assert not _lane_loops(function, "vec_lane"), seed.config
+        compiled += 1
+        assert not _folds_of_nothing(function), seed.config
+    assert compiled
     twin = cpu_bind(_stored_squares_centered, (rows,))
     for config in one_packet:
         function = _device_function(twin, config)

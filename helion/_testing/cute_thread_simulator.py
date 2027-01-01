@@ -256,6 +256,7 @@ def execute_pointwise_thread_program(
         "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),
         # The join of a value two branches assign: the type of the one before.
         "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
+        "_cute_lane_value": lambda value, *lanes: value,
     }
     exec(
         compile(
