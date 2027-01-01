@@ -110,9 +110,11 @@ def _cute_index_override(state: CodegenState, block_id: int) -> str | None:
     return override.get(_cute_remap_block_id(state, block_id))
 
 
-def _cute_rolled_replica(state: CodegenState, block_id: int) -> str | None:
-    """The index variable of the chunk lane loop standing in for a rolled
-    reduction block outside the reduction's own loop on the current grid
+def _cute_rolled_replica(
+    state: CodegenState, block_id: int
+) -> tuple[str, str | None] | None:
+    """The index and the mask variable of the chunk lane loop standing in for a
+    rolled reduction block outside the reduction's own loop on the current grid
     (``_cute_make_rolled_replica``), or None."""
     grid_state = state.codegen.current_grid_state
     if grid_state is None or not grid_state.rolled_reduction_replicas:
@@ -123,7 +125,11 @@ def _cute_rolled_replica(state: CodegenState, block_id: int) -> str | None:
 
 
 def _cute_make_rolled_replica(
-    state: CodegenState, size: object, used_block_ids: set[int]
+    state: CodegenState,
+    size: object,
+    used_block_ids: set[int],
+    *,
+    whole_lanes: bool = False,
 ) -> int | None:
     """Give a full-slice access over a rolled reduction's extent, outside that
     reduction's loop, its own lane loop over the block.
@@ -137,13 +143,21 @@ def _cute_make_rolled_replica(
     thread geometry -- ``index = thread_idx()[axis] + lane * threads`` over
     ``numel / threads`` lanes -- and the lane distribution places only the
     statements reading it inside, as it does for any other full-slice block.
-    Only a block whose extent the threads divide qualifies: the thread count
-    is a power of two, so that is every power-of-two extent, and the device
-    IR attaches a store over any other extent to a replay of the rolled loop
-    (which walks the tail chunk with the loop's own bound), so no such store
-    reaches here and the replica needs no mask.  Returns the block id it
-    stands for, or None when no unused rolled block of that static extent
-    qualifies at the grid level (the caller then raises as before).
+    Where the threads do not divide the extent, the last lane ends past it and
+    the replica has a mask.  One value for a row of 33, ``out[r, :] = v`` with a
+    0-d ``v`` beside ``x[r, :].sum()``, on 16 threads::
+
+        for synthetic_lane_1 in range(3):
+            rindex_lane_1 = thread_idx()[0] + synthetic_lane_1 * 16
+            rmask_lane_1 = rindex_lane_1 < 33
+
+    (The device IR attaches a store of a value that has the row to a replay of
+    the rolled loop instead.)  ``whole_lanes`` takes no such replica: a store
+    that already has its mask would leave this one out.
+
+    Returns the block id it stands for, or None when no unused rolled block of
+    that static extent qualifies at the grid level (the caller then raises as
+    before).
     """
     from ...reduction_strategy import LoopedReductionStrategy
 
@@ -155,7 +169,9 @@ def _cute_make_rolled_replica(
     for block_id in _matching_block_ids(env, size):
         if block_id in used_block_ids:
             continue
-        if _cute_rolled_replica(state, block_id) is not None:
+        if (replica := _cute_rolled_replica(state, block_id)) is not None:
+            if whole_lanes and replica[1] is not None:
+                continue
             return block_id
         strategy = fn.tile_strategy.block_id_to_strategy.get_any(block_id)
         if (
@@ -171,19 +187,25 @@ def _cute_make_rolled_replica(
         if not isinstance(numel, int) or numel <= 0:
             continue
         threads = strategy._thread_count
-        if numel % threads:
+        if whole_lanes and numel % threads:
             continue
         axis = strategy._get_thread_axis()
         lane_var = fn.new_var(f"synthetic_lane_{block_id}")
         index_var = fn.new_var(f"rindex_lane_{block_id}")
-        grid_state.add_lane_loop(block_id, lane_var, numel // threads)
+        grid_state.add_lane_loop(block_id, lane_var, -(-numel // threads))
         grid_state.lane_setup_statements.append(
             statement_from_string(
                 f"{index_var} = cutlass.Int32(cute.arch.thread_idx()[{axis}])"
                 f" + cutlass.Int32({lane_var}) * {threads}"
             )
         )
-        grid_state.rolled_reduction_replicas[block_id] = index_var
+        mask_var = None
+        if numel % threads:
+            mask_var = fn.new_var(f"rmask_lane_{block_id}")
+            grid_state.lane_setup_statements.append(
+                statement_from_string(f"{mask_var} = {index_var} < {numel}")
+            )
+        grid_state.rolled_reduction_replicas[block_id] = index_var, mask_var
         return block_id
     return None
 
@@ -199,7 +221,7 @@ def _cute_active_index_var(state: CodegenState, block_id: int) -> str | None:
     if grid_state is not None and block_id in grid_state.block_ids:
         return grid_state.strategy.index_var(block_id)
     if (replica := _cute_rolled_replica(state, block_id)) is not None:
-        return replica
+        return replica[0]
     return None
 
 
@@ -305,6 +327,8 @@ def _cute_active_mask_var(state: CodegenState, block_id: int) -> str | None:
     loops = state.codegen.active_device_loops.get(block_id)
     if loops:
         return loops[-1].strategy.mask_var(block_id)
+    if (replica := _cute_rolled_replica(state, block_id)) is not None:
+        return replica[1]
     return None
 
 

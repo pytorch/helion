@@ -12296,11 +12296,11 @@ def test_full_slice_store_over_a_rolled_reductions_extent_under_a_persistent_gri
 def test_full_slice_store_over_an_extent_the_chunks_do_not_divide_replays_the_rolled_loop(
     variant: str, extent: int, chunk: int
 ) -> None:
-    """An extent the reduction's thread count does not divide never reaches
-    the replica: the device IR attaches such a store to a replay of the
-    rolled loop (a second ``for roffset`` around it), which walks the tail
-    chunk with the loop's own bound.  The replica therefore carries no
-    mask; a power-of-two chunk of a power-of-two extent always divides."""
+    """The device IR attaches the store of a value over an extent that the
+    reduction's thread count does not divide to a replay of the rolled loop
+    (a second ``for roffset`` around it), which walks the tail chunk with the
+    loop's own bound.  It needs no replica, which only the store of a value
+    without the dim takes there (``test_cute_full_slice_store.py``)."""
     code = _row_sum_render(variant, extent, extent, rolled=chunk)
     function = _kernel_function(code)
     assert not _escaping_names(function), code

@@ -985,6 +985,53 @@ def test_rolled_sum_threads_share_the_plane_after_their_loop() -> None:
     assert all(len(v) == 1 for v in writes)
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_sum_and_fill(
+    x: torch.Tensor, scale: torch.Tensor, totals: torch.Tensor, out: torch.Tensor
+) -> None:
+    for t in hl.tile(x.size(0), block_size=4):
+        v = scale[()]
+        totals[t] = torch.sum(v * x[t, :], dim=-1)
+        out[t, :] = v
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_and_fill_plane(
+    x: torch.Tensor, scale: torch.Tensor, totals: torch.Tensor, out: torch.Tensor
+) -> None:
+    for t in hl.tile(x.size(0), block_size=1):
+        v = scale[()]
+        totals[t] = torch.sum(v * x[t, :], dim=-1)
+        out[t.begin, :, :] = v
+
+
+@pytest.mark.parametrize("plane", [False, True])
+@pytest.mark.parametrize(("columns", "chunk"), [(33, 16), (48, 32), (100, 8), (7, 4)])
+def test_one_value_fills_a_row_that_the_threads_do_not_divide(
+    columns: int, chunk: int, plane: bool
+) -> None:
+    # A 0-d value has no dim of the row, so its store stands behind the loop of the
+    # sum. The last of its lanes ends past the row:
+    #     for synthetic_lane_1 in range(3):
+    #         rindex_lane_1 = thread_idx()[0] + synthetic_lane_1 * 16
+    #         rmask_lane_1 = rindex_lane_1 < 33
+    # It was refused: "indexing dimension is not active in this scope".
+    x = torch.arange(6.0 * columns).reshape(6, columns)
+    out = torch.zeros(6, *[columns] * (1 + plane))
+    args = x, torch.tensor(3.0), torch.zeros(6), out
+    bound = cpu_bind(_sum_and_fill_plane if plane else _scaled_sum_and_fill, args)
+    config = bound.config_spec.default_config()
+    config.config["reduction_loops"] = [chunk]
+    code = bound.to_code(config)
+    assert re.search(rf"rmask_lane_(\d+) = rindex_lane_\1 < {columns}\b", code), code
+    run = execute_thread_program(code, args)
+    torch.testing.assert_close(args[2], 3 * x.sum(-1))
+    torch.testing.assert_close(out, torch.full_like(out, 3.0))
+    writes = [v for (base, _), v in run.stored.items() if base == out.data_ptr()]
+    assert len(writes) == out.numel()
+    assert all(len(v) == 1 for v in writes)
+
+
 def _complete_tile(x: torch.Tensor, out: torch.Tensor) -> None:
     for a, b in hl.tile([out.size(0), out.size(2)], block_size=[1, 8]):
         out[a, :, :] = x[a, :, b]
