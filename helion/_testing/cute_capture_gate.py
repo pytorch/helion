@@ -118,11 +118,15 @@ def capture_stand_ins(
     taken: Callable[[], None] | None = None,
 ) -> Iterator[tuple[WatchedGate, StandInGraph]]:
     """Run ``cute_cuda_graph`` over a :class:`StandInGraph` and a
-    :class:`WatchedGate` until the block ends, on whatever thread calls it."""
+    :class:`WatchedGate` until the block ends, on whatever thread calls it.
+    What is registered to run ahead of a capture (``before_capture``) does
+    not: a spare for a workspace that an earlier test of the process used
+    would be filled on a stream, which there is none of."""
     gate = WatchedGate(taken)
     graph = StandInGraph(events, fails=fails)
     with (
         patch.object(launch_caches, "_CAPTURE_GATE", gate),
+        patch.object(launch_caches, "_BEFORE_CAPTURE", []),
         patch.object(launch_caches, "CuteCUDAGraph", SimpleNamespace),
         patch.object(torch.cuda, "graph", graph),
         patch.object(torch.cuda, "current_stream", lambda: None),

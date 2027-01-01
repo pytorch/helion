@@ -1655,6 +1655,13 @@ class Backend(abc.ABC):
         reduces stays persistent."""
         return False
 
+    def tells_equal_slices_apart(self) -> bool:
+        """Whether a value may have whole slices of one size along two of its axes, one
+        from each operand, as ``x[:, :] @ y[:, :]`` has where ``y`` has as many columns as
+        ``x`` has rows.  Where it may not, ``helion.experimental.backward`` gives the
+        slices of the products that it writes other sizes."""
+        return True
+
     def numeric_pointwise_operand(
         self,
         value: ast.AST,

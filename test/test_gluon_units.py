@@ -5235,5 +5235,26 @@ class TestBodyPipeline(TestCase):
                 self.assertEqual(depths, [str(stages or 4)] * 2, msg=f"stages={stages}")
 
 
+class TestSmallestDot(TestCase):
+    @skipIfRefEager("checks generated code")
+    def test_operands_with_eight_columns_of_k_are_padded(self) -> None:
+        """An MMA takes at least 16 columns of 16-bit numbers."""
+
+        @helion.kernel(static_shapes=True, backend="gluon")
+        def product(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+            for i in hl.tile(x.size(0)):
+                out[i, :] = hl.dot(x[i, :], y[:, :], out_dtype=torch.float32)
+
+        x, y = torch.empty([128, 8]).half(), torch.empty([8, 32]).half()
+        # (Another GPU in this process may take smaller matrices.)
+        smallest = patch("helion._compat._min_dot_size", return_value=(1, 1, 16))
+        with gluon_cpu_codegen(), smallest:
+            bound = product.bind((x, y, torch.empty([128, 32])))
+            code = bound.to_triton_code(helion.Config(block_sizes=[64], num_warps=4))
+        padded = "tl.reshape(tl.permute(tl.join({0}, tl.zeros_like({0})), {1}), "
+        self.assertIn(padded.format("load", [0, 2, 1]) + "[64, 16])", code)
+        self.assertIn(padded.format("load_1", [2, 0, 1]) + "[16, ", code)
+
+
 if __name__ == "__main__":
     unittest.main()

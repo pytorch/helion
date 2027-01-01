@@ -269,6 +269,21 @@ def test_a_graph_is_found_only_until_its_capture_ends() -> None:
     assert underway == [0, 1, 0]
 
 
+def test_a_stand_in_capture_makes_no_spare_workspaces() -> None:
+    """Kernels that earlier tests launched leave sizes behind that the next
+    capture makes spares for."""
+    made: list[str] = []
+    with (
+        patch.object(
+            launch_caches, "_BEFORE_CAPTURE", [lambda: made.append("a spare")]
+        ),
+        capture_stand_ins([]),
+        launch_caches.cute_cuda_graph(),
+    ):
+        pass
+    assert made == []
+
+
 def test_managed_capture_retains_ungrouped_descriptor_through_lru_eviction() -> None:
     cute_kernel = SimpleNamespace()
     resources = launch_caches.CudaGraphResources({}, {}, set(), set())

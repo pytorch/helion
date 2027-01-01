@@ -16,6 +16,7 @@ from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import import_path
 from helion._testing import in_ref_eager_mode
+from helion._testing import is_xpu
 from helion._testing import onlyBackends
 from helion._testing import output_only
 from helion._testing import skipIfNotTriton
@@ -589,7 +590,6 @@ class TestMatmul(RefEagerTestBase, TestCase):
             result, torch.matmul(a.float(), b.float()), rtol=1e-2, atol=1e-2
         )
 
-    @skipIfXPU("min_dot_size pads the column, and _pad_tensor takes no batch")
     @onlyBackends(["triton"])
     def test_a_batch_of_matrices_by_a_column(self):
         """Triton 3.9 mixes the results up where a warp holds several matrices."""
@@ -621,6 +621,9 @@ class TestMatmul(RefEagerTestBase, TestCase):
             (product_of_rows, torch.float32, 1, [16, 1], squares),
             (product_of_rows, torch.float64, 1, [16, 1], squares),
         ):
+            if is_xpu() and (kernel, dtype) == (product_of_rows, torch.float32):
+                # (Intel's compiler fails on it: "PassManager::run failed".)
+                continue
             with self.subTest(kernel=kernel.__name__, dtype=dtype):
                 a = torch.randint(-3, 4, (16, 16, 32), device=DEVICE).to(dtype)
                 b = torch.randint(-3, 4, (16, 32, n), device=DEVICE).to(dtype)
@@ -629,7 +632,7 @@ class TestMatmul(RefEagerTestBase, TestCase):
                 output_only(bound, (a, b, out), block_sizes=blocks)
                 self.assertTrue(torch.equal(out, eager(a, b)))
 
-    @skipIfXPU("min_dot_size pads the column, and _pad_tensor takes no batch")
+    @skipIfXPU("min_dot_size pads the rows, one in a flattened tile, by the block size")
     @onlyBackends(["triton"])
     def test_a_column_in_a_flattened_tile(self):
         """Its batch and its rows both have 16 elements in the code, for blocks of 2
@@ -654,7 +657,7 @@ class TestMatmul(RefEagerTestBase, TestCase):
         )
         self.assertTrue(torch.equal(out, (a @ b).expand(32, 16, 32)))
 
-    @skipIfXPU("min_dot_size pads the column, and _pad_tensor takes no batch")
+    @skipIfXPU("a size that only a launch knows is not padded to min_dot_size")
     @onlyBackends(["triton"])
     def test_a_column_that_only_a_launch_knows(self):
         """One code serves all sizes, with one column and with several."""

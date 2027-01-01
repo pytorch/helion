@@ -17,6 +17,7 @@ from .dtype_utils import cast_ast
 if TYPE_CHECKING:
     import ast
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
 original_matmul = torch.matmul
 
@@ -315,26 +316,35 @@ def _dot_lhs_stays_in_smem(node: torch.fx.Node) -> bool:
         return False
 
 
+def _is_one(size: object) -> bool:
+    return isinstance(size, int) and size == 1
+
+
+def _behind(batch: Sequence[object], order: Sequence[int]) -> list[int]:
+    """The permutation ``order`` of the dimensions behind those of ``batch``."""
+    return [*range(len(batch)), *(len(batch) + dim for dim in order)]
+
+
 def _pad_tensor(
     tensor: ast.AST,
     pad_dim: int,
     cur_size: int,
     target_size: int,
     other_dim: int | torch.SymInt | sympy.Expr,
+    batch: Sequence[int | torch.SymInt] = (),
 ) -> ast.AST:
-    """Pad tensor by repeatedly doubling specified dimension."""
+    """Pad a matrix, or each one of a ``batch``, by repeatedly doubling a dimension."""
     assert pad_dim in (0, 1), f"pad_dim must be 0 or 1, got {pad_dim}"
     x = tensor
     shape_str = DeviceFunction.current().tile_strategy.shape_str
+    order = _behind(batch, (2, 0, 1) if pad_dim == 0 else (0, 2, 1))
     while cur_size < target_size:
         x = expr_from_string("tl.join({x}, tl.zeros_like({x}))", x=x)
-        x = expr_from_string(
-            f"tl.permute({{x}}, {'[2, 0, 1]' if pad_dim == 0 else '[0, 2, 1]'})", x=x
-        )
+        x = expr_from_string(f"tl.permute({{x}}, {order})", x=x)
         cur_size *= 2
         shape = [cur_size, other_dim] if pad_dim == 0 else [other_dim, cur_size]
         # pyrefly: ignore [bad-argument-type]
-        x = expr_from_string(f"tl.reshape({{x}}, {shape_str(shape)})", x=x)
+        x = expr_from_string(f"tl.reshape({{x}}, {shape_str([*batch, *shape])})", x=x)
     return x
 
 
@@ -406,6 +416,25 @@ def emit_tl_dot_with_padding(
     else:
         # Unsupported dtype (like bfloat16), use float32 and cast afterward
         dot_out_dtype = torch.float32
+
+    if acc_for_dot is not None:
+        # ``tl.dot`` adds an accumulator of its result's shape.  PyTorch also takes one
+        # row or one matrix for all: a size is 1 or missing there.
+        assert acc_shape_list is not None
+        batch = max(lhs_shape_list[:-2], rhs_shape_list[:-2], key=len)
+        whole = [*batch, lhs_shape_list[-2], rhs_shape_list[-1]]
+        rank = len(acc_shape_list)
+        if rank < len(whole):
+            index = [*["None"] * (len(whole) - rank), *[":"] * rank]
+            acc_for_dot = expr_from_string(f"{{x}}[{', '.join(index)}]", x=acc_for_dot)
+        if rank < len(whole) or any(
+            _is_one(size) and not _is_one(full)
+            for size, full in zip(acc_shape_list, whole, strict=True)
+        ):
+            acc_for_dot = expr_from_string(
+                f"tl.broadcast_to({{x}}, {shape_str(whole)})", x=acc_for_dot
+            )
+            acc_shape_list = whole
 
     # Squeeze literal and symbolic unit batch dimensions consistently so shared
     # operands keep the same dot rank.
@@ -574,23 +603,28 @@ def emit_tl_dot_with_padding(
             ("rhs", "n", 1, min_n, min_k if pad_needed["k"] else k),
         ]
         pads = {"lhs": lhs_cast, "rhs": rhs_cast}
+        batches: dict[str, list[int | torch.SymInt]] = {
+            "lhs": [] if need_squeeze_dim else lhs_shape_list[:-2],
+            "rhs": [] if need_squeeze_dim else rhs_shape_list[:-2],
+        }
+        batch = batches["lhs"]
         for target, dim, axis, target_size, other_dim in pad_specs:
             if pad_needed[dim] and (cur := dims[dim]):
                 pads[target] = _pad_tensor(
-                    pads[target], axis, cur, target_size, other_dim
+                    pads[target], axis, cur, target_size, other_dim, batches[target]
                 )
         lhs_pad, rhs_pad = pads["lhs"], pads["rhs"]
 
         if acc_for_dot is not None and (pad_needed["m"] or pad_needed["n"]):
             assert acc_pad is not None  # acc_pad == acc_for_dot when we reach here
             acc_pad_specs = [
-                ("m", 0, min_m, min_n if pad_needed["n"] and dims["n"] else n),
+                ("m", 0, min_m, n),
                 ("n", 1, min_n, min_m if pad_needed["m"] and dims["m"] else m),
             ]
             for dim, axis, min_dim, other in acc_pad_specs:
                 if pad_needed[dim] and (cur := dims[dim]):
                     # pyrefly: ignore [unbound-name]
-                    acc_pad = _pad_tensor(acc_pad, axis, cur, min_dim, other)
+                    acc_pad = _pad_tensor(acc_pad, axis, cur, min_dim, other, batch)
 
         result = emit_dot(lhs_pad, rhs_pad, acc_pad, min_k if pad_needed["k"] else k)
 
@@ -614,12 +648,13 @@ def emit_tl_dot_with_padding(
             if pad_needed[dim] and (cur := dims[dim]):
                 assert dim in ("m", "n"), f"dim must be 'm' or 'n', got {dim}"
                 cur_size = min_dim
+                order = _behind(batch, perm)
                 # pyrefly: ignore [unbound-name]
                 while cur_size > cur:
                     cur_size //= 2
-                    shape = shape_fn(cur_size, other)
+                    shape = [*batch, *shape_fn(cur_size, other)]
                     result = expr_from_string(
-                        f"tl.split(tl.permute(tl.reshape({{x}}, {shape_str(shape)}), {perm}))[0]",
+                        f"tl.split(tl.permute(tl.reshape({{x}}, {shape_str(shape)}), {order}))[0]",
                         x=result,
                     )
 

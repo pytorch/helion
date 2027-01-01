@@ -6535,6 +6535,11 @@ class CuteBackend(Backend):
 
         return rolls_user_reduction(device_ir, node)
 
+    def tells_equal_slices_apart(self) -> bool:
+        # One lane for each block, and one block for the slices of a size
+        # (``repeated_block_ids``).
+        return False
+
     def thread_in_tile_mask_expr(
         self, block_size_var: str, *, axis: int = 0
     ) -> str | None:
