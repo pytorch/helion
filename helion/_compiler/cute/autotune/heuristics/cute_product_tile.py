@@ -276,11 +276,13 @@ class _Product(NamedTuple):
         """Whether one CTA computes several tiles of this size, one after another.  In a
         batch it does so with tiles that end past the rows or past K for 16-bit operands
         (``cute_mma._ragged_batched_one_cta_persistent_config``): 32 matrices of M x N x K
-        = 1000 x 1024 x 96 take 18.0 us then instead of 27.3."""
+        = 1000 x 1024 x 96 take 18.0 us then instead of 27.3.  A product with a bias or a
+        factor for each row or column has no such program."""
         if self.batch == 1 or tile.ctas == 2 or self.whole(tile):
             return True
         return (
             self.itemsize == 2
+            and not self.reads_vectors
             and tile.rows == TCGEN05_ONE_CTA_MAX_BLOCK_M
             and tile.columns >= 64
             and self.n % tile.columns == 0
