@@ -7591,7 +7591,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   searches time and choose for working kernels, and needs a census and
   timings. Comparing `choices` alone in `autotune_multi` makes the joint
   search depend on arg set order, which is the user's decision.
-  `cute_staged_load` does depend on it (`multi_shape_optional_fields`).
+  `cute_staged_load` and `cute_atomic_add_slots` do depend on it
+  (`multi_shape_optional_fields`).
   `autotune_multi` took bindings of a sum with and without a transposed output
   together before sums had that option, and would refuse them now if the
   option had to agree.

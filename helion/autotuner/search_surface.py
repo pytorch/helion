@@ -122,7 +122,8 @@ class BackendSearchSurface:
         return None
 
     def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
-        """Fields used to propose configs, but not needed to consume named configs."""
+        """Fields used to propose configs in which another binding of the kernel may
+        differ. It consumes the named configs that it can, and refuses the others."""
         return frozenset()
 
     def normalize_entry(

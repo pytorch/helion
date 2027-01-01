@@ -6712,9 +6712,10 @@ class Kernel(Generic[_R]):
         arguments; callers own tag invalidation in those cases. Structural differences
         in per-operation fields are allowed when a scalar override broadcasts across
         every operation. CuTe's ``cute_staged_load`` is searched if the first argument
-        set has a use for it, and ignored by the sets that have none. Other options
-        whose values depend on the strides of the inputs can still make two sets
-        incompatible.
+        set has a use for it, and ignored by the sets that have none. Its
+        ``cute_atomic_add_slots`` is searched if the first set can have it, and chosen
+        only if all of them can. Other options whose values depend on the strides of
+        the inputs can still make two sets incompatible.
 
         Args:
             arg_sets: Non-empty sequence of representative kernel argument sequences.
@@ -6988,16 +6989,23 @@ class Kernel(Generic[_R]):
             if key in broadcastable_per_operation_fields and isinstance(value, str)
         )
 
+        # (Of every binding: another one can have fewer choices for a field that one of
+        # them lists here, and not list it itself.)
+        ignored = scalar_overridden_config_keys.union(
+            *(
+                bound_kernel.config_spec.search_surface.multi_shape_optional_fields(
+                    bound_kernel.config_spec
+                )
+                for bound_kernel in unique_bound_kernels
+            )
+        )
+
         def effective_fingerprint(
             bound_kernel: BoundKernel[_R],
         ) -> tuple[tuple[str | int, ...], ...]:
             # Only the anchor samples flat coordinates. Each child receives
             # a named Config and normalizes it against its own binding.
             spec = bound_kernel.config_spec
-            ignored = (
-                scalar_overridden_config_keys
-                | spec.search_surface.multi_shape_optional_fields(spec)
-            )
             return tuple(
                 field
                 for field in spec.structural_fingerprint(

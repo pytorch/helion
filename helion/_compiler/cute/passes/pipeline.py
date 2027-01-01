@@ -2884,6 +2884,27 @@ def run_scalar_store_policy(
     )
 
 
+def hold_atomic_adds(definition: ast.FunctionDef, ctx: DeviceBodyContext) -> None:
+    """``cute_atomic_add_slots`` over the finished kernel, in place.
+
+    ``CuteBackend.finalize_kernel_def`` calls this last: a pass that moves, guards or
+    counts the kernel's atomic adds would have to know the sums that a thread holds
+    back, and where it adds them to the tensor."""
+    state = _KernelDefState(definition, [], ctx)
+    if (
+        not state.fn.config.cute_atomic_add_slots
+        # (``generate_standalone_file`` refuses the import of the slots.)
+        or _unversioned_aot_holds_the_code(state)
+    ):
+        return
+    from .. import atomic_add_slots
+
+    tensors, _ = _renamed_tensors_and_disjoint(state)
+    atomic_add_slots.hold_atomic_adds(
+        state.fn, definition.body, tensors, ctx.constexpr_values
+    )
+
+
 def _guard_lanes(s: _KernelDefState) -> None:
     from ..guarded_lanes import guard_lanes
 

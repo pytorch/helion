@@ -3732,6 +3732,7 @@ class CuteBackend(Backend):
         from .idle_threads import end_idle_threads
         from .passes import launch_attributes
         from .passes import pdl
+        from .passes.pipeline import hold_atomic_adds
         from .passes.pipeline import run_kernel_def_passes
         from .passes.pipeline import run_scalar_store_policy
         from .pdl_ops import validate_explicit_launch
@@ -3810,6 +3811,9 @@ class CuteBackend(Backend):
         # The contract follows with the host-side metadata
         # (``finalize_host_statements``).
         pdl_defer_wait.finalize(fn, fn_def)
+        # Behind everything that reads or moves an atomic add: none of it knows the
+        # adds that a thread holds back.
+        hold_atomic_adds(fn_def, ctx)
         return statements
 
     tells_views_apart = True
@@ -5017,6 +5021,7 @@ class CuteBackend(Backend):
             **COMPENSATED_SUM_IMPORTS,
             **LANE_QUOTIENT_IMPORTS,
             **HALF_ATOMIC_IMPORTS,
+            "_cute_atomic_add_slots": "from helion._compiler.cute.atomic_add_slots_runtime import atomic_add_slots as _cute_atomic_add_slots",
             "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",
             "_cute_atomic_min_float32": "from helion._compiler.cute.atomic_helpers import atomic_min_float32 as _cute_atomic_min_float32",

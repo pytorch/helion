@@ -290,6 +290,8 @@ from ..warp_row_dot_spec import row_dot_geometry
 from ..warp_row_unroll import unrolled_row_geometry
 from .config_generation_ext import CuteConfigGenerationExtension
 from .config_generation_ext import launch_release_measured
+from .config_keys import ATOMIC_ADD_SLOTS_CHOICES
+from .config_keys import ATOMIC_ADD_SLOTS_KEY
 from .config_keys import COMPACT_ROWS_KEY
 from .config_keys import CUTE_AFFINE_SCAN_SCHEDULE_KEY
 from .config_keys import CUTE_ASM_PACKETS_KEY
@@ -5690,6 +5692,29 @@ def _normalize_cute_rng_packet(
     config.setdefault(key, False)
 
 
+def _normalize_cute_atomic_add_slots(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    key = ATOMIC_ADD_SLOTS_KEY
+    value = config.get(key, 0)
+    problem = None
+    if type(value) is not int or value not in ATOMIC_ADD_SLOTS_CHOICES:
+        problem = f"{key} must be 0, 2, 4 or 8, got {value!r}"
+    elif value and not config_spec.cute_atomic_add_slots_enabled:
+        problem = (
+            f"{key} requires a tensor, not of fp16, that the kernel only updates "
+            "with relaxed atomic adds, at loaded indices that can repeat, and that is "
+            "proven not to alias the kernel's other tensors, in a kernel without a "
+            "matmul, hl.barrier(), an atomic "
+            "that is not relaxed, asm not declared pure, an access through a stack "
+            "tensor or a remote copy or barrier"
+        )
+    if problem is not None and not fix_invalid:
+        raise InvalidConfig(problem)
+    if problem is not None or value == 0:
+        config.pop(key, None)
+
+
 def _normalize_cute_packet_prefetch(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -6682,6 +6707,7 @@ def normalize_knobs(
     _normalize_cute_dot_fragment_mma(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_ring_mma(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_packet_prefetch(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_atomic_add_slots(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_register_chain(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_simt_mma(config_spec, config, fix_invalid=fix_invalid)
     if config_spec.matmul_facts:
@@ -9263,6 +9289,10 @@ def cute_flat_fields(
             fields["cute_warp_aggregated_atomics"] = BooleanFragment()
         if config_spec.cute_privatize_atomics_enabled:
             fields["cute_privatize_atomics"] = BooleanFragment()
+        if config_spec.cute_atomic_add_slots_enabled:
+            fields[ATOMIC_ADD_SLOTS_KEY] = EnumFragment(
+                choices=ATOMIC_ADD_SLOTS_CHOICES
+            )
         carry_row = cute_lane_carry_row(config_spec) is not None
         if len(config_spec.cute_lane_layouts) > 0 and not config_spec.matmul_facts:
             # The kernel's structure opens it, not its seeds: a max, a min or
@@ -9436,6 +9466,8 @@ def cute_flat_fields(
             # packets under a guard, one after the other, and the unroll
             # issues those packets first too (``unroll_lane_loads``: the
             # packets that lead a guarded branch).
+            # And so does an atomic add with slots, whose seed unrolls the rows
+            # but fits only some lengths of them (``CuteAtomicAddSlotsHeuristic``).
             fields["cute_lane_unroll"] = EnumFragment(
                 _CUTE_LANE_UNROLL_CHOICES,
                 search_choices=_CUTE_LANE_UNROLL_CHOICES
@@ -9446,6 +9478,7 @@ def cute_flat_fields(
                 or pointwise_guarded_lane_sites(config_spec)
                 or config_spec.cute_packet_scan_block_ids
                 or reducing_gathered_store_sites(config_spec)
+                or config_spec.cute_atomic_add_slots_enabled
                 else (1,),
             )
         # A launch attribute plus one wait, live on every kernel of
@@ -10716,6 +10749,11 @@ class CuteSearchSurface(BackendSearchSurface):
             fields.add(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY)
         if config_spec.cute_staged_load_accepted:
             fields.add("cute_staged_load")
+        if config_spec.cute_atomic_add_slots_enabled:
+            # Another binding may have no table that can have slots: one that shares its
+            # memory with another tensor, say. Then its search need not unroll lanes
+            # either. It takes each config that names no slots.
+            fields |= {ATOMIC_ADD_SLOTS_KEY, "cute_lane_unroll"}
         return frozenset(fields)
 
     def normalize_entry(

@@ -116,15 +116,17 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    `launch_attributes.module_statements`, `project_launch_block`, and,
    after the installers that read plain stores,
    `passes.pipeline.run_scalar_store_policy` (`cute_scalar_store_policy`),
-   `idle_threads.end_idle_threads`, which knows the stores of that policy too, and
-   last `pdl_defer_wait.finalize` (`cute_pdl_defer_wait`: the entry wait becomes
+   `idle_threads.end_idle_threads`, which knows the stores of that policy too,
+   `pdl_defer_wait.finalize` (`cute_pdl_defer_wait`: the entry wait becomes
    the wait of mode 0 and a second one precedes the first statement that
    names a written tensor, on the definition every pass saw in its plain
    `cute_pdl` form; `pdl_defer_wait.reserve` gave the kernel its wait-mode
    argument in `lower_owned_lane_loop`, before the launch call is rendered,
    and `pdl_defer_wait.contract_statements` renders its contract in
    `finalize_host_statements`, against the launch arguments that
-   `drop_unused_scratch_arguments` left).
+   `drop_unused_scratch_arguments` left), and last
+   `passes.pipeline.hold_atomic_adds` (`cute_atomic_add_slots`), as no other pass
+   knows the atomic adds that a thread holds back.
    Core
    code then splices explicit
    `hl.pdl_*` entry/exit markers after every body rewrite, preserving source

@@ -192,6 +192,7 @@ from .cute import grouped_row_union_cluster4_carrier
 from .cute import grouped_row_union_paired_clc_carrier
 from .cute import sm107_grouped_offsets_seeds
 from .cute import with_packets_beside
+from .cute_atomic_add_slots import CuteAtomicAddSlotsHeuristic
 from .cute_block_scaled import CuteBlockScaledMmaHeuristic
 from .cute_bounded_loop_cache import CuteBoundedLoopCacheHeuristic
 from .cute_carried_fold import CuteCarriedFoldHeuristic
@@ -598,6 +599,7 @@ def register_seed_facts(
         | CuteColumnPerSmHeuristic.register_facts(env, device_ir)
         | CuteFlooredPacketRowHeuristic.register_facts(env, device_ir)
         | CuteTransposedSlabReductionHeuristic.register_facts(env, device_ir)
+        | CuteAtomicAddSlotsHeuristic.register_facts(env, device_ir)
     )
 
 
@@ -1114,6 +1116,17 @@ def postprocess_seed_configs(
         # their first seed then: 38.9 us instead of 214 for 24 copies of 12288 rows.
         if CutePointwiseVecHeuristic.should_promote(env):
             env.config_spec.compiler_default_config = repeated_rows
+    # Rows whose atomic adds a thread adds up first: behind every seed above, and not
+    # among the leads, so that the config a search times first stays the same.  A time
+    # budget can end the search behind that one, and the accuracy check can refuse this
+    # seed (``CuteAtomicAddSlotsHeuristic``).  A kernel without a seed starts from its
+    # default config, and keeps doing so.
+    slots = (
+        CuteAtomicAddSlotsHeuristic.get_seed_config(env, device_ir) if configs else None
+    )
+    if slots is not None:
+        configs.append(slots)
+        env.config_spec.autotuner_heuristics.append(CuteAtomicAddSlotsHeuristic.name)
     CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     # On dual-B, gathered-A, pointwise A-prologue, and grouped-epilogue binds
     # where at least one worklist seed survived, ``surface.py`` locks

@@ -62,6 +62,7 @@ from helion._compiler.cute.autotune.flash_surface import _resolve_cute_flash_con
 from helion._compiler.cute.autotune.flash_surface import enable_cute_flash_search
 from helion._compiler.cute.autotune.heuristics import CUTE_HEURISTICS
 from helion._compiler.cute.autotune.heuristics import CUTE_SEED_FACT_HEURISTICS
+from helion._compiler.cute.autotune.heuristics import CuteAtomicAddSlotsHeuristic
 from helion._compiler.cute.autotune.heuristics.cute import (
     _TCGEN05_GROUPED_SUPPORTED_CAPABILITIES,
 )
@@ -4647,6 +4648,7 @@ class TestHeuristicRegistry(TestCase):
         self.assertNotIn(CuteLaneCarryOneWaveHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteStridedLaunchBoundHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteFallbackTileHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteAtomicAddSlotsHeuristic, CUTE_HEURISTICS)
         self.assertEqual(
             CUTE_SEED_FACT_HEURISTICS,
             (

@@ -1914,6 +1914,9 @@ class ConfigSpec:
         self.cute_rng_packet_enabled = False
         self.cute_warp_aggregated_atomics_enabled = False
         self.cute_privatize_atomics_enabled = False
+        # Set by DeviceIR analysis: an atomic add to an element that the kernel looks up
+        # (``cute/atomic_add_slots.py``), so the option is tunable.
+        self.cute_atomic_add_slots_enabled = False
         self.cute_packet_prefetch_enabled = False
         # Set by DeviceIR analysis: a max, a min or an ``any`` reduction whose
         # warp reduction ``cute_warp_fp32_redux`` takes natively on the target
