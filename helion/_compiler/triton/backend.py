@@ -1820,17 +1820,65 @@ class TritonBackend(Backend):
     def launcher_keyword_args(self, config: Config, *, has_barrier: bool) -> list[str]:
         from ..._compat import supported_launch_options
         from ..._compat import supports_maxnreg
+        from ...autotuner.config_spec import _get_backend_tunable_keys
+        from ..compile_environment import CompileEnvironment
+        from ..compile_environment import warn_dropped
         from ..compile_environment import warning
 
-        args = [
-            f"num_warps={self.effective_num_warps(config)}",
-            f"num_stages={self.kernel_num_stages(config)}",
-            *(["launch_cooperative_grid=True"] if has_barrier else []),
-        ]
+        env = CompileEnvironment.current()
+        supported = supported_launch_options()
+        first: dict[str, object] = {
+            "num_warps": self.effective_num_warps(config),
+            "num_stages": self.kernel_num_stages(config),
+        }
+        if has_barrier:
+            first["launch_cooperative_grid"] = True
+
+        last: dict[str, object] = {}
+        # Generate zebin during Intel XPU compilation so parallel candidate
+        # precompilation includes native code generation, thereby reducing kernel first-launch latency.
+        if (
+            sys.platform == "linux"
+            and env.device.type == "xpu"
+            and "_triton_config_generate_native_code" not in config
+        ):
+            last["generate_native_code"] = True
+        # Sorted: the key set is a frozenset, whose iteration order follows the
+        # process hash seed, and the rendered text keys the autotune cache.
+        for key in sorted(_get_backend_tunable_keys()):
+            if key in config:
+                last[key] = config[key]
+        if "maxnreg" in config and config["maxnreg"] is not None and supports_maxnreg():
+            last["maxnreg"] = config["maxnreg"]
+        if config.advanced_controls_file:
+            last["ptx_options"] = f"--apply-controls {config.advanced_controls_file}"
+        # Settings.fp_contraction=False: Triton compiles the kernel without
+        # contracting a multiply and an add into an FMA (no LLVM contract
+        # flags, ptxas --fmad=false), so for out = x * y + z the PTX keeps
+        #     mul.rn.f32  %r15, %r1, %r3;
+        #     add.rn.f32  %r7, %r15, %r5;
+        # where by default it has fma.rn.f32 %r7, %r1, %r3, %r5. tl.fma stays
+        # an FMA. The launch passes it to triton.compile with num_warps.
+        if not env.settings.fp_contraction:
+            if supported is not None and "enable_fp_fusion" not in supported:
+                raise exc.BackendUnsupported(
+                    self.name,
+                    "fp_contraction=False: this Triton build has no "
+                    "enable_fp_fusion compile option",
+                )
+            last["enable_fp_fusion"] = False
+
         # Kernels register ``_triton_config_<option>`` tunables for options of
         # a particular Triton build (fbtriton's ``maxRegAutoWS``); a build
         # without the option rejects the launch, so such keys are dropped.
-        supported = supported_launch_options()
+        # So is one for an option that Helion passes itself. With both,
+        #     _launcher(_helion_f, ..., num_warps=4, num_stages=1, num_warps=8)
+        # is a SyntaxError of the module. Helion's stays: the code or the check of
+        # the config depends on it (a grid barrier hangs without a cooperative launch).
+        own = first | last
+        if env.pdl_entry or env.pdl_exit:
+            own["launch_pdl"] = True  # (``build_launcher_args``)
+        tuned: dict[str, object] = {}
         for x in config:
             if not x.startswith("_triton_config_"):
                 continue
@@ -1839,57 +1887,14 @@ class TritonBackend(Backend):
                 if option not in _warned_unavailable_options:
                     _warned_unavailable_options.add(option)
                     warning(exc.TritonOptionUnavailable(option))
-                continue
-            args.append(f"{option}={config[x]}")
-
-        from ..compile_environment import CompileEnvironment
-
-        # Generate zebin during Intel XPU compilation so parallel candidate
-        # precompilation includes native code generation, thereby reducing kernel first-launch latency.
-        if (
-            sys.platform == "linux"
-            and CompileEnvironment.current().device.type == "xpu"
-            and "_triton_config_generate_native_code" not in config
-        ):
-            args.append("generate_native_code=True")
-
-        from ...autotuner.config_spec import _get_backend_tunable_keys
-
-        # Sorted: the key set is a frozenset, whose iteration order follows the
-        # process hash seed, and the rendered text keys the autotune cache.
-        for key in sorted(_get_backend_tunable_keys()):
-            if key in config:
-                args.append(f"{key}={config[key]!r}")
-
-        if "maxnreg" in config and config["maxnreg"] is not None and supports_maxnreg():
-            args.append(f"maxnreg={config['maxnreg']}")
-
-        advanced_controls_file = config.advanced_controls_file
-        if advanced_controls_file:
-            ptx_option = f"--apply-controls {advanced_controls_file}"
-            args.append(f"ptx_options={ptx_option!r}")
-
-        # Settings.fp_contraction=False: Triton compiles the kernel without
-        # contracting a multiply and an add into an FMA (no LLVM contract
-        # flags, ptxas --fmad=false), so for out = x * y + z the PTX keeps
-        #     mul.rn.f32  %r15, %r1, %r3;
-        #     add.rn.f32  %r7, %r15, %r5;
-        # where by default it has fma.rn.f32 %r7, %r1, %r3, %r5. tl.fma stays
-        # an FMA. The launch passes it to triton.compile with num_warps.
-        if not CompileEnvironment.current().settings.fp_contraction:
-            if supported is not None and "enable_fp_fusion" not in supported:
-                raise exc.BackendUnsupported(
-                    self.name,
-                    "fp_contraction=False: this Triton build has no "
-                    "enable_fp_fusion compile option",
-                )
-            # The setting's, over a config's own _triton_config_enable_fp_fusion
-            # (passed on above): the launch takes the keyword once, where a
-            # second would fail it with "keyword argument repeated".
-            args = [arg for arg in args if not arg.startswith("enable_fp_fusion=")]
-            args.append("enable_fp_fusion=False")
-
-        return args
+            elif option not in own:
+                tuned[option] = config[x]
+            elif config[x] != own[option]:
+                warn_dropped(x, config[x], f"the launch has {option}={own[option]!r}")
+        return [
+            *(f"{option}={value}" for option, value in (first | tuned).items()),
+            *(f"{option}={value!r}" for option, value in last.items()),
+        ]
 
     def grid_barrier_stmt(self, sem_arg: str) -> str:
         return f"triton_helpers.x_grid_barrier({sem_arg})"
