@@ -2512,7 +2512,7 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         provider._effective_rtol = 0.0
         provider._scale_atol = True
         provider._benchmark_worker = Mock()
-        provider._benchmark_worker.run.return_value = object()
+        provider._benchmark_worker.run.return_value = Mock(ok=True)
         provider._subprocess_accuracy_check_enabled = lambda: True
 
         with patch(

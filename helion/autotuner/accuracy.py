@@ -325,7 +325,11 @@ def _assert_close_equal_nan(
 
 
 def relative_l2_disagreement(
-    actual: object, expected: object, max_relative_l2: float
+    actual: object,
+    expected: object,
+    max_relative_l2: float,
+    *,
+    integers: bool = True,
 ) -> str | None:
     """Why two runs of one kernel under different lowerings disagree (None:
     they agree): a tensor leaf whose non-finite elements differ, whose
@@ -339,9 +343,11 @@ def relative_l2_disagreement(
     differently, counts as a disagreement.  This is stricter than the accuracy
     check of every candidate, which applies its tolerances to integer leaves
     too (``|a - b| <= atol + rtol * |b|``: the default ``rtol=1e-2`` admits
-    an index of 101 against 100).  Leaves that are not tensors are not
-    compared."""
-    return _relative_l2_disagreement(actual, expected, max_relative_l2, {})
+    an index of 101 against 100).  Without ``integers`` only the shape and the
+    type of such a leaf count.  Leaves that are not tensors are not compared."""
+    return _relative_l2_disagreement(
+        actual, expected, max_relative_l2, {}, integers=integers
+    )
 
 
 def _relative_l2_disagreement(
@@ -349,6 +355,8 @@ def _relative_l2_disagreement(
     expected: object,
     max_relative_l2: float,
     compared_records: dict[tuple[int, int], tuple[object, object]],
+    *,
+    integers: bool,
 ) -> str | None:
     actual_leaves, actual_spec = tree_flatten(actual)
     expected_leaves, expected_spec = tree_flatten(expected)
@@ -361,7 +369,11 @@ def _relative_l2_disagreement(
             if a_operands is None or b_operands is None:
                 return f"leaf {index} has a different callback type"
             reason = _relative_l2_disagreement(
-                a_operands, b_operands, max_relative_l2, compared_records
+                a_operands,
+                b_operands,
+                max_relative_l2,
+                compared_records,
+                integers=integers,
             )
             if reason is not None:
                 return f"leaf {index} callback operands: {reason}"
@@ -378,7 +390,11 @@ def _relative_l2_disagreement(
             # so a later sibling cannot reuse a visited pair of object IDs.
             compared_records[pair] = (a, b)
             reason = _relative_l2_disagreement(
-                a_fields, b_fields, max_relative_l2, compared_records
+                a_fields,
+                b_fields,
+                max_relative_l2,
+                compared_records,
+                integers=integers,
             )
             if reason is not None:
                 return f"leaf {index}: {reason}"
@@ -400,8 +416,8 @@ def _relative_l2_disagreement(
             if not torch.equal(a.view(torch.uint8), b.view(torch.uint8)):
                 return f"leaf {index} ({a.dtype}) differs"
             continue
-        if not (a.is_floating_point() or a.is_complex()):
-            if not torch.equal(a, b):
+        if not has_fractions(a):
+            if integers and not torch.equal(a, b):
                 return f"leaf {index} ({a.dtype}) differs"
             continue
         # A complex leaf's real and imaginary parts count as elements of their
@@ -474,14 +490,17 @@ def float_distance(
     return norm.item(), peak.item()
 
 
-def step_toward_zero(tensors: Iterable[torch.Tensor], *, seed: int = 0) -> None:
-    """Move about half of the elements of each float tensor to the next number toward
-    zero, in place.
+def _move(
+    tensors: Iterable[torch.Tensor],
+    seed: int,
+    moved: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+) -> None:
+    """Write ``moved(elements, half)`` into each float tensor, where ``half`` tells
+    about half of the elements.
 
     Masks and indices among them stay as they are: equal numbers move alike, and whole
     ones stay.  So do infinities, NaNs and the types of one byte."""
-    integers = {2: torch.int16, 4: torch.int32, 8: torch.int64}
-    moved = []
+    values = []
     for tensor in tensors:
         itemsize = tensor.dtype.itemsize
         if not tensor.is_floating_point() or itemsize == 1:
@@ -490,15 +509,44 @@ def step_toward_zero(tensors: Iterable[torch.Tensor], *, seed: int = 0) -> None:
         elements = tensor.detach()[
             tuple(slice(None if stride else 1) for stride in tensor.stride())
         ]
-        # As an integer, a float below its sign bit grows with its magnitude.
-        bits, size = (t.view(integers[itemsize]) for t in (elements, elements.abs()))
+        size = elements.abs().view(_INTEGERS[itemsize])
         # The product wraps around: its sign is that of a hash of the number.
         factor = random.Random(seed).getrandbits(8 * itemsize - 2) | 1
-        moves = (size * factor < 0) & ((elements - elements.trunc()).abs() > 0)
-        moved.append((elements, (bits - moves.to(bits.dtype)).view(elements.dtype)))
+        numbers = (elements - elements.trunc()).abs() > 0
+        new = moved(elements, size * factor < 0).to(elements.dtype)
+        values.append((elements, torch.where(numbers, new, elements)))
     # Last, so that an element that two of the tensors share moves once.
-    for elements, values in moved:
-        elements.copy_(values)
+    for elements, new in values:
+        elements.copy_(new)
+
+
+_INTEGERS = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+def step_toward_zero(tensors: Iterable[torch.Tensor], *, seed: int = 0) -> None:
+    """Move about half of the elements of each float tensor to the next number toward
+    zero, in place (``_move``)."""
+
+    def step(elements: torch.Tensor, half: torch.Tensor) -> torch.Tensor:
+        # As an integer, a float below its sign bit grows with its magnitude.
+        bits = elements.view(_INTEGERS[elements.dtype.itemsize])
+        return (bits - half.to(bits.dtype)).view(elements.dtype)
+
+    _move(tensors, seed, step)
+
+
+def shake(tensors: Iterable[torch.Tensor], *, seed: int, flip: bool) -> None:
+    """Move the elements of each float tensor by 1/128 of themselves, in place
+    (``_move``): about half of them toward zero and the others away from it, or the other
+    way round (``flip``).  That is at least a rounding step of bf16, and less than what
+    the accuracy check lets a float output be off by (``DEFAULT_TOL``)."""
+    _move(
+        tensors,
+        seed,
+        lambda elements, half: (
+            elements * torch.where(half ^ flip, 1 - 2**-7, 1 + 2**-7)
+        ),
+    )
 
 
 class TimeLimit(TorchDispatchMode):
@@ -699,7 +747,55 @@ def same_values(new: torch.Tensor, old: torch.Tensor) -> bool:
 
 
 DEFAULT_TOL = 1e-2
-TensorLimits = dict[int, tuple[float, float]]
+
+
+@dataclasses.dataclass(eq=False)
+class Range:
+    """What each element of a bool or integer output may be, as the runs on inputs that
+    hardly differ (``shake``) gave it::
+
+        out[i, j] = acc > 0  # acc is 1e-9 in one of four million elements, or -1e-9
+
+    The accuracy check lets a config be off by more in ``acc`` itself.
+
+    One of two values, or any ``between`` the least and the largest of more: the larger of
+    two numbers has the index of the one or of the other, and a rounded sum can be any
+    number near it."""
+
+    low: torch.Tensor
+    high: torch.Tensor
+    between: torch.Tensor
+
+    @classmethod
+    def of(cls, values: torch.Tensor) -> Range:
+        return cls(values, values, torch.zeros_like(values, dtype=torch.bool))
+
+    def add(self, values: torch.Tensor) -> None:
+        third = (values != self.low) & (values != self.high)
+        self.between |= (self.low != self.high) & third
+        self.low = torch.minimum(self.low, values)
+        self.high = torch.maximum(self.high, values)
+
+    def allows(self, values: torch.Tensor) -> torch.Tensor:
+        low, high, between = (
+            t.to(values.device) for t in (self.low, self.high, self.between)
+        )
+        inside = between & (low < values) & (values < high)
+        return inside | (values == low) | (values == high)
+
+    def limit(self) -> Range | None:
+        """The range for the check, in the memory of the CPU.  None if the output never
+        changed, and for a bool output of which more than half did: an element that may be
+        either is not compared."""
+        changes = int((self.low != self.high).count_nonzero())
+        if not changes or (
+            self.low.dtype == torch.bool and 2 * changes > self.low.numel()
+        ):
+            return None
+        return Range(*(t.cpu() for t in (self.low, self.high, self.between)))
+
+
+TensorLimits = dict[int, tuple[float, float] | Range]
 
 
 class RoundoffLimits(NamedTuple):
@@ -730,6 +826,10 @@ def roundoff_limits(
                 excess, l2 = max(excess, 2 * e), max(l2, 2 * r)
         limits[i] = excess, l2
     return limits
+
+
+def has_fractions(t: torch.Tensor) -> bool:
+    return t.is_floating_point() or t.is_complex()
 
 
 def _same_tensor_metadata(a: object, b: torch.Tensor) -> TypeGuard[torch.Tensor]:
@@ -804,7 +904,8 @@ def assert_close(
     ``roundoff`` gives selected fp16/bf16 leaves a second test when the
     default check fails. Use only with the default RMS-scaled tolerances.
     Both the maximum excess over that tolerance in capped peak ULPs and
-    the leaf's relative L2 error must fit their limits.
+    the leaf's relative L2 error must fit their limits.  A bool or integer
+    leaf with a ``Range`` may have any value that this allows.
 
     With ``atol_scale="peak"`` the floor is instead
     ``atol * max(|expected|)`` over the finite elements of each floating-point
@@ -1592,7 +1693,7 @@ def _chunked_assert_close(
     rtol: float,
     chunk_size: int = 2**22,
     atol_scale: AtolScale | None = None,
-    roundoff: tuple[float, float] | None = None,
+    roundoff: tuple[float, float] | Range | None = None,
 ) -> None:
     """Memory-efficient assert_close for large tensors."""
     if actual.shape != expected.shape:
@@ -1600,6 +1701,10 @@ def _chunked_assert_close(
             f"Tensor shape mismatch during autotuner accuracy check: "
             f"{tuple(actual.shape)} != {tuple(expected.shape)}"
         )
+    if isinstance(roundoff, Range):
+        allowed = roundoff.allows(actual)
+        expected = torch.where(allowed, actual, expected).to(expected.dtype)
+        roundoff = None
     if torch.float4_e2m1fn_x2 in (actual.dtype, expected.dtype):
         if actual.dtype != expected.dtype:
             raise AssertionError(

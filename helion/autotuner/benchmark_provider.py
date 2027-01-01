@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import ast
+from collections import Counter
 from collections import OrderedDict
 import contextlib
 import contextvars
@@ -11,6 +12,7 @@ import datetime
 import functools
 import gc
 import hashlib
+import itertools
 from itertools import count
 import json
 import logging
@@ -28,6 +30,7 @@ from typing import Any
 from typing import Literal
 from typing import NamedTuple
 from typing import NoReturn
+from typing import TypeVar
 from typing import cast
 import uuid
 import weakref
@@ -38,6 +41,7 @@ import torch.distributed as dist
 from torch.utils._pytree import keystr
 from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_flatten_with_path
+from torch.utils._pytree import tree_leaves
 from torch.utils._pytree import tree_map_only
 from torch.utils._pytree import tree_unflatten
 
@@ -59,6 +63,7 @@ from ..runtime.settings import _env_get_bool
 from ..runtime.triton.launcher import HIP_DISPATCH_REFUSED
 from .accuracy import DEFAULT_TOL
 from .accuracy import AccuracyCheck
+from .accuracy import Range
 from .accuracy import RoundoffLimits
 from .accuracy import TimeLimit
 from .accuracy import assert_close as _assert_close
@@ -66,12 +71,14 @@ from .accuracy import effective_fp8_accuracy
 from .accuracy import entirely_nan
 from .accuracy import float_distance
 from .accuracy import fp4_bytes
+from .accuracy import has_fractions
 from .accuracy import in_float64
 from .accuracy import is_fp8_dtype
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
 from .accuracy import roundoff_limits
 from .accuracy import same_values
+from .accuracy import shake
 from .accuracy import step_toward_zero
 from .accuracy import tensor_dtypes
 from .accuracy import unlisted_allocator_backend
@@ -165,6 +172,8 @@ from helion._dist_utils import all_ranks_agree
 from helion._dist_utils import is_symm_mem_tensor
 from helion._dist_utils import sync_object
 
+_Key = TypeVar("_Key")
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
@@ -178,6 +187,8 @@ if TYPE_CHECKING:
 
     # Changes some of the arguments ahead of a run.
     _Move = Callable[[Sequence[torch.Tensor]], None]
+    # Takes some tensors from the output and the arguments that a run left.
+    _Pick = Callable[[object, Sequence[object]], Mapping[_Key, object]]
 
     from .._compiler.backend import Backend
     from ..runtime.kernel import BoundKernel
@@ -202,6 +213,20 @@ if TYPE_CHECKING:
 _SEARCHING_CANDIDATES: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_SEARCHING_CANDIDATES", default=False
 )
+
+
+def _bools_and_integers(tensors: Mapping[_Key, object]) -> dict[_Key, torch.Tensor]:
+    return {
+        key: t
+        for key, t in tensors.items()
+        if isinstance(t, torch.Tensor) and not has_fractions(t)
+    }
+
+
+def _an_integer_shares_memory(tensors: Sequence[torch.Tensor]) -> bool:
+    names = Counter(t.untyped_storage()._cdata for t in tensors)
+    shared = (t for t in tensors if names[t.untyped_storage()._cdata] > 1)
+    return any(not has_fractions(t) for t in shared)
 
 
 @contextlib.contextmanager
@@ -1582,6 +1607,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # What ``cleanup`` puts back (``_compute_baseline``).
     _caller_snapshot: ArgsSnapshot | None = None
     _roundoff = RoundoffLimits()
+    # The config whose runs tell the ranges of bool and integer outputs, until a
+    # candidate fails the accuracy check (``_allow_ranges``).
+    _ranges_from: Config | None = None
     _faulted: _FaultedKernels | None = None
     _subprocess_wrapper_unloadable: bool = False
     # While ``_kernel_baseline`` computes the baseline: the errors of its
@@ -2458,15 +2486,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 config = self._last_baseline_config
                 host = getattr(self.kernel, "host_function", None)
                 if (
-                    config is not None
-                    and any(self._roundoff)
-                    and self.kernel.env.process_group_name is None
-                    and host is not None
-                    and not host.rng_seed_slot_count
+                    self.kernel.env.process_group_name is not None
+                    or host is None
+                    or host.rng_seed_slot_count
                     # A config of another output shape is judged by a baseline
-                    # of its own, whose variation this repeat does not measure.
-                    and not self._output_shape_block_indices
+                    # of its own, whose variation no run of this one measures.
+                    or self._output_shape_block_indices
                 ):
+                    config = None
+                self._ranges_from = config
+                if config is not None and any(self._roundoff):
                     if self._baseline_args_may_cycle:
                         gc.collect()  # The first clone, before the next one.
                     repeat = failed = None
@@ -3001,13 +3030,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         The check of the candidates has to let the difference pass, too, and each config
         has to give the same output twice.  Where no input moves, no output counts as
         rounding errors.  The ranks of a distributed search would have to agree on these
-        runs, which it does not have."""
+        runs, which it does not have.
+
+        A bool or an integer has no rounding errors.  It may differ where inputs that
+        hardly differ change it (``_integer_ranges``)."""
         settings = self.settings
         if (
             self.kernel.env.process_group_name is not None
             or settings.autotune_baseline_accuracy_check_fn is not None
-            # Another structure, integers that differ, or a NaN on one side.
-            or relative_l2_disagreement(first[1], second[1], inf) is not None
+            # Another structure, or a NaN on one side.
+            or relative_l2_disagreement(first[1], second[1], inf, integers=False)
         ):
             return False
         outputs = [_tensor_operands((result,)) for _, result in (first, second)]
@@ -3017,6 +3049,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             if relative_l2_disagreement(a, b, BASELINE_CONSISTENCY_MAX_RELATIVE_L2)
         ]
         assert apart
+        integers = [i for i in apart if not has_fractions(outputs[0][i])]
+        apart = [i for i in apart if i not in integers]
         atol, rtol = settings.autotune_baseline_atol, settings.autotune_baseline_rtol
         try:
             for index in apart:
@@ -3050,7 +3084,25 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             for seed in range(_ROUNDING_RUNS)
         ]
         run_eagerly = functools.partial(self._run_eagerly, configs[0])
+
+        def pick(*run: object) -> dict[int, torch.Tensor]:
+            tensors = _tensor_operands((run,))
+            return {i: tensors[i] for i in integers}
+
         try:
+            if integers:
+                recorded, others = ({i: t[i] for i in integers} for t in outputs)
+                ranges = self._integer_ranges(configs[0], recorded, pick)
+                if any(
+                    i not in ranges or not ranges[i].allows(t).all()
+                    for i, t in others.items()
+                ):
+                    return False
+                again = self._rerun(configs[1], pick)
+                if any(not torch.equal(again[i], t) for i, t in others.items()):
+                    return False
+            if not apart:
+                return True
             low, high = torch.stack([*map(distances, outputs)]).sort(0).values
             exact = distances(run_eagerly(wide=True))
             if exceed(_ROUNDING_MARGIN**2 * exact, low):
@@ -3069,6 +3121,102 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             failed = error
         _free_failed_attempt(failed)
         return False
+
+    def _rerun(
+        self, config: Config, pick: _Pick[_Key], move: _Move | None = None
+    ) -> dict[_Key, torch.Tensor]:
+        """The bool and integer tensors that ``pick`` takes from the output and the
+        arguments of one more run of ``config``, a baseline."""
+        if self._baseline_args_may_cycle:
+            gc.collect()  # The last clone, before the next one.
+        # As ``_run_baseline_config``, which compiled it.
+        with _searching_candidates():
+            compiled = self.kernel.compile_config(config, allow_print=False)
+        with self._execution_args(baseline=True) as args:
+            if move is not None:
+                move(_tensor_operands(args))
+        poison_cached_device_memory(self.kernel.env.device)
+        output = compiled(*args)
+        synchronize_device()
+        return _bools_and_integers(pick(output, args))
+
+    def _integer_ranges(
+        self, config: Config, recorded: dict[_Key, torch.Tensor], pick: _Pick[_Key]
+    ) -> dict[_Key, Range]:
+        """The ranges of the bool and integer tensors that ``pick`` takes from a run of
+        ``config``, which gave ``recorded`` as a baseline.
+
+        It runs once more on the inputs: what changes by itself has no range.  Then it
+        runs six times on inputs that moved by 1/128 (``shake``).  Half of the numbers
+        move up and half down, then the other way round, so a sum that is almost at its
+        limit crosses it in one of the two.  By chance a sum hardly moves: with a single
+        half that was so for 1 of 270 that right configs had on both sides of a limit.
+
+        Nothing has a range in a kernel in which floats decide more than values, or where
+        an integer argument shares its memory: it may show the bits of a float that moves,
+        or what the kernel writes by another name."""
+        if (
+            not recorded
+            or _an_integer_shares_memory(_tensor_operands((self.args,)))
+            or not self.kernel.takes_other_floats
+        ):
+            return {}
+        try:
+            again = self._rerun(config, pick)
+            ranges = {
+                key: Range.of(t)
+                for key, t in again.items()
+                if torch.equal(t, recorded[key].to(t.device))
+            }
+            for seed, flip in itertools.product(range(3), (False, True)):
+                if ranges:
+                    move = functools.partial(shake, seed=seed, flip=flip)
+                    moved = self._rerun(config, pick, move)
+                    for key, seen in ranges.items():
+                        seen.add(moved[key])
+            limits = {key: seen.limit() for key, seen in ranges.items()}
+            return {key: limit for key, limit in limits.items() if limit is not None}
+        except Exception as error:
+            if _baseline_failure_is_unrecoverable(error):
+                raise
+            failed = error
+        _free_failed_attempt(failed)
+        return {}
+
+    def _allow_ranges(self) -> bool:
+        """Look for the ranges of the bool and integer outputs, once, as a candidate
+        failed the accuracy check.  Whether there are any: it may pass with them."""
+        config, self._ranges_from = self._ranges_from, None
+        if config is None:
+            return False
+
+        def pick(
+            output: object, args: Sequence[object]
+        ) -> dict[tuple[int, int], object]:
+            leaves = tree_leaves(output), tree_leaves(args)
+            slots = [(0, i) for i in range(len(leaves[0]))]
+            slots += [(1, i) for i in self.mutated_arg_indices]
+            return {(side, i): leaves[side][i] for side, i in slots}
+
+        post_args = self._baseline_post_args
+        if post_args is None and self.mutated_arg_indices:
+            # (Only the worker's file has them, which takes the memory of the GPU.)
+            path = self._precompile_baseline_post_args_path
+            assert path is not None
+            saved = _load_uncached_baseline_output(path, "cpu")
+            post_args = cast("Sequence[object]", saved)
+        recorded = _bools_and_integers(pick(self._baseline_output, post_args or ()))
+        del post_args
+        ranges = self._integer_ranges(config, recorded, pick)
+        # The worker runs the next config.
+        torch.cuda.empty_cache()
+        self._roundoff = RoundoffLimits(
+            *(
+                {**(old or {}), **{i: r for (at, i), r in ranges.items() if at == side}}
+                for side, old in enumerate(self._roundoff)
+            )
+        )
+        return bool(ranges)
 
     def _run_eagerly(
         self, config: Config, move: _Move | None = None, *, wide: bool = False
@@ -4999,6 +5147,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                             fp8_accuracy=self._fp8_accuracy,
                         )
         except AssertionError as e:
+            if self._allow_ranges():
+                return self._validate_against_baseline(config, output, args)
             if not self.settings.autotune_ignore_errors:
                 self.log.warning(
                     f"Skipping config with accuracy mismatch: {config!r}\n{e!s}\nUse HELION_AUTOTUNE_ACCURACY_CHECK=0 to disable this check.\n"
@@ -6984,14 +7134,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             primary_baseline_path=self._precompile_baseline_path,
             roundoff=self._roundoff,
         )
+        run = functools.partial(
+            worker.run, job, timeout=float(self.settings.autotune_benchmark_timeout)
+        )
         try:
-            return cast(
-                "AccuracyCheckResult",
-                worker.run(
-                    job,
-                    timeout=float(self.settings.autotune_benchmark_timeout),
-                ),
-            )
+            result = cast("AccuracyCheckResult", run())
+            if not result.ok and self._allow_ranges():
+                job.roundoff = self._roundoff
+                result = cast("AccuracyCheckResult", run())
+            return result
         except CompiledFunctionLoadError as error:
             if self._input_bank_count > 1 or self._benchmark_prelude is not None:
                 # Rotating banks and a search behind a prelude cannot fall
