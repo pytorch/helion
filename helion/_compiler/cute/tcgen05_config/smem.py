@@ -150,6 +150,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from ..tcgen05_constants import Tcgen05RowvecAuxFacts
+    from ..tcgen05_constants import Tcgen05RowvecAuxRow
     from . import CuteTcgen05Config
 
 
@@ -924,6 +925,35 @@ def rowvec_aux_stage_fits(
     )
 
 
+def _staged_rows(
+    facts: Tcgen05RowvecAuxFacts,
+    *,
+    bm: int,
+    cluster_m: int,
+    epi_warp_groups: int,
+    epilogue_layout: str,
+    epi_tile_m: int | None = None,
+) -> tuple[tuple[Tcgen05RowvecAuxRow, ...], int]:
+    """The row vectors that an epilogue stages, and how many functions of row vectors
+    alone it stages in their place, in FP32. For acc + b + relu(b + c):
+
+        tcgen05_aux_rowvec_smem_ptr_0 = ...  # b
+        tcgen05_hoisted_rv_smem_ptr_0 = ...  # relu(b + c), and nothing for c
+
+    An epilogue tile of 64 rows, as a pair of CTAs of 128 has (or ``epi_tile_m``, set
+    by hand), computes them for every row (``store_epilogue``:
+    ``can_hoist_rowvec_subexprs``)."""
+    if (
+        facts.hoisted_rowvec_expr_count
+        and facts.output_count == 1
+        and (epi_tile_m or (bm // 2 if cluster_m == 2 else bm)) >= 128
+        and epi_warp_groups == 1
+        and epilogue_layout == TCGEN05_EPILOGUE_LAYOUT_NORMAL
+    ):
+        return facts.hoisted_rowvec_remaining_rows, facts.hoisted_rowvec_expr_count
+    return facts.rows, 0
+
+
 def default_layout_smem_bytes(
     state: CuteTcgen05Config,
     *,
@@ -1030,24 +1060,14 @@ def default_layout_smem_bytes(
         stage_bytes = 0
     else:
         output_itemsize = facts.output_itemsize
-        # Mirror codegen's hoisting gate: M128 two-CTA pairs have a 64-row
-        # per-CTA epilogue (``tcgen05_is_two_cta_m128``) and do not hoist.
-        per_cta_m = bm // 2 if cluster_m == 2 else bm
-        hoist_active = (
-            bool(facts.hoisted_rowvec_expr_count)
-            and facts.output_count == 1
-            and per_cta_m >= 128
-            and epi_warp_groups == 1
-            and epilogue_layout == TCGEN05_EPILOGUE_LAYOUT_NORMAL
+        effective_rows, hoisted = _staged_rows(
+            facts,
+            bm=bm,
+            cluster_m=cluster_m,
+            epi_warp_groups=epi_warp_groups,
+            epilogue_layout=epilogue_layout,
         )
-        effective_rows = (
-            facts.hoisted_rowvec_remaining_rows if hoist_active else facts.rows
-        )
-        hoisted_bytes = (
-            facts.hoisted_rowvec_expr_count * tcgen05_round_up_smem_bytes(bn * 4, 128)
-            if hoist_active
-            else 0
-        )
+        hoisted_bytes = hoisted * tcgen05_round_up_smem_bytes(bn * 4, 128)
         stage_bytes = (
             tcgen05_rowvec_stage_smem_bytes(
                 rows=effective_rows, bn=bn, epi_warps=epi_warps
@@ -1795,6 +1815,9 @@ def partial_output_row_stage_fits(
     fit beside it. Aligned-N tiles return early through
     ``_dense_aligned_n_plan``, which prices promoted buffers conservatively
     whenever two lookahead slots are active regardless of ``promote_f32``.
+    A row that only a function of row vectors reads has no stage: the
+    function takes its place (``_staged_rows``), and
+    ``default_layout_smem_bytes`` counts that one.
     """
     rowvec_facts = state.rowvec_aux_facts
     if (
@@ -1813,7 +1836,17 @@ def partial_output_row_stage_fits(
             state, config, partial_output_row_slots=slots
         )
         return plan is not None and ab_stages <= plan.max_ab_stages
-    return rowvec_facts is not None and output_edge_tma_store_smem_fits(
+    if rowvec_facts is None:
+        return False
+    rows, _functions = _staged_rows(
+        rowvec_facts,
+        bm=bm,
+        cluster_m=cluster_m,
+        epi_warp_groups=epi_warp_groups_knob(config),
+        epilogue_layout=epilogue_layout_knob(config),
+        epi_tile_m=layout_overrides_from_config(config).epi_tile_m,
+    )
+    return output_edge_tma_store_smem_fits(
         state,
         config,
         bm=bm,
@@ -1823,7 +1856,7 @@ def partial_output_row_stage_fits(
         ab_stages=ab_stages,
         c_stages=c_stages,
         extra_stage_bytes=tcgen05_partial_output_row_stage_smem_bytes(
-            rows=rowvec_facts.rows, bn=bn, slots=slots, promote_f32=promote_f32
+            rows=rows, bn=bn, slots=slots, promote_f32=promote_f32
         ),
     )
 
