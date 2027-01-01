@@ -38,6 +38,8 @@ from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
 from .fragment_reshape import PhysicalViewRequired
+from .idle_threads import LaterThreadAxes
+from .lane_loops.barriers import LaterBarriersRefused
 from .lane_loops.row_copies import LanesTurned
 from .lane_loops.row_copies import ScanViewsUnplaced
 from .lane_loops.split import _indexes_by_a_static_size
@@ -516,6 +518,15 @@ class CuteRegeneration(RetryPolicy):
       downward (``LanesTurned``), the kernel is generated again with these lanes
       turned from the first one on (``CuteEnvState.turned_lane_loops``), which copies
       the row if it now has to.  The config and a caller's graphs stay as they are.
+    - The barriers of a loop depend on all thread axes of the launch.  When a
+      later loop claims one after an earlier loop had its barriers, and the
+      threads along it can race and stay in the loop (``LaterThreadAxes``,
+      ``idle_threads.py``), the kernel is generated again with the axis known
+      from the start (``CuteEnvState.later_thread_axes``).  Another signal can
+      change the launch, so its repair forgets them.  A loop that is refused
+      with these barriers (``LaterBarriersRefused``) goes without them, and
+      all loops do if one gives up ordering a scan with them
+      (``ScanViewsUnplaced``).
     - A computed full slice may need a different number of lanes on each
       call. When the lane split cannot prove a multi-pass schedule (e.g.
       possibly aliasing writes), keep a previously legal fixed layout and
@@ -539,7 +550,8 @@ class CuteRegeneration(RetryPolicy):
     tile.  Each fires at most once per generation (its repair switches off what raised
     it), that of the whole tiles once per root, that of the turned lanes once per loop
     of a layout and that of a view once per site.  A root can give up ordering through
-    other arguments only once.
+    other arguments only once.  ``LaterThreadAxes`` fires at most once per root and axis
+    after each of the others, and ``LaterBarriersRefused`` once per root.
 
     ``run`` starts all of this over, from the first config, where it ends in a refusal
     and an access got a packet that plain arithmetic does not prove, and may generate
@@ -558,6 +570,8 @@ class CuteRegeneration(RetryPolicy):
         LanesTurned,
         PhysicalViewRequired,
         ScanViewsUnplaced,
+        LaterThreadAxes,
+        LaterBarriersRefused,
     )
     # A computed row may still admit a fixed-layout scalar lowering
     # after the fragment owner declined. Preserve the configuration
@@ -566,6 +580,8 @@ class CuteRegeneration(RetryPolicy):
         *explicit_signals,
         exc.BackendUnsupported,
         FragmentLayoutDeclined,
+        # (Any other is final, but for the barriers of ``LaterThreadAxes``.)
+        exc.InvalidConfig,
     )
 
     def _run_without_refused_packets(
@@ -669,6 +685,10 @@ class CuteRegeneration(RetryPolicy):
         packet_scans_disabled = env_state.packet_scans_disabled
         physical_views = env_state.physical_view_sites
         env_state.physical_view_sites = frozenset()
+        later_thread_axes = env_state.later_thread_axes
+        env_state.later_thread_axes = {}
+        later_barriers_refused = env_state.later_barriers_refused
+        env_state.later_barriers_refused = frozenset()
         try:
             with collect_lane_reduces() as functions:
                 yield
@@ -685,15 +705,62 @@ class CuteRegeneration(RetryPolicy):
             env_state.unplaced_scan_views = unplaced
             env_state.packet_scans_disabled = packet_scans_disabled
             env_state.physical_view_sites = physical_views
+            env_state.later_thread_axes = later_thread_axes
+            env_state.later_barriers_refused = later_barriers_refused
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
     ) -> Config | None:
-        env = CompileEnvironment.current()
-        env_state = cute_env_state(env)
+        env_state = cute_env_state(CompileEnvironment.current())
         env_state.vloop_sink_reduction_layout_planned = False
         # (the pass that raised is no part of the kernel)
         lane_reduce_lists()[-1].clear()
+        later = env_state.later_thread_axes
+        if isinstance(signal, LaterThreadAxes):
+            env_state.later_thread_axes = {
+                root: {**later.get(root, {}), **signal.axes.get(root, {})}
+                for root in later.keys() | signal.axes.keys()
+            }
+            return config
+        if isinstance(signal, LaterBarriersRefused):
+            return self._drop_later_barriers(signal, signal.roots, config)
+        if later and isinstance(signal, ScanViewsUnplaced):
+            # One of these barriers can stand in the way of an order that the loop has
+            # without it: ``separate_scan_stores`` moves a store ahead of a scan only past
+            # assignments.
+            return self._drop_later_barriers(signal, frozenset(later), config)
+        repaired = self._repair_config(signal, config, caller_graphs=caller_graphs)
+        if repaired is None:
+            if not later:
+                return None
+            # The signal may come from these barriers.
+            return self._drop_later_barriers(signal, frozenset(later), config)
+        if not isinstance(signal, (LanesTurned, ScanViewsUnplaced)):
+            # Another layout may have other lanes.
+            env_state.turned_lane_loops = frozenset()
+        env_state.later_thread_axes = {}
+        env_state.later_barriers_refused = frozenset()
+        return repaired
+
+    def _drop_later_barriers(
+        self, signal: BaseException, roots: frozenset[int], config: Config
+    ) -> Config:
+        log.debug("regenerating without barriers for later axes: %s", signal)
+        env_state = cute_env_state(CompileEnvironment.current())
+        env_state.later_barriers_refused |= roots
+        env_state.later_thread_axes = {
+            root: axes
+            for root, axes in env_state.later_thread_axes.items()
+            if root not in roots
+        }
+        return config
+
+    def _repair_config(
+        self, signal: BaseException, config: Config, *, caller_graphs: bool
+    ) -> Config | None:
+        """``repair`` for the signals that a knob or a plan raised."""
+        env = CompileEnvironment.current()
+        env_state = cute_env_state(env)
         if isinstance(signal, ScanViewsUnplaced):
             if signal.root_id in env_state.unplaced_scan_views:
                 return None
@@ -704,8 +771,6 @@ class CuteRegeneration(RetryPolicy):
                 return None
             env_state.turned_lane_loops |= signal.loops
             return config
-        # Another layout may have other lanes.
-        env_state.turned_lane_loops = frozenset()
         if type(signal) in (exc.BackendUnsupported, FragmentLayoutDeclined):
             if caller_graphs or env_state.runtime_reduction_lanes is not True:
                 return None

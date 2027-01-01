@@ -68,6 +68,8 @@ from .tile_packing import packed_grid_block
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
+    from collections.abc import Iterable
+    from collections.abc import Mapping
     from collections.abc import Sequence
     from collections.abc import Set as AbstractSet
 
@@ -109,11 +111,12 @@ _OWN_ELEMENT = (
 
 
 class DivergentCalls(NamedTuple):
-    """What ``divergent_loops``, ``divergent_branches`` and ``another_barrier_can_hang`` give."""
+    """What ``divergent_loops`` and ``divergent_branches`` give, and the branches and loops
+    that make ``another_barrier_can_hang`` true."""
 
     loops: frozenset[torch.fx.Node] = frozenset()
     branches: frozenset[torch.fx.Node] = frozenset()
-    another_barrier_can_hang: bool = False
+    holding: frozenset[torch.fx.Node] = frozenset()
 
 
 def divergent_loops(codegen: GenerateAST) -> frozenset[torch.fx.Node]:
@@ -132,8 +135,9 @@ def divergent_branches(codegen: GenerateAST) -> frozenset[torch.fx.Node]:
     return _divergent_calls(codegen).branches
 
 
-def another_barrier_can_hang(codegen: GenerateAST) -> bool:
-    """Whether a barrier that the kernel can do without might hang it.
+def another_barrier_can_hang(codegen: GenerateAST, root: int | None = None) -> bool:
+    """Whether a barrier that the kernel can do without might hang it, or with ``root`` one
+    in the root loop at this place in the kernel.
 
     - ``while hl.atomic_cas(lock, [row], 0, 1) == 1: pass`` takes a lock: a ``while``
       loop that reads, again in each iteration, memory that the kernel writes may wait
@@ -143,8 +147,36 @@ def another_barrier_can_hang(codegen: GenerateAST) -> bool:
     - Threads combine values, as in a sum over a warp, in a branch or a loop that others
       skip.  Those wait at a barrier behind it, and the sum waits for them.  An operation
       that ``_combined`` does not know counts as one.
+
+    A barrier in a root loop meets only what a block runs with it.  In a flat launch that
+    is the loop alone.  A block of a persistent launch goes through the root loops of a
+    phase one after the other, and a thread that skips a sum in one waits at a barrier in
+    the next.  Between two phases all threads wait for each other anyway.
     """
-    return _divergent_calls(codegen).another_barrier_can_hang
+    holding = _divergent_calls(codegen).holding
+    if root is None or not holding:
+        return bool(holding)
+    roots = [root]
+    if str(codegen.device_function.config.get("pid_type", "flat")) != "flat":
+        phases = codegen.host_function.device_ir.phases
+        roots = next(phase.roots for phase in phases if root in phase.roots)
+    return not _roots_that_hold(codegen).isdisjoint(roots)
+
+
+def _roots_that_hold(codegen: GenerateAST) -> frozenset[int]:
+    """The places in the kernel of the root loops that run one of the ``holding`` calls."""
+    state = cute_codegen_state(codegen)
+    if state.roots_that_hold is None:
+        holding = _divergent_calls(codegen).holding
+        # (As ``Dependence`` finds a graph by its id.)
+        graphs = {info.graph_id: info for info in reversed(codegen.codegen_graphs)}
+        root_ids = codegen.host_function.device_ir.root_ids
+        state.roots_that_hold = frozenset(
+            index
+            for index, root_id in enumerate(root_ids)
+            if not holding.isdisjoint(_nodes_run_by(graphs, [root_id]))
+        )
+    return state.roots_that_hold
 
 
 def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
@@ -174,9 +206,26 @@ def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
                     for call in calls
                     if call not in loops and values.tiles_differ(call)
                 ),
-                any(map(values.holds_threads_up, calls)),
+                frozenset(filter(values.holds_threads_up, calls)),
             )
     return state.divergent_calls
+
+
+def _nodes_run_by(
+    graphs: Mapping[int, GraphInfo], graph_ids: Iterable[int]
+) -> set[torch.fx.Node]:
+    """The nodes of these graphs and of all that they run."""
+    found: set[torch.fx.Node] = set()
+    pending = [*graph_ids]
+    while pending:
+        nodes = graphs[pending.pop()].graph.nodes
+        # Two calls can run one graph (``Dependence.__init__``).
+        if not found.isdisjoint(nodes):
+            continue
+        for node in nodes:
+            found.add(node)
+            pending += control_flow_child_graph_ids(node)
+    return found
 
 
 def _host_number(value: object) -> sympy.Expr | None:
@@ -380,17 +429,7 @@ class _Values(Dependence[_Fact]):
 
     def _run_by(self, call: torch.fx.Node) -> set[torch.fx.Node]:
         """The nodes of the graphs that ``call`` runs."""
-        found: set[torch.fx.Node] = set()
-        pending = [*control_flow_child_graph_ids(call)]
-        while pending:
-            nodes = self._graphs[pending.pop()].graph.nodes
-            # Two calls can run one graph (``Dependence.__init__``).
-            if not found.isdisjoint(nodes):
-                continue
-            for node in nodes:
-                found.add(node)
-                pending += control_flow_child_graph_ids(node)
-        return found
+        return _nodes_run_by(self._graphs, control_flow_child_graph_ids(call))
 
     def _combined(self, node: torch.fx.Node) -> frozenset[_Fact]:
         """The blocks over whose elements ``node`` may combine or exchange its operands: those that a sum leaves out, or all of them, as for a scan."""

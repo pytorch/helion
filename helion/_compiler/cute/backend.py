@@ -126,6 +126,7 @@ from .tcgen05_prologue import PROLOGUE_RUNTIME_IMPORT
 from .thread_budget import MAX_THREAD_BLOCK_DIMS
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .thread_budget import check_thread_block_dims
+from .thread_budget import is_leader_test
 from .thread_budget import linear_thread_index
 from .thread_budget import referenced_thread_axes
 from .thread_budget import thread_idx_axis
@@ -413,14 +414,7 @@ def _thread_axes_read_outside_leader_guards(statements: Sequence[ast.AST]) -> se
     guards: set[int] = set()
     for statement in statements:
         for node in ast.walk(statement):
-            if (
-                isinstance(node, ast.Compare)
-                and len(node.ops) == 1
-                and isinstance(node.ops[0], ast.Eq)
-                and isinstance(node.comparators[0], ast.Constant)
-                and node.comparators[0].value == 0
-                and thread_idx_axis(node.left) is not None
-            ):
+            if is_leader_test(node):
                 guards.add(id(node.left))
     axes: set[int] = set()
     for statement in statements:
@@ -3728,6 +3722,7 @@ class CuteBackend(Backend):
         from .autotune.config_keys import SPARE_ROW_PREFETCH_KEY
         from .fallback_cluster import outline_fallback_cluster_bodies
         from .host_partial_sums import check_kernel_keeps_partial_sums
+        from .idle_threads import end_idle_threads
         from .passes import launch_attributes
         from .passes import pdl
         from .passes.pipeline import run_kernel_def_passes
@@ -3797,12 +3792,15 @@ class CuteBackend(Backend):
                 raise exc.InvalidConfig(
                     "staged indexed rows require their exact final launch block"
                 )
-        # Last: every pass and installer above reads or writes plain
-        # ``.store`` statements (``run_scalar_store_policy``).
+        # Every pass and installer above reads or writes plain ``.store``
+        # statements (``run_scalar_store_policy``).
         run_scalar_store_policy(fn_def, ctx)
+        # Behind all of them, as each can give the threads work together.
+        end_idle_threads(fn, fn_def.body)
         # Behind that last store rewrite, on the definition every pass has
         # seen with the plain entry wait: ``cute_pdl_defer_wait``'s two
-        # waits.  The contract follows with the host-side metadata
+        # waits.  (The second one stands ahead of what ends a thread, too.)
+        # The contract follows with the host-side metadata
         # (``finalize_host_statements``).
         pdl_defer_wait.finalize(fn, fn_def)
         return statements
@@ -7798,14 +7796,18 @@ class CuteBackend(Backend):
         ``VloopSinkLayoutRefused``, ...) is not a refusal: ``generate_ast``
         generates the kernel again without what raised it, so it passes
         through unchanged, decline or not.  A refusal of a kernel with a row that is
-        scanned in packets becomes one (``PacketScanRefused``).
+        scanned in packets becomes one (``PacketScanRefused``), and one of a root loop
+        that got barriers for a later loop's axis is raised as one here
+        (``refuse_later_barriers``).
         """
+        from .idle_threads import refuse_later_barriers
         from .kernel_generators import CuteRegeneration
         from .kernel_generators import FragmentLayoutDeclined
         from .packet_scans import PacketScanRefused
 
         if isinstance(error, CuteRegeneration.explicit_signals):
             return error
+        refuse_later_barriers(codegen, error)
         plans = codegen.device_function.cute_state.root_plans
         if plans.packet_scan:
             return PacketScanRefused("cute", str(error))

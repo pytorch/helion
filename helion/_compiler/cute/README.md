@@ -95,8 +95,9 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    reduction's packet stores take from
    `CuteLoopedReductionEmitter.finish_lane_loop_body`.
 4. **generate_ast** (`generate_ast.py`, core) -- `retry_policy()` wraps every
-   pass (`CuteRegeneration`: each of its `signals` at most once per generation, or
-   once per root, loop of a layout or reshape, section 3.3); `kernel_generators()` is tried
+   pass (`CuteRegeneration`, section 3.3: each of its `signals` at most once per
+   generation, or once per root, loop of a layout or reshape, and `LaterThreadAxes` again
+   after another one; and some refusals); `kernel_generators()` is tried
    first (the `KernelGenerator`s, first match wins); otherwise `pre_codegen`
    runs the planner cascade (section 3.2), `GenerateAST.visit_For` tries
    `root_emitters()` for each root (in the order `test/test_cute_root_emitters.py`
@@ -114,8 +115,9 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    memory maximum is `BackendUnsupported`, not a libNVVM failure),
    `launch_attributes.module_statements`, `project_launch_block`, and,
    after the installers that read plain stores,
-   `passes.pipeline.run_scalar_store_policy` (`cute_scalar_store_policy`), and last
-   `pdl_defer_wait.finalize` (`cute_pdl_defer_wait`: the entry wait becomes
+   `passes.pipeline.run_scalar_store_policy` (`cute_scalar_store_policy`),
+   `idle_threads.end_idle_threads`, which knows the stores of that policy too, and
+   last `pdl_defer_wait.finalize` (`cute_pdl_defer_wait`: the entry wait becomes
    the wait of mode 0 and a second one precedes the first statement that
    names a written tensor, on the definition every pass saw in its plain
    `cute_pdl` form; `pdl_defer_wait.reserve` gave the kernel its wait-mode
@@ -2073,13 +2075,21 @@ If only some inputs of a serial scan can be ordered
 against stores through other arguments (`ScanViewsUnplaced`), the root
 keeps its original accesses for all the streams. The layout stays the same.
 After `PacketScanRefused` (the lowering refused a kernel with a row
-that is scanned in packets) the row has the lanes of the other scans.  If all of this
-ends in a refusal and an access got a packet that only `chunk_lanes` proves,
-`CuteRegeneration.run` starts a second generation without such packets, in which each
-signal can fire again.  And all of it can run twice for a kernel that indexes by a
-static size: first with the helpers of `torch.fmax`, `torch.fmin` and the exact GELU as
-calls of unknown effects, whose refusal stands.  If a proof asked for one, a second
-generation, with pure helpers, gives the code.
+that is scanned in packets) the row has the lanes of the other scans.  After
+`LaterThreadAxes` (a loop had its barriers before a later one claimed a thread axis, and
+the threads along it stay in the loop: `idle_threads.py`) it keeps the config, and it gets
+barriers for that axis on top of the others.  After `LaterBarriersRefused` (the loop is
+refused with them), or an `InvalidConfig` or a `ScanViewsUnplaced` with such barriers, it
+goes without them.  Any
+other `InvalidConfig` is final, but for `FragmentLayoutDeclined` (the scalar lowering
+refused a root that a computed fragment had declined): after it, as after a
+`BackendUnsupported`, a row whose lanes follow its length gets a fixed number of guarded
+lanes.  If all of this ends in a refusal and an access got a packet that only
+`chunk_lanes` proves, `CuteRegeneration.run` starts a second generation without such
+packets, in which each signal can fire again.  And all of it can run twice for a kernel
+that indexes by a static size: first with the helpers of `torch.fmax`, `torch.fmin` and
+the exact GELU as calls of unknown effects, whose refusal stands.  If a proof asked for
+one, a second generation, with pure helpers, gives the code.
 `materialized_fission` (and
 `ordered_phases` through it) regenerates a stage after the two vector-loop
 signals itself, from graphs it rebuilds.

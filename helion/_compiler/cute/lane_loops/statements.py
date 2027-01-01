@@ -384,9 +384,12 @@ def _assigns_a_collective_reduce(node: ast.AST) -> bool:
 
 
 _BARRIER_CALL = "cute.arch.sync_threads"
-# On a barrier that only the newer rules of the barrier pass ask for, and on a statement
-# that needs a barrier ahead of it by those rules alone (``barriers._Race``).
-HELION_BY_NEWER_RULES_ATTR = "_helion_by_newer_rules"
+# On a barrier, and on a statement that needs one ahead of it: the round of the barrier
+# pass that asks for it (``barriers._Round``), unless that is the first one.
+HELION_BARRIER_ROUND_ATTR = "_helion_barrier_round"
+# On such a statement: the place of its root loop in the kernel, if the round is the one for
+# the axes that a later loop claims.
+HELION_LATER_ROOT_ATTR = "_helion_later_root"
 
 
 def is_barrier(node: ast.AST) -> bool:
@@ -399,7 +402,7 @@ def is_barrier(node: ast.AST) -> bool:
 
 
 def _added_barrier(node: ast.AST) -> bool:
-    """Whether ``node`` is a barrier that only the newer rules ask for.
+    """Whether ``node`` is a barrier that the first round (``barriers._Round``) does not ask for.
 
     The loop around it stays the statement that it is without the barrier::
 
@@ -411,7 +414,7 @@ def _added_barrier(node: ast.AST) -> bool:
     As a statement of unknown effects this loop would go into every lane loop, and the
     older rules would place other barriers around it.
     """
-    return getattr(node, HELION_BY_NEWER_RULES_ATTR, False) and is_barrier(node)
+    return getattr(node, HELION_BARRIER_ROUND_ATTR, 0) > 0 and is_barrier(node)
 
 
 def _is_movable_iterator(node: ast.expr) -> bool:
@@ -456,7 +459,7 @@ def _is_movable(
     the statement.  The calls ``also`` accepts qualify too: with
     ``_is_atomic_call`` such a statement is placed by its reads and its
     tensor and never repeated.  A barrier among the statements of a loop or
-    branch does not count if only the newer rules ask for it (``_added_barrier``).
+    branch does not count if the first round does not ask for it (``_added_barrier``).
     """
 
     def moves(statements: Iterable[ast.stmt]) -> bool:

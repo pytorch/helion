@@ -54,7 +54,8 @@ PACKET_FLUSH_HELPER_NAMES = (
 # stores one scalar as ``PTR.store(VALUE)`` does, with that cache policy
 # (``scalar_store_policy.lower_scalar_store_policy``).  Not packet flushes:
 # nothing that matches a flush (``match_packet_access``) knows them, and they
-# are written after every pass that reads a kernel's stores.
+# are written after every pass that reads a kernel's stores but
+# ``idle_threads.end_idle_threads``, which takes them by these names.
 SCALAR_STORE_BY_POLICY = {
     "l2_evict_last": "_cute_store_scalar_l2_evict_last",
     "l2_evict_first": "_cute_store_scalar_l2_evict_first",

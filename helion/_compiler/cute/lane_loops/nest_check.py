@@ -44,6 +44,9 @@ from ...tile_strategy import _vec_wrapper_statements
 from .._ast_pass_utils import is_vloop
 from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
+from ..idle_threads import barrier_rounds
+from ..idle_threads import later_barriers
+from ..idle_threads import note_barriers
 from ..loop_lengths import another_barrier_can_hang
 from ..thread_budget import MAX_THREAD_BLOCK_DIMS
 from .barriers import add_thread_barriers
@@ -179,9 +182,7 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
     loop_body = items
     if placement is not None:
         nest = loop_body = placement
-    axis_sizes, definitions, masks, constants, enclosing, carries = (
-        _thread_barrier_context(state)
-    )
+    rounds, definitions, masks, constants, enclosing = _thread_barrier_context(state)
     # The per-thread loops between this loop and its body that the lane
     # nest does not hold (a looped reduction's lane loop and V-loop) run
     # inside each of its iterations: the pass takes them as further
@@ -209,42 +210,49 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
             if any(id(call) in packet_calls for call in ast.walk(statement))
         ]
 
-    add_thread_barriers(
-        nest,
-        scopes,
-        rename_groups=rename_groups,
-        axis_sizes=axis_sizes,
-        definitions=[*definitions, *inner_definitions],
-        masks=masks,
-        constants=constants,
-        # A branch condition may vary per thread; a block-wide barrier in
-        # a branch some threads skip would deadlock.
-        allow_barriers=not _in_divergent_control_flow(),
-        loop_variables=state.loop_variables() | inner_variables,
-        loop_body=loop_body,
-        loop_shifts=tile_begin_shifts(state, per_thread_loops=bool(inner_loops)),
-        # The loops around the body: those around this loop, then its own
-        # (the per-thread loops among them iterate inside its iterations).
-        loop_headers=[*enclosing, *state.loop_headers(), *inner_loops],
-        lane_variables=inner_variables,
-        packets_before=with_packets(inner_definitions),
-        packets_after=with_packets(inner_tails),
-        packet_calls=packet_calls,
-        packet_body=next(
-            (loop.body for loop in inner_loops if any(map(is_vloop, loop.body))), None
-        ),
-        carries=carries,
-        waits=waits_for_threads(),
-        tensor_dtypes=_tensor_dtypes(),
-        # A looped reduction's iterations are chunks of one tile statement,
-        # which the program runs over every chunk before the next statement;
-        # its tile begins move by a block per chunk.
-        chunk_shifts=(
-            tile_begin_shifts(state, per_thread_loops=False)
-            if isinstance(state.strategy, LoopedReductionStrategy)
-            else None
-        ),
+    packet_body = next(
+        (loop.body for loop in inner_loops if any(map(is_vloop, loop.body))), None
     )
+    loop_shifts = tile_begin_shifts(state, per_thread_loops=bool(inner_loops))
+    for axis_sizes, carries, later_root in rounds:
+        with later_barriers(later_root):
+            add_thread_barriers(
+                nest,
+                scopes,
+                rename_groups=rename_groups,
+                axis_sizes=axis_sizes,
+                definitions=[*definitions, *inner_definitions],
+                masks=masks,
+                constants=constants,
+                # A branch condition may vary per thread; a block-wide barrier in
+                # a branch some threads skip would deadlock.
+                allow_barriers=not _in_divergent_control_flow(),
+                loop_variables=state.loop_variables() | inner_variables,
+                loop_body=loop_body,
+                loop_shifts=loop_shifts,
+                # The loops around the body: those around this loop, then its own
+                # (the per-thread loops among them iterate inside its iterations).
+                loop_headers=[*enclosing, *state.loop_headers(), *inner_loops],
+                lane_variables=inner_variables,
+                packets_before=with_packets(inner_definitions),
+                packets_after=with_packets(inner_tails),
+                packet_calls=packet_calls,
+                packet_body=packet_body,
+                carries=carries,
+                # (``end_idle_threads`` asks for no later round where one can hang.)
+                waits=later_root is None and waits_for_threads(),
+                tensor_dtypes=_tensor_dtypes(),
+                # A looped reduction's iterations are chunks of one tile statement,
+                # which the program runs over every chunk before the next statement;
+                # its tile begins move by a block per chunk.
+                chunk_shifts=(
+                    tile_begin_shifts(state, per_thread_loops=False)
+                    if isinstance(state.strategy, LoopedReductionStrategy)
+                    else None
+                ),
+                later_root=later_root,
+            )
+    _note_barriers(axis_sizes, of_root=False)
     if placement is not None:
         _emit_lane_placement(state, placement, setup_by_lane)
         return
@@ -420,17 +428,18 @@ def _carries(
 def _thread_barrier_context(
     state: DeviceLoopOrGridState,
 ) -> tuple[
-    dict[int, int | None],
+    list[tuple[dict[int, int | None], list[ast.AST], int | None]],
     list[ast.AST],
     frozenset[str],
     dict[str, int],
     list[ast.For],
-    list[ast.AST],
 ]:
     """What ``add_thread_barriers`` needs to know about the threads running ``state``'s body.
 
-    The thread count along every launch axis (the body runs on every thread
-    of the launch, those a loop nested in it addresses included), the
+    For each round of barriers (``idle_threads.barrier_rounds``): the thread count along
+    every launch axis (the body runs on every thread of the launch, those a loop nested
+    in it addresses included), what the loops carry (``_carries``), and the place of the
+    root loop if the round is for later axes.  Then the
     per-thread index definitions of this loop and of every enclosing one
     (a device loop's body addresses the grid's axes too), the tile masks
     among them, the values of the block-size constants (the bounds of the
@@ -439,10 +448,8 @@ def _thread_barrier_context(
     lane loops (a lane nest is materialized after its body, so a loop
     nested in the body sees the lane variables as names), whose variables
     are one value each throughout the body, within the bounds of their
-    headers (``AddressMaps`` models the loops around a body).  Last, what the
-    loops carry (``_carries``).
+    headers (``AddressMaps`` models the loops around a body).
     """
-    axis_sizes: dict[int, int | None] = dict(state.thread_axis_sizes)
     own, masks = state.lane_index_definitions()
     constants: dict[str, int] = {}
     enclosing_loops: list[ast.For] = []
@@ -450,8 +457,9 @@ def _thread_barrier_context(
         fn = DeviceFunction.current()
     except NoCurrentFunction:
         # Unit tests build the loop states outside a device function.
-        carries = _carries(state, axis_sizes, ())
-        return axis_sizes, own, masks, constants, enclosing_loops, carries
+        axis_sizes: dict[int, int | None] = dict(state.thread_axis_sizes)
+        only = (axis_sizes, _carries(state, axis_sizes, ()), None)
+        return [only], own, masks, constants, enclosing_loops
     env = CompileEnvironment.current()
     for key, name in fn.block_size_var_cache.items():
         if len(key) == 1:
@@ -459,7 +467,6 @@ def _thread_barrier_context(
             if isinstance(value, int):
                 constants[name] = value
     codegen = fn.codegen
-    axis_sizes = thread_axis_sizes(fn, state.thread_axis_sizes)
     # In program order, for the address maps to resolve each name to the
     # definition reaching the body: whatever the enclosing scopes defined so
     # far (a flattened tile's per-thread base, a coordinate a strategy
@@ -508,8 +515,13 @@ def _thread_barrier_context(
                     definitions.extend(inner_definitions)
                 enclosing_loops.extend(enclosing.lane_loop_headers())
     definitions.extend(own)
-    carries = _carries(state, axis_sizes, codegen.carried_initials)
-    return axis_sizes, definitions, masks, constants, enclosing_loops, carries
+    rounds = [
+        (sizes, _carries(state, sizes, codegen.carried_initials), later_root)
+        for sizes, later_root in barrier_rounds(
+            codegen, thread_axis_sizes(fn, state.thread_axis_sizes)
+        )
+    ]
+    return rounds, definitions, masks, constants, enclosing_loops
 
 
 def thread_axis_sizes(
@@ -581,19 +593,31 @@ def add_lane_nest_barriers(
     along a shared thread axis could reorder (``add_thread_barriers``, in
     place on ``placement``).
     """
-    axis_sizes, definitions, masks, constants, enclosing, carries = (
-        _thread_barrier_context(state)
-    )
-    add_thread_barriers(
-        placement,
-        scopes,
-        rename_groups=rename_groups,
-        axis_sizes=axis_sizes,
-        definitions=definitions,
-        masks=masks,
-        constants=constants,
-        loop_headers=enclosing,
-        carries=carries,
-        waits=waits_for_threads(),
-        tensor_dtypes=_tensor_dtypes(),
-    )
+    rounds, definitions, masks, constants, enclosing = _thread_barrier_context(state)
+    for axis_sizes, carries, later_root in rounds:
+        with later_barriers(later_root):
+            add_thread_barriers(
+                placement,
+                scopes,
+                rename_groups=rename_groups,
+                axis_sizes=axis_sizes,
+                definitions=definitions,
+                masks=masks,
+                constants=constants,
+                loop_headers=enclosing,
+                carries=carries,
+                # (``end_idle_threads`` asks for no later round where one can hang.)
+                waits=later_root is None and waits_for_threads(),
+                tensor_dtypes=_tensor_dtypes(),
+                later_root=later_root,
+            )
+    _note_barriers(axis_sizes, of_root=True)
+
+
+def _note_barriers(sizes: Mapping[int, int | None], *, of_root: bool) -> None:
+    """``idle_threads.note_barriers`` for the kernel being generated."""
+    try:
+        codegen = DeviceFunction.current().codegen
+    except NoCurrentFunction:
+        return
+    note_barriers(codegen, sizes, of_root=of_root)

@@ -13,7 +13,8 @@ A hint changes no value and no memory ordering: the helper is one weak
 ``st.global`` as the plain store is.
 
 The rewrite runs on the finished kernel (``CuteBackend.finalize_kernel_def``,
-after every pass and installer), so no pass that recognizes a plain
+after every pass and installer but ``idle_threads.end_idle_threads``, which
+knows the helpers), so no pass that recognizes a plain
 ``.store`` statement (the lane pairing, the staged loads and stores, the
 guarded lanes, the element-load hints and the late installers) sees a
 helper call in its place.  A store is left as it is unless all of these

@@ -2103,9 +2103,10 @@ def test_a_capacity_decline_passes_the_layout_refusal_through(cpu_only: None) ->
     )
     explain = bound.env.backend.explain_root_failure
     refusal = kernel_generators.VloopSinkLayoutRefused("cute", "rolled argmax")
-    assert explain(codegen, refusal) is refusal
     other = helion.exc.BackendUnsupported("cute", "a lane restore")
-    assert isinstance(explain(codegen, other), helion.exc.InvalidConfig)
+    with bound.env:
+        assert explain(codegen, refusal) is refusal
+        assert isinstance(explain(codegen, other), helion.exc.InvalidConfig)
 
 
 def test_a_strided_reduction_past_the_z_launch_limit_keeps_the_default_layout(
