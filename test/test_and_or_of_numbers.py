@@ -294,8 +294,7 @@ def _kept_forms(
         out[tile, 2] = x[tile] + (n or 0)
         out[tile, 3] = x[tile] + (n and 0)
         out[tile, 4] = x[tile] + (a or 0.0)
-        # Bools: comparisons, beside each other and beside a literal.  (The
-        # bools are no arguments: the interpreter of Triton 3.7 takes none.)
+        # Bools: comparisons, beside each other and beside a literal.
         out[tile, 5] = x[tile] + (n > 2 and m > 3)
         out[tile, 6] = x[tile] + (n > 2 or m > 3)
         out[tile, 7] = x[tile] + (n > 2 or True)

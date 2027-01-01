@@ -486,7 +486,8 @@ def default_launcher(
 @contextlib.contextmanager
 def _interpret_bfloat16() -> Iterator[None]:
     """Run a grid with numerical arithmetic and casts of Triton's bf16
-    storage words. Leave promotion and broadcasting to Triton's frontend."""
+    storage words, and with a Python bool argument as an int1. Leave promotion
+    and broadcasting to Triton's frontend."""
     from unittest.mock import patch
 
     import numpy as np
@@ -626,6 +627,14 @@ def _interpret_bfloat16() -> Iterator[None]:
             b = cast_impl(b, tl.float32)
         return original_dot(a, b, *args, **kwargs)
 
+    def implicit_cvt(arg: object) -> object:
+        if isinstance(arg, bool):
+            # As Triton 3.8 converts it. Older interpreters give the int1
+            # argument int32 data, which their handle refuses.
+            handle = TensorHandle(np.array([arg], dtype=np.bool_), tl.int1)
+            return tl.tensor(handle, tl.int1)
+        return original_implicit_cvt(arg)
+
     # Standalone exports embed separate copies of this launcher, but all
     # patch the same interpreter. Serialize them through its module.
     lock = vars(interpreter).setdefault("_helion_interpreter_lock", threading.RLock())
@@ -635,12 +644,14 @@ def _interpret_bfloat16() -> Iterator[None]:
         original_unary = builder.unary_op
         original_fma: Callable[..., TensorHandle] = builder.create_fma
         original_dot = builder.create_dot
+        original_implicit_cvt = interpreter._implicit_cvt
         stack.enter_context(patch.object(builder, "cast_impl", cast_impl))
         stack.enter_context(patch.object(builder, "binary_op", binary_op))
         stack.enter_context(patch.object(builder, "unary_op", unary_op))
         stack.enter_context(patch.object(builder, "create_fma", create_fma))
         stack.enter_context(patch.object(builder, "create_dot", create_dot))
         stack.enter_context(patch.object(builder, "get_bf16", get_bf16, create=True))
+        stack.enter_context(patch.object(interpreter, "_implicit_cvt", implicit_cvt))
         yield
 
 

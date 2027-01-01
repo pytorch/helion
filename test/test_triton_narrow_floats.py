@@ -1331,6 +1331,29 @@ def test_interpreted_bfloat16_builder_arguments(
             fma.assert_called_with(operand, operand, operand, mode)
 
 
+def test_interpreted_bool_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scope converts a Python bool argument itself, as Triton 3.8 does:
+    the interpreter of 3.7 gives the int1 argument int32 data, which its
+    handle refuses.  Any other argument is Triton's to convert."""
+    import triton.language as tl
+    from triton.runtime import interpreter
+
+    from helion.runtime.triton.launcher import _interpret_bfloat16
+
+    convert = Mock()
+    monkeypatch.setattr(interpreter, "_implicit_cvt", convert)
+    with _interpret_bfloat16():
+        for value in (True, False):
+            argument = interpreter._implicit_cvt(value)
+            assert argument.dtype == tl.int1
+            assert argument.handle.data.dtype == np.bool_
+            assert argument.handle.data.tolist() == [value]
+        convert.assert_not_called()
+        assert interpreter._implicit_cvt(3) is convert.return_value
+        convert.assert_called_once_with(3)
+    assert interpreter._implicit_cvt is convert
+
+
 def test_interpreted_bfloat16_arithmetic() -> None:
     """Check physical bf16 operands without the compiler's fp32 load promotion."""
     import triton.language as tl
@@ -1392,6 +1415,7 @@ def test_interpreted_bfloat16_constant_scope(
     monkeypatch: pytest.MonkeyPatch, missing: bool
 ) -> None:
     """Check constants in both host modes, including cleanup on error."""
+    from triton.runtime import interpreter
     from triton.runtime.interpreter import InterpreterBuilder
     from triton.runtime.interpreter import interpreter_builder as builder
 
@@ -1402,6 +1426,7 @@ def test_interpreted_bfloat16_constant_scope(
     constant = getattr(builder, "get_bf16", None)
     cast, binary, unary = builder.cast_impl, builder.binary_op, builder.unary_op
     fma, dot = builder.create_fma, builder.create_dot
+    convert = interpreter._implicit_cvt
 
     def check(flush: bool) -> None:
         if not torch.set_flush_denormal(flush) and flush:
@@ -1430,6 +1455,7 @@ def test_interpreted_bfloat16_constant_scope(
         assert (builder.cast_impl, builder.binary_op) == (cast, binary)
         assert builder.unary_op == unary
         assert (builder.create_fma, builder.create_dot) == (fma, dot)
+        assert interpreter._implicit_cvt is convert
 
     # The worker's denormal setting ends with its thread.
     with ThreadPoolExecutor(max_workers=1) as worker:

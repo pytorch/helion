@@ -55,34 +55,9 @@ def _ne_of_a_symbolic_bool_raises() -> bool:
     return False
 
 
-def _interpreter_refuses_a_bool_argument() -> bool:
-    """One bool handed to Triton's CPU interpreter as a kernel's scalar
-    argument: an interpreter that stores it in more bits than its type has
-    raises a ``ValueError``.  Where no Triton is installed (the TPU and
-    pallas-interpret jobs collect this module) no interpreter refuses
-    anything, and the module's marker skips its tests."""
-    # `interpreter._implicit_cvt` is private to Triton and this runs at
-    # import: checked with Triton 3.7.1 (it raises), 3.8.0 and 3.9.0 (they
-    # convert the bool).  A Triton that renames it fails the collection of
-    # this module, not one test.
-    try:
-        from triton.runtime import interpreter
-    except ImportError:
-        return False
-    try:
-        interpreter._implicit_cvt(True)
-    except ValueError:
-        return True
-    return False
-
-
 needs_ne_of_symbolic_bools = pytest.mark.skipif(
     _ne_of_a_symbolic_bool_raises(),
     reason="the installed PyTorch raises a TypeError for != of a symbolic bool",
-)
-needs_a_bool_argument_in_the_interpreter = pytest.mark.skipif(
-    _interpreter_refuses_a_bool_argument(),
-    reason="Triton's CPU interpreter refuses a bool argument of a kernel",
 )
 
 # One bind per kernel and process, at scalars that no test passes: the code
@@ -299,7 +274,6 @@ def _host_comparisons(
     return out
 
 
-@needs_a_bool_argument_in_the_interpreter
 @pytest.mark.parametrize(("a", "n"), [(7.0, 9), (2.0, 3), (float("nan"), 12)])
 def test_a_host_statement_is_evaluated_when_the_kernel_is_called(
     a: float, n: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
