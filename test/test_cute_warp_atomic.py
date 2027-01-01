@@ -13,6 +13,8 @@ from helion._compiler.cute.atomic_ops import _CUTE_VECTOR_ATOMIC_HELPERS
 from helion._compiler.cute.atomic_ops import _CUTE_WARP_FETCH_ADD_HELPER
 from helion._compiler.cute.fuse_two_pass_loads import _is_store_call
 from helion._compiler.cute.fuse_two_pass_loads import _store_tensor_roots
+from helion._compiler.cute.half_atomics import HALF_ADD_HELPERS
+from helion._compiler.cute.half_atomics import HALF_CAS_HELPER
 from helion._compiler.cute.lane_loops import statements as lane_statements
 from helion._compiler.cute.lane_loops.owner_guards import _ATOMIC_HELPERS
 from helion._compiler.cute.lane_loops.owner_guards import _VECTOR_ATOMIC_HELPERS
@@ -157,8 +159,8 @@ def test_the_lane_split_declines_to_move_tickets_past_the_loads_they_feed(
 
 
 def test_every_emitted_atomic_helper_is_a_write_of_its_tensor() -> None:
-    """The atomic helpers ``atomic_ops`` emits are the owner guards' atomic
-    helpers, and each, like ``cute.arch.atomic_add``, is an atomic for the
+    """The atomic helpers ``atomic_ops`` and ``half_atomics`` emit are the owner guards'
+    atomic helpers, and each, like ``cute.arch.atomic_add``, is an atomic for the
     lane statements and the lane-invariant reduction hoist and a write of its
     pointer's tensor for the write check of the lane split and the load
     passes (``_is_store_call``, ``_store_tensor_roots``)."""
@@ -166,6 +168,8 @@ def test_every_emitted_atomic_helper_is_a_write_of_its_tensor() -> None:
         *_CUTE_FLOAT_ATOMIC_HELPERS.values(),
         *_CUTE_VECTOR_ATOMIC_HELPERS.values(),
         _CUTE_WARP_FETCH_ADD_HELPER,
+        *HALF_ADD_HELPERS.values(),
+        HALF_CAS_HELPER,
     }
     assert helpers == _ATOMIC_HELPERS | _VECTOR_ATOMIC_HELPERS
     for callee in [*sorted(helpers), "cute.arch.atomic_add"]:
@@ -175,8 +179,9 @@ def test_every_emitted_atomic_helper_is_a_write_of_its_tensor() -> None:
         assert reduction_hoist._is_atomic_call(call), callee
         assert _is_store_call(call), callee
         assert _store_tensor_roots(call, {"x"}) == {"x"}, callee
-        (operation,) = {"add", "max", "min"} & {*callee.split("_")}
-        assert lane_statements._commuting_update(call) == operation, callee
+        # Two swaps of values that are not constants do not commute.
+        operation = {"add", "max", "min"} & {*callee.split("_")} or {None}
+        assert {lane_statements._commuting_update(call)} == operation, callee
 
 
 @pytest.mark.parametrize("width", [1, 2])

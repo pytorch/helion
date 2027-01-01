@@ -861,14 +861,17 @@ def _contains_sync_threads(stmt: ast.AST) -> bool:
 
 
 # Atomic helpers generated code calls by bare name, each taking the pointer
-# first as ``cute.arch``'s atomics do: the float max / min emulated with
-# integer atomics (``cute/atomic_helpers.py``) and the warp-aggregated ticket
-# fetch-add (``cute/warp_atomic_runtime.py``).  Their names start with
-# ``_cute_atomic_`` and the vector flushes' below with ``_cute_red_``, the
+# first as ``cute.arch``'s atomics do: the 16-bit atomics and the float max / min
+# emulated with integer atomics (``cute/atomic_helpers.py``) and the
+# warp-aggregated ticket fetch-add (``cute/warp_atomic_runtime.py``).  Their names
+# start with ``_cute_atomic_`` and the vector flushes' below with ``_cute_red_``, the
 # prefixes by which ``fuse_two_pass_loads._is_store_call`` (the write check of
 # the lane split and of the passes that move loads) recognizes them as writes.
 _ATOMIC_HELPERS = frozenset(
     {
+        "_cute_atomic_add_bf16",
+        "_cute_atomic_add_f16",
+        "_cute_atomic_cas_b16",
         "_cute_atomic_max_float32",
         "_cute_atomic_min_float32",
         "_cute_atomic_warp_fetch_add_int32",

@@ -1,5 +1,5 @@
 # pyrefly: ignore-errors
-"""Float atomic max/min helpers for the CuTe backend.
+"""Atomics for the CuTe backend that the DSL or ptxas gets wrong.
 
 NVVM/PTX has no native ``atom.max``/``atom.min`` for floating-point types
 (only integer types support these). The CUTLASS DSL's ``cute.arch.atomic_max``
@@ -23,9 +23,11 @@ property that makes the CUDA idiom correct), and emits only integer atomics
 that the CuTe backend already supports.
 
 Only float32 is implemented here; that is what Helion's float atomic
-max/min lowering needs for the test suite. 16-bit float atomics would need a
-sub-word RMW (CAS on the enclosing 32-bit word) and are intentionally left
-unsupported.
+max/min lowering needs for the test suite. A 16-bit float max or min would
+need the loop of ``_swap_half`` and is intentionally left unsupported.
+
+The add and the compare-and-swap of a 16-bit element are that loop
+(``half_atomics.py`` says why).
 """
 
 from __future__ import annotations
@@ -33,8 +35,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import cutlass
+from cutlass import BFloat16
+from cutlass import Float16
 from cutlass import Float32
 from cutlass import Int32
+from cutlass import Int64
+from cutlass import Uint16
 from cutlass import Uint32
 from cutlass._mlir.dialects import llvm
 import cutlass.cute as cute
@@ -130,3 +136,95 @@ def atomic_min_float32(
             Float32.mlir_type, old_intval.ir_value(loc=loc, ip=ip), loc=loc, ip=ip
         )
     )
+
+
+def _swap_half(
+    ptr: ir.Value | cute.Pointer,
+    dtype: type,
+    step: str,
+    operands: list,
+    sem: str | None,
+    scope: str | None,
+) -> object:
+    """Swap the 16-bit element at ``ptr`` for the one that ``step`` computes, and return
+    the old one.
+
+    The loop is over the 32-bit word around the element. ``step`` computes ``next`` from
+    ``seen``, the word, ``$2``, the bits of the element in it, and the ``operands`` at
+    the place of the element, ``$3`` and on. The other bits of the word stay as they
+    are: what lies there is another element, or not of this tensor at all. The loop ends
+    once nobody else has changed the word meanwhile.
+    """
+    if isinstance(ptr, cute.Pointer):
+        ptr = ptr.llvm_ptr
+    address = Int64(llvm.ptrtoint(Int64.mlir_type, ptr))
+    bit = Uint32(address & Int64(2)) << Uint32(3)
+    inputs = [
+        address & Int64(-4),
+        Uint32(0xFFFF) << bit,
+        *(Uint32(dtype(operand).bitcast(Uint16)) << bit for operand in operands),
+    ]
+    # The ``lop3`` is ``next & $2 | seen & ~$2``.
+    seen = llvm.inline_asm(
+        Uint32.mlir_type,
+        [value.ir_value() for value in inputs],
+        f"""
+        {{
+          .reg .b32 seen, half, next, old;
+          .reg .pred equal, again;
+          ld.global.b32 seen, [$1];
+        swap:
+          {step}
+          lop3.b32 next, next, seen, $2, 0xe4;
+          atom.{sem or "relaxed"}.{scope or "gpu"}.global.cas.b32 old, [$1], seen, next;
+          setp.ne.b32 again, old, seen;
+          mov.b32 seen, old;
+          @again bra swap;
+          mov.b32 $0, seen;
+        }}
+        """,
+        ",".join(["=r", "l", *("r" for _ in inputs[1:])]),
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return Uint16(Uint32(seen) >> bit).bitcast(dtype)
+
+
+def atomic_add_f16(
+    ptr: ir.Value | cute.Pointer,
+    val: Float16,
+    *,
+    sem: str | None = None,
+    scope: str | None = None,
+) -> Float16:
+    """``cute.arch.atomic_add`` of a ``Float16`` in global memory."""
+    return _swap_half(ptr, Float16, "add.f16x2 next, seen, $3;", [val], sem, scope)
+
+
+def atomic_add_bf16(
+    ptr: ir.Value | cute.Pointer,
+    val: BFloat16,
+    *,
+    sem: str | None = None,
+    scope: str | None = None,
+) -> BFloat16:
+    """``atomic_add_f16`` for ``BFloat16``, from sm_90 on."""
+    return _swap_half(ptr, BFloat16, "add.bf16x2 next, seen, $3;", [val], sem, scope)
+
+
+def atomic_cas_b16(
+    ptr: ir.Value | cute.Pointer,
+    *,
+    cmp: object,
+    val: object,
+    sem: str | None = None,
+    scope: str | None = None,
+) -> object:
+    """``cute.arch.atomic_cas`` of a 16-bit element in global memory. An element that is
+    not ``cmp`` is swapped for itself, so the order of ``sem`` holds in both cases."""
+    step = (
+        "and.b32 half, seen, $2; setp.eq.b32 equal, half, $3; "
+        "selp.b32 next, $4, seen, equal;"
+    )
+    return _swap_half(ptr, type(cmp), step, [cmp, val], sem, scope)

@@ -195,6 +195,8 @@ KERNEL_DEF_PASS_NAMES = [
     # one fold in integers (``cute_fixed_point_fold``), behind the pass that
     # reads the kernel's folds and marks the ones only their owners read.
     "fixed_point_fold",
+    # After every pass that knows ``cute.arch.atomic_add`` by name.
+    "lower_half_atomics",
     # Last, over final names: the sine and the cosine of one value.
     "share_sincos",
 ]

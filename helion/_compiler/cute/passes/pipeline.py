@@ -2573,6 +2573,16 @@ def _check_mixed_tile_order(s: _KernelDefState) -> None:
     )
 
 
+def _lower_half_atomics(s: _KernelDefState) -> None:
+    from ..half_atomics import lower_half_atomics
+
+    lower_half_atomics(
+        s.definition.body,
+        _renamed_tensors_and_disjoint(s)[0],
+        s.ctx.target_device_capability,
+    )
+
+
 def _share_sincos(s: _KernelDefState) -> None:
     from ..share_sincos import share_sincos
 
@@ -3897,6 +3907,14 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # this pass replaces a conversion of ``fixed_point_sums`` and the
         # two folds behind it by one call that keeps their names, their
         # place and that mark.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "lower_half_atomics",
+        _always,
+        _lower_half_atomics,
+        # Behind every pass that knows ``cute.arch.atomic_add`` by name: the lane
+        # splits, the packets of adds and the stores that it orders.
         requires=(RENAMED,),
     ),
     KernelDefPass(
