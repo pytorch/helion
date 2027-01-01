@@ -18,6 +18,7 @@ resident sequence reduction's, keeps the refusal.  CPU code generation; the
 from __future__ import annotations
 
 import ast
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import patch
@@ -29,6 +30,7 @@ import helion
 from helion import exc
 from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
+from helion._compiler.cute.access_regions import block_size_constants
 from helion._compiler.cute.lane_loops import barriers
 from helion._compiler.cute.lane_loops import nest_check
 from helion._compiler.cute.lane_loops.barriers import HELION_BARRIER_BEFORE_ATTR
@@ -52,6 +54,8 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from helion._compiler.device_function import DeviceFunction
 
 cutlass = pytest.importorskip("cutlass")
 
@@ -1070,6 +1074,59 @@ def test_the_round_for_a_later_axis_knows_the_blocks_too(cpu_only: None) -> None
     assert "cute.arch.sync_threads()" in kernel[load:store], kernel
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _doubled_in_place(x: torch.Tensor) -> None:
+    for i, j in hl.tile(x.shape):
+        x[i, j] = x[i, j] * 2
+
+
+def _flat_config(blocks: tuple[int, int]) -> dict:
+    """Two packets of four elements for each of 256 threads."""
+    return {
+        "block_sizes": [*blocks],
+        "num_threads": [1, 256],
+        "flatten_loops": [True],
+        "cute_vector_widths": [1, 4],
+    }
+
+
+@pytest.mark.parametrize("blocks", [(1, 2048), (4, 512)])
+def test_a_flat_tile_updates_several_packets_a_thread(
+    cpu_only: None, blocks: tuple[int, int]
+) -> None:
+    """No other thread of the block has one of a thread's packets."""
+    place, constants = nest_check.add_thread_barriers, []
+
+    def add_thread_barriers(*args: object, **facts: object) -> None:
+        constants.append(facts["constants"])
+        place(*args, **facts)
+
+    args = (torch.empty(8, 2048),)
+    with patch.object(nest_check, "add_thread_barriers", add_thread_barriers):
+        code = _code(_doubled_in_place, args, _flat_config(blocks))
+    assert "cute.arch.load(x.iterator" in code, code
+    assert "sync_threads()" not in code, code
+    # The tile has one constant, for the 2,048 elements of its two blocks.
+    assert constants and all([*values.values()] == [2048] for values in constants), (
+        constants
+    )
+
+
+def test_the_constants_of_a_kernel_with_a_flattened_tile() -> None:
+    """Blocks 0 and 1 are flattened together, and no config fixes block 3."""
+    fn = SimpleNamespace(
+        block_size_var_cache={
+            (0, 1): "_A",
+            (0,): "_A",
+            (1,): "_A",
+            (2,): "_B",
+            (3,): "_C",
+        },
+        resolved_block_size={0: 4, 1: 512, 2: 64, 3: None}.get,
+    )
+    assert block_size_constants(cast("DeviceFunction", fn)) == {"_A": 2048, "_B": 64}
+
+
 def test_a_resident_sequence_reduction_keeps_the_refusal(cpu_only: None) -> None:
     """``materialize_resident_sequences`` may move statements of the nest, so
     no barrier is placed beside its placeholder."""
@@ -1181,3 +1238,18 @@ def test_a_row_stored_behind_a_pad_matches_eager() -> None:
     rows = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
     expected = torch.nn.functional.pad(rows.view(_ROWS, _GROUPS, _GROUP), (0, 6))
     torch.testing.assert_close(padded.view_as(expected), expected)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+def test_a_flat_tile_that_updates_a_matrix_matches_eager() -> None:
+    x = torch.randn(1000, 300, device=DEVICE)
+    kernel = helion.kernel(
+        _doubled_in_place.fn,
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config.from_dict(_flat_config((4, 512))),
+    )
+    expected = x * 2
+    kernel(x)
+    assert torch.equal(x, expected)

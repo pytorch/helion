@@ -3257,11 +3257,12 @@ def test_a_seed_with_one_thread_for_a_row_is_passed_over() -> None:
     lane_carry = cute_lane_carry_row(spec)
     assert lane_carry is not None
     seeds = map(spec.promoted_config, spec.compiler_seed_configs)
-    # A count of 0 is left to the compiler: the default with its adds in shared memory.
+    # A count of 0 is left to the compiler: the default with its adds in shared memory. The
+    # last seed has a thread add up the adds of its 64 splits (``cute_atomic_add_slots``).
     assert [
         spec.num_threads.config_get(seed.num_threads, lane_carry[1], 0)
         for seed in seeds
-    ] == [0, 1]
+    ] == [0, 1, 1]
     assert config == spec.promoted_config(helion.Config(block_sizes=[1, 1]))
 
 
@@ -5789,7 +5790,8 @@ def _added_rows(
 
 def test_the_default_tile_with_another_sum_is_no_first_seed() -> None:
     """Where the splits are summed behind the loop, each config has a sibling that does it
-    in the kernel. That of the default is the one seed of these rows."""
+    in the kernel. That of the default is the first seed of these rows, and is passed over
+    for the one in which a thread adds up the atomic adds of 64 rows."""
 
     def added_rows(
         x: torch.Tensor, idx: torch.Tensor, table: torch.Tensor
@@ -5811,9 +5813,10 @@ def test_the_default_tile_with_another_sum_is_no_first_seed() -> None:
         bound = _kernel(added_rows).bind(args)
         config = bound._unsearched_default_config()
     spec = bound.config_spec
-    (seed,) = spec.compiler_seed_configs
-    assert seed == _with_sum(spec.default_config().config, "epilogue")
-    assert config == spec.promoted_config(helion.Config(block_sizes=[1, 1]))
+    sibling, slots = spec.compiler_seed_configs
+    assert sibling == _with_sum(spec.default_config().config, "epilogue")
+    assert slots.config["cute_atomic_add_slots"] > 0
+    assert config == spec.promoted_config(slots)
 
 
 @pytest.mark.parametrize(

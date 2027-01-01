@@ -100,6 +100,7 @@ ascending literal step it is itself the unknown.
 from __future__ import annotations
 
 import ast
+import collections
 import copy
 import dataclasses
 import enum
@@ -398,6 +399,9 @@ class _Approximation(enum.Flag):
     # A part that may have another value: a cast to 8 or 16 bits, a name that may be a
     # float, the variable of a loop that another statement assigns too.
     VALUE = enum.auto()
+    # A name that gets more than one value: the translation has the same one for each
+    # statement that reads it, wherever it stands.
+    SEVERAL = enum.auto()
 
 
 _INEXACT = _Approximation.WRAPS | _Approximation.UNKNOWN | _Approximation.VALUE
@@ -589,6 +593,8 @@ class AddressMaps:
         self.body_defined: set[str] = set()
         # The variables of loops that another statement assigns too.
         self._reassigned: frozenset[str] = frozenset()
+        # The names that get more than one value (``_collect``).
+        self._several: frozenset[str] = frozenset()
         self.constants = {
             name: sympy.Integer(value) for name, value in constants.items()
         }
@@ -626,6 +632,12 @@ class AddressMaps:
             tuple[int, int, frozenset[sympy.Expr]], sympy.Expr | None
         ] = {}
         self._proofs: dict[object, frozenset[sympy.Symbol]] = {}
+        # The starts of the tensors with a flat address (``_flat_address``), and the names
+        # of which another one may mean the same memory.
+        self._flat_starts: set[sympy.Symbol] = set()
+        self._shared_names = {
+            name for pair in renames.items() if pair[0] != pair[1] for name in pair
+        }
         finished, inside = self._collect(leaves, definitions)
         self.body_loops.update(name for name, _, _ in inside)
         around: list[_Loop] = [
@@ -717,6 +729,15 @@ class AddressMaps:
                     self.nest[name] = None
                     defined.add(name)
         self.body_defined = defined
+        # One value is the same expression each time, over names that get one value too.
+        values: dict[str, set[str | None]] = collections.defaultdict(set)
+        for local in self.locals.values():
+            for name in local.assigned:
+                value = local.definitions[name]
+                values[name].add(None if value is None else ast.dump(value))
+        self._several = frozenset(
+            name for name, each in values.items() if len(each) > 1
+        )
         return loops[:preceding], loops[preceding:]
 
     def _settle(
@@ -935,7 +956,10 @@ class AddressMaps:
         key = (id(local), id(node), bounded)
         if key not in self._translations:
             self._approximates = _Approximation.NONE
-            value = self._translate(node, local, frozenset(), bounded)
+            value = self._flat_address(node, local, bounded)
+            if value is None:
+                self._approximates = _Approximation.NONE
+                value = self._translate(node, local, frozenset(), bounded)
             if value is not None:
                 self._approximates_too(value, self._approximates)
             self._translations[key] = value
@@ -1075,6 +1099,48 @@ class AddressMaps:
                 return uniform_symbol(ast.unparse(node))
             return None
         return None
+
+    def _flat_address(
+        self, node: ast.AST, local: _Local, bounded: frozenset[sympy.Expr]
+    ) -> sympy.Expr | None:
+        """An address at a flat offset from the start of a kernel argument,
+
+            t.iterator + cutlass.Int32(lane_base_0_1)
+
+        with one uniform value for that start.  None for any other address, where the
+        kernel's own code sets ``t``, and where the model has a part of the offset
+        approximately only (``_Approximation``), which includes every offset that is
+        computed from a name with more than one value.  None as well where another name may
+        mean the same memory (``renames``): it can start at another element, and of two
+        names in one statement the barrier pass keeps the address of one."""
+        offsets: list[ast.expr] = []
+        while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            offsets.append(node.right)
+            node = node.left
+        if not (
+            offsets
+            and isinstance(node, ast.Attribute)
+            and node.attr == "iterator"
+            and isinstance(node.value, ast.Name)
+        ):
+            return None
+        name = node.value.id
+        if (
+            name in self._shared_names
+            or name in local.definitions
+            or name in self.nest
+            or name in self.carried
+        ):
+            return None
+        values = cast(
+            "list[sympy.Expr]",
+            [self._translate(part, local, frozenset(), bounded) for part in offsets],
+        )
+        if self._approximates:
+            return None
+        start = uniform_symbol(f"{name}.iterator")
+        self._flat_starts.add(start)
+        return sympy.Add(start, *values)
 
     def _arithmetic(
         self, op: ast.AST, left: sympy.Expr, right: sympy.Expr
@@ -1245,6 +1311,8 @@ class AddressMaps:
         # cute-barrier-proof-takes-operations-approximately), of which this is one.
         if name in self._reassigned:
             self._approximates |= _Approximation.VALUE
+        if name in self._several:
+            self._approximates |= _Approximation.SEVERAL
         variable = self._variables.get(loop_symbol(name))
         if variable is not None and name not in self._starts:
             return variable.value
@@ -1441,7 +1509,11 @@ class AddressMaps:
                 definition, scope = self.nest.get(name), self.outside
             if definition is None:
                 return {}
-            return self._bounds(definition, scope, active | {name})
+            found = self._bounds(definition, scope, active | {name})
+            if name in self._several:
+                # The statement may read another test than this one.
+                found = {q: b for q, b in found.items() if q.func is not _EXACTLY}
+            return found
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
             result: dict[sympy.Expr, Bound] = {}
             for value in node.values:
@@ -1457,7 +1529,9 @@ class AddressMaps:
             return {}
         bounds = self._compared(node.ops[0], left, right)
         self._promoted(left, right)
-        if not self._approximates & (_INEXACT | _Approximation.WIDE):
+        if not self._approximates & (
+            _INEXACT | _Approximation.WIDE | _Approximation.SEVERAL
+        ):
             bounds |= {
                 cast("sympy.Expr", _EXACTLY(quantity)): bound
                 for quantity, bound in bounds.items()
@@ -1656,17 +1730,15 @@ class AddressMaps:
         the digits must not complete what they conclude: the threads of another axis, or
         another pair whose barrier was the one that the digits make needless.  Nor must
         an index without its bound, where that is not exact: what the digits prove has to
-        hold with all bounds and with the exact ones alone."""
+        hold with all bounds and with the exact ones alone.  Two flat addresses
+        (``_flat_address``) are compared with the exact bounds alone.  (Of a flat address and
+        another one nothing is proven: the start of the first has no other side.)"""
         differing = frozenset(uniform_symbol(name) for name in varying)
-        exactly = self.pair_ranges({}, {})
-        for quantity, bound in ranges.items():
-            if quantity.func is _EXACTLY:
-                (of,) = cast("tuple[sympy.Expr]", quantity.args)
-                size = exactly.get(of)
-                if isinstance(size, int) and isinstance(bound, int):
-                    bound = min(size, bound)
-                exactly[of] = bound
-        ranges = {q: b for q, b in ranges.items() if q.func is not _EXACTLY}
+        exactly = self._exact_ranges(ranges)
+        if any(map(self._is_flat, firsts)):
+            ranges = exactly
+        else:
+            ranges = {q: b for q, b in ranges.items() if q.func is not _EXACTLY}
 
         def forced(digits: bool) -> frozenset[sympy.Symbol]:
             result: frozenset[sympy.Symbol] | None = None
@@ -1691,6 +1763,29 @@ class AddressMaps:
             if proven - self.unknowns <= by_digits:
                 return by_digits
         return proven
+
+    def _is_flat(self, access: Sequence[sympy.Expr | None]) -> bool:
+        """Whether ``access`` has a flat address (``_flat_address``)."""
+        return any(
+            term is not None and not self._flat_starts.isdisjoint(term.free_symbols)
+            for term in access
+        )
+
+    def _exact_ranges(
+        self, ranges: Mapping[sympy.Expr, Bound | None]
+    ) -> dict[sympy.Expr, Bound | None]:
+        """The bounds among ``ranges`` that hold on every address, as the model has
+        others for a part of them only: ``tid < 4`` for a guard ``Uint8(tid) < 4``, which
+        thread 256 passes as well."""
+        exactly = self.pair_ranges({}, {})
+        for quantity, bound in ranges.items():
+            if quantity.func is _EXACTLY:
+                (of,) = cast("tuple[sympy.Expr]", quantity.args)
+                size = exactly.get(of)
+                if isinstance(size, int) and isinstance(bound, int):
+                    bound = min(size, bound)
+                exactly[of] = bound
+        return exactly
 
     def _proof(
         self,
@@ -1752,6 +1847,8 @@ class AddressMaps:
             for symbol in moved
         ):
             return False
+        if self._is_flat(first):
+            ranges = self._exact_ranges(ranges)
         later = sympy.Symbol("_helion_later_iterations", integer=True, positive=True)
         # The second access's values: the loops' variables as their
         # iterations, a varying value they do not model as another value.

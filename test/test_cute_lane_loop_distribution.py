@@ -4639,12 +4639,13 @@ def _root_items(
     axis_sizes: dict[int, int],
     loop_headers: Sequence[ast.For] = (),
     grid: dict[int, int] | None = None,
+    rename_groups: dict[str, str] | None = None,
 ) -> list[str]:
     items: list[ast.AST | LanePlacement] = list(ast.parse(body).body)
     add_thread_barriers(
         items,
         [],
-        rename_groups={},
+        rename_groups=rename_groups or {},
         axis_sizes=axis_sizes,
         definitions=ast.parse(definitions).body,
         masks=frozenset(),
@@ -5635,6 +5636,180 @@ def test_an_index_that_folds_in_the_proof_names_no_element(wraps: bool) -> None:
         {0: 64},
     )
     assert items == (["stmt", "sync", "stmt"] if wraps else ["stmt", "stmt"])
+
+
+_IN_16_BITS = "cutlass.Int32(cutlass.Uint16(2048 * (64 * k + tid)))"
+
+
+@pytest.mark.parametrize(
+    ("load", "store", "barrier"),
+    [
+        # Each of 64 threads updates eight packets of its own, one after the other.
+        ("8 * (64 * k + tid)", "8 * (64 * k + tid)", False),
+        # Two packets a trip, so that the second of one trip is no other trip's first.
+        ("8 * (64 * k + tid) + 4", "8 * (64 * k + tid)", False),
+        # The packet behind it, which the next thread stores.
+        ("8 * (64 * k + tid) + 8", "8 * (64 * k + tid)", True),
+        # 32 packets of 2,048 elements are 65,536: threads 0 and 32 have the same one.
+        (_IN_16_BITS, _IN_16_BITS, True),
+    ],
+)
+def test_the_packets_of_a_flat_tile_that_updates_a_tensor_need_no_barrier(
+    load: str, store: str, barrier: bool
+) -> None:
+    """A flattened tile addresses a tensor by its start and one offset."""
+    items = _root_items(
+        f"v = (x.iterator + cutlass.Int32({load})).load()\n"
+        f"(x.iterator + cutlass.Int32({store})).store(v)\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        loop_headers=[_loop_header("for k in range(8)")],
+    )
+    assert ("sync" in items) == barrier, items
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # ``alias`` may start at any element of ``x``: at the 32nd, thread 0 stores what
+        # thread 32 loads.
+        """
+v = (x.iterator + cutlass.Int32(tid)).load()
+(alias.iterator + cutlass.Int32(tid)).store(w)
+""",
+        # Of these two loads the pass keeps the second.
+        """
+v = (alias.iterator + cutlass.Int32(tid + 32)).load() + (x.iterator + cutlass.Int32(tid)).load()
+(x.iterator + cutlass.Int32(tid)).store(v)
+""",
+    ],
+)
+def test_flat_addresses_of_two_names_in_one_storage_prove_nothing(body: str) -> None:
+    items = _root_items(
+        body,
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        rename_groups={"alias": "x"},
+    )
+    assert "sync" in items, items
+
+
+def _flat_load(offset: str) -> str:
+    return f"v = (x.iterator + cutlass.Int32({offset})).load()\n"
+
+
+def _flat_store(offset: str) -> str:
+    return f"(x.iterator + cutlass.Int32({offset})).store(w)\n"
+
+
+@pytest.mark.parametrize(
+    ("definitions", "body"),
+    [
+        (
+            "base = tid + 32\nsaved = base\nbase = tid\n",
+            _flat_load("saved") + _flat_store("base"),
+        ),
+        (
+            "base = tid\nif tid < 32:\n    base = tid + 32\n",
+            "saved = base\nbase = tid\n" + _flat_load("saved") + _flat_store("base"),
+        ),
+        (
+            "base = tid\nfor k in range(1):\n    base = tid + 32\n",
+            _flat_load("base") + "base = tid\n" + _flat_store("base"),
+        ),
+        (
+            "base = tid\nif tid >= 32:\n    base = tid - 32\n",
+            (
+                f"if base < 4:\n    {_flat_store('tid')}base = tid\n"
+                f"if tid < 4:\n    {_flat_load('base + 32')}"
+            ),
+        ),
+        (
+            "base = tid\nif tid >= 32:\n    base = tid - 32\n",
+            (
+                "if tid != 32:\n    base = tid\n"
+                f"if base < 4:\n    {_flat_store('tid')}"
+                f"if tid < 4:\n    {_flat_load('tid + 32')}"
+            ),
+        ),
+        (
+            "mask = tid < 64\nsaved = mask\nmask = tid < 4\n",
+            (
+                f"if saved:\n    {_flat_store('tid')}"
+                f"if tid < 4:\n    {_flat_load('tid + 32')}"
+            ),
+        ),
+        (
+            "mask = tid < 4\nif tid >= 32:\n    mask = tid < 36\n",
+            (
+                "if tid != 32:\n    mask = tid < 4\n"
+                f"if mask:\n    {_flat_store('tid')}"
+                f"if tid < 4:\n    {_flat_load('tid + 32')}"
+            ),
+        ),
+    ],
+    ids=[
+        "read_before_another_value",
+        "set_in_a_branch_and_read_in_the_body",
+        "set_in_a_loop_and_read_as_the_offset",
+        "tested_before_another_value",
+        "set_by_all_threads_but_one",
+        "test_read_before_another_value",
+        "test_set_by_all_threads_but_one",
+    ],
+)
+def test_a_flat_address_rests_on_no_name_with_several_values(
+    definitions: str, body: str
+) -> None:
+    """Thread 0 loads the element that thread 32 stores.  Which value of ``base`` or of
+    ``mask`` a statement or a test reads is not tracked."""
+    tid = "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+    items = _root_items(body, tid + definitions, {0: 64})
+    assert "sync" in items, items
+
+
+def test_a_flat_address_may_rest_on_a_name_that_gets_its_value_twice() -> None:
+    items = _root_items(
+        _flat_load("saved") + _flat_store("base"),
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        "base = tid + 32\nsaved = base\nbase = tid + 32\n",
+        {0: 64},
+    )
+    assert "sync" not in items, items
+
+
+@pytest.mark.parametrize(
+    ("guard", "barrier"),
+    [("tid < 4", False), ("cutlass.Int32(cutlass.Uint8(tid)) < 4", True)],
+)
+def test_a_guard_on_eight_bits_keeps_no_thread_from_a_flat_address(
+    guard: str, barrier: bool
+) -> None:
+    """Thread 256 passes the second guard, and loads what thread 0 stores."""
+    items = _root_items(
+        "if tid < 4:\n"
+        "    (x.iterator + cutlass.Int32(tid + 256)).store(w)\n"
+        f"if {guard}:\n"
+        "    v = (x.iterator + cutlass.Int32(tid)).load()\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 512},
+    )
+    assert ("sync" in items) == barrier, items
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_the_start_of_a_tensor_that_the_kernel_sets_is_no_uniform_one(
+    moved: bool,
+) -> None:
+    """Behind ``x = rows[7 - tid]`` each thread has a tensor of its own."""
+    items = _root_items(
+        "v = (x.iterator + cutlass.Int32(tid)).load()\n"
+        "(x.iterator + cutlass.Int32(tid)).store(w)\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        + ("x = rows[7 - tid]\n" if moved else ""),
+        {0: 64},
+    )
+    assert ("sync" in items) == moved, items
 
 
 def _digits(index: str) -> tuple[str, str, str]:

@@ -47,6 +47,7 @@ from ...tile_strategy import _live_lane_setup
 from ...tile_strategy import _merge_carried_names
 from ...tile_strategy import _vec_wrapper_statements
 from .._ast_pass_utils import is_vloop
+from ..access_regions import block_size_constants
 from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
 from ..idle_threads import barrier_rounds
@@ -464,12 +465,7 @@ def _thread_barrier_context(state: DeviceLoopOrGridState) -> _BarrierContext:
         return _BarrierContext(
             [only], own, outer_dims, masks, constants, enclosing_loops
         )
-    env = CompileEnvironment.current()
-    for key, name in fn.block_size_var_cache.items():
-        if len(key) == 1:
-            value = env.block_sizes[key[0]].from_config(fn.config)
-            if isinstance(value, int):
-                constants[name] = value
+    constants.update(block_size_constants(fn))
     codegen = fn.codegen
     # In program order, for the address maps to resolve each name to the
     # definition reaching the body: whatever the enclosing scopes defined so

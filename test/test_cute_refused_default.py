@@ -11,6 +11,7 @@ import torch
 import helion
 from helion import exc
 from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler.cute.address_maps import AddressMaps
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
@@ -67,6 +68,14 @@ def _blocks(bound: object) -> list[int]:
     return bound._config.block_sizes
 
 
+@pytest.fixture(autouse=True)
+def _without_a_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CuTe keeps the packets of ``_add_into``, since it proves that each one loads the
+    elements that it stores.  These tests need a default that it refuses, and take the
+    address of that proof away."""
+    monkeypatch.setattr(AddressMaps, "_flat_address", lambda *_: None)
+
+
 def _rendered(call: Callable[..., object], *args: torch.Tensor) -> list[str]:
     """The code that Inductor gets for each kernel in ``call``."""
     codes: list[str] = []
@@ -90,10 +99,11 @@ def _rendered(call: Callable[..., object], *args: torch.Tensor) -> list[str]:
 
 
 def test_every_way_to_an_unsearched_config_falls_back() -> None:
-    """A lane could store an element of ``out`` before another one has loaded it, so
-    CuTe refuses the packets of this kernel's default.  Its calls run the config of a
-    search's baseline instead.  Without the same elsewhere ``bound.to_code()`` raises,
-    and so does ``kernel.autotune(args)``, which searches nothing here."""
+    """Without the proof (``_without_a_proof``) a lane could store an element of ``out``
+    before another one has loaded it, so CuTe refuses the packets of this kernel's default.
+    Its calls run the config of a search's baseline instead.  Without the same elsewhere
+    ``bound.to_code()`` raises, and so does ``kernel.autotune(args)``, which searches nothing
+    here."""
     with cpu_render_target():
         args = _tensors()
         called = _kernel()._bind_isolated(args)
