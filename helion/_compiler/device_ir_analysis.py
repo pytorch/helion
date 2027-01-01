@@ -1441,16 +1441,18 @@ def _live_node_steps(
     last_use: dict[torch.fx.Node, int],
     *,
     last_use_default: int = -1,
-) -> Iterable[set[torch.fx.Node]]:
-    """Yield the tracked nodes live after each graph node is introduced."""
-    live: set[torch.fx.Node] = set()
+) -> Iterable[list[torch.fx.Node]]:
+    """Yield the tracked nodes live after each graph node is introduced, in the
+    order of the graph: ``tmem_columns`` places accumulators in the order it gets
+    them, and a set of nodes has another order in each process."""
+    live: list[torch.fx.Node] = []
     for index, node in enumerate(nodes):
         if node in tracked_nodes:
-            live.add(node)
+            live.append(node)
         yield live
-        live = {
+        live = [
             value for value in live if last_use.get(value, last_use_default) > index
-        }
+        ]
 
 
 @dataclasses.dataclass
