@@ -10,8 +10,10 @@ import torch
 
 import helion
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import kernel_body
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_fragment_simulator import simulate_independent_fragment
 from helion._testing.cute_register_kernels import LANES
 from helion._testing.cute_register_kernels import THREADS
@@ -261,7 +263,7 @@ def test_registers_hold_no_loop_of_another_length_for_each_element() -> None:
 )
 def test_a_tile_of_a_loaded_length(kernel, block_size: int) -> None:
     """``part`` has no size: with ``hl.tile(8, block_size=2)`` its block has the eight.
-    ``reduced_values`` asked for it, and the kernel did not bind."""
+    The values that a root holds were asked for it, and the kernel did not bind."""
     x = torch.arange(32.0).reshape(4, 8)
     lengths = torch.tensor([0, 3, 1, 2, 4, 0, 6, 5], dtype=torch.int32)
     with mock_cuda_unavailable():
@@ -292,8 +294,10 @@ def test_a_reduced_tile_counts_its_own_elements(length: int) -> None:
     args = torch.ones(4, 32), torch.ones(length, 32), torch.ones(4, 32)
     with mock_cuda_unavailable():
         bound = cpu_bind(steps, args)
-    # 2 * 32 products and the 2 of ``scale``, in bytes.
-    assert bound.config_spec.cute_fragment_register_values == ((256, ()), (8, ()))
+    # In bytes: the 2 * 32 elements of ``w``, the 2 of ``scale``, their sum and the row.
+    # None has a tile whose width a config picks.
+    values = bound.config_spec.cute_fragment_register_values
+    assert values == ((256, ()), (8, ()), (4, ()), (128, ()))
 
 
 def test_a_reduced_tile_of_a_tunable_width_counts_its_loop() -> None:
@@ -312,4 +316,12 @@ def test_a_reduced_tile_of_a_tunable_width_counts_its_loop() -> None:
     args = torch.ones(4, 32), torch.ones(64, 32), torch.ones(4, 32)
     with mock_cuda_unavailable():
         bound = cpu_bind(steps, args)
-    assert bound.config_spec.cute_fragment_register_values == ((8192, ()), (256, ()))
+    values = bound.config_spec.cute_fragment_register_values
+    assert values == ((8192, ()), (256, ()), (4, ()), (128, ()))
+    # ``half`` has no size of its own, which the starting configs asked for.
+    with gb300_target(), forbid_cuda_work():
+        spec = steps._bind_isolated(args).config_spec
+    assert any(
+        seed.config.get("cute_fragment_register_lanes") == -1
+        for seed in spec.compiler_seed_configs
+    )

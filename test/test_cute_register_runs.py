@@ -281,9 +281,11 @@ def test_a_tile_of_runs_compiles_at_its_default_config(kernel: Any, args: Any) -
     # The default config runs a thread per run beside the persistent row:
     # each level of the variance sums its runs across their threads once,
     # between the levels, which the lane split refused ("owned lane
-    # reduction has no proved complete per-lane restore").
+    # reduction has no proved complete per-lane restore").  (The short runs start
+    # in the register layout of computed fragments, which has no lanes to split.)
     bound = cpu_bind(kernel, args())
-    code = _code(bound, None)
+    default = bound.config_spec.default_config().config
+    code = _code(bound, {**default, "cute_fragment_register_lanes": 0})
     # The combine of the runs' threads: once a level, outside the lanes.
     combines = [
         node

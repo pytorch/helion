@@ -234,7 +234,7 @@ def test_a_partial_tile_keeps_the_staged_operands(_cpu_only: None) -> None:
     z = torch.ones(2, 24, 12)
 
     bound = cpu_bind(batched_dot, (x, y, z))
-    simt = bound.to_code(_config(bound))
+    simt = bound.to_code(_config(bound, cute_fragment_register_lanes=0))
     tf32 = bound.to_code(_config(bound, **{DOT: "tf32_mma"}))
     # Both operands keep their staged (padded) copies, one barrier each
     # beyond the simt path's direct reads of the loaded tiles: the lanes

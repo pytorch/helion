@@ -38,6 +38,8 @@ BATCH = "cute_fragment_batched_loads"
 SLAB = "cute_fragment_slab_loads"
 SYNC = "cute.arch.sync_threads()"
 PACKET = "num_bits_per_copy=128"
+# The values of a small product stay in registers unless the config says otherwise.
+STAGED = {"cute_fragment_register_lanes": 0}
 # Runtime row addition in the promoted vector dtype, before pointer widening.
 SLAB_ROW = (
     r"cutlass\.Int32\(fragment_slab_scalar \+ cutlass\.Int32\(0 \+ [^)\n]*% 32\)\)"
@@ -121,7 +123,7 @@ def test_varlen_windows_along_the_contiguous_dim_share_a_slab(
     assert group.window_dim == 2 and (group.start, group.extent) == (0, 32)
     assert group.offset is not None and group.limit is not None
     assert group.offset.tensor == "token_base" and group.limit.tensor == "valid_len"
-    windows = bound.to_code(fragment_config(bound))
+    windows = bound.to_code(fragment_config(bound, **STAGED))
     slabs = bound.to_code(fragment_config(bound, **{SLAB: True}))
     # Two window loads + two 0-d table loads -> one slab load + the offset
     # and limit read once ahead of it + the body's two table loads.
@@ -219,7 +221,7 @@ def test_odd_rows_decline_the_packets(_cpu_only: None) -> None:
     # scalar loads, while the iota-window store into the zero-filled output
     # (16 of 32 bf16 columns, 16-byte aligned rows) moves as packets.
     assert bound.config_spec.cute_fragment_vector_io_root_ids
-    dense = bound.to_code(fragment_config(bound))
+    dense = bound.to_code(fragment_config(bound, **STAGED))
     vec = bound.to_code(fragment_config(bound, **{VEC: True}))
     assert dense.count(".load()") == aligned_packet_source(vec).count(".load()") == 2
     assert dense.count(".store(") == 1 and ".store(" not in aligned_packet_source(vec)
@@ -468,7 +470,7 @@ def test_a_slab_along_the_contiguous_dim_is_walked(_cpu_only: None) -> None:
     assert [kind for kind, _ in group.descriptors] == ["block", "window", "window"]
     assert group.window_dim == 2 and (group.start, group.extent) == (0, 32)
     assert group.offset is None and group.limit is None
-    windows = bound.to_code(fragment_config(bound))
+    windows = bound.to_code(fragment_config(bound, **STAGED))
     slabs = bound.to_code(fragment_config(bound, **{SLAB: True}))
     # The two windows are one slab load; the second reads its columns 16...
     assert windows.count(".load()") == 2 and slabs.count(".load()") == 1

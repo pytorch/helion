@@ -39,6 +39,7 @@ from helion._testing.cute_fragment_coverage import assert_fragment_norm_coverage
 from helion._testing.cute_lane_programs import Buffer
 from helion._testing.cute_lane_programs import Pointer
 from helion._testing.cute_lane_programs import run_lane_program
+from helion._testing.cute_register_kernels import doubling_rows
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -2989,31 +2990,19 @@ def test_rows_summed_over_an_inner_loop_match_eager_under_a_lane_loop() -> None:
     )
 
 
-def _rows_scaled_by_a_doubling_row(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """Centers ``x[i, k, :] * scale``, ``scale`` doubling from one ``tile_k``
-    block to the next."""
-    z = torch.empty_like(x)
-    for tile_i in hl.tile(x.size(0)):
-        scale = w[tile_i, :]
-        for tile_k in hl.tile(x.size(1)):
-            row = x[tile_i, tile_k, :] * scale[:, None, :]
-            z[tile_i, tile_k, :] = row - row.sum(-1, keepdim=True)
-            scale = scale * 2.0
-    return z
-
-
 def test_a_kernel_carrying_a_lane_value_across_the_tile_loop_is_declined() -> None:
-    """Under the default config one thread walks a row's 128 features in a
-    lane loop around the ``tile_k`` loop, and ``scale`` holds one value per
-    feature: the interchange's final nest would carry it from lane to lane,
-    so it declines the nest, and the computed fragments the config falls
-    back to need more shared memory than the budget.  (The final nest used
-    to reload ``w`` in every ``tile_k`` block, dropping the doubling.)"""
+    """Under the default config without a register layout one thread walks a
+    row's 128 features in a lane loop around the ``tile_k`` loop, and
+    ``scale`` holds one value per feature: the interchange's final nest would
+    carry it from lane to lane, so it declines the nest, and the computed
+    fragments the config falls back to need more shared memory than the
+    budget.  (The final nest used to reload ``w`` in every ``tile_k`` block,
+    dropping the doubling.)  The register layout has no such nest."""
+    args = (torch.randn(64, 32, 128), torch.randn(64, 128))
+    lanes = {"cute_fragment_register_lanes": 0, "block_sizes": [32, 32]}
     with pytest.raises(exc.InvalidConfig, match="carry a lane's value"):
-        _default_code(
-            _rows_scaled_by_a_doubling_row,
-            (torch.randn(64, 32, 128), torch.randn(64, 128)),
-        )
+        _default_code(doubling_rows.fn, args, **lanes)
+    assert "register_tile" in _default_code(doubling_rows.fn, args)
 
 
 def _column_sums_added(x: torch.Tensor) -> torch.Tensor:

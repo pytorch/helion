@@ -116,6 +116,7 @@ from .reduction_coordinates import independent_reduction_coordinates
 from .reduction_coordinates import owned_iota_reduction_axes
 from .reduction_coordinates import physical_capture_axes
 from .reduction_coordinates import reduction_coordinate_proof
+from .register_layout import RegisterLayoutRefused
 from .register_loads import host_load_is_readonly
 from .repeated_block_ids import matmul_sum_collapse_nodes
 from .repeated_block_ids import scalar_repeated_block_id
@@ -2912,6 +2913,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     from .autotune.heuristics.cute_fragment_reduction import (
         fragment_warp_reduction_supported,
     )
+    from .autotune.heuristics.cute_fragment_register_lanes import AUTO
     from .autotune.heuristics.cute_fragment_topk_network import active_network_roots
     from .autotune.heuristics.cute_fragment_warp_scan import active_warp_scan_roots
 
@@ -2921,10 +2923,31 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     root = cg.current_root_graph_info
     assert root is not None
     sources = cg.host_function.device_ir.source_graphs
+    state = cg.device_function.cute_state
+    planned = any(
+        plan is not None
+        for plan in (
+            state.root_plans.block_scaled_plan,
+            state.root_plans.topk_plan,
+            state.root_plans.radix_selection_plan,
+            state.root_plans.chunk_prepare_plan,
+            state.root_plans.chunk_recurrence_plan,
+            state.root_plans.single_token_rank1_plan,
+            state.root_plans.split_single_token_rank1_plan,
+            state.root_plans.fixed_token_rank1_plan,
+            state.root_plans.mma_dag_plan,
+            state.flash.block_ids,
+            state.flash.bwd_block_ids,
+        )
+    )
+    lanes = cg.device_function.config.get("cute_fragment_register_lanes", 0)
     register_layout_required = (
-        cg.device_function.config.get("cute_fragment_register_lanes", 0) != 0
+        lanes != 0
         and root.graph_id in env.config_spec.cute_fragment_register_lanes_root_ids
     )
+    if register_layout_required and lanes == AUTO and planned:
+        # A layout that is left to the compiler leaves a root to the plan that has it.
+        raise RegisterLayoutRefused
     threads_required = (
         cg.device_function.config.get("cute_fragment_threads", 128) != 128
         and root.graph_id in env.config_spec.cute_fragment_thread_root_ids
@@ -3035,24 +3058,8 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
             and root.graph_id in env.config_spec.cute_fragment_reduction_root_ids
         )
     )
-    state = cg.device_function.cute_state
     full_reduction_required = requires_full_reduction_owner(sources)
-    if any(
-        plan is not None
-        for plan in (
-            state.root_plans.block_scaled_plan,
-            state.root_plans.topk_plan,
-            state.root_plans.radix_selection_plan,
-            state.root_plans.chunk_prepare_plan,
-            state.root_plans.chunk_recurrence_plan,
-            state.root_plans.single_token_rank1_plan,
-            state.root_plans.split_single_token_rank1_plan,
-            state.root_plans.fixed_token_rank1_plan,
-            state.root_plans.mma_dag_plan,
-            state.flash.block_ids,
-            state.flash.bwd_block_ids,
-        )
-    ):
+    if planned:
         # Pre-codegen selected a complete root owner. It must execute its
         # late layout/alias checks; an implicit coordinate requirement must
         # not bypass those checks by replacing its producer with fragments.

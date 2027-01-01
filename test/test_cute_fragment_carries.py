@@ -180,7 +180,8 @@ def test_a_sum_over_parts_is_written_in_place():
     part = torch.randn(2, 5, 8, 32, generator=generator)
     score = torch.rand(2, 5, 8, generator=generator) + 0.5
     out = torch.full((2, 8, 32), float("nan"))
-    code = rendered(merged, (part, score, out))
+    staged = {"cute_fragment_register_lanes": 0}
+    code = rendered(merged, (part, score, out), staged)
     assert copies(code) == 0
     simulate_independent_fragment(code, {"part": part, "score": score}, {"out": out}, 2)
     torch.testing.assert_close(out, merged_reference(part, score))

@@ -462,22 +462,18 @@ def test_gdn_recurrence_unadmitted_shapes_fall_back(
 ) -> None:
     # Select the ordinary SIMT fallback explicitly. The default computed
     # fragment schedule can exceed shared memory for these unadmitted shapes.
+    overrides = {"cute_collective_mma": True, "cute_fragment_register_lanes": 0}
     with patch.dict(os.environ, HELION_CUTE_MMA_IMPL="universal"):
         assert (
             _captured_plan(
                 chunk=chunk,
                 block_v=block_v,
                 shape=shape,
-                overrides={"cute_collective_mma": True},
+                overrides=overrides,
             )
             is None
         )
-        code = _code(
-            chunk=chunk,
-            block_v=block_v,
-            shape=shape,
-            overrides={"cute_collective_mma": True},
-        )
+        code = _code(chunk=chunk, block_v=block_v, shape=shape, overrides=overrides)
     assert _PLAN_KIND not in code
 
 

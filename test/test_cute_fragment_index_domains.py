@@ -281,23 +281,23 @@ def test_dot_reduction_keeps_logical_extent(
     )
 
 
-def test_broadcast_axis_alias_cannot_replace_a_real_variable(monkeypatch) -> None:
-    monkeypatch.setattr(fragment_domain, "_symbol_ids", iter(range(8)))
+def test_broadcast_axis_alias_cannot_replace_a_real_variable() -> None:
+    # (The name that stands for axis 0 in the first domain that a question asks for.)
     source = Fragment(
         (1,),
         torch.float32,
         lambda _: "0",
-        logical_domain=lambda c: (f"{c[0]} < __helion_ownership_axis_0",),
+        logical_domain=lambda c: (f"{c[0]} < __helion_ownership_axis_0_0",),
     )
     masks = source.broadcast_domain(("row",))
-    assert any("__helion_ownership_axis_0" in mask.coordinates for mask in masks)
+    assert any("__helion_ownership_axis_0_0" in mask.coordinates for mask in masks)
     assert all(":=" not in render_ownership(mask) for mask in masks)
     for bound in (0, 1):
         assert all(
             eval(
                 render_ownership(mask),
                 {"__builtins__": {}},
-                {"__helion_ownership_axis_0": bound},
+                {"__helion_ownership_axis_0_0": bound},
             )
             for mask in masks
         ) == (bound == 1)

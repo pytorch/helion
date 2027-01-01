@@ -82,7 +82,11 @@ def test_half_mma_is_searchable_and_predicates_partial_tiles(
         assert "for fragment_mma_step in cutlass.range_constexpr(2):" in code
         assert "< 24" in code and "< 19" in code and "< 11" in code
         assert "for fragment_k in" not in code
-        simt = bound.to_code(spec.default_config())
+        simt = bound.to_code(
+            helion.Config.from_dict(
+                dict(spec.default_config()) | {"cute_fragment_register_lanes": 0}
+            )
+        )
         assert "for fragment_k in" in simt
         assert f"_helion_fragment_mma.mma_{kind}(" not in simt
 

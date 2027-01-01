@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 import copy
 from dataclasses import dataclass
-import itertools
+import functools
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -40,7 +40,6 @@ class OwnershipTerm:
 
 
 OwnershipMask = str | OwnershipTerm
-_symbol_ids = itertools.count()
 
 
 def coordinate_names(expression: str) -> frozenset[CoordinateOrigin]:
@@ -120,8 +119,21 @@ def rewrite_ownership(
     coordinates: Mapping[CoordinateOrigin, str] | None = None,
 ) -> OwnershipTerm:
     """Rewrite rendered coordinates and, separately, their ownership origins."""
-    if coordinates is None:
-        coordinates = values
+    return _rewritten(
+        term,
+        tuple(values.items()),
+        tuple((values if coordinates is None else coordinates).items()),
+    )
+
+
+# (A chain of values asks for the same few rewrites again for every element that is read.)
+@functools.lru_cache(maxsize=8192)
+def _rewritten(
+    term: OwnershipTerm,
+    value_items: tuple[tuple[CoordinateOrigin, str], ...],
+    coordinate_items: tuple[tuple[CoordinateOrigin, str], ...],
+) -> OwnershipTerm:
+    values, coordinates = dict(value_items), dict(coordinate_items)
     replacements = {
         name: ast.parse(value, mode="eval").body for name, value in values.items()
     }
@@ -144,28 +156,37 @@ def rewrite_ownership(
     return OwnershipTerm(ast.unparse(expression), frozenset(dependencies))
 
 
-def broadcast_ownership(
+def ownership_by_axis(
     domain: Callable[[tuple[str, ...]], tuple[OwnershipTerm, ...]],
-    shape: tuple[int, ...],
-    indices: tuple[str, ...],
-) -> tuple[OwnershipTerm, ...]:
-    """Fold singleton values without erasing which caller axis they came from."""
-    indices = indices[-len(shape) :] if shape else ()
+    rank: int,
+    number: int,
+) -> tuple[tuple[BroadcastAxis, ...], tuple[OwnershipTerm, ...]]:
+    """``domain`` of tokens that stand for its axes, and the tokens, whose names hold
+    ``number``: another one for each domain that the same question asks for."""
     # A synthetic named-expression node keeps an axis token distinct from a
     # real variable of the same spelling. These nodes are never evaluated:
     # every token is substituted out of both fields before returning.
     aliases = tuple(
-        BroadcastAxis(f"__helion_ownership_axis_{next(_symbol_ids)}") for _ in shape
+        BroadcastAxis(f"__helion_ownership_axis_{number}_{axis}")
+        for axis in range(rank)
     )
+    return aliases, domain(tuple(f"({alias.name} := 0)" for alias in aliases))
+
+
+def broadcast_ownership(
+    by_axis: tuple[tuple[BroadcastAxis, ...], tuple[OwnershipTerm, ...]],
+    shape: tuple[int, ...],
+    indices: tuple[str, ...],
+) -> tuple[OwnershipTerm, ...]:
+    """Fold singleton values without erasing which caller axis they came from."""
+    aliases, terms = by_axis
+    indices = indices[-len(shape) :] if shape else ()
     values: dict[CoordinateOrigin, str] = {
         name: "0" if size == 1 else index
         for name, size, index in zip(aliases, shape, indices, strict=True)
     }
     coordinates: dict[CoordinateOrigin, str] = dict(zip(aliases, indices, strict=True))
-    return tuple(
-        rewrite_ownership(term, values, coordinates)
-        for term in domain(tuple(f"({alias.name} := 0)" for alias in aliases))
-    )
+    return tuple(rewrite_ownership(term, values, coordinates) for term in terms)
 
 
 def _coordinate_bounds(

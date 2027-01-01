@@ -138,7 +138,7 @@ def test_repeated_axis_reduction_preserves_each_output_row(size):
         static_shapes=True,
         autotune_effort="none",
     )
-    source = _render(kernel, (3, size, size))
+    source = _render(kernel, (3, size, size), cute_fragment_register_lanes=0)
     assert "fragment_thread" in source
     assert generated_output_address_coverage(source, "out", 3, 128) == dict.fromkeys(
         range(3 * size), 1

@@ -205,6 +205,7 @@ from .cute_epilogue_fanout import register_epilogue_fanout_coverage
 from .cute_fallback_tile import CuteFallbackTileHeuristic
 from .cute_fp32_dot import CuteFp32DotHeuristic
 from .cute_fp32_dot import register_fp32_dot_coverage
+from .cute_fragment_register_seeds import CuteFragmentRegistersHeuristic
 from .cute_fragment_resources import fragment_resource_carrier
 from .cute_fragment_threads import CuteFragmentThreadsHeuristic
 from .cute_fragment_threads import register_fragment_threads_coverage
@@ -441,6 +442,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteCarriedFoldHeuristic,
     CuteWindowSpanSeedsHeuristic,
     CuteProductTileHeuristic,
+    CuteFragmentRegistersHeuristic,
 )
 
 
