@@ -103,6 +103,15 @@ class CuteTcgen05Config:
         # runs as a universal MMA in the launch of a tcgen05 tile
         # (``cute_mma._tcgen05_launch_available``).
         self.fp32_product_without_tcgen05_store: bool = False
+        # Whether every device loop starts at 0 in steps of one, and none has an ``if``.
+        # The TMA pipeline drops the start of a loop inside a tile, and has no persistent
+        # schedule under an ``if`` (KNOWN_GAPS.md, cute-tcgen05-gemm-misaddresses-offset-roots
+        # and cute-persistent-tcgen05-contraction-under-an-if).  Products in other loops
+        # that had another lowering keep it: those with an fp32 A by columns, as in
+        # x[k, m].T @ w[k, n] (``search_plan.tcgen05_tf32_layout_supported``), and those
+        # of a host view beside a padded copy
+        # (``input_view_layout.pointer_preserving_views``).
+        self.plain_loops: bool = False
         # Set by the scaled-contraction rewrite: the root stores a rounded
         # eight-column gate, so the lane-paired block-scaled store is a choice.
         self.gated_lane_pairs_available: bool = False

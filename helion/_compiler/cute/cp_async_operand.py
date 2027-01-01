@@ -3,8 +3,8 @@
 A TensorMap needs a 16-byte base and 16-byte outer strides. A bf16 ``x.T``
 whose source rows are 30522 wide has an M-contiguous A with a K stride of
 61044 bytes, so the TMA pipeline cannot load it, and the host pass
-``stage_aligned_operands`` re-lays it out first: a transposing padded copy of
-the whole operand ahead of the GEMM.
+``stage_aligned_operands`` re-lays it out first: a padded copy of the whole
+operand ahead of the GEMM.
 
 This module plans the epilogue warps of the flat one-CTA kernel -- idle until
 the accumulator is ready -- as the A producer instead: each k-block's A tile

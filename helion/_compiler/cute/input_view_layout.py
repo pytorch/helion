@@ -1752,8 +1752,9 @@ def pointer_preserving_views(
     explicit absolute ``as_strided(storage_offset=...)`` therefore cannot be
     proved from fake offsets alone. Only operations guaranteed either to
     preserve the source data pointer (alongside pure tensor-factory and
-    ``math.*`` scalar calls in ``_PURE_HOST_CALLS``) or to shift it by a
-    static relative slice offset (``ast.Subscript`` without tensor indices)
+    ``math.*`` scalar calls in ``_PURE_HOST_CALLS``, and padded copies, where
+    the loops are plain) or to shift it by a static relative slice offset
+    (``ast.Subscript`` without tensor indices)
     are followed; the callers check the alignment of that relative offset
     (``input_view_copy_facts`` requires 16 bytes). An unknown call, an
     earlier host loop, or the absence of a top-level grid leaves the prefix
@@ -1875,8 +1876,11 @@ def pointer_preserving_views(
             ):
                 return None
             callee = node.func._type_info
-            if isinstance(callee, CallableType) and any(
-                callee.value is fn for fn in _PURE_HOST_CALLS
+            if isinstance(callee, CallableType) and (
+                any(callee.value is fn for fn in _PURE_HOST_CALLS)
+                # The copy of an operand with padded rows (``stage_aligned_operands``)
+                or callee.value is torch.constant_pad_nd
+                and CompileEnvironment.current().config_spec.tcgen05.plain_loops
             ):
                 continue
             if isinstance(callee, CallableType):

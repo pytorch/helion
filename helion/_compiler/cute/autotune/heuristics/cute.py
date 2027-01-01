@@ -4142,8 +4142,9 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:
-        # TF32 has no TMA pipeline for a.T @ b. The ordinary default would
-        # multiply in tiles of 16 rows without tensor cores:
+        # TMA loads the operands of a TF32 product for the tensor cores, but not
+        # the first of a[:, ::2] @ b. Its ordinary default would multiply in tiles of
+        # 16 rows without tensor cores:
         #     dot_acc = dot_acc + dot_product_0
         # The first seed copies tiles of 64 x 32 to shared memory instead:
         #     cute.gemm(collective_mma, acc, a_smem, b_smem, acc)

@@ -1,9 +1,9 @@
 """A batched fp32 GEMM computed as tf32 on the tcgen05 MMA.
 
 CPU code-generation tests: the batched fp32 GEMM takes the tcgen05 search
-only where its TMA pipeline loads both rank-3 operands (a row-major A, a row-
-or column-major B, TensorMap-aligned rows), at a shape the search keeps and
-with the tf32 MMA in the device's record; every other batched fp32 dot,
+only where its TMA pipeline loads both rank-3 operands (row- or column-major,
+with TensorMap-aligned rows), at a shape the search keeps and with the tf32 MMA
+in the device's record; every other batched fp32 dot,
 whatever turned the search down, keeps the lowering that took it before. The
 bind patches pin the GB300 SMEM model and the MMA record.
 """
@@ -254,10 +254,15 @@ class TestCuteTcgen05BatchedTf32(TestCase):
             self.assertIn("cute_collective_compute", spec._flat_fields())
         _render(bound)
 
-    def test_m_major_a_keeps_the_collective_lowering(self) -> None:
-        bound = _bound_bmm(8, 128, 128, 128, "CR")
-        self.assertFalse(bound.config_spec.tcgen05.search_enabled)
-        _render(bound)
+    def test_m_major_a_takes_the_pipeline(self) -> None:
+        # The collective lowering took 4151 us for 64 x 512^3 with the columns of A
+        # contiguous, the pipeline takes 37.4 (GB300, torch.bmm 37.0).
+        for layout in ("CR", "CC"):
+            bound = _bound_bmm(8, 128, 128, 128, layout)
+            self.assertTrue(bound.config_spec.tcgen05.search_enabled, layout)
+            code = _render(bound)
+            self.assertIn("'input_dtype': 'cutlass.TFloat32'", code)
+            self.assertIn("PipelineTmaUmma.create", code)
 
     def test_ieee_fp32_keeps_the_collective_lowering(self) -> None:
         bound = _bound_bmm(512, 128, 128, 128, dot_precision="ieee")
