@@ -141,7 +141,7 @@ def _tensor_written_until(
     from ..device_ir import control_flow_child_graph_ids
 
     env = CompileEnvironment.current()
-    proof = None if env.storage_facts_enforced else _no_call_is_asked
+    proof = None if env.storage_facts_enforced else no_call_is_asked
 
     def writes(node: torch.fx.Node) -> bool:
         if node.target is memory_ops.store and node.args[:3] == (
@@ -592,7 +592,7 @@ def calls_are_checked(env: CompileEnvironment) -> bool:
     return env.storage_facts_enforced and not exported
 
 
-def _no_call_is_asked(left: torch.Tensor, right: torch.Tensor) -> bool:
+def no_call_is_asked(left: torch.Tensor, right: torch.Tensor) -> bool:
     """Whether two tensor arguments are proven disjoint in code that asks no
     call for its storage facts: never
     (``_loaded_from_a_tensor_the_kernel_may_store_into``)."""
@@ -624,7 +624,7 @@ def _loaded_from_a_tensor_the_kernel_may_store_into(
     from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 
     env = CompileEnvironment.current()
-    runtime_proof = None if calls_asked else _no_call_is_asked
+    runtime_proof = None if calls_asked else no_call_is_asked
     loaded: list[torch.Tensor] = []
     behind, seen = [node], set()
     while behind:

@@ -2090,6 +2090,8 @@ packets, in which each signal can fire again.  And all of it can run twice for a
 that indexes by a static size: first with the helpers of `torch.fmax`, `torch.fmin` and
 the exact GELU as calls of unknown effects, whose refusal stands.  If a proof asked for
 one, a second generation, with pure helpers, gives the code.
+A kernel that is refused with top-1s in every column that their stores name
+(`topk_store_mask.py`) goes through all of it once more, with each in one column.
 `materialized_fission` (and
 `ordered_phases` through it) regenerates a stage after the two vector-loop
 signals itself, from graphs it rebuilds.

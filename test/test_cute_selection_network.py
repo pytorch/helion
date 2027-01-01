@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import ast
+import copy
 import operator
+import re
 import sys
+from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 import torch
 
@@ -25,10 +29,14 @@ from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
 from helion.language import _tracing_ops
 from helion.language import creation_ops
 from helion.language import view_ops
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.cpu_only
 
@@ -682,6 +690,568 @@ def _store_guard_equalities(code: str) -> list[str]:
 
 
 _FLAG_LOAD = "(indices_2) * cutlass.Int32(flags.layout.stride[1])"
+
+
+def _top_1_under_a_range_mask(
+    x: torch.Tensor, flags: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[tile, :], 1, dim=-1)
+        hl.store(out, [tile, slice(None)], value, extra_mask=hl.arange(4)[None, :] < 2)
+    return out
+
+
+def _top_1_through_a_range_under_a_loaded_mask(
+    x: torch.Tensor, flags: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[tile, :], 1, dim=-1)
+        hl.store(out, [tile, hl.arange(4)], value, extra_mask=flags[tile, :] > 0)
+    return out
+
+
+def _top_1_beside_a_pointer(
+    x: torch.Tensor, pointers: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[tile, :], 1, dim=-1)
+        hl.store(out, [tile, slice(None)], value, extra_mask=x[tile, :4] > 0)
+        other = hl.stacktensor_like(out, pointers[0])
+        other[tile, :] = out[tile, :]
+    return out
+
+
+def test_a_pointer_beside_a_repeated_top_1_leaves_it_in_one_lane():
+    """The pointer leads to other memory here (``hl.store`` asks for that), but the
+    compiler cannot tell, and no pass over the lanes would keep the order of the two."""
+    args = torch.randn(3, 16), torch.zeros(1, dtype=torch.uint64), torch.zeros(3, 4)
+    code = _topk_store_code(_top_1_beside_a_pointer, True, args)
+    assert re.search(r"indices_\d+ - 0 < 1", code)
+
+
+def test_a_repeated_top_1_needs_the_lanes_of_its_flags():
+    """Every lane holds a top-1 that a store repeats along a row. With symbolic
+    shapes the range of 4 is not known to be the row: it takes the lanes of the
+    tile of 4 rows, which would store whole rows."""
+    # ``test_a_top_1_is_repeated_under_a_range_mask`` has the values.
+    static = [_top_1_under_a_range_mask, _top_1_through_a_range_under_a_loaded_mask]
+    for fn in static:
+        assert ".store(" in _topk_store_code(fn, True)
+    with pytest.raises(helion.exc.BackendUnsupported, match="under an extra_mask"):
+        _topk_store_code(_top_1_under_a_range_mask, False)
+    # Refused as well, and generated again with this one in one lane, which stores one
+    # column (KNOWN_GAPS.md, cute-top-1-into-memory-that-another-access-may-touch).
+    code = _topk_store_code(_top_1_through_a_range_under_a_loaded_mask, False)
+    assert "indices_1 - 0 < 1 and" in code
+
+
+def _top_1_and_a_store_that_all_lanes_share(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        column = y[row, :] - 1000
+        mask = (column - 1).abs() == 1
+        hl.store(out, [row, slice(None)], value, extra_mask=mask)
+        hl.store(out, [row.index[:, None], 2], y[row, :], extra_mask=column == 0)
+
+
+def _top_1_and_a_store_through_a_masked_index(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(4, block_size=1):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        column = y[row, :] - 1000
+        mask = (column - 1).abs() == 1
+        hl.store(out, [row, slice(None)], value, extra_mask=mask)
+        rows = row.index[:, None]
+        low = hl.load(row.index, [slice(None), None], extra_mask=rows < 2)
+        in_the_third = (column == 0) & (rows == 2)
+        hl.store(out, [low + 2, 2], y[row, :], extra_mask=in_the_third)
+
+
+def _top_1_through_loaded_positions(
+    x: torch.Tensor, positions: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        place = [row.index[:, None], positions[row, :]]
+        hl.store(out, place, value, extra_mask=row.index[:, None] < 4)
+
+
+def _top_1_through_an_order(
+    x: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, column in hl.tile([x.size(0), order.size(0)]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        hl.store(out, [row, order[column]], value, extra_mask=row.index[:, None] < 3)
+
+
+def _top_1_in_a_loop_from_below_zero(
+    x: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile in hl.tile(-2, 2):
+        value, _ = torch.topk(x[0, :], 1)
+        hl.store(out, [tile, slice(None)], value, extra_mask=tile.index[:, None] < 1)
+
+
+def _top_1_and_a_store_that_counts_from_the_end(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        column = y[row, :] - 1000
+        hl.store(out, [row, slice(None)], value, extra_mask=column == 2)
+        place = [row.index.unsqueeze(1), row.begin - 6]
+        hl.store(out, place, y[row, :], extra_mask=column == 0)
+
+
+def _top_1_in_a_row_that_counts_from_the_end(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(4, block_size=1):
+        value, _ = torch.topk(x[row.begin, :], 1)
+        mask = (y[row.begin, :] - 1001).abs() == 1
+        hl.store(out, [row.begin - 4, slice(None)], value, extra_mask=mask)
+        place = [row.index.unsqueeze(1), 2]
+        hl.store(out, place, y[row, :], extra_mask=y[row, :] == 1000)
+
+
+def _top_1_under_a_mask_of_its_rows(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        hl.store(out, [row, slice(None)], value, extra_mask=row.index[:, None] < 2)
+
+
+def _top_1_along_another_tile(
+    x: torch.Tensor, left: torch.Tensor, right: torch.Tensor
+) -> None:
+    for tile in hl.tile(2):
+        value, index = torch.topk(x[0, :], 1)
+        left[tile] = value
+        hl.store(right, [tile], index.float(), extra_mask=tile.index == 0)
+
+
+def _top_1_along_another_tile_ahead_of_a_store(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile in hl.tile(2):
+        value, _ = torch.topk(x[0, :], 1)
+        out[tile] = value
+        out[tile.index + 1] = y[0, tile]
+
+
+def _top_1_in_rows_that_overlap(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        out[row, 0, :] = value
+        out[row, 1, :] = y[row, :]
+
+
+def _top_1_ahead_of_another_tensor(
+    x: torch.Tensor, y: torch.Tensor, left: torch.Tensor, right: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        left[row, :] = value
+        hl.store(right, [row, slice(None)], y[row, :], extra_mask=y[row, :] > 0)
+
+
+def _top_1_along_another_tile_under_a_loaded_mask(
+    x: torch.Tensor,
+    flags: torch.Tensor,
+    out: torch.Tensor,
+    order: torch.Tensor,
+    turned: torch.Tensor,
+    deep: torch.Tensor,
+    deeper: torch.Tensor,
+    ranged: torch.Tensor,
+    sized: torch.Tensor,
+    filled: torch.Tensor,
+    divided: torch.Tensor,
+    expanded: torch.Tensor,
+    one: int,
+    eight: int,
+) -> None:
+    for row, column in hl.tile([x.size(0), 8]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        mask = flags[row, column] > 0
+        hl.store(out, [row, column], value, extra_mask=mask)
+        hl.store(turned, [row, order[column]], value, extra_mask=mask)
+        hl.store(deep, [row, order[column], 0], value, extra_mask=mask)
+        rows, first = row.index[:, None], hl.full([1], 0, dtype=torch.int64)
+        hl.store(deeper, [rows, order[column], first], value, extra_mask=mask)
+        first = hl.arange(0, 1, 1, dtype=torch.int64)
+        hl.store(ranged, [rows, order[column], first], value, extra_mask=mask)
+        first = hl.full([one], 0, dtype=torch.int64)
+        hl.store(sized, [rows, order[column], first], value, extra_mask=mask)
+        first = hl.full([eight], 0, dtype=torch.int64)
+        hl.store(filled, [rows, order[column], first], value, extra_mask=mask)
+        first = hl.full([eight // 8], 0, dtype=torch.int64)
+        hl.store(divided, [rows, order[column], first], value, extra_mask=mask)
+        first = hl.arange(1, dtype=torch.int64).expand(8)
+        hl.store(expanded, [rows, order[column], first], value, extra_mask=mask)
+
+
+def _top_1_along_another_tile_beside_a_range(
+    x: torch.Tensor, flags: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, column in hl.tile([x.size(0), 8]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        place = [row.index[:, None], order[column], hl.arange(8, dtype=torch.int64)]
+        hl.store(out, place, value, extra_mask=flags[row, column] > 0)
+
+
+def _top_1_along_another_tile_beside_a_range_of_the_outer_loop(
+    x: torch.Tensor, flags: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, column in hl.tile([x.size(0), 8]):
+        behind = hl.arange(8, dtype=torch.int64)
+        for _ in hl.grid(1):
+            value, _index = torch.topk(x[row, :], 1, dim=-1)
+            place = [row.index[:, None], order[column], behind]
+            hl.store(out, place, value, extra_mask=flags[row, column] > 0)
+
+
+def _top_1_along_another_tile_beside_a_slice(
+    x: torch.Tensor, flags: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, column in hl.tile([x.size(0), 8]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        place = [row.index[:, None], order[column], order[:]]
+        hl.store(out, place, value, extra_mask=flags[row, column] > 0)
+
+
+def _top_1_through_two_slices_of_two_lengths(
+    x: torch.Tensor, order: torch.Tensor, out: torch.Tensor, n: int
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        hl.store(out, [row.index[:, None], order[:], order[:n]], value)
+
+
+def _top_1_through_a_range_and_a_slice_of_two_lengths(
+    x: torch.Tensor, order: torch.Tensor, out: torch.Tensor, n: int
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        places = 7 - hl.arange(8, dtype=torch.int64)
+        hl.store(out, [row.index[:, None], places, order[:n]], value)
+
+
+def _top_1_through_a_slice_and_a_range(
+    x: torch.Tensor, order: torch.Tensor, out: torch.Tensor, n: int
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        behind = hl.arange(8, dtype=torch.int64)
+        hl.store(out, [row.index[:, None], order[:], behind], value)
+
+
+def _top_1_through_two_slices_and_a_range(
+    x: torch.Tensor, order: torch.Tensor, out: torch.Tensor, n: int
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        behind = hl.arange(8, dtype=torch.int64)
+        hl.store(out, [row.index[:, None], order[:], order[:n], behind], value)
+
+
+def _top_1_along_two_other_tiles(
+    x: torch.Tensor, flags: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, column, slot in hl.tile([x.size(0), 8, 8]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        place = [row.index[:, None], order[column], order[slot]]
+        hl.store(out, place, value, extra_mask=flags[row, column] > 0)
+
+
+def _top_1_along_another_tile_and_the_index_of_a_third(
+    x: torch.Tensor, flags: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, column, slot in hl.tile([x.size(0), 8, 8]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        place = [row.index[:, None], order[column], slot.index]
+        # (A mask along ``column`` is refused beside ``slot``.)
+        hl.store(out, place, value)
+
+
+def _top_1_along_another_tile_beside_a_range_apart_from_a_tile(
+    x: torch.Tensor, flags: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for plane, row, column in hl.tile([1, x.size(0), 8]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        behind = hl.arange(8, dtype=torch.int64)
+        place = [plane, 0, row.index[:, None], order[column], behind]
+        hl.store(out, place, value, extra_mask=flags[row, column] > 0)
+
+
+def _top_1_through_positions_behind_a_tile(
+    x: torch.Tensor, positions: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(out.size(1)):
+        value, _ = torch.topk(x[0, :], 1)
+        plane = hl.full([1], 0, dtype=torch.int64)
+        hl.store(out, [plane, row, positions[None, :]], value)
+
+
+def _top_1_along_another_tile_apart_from_a_range(
+    x: torch.Tensor, order: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row, column in hl.tile([x.size(0), 8]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        place = [order[column], 0, row.index[:, None], hl.arange(8, dtype=torch.int64)]
+        hl.store(out, place, value)
+
+
+def _runs_as_in_eager_mode(
+    fn: Callable[..., None], args: tuple[torch.Tensor, ...], **config: list[int]
+) -> str:
+    """Run the generated code in the CPU thread model. Two arguments may be views of one
+    tensor, which they stay in the copy for eager mode."""
+    expected = copy.deepcopy(args)
+    helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(*expected)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(helion.kernel(fn, backend="cute", static_shapes=True), args)
+        widths = [1] * len(config["num_threads"])
+        code = bound.to_code(helion.Config(cute_vector_widths=widths, **config))
+    execute_thread_program(code, args)
+    for value, reference in zip(args, expected, strict=True):
+        assert torch.equal(value, reference), code
+    return code
+
+
+def test_a_top_1_fills_its_columns_only_if_nothing_else_touches_them():
+    """In each of these kernels, one lane stores the top-1 into one column, and later
+    stores or masks leave no other column to fill.  If each lane stored it, one lane would
+    store it over what the lane ahead of it has stored behind it: at a place that all
+    lanes share, also one that counts from the end, through another tile, by a second name
+    of the memory, and into a row that overlaps the next one (KNOWN_GAPS.md,
+    cute-top-1-into-memory-that-another-access-may-touch)."""
+    x, y = torch.arange(1.0, 9.0).repeat(4, 1), 1000 + torch.arange(8.0).repeat(4, 1)
+    one, two = torch.zeros(4, 9), torch.zeros(3)
+    in_one_lane = {"block_sizes": [1], "num_threads": [1, 1]}
+    _runs_as_in_eager_mode(
+        _top_1_and_a_store_that_all_lanes_share, (x, y, x + 100), **in_one_lane
+    )
+    # Row 0 stores 1000 into column 2, the sixth from the end.
+    flags = torch.tensor([[1000.0, 1001, 1002, 1001, 1001, 1001, 1001, 1001]])
+    _runs_as_in_eager_mode(
+        _top_1_and_a_store_that_counts_from_the_end,
+        (x[:1], flags, x[:1] * 3),
+        **in_one_lane,
+    )
+    _runs_as_in_eager_mode(
+        _top_1_in_rows_that_overlap, (x, y, one.unfold(1, 8, 1)), **in_one_lane
+    )
+    _runs_as_in_eager_mode(
+        _top_1_in_a_row_that_counts_from_the_end, (x, y, x * 5), num_threads=[1]
+    )
+    # Row 2 stores 1000 into column 2, at the index 0 + 2.
+    flags = torch.full((4, 8), 1001.0)
+    flags[:, 0], flags[2, 2] = 1000, 1002
+    _runs_as_in_eager_mode(
+        _top_1_and_a_store_through_a_masked_index, (x, flags, x * 7), num_threads=[1]
+    )
+    in_two_lanes = {"block_sizes": [2], "num_threads": [1, 8]}
+    _runs_as_in_eager_mode(
+        _top_1_along_another_tile, (x, two[:2], two[1:]), **in_two_lanes
+    )
+    _runs_as_in_eager_mode(
+        _top_1_along_another_tile_ahead_of_a_store, (x, y, two), **in_two_lanes
+    )
+
+
+def test_a_top_1_fills_its_columns_under_a_mask_of_its_rows():
+    """``row.index[:, None]`` is a load, but it reads no memory."""
+    args = (torch.arange(1.0, 9.0).repeat(4, 1), torch.zeros(4, 8))
+    _runs_as_in_eager_mode(
+        _top_1_under_a_mask_of_its_rows, args, block_sizes=[2], num_threads=[1, 1]
+    )
+
+
+@pytest.mark.parametrize(
+    ("fn", "positions", "width", "config"),
+    [
+        (
+            _top_1_through_loaded_positions,
+            [[2, -1, -1, -1, -1, 9, -1, -1]] * 4,
+            8,
+            {"block_sizes": [1], "num_threads": [1, 1]},
+        ),
+        # The mask of the partial tile of seven stands beside the bounds.
+        (
+            _top_1_through_an_order,
+            [2, 8, -1, 0, 8, 8, 8],
+            8,
+            {"block_sizes": [1, 8], "num_threads": [1, 1, 1]},
+        ),
+        # The one column has the address 0 at any position.
+        (
+            _top_1_through_an_order,
+            [-1, 1, 1, -1, 1, 1, 1, 1],
+            1,
+            {"block_sizes": [1, 8], "num_threads": [1, 1, 1]},
+        ),
+        (
+            _top_1_in_a_loop_from_below_zero,
+            [0],
+            8,
+            {"block_sizes": [4], "num_threads": [1, 1]},
+        ),
+    ],
+)
+def test_a_top_1_stores_nothing_outside_its_tensor(
+    fn: Callable[..., None],
+    positions: list[int] | list[list[int]],
+    width: int,
+    config: dict[str, list[int]],
+):
+    """Each lane stores its own column, where one lane alone could count on its place."""
+    x, buffer = torch.arange(1.0, 9.0).repeat(4, 1), torch.zeros(8, 10)
+    inside = torch.zeros(8, 10, dtype=torch.bool)
+    inside[2:6, 1 : 1 + width] = True
+    code = _runs_as_in_eager_mode(
+        fn, (x, torch.tensor(positions), buffer[2:6, 1 : 1 + width]), **config
+    )
+    assert not buffer[~inside].any(), code
+
+
+def test_a_top_1_fills_its_columns_only_in_memory_that_is_known_to_be_apart():
+    """A module of the ahead-of-time cache checks no call, so ``left`` and ``right`` may
+    be views of one buffer there, though they are not in the call that it is made for."""
+    x, y = torch.arange(1.0, 9.0).repeat(4, 1), 1000 + torch.arange(8.0).repeat(4, 1)
+    config = helion.Config(block_sizes=[1], num_threads=[1, 1])
+    apart, buffer = (torch.zeros(4, 9), torch.zeros(4, 9)), torch.zeros(4, 9)
+    with mock_cuda_unavailable():
+        kernel = helion.kernel(
+            _top_1_ahead_of_another_tensor, backend="cute", static_shapes=True
+        )
+        bound = cpu_bind(kernel, (x, y, apart[0][:, :8], apart[1][:, 1:]))
+        checked = bound.to_code(config)
+        with bound.env.without_storage_facts():
+            unchecked = bound.to_code(config)
+    execute_thread_program(checked, (x, y, apart[0][:, :8], apart[1][:, 1:]))
+    assert torch.equal(apart[0][:, :8], torch.full((4, 8), 8.0))
+    execute_thread_program(unchecked, (x, y, buffer[:, :8], buffer[:, 1:]))
+    assert torch.equal(buffer, torch.cat([torch.full((4, 1), 8.0), y], 1))
+
+
+@pytest.mark.parametrize("threads", [[1, 1, 1], [1, 8, 1], [1, 1, 8]])
+def test_a_top_1_along_another_tile_takes_the_flags_of_its_columns(threads: list[int]):
+    """Each column is stored under its own flag, by a lane that has the column, also with
+    an index behind it that is the same place for all of them."""
+    x, flags = torch.arange(1.0, 9.0).repeat(4, 1), (torch.arange(32) % 3).view(4, 8)
+    out, turned = torch.full((4, 8), -1.0), torch.full((4, 8), -1.0)
+    deep = [torch.full((4, 8, 2), -1.0) for _ in range(7)]
+    args = (x, flags.float(), out, torch.arange(7, -1, -1), turned, *deep, 1, 8)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            helion.kernel(
+                _top_1_along_another_tile_under_a_loaded_mask,
+                backend="cute",
+                static_shapes=True,
+            ),
+            args,
+        )
+        code = bound.to_code(helion.Config(block_sizes=[1, 8], num_threads=threads))
+    execute_thread_program(code, args)
+    assert torch.equal(out, torch.where(flags > 0, 8.0, -1.0)), code
+    assert torch.equal(turned, out.flip(1)), code
+    for one in deep:
+        assert torch.equal(one[..., 0], turned), code
+        assert torch.equal(one[..., 1], torch.full((4, 8), -1.0)), code
+
+
+@pytest.mark.parametrize(
+    ("fn", "blocks", "one_lane"),
+    [
+        (_top_1_along_another_tile_beside_a_range, [1, 8], np.s_[:0]),
+        (_top_1_along_another_tile_beside_a_range_of_the_outer_loop, [1, 8], np.s_[:0]),
+        (
+            _top_1_along_another_tile_beside_a_range_apart_from_a_tile,
+            [1, 1, 8],
+            np.s_[:0],
+        ),
+        (_top_1_along_another_tile_beside_a_slice, [1, 8], np.s_[:0]),
+        (_top_1_along_two_other_tiles, [1, 8, 8], np.s_[:, 7]),
+        (_top_1_along_another_tile_and_the_index_of_a_third, [1, 8, 8], np.s_[..., 0]),
+    ],
+)
+def test_a_top_1_stores_nothing_where_no_lane_has_all_of_its_indices(
+    fn: Callable[..., None], blocks: list[int], one_lane: tuple[slice | int, ...]
+):
+    """Eager mode stores at ``[row, order[j], j]`` for each flagged ``j``.  Here one lane
+    stores for ``j = 0`` alone (KNOWN_GAPS.md,
+    cute-top-1-into-memory-that-another-access-may-touch), and one of each other tile
+    for that ``j``.  If every lane did, they would store at ``[row, order[j], k]`` for
+    the ``k`` of other lanes."""
+    flags = (torch.arange(32) % 3).view(4, 8)
+    x, out = torch.arange(1.0, 9.0).repeat(4, 1), torch.full((4, 8, 8), -1.0)
+    apart = fn is _top_1_along_another_tile_beside_a_range_apart_from_a_tile
+    shown = out[None, None] if apart else out
+    args = (x, flags.float(), torch.arange(7, -1, -1), shown)
+    expected = copy.deepcopy(args)
+    helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(*expected)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(helion.kernel(fn, backend="cute", static_shapes=True), args)
+        threads = [1] * (len(blocks) + 1)
+        code = bound.to_code(helion.Config(block_sizes=blocks, num_threads=threads))
+    execute_thread_program(code, args)
+    stored, eager = out != -1, expected[-1].view_as(out) != -1
+    assert (stored & eager).any(), code
+    stored[one_lane] = False
+    assert eager[stored].all(), code
+
+
+@pytest.mark.parametrize(
+    ("fn", "static_shapes", "threads"),
+    [
+        (_top_1_through_two_slices_of_two_lengths, True, [1, 1, 1]),
+        (_top_1_through_two_slices_of_two_lengths, False, [1, 1, 1]),
+        (_top_1_through_a_range_and_a_slice_of_two_lengths, True, [1, 1, 1]),
+        (_top_1_through_two_slices_and_a_range, True, [1, 1, 1]),
+        # With static shapes, the slice and the range have one row of lanes.
+        (_top_1_through_a_slice_and_a_range, False, [1, 1]),
+    ],
+)
+def test_a_top_1_stores_no_pair_of_indices_of_two_lengths(
+    fn: Callable[..., None], static_shapes: bool, threads: list[int]
+):
+    """Eager mode pairs the elements at one position ``k`` of both index tensors, as in
+    ``[row, order[k], order[k]]`` or ``[row, order[k], k]``.  ``order[:n]`` has lanes of
+    its own here, as ``n`` is no constant, and so has a range beside a row of symbolic
+    length.  Of the lanes of the sorted row, only the first one stores, where ``order``
+    has 7.  If all did, ``out`` would have pairs of elements at any two positions."""
+    dims = 3 if fn is _top_1_through_two_slices_and_a_range else 2
+    x, out = torch.arange(1.0, 9.0).repeat(4, 1), torch.full([4] + [8] * dims, -1.0)
+    args = (x, torch.arange(7, -1, -1), out, 8)
+    with mock_cuda_unavailable():
+        kernel = helion.kernel(fn, backend="cute", static_shapes=static_shapes)
+        code = cpu_bind(kernel, args).to_code(
+            helion.Config(block_sizes=[1], num_threads=threads)
+        )
+    execute_thread_program(code, args)
+    assert (out[:, :7] == -1).all() and (out[:, 7] == 8).any(), code
+
+
+@pytest.mark.parametrize(
+    ("fn", "shape", "blocks"),
+    [
+        (_top_1_along_another_tile_apart_from_a_range, (8, 1, 4, 8), [1, 8]),
+        (_top_1_through_positions_behind_a_tile, (1, 4, 8), [4]),
+    ],
+)
+def test_a_top_1_fills_its_columns_where_its_index_tensors_do_not_broadcast(
+    fn: Callable[..., None], shape: tuple[int, ...], blocks: list[int]
+):
+    """A ``0`` or a tile stands between them, so each has a dim of its own."""
+    x, order = torch.arange(1.0, 9.0).repeat(4, 1), torch.arange(7, -1, -1)
+    threads = [1] * (len(blocks) + 1)
+    args = (x, order, torch.zeros(shape))
+    _runs_as_in_eager_mode(fn, args, block_sizes=blocks, num_threads=threads)
 
 
 @pytest.mark.parametrize(

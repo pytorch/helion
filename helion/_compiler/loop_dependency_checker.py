@@ -1005,7 +1005,7 @@ class _Proofs:
             if isinstance(info, ForLoopGraphInfo):
                 self._within.setdefault(tuple(info.block_ids), set()).update(
                     block_id
-                    for i in _graphs_within(graphs, info.graph_id)
+                    for i in graphs_within(graphs, info.graph_id)
                     if isinstance(sub := graphs[i], ForLoopGraphInfo)
                     for block_id in sub.block_ids
                 )
@@ -1148,7 +1148,7 @@ class _Proofs:
                     if found is not None:
                         region = frozenset(
                             graphs[i].graph
-                            for i in _graphs_within(graphs, info.graph_id)
+                            for i in graphs_within(graphs, info.graph_id)
                         )
                         self._masked[node] = _MaskedAnchor(block_id, *found, region)
                     break
@@ -1636,12 +1636,12 @@ def _moving_block_ids(graphs: Sequence[GraphInfo]) -> frozenset[int]:
     return frozenset(moving)
 
 
-def _graphs_within(graphs: Sequence[GraphInfo], graph_id: int) -> set[int]:
+def graphs_within(graphs: Sequence[GraphInfo], graph_id: int) -> set[int]:
     """A graph's id and those of its subgraphs, nested."""
     result = {graph_id}
     for node in graphs[graph_id].graph.nodes:
         for child in _child_graph_ids(graphs, node) or ():
-            result |= _graphs_within(graphs, child)
+            result |= graphs_within(graphs, child)
     return result
 
 
@@ -1787,10 +1787,12 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
     return True
 
 
-def accesses_apart(first: Node, second: Node) -> bool:
+def accesses_apart(first: Node, second: Node, graphs: Sequence[GraphInfo] = ()) -> bool:
     """Whether two accesses of one iteration (or task) touch no element in
-    common (``_apart``)."""
-    return _apart(_Access(first, "write", 0), _Access(second, "write", 0), _Proofs([]))
+    common (``_apart``).  ``graphs`` are those that the accesses are in, if they
+    are not the device IR's own (a config's codegen graphs)."""
+    one, other = _Access(first, "write", 0), _Access(second, "write", 0)
+    return _apart(one, other, _Proofs(graphs))
 
 
 def _primed(block_id: int) -> int:

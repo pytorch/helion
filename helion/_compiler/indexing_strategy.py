@@ -5190,6 +5190,13 @@ rank with the region the subscript was typed with.  A call of ``hl.store``
 makes the same kind of node without it."""
 
 
+REPLACED_TILE_INDEX_META = "replaced_tile_index"
+"""In the meta of a load or store: the index tensors ``tile.index`` that
+``device_ir.remove_unnecessary_tile_index`` replaced by their tile, by their
+position in the subscript.  Eager mode broadcasts such an index tensor with
+those beside it, and a tile with none."""
+
+
 def _refuse_value_typed_for_a_paired_region(
     state: CodegenState,
     index: list[object],

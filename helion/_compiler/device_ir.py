@@ -7826,11 +7826,21 @@ def remove_unnecessary_tile_index(graph: torch.fx.Graph) -> None:
     Remove unnecessary tile_index nodes from the graph.
     Passing a tile directly results block_ptrs being supported.
     """
+    from .indexing_strategy import REPLACED_TILE_INDEX_META
+
     for node in graph.find_nodes(op="call_function", target=hl.tile_index):
         for user in [*node.users]:
             if user.op == "call_function" and user.target in (hl.load, hl.store):
                 new_args = [*user.args]
                 assert isinstance(new_args[1], (list, tuple))
+                user.meta[REPLACED_TILE_INDEX_META] = {
+                    **user.meta.get(REPLACED_TILE_INDEX_META, {}),
+                    **{
+                        i: node.meta["val"]
+                        for i, x in enumerate(new_args[1])
+                        if x is node
+                    },
+                }
                 new_args[1] = [(node.args[0] if x is node else x) for x in new_args[1]]
                 user.args = tuple(new_args)
         if len(node.users) == 0:

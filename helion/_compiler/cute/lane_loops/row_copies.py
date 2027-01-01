@@ -226,8 +226,8 @@ def _disjoint_in_every_call(
     """Those of ``pairs``, the tensor arguments that this binding proves disjoint, which
     are disjoint in each call of the generated code."""
     # Importing ``view_ops`` registers its lowerings.
-    from ..view_ops import _no_call_is_asked
     from ..view_ops import calls_are_checked
+    from ..view_ops import no_call_is_asked
 
     env = CompileEnvironment.current()
     if calls_are_checked(env):
@@ -240,7 +240,7 @@ def _disjoint_in_every_call(
             frozenset((left, right))
             for left, right in map(tuple, pairs)
             if tensors_have_proven_disjoint_storage(
-                env, tensors[left], tensors[right], runtime_proof=_no_call_is_asked
+                env, tensors[left], tensors[right], runtime_proof=no_call_is_asked
             )
         }
 

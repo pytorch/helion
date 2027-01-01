@@ -250,6 +250,94 @@ inputs with two seeds, six element layouts and three loop layouts.
   range compile to, in
   `test/test_cute_selection_network.py::test_topk_store_keeps_its_code_where_no_thread_has_an_unplaced_flag`.
 
+## cute-top-1-into-memory-that-another-access-may-touch
+
+- Area: CuTe backend, a `torch.topk` with `k = 1` whose output is stored into
+  several columns, into a tile other than the sorted one, or through a stack
+  tensor, in a kernel with one of these for any such top-1:
+  - another access of the kernel's launch that may touch the same elements,
+    at any place: also another store of the same top-1, and one in an inner
+    loop or a branch;
+  - memory that the launch writes and that a second name may reach, by a
+    read or a write: a pointer (`hl.stacktensor_like`), or a tensor that is
+    not proven to share no memory with the first one. The proof is about
+    whole buffers. So two slices of one buffer count even if they are apart,
+    and so do two arguments of a module that checks no call, as the
+    ahead-of-time cache writes it;
+  - a load of a tile's index under a mask, anywhere in the launch, as
+    `hl.load(row.index, [slice(None), None], extra_mask=mask)`: it is 0 where
+    the mask is not set, which the proof does not know;
+  - lanes without a column of their own: those of a tile whose index
+    broadcasts with a range, a slice or the index of another tile, as in
+    `out[row.index[:, None], order[column], hl.arange(8)]`, those of two slices
+    or of a slice and a range that broadcast and whose lengths are not known to
+    be equal, as in `out[row.index[:, None], order[:], positions[:n]]`, or under
+    a mask with flags along another dim than the last that are not known to be
+    on its lanes, as those of an `hl.arange`;
+  - what looks like such a broadcast: a constant beside the index of a tile, if
+    it comes from outside of an inner loop or is computed from a range or a
+    slice (`hl.arange(8) // 8`);
+  - at the config, a refusal with all columns filled, such as that of flags
+    that are loaded as `flags[tile, :]` for a store through `hl.arange(4)`,
+    in a row of symbolic size. The kernel is then generated again
+    (`CuteRegeneration.run`).
+
+  There is one answer for the kernel, so one of these also leaves its other
+  top-1s in one column, those of another launch behind an `hl.barrier()` too.
+- What is wrong: only the first lane of the sorted row stores the output,
+  so one column is filled and the others keep what they had. (Without a mask,
+  that lane fills a bounded slice of a tensor of one dim, in a loop, and
+  another tile whose index is loaded or has a scalar behind it, as in
+  `out[row, order[column]] = value` and `out[row, column, 0] = value`.) A
+  store through a stack tensor has no guard for that lane, and the others
+  store 0. In all other kernels every column is filled, unless the store goes
+  wrong with any value, also with a number, as with static shapes beside an
+  `hl.arange` and a slice of its length
+  (cute-free-range-matched-to-a-tile-by-size). One such form has no entry of
+  its own: an index that is loaded over a slice has the lanes of another slice
+  of its length. So
+  `hl.store(out, [slice(None), row.index[:, None], cols[:]], value)`, with as
+  many planes in `out` as elements in `cols`, stores `out[i, row, cols[i]]`
+  only. With `x`, `y` and `out` of 16 x 8, on an H100 at the default config:
+
+  ```python
+  for row in hl.tile(x.size(0)):
+      value, index = torch.topk(x[row, :], 1, dim=-1)
+      out[row, :] = value
+      out[row, 2:3] = index.float()
+      out[row, :4] = y[row, :4]
+  ```
+
+  Columns 4 to 7 keep what they had.
+- Since: on `main` when this entry was added, there also without such an
+  access.
+- Why deferred: The lanes run one behind the other. If every lane stores
+  its column, a later lane writes it over what an earlier lane has stored
+  behind the top-1. The passes over the lanes order most of such accesses
+  or refuse the kernel, but they relate two accesses by the name of their
+  tensor (cute-lane-loop-runs-accesses-lane-by-lane), do not see one at a
+  place that all lanes share under a mask of each lane, and leave the nest
+  of a register tile as it is where they refuse it. `main` is right where a
+  later store covers the other columns. A fix has to run the lanes once for
+  each step between two barriers. For the flags it has to know the length
+  of a row of symbolic size: the range takes the lanes of a dim that has
+  its length in the config, which may be the tile.
+- Pinned by: the values that are right, in
+  `test/test_cute_selection_network.py`,
+  `test_a_top_1_fills_its_columns_only_if_nothing_else_touches_them`,
+  `test_a_top_1_stores_nothing_where_no_lane_has_all_of_its_indices` and
+  `test_a_top_1_fills_its_columns_only_in_memory_that_is_known_to_be_apart`,
+  and in `test/test_cute_topk.py`,
+  `test_the_last_store_of_a_row_wins_beside_a_top_1`,
+  `test_the_last_store_through_another_name_wins_beside_a_top_1`,
+  `test_a_read_by_another_name_is_ahead_of_a_top_1`,
+  `test_other_accesses_keep_their_order_beside_a_top_1`,
+  `test_a_top_1_fills_its_columns_in_each_launch_or_in_none` and
+  `test_two_stores_of_a_top_1_with_columns_in_common_compile_behind_a_sum`.
+  That one lane stores is pinned by
+  `test_a_pointer_beside_a_repeated_top_1_leaves_it_in_one_lane` and
+  `test_a_repeated_top_1_needs_the_lanes_of_its_flags`.
+
 ## cute-two-rows-of-one-root-on-one-thread-axis
 
 - Area: CuTe backend, several root loops, one root with two full slices
@@ -2681,7 +2769,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   int argument, a host statement's int, a size or a rank-zero tensor
   that is below 0 when the kernel runs does the same (360 cells on each
   backend of a kernel called with a begin of -2: a lone tile, a tile over
-  two dims and a tile inside a grid). Reference mode takes Python's
+  two dims and a tile inside a grid). On CuTe the elements outside the
+  tensor are left out where each lane stores the one output of a
+  `torch.topk` into its own column: with eight elements in `out`,
+  `for t in hl.tile(-8, -7): out[t] = value` stores nothing, and eager mode
+  stores `out[0]`. Reference mode takes Python's
   slice of the tile: `x[-4:-2]` counts from the end, and `x[-2:0]` is
   empty.
 
@@ -6242,7 +6334,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   pointer fallback for an overlapping tile with an invalid native origin.
   CuTe ordinarily checks `index < size` for a vector index or a scalar
   loaded or computed in device code, so a negative element can read or write
-  outside the tensor. When an unsigned word from a pointer-table member or
+  outside the tensor. (Both bounds are checked where each lane stores the one
+  output of a `torch.topk` into its own column of a tensor. Through a stack
+  tensor only `index < size` is.) When an unsigned word from a pointer-table member or
   a widened integer half of a virtual unbind can change a subsequent
   computation, CuTe checks both bounds of unproved tensor coordinates in
   their logical integer width. A partial tile still checks its active lanes

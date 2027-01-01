@@ -314,6 +314,11 @@ class CuteEnvState:
     )
     # The root loops that were refused with these barriers, and go without them.
     later_barriers_refused: frozenset[int] = frozenset()
+    # Whether the top-1s are stored into every column that their stores name, or into
+    # one each (``topk_store_mask.top_1s_fill_their_columns``): one answer for the
+    # kernel, None until the first of them asks.  A kernel that is refused with the
+    # columns filled is generated once more without (``CuteRegeneration.run``).
+    top_1s_fill_their_columns: bool | None = None
     # Roots whose products over whole tiles stay in the scalar loop: set by
     # ``generate_ast`` while it regenerates a kernel in which the operand copies
     # of the tensor cores did not fit (``WholeTileProductsTooLarge``).
@@ -389,6 +394,10 @@ class CuteCodegenState:
         int, dict[str, tuple[int | None, int | None, int | None]]
     ] = dataclasses.field(default_factory=dict)
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    # Whether the top-1s of these graphs, those of one launch behind an
+    # ``hl.barrier()``, may be stored into every column that their stores name, None until
+    # the first question (``topk_store_mask.top_1s_fill_their_columns``).
+    top_1s_may_fill_their_columns: bool | None = None
     # The storages that the kernel only loads from, None until the first question
     # (``memory_ops._cute_only_loaded``).
     storages_never_written: frozenset[torch.UntypedStorage] | None = None
