@@ -26,9 +26,11 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
 from helion._compiler.cute.lane_loops import barriers
+from helion._compiler.cute.lane_loops import nest_check
 from helion._compiler.cute.lane_loops.barriers import HELION_BARRIER_BEFORE_ATTR
 from helion._compiler.cute.lane_loops.barriers import LaterBarriersRefused
 from helion._compiler.cute.lane_loops.barriers import _Block
@@ -853,6 +855,126 @@ def test_a_row_stored_behind_a_pad_needs_no_barrier(
     kernel = _code(_normalized_rows_behind_a_pad, _pad_args(), _pad_config(packet))
     assert "// 90" in kernel, kernel
     assert "cute.arch.sync_threads()" not in kernel, kernel
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _digits_updated_in_place(x: torch.Tensor, y: torch.Tensor) -> None:
+    for tile in hl.tile(y.size(0)):
+        e = tile.index
+        at = 64 * (e // 35) + 8 * (e // 7 % 5) + e % 7
+        x[at] = x[at] + 1.0
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _planes_updated_in_place(x: torch.Tensor, y: torch.Tensor) -> None:
+    for tile_x, tile_y in hl.tile([y.size(0), x.size(0) // y.size(0)]):
+        at = tile_x.index[:, None] * 64 + tile_y.index[None, :]
+        x[at] = x[at] + 1.0
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _two_tensors_updated_in_place(x: torch.Tensor, y: torch.Tensor) -> None:
+    for tile_x in hl.tile(x.size(0)):
+        x[tile_x] = x[tile_x] + 1.0
+    for tile_y in hl.tile(y.size(0)):
+        y[tile_y] = y[tile_y] + 1.0
+
+
+@pytest.mark.parametrize(
+    ("kernel", "rows", "static", "config", "grid"),
+    [
+        # 3,500 elements in tiles of 256.
+        (
+            _digits_updated_in_place,
+            3500,
+            True,
+            {"block_sizes": [256], "num_threads": [64]},
+            {0: 14},
+        ),
+        (
+            _digits_updated_in_place,
+            3500,
+            False,
+            {"block_sizes": [256], "num_threads": [64]},
+            {},
+        ),
+        # 100 rows of 64 in tiles of 4 x 32.
+        (
+            _planes_updated_in_place,
+            100,
+            True,
+            {"block_sizes": [4, 32], "num_threads": [4, 16], "pid_type": "flat"},
+            {0: 50},
+        ),
+        (
+            _planes_updated_in_place,
+            100,
+            True,
+            {"block_sizes": [4, 32], "num_threads": [4, 16], "pid_type": "xyz"},
+            {0: 25, 1: 2},
+        ),
+        # Each block finds its loop from its index.
+        (_two_tensors_updated_in_place, 3500, True, {"block_sizes": [256, 256]}, {}),
+    ],
+)
+def test_the_blocks_of_the_launch_bound_the_index_of_a_block(
+    cpu_only: None,
+    kernel: helion.Kernel,
+    rows: int,
+    static: bool,
+    config: dict,
+    grid: dict[int, int],
+) -> None:
+    """The digits of a tile's index name one element where the index stays in 32 bits,
+    which takes the number of blocks."""
+    launched = []
+
+    def launch_grid() -> dict[int, int]:
+        launched.append(blocks := found())
+        return blocks
+
+    found = nest_check.launch_grid
+    kernel = helion.kernel(kernel.fn, backend="cute", static_shapes=static)
+    args = (torch.empty(6400), torch.empty(rows))
+    with patch.object(nest_check, "launch_grid", launch_grid):
+        if static:
+            assert "sync_threads()" not in _code(kernel, args, config)
+        else:
+            with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
+                _code(kernel, args, config)
+    assert launched and all(blocks == grid for blocks in launched), launched
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _digits_updated_beside_an_arange(x: torch.Tensor, y: torch.Tensor) -> None:
+    for tile in hl.tile(y.size(0)):
+        e = tile.index
+        at = 64 * (e // 35) + 8 * (e // 7 % 5) + e % 7
+        for column in hl.tile(x.size(1), block_size=1):
+            x[at, column] = x[at, column] + 1.0
+        columns = hl.arange(8)
+        y[tile, columns] = y[tile, columns] + 1.0
+
+
+def test_the_round_for_a_later_axis_knows_the_blocks_too(cpu_only: None) -> None:
+    """Eight threads along the axis of ``columns`` update one element of ``x``.  Codegen
+    learns of that axis behind the update and places the barrier for them in a round of
+    its own (``idle_threads.py``), here in a kernel of one root loop.  The threads along
+    an axis do not change how many blocks there are."""
+    place, rounds = nest_check.add_thread_barriers, []
+
+    def add_thread_barriers(*args: object, **facts: object) -> None:
+        rounds.append((facts["later_root"], facts["grid"]))
+        place(*args, **facts)
+
+    args = (torch.empty(6400, 4), torch.empty(3500, 8))
+    config = {"block_sizes": [256], "num_threads": [64]}
+    with patch.object(nest_check, "add_thread_barriers", add_thread_barriers):
+        kernel = _code(_digits_updated_beside_an_arange, args, config)
+    assert {root for root, _ in rounds} == {None, 0}, rounds
+    assert all(grid == {0: 14} for _, grid in rounds), rounds
+    load, store = kernel.index("(x.iterator"), kernel.index(").store(")
+    assert "cute.arch.sync_threads()" in kernel[load:store], kernel
 
 
 def test_a_resident_sequence_reduction_keeps_the_refusal(cpu_only: None) -> None:
