@@ -168,6 +168,44 @@ def test_clone_args_preserves_records_outside_selected_storage_paths():
     assert torch.equal(tensor, torch.arange(4))
 
 
+@pytest.mark.parametrize(
+    "dtype,first",
+    (
+        (torch.int8, 3),
+        (torch.bfloat16, 1),
+        # at a multiple of 16 bytes, and between it and the next of 32
+        (torch.bfloat16, 8),
+        (torch.bfloat16, 9),
+        # at a multiple of 32: a storage of its own
+        (torch.float32, 8),
+        (torch.qint8, 1),
+    ),
+)
+def test_the_copy_of_a_slice_keeps_its_distance_from_32_bytes(
+    dtype: torch.dtype, first: int
+) -> None:
+    # A kernel that loads x = buf[1 : 64001].view(64, 1000) by TMA starts at the
+    # multiple of 16 bytes before x, and is compiled for the distance. It raised on
+    # x.clone(), which starts at such a multiple, so no search of it had a baseline.
+    values = torch.arange(300.0)
+    if dtype is torch.qint8:
+        buf = torch.quantize_per_tensor(values, 0.5, 3, dtype)
+    else:
+        buf = values.to(dtype)
+    assert buf.data_ptr() % 32 == 0
+    x = buf[first : first + 192].view(12, 16)
+    (copied,) = _clone_args((x,), None)
+    assert torch.equal(copied, x)
+    assert copied.stride() == x.stride() and not copied._is_view()
+    size = x.element_size()
+    # (a clone of a quantized tensor keeps its scale, and runs on no compiled kernel)
+    distance = 0 if x.is_quantized else x.data_ptr() % 32
+    assert copied.data_ptr() % 32 == distance
+    # The bytes before it are in its storage, and no other part of buf.
+    assert copied.storage_offset() * size == distance
+    assert copied.untyped_storage().nbytes() == distance + 192 * size
+
+
 def test_tensor_free_record_and_function_cycles_keep_original_identity():
     @dataclass
     class Record:

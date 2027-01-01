@@ -4207,12 +4207,13 @@ def test_a_read_only_cyclic_baseline_leaves_no_clone_after_construction() -> Non
 
 
 def test_a_spawned_baseline_precompile_loads_the_arguments_as_cloned() -> None:
-    # Triton specializes on a pointer's alignment.  The attempt runs on a
-    # clone of the arguments, which gives a lone contiguous view such as
-    # x[1:] an allocation of its own, aligned, while the candidates'
-    # arguments file keeps the view's offset.  The spawned precompile loads
-    # a file of the clone: on the candidates' file the child would compile
-    # another specialization than the run's, which the run would then
+    # Triton and CuTe specialize on a pointer's alignment.  The attempt runs on
+    # a clone of the arguments, which gives a lone contiguous view such as
+    # x[1:5] a storage without the rest of x, as far from 32 bytes as the view
+    # (a clone on other devices starts at such a multiple), while the candidates'
+    # arguments file keeps all of x.  The spawned precompile loads a file of the
+    # clone: where the two differ, the child would compile another
+    # specialization than the run's, which the run would then
     # compile in-process without the deadline.  The file is written once for
     # all attempts -- the promoted default's and the reference's here -- and
     # removed with the baseline computed (a full copy of the arguments, in
@@ -4225,7 +4226,7 @@ def test_a_spawned_baseline_precompile_loads_the_arguments_as_cloned() -> None:
         loaded.append((path, *torch.load(path)))
         return _skip_precompile(**kwargs)
 
-    view = torch.arange(5.0)[1:]
+    view = torch.arange(8.0)[1:5]
     spec = _Spec(
         {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "mma"}
     )
@@ -4248,14 +4249,16 @@ def test_a_spawned_baseline_precompile_loads_the_arguments_as_cloned() -> None:
         assert ran == [32, 32]
         (path, clone), (again, _) = loaded
         assert again == path and save_kernel_args.call_count == 1
-        assert torch.equal(clone, view) and clone.storage_offset() == 0
-        assert clone.untyped_storage().nbytes() == view.nbytes
+        assert torch.equal(clone, view) and clone.storage_offset() == 1
+        assert clone.data_ptr() % 32 == view.data_ptr() % 32
+        assert clone.untyped_storage().nbytes() == view.nbytes + 4
         assert not os.path.exists(path)
         assert provider._baseline_precompile_args is None
         provider.setup()
         assert provider._precompile_args_path is not None
         (candidates,) = torch.load(provider._precompile_args_path)
         assert torch.equal(candidates, view) and candidates.storage_offset() == 1
+        assert candidates.untyped_storage().nbytes() == view.untyped_storage().nbytes()
     finally:
         provider.cleanup()
 

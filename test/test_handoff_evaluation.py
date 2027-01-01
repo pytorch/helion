@@ -559,7 +559,10 @@ def test_clone_preserves_offsets_aliases_and_default_behavior() -> None:
     preserved = cast(
         "torch.Tensor", _clone_args((offset,), None, preserve_storage=True)[0]
     )
-    assert default.storage_offset() == 0
+    # both as far from 32 bytes as the view, the first without the rest of the storage
+    assert default.storage_offset() == 1
+    assert default.data_ptr() % 32 == offset.data_ptr() % 32
+    assert default.untyped_storage().nbytes() == offset.nbytes + 4
     assert preserved.storage_offset() == 1
     assert preserved.untyped_storage().nbytes() == storage.untyped_storage().nbytes()
     assert preserved.data_ptr() % 16 == offset.data_ptr() % 16
