@@ -4983,11 +4983,28 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         return acc
 
     def dot_operand(self, value: CSEVariable, axes: Sequence[str]) -> CSEVariable:
-        """`value` expanded to the matrix tile over `axes`. x @ torch.ones(72, 136)
-        multiplies by a constant, and with its 0-d tensor (HelionCSEProxy.dot()),
+        """`value` as the matrix tile over `axes`: without other axes, which have one
+        element, and expanded to those it lacks. x @ torch.ones(72, 136) multiplies by
+        a constant, and with its 0-d tensor (HelionCSEProxy.dot()),
         tmp2 = hl.full([], tmp1, ...) of tmp1 = 1.0, torch.addmm(acc, tmp0, tmp2)
         fails with "b must be 2D"."""
         tiles = tuple(TILE_NAMES[axis] for axis in axes)
+        # An x of one row, in x @ (v - v.mean(-1, keepdim=True)).mT, leaves the axis of
+        # that row in the mean, which this kernel computes as well:
+        #     acc = hl.zeros([tile_z, tile_y, tile_x], dtype=torch.float32)
+        # torch.amax takes its one element, also from a tile that is longer. Helion
+        # refuses tmp6.reshape([tile_z, tile_r, tile_x]): it traces the block of tile_y
+        # with a size of its own.
+        for axis in tile_axes(value.shape):
+            if axis not in axes and self.extents[axis] == 1:
+                assert value.dtype is not None
+                tile = TILE_NAMES[axis]
+                value = self.cse.generate(
+                    self.compute,
+                    reduce_call("amax", value, tile, value.dtype),
+                    dtype=value.dtype,
+                    shape=tuple(dim for dim in value.shape or () if dim != tile),
+                )
         if tuple(value.shape or ()) == tiles:
             return value
         line = f"{self.align(value, tiles)}.expand({self.dims_code(tiles)})"

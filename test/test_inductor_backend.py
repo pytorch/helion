@@ -4473,6 +4473,22 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             )
 
     @needs_native_matmul
+    def test_one_row_beside_a_reduction(self):
+        def centered(x, v):
+            return x @ (v - v.mean(-1, keepdim=True)).mT
+
+        def attention(q, v):
+            return F.scaled_dot_product_attention(q, v + 1, v + 1)
+
+        for fn, *sizes in (
+            (centered, (2, 3, 1, 408), (2, 3, 64, 408)),
+            (attention, (2, 300, 1), (2, 300, 1)),
+        ):
+            with self.subTest(fn=fn.__name__):
+                args = [randn(*size, dtype=torch.float32) for size in sizes]
+                self.compile(fn, *args, tol=1e-4, backend="cute")
+
+    @needs_native_matmul
     def test_dot_axes_follow_the_output(self):
         # The dot's rows are the axis the output's store scales by its row stride,
         # whatever the operands load: ones_like(a) @ b keeps its rows on tile_y.
