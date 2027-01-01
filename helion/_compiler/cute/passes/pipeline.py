@@ -3062,9 +3062,16 @@ def _stage_cta_loads(s: _KernelDefState) -> None:
 
 
 def _stage_cta_stores(s: _KernelDefState) -> None:
+    from ..lane_memory_order import stores_keep_apart_in_every_call
     from ..staged_stores import stage_cta_stores
 
-    stage_cta_stores(s.definition.body, **_staged_pass_arguments(s))
+    stage_cta_stores(
+        s.definition.body,
+        apart_in_every_call=lambda stored: stores_keep_apart_in_every_call(
+            s.ctx.env, stored
+        ),
+        **_staged_pass_arguments(s),
+    )
 
 
 def _share_row_invariant_operands(s: _KernelDefState) -> None:

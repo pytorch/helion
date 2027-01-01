@@ -481,6 +481,36 @@ def unversioned_aot_holds_the_code_of(config_spec: ConfigSpec) -> bool:
     )
 
 
+def calls_are_held_to_the_storage_facts(env: CompileEnvironment) -> bool:
+    """Whether what the bind proves of the caller's tensors, that two share no element,
+    holds for every call that the code being generated serves
+    (``pairs_proven_for_the_calls`` names those of which it says nothing)."""
+    return all(
+        owner.storage_facts_enforced
+        and not owner.config_spec.unversioned_aot_code
+        and not owner.inputs_are_graph_buffers
+        and (owner is env or _keys_the_storage_facts_of(owner, env))
+        for owner in environments_of_the_code(env)
+    )
+
+
+def stores_keep_apart_in_every_call(
+    env: CompileEnvironment, stored: Collection[torch.Tensor]
+) -> bool:
+    """Whether the stores into the tensors ``stored`` may change their order, for what
+    the bind proves of these tensors.
+
+    A bundle or a graph may run the code as ``f(x, out, out)``.  There several outputs
+    count only if the kernel has allocated all of them.  (For one output such code takes
+    the bind's proof, as it always did: KNOWN_GAPS.md,
+    ``aot-export-serves-other-input-classes``.)"""
+    return (
+        len(stored) < 2
+        or calls_are_held_to_the_storage_facts(env)
+        or all(map(env.tensor_storage_is_compiler_allocated, stored))
+    )
+
+
 def _keys_the_storage_facts_of(
     owner: CompileEnvironment, env: CompileEnvironment
 ) -> bool:
@@ -553,14 +583,7 @@ def pairs_proven_for_the_calls(
     from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
     from .view_ops import no_call_is_asked
 
-    environments = environments_of_the_code(env)
-    if all(
-        owner.storage_facts_enforced
-        and not owner.config_spec.unversioned_aot_code
-        and not owner.inputs_are_graph_buffers
-        and (owner is env or _keys_the_storage_facts_of(owner, env))
-        for owner in environments
-    ):
+    if calls_are_held_to_the_storage_facts(env):
         return disjoint
     return [
         pair

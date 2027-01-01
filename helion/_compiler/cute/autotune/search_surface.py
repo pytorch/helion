@@ -6525,10 +6525,10 @@ def normalize_knobs(
         or config_spec.cute_staged_batched_store_sites,
         requirement=(
             "a flattened gather along one hl.tile (index = row + tile.index) "
-            "stored along another, or a pointwise kernel that stores one "
-            "tensor of rank 3 or more (every dim an hl.tile's, the tensor "
-            "not loaded) beside a load over the same tiles, the stored "
-            "tensor bf16, fp16, fp32, int16 or int32, in a kernel with "
+            "stored along another, or a pointwise kernel that stores only "
+            "tensors of rank 3 or more (every dim an hl.tile's, no stored "
+            "tensor loaded) beside a load over the same tiles, the stored "
+            "tensors bf16, fp16, fp32, int16 or int32, in a kernel with "
             "static shapes and without a matmul"
         ),
         fix_invalid=fix_invalid,

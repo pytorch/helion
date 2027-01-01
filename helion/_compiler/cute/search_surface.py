@@ -3391,7 +3391,7 @@ def record_staged_batched_store_sites(
     whether the kernel's structure takes ``cute_staged_store`` and
     ``cute_vloop_sink``
     (``ConfigSpec.cute_staged_batched_store_sites``).  A store of rank 3 or
-    more with a tile on every dim, into the kernel's only stored tensor,
+    more with a tile on every dim, into each stored tensor (none is loaded),
     beside a load over the same tiles: the kernel's structure and the
     dtypes decide, never a stride or an extent."""
     from .transposed_stores import staged_batched_store_sites

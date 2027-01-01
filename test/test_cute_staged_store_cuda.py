@@ -16,6 +16,7 @@ from helion._testing.unfold_kernels import register_tile_config
 from helion._testing.unfold_kernels import sliding_windows
 from helion._testing.unfold_kernels import sliding_windows_into
 from helion._testing.unfold_kernels import sliding_windows_reference
+import helion.language as hl
 
 # One warp of 8-lane bf16 packets on 256 flat elements, the window's 9 slots
 # a per-thread lane loop over one 16-slot tile.
@@ -326,3 +327,63 @@ def test_an_output_in_the_inputs_storage_stages_past_the_input() -> None:
     assert torch.equal(out, expected)
     assert (shared[elements : elements + 32] == _SENTINEL).all()
     assert (shared[elements * (window + 1) + 32 :] == _SENTINEL).all()
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _channels_last_twice(
+    x: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> None:
+    for tile_n, tile_s, tile_c in hl.tile(out.shape):
+        value = x[tile_n, tile_c, tile_s].permute(0, 2, 1)
+        out[tile_n, tile_s, tile_c] = value
+        other[tile_n, tile_s, tile_c] = (value * 2).to(other.dtype)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "positions", "images"),
+    [
+        (torch.bfloat16, 64, 2),
+        (torch.float32, 64, 2),
+        # Two rows of tiles, the second one partial: it stores directly.
+        (torch.bfloat16, 40, 2),
+        # The second output begins 2 bytes into a packet: neither stages.
+        (torch.bfloat16, 64, 0),
+    ],
+    ids=["bf16", "fp32", "partial_tiles", "off_a_packet"],
+)
+def test_two_outputs_match_eager_and_keep_their_surroundings(
+    dtype: torch.dtype, positions: int, images: int
+) -> None:
+    shape = (3, positions, 96)
+    elements = 3 * positions * 96
+    x = torch.randn(3, 96, positions, device=DEVICE)
+    offset = 8 if images else 1
+    buffers = [
+        torch.full((elements + 24,), _SENTINEL, device=DEVICE, dtype=each)
+        for each in (torch.float32, dtype)
+    ]
+    out, other = (
+        buffer[begin : begin + elements].view(shape)
+        for buffer, begin in zip(buffers, (8, offset), strict=True)
+    )
+    config = {
+        "block_sizes": [1, 32, 128],
+        "num_threads": [1, 8, 32],
+        "cute_vector_widths": [1, 4, 1],
+        "cute_lane_layouts": ["blocked", "blocked", "strided"],
+        "loop_orders": [[1, 2, 0]],
+        "cute_vloop_sink": True,
+        "cute_staged_store": True,
+    }
+    kernel = _kernel(_channels_last_twice.fn, config)
+    bound = kernel.bind((x, out, other))
+    code = bound.to_code(bound.config_spec.normalized_config(kernel.configs[0]))
+    assert code.count("cute.arch.alloc_smem(") == images
+    assert ("_cta_stage_full" in code) == (positions == 40)
+    kernel(x, out, other)
+    want = x.permute(0, 2, 1)
+    assert torch.equal(out, want)
+    assert torch.equal(other, (want * 2).to(dtype))
+    for buffer, begin in zip(buffers, (8, offset), strict=True):
+        assert (buffer[:begin] == _SENTINEL).all()
+        assert (buffer[begin + elements :] == _SENTINEL).all()

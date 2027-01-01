@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 from typing import TYPE_CHECKING
 from typing import NamedTuple
@@ -23,6 +24,7 @@ from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import base_aligned_for_seed
 from ...jam_grid_lanes import MAX_PRIVATE_CACHE_ELEMENTS
+from ...lane_memory_order import stores_keep_apart_in_every_call
 from ...staged_stores import PACKET_BYTES
 from ...staged_stores import grid_admitted
 from ...staged_stores import span_layout
@@ -57,6 +59,7 @@ from .cute_nest_storage import lanes_may_reorder
 
 if TYPE_CHECKING:
     from collections.abc import Container
+    from collections.abc import Mapping
 
     import torch
 
@@ -67,8 +70,8 @@ if TYPE_CHECKING:
 
 
 class _StagedLayout(NamedTuple):
-    """The tile of ``CuteTransposedStoreSeedsHeuristic._staged_layout``: the
-    layout change's store, the elements of a load packet, every tile's
+    """The tile of ``CuteTransposedStoreSeedsHeuristic._staged_layout``: a
+    store of the layout change, the elements of a load packet, every tile's
     block and threads, the tiles with threads in thread-axis order (the
     load's tile first, the store's last), and the tiles whose block lies
     under the search's occupancy floor."""
@@ -196,9 +199,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     the staged image's gaps.  The seed is the layout of TorchInductor's
     kernel for that copy less its ``ldmatrix``, and reads the same 0.3
     million L2 requests.  It is planted for a pure layout change, one load
-    and one store with nothing computed between them, where the packet
-    proof holds for the load and the staged store's own layout premises
-    for the block (``_staged_layout``).
+    and its stores (a copy as fp32 beside one as bf16, say) with nothing
+    computed between them, where the packet proof holds for the load and the
+    staged store's own layout premises for the block (``_staged_layout``).
 
     The last seeds are the tiles whose loads go through a shared-memory image
     (``cute_staged_load``, ``_staged_tile_seeds``).  They serve rows of every
@@ -439,6 +442,10 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             seed = cls._staged_seed(env, layout)
             if seed not in seeds:
                 seeds.append(seed)
+                # (An AOT bundle stages several outputs only if the kernel allocates
+                # them: ``stores_keep_apart_in_every_call``.)
+                if len(batched_stores) > 1:
+                    env.config_spec.seeds_rest_on_addresses = True
         gathered_stores = cls._gathered_stores(env, device_ir)
         if gathered_stores:
             assert host_function is not None
@@ -2805,18 +2812,21 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
 
         - the element size has packets: the class the knob is offered on
           (``cute_staged_batched_store_sites``, by the proof's own table);
-        - the stored tensor's base is on a packet and it is proven to share no
-          element with the loaded tensor (``base_aligned_for_seed``,
-          ``tensor_pairs_with_proven_disjoint_storage``: the proofs the
-          pass reads, as a seed can ask them);
+        - each stored tensor's base is on a packet and it is proven to share no
+          element with the loaded tensor or another stored one
+          (``base_aligned_for_seed``, ``tensor_pairs_with_proven_disjoint_storage``:
+          the proofs the pass reads, as a seed can ask them).  Several count only if
+          the kernel allocates them, or the binding's proof holds for every call
+          (``stores_keep_apart_in_every_call``);
         - the grid has no more blocks than the proof evaluates
           (``staged_stores.grid_admitted``, which the pass asks too);
         - the layout: ``staged_stores.span_layout``, which the proof calls
           with what it reads off the body and this function with what the
           tensors' strides give for its block.  It holds the elements one
-          block stores to one span written once, in whole packets and
-          within the budget (half of it here, which leaves room for the
-          image's gaps), every block's span to a packet boundary (the
+          block stores into a tensor to one span written once, in whole
+          packets and, with the images of the other stores, within the budget
+          (half of it here, which leaves room for the images' gaps), every
+          block's span to a packet boundary (the
           strides outside the span) and every index a thread forms in
           either tensor, a masked lane's too, to 32 bits;
         - the load takes 16-byte packets as the lowering takes them
@@ -2843,14 +2853,15 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
 
         The layout's own conditions:
 
-        - a pure layout change: one batched layout store
+        - a pure layout change: batched layout stores
           (``batched_layout_stores``: each tensor with one dim of stride 1,
-          on different tiles), the kernel's only store, and one load, the
-          one that disagrees with it, over the tiles of one loop that are
-          the only blocks with threads (``_batched_stores``);
-        - every block stages: every tile covers its dim of the stored
-          tensor (no window of a dim, no shifted subscript), the store has
-          no ``extra_mask`` (a hole in the span), and the blocks of the
+          on different tiles), the kernel's only stores, all contiguous along
+          one tile, and one load, the one that disagrees with them, over the
+          tiles of one loop that are the only blocks with threads
+          (``_batched_stores``);
+        - every block stages: every tile covers its dim of each stored
+          tensor (no window of a dim, no shifted subscript), no store has
+          an ``extra_mask`` (a hole in the span), and the blocks of the
           load's tile and of the batch tile that continues its rows divide
           their extents (a partial block keeps its direct stores);
         - the store's tile has more than two elements: a thread takes
@@ -2875,13 +2886,14 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         stores = cls._batched_stores(env, device_ir)
         accesses = [fact.kind for fact in spec.memory_op_facts]
         if (
-            len(stores) != 1
-            or sorted(accesses) != ["load", "store"]
+            not stores
+            or sorted(accesses) != ["load", *["store"] * len(stores)]
+            or len({store.contiguous for store in stores}) != 1
             or not moves_values(device_ir)
         ):
             return None
-        (store,) = stores
-        output, source = store.tensor, store.load_tensor
+        store = stores[0]
+        source = store.load_tensor
         with host_function:
             packet = cls._packet(
                 env,
@@ -2893,38 +2905,50 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 store.load_masked,
                 store.load_shifted,
             )
-            if packet is None or not base_aligned_for_seed(env, output, PACKET_BYTES):
+            if (
+                packet is None
+                or not all(
+                    base_aligned_for_seed(env, each.tensor, PACKET_BYTES)
+                    for each in stores
+                )
+                or not stores_keep_apart_in_every_call(
+                    env, [each.tensor for each in stores]
+                )
+            ):
                 return None
-            # The staged store waits for the end of the block, so it declines
-            # unless the loaded tensor is proven apart from the output.
-            tensors = {id(output): output}
+            # The staged stores wait for the end of the block, so they decline
+            # unless all tensors are proven apart from each other.
+            tensors = {id(each.tensor): each.tensor for each in stores}
             if source in host_function.tensor_to_origin:
                 tensors[id(source)] = source
             apart = tensor_pairs_with_proven_disjoint_storage(
                 env, tensors, allow_unbound=True, views_of=device_ir
             )
-            if output is source or (
-                id(source) in tensors
-                and frozenset((id(output), id(source))) not in apart
+            if len({id(source), *(id(each.tensor) for each in stores)}) <= len(
+                stores
+            ) or any(
+                frozenset(pair) not in apart
+                for pair in itertools.combinations(tensors, 2)
             ):
                 return None
-        store_dim = {block: dim for dim, block in enumerate(store.blocks)}
         load_dim = {block: dim for dim, block in enumerate(store.load_blocks)}
         extents = {
-            block: cast("int", output.shape[dim]) for block, dim in store_dim.items()
+            block: cast("int", store.tensor.shape[dim])
+            for dim, block in enumerate(store.blocks)
         }
-        # Every tile covers its dim of the stored tensor from the first
+        # Every tile covers its dim of the stored tensors from the first
         # element on: the extents below are the tiles', and a window of a
         # dim is no span of the storage.  Nor is a block's part of a store
         # under an ``extra_mask``: what the mask leaves out is a hole in
         # the span, and the block keeps its direct stores.
-        if (
-            store.shifted
-            or store.masked
+        if any(
+            each.shifted
+            or each.masked
             or any(
-                env.block_sizes[block].size != extent
-                for block, extent in extents.items()
+                env.block_sizes[block].size != each.tensor.shape[dim]
+                for dim, block in enumerate(each.blocks)
             )
+            for each in stores
         ):
             return None
         # A row of packet threads reads ``STAGED_LINE_BYTES`` side by side:
@@ -2984,39 +3008,43 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         # add to them, and the largest index a thread forms in the stored
         # and in the loaded tensor (every tile's blocks whole: the proof
         # runs the masked lanes of a partial tile too), each by the tensor's
-        # own strides.  The seed asks for half the shared-memory budget,
-        # which leaves room for the image's gaps (``_bank_spread``).
+        # own strides.  The seed asks for half the shared-memory budget for
+        # all images, which leaves room for their gaps (``_bank_spread``).
         counts = {block: -(-extents[block] // size) for block, size in sizes.items()}
         programs = math.prod(counts.values())
         if not grid_admitted(programs):
             return None
-        elements = functools.reduce(
-            np.add.outer,
-            [
-                np.arange(min(sizes[block], extents[block])) * output.stride(dim)
-                for block, dim in store_dim.items()
-            ],
-        )
-        origins = [
-            np.arange(counts[block]) * (sizes[block] * output.stride(dim))
-            for block, dim in store_dim.items()
-        ]
-        reach = [
-            sum(
+
+        def reach(tensor: torch.Tensor, tile_dims: Mapping[int, int]) -> int:
+            return sum(
                 (counts[block] * sizes[block] - 1) * tensor.stride(dim)
                 for block, dim in tile_dims.items()
             )
-            for tensor, tile_dims in ((output, store_dim), (source, load_dim))
-        ]
-        span = span_layout(
-            elements.ravel(),
-            origins,
-            reach,
-            itemsize=output.dtype.itemsize,
-            smem_budget=static_smem_budget() // 2,
-        )
-        if span is None:
-            return None
+
+        budget = static_smem_budget() // 2
+        for each in stores:
+            output = each.tensor
+            store_dim = {block: dim for dim, block in enumerate(each.blocks)}
+            elements = functools.reduce(
+                np.add.outer,
+                [
+                    np.arange(min(sizes[block], extents[block])) * output.stride(dim)
+                    for block, dim in store_dim.items()
+                ],
+            )
+            span = span_layout(
+                elements.ravel(),
+                [
+                    np.arange(counts[block]) * (sizes[block] * output.stride(dim))
+                    for block, dim in store_dim.items()
+                ],
+                [reach(output, store_dim), reach(source, load_dim)],
+                itemsize=output.dtype.itemsize,
+                smem_budget=budget,
+            )
+            if span is None:
+                return None
+            budget -= span[1] * output.dtype.itemsize
         # Every block a size the search gives its tile, or one it gives
         # once the occupancy floor is lowered to the floor it raised
         # (``drop_occupancy_floor`` lowers a floor nobody has raised since).
