@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import builtins
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import contextvars
 import dis
 import functools
 import importlib.metadata
@@ -12,6 +14,7 @@ import sys
 import threading
 import types
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 import unittest
@@ -45,6 +48,9 @@ from helion.runtime.triton.launcher import _get_persistent_state
 from helion.runtime.triton.launcher import _get_remote_copy_scratch
 from helion.runtime.triton.launcher import default_launcher as triton_default_launcher
 from helion.runtime.triton.launcher import stream_queue
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # The launcher's checks run against a faked driver; the persistent state and
 # padding tests run on the GPU (``cuda``).
@@ -790,14 +796,14 @@ class TestTritonLauncher(unittest.TestCase):
         queried: list[object] = []
 
         class FakeDriver:
-            def __init__(self, backend: str) -> None:
-                self.backend = backend
+            def __init__(self, *device: str | int) -> None:
+                self.device = torch.device(*device)
 
-            def get_current_target(self) -> object:
+            def get_active_torch_device(self) -> torch.device:
                 queried.append(self)
-                return SimpleNamespace(backend=self.backend)
+                return self.device
 
-        cpu, meta = FakeDriver("cpu"), FakeDriver("meta")
+        cpu, meta, rocm = FakeDriver("cpu"), FakeDriver("meta"), FakeDriver("cuda", 1)
         drivers = SimpleNamespace(active=cpu)
         fake_triton = SimpleNamespace(runtime=SimpleNamespace(driver=drivers))
         buffers = []
@@ -808,12 +814,75 @@ class TestTritonLauncher(unittest.TestCase):
             for active in (cpu, cpu, meta, cpu):
                 drivers.active = active
                 buffers.append(triton_launcher._alloc_fn(16, 128, None))
+            # On the current device, which can be another one by then.
+            drivers.active = rocm
+            with patch("torch.empty") as empty:
+                triton_launcher._alloc_fn(16, 128, None)
+            self.assertEqual(empty.call_args.kwargs["device"], torch.device("cuda"))
 
-        self.assertEqual(queried, [cpu, meta, cpu])
+        self.assertEqual(queried, [cpu, meta, cpu, rocm])
         self.assertEqual(
             [buffer.device.type for buffer in buffers], ["cpu", "cpu", "meta", "cpu"]
         )
         self.assertEqual((buffers[0].numel(), buffers[0].dtype), (16, torch.int8))
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.parametrize("where", ["thread", "task", "lowering", "export"])
+def test_each_context_that_launches_has_an_allocator(where: str) -> None:
+    """Triton keeps the allocator for a kernel's scratch memory in a context variable.
+    Another thread or asyncio task can have none, and a kernel with tensor descriptors
+    raised there, once another one had loaded its module: "no allocator was set"."""
+    pytest.importorskip("triton")
+    from triton.runtime._allocation import NullAllocator
+    from triton.runtime._allocation import _allocator
+    from triton.runtime._allocation import set_allocator
+
+    def launched_with(
+        launch: Callable[..., object] = triton_default_launcher,
+    ) -> object:
+        kernel = MagicMock()
+        kernel.run.side_effect = lambda *_, **__: _allocator.get()
+        return launch(kernel, (1,), num_warps=4, num_stages=1)
+
+    def of_the_application(size: int, alignment: int, stream: int | None) -> object:
+        raise NotImplementedError
+
+    def own_allocator() -> object:
+        set_allocator(of_the_application)
+        return launched_with()
+
+    async def task() -> object:
+        return launched_with()
+
+    # (A thread can start with a copy of the context around it: Python 3.14t.)
+    empty = contextvars.Context()
+    assert isinstance(empty.run(_allocator.get), NullAllocator)
+    if where == "thread":
+        for launch, expected in (
+            (launched_with, triton_launcher._alloc_fn),
+            (own_allocator, of_the_application),
+        ):
+            with ThreadPoolExecutor(1) as pool:
+                found = contextvars.Context().run(pool.submit, launch).result()
+            assert found is expected
+    elif where == "task":
+        assert empty.run(asyncio.run, task()) is triton_launcher._alloc_fn
+    elif where == "lowering":
+        # (Helion's tuner launches candidates where torch.compile lowers a graph.  This
+        # flag is set there, in newer versions of PyTorch.)
+        with patch.object(torch.compiler, "is_compiling", return_value=True):
+            assert empty.run(launched_with) is triton_launcher._alloc_fn
+    else:
+        # (An exported kernel holds the launcher, and no other code of Helion.)
+        source = dependency_free_runtime_source(
+            TritonBackend().dependency_free_launcher_info,
+            ast.Module(body=[], type_ignores=[]),
+        )
+        runtime: dict[str, Any] = {}
+        exec(f"from __future__ import annotations\nimport types\n{source}", runtime)
+        found = empty.run(launched_with, runtime["_default_launcher"])
+        assert not isinstance(found, NullAllocator)
 
 
 class TestInlinedRuntime(unittest.TestCase):
@@ -1384,6 +1453,21 @@ class TestCachedLaunches(unittest.TestCase):
         assert launches is not None
         self.assertIsNot(launches._arg_key, False)
         return launches
+
+    def test_a_launch_of_a_seen_key_has_an_allocator(self) -> None:
+        """Also where it launches the kernel without run, in an empty context."""
+        from triton.runtime._allocation import _allocator
+
+        x = torch.arange(128.0, device=DEVICE)
+        self._launch(x, x)
+        self._launches()
+        empty = contextvars.Context()
+        with patch.object(
+            type(self.kernel), "run", side_effect=AssertionError("a seen key ran")
+        ):
+            out = empty.run(self._launch, x, x)
+        torch.testing.assert_close(out, x + x)
+        self.assertIs(empty.run(_allocator.get), triton_launcher._alloc_fn)
 
     def test_a_seen_key_launches_without_run(self) -> None:
         """A launch of a key seen before launches its kernel without run; a

@@ -54,8 +54,8 @@ except ImportError:
     triton = None  # type: ignore[assignment]
 
 
-# (Triton driver, device of its scratch allocations): querying the driver's
-# target reads device properties, too slow to repeat on every kernel launch.
+# (Triton driver, device of its scratch allocations), asked once rather than at
+# every kernel launch.
 # Top level, so the standalone runtime shim rewrites its ``global`` to
 # ``nonlocal``.
 _alloc_device: tuple[object, torch.device] | None = None
@@ -68,29 +68,37 @@ if triton is not None:
         driver = triton.runtime.driver.active
         cached = _alloc_device
         if cached is None or cached[0] is not driver:
-            # Dynamically get device from Triton backend
-            current_target = driver.get_current_target()
-            if current_target is None:
-                raise RuntimeError("No active Triton target available")
-            # No device index: allocate on the current device, where Triton
-            # launches.
-            cached = _alloc_device = (driver, torch.device(current_target.backend))
+            # PyTorch's name of the device ("cuda" on ROCm, too).  No device index:
+            # allocate on the current device, where Triton launches.
+            device: Any = driver.get_active_torch_device()
+            cached = _alloc_device = (driver, torch.device(device.type))
         return torch.empty(size, device=cached[1], dtype=torch.int8)
 
-    def set_triton_allocator() -> None:
+    @functools.cache
+    def _allocation() -> ModuleType | None:
+        """Triton's module that holds the allocator, or None in a Triton without one."""
         try:
-            from triton import set_allocator
-            from triton.runtime._allocation import NullAllocator
-            from triton.runtime._allocation import _allocator
+            return importlib.import_module("triton.runtime._allocation")
         except ImportError:
+            return None
+
+    def set_triton_allocator() -> None:
+        """Give kernels that need scratch memory an allocator, unless the application has
+        set one (``triton.set_allocator``).
+
+        Triton keeps it in a context variable, so this holds for the current context.
+        Another thread or asyncio task can have none: "no allocator was set".  So each
+        launch asks (``default_launcher``), not only the import of the kernel's module.
+        An application that has an allocator of its own sets it in each thread."""
+        allocation = _allocation()
+        if allocation is None:
             return
-        if isinstance(_allocator, contextvars.ContextVar):
-            existing = _allocator.get()
-        else:  # older versions of Triton
-            existing = _allocator
+        existing = allocation._allocator
+        if isinstance(existing, contextvars.ContextVar):  # (not in older Tritons)
+            existing = existing.get()
         # if allocator isn't NullAllocator, we assume it is set by the user
-        if isinstance(existing, NullAllocator):
-            set_allocator(_alloc_fn)
+        if isinstance(existing, allocation.NullAllocator):
+            allocation.set_allocator(_alloc_fn)
 
 else:
 
@@ -282,6 +290,10 @@ def default_launcher(
     **kwargs: dict,
 ) -> object:
     """Default launcher function that executes the kernel immediately."""
+    # Dynamo traces this function on PyTorch builds without Helion's fusion entrypoints,
+    # and cannot trace this call.
+    if not torch.compiler.is_dynamo_compiling():
+        set_triton_allocator()
     # Arithmetic alone on a ROCm launch: only a grid this large reads the
     # device.  Triton launches ``num_ctas`` blocks for each program.
     if torch.version.hip is not None:
