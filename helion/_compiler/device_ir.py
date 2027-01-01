@@ -171,6 +171,7 @@ from .variable_origin import GetItemOrigin
 from .variable_origin import NameOrigin
 from .variable_origin import Origin
 from .variable_origin import TileBeginOrigin
+from .view_order import order_of_views
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -2271,6 +2272,7 @@ class _RdimRollAnalysis(NamedTuple):
     persistent_reason: str | None
 
 
+_REGROUPED_REASON = "a view splits or merges a literal dim of this length"
 _PLACES_REASON = (
     "a loop over the reduction dim takes a sort's or a stack's result from outside it"
 )
@@ -2309,6 +2311,8 @@ class DeviceIR:
         ] = []
         self.root_ids: list[int] = []
         self.rolled_reductions: list[RolledReductionInfo] = []
+        # The dims that some graph reduces over twice (``_RdimRollAnalysis.fusible``)
+        self.fusible_reduction_block_ids: set[int] = set()
         self.phases: list[KernelPhase] = []
         self.implicit_dependency_starts: frozenset[int] = frozenset()
         self.tile_dependency_graph: TileDependencyGraph | None = None
@@ -2793,13 +2797,10 @@ class DeviceIR:
                 or env.backend.runs_rolled_stores_by_lane()
             ):
                 self._pin_unplaced_followers(rdims)
-                fusible_blocks = {
+                self.fusible_reduction_block_ids = {
                     rdim.block_id for rdim, _, _, fusible, _ in rdim_results if fusible
                 }
-                env.config_spec.reduction_fusion_available = any(
-                    spec.block_id in fusible_blocks and not spec.pinned
-                    for spec in env.config_spec.reduction_loops
-                )
+                self._offer_reduction_fusion()
             # The override's entries name the slots by these positions, which
             # the legacy layout above can reorder.
             env.config_spec.mark_override_persistent_reductions(
@@ -2808,6 +2809,15 @@ class DeviceIR:
 
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_LOOPS_REGISTERED, self.host_function, self
+        )
+
+    def _offer_reduction_fusion(self) -> None:
+        """Offer ``reduction_fusion`` if a config can roll a dim that a graph reduces over
+        twice: not if all of them are pinned."""
+        config_spec = CompileEnvironment.current().config_spec
+        config_spec.reduction_fusion_available = any(
+            spec.block_id in self.fusible_reduction_block_ids and not spec.pinned
+            for spec in config_spec.reduction_loops
         )
 
     def _rolled_infos(self, block_id: int) -> dict[int, RolledReductionInfo]:
@@ -7559,6 +7569,22 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                     config_spec.cross_loop_dsmem_slabs = dsmem_slab_facts(
                         graph, device_ir.root_ids
                     )
+        if not device_ir.implicit_dependency_starts and not env.has_barrier:
+            # Root loops that wait for each other need all of their programs on the GPU at
+            # once.  With the registers that the splits of a view take, configs that
+            # launch would no longer fit (KNOWN_GAPS.md,
+            # view-in-root-loops-that-wait-for-each-other).
+            env.views_in_order, regrouped = order_of_views(
+                [
+                    info
+                    for info in device_ir.graphs
+                    # Those hold copies of the views, whose sums end outside of them.
+                    if not isinstance(info, ReductionLoopGraphInfo)
+                ]
+            )
+            if regrouped:
+                config_spec.pin_reduction_loops(regrouped, _REGROUPED_REASON)
+                device_ir._offer_reduction_fusion()
         config_spec.multi_phase = len(device_ir.phases) > 1
         if config_spec.supports_config_key("pallas_load_buffer_count"):
             config_spec.pallas_load_buffer_count.length = sum(

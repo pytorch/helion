@@ -54,14 +54,18 @@ from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_sympy_expr
 from ..device_function import DeviceFunction
 from ..device_function import find_block_size_symbols
+from ..inductor_lowering import to_symint
 from ..matmul_utils import emit_tl_dot_with_padding
 from ..node_masking import cached_masked_value
+from ..view_order import regrouped_literals
+from ..view_order import viewed_shape
 from .tracing_ops import _tile_mask_expr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ..aten_lowering import LoweringContext
+    from ..view_order import Regrouped
 
 
 class DeviceAssertionLowering(Lowering):
@@ -165,10 +169,125 @@ def codegen_view(ctx: LoweringContext, node: Node) -> object:
     assert not node.kwargs, "view kwargs not supported"
     tensor = map_arg(node.args[0], lambda arg: _env_arg(ctx, arg))
     assert isinstance(tensor, ast.AST)
-    shape_str = ctx.cg.device_function.tile_strategy.shape_str(
-        [*node.meta["val"].size()]
+    return _viewed(ctx, tensor, node)
+
+
+def _viewed(ctx: LoweringContext, tensor: ast.AST, node: Node) -> ast.AST:
+    """``tensor``, which has the lanes of the shape ``viewed_shape(node)``, as ``node``.  (A
+    squeeze has no such shape, and moves no element.)"""
+    source, result = viewed_shape(node), [*node.meta["val"].shape]
+    groups = []
+    if source is not None and CompileEnvironment.current().views_in_order:
+        # None: ``epilogue_subtile`` has split a slice of 64 as [2, 32] since the analysis,
+        # to store the halves of its lanes, whose order is right.
+        groups = regrouped_literals(source, result) or []
+    if groups:
+        tensor = _in_order_of_the_elements(ctx, tensor, groups, result)
+    shape = ctx.cg.device_function.tile_strategy.shape_str(result)
+    return expr_from_string(f"tl.reshape({{tensor}}, {shape})", tensor=tensor)
+
+
+def _in_order_of_the_elements(
+    ctx: LoweringContext,
+    tensor: ast.AST,
+    groups: list[Regrouped],
+    result: list[int | torch.SymInt],
+) -> ast.AST:
+    """``tensor`` with the lanes of ``groups`` in the order in which a view of it as
+    ``result`` holds the elements."""
+    strategy = ctx.cg.device_function.tile_strategy
+    # The dims of the result, but for the lanes of each group as one dim
+    shape: list[str] = []
+    axes: list[int] = []
+    sizes: list[int | torch.SymInt] = []
+    start = 0
+    for group in groups:
+        sizes += result[start : group.new_dims.start]
+        sizes += map(to_symint, group.ahead)
+        shape += strategy.shape_dims(sizes)
+        axes.append(len(shape))
+        shape.append(str(group.held()[0]))
+        sizes = [*map(to_symint, group.behind)]
+        start = group.new_dims.stop
+    shape += strategy.shape_dims([*sizes, *result[start:]])
+    if len(shape) == 1:
+        # Gluon joins no scalars.
+        shape, axes = ["1", *shape], [axis + 1 for axis in axes]
+    # First those that get fewer lanes: with [16, 4 x 8] as [4 x 8, 16], twice as many as
+    # either shape has could be too many for a block.
+    for group, axis in sorted(
+        zip(groups, axes, strict=True),
+        key=lambda pair: pair[0].held()[1] / pair[0].held()[0],
+    ):
+        tensor = _regrouped(ctx, tensor, group, shape, axis)
+        shape[axis] = str(group.held()[1])
+    return tensor
+
+
+def _regrouped(
+    ctx: LoweringContext,
+    tensor: ast.AST,
+    group: Regrouped,
+    shape: list[str],
+    axis: int,
+) -> ast.AST:
+    """``tensor`` with the lanes of ``group``, the dim ``axis`` of ``shape``, in the order in
+    which the result holds the elements.  Six rows as ``[2, 3]``, with row 3 in lane 4:
+
+        view = tl.permute(tl.reshape(rows, [2, 2, 2, _BLOCK_SIZE_0]), [3, 2, 1, 0])
+        view_1, view_2 = tl.split(view)
+        ...
+        view_13, view_14 = tl.split(view_6)
+        view_15 = tl.join(view_7, view_8)
+        ...
+        view_21 = tl.join(view_19, view_20)
+        view_22 = tl.reshape(tl.permute(view_21, [3, 2, 1, 0]), [8, _BLOCK_SIZE_0])
+
+    ``tl.reshape(rows, [2, 4, _BLOCK_SIZE_0])`` alone would leave it in lane 3, which holds
+    none of the three rows of the first half.  Such a lane takes what the last one has,
+    which holds no element either: a reader that does not mask it finds what it found
+    before.
+
+    A ``tl.gather`` along one of several dims makes Triton compare every lane with every
+    other one: 30 rows as ``[5, 6]``, with a tile of 1,024 in one warp, took 44 s to compile
+    that way, and take 2 s this way (H100)."""
+    fn = ctx.cg.device_function
+    before, after = shape[:axis], shape[axis + 1 :]
+    rank = len(before) + len(after)
+
+    def named(text: str, **operands: ast.AST) -> ast.AST:
+        var = fn.new_var("view")
+        ctx.cg.add_statement(statement_from_string(f"{var} = {text}", **operands))
+        return expr_from_string(var)
+
+    def halves(value: ast.AST) -> list[ast.AST]:
+        low, high = fn.new_var("view"), fn.new_var("view")
+        text = f"{low}, {high} = tl.split({{value}})"
+        ctx.cg.add_statement(statement_from_string(text, value=value))
+        return [expr_from_string(low), expr_from_string(high)]
+
+    # The bits of a lane as dims behind all others, the highest last: it splits first.
+    levels, new_levels = (lanes.bit_length() - 1 for lanes in group.held())
+    bits = [*range(axis + levels - 1, axis - 1, -1)]
+    others = [*range(axis), *range(axis + levels, rank + levels)]
+    split = ", ".join([*before, *["2"] * levels, *after])
+    bits_last = f"tl.permute(tl.reshape({{tensor}}, [{split}]), {[*others, *bits]})"
+    pieces = [named(bits_last, tensor=tensor)]
+    for _ in range(levels):
+        pieces = [half for piece in pieces for half in halves(piece)]
+    joined = [pieces[lane] for lane in group.lanes()]
+    while len(joined) > 1:
+        joined = [
+            named("tl.join({low}, {high})", low=low, high=high)
+            for low, high in zip(joined[::2], joined[1::2], strict=True)
+        ]
+    # The bits of a new lane are behind all others now, the lowest first.
+    new_bits = [*range(rank + new_levels - 1, rank - 1, -1)]
+    back = [*range(axis), *new_bits, *range(axis, rank)]
+    new_shape = ", ".join([*before, str(group.held()[1]), *after])
+    return named(
+        f"tl.reshape(tl.permute({{value}}, {back}), [{new_shape}])", value=joined[0]
     )
-    return expr_from_string(f"tl.reshape({{tensor}}, {shape_str})", tensor=tensor)
 
 
 @view_dtype_lowering.register_codegen("triton")
@@ -293,10 +412,9 @@ def codegen_cat(ctx: LoweringContext, node: Node) -> object:
         *range(rank + levels - 1, rank - 1, -1),
         *range(axis, rank),
     ]
-    shape = tile_strategy.shape_str([*output_val.shape])
-    return expr_from_string(
-        f"tl.reshape(tl.permute({{x}}, {order}), {shape})", x=values[0]
-    )
+    # Two inputs of three rows are in the lanes 0 to 2 and 4 to 6.
+    lanes = expr_from_string(f"tl.permute({{x}}, {order})", x=values[0])
+    return _viewed(ctx, lanes, node)
 
 
 @stack_lowering.register_codegen("triton")

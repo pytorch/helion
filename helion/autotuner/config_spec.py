@@ -79,6 +79,7 @@ import helion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -2869,6 +2870,17 @@ class ConfigSpec:
         return any(
             block_id in self.cute_tile_index_block_ids for block_id in spec.block_ids
         )
+
+    def pin_reduction_loops(self, block_ids: Collection[int], reason: str) -> None:
+        """Pin the reduction_loops slots of ``block_ids`` to None after they were
+        registered (``ReductionLoopSpec.persistent_reason``)."""
+        for i, spec in enumerate(self.reduction_loops):
+            if spec.block_id in block_ids and not spec.pinned:
+                spec.persistent_reason = reason
+                # An override that keeps the dim persistent has nothing left to do, and
+                # no config may roll it to the override's reference value.
+                spec.override_persistent = False
+                self._override_reference_values.pop(i, None)
 
     def pin_flatten_loop(self, block_id: int) -> None:
         """Pin the flatten_loops choice of ``block_id``'s loop to False.

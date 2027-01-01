@@ -89,6 +89,47 @@ class EffectfulReductionReplay(NotImplementedError):
     """Rolling needs to replay a volatile value or cross an opaque effect."""
 
 
+def rebuilt_per_chunk(node: torch.fx.Node, size: int) -> set[torch.fx.Node] | None:
+    """The nodes of ``node``, a literal stack of ``size`` rows or pointwise arithmetic on
+    one, that a loop over chunks of the rows computes again for each chunk, or None where
+    it cannot."""
+
+    def occurrences(arg: torch.fx.Node) -> int:
+        value = arg.meta.get("val")
+        if not isinstance(value, torch.Tensor):
+            return 0
+        return sum(isinstance(dim, int) and dim == size for dim in value.shape)
+
+    # An equal literal on another axis would be sliced by the same
+    # mask. Require a single unambiguous axis throughout the chain.
+    if occurrences(node) != 1 or CompileEnvironment.current().codegen_name != "triton":
+        return None
+    pending = [node]
+    needed: set[torch.fx.Node] = set()
+    while pending:
+        current = pending.pop()
+        if current in needed:
+            continue
+        needed.add(current)
+        if current.target is torch.ops.aten.stack.default:
+            tensors = current.args[0]
+            assert isinstance(tensors, (list, tuple))
+            if len(tensors) != size:
+                return None
+            continue
+        if current.target is not _tracing_ops._mask_to and not (
+            isinstance(current.target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in current.target.tags
+            and not is_impure_node(current)
+        ):
+            return None
+        sources = [arg for arg in current.all_input_nodes if occurrences(arg)]
+        if not sources or any(occurrences(arg) != 1 for arg in sources):
+            return None
+        pending.extend(sources)
+    return needed
+
+
 class ReductionRoller:
     """This does the opposite of unrolling, it takes persistent reductions and turns them into looped reductions."""
 
@@ -1007,42 +1048,8 @@ class ReductionRoller:
         if not isinstance(size, int) or node not in self.outer_nodes:
             return self.get_inner_arg(node)
 
-        def occurrences(arg: torch.fx.Node) -> int:
-            value = arg.meta.get("val")
-            if not isinstance(value, torch.Tensor):
-                return 0
-            return sum(isinstance(dim, int) and dim == size for dim in value.shape)
-
-        # An equal literal on another axis would be sliced by the same
-        # mask. Require a single unambiguous axis throughout the chain.
-        if (
-            occurrences(node) != 1
-            or CompileEnvironment.current().codegen_name != "triton"
-        ):
+        if (needed := rebuilt_per_chunk(node, size)) is None:
             return self.get_inner_arg(node)
-        pending = [node]
-        needed: set[torch.fx.Node] = set()
-        while pending:
-            current = pending.pop()
-            if current in needed:
-                continue
-            needed.add(current)
-            if current.target is torch.ops.aten.stack.default:
-                tensors = current.args[0]
-                assert isinstance(tensors, (list, tuple))
-                if len(tensors) != size:
-                    return self.get_inner_arg(node)
-                continue
-            if current.target is not _tracing_ops._mask_to and not (
-                isinstance(current.target, torch._ops.OpOverload)
-                and torch.Tag.pointwise in current.target.tags
-                and not is_impure_node(current)
-            ):
-                return self.get_inner_arg(node)
-            sources = [arg for arg in current.all_input_nodes if occurrences(arg)]
-            if not sources or any(occurrences(arg) != 1 for arg in sources):
-                return self.get_inner_arg(node)
-            pending.extend(sources)
 
         copies: dict[torch.fx.Node, torch.fx.Node] = {}
         for original in sorted(needed):

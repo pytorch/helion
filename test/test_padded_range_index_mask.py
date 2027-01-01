@@ -747,3 +747,50 @@ def test_a_range_and_a_tiles_index_tensor_in_one_block_match_eager(
     expected[index] = every * 100.0
     torch.testing.assert_close(view, expected)
     assert not _margins(base).any()
+
+
+def _columns_as_two_rows(
+    x: torch.Tensor, out: torch.Tensor, total: torch.Tensor
+) -> None:
+    for tile in hl.tile(x.size(0), block_size=4):
+        columns = hl.arange(6).reshape(2, 3)
+        values = x[tile, columns]
+        out[tile, columns] = values
+        total[tile] = values.amax(2).sum(1)
+
+
+def _columns_as_three_rows(
+    x: torch.Tensor, out: torch.Tensor, total: torch.Tensor
+) -> None:
+    for tile in hl.tile(x.size(0), block_size=4):
+        columns = hl.arange(6).reshape(3, 2)
+        values = x[tile, columns]
+        hl.atomic_add(out, [tile, columns], values)
+        total[tile] = values.sum(1).amax(1)
+
+
+@pytest.mark.parametrize("fn", [_columns_as_two_rows, _columns_as_three_rows])
+def test_a_view_of_a_range_is_masked_by_its_own_dims(
+    fn, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The eight lanes of the range hold 0 to 7, and those of a view of it as ``[2, 3]``
+    are 2 x 4: its columns 0 to 2 and 3 to 5, and a lane behind each row that is no
+    column.  The mask of the range, ``lane < 6``, is not that of the view."""
+    x = (torch.arange(8 * 6, dtype=torch.float32) * 7 % 23 + 1).view(8, 6)
+    base, source = torch.zeros(12, 14), torch.full((12, 14), OUTSIDE)
+    source[2:10, 4:10] = x
+    args = source[2:10, 4:10], base[2:10, 4:10], torch.zeros(8)
+    kernel = helion.kernel(
+        fn, backend="triton", static_shapes=True, autotune_effort="none"
+    )
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(code, args, tmp_path / "view.py", monkeypatch)
+    expected = torch.zeros(12, 14)
+    expected[2:10, 4:10] = x
+    torch.testing.assert_close(base, expected)
+    two_rows = fn is _columns_as_two_rows
+    rows = x.view(8, 2, 3) if two_rows else x.view(8, 3, 2)
+    total = rows.amax(2).sum(1) if two_rows else rows.sum(1).amax(1)
+    torch.testing.assert_close(args[2], total)
