@@ -75,6 +75,7 @@ from torch.utils._sympy.value_ranges import bound_sympy
 
 from ... import exc
 from ..compile_environment import _replay_tensor_input_source
+from ..symbolic_method_checks import replaced_in_this_thread
 from .metal_launcher import DEFAULT_BLOCK_DIMS
 from .metal_launcher import MAX_GRID_X
 from .metal_launcher import check_launcher_kwargs
@@ -447,16 +448,10 @@ def _recording_divisors(found: list[sympy.Expr]) -> Iterator[None]:
     """Record in ``found`` the divisor of each floor division and modulus
     the host code takes of a ``SymInt``, as it takes it: PyTorch folds
     ``(n // a) // b`` to ``n // (a * b)``, which holds only for positive
-    divisors, so the export guards the divisors the host code wrote.  It
-    patches ``torch.SymInt`` for the process, as the symbolic run already
-    sets ``backed_size_oblivious`` for it: captures run one at a time."""
-    saved = {
-        name: getattr(torch.SymInt, name)
-        for name in ("__floordiv__", "__mod__", "__rfloordiv__", "__rmod__")
-    }
+    divisors, so the export guards the divisors the host code wrote."""
 
     def recording(name: str) -> Callable[[torch.SymInt, object], object]:
-        method = saved[name]
+        method = getattr(torch.SymInt, name)
         reflected = name.startswith("__r")
 
         def wrapper(self: torch.SymInt, other: object) -> object:
@@ -469,13 +464,12 @@ def _recording_divisors(found: list[sympy.Expr]) -> Iterator[None]:
 
         return wrapper
 
-    try:
-        for name in saved:
-            setattr(torch.SymInt, name, recording(name))
+    with contextlib.ExitStack() as stack:
+        for name in ("__floordiv__", "__mod__", "__rfloordiv__", "__rmod__"):
+            stack.enter_context(
+                replaced_in_this_thread(torch.SymInt, name, recording(name))
+            )
         yield
-    finally:
-        for name, method in saved.items():
-            setattr(torch.SymInt, name, method)
 
 
 def _differs(

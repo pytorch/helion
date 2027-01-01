@@ -1395,7 +1395,11 @@ def install_inductor_kernel_handlers(
 
 @functools.cache
 def dummy_gm() -> torch.fx.GraphModule:
-    return torch.fx.symbolic_trace(lambda: None)
+    # (``symbolic_trace`` replaces ``nn.Module.__call__`` for its time.  A module that
+    # another thread calls then raises: "module is not installed as a submodule".)
+    graph = torch.fx.Graph()
+    graph.output(None)
+    return torch.fx.GraphModule({}, graph)
 
 
 class FakeGraphLowering(HelionGraphLowering):

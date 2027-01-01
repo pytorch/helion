@@ -19,7 +19,6 @@ from typing import Any
 from typing import NoReturn
 from typing import TypeVar
 from typing import cast
-from unittest.mock import patch
 
 import sympy
 import torch
@@ -84,6 +83,7 @@ from .host_function import NoCurrentFunction
 from .host_function import SymbolOrigin
 from .lift_closures import lift_closures
 from .symbolic_method_checks import checked_first
+from .symbolic_method_checks import replaced_in_this_thread
 from .tensor_utils import host_dispatch_mode
 from .tensor_utils import host_modes_trusted
 from .utils import compute_slice_size
@@ -1134,7 +1134,7 @@ def helper_zero_guards(
             result = reads.stride_argument(value, index=True)
             return result if type(result) is int else original_index(value)
 
-        stack.enter_context(patch.object(torch.SymInt, "__index__", index))
+        stack.enter_context(replaced_in_this_thread(torch.SymInt, "__index__", index))
         if reads.strides:
             # A previous helper may have returned a stride inside a record.
             # Rebuild only containers with a converted leaf, once per object
@@ -1192,10 +1192,12 @@ def helper_zero_guards(
         for name in ("__eq__", "__ne__", "__gt__", "__le__", "__lt__", "__ge__"):
             method = getattr(torch.SymInt, name)
             stack.enter_context(
-                patch.object(torch.SymInt, name, checked_first(method, reads.compare))
+                replaced_in_this_thread(
+                    torch.SymInt, name, checked_first(method, reads.compare)
+                )
             )
         stack.enter_context(
-            patch.object(
+            replaced_in_this_thread(
                 torch.SymInt,
                 "__int__",
                 checked_first(torch.SymInt.__int__, reads.use_number),
@@ -1204,7 +1206,7 @@ def helper_zero_guards(
         for name in ("__bool__", "__int__"):
             method = getattr(torch.SymBool, name)
             stack.enter_context(
-                patch.object(
+                replaced_in_this_thread(
                     torch.SymBool, name, checked_first(method, reads.check_truth)
                 )
             )
@@ -3244,7 +3246,9 @@ class CallableType(LiteralType):
                     raise env.tunable_specialized(symbol)
         try:
             with (
-                patch.object(torch.SymInt, "__index__", _raise_shape_specializing),
+                replaced_in_this_thread(
+                    torch.SymInt, "__index__", _raise_shape_specializing
+                ),
                 _PeerViewCapture()
                 if env.process_group_name is not None
                 else contextlib.nullcontext(),
@@ -5125,11 +5129,11 @@ def _loop_symbol_bool_conversions_refused(what: str) -> Iterator[None]:
     float_float = checked_first(torch.SymFloat.__float__, of_number)
     float_bool = checked_first(torch.SymFloat.__bool__, of_number)
     with (
-        patch.object(torch.SymBool, "__int__", bool_int),
-        patch.object(torch.SymBool, "__bool__", bool_bool),
-        patch.object(torch.SymInt, "__int__", int_int),
-        patch.object(torch.SymFloat, "__float__", float_float),
-        patch.object(torch.SymFloat, "__bool__", float_bool),
+        replaced_in_this_thread(torch.SymBool, "__int__", bool_int),
+        replaced_in_this_thread(torch.SymBool, "__bool__", bool_bool),
+        replaced_in_this_thread(torch.SymInt, "__int__", int_int),
+        replaced_in_this_thread(torch.SymFloat, "__float__", float_float),
+        replaced_in_this_thread(torch.SymFloat, "__bool__", float_bool),
     ):
         yield
 
@@ -5354,7 +5358,7 @@ def _decided_bool_comparisons_refused(what: str) -> Iterator[None]:
     def replaced(
         symbolic: type, name: str, method: Callable[..., object]
     ) -> contextlib.AbstractContextManager[object]:
-        return patch.object(symbolic, name, checked_first(method, decided))
+        return replaced_in_this_thread(symbolic, name, checked_first(method, decided))
 
     with (
         replaced(torch.SymBool, "__eq__", torch.SymBool.__eq__),

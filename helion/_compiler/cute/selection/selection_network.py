@@ -17,6 +17,7 @@ import functools
 from typing import TYPE_CHECKING
 
 import torch
+from torch._dynamo.convert_frame import compile_lock
 from torch._inductor.decomposition import select_decomp_table
 from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -308,6 +309,7 @@ def trace_selection_network(
     decompositions = select_decomp_table().copy()
     decompositions.pop(torch.ops.aten.fmin.default, None)
     decompositions.pop(torch.ops.aten.fmax.default, None)
-    return make_fx(program, decomposition_table=decompositions)(
-        torch.empty((groups, registers), dtype=dtype, device="cpu")
-    )
+    with compile_lock:
+        return make_fx(program, decomposition_table=decompositions)(
+            torch.empty((groups, registers), dtype=dtype, device="cpu")
+        )

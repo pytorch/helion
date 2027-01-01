@@ -6,6 +6,7 @@ runs such kernels under MLX at several sizes."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import json
 import unittest
@@ -13,6 +14,8 @@ import unittest
 import pytest
 import sympy
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
 from helion import exc
@@ -616,6 +619,15 @@ class TestGuards(unittest.TestCase):
         sizes.at({"x": (9,)})
         with self.assertRaisesRegex(ValueError, "'le'"):
             sizes.at({"x": (8,)})
+
+    def test_divisors_of_another_thread_are_not_recorded(self) -> None:
+        shapes = ShapeEnv()
+        size = FakeTensorMode(shape_env=shapes).from_tensor(torch.ones(30)).size(0)
+        found: list[sympy.Expr] = []
+        with ThreadPoolExecutor(1) as pool, runtime_sizes._recording_divisors(found):
+            self.assertEqual(pool.submit(lambda: size // 3).result(), 10)
+            self.assertEqual(size // 5, 6)
+        self.assertEqual(found, [5])
 
     def test_buffers_stay_contiguous(self) -> None:
         """Each buffer is row-contiguous at the sizes given, as MLX allocates

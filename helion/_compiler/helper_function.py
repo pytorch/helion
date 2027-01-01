@@ -11,6 +11,7 @@ from typing import Literal
 from typing import cast
 
 import torch
+from torch._dynamo.convert_frame import compile_lock
 from torch.fx.experimental import proxy_tensor
 from torch.utils._pytree import tree_leaves
 from torch.utils._pytree import tree_map_only
@@ -426,7 +427,10 @@ class HelperFunctionManager:
 
         helper_codegen = HelperCodegen(temp_device_function)
         interpreter = GraphInterpreter(helper_graph_info.graph, helper_codegen)
-        return interpreter.run(*param_args)
+        # An interpreter replaces FX's ``current_meta``, from which a trace in another
+        # thread would give its nodes their ``original_aten``.
+        with compile_lock:
+            return interpreter.run(*param_args)
 
     def _ensure_return_statement(
         self, statements: list[ast.AST], results: object, function_name: str
