@@ -50,6 +50,10 @@ Per rank: 16 heads. The roots:
   ``route=False`` (a dense layer: no MoE follows) drops the router fold, the
   routing and the NVFP4 input (their roots run empty); the outputs are the
   same.
+- with ``warm_shared`` (the caller passes the next MoE's shared expert): each
+  all-reduce task first warms its share of the shared expert's weights in L2
+  (bulk L2 prefetches, no waits) before it polls the ranks' partials, so the
+  MoE reads them from L2.
 
 It serves the target's verify window and the MTP draft's attention (one row a
 decode step: 32-pick splits; the window in the draft extend). The chunks are
@@ -121,6 +125,8 @@ RING_LOADS = (
     "residual_rows",
 )
 GATHER_LOADS = ("kv_cache",)
+# With the window bank its rows too.
+WINDOW_GATHERS = ("window_cache",)
 
 # The windows (row counts) that run the sparse MLA chunks (``chunked``, set by
 # ``launch_args``). Four ranks (GB300, 12-15), us/launch one split a task ->
@@ -132,6 +138,14 @@ GATHER_LOADS = ("kv_cache",)
 # then held the routing.) Up to 9 rows a chunk is one split (the same code); at
 # 12 the chunks need a 7-slot ring and lose (+1.2 / +3.0 us, one rank).
 CHUNKED_ROWS = frozenset({18, 24, 30, 36, 42, 48})
+# The windows (row counts) whose three-part queries keep the single bank's
+# 128-pick splits with the window bank (``window_stack``, set by
+# ``launch_args``): their QK's parts stack (``_sparse_mla.split``'s
+# ``stack_qk``), 17 parts a row (6 rows: 102 tasks, one wave). Else the window
+# bank doubles them (256 picks, 9 parts a row: 54 tasks, each twice as long).
+# Four ranks (GB300, 12-25), us/launch 6 rows 1K / 256K: 34.3 -> 32.4 / 35.6 ->
+# 33.9 (128-pick splits without the stacking: 36.0 / 37.7).
+STACKED_WINDOW_ROWS = frozenset({5, 6})
 # W_UV's and o_proj's last weight tiles stream into tensor memory ahead of their
 # tasks' waits, the router fold's attention term's not (the candidates: W_UV, the
 # o_proj chunks, that term): tiles a loop, by (T, heads); else 8 each. W_UV's
@@ -140,6 +154,21 @@ TAIL_TILES = {
     (1, 16): [8, 11, 11, 11, 0],
     (6, 8): [8, 8, 8, 11, 0],
 }
+# With the window bank up to 16 rows the chunks run online (their loops'
+# accumulators and gathered rows beside the ring's): 6 tail tiles a loop, as
+# tensor memory holds, and 4 ring slots, as shared memory holds.
+WINDOW_TAILS = [6, 6, 6, 6, 0]
+WINDOW_STAGES = 4
+# Three-part queries (``q`` [3, T, heads, 576]; with the window bank too: its
+# splits are parts of their own): their staged parts leave shared memory for 6
+# ring slots, and with 256-pick splits (past 6 rows, or with the window bank
+# outside ``STACKED_WINDOW_ROWS``; their queries loaded without a cp.async pipe)
+# for 4.
+SPLIT_STAGES = 6
+SPLIT_LONG_STAGES = 4
+# With the window bank spread over the stacked splits (``window_stack``) their
+# 32 gathered window rows (18 KB) take one ring slot's room (6: 240.5 KB).
+SPLIT_WINDOW_STAGES = 5
 CONFIG = {
     # The router fold's residual term (rows, K), W_UV's K, per o_proj chunk its
     # rows and K, then the fold's attention term (rows, K).
@@ -163,22 +192,33 @@ def mk_config(bound) -> helion.Config:
     The split tasks fit one wave of workers: their loads' cp.async pipe (the
     first loop's) takes one slot, not ``num_stages - 1`` (no next task to
     prefetch), which leaves shared memory for the gathered latent rows (read
-    in place until the P V product)."""
+    in place until the P V product); with three-part queries' 256-pick splits
+    none, so that 4 ring slots fit beside those rows."""
     default = bound.config_spec.default_config().config
+    rows = int(bound.fake_args[0].size(-3))
+    split = bound.fake_args[0].dim() == 4
     stages = [0] * len(default["range_num_stages"])
-    stages[0] = 2
+    window = len(bound.fake_args) > WINDOW_ARG and bool(bound.fake_args[WINDOW_ARG])
+    window_stack = len(bound.fake_args) > WINDOW_STACK_ARG and bool(
+        bound.fake_args[WINDOW_STACK_ARG]
+    )
+    # (three-part queries' 256-pick splits: past 6 rows, or with the window bank
+    # outside ``STACKED_WINDOW_ROWS``)
+    long_split = split and (rows > 6 or (window and not window_stack))
+    stages[0] = 1 if long_split else 2
     # Past 16 rows (several requests' windows): the o_proj and router-fold
     # token tiles take every row (lanes: the next power of two), and the ring
     # holds 4 slots of W_UV's partial and weight boxes (32 KB: its tasks
     # outnumber the workers, so its accumulator ring takes 2 buffers and
     # leaves tensor memory for one tail tile a loop, the best of 0, 1, 4 and 7
     # at 24 rows).
-    rows = int(bound.fake_args[0].size(0))
     lanes = max(16, 1 << (rows - 1).bit_length())
     tails = TAIL_TILES.get(
-        tuple(map(int, bound.fake_args[0].shape[:2])),
+        tuple(map(int, bound.fake_args[0].shape[-3:-1])),
         [8, 8, 8, 8, 0] if lanes == 16 else [1, 1, 1, 1, 0],
     )
+    if lanes == 16 and window and not split:
+        tails = list(WINDOW_TAILS)
     config = dict(CONFIG)
     config["block_sizes"] = [
         lanes if i in (0, 3, 5, 7, 9) else b
@@ -186,6 +226,12 @@ def mk_config(bound) -> helion.Config:
     ]
     if lanes > 16:
         config["num_stages"] = 4
+    elif split and window and window_stack:
+        config["num_stages"] = SPLIT_WINDOW_STAGES
+    elif split:
+        config["num_stages"] = SPLIT_LONG_STAGES if long_split else SPLIT_STAGES
+    elif window:
+        config["num_stages"] = WINDOW_STAGES
     # Lamport for every in-band transport of the binding (the all-reduce, and
     # with ``route`` the ranks' router terms).
     config["cross_loop_transport"] = lamport_transports(bound)
@@ -198,7 +244,9 @@ def mk_config(bound) -> helion.Config:
         tails = tails[:-1]
     return helion.Config(
         **config,
-        **ring_config_fields(bound, RING_LOADS, gathers=GATHER_LOADS),
+        **ring_config_fields(
+            bound, RING_LOADS, gathers=GATHER_LOADS + (WINDOW_GATHERS if window else ())
+        ),
         range_num_stages=stages,
         cross_loop_tmem_prefetch=tails,
     )
@@ -211,9 +259,13 @@ def mk_config(bound) -> helion.Config:
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def glm5_3_attn_out_tp4(
-    q,  # [T, 16, 576] e4m3: the absorbed queries (latent 512 | rope 64)
+    q,  # [T, 16, 576] e4m3 (or [3, T, 16, 576]: ``hilo``): the absorbed queries (latent 512 | rope 64)
     kv_cache,  # [slots, 576] e4m3: one layer's raw MLA cache
     topk,  # [T, 2048] int32: each row's picked slots (-1: none)
+    window_cache,  # [slots, 576] e4m3: the window bank's MLA cache (GLM-5.4's later
+    # loop cycles: the slot's own cache); any [n, 576] without ``window``
+    window_slots,  # [T, W] int32: each row's window slots in it (-1: none); [T, 1]
+    # without ``window``
     w_uv,  # [16, 256, 512] bf16: W_UV per head (K contiguous)
     o_proj,  # [6144, 4096] bf16
     scale_log2: float,  # softmax scale * log2(e)
@@ -234,12 +286,20 @@ def glm5_3_attn_out_tp4(
     group_name: hl.ProcessGroupName,
     route: hl.constexpr = True,  # False: a dense layer (no fold, routing, NVFP4)
     chunked: hl.constexpr = False,  # the sparse MLA chunks (``CHUNKED_ROWS``)
+    window: hl.constexpr = False,  # a second bank: the window slots (``launch_args``)
+    window_stack: hl.constexpr = False,  # its splits stacked (``STACKED_WINDOW_ROWS``)
+    shared_w13=None,  # the next MoE's shared expert gate/up (any contiguous BF16) with ``warm_shared``
+    shared_w2=None,  # and its down projection
+    warm_shared: hl.constexpr = False,  # the all-reduce tasks warm them in L2 (``launch_args``)
 ):
     hl.specialize(q.size())
     hl.specialize(q.stride())
     hl.specialize(kv_cache.stride())
     hl.specialize(topk.size())
     hl.specialize(topk.stride())
+    hl.specialize(window_cache.stride())
+    hl.specialize(window_slots.size())
+    hl.specialize(window_slots.stride())
     hl.specialize(w_uv.size())
     hl.specialize(w_uv.stride())
     hl.specialize(o_proj.size())
@@ -268,12 +328,17 @@ def glm5_3_attn_out_tp4(
     hl.specialize(input_q.stride())
     hl.specialize(input_scale.size())
     hl.specialize(input_scale.stride())
+    if warm_shared:
+        hl.specialize(shared_w13.size())
+        hl.specialize(shared_w13.stride())
+        hl.specialize(shared_w2.size())
+        hl.specialize(shared_w2.stride())
 
     # The persistent workers (the MK's grid, num_sm_multiplier 1): the chunk tasks and
     # W_UV's tasks each take one wave of them. (A host call ahead of every tensor
     # the kernel derives: one after them would cost those their TMA.)
     workers = helion.runtime.get_num_sm(residual.device)
-    rows, heads, qk_dim = q.shape
+    rows, heads, qk_dim = q.shape[-3:]
     top_k = topk.size(1)
     v_head, kv_lora = w_uv.shape[1:]
     hidden, q_width = o_proj.shape
@@ -290,8 +355,26 @@ def glm5_3_attn_out_tp4(
     # the specialized row count: a branch merges into a symbol.)
     longer = 1 - 1 // (1 + rows // 5)
     split_n = 64 * (1 + longer) // (1 + 2 // (rows + 1))
+    # Three-part queries (GLM-5.4 up to 16 rows, ``glm5_3_attn_front_tp4``'s
+    # ``q_split``): the three-part QK and P (``_sparse_mla``), stock's precision
+    # there. Past 6 rows, or with the window bank (but ``window_stack``), their
+    # splits take 256 picks: 12 rows' tasks fit one wave (128: 192 tasks, 42.4 us
+    # vs 34.3 at 8K), and without the stacking the window bank's 6 rows take 9
+    # parts, not 17 (36.8 us vs 35.1; one bank: 27.9 vs 37.0).
+    hilo = q.dim() == 4
+    long_window = window and not window_stack
+    longer_split = 1 - (1 - int(long_window)) * (1 // (1 + rows // 7))
+    split_n = split_n * (1 + int(hilo) * longer_split)
     splits = top_k // split_n
     assert splits * split_n == top_k
+    # One-split three-part splits of up to 128 picks stack their QK's parts
+    # (``_sparse_mla.split``'s ``stack_qk``; the queries as rows): a 6-row window's
+    # splits -1.1 us; with the window bank (``window_stack``) its parts' too. Its
+    # accumulator [split_n, 64] FP32 takes what tensor memory holds beside the
+    # tails; the queries' fourth part, 9 KB more shared memory (256 picks:
+    # neither fits).
+    stack_qk = hilo and split_n <= 128 and (not window or window_stack)
+    q_mla = q.view(-1, qk_dim) if stack_qk else q
     # Chunks: one split each, or with ``chunked`` each (row, chunk) task folds a
     # balanced run of a row's splits online into one partial, as many chunks a
     # row as keep the tasks within one wave of the workers (GB300's 152): 48 rows
@@ -303,7 +386,37 @@ def glm5_3_attn_out_tp4(
     # tasks take one wave too (below).
     chunks = max(1, min(splits, workers // rows)) if chunked else splits
     chunk_run = -(-splits // chunks)
-    slots = 1 << (chunks - 1).bit_length()
+    # With ``window`` (GLM-5.4's dual bank: one softmax over the top-k picks in
+    # ``kv_cache`` and the window slots in ``window_cache``), the window's splits
+    # extend each row's splits: the chunks take balanced runs of all of them
+    # online (a run's window splits after its top-k ones), so the tasks, the
+    # partials and the merge are the single bank's (a part of its own would take
+    # a second wave at 48 rows and, at 6, double the merge's slots). The window's
+    # rows are TMA gathers too (``mk_config``), read in place. With the
+    # three-part queries the window's splits (of at most 128 picks) are parts of
+    # their own past the chunks (``window_parts``: one-split tasks; the online
+    # chunks' steps took 45.7 / 57.3 us at 6 / 12 rows to the parts' 36.9 / 44.5).
+    w_width = window_slots.size(1)
+    w_split_n = min(split_n, 128)
+    w_splits = w_width // w_split_n if window else 0
+    assert not window or w_splits * w_split_n == w_width
+    run_splits = splits + w_splits
+    one_split = chunk_run == 1 and not window
+    window_parts = window and hilo and chunk_run == 1
+    # With the stacked three-part queries (6 rows) the window's slots spread over
+    # the chunks' splits instead, ``w_spread`` each (``_sparse_mla.split``'s
+    # ``window_cache``: stock's fused sparse decode's layout, 8 of 128 a split):
+    # the single bank's parts, slots, W_UV and o_proj tasks (a part of its own
+    # doubled W_UV's slots and tasks and left o_proj no free workers). Four ranks
+    # (GB300, 12-26), the 6-row layer chain us 1K / 256K: 82.9 -> 81.0 / 85.1 ->
+    # 83.0 (one bank: 77.6 / 78.7). (256-pick splits: their gathered rows leave
+    # no shared memory for the window's 32.)
+    w_spread = w_width // chunks if window_parts and stack_qk else 0
+    window_spread = w_spread > 0
+    # (32: ``_sparse_mla.W_ROWS``, a literal: a module-level int is a runtime scalar)
+    assert not window_spread or (w_spread * chunks == w_width and w_spread <= 32)
+    parts = chunks + w_splits if window_parts and not window_spread else chunks
+    slots = 1 << (parts - 1).bit_length()
     # Token-major chunk partials (latent contiguous): W_UV reads a head's rows of
     # a group of tokens' (token, slot)s as its MMA's columns, the tokens padded
     # to a power of two (the padding rows and a token's slots past its chunks,
@@ -322,7 +435,7 @@ def glm5_3_attn_out_tp4(
     uv_tokens = (
         min(padded_rows, max(8, 1 << (-(-rows // uv_groups) - 1).bit_length()))
         if chunked
-        else min(padded_rows, 128 // splits)
+        else min(padded_rows, 128 // slots)
     )
     uv_rows = (rows + uv_tokens - 1) // uv_tokens * uv_tokens
     att_ws = torch.empty(
@@ -365,8 +478,6 @@ def glm5_3_attn_out_tp4(
     )
     remote_routers = torch.ops.symm_mem.get_remote_tensors(symmetric_router, group_name)
     router_logits = torch.empty((rows, experts), dtype=torch.float32, device=dev)
-    # Each token's sum of the ranks' router terms (in rank order), before the rstd.
-    router_sum = torch.empty_like(router_logits)
     output = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
     residual_output = torch.empty_like(output)
     # All-reduce / norm tiles of 512 columns up to 8 rows: each task polls every
@@ -377,11 +488,21 @@ def glm5_3_attn_out_tp4(
         1 + (1 - 1 // (1 + rows // 12)) + 2 * (1 - 1 // (1 + rows // 17))
     )
     norm_tasks = hidden // communication_n
+    norm_block = 1 << (norm_tasks - 1).bit_length()
     norm_partial = torch.empty((rows, norm_tasks), dtype=torch.float32, device=dev)
     norm_input = torch.empty((rows, hidden), dtype=torch.float32, device=dev)
     # The MoE input's NVFP4 groups of 16 (8 packed bytes each).
     input_q_groups = input_q.view(rows, hidden // 16, 8)
     quant_groups = communication_n // 16
+    if warm_shared:
+        # The shared expert's 2 KB rows (gate/up, then down) over the
+        # all-reduce tasks, the same power of two a task.
+        warm_gate_up = shared_w13.view(-1, 1024)
+        warm_down = shared_w2.view(-1, 1024)
+        warm_split = warm_gate_up.size(0)
+        warm_rows = warm_split + warm_down.size(0)
+        warm_tasks = rows * norm_tasks
+        warm_per = 1 << ((warm_rows + warm_tasks - 1) // warm_tasks - 1).bit_length()
 
     hl.pdl_wait()
     hl.prefetch_code()
@@ -389,12 +510,13 @@ def glm5_3_attn_out_tp4(
     # Sparse MLA chunks per (row, chunk): one row a task, as every row is live
     # with its own top-k list (a row group shares no keys). One split a chunk: the
     # split itself (``_sparse_mla.split``); else the chunk's splits online
-    # (``_sparse_mla``'s chunk recipe). (``chunk_run`` is a trace-time int: one
-    # branch is compiled.)
-    for ck_t, ck_c in hl.tile([rows, chunks], block_size=[1, 1]):
-        if chunk_run == 1:
+    # (``_sparse_mla``'s chunk recipe; with ``window`` its run's top-k splits,
+    # then its window splits in ``window_cache``). (``one_split`` and ``window``
+    # are trace-time: one branch is compiled.)
+    for ck_t, ck_c in hl.tile([rows, parts], block_size=[1, 1]):
+        if one_split:
             sp_out, sp_lse = sparse_split(
-                q,
+                q_mla,
                 ck_t.begin,
                 kv_cache,
                 topk,
@@ -407,19 +529,92 @@ def glm5_3_attn_out_tp4(
                 scale_log2=scale_log2,
                 p_scale=256.0 + 192.0 * longer,
                 mask_unused=False,
+                hilo=hilo,
+                stack_qk=stack_qk,
+                heads=heads,
             )
             att_ws[ck_t.begin, ck_c.begin, :, :] = sp_out.T.to(torch.bfloat16)
             lse_ws[ck_t.begin, ck_c.begin, :] = sp_lse
+        elif window_spread:
+            ws_out, ws_lse = sparse_split(
+                q_mla,
+                ck_t.begin,
+                kv_cache,
+                topk,
+                ck_t.begin,
+                ck_c.begin,
+                split_n=split_n,
+                top_k=top_k,
+                kv_lora=kv_lora,
+                rope_dim=rope_dim,
+                scale_log2=scale_log2,
+                p_scale=256.0 + 192.0 * longer,
+                mask_unused=False,
+                hilo=hilo,
+                stack_qk=stack_qk,
+                heads=heads,
+                window_cache=window_cache,
+                window_slots=window_slots,
+                w_n=w_spread,
+            )
+            att_ws[ck_t.begin, ck_c.begin, :, :] = ws_out.T.to(torch.bfloat16)
+            lse_ws[ck_t.begin, ck_c.begin, :] = ws_lse
+        elif window_parts:
+            # (a data-dependent branch: each stores its own partial, as their
+            # splits' widths differ past 6 rows)
+            if ck_c.begin < chunks:
+                wp_out, wp_lse = sparse_split(
+                    q_mla,
+                    ck_t.begin,
+                    kv_cache,
+                    topk,
+                    ck_t.begin,
+                    ck_c.begin,
+                    split_n=split_n,
+                    top_k=top_k,
+                    kv_lora=kv_lora,
+                    rope_dim=rope_dim,
+                    scale_log2=scale_log2,
+                    p_scale=256.0 + 192.0 * longer,
+                    mask_unused=False,
+                    hilo=hilo,
+                    stack_qk=stack_qk,
+                    heads=heads,
+                )
+                att_ws[ck_t.begin, ck_c.begin, :, :] = wp_out.T.to(torch.bfloat16)
+                lse_ws[ck_t.begin, ck_c.begin, :] = wp_lse
+            else:
+                ww_out, ww_lse = sparse_split(
+                    q_mla,
+                    ck_t.begin,
+                    window_cache,
+                    window_slots,
+                    ck_t.begin,
+                    ck_c.begin - chunks,
+                    split_n=w_split_n,
+                    top_k=w_width,
+                    kv_lora=kv_lora,
+                    rope_dim=rope_dim,
+                    scale_log2=scale_log2,
+                    p_scale=256.0 + 192.0 * longer,
+                    mask_unused=False,
+                    hilo=hilo,
+                    stack_qk=stack_qk,
+                    heads=heads,
+                )
+                att_ws[ck_t.begin, ck_c.begin, :, :] = ww_out.T.to(torch.bfloat16)
+                lse_ws[ck_t.begin, ck_c.begin, :] = ww_lse
         else:
-            ck_lo = ck_c.begin * splits // chunks
-            ck_hi = (ck_c.begin + 1) * splits // chunks
+            ck_lo = ck_c.begin * run_splits // chunks
+            ck_hi = (ck_c.begin + 1) * run_splits // chunks
+            ck_top = min(ck_hi, splits) if window else ck_hi
             ck_ql, ck_qr = sparse_queries(
                 q, ck_t.begin, kv_lora=kv_lora, rope_dim=rope_dim
             )
             ck_max = hl.full([heads], NO_MAX, dtype=torch.float32)
             ck_sum = hl.zeros([heads], dtype=torch.float32)
             ck_acc = hl.zeros([kv_lora, heads], dtype=torch.float32)
-            for ck_i in hl.grid(ck_lo, ck_hi):
+            for ck_i in hl.grid(ck_lo, ck_top):
                 ck_key, ck_rope, ck_valid = sparse_keys(
                     kv_cache,
                     topk,
@@ -442,6 +637,30 @@ def glm5_3_attn_out_tp4(
                     True,
                     swap=True,
                 )
+            if window:
+                for ck_w in hl.grid(max(ck_lo, splits), ck_hi):
+                    wk_key, wk_rope, wk_valid = sparse_keys(
+                        window_cache,
+                        window_slots,
+                        ck_t.begin,
+                        (ck_w - splits) * split_n,
+                        split_n=split_n,
+                        kv_lora=kv_lora,
+                        rope_dim=rope_dim,
+                    )
+                    wk_s = fd.masked(
+                        sparse_scores(wk_key, wk_rope, ck_ql, ck_qr), wk_valid[:, None]
+                    )
+                    ck_max, ck_sum, ck_acc = fd.fused_step(
+                        [wk_s],
+                        [wk_key],
+                        ck_max,
+                        ck_sum,
+                        ck_acc,
+                        scale_log2,
+                        True,
+                        swap=True,
+                    )
             ck_out, ck_lse = fd.split_finish(
                 ck_acc, ck_max, ck_sum, 1.0 / fd.P_SCALE_FP8, swap=True
             )
@@ -483,10 +702,10 @@ def glm5_3_attn_out_tp4(
         uv_lse = torch.where(
             uv_live[:, None], lse_ws[uv_t, :, uv_h.begin], float("-inf")
         )
-        if chunks < slots:
+        if parts < slots:
             # (a token's slots past its chunks hold no partial)
             uv_lse = torch.where(
-                (hl.arange(slots) < chunks)[None, :], uv_lse, float("-inf")
+                (hl.arange(slots) < parts)[None, :], uv_lse, float("-inf")
             )
         uv_best = torch.amax(uv_lse, dim=1)
         uv_best = torch.where(uv_best == float("-inf"), 0.0, uv_best)
@@ -506,9 +725,9 @@ def glm5_3_attn_out_tp4(
             )
         uv_parts = uv_acc.reshape(uv_acc.size(0), uv_tokens, slots)
         uv_parts = torch.where(uv_live[None, :, None], uv_parts, 0.0)
-        if chunks < slots:
+        if parts < slots:
             uv_parts = torch.where(
-                (hl.arange(slots) < chunks)[None, None, :], uv_parts, 0.0
+                (hl.arange(slots) < parts)[None, None, :], uv_parts, 0.0
             )
         uv_out = torch.sum(uv_parts * uv_w[None, :, :], dim=2)
         hl.store(
@@ -567,24 +786,27 @@ def glm5_3_attn_out_tp4(
                 rp_sum = rp_sum + router_parts[rp_c, rp_token, :]
             symmetric_router[rp_token, :] = rp_sum
 
-    # Each token's sum of the ranks' router terms (in rank order), a root of its
-    # own: the terms land long before the all-reduce ends, and a task with no
-    # same-rank wait polls them as they arrive (in the routing's task, the norm
-    # partials' wait issues ahead of the poll: 0.5-0.7 us after the rstd).
-    for rs_t in hl.tile(rows, block_size=1):
-        if route:
-            rs_token = rs_t.begin
-            rs_total = hl.zeros([experts], dtype=torch.float32)
-            for remote_router in remote_routers:
-                rs_total = rs_total + remote_router[rs_token, :]
-            router_sum[rs_token, :] = rs_total
-
     hl.pdl_launch_dependents()
     # Each token's sum over ranks (in rank order), then the residual.
     for comm_tile_t, comm_tile_n in hl.tile(
         [rows, hidden], block_size=[1, communication_n]
     ):
         comm_token = comm_tile_t.begin
+        if warm_shared:
+            # This task's rows of the next MoE's shared expert to L2, before
+            # the poll (GLM-5.4 layer, GB300 12-27: T=6 single / dual -0.5 /
+            # -0.2 us, 256K -0.25 / -0.6; T=12 -0.5..+0.45; T=24 -0.25..-0.55;
+            # T=48 -0.4..-1.0).
+            warm_task = comm_token * norm_tasks + comm_tile_n.id
+            warm_row = warm_task * warm_per + hl.arange(warm_per)
+            if warm_task * warm_per < warm_split:
+                warm_up_row = torch.clamp(warm_row, max=warm_split - 1)
+                hl.prefetch(warm_gate_up, [warm_up_row, slice(None)])
+            else:
+                warm_down_row = torch.clamp(
+                    warm_row - warm_split, min=0, max=warm_rows - warm_split - 1
+                )
+                hl.prefetch(warm_down, [warm_down_row, slice(None)])
         comm_residual = residual[comm_token, comm_tile_n].to(torch.float32)
         comm_total = hl.zeros([comm_tile_n], dtype=torch.float32)
         for remote_partial in remote_partials:
@@ -596,6 +818,37 @@ def glm5_3_attn_out_tp4(
         comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
         norm_partial[comm_token, comm_tile_n.id] = torch.sum(comm_sum * comm_sum)
         norm_input[comm_token, comm_tile_n] = comm_sum
+    # The next MoE's routing per token, one root with the sum of the ranks'
+    # router terms (in rank order), after the all-reduce in source: its tasks
+    # take workers no norm task follows, and the terms, polled first, go
+    # straight into the rstd and the routing (no handoff through memory). The
+    # norm partials are read in a loop of their own, so their wait sits there,
+    # after the poll, not at the task's start (GLM-5.4 layer, GB300 12-26: T=6
+    # single / dual -0.29 / -0.2 us, T=12 -0.94 / -0.33, T=24 -0.6 / -0.9,
+    # T=48 -2.2 / -1.2; dual 256K T=6 -0.54).
+    for rs_t in hl.tile(rows, block_size=1):
+        if route:
+            rs_token = rs_t.begin
+            rs_total = hl.zeros([experts], dtype=torch.float32)
+            for remote_router in remote_routers:
+                rs_total = rs_total + remote_router[rs_token, :]
+            rt_ss = hl.zeros([rs_t], dtype=torch.float32)
+            for rt_n in hl.tile(norm_tasks, block_size=norm_block):
+                rt_ss = rt_ss + torch.sum(norm_partial[rs_t, rt_n], dim=1)
+            rt_scale = torch.rsqrt(torch.sum(rt_ss) / hidden + NORM_EPS)
+            lg_total = rs_total * rt_scale
+            router_logits[rs_token, :] = lg_total
+            route_bias = correction_bias[:]
+            rt_ids, rt_weights, rt_bits = _route(
+                lg_total,
+                route_bias,
+                hl.arange(8) * 0 + rs_token < rows,
+                experts,
+                routed_scale,
+            )
+            topk_ids[rs_t, :] = rt_ids[None, :]
+            topk_weights[rs_t, :] = rt_weights[None, :]
+            token_experts[rs_t, :] = rt_bits[None, :]
     for norm_tile_t, norm_tile_n in hl.tile(
         [rows, hidden], block_size=[1, communication_n]
     ):
@@ -631,40 +884,41 @@ def glm5_3_attn_out_tp4(
                 | fp4_nibble(nq_hi * nq_global / nq_div[:, None]) << 4
             ).to(torch.uint8)
             input_scale[norm_token, nq_groups] = nq_scale
-    # The next MoE's routing per token, a root of its own after the norm's
-    # (each column block's norm task, the first one's included, runs beside
-    # it): the ranks' summed terms times the same rstd, then the routing.
-    for rt_t in hl.tile(rows, block_size=1):
-        if route:
-            rt_token = rt_t.begin
-            rt_scale = torch.rsqrt(
-                torch.sum(norm_partial[rt_token, :]) / hidden + NORM_EPS
-            )
-            lg_total = router_sum[rt_token, :] * rt_scale
-            router_logits[rt_token, :] = lg_total
-            route_bias = correction_bias[:]
-            rt_ids, rt_weights, rt_bits = _route(
-                lg_total,
-                route_bias,
-                hl.arange(8) * 0 + rt_token < rows,
-                experts,
-                routed_scale,
-            )
-            topk_ids[rt_t, :] = rt_ids[None, :]
-            topk_weights[rt_t, :] = rt_weights[None, :]
-            token_experts[rt_t, :] = rt_bits[None, :]
     return output, residual_output, attn_v, router_logits
 
 
-# ``route``'s place in the kernel's arguments (``chunked`` follows it).
-ROUTE_ARG = list(inspect.signature(glm5_3_attn_out_tp4.fn).parameters).index("route")
+# ``route``'s place in the kernel's arguments (``chunked`` and ``window``
+# follow it), ``window``'s and ``window_slots``'.
+_PARAMS = list(inspect.signature(glm5_3_attn_out_tp4.fn).parameters)
+ROUTE_ARG = _PARAMS.index("route")
+WINDOW_ARG = _PARAMS.index("window")
+WINDOW_STACK_ARG = _PARAMS.index("window_stack")
+WINDOW_SLOTS_ARG = _PARAMS.index("window_slots")
 
 
 def launch_args(args: tuple) -> tuple:
-    """``args`` with ``route`` (its default unless given) and ``chunked`` (the
-    window's row count in ``CHUNKED_ROWS``) filled in."""
+    """``args`` with ``route`` (its default unless given), ``chunked`` (the
+    window's row count in ``CHUNKED_ROWS``), ``window`` (``window_slots``
+    wider than one slot) and ``window_stack`` (with it, three-part queries of a
+    window in ``STACKED_WINDOW_ROWS``) filled in; the next MoE's shared expert
+    (``shared_w13``, ``shared_w2``) after ``route``, if given, sets
+    ``warm_shared``."""
     route = args[ROUTE_ARG] if len(args) > ROUTE_ARG else True
-    return (*args[:ROUTE_ARG], route, int(args[0].size(0)) in CHUNKED_ROWS)
+    rows = int(args[0].size(-3))
+    window = int(args[WINDOW_SLOTS_ARG].size(1)) > 1
+    window_stack = window and args[0].dim() == 4 and rows in STACKED_WINDOW_ROWS
+    shared = tuple(args[ROUTE_ARG + 1 : ROUTE_ARG + 3]) or (None, None)
+    warm = route and shared[0] is not None
+    flags = (route, rows in CHUNKED_ROWS, window, window_stack)
+    return (*args[:ROUTE_ARG], *flags, *shared, warm)
+
+
+def no_window(rows: int, device) -> tuple:
+    """``window_cache`` and ``window_slots`` of a single-bank layer."""
+    return (
+        torch.zeros((1, 576), dtype=torch.float8_e4m3fn, device=device),
+        torch.full((rows, 1), -1, dtype=torch.int32, device=device),
+    )
 
 
 def compile_kernel(args: tuple):
@@ -832,6 +1086,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 c["q"],
                 c["kv_cache"],
                 c["topk"],
+                *no_window(tokens, device),
                 w["w_uv"],
                 w["o_proj"],
                 SCALE_LOG2,
@@ -923,7 +1178,15 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         for i, w in enumerate(weights):
             c = _setup.make_cache(tokens, context, shape, seed=i, device=device)
             args.append(
-                (c["q"], c["kv_cache"], c["topk"], w["w_uv"], w["o_proj"], SCALE_LOG2)
+                (
+                    c["q"],
+                    c["kv_cache"],
+                    c["topk"],
+                    *no_window(tokens, device),
+                    w["w_uv"],
+                    w["o_proj"],
+                    SCALE_LOG2,
+                )
             )
         g = torch.Generator(device=device)
         g.manual_seed(3)

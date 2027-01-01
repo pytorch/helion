@@ -423,12 +423,19 @@ def front_weights(shape: AttnShape = ATTN_SHAPE, seed: int = 0, device="cuda") -
     )
 
 
-def front_reference(x, w: dict, positions, cs, shape: AttnShape = ATTN_SHAPE):
+def front_reference(
+    x,
+    w: dict,
+    positions,
+    cs,
+    shape: AttnShape = ATTN_SHAPE,
+    q_dtype: torch.dtype = torch.float8_e4m3fn,
+):
     """SGLang's MLA prologue on one rank: q_lora (the normed q_a, BF16, the
-    indexer's input), the FP8 queries [T, heads, kv_lora + rope] (absorbed nope |
-    RoPE'd pe) and the window's FP8 MLA cache rows [T, kv_lora + rope] (normed
-    latent | RoPE'd k_pe; ``positions`` / ``cs`` unused without RoPE). Rounding
-    points: each GEMM's BF16 output, the norms' BF16 outputs."""
+    indexer's input), the FP8 (``q_dtype``) queries [T, heads, kv_lora + rope]
+    (absorbed nope | RoPE'd pe) and the window's FP8 MLA cache rows [T, kv_lora +
+    rope] (normed latent | RoPE'd k_pe; ``positions`` / ``cs`` unused without
+    RoPE). Rounding points: each GEMM's BF16 output, the norms' BF16 outputs."""
     H, L, R, N = shape.heads, shape.kv_lora, shape.rope, shape.nope
     a = (x.float() @ w["qkv_a"].float().T).to(torch.bfloat16)
     q_a = a[:, : shape.q_lora]
@@ -445,10 +452,14 @@ def front_reference(x, w: dict, positions, cs, shape: AttnShape = ATTN_SHAPE):
     if R:
         cos = cs[positions, : R // 2]
         sin = cs[positions, R // 2 :]
-        q_rot = _rope_interleaved(q_pe, cos[:, None, :], sin[:, None, :])
-        q8 = torch.cat((q8, q_rot), dim=-1)
-        kv8 = torch.cat((kv8, _rope_interleaved(k_pe, cos, sin)), dim=-1)
-    return q_lora, q8.to(torch.float8_e4m3fn), kv8.to(torch.float8_e4m3fn)
+        # the RoPE'd pe dims BF16, as stock's rotary writes them
+        q_rot = _rope_interleaved(q_pe, cos[:, None, :], sin[:, None, :]).to(
+            torch.bfloat16
+        )
+        q8 = torch.cat((q8, q_rot.float()), dim=-1)
+        k_rot = _rope_interleaved(k_pe, cos, sin).to(torch.bfloat16)
+        kv8 = torch.cat((kv8, k_rot.float()), dim=-1)
+    return q_lora, q8.to(q_dtype), kv8.to(torch.float8_e4m3fn)
 
 
 def out_weights(shape: AttnShape = ATTN_SHAPE, seed: int = 0, device="cuda") -> dict:

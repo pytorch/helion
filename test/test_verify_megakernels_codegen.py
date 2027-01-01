@@ -681,6 +681,7 @@ def _glm5_3_args(
     from pretuned_kernels.megakernels.glm5_3_tp4 import glm5_3_lm_head_tp4 as lm_head
     from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_out_tp4 import SCALE_LOG2
     from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_moe_tp4 import lanes
+    from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_moe_tp4 import no_region
 
     bf16, e4m3, H = torch.bfloat16, torch.float8_e4m3fn, _GLM5_3_HIDDEN
 
@@ -726,6 +727,7 @@ def _glm5_3_args(
             empty(H, dtype=bf16),
             partial(H),
             group_name,
+            *no_region(tokens, H, _CPU),
         )
     if name == "glm5_3_attn_front_tp4":
         return (
@@ -757,6 +759,9 @@ def _glm5_3_args(
             empty(tokens, heads, a.kv_lora + a.rope, dtype=e4m3),
             empty(4096, a.kv_lora + a.rope, dtype=e4m3),
             empty(tokens, a.top_k, dtype=torch.int32),
+            # no window bank (GLM-5.4's later loop cycles have one)
+            empty(1, a.kv_lora + a.rope, dtype=e4m3),
+            empty(tokens, 1, dtype=torch.int32),
             empty(heads, a.v_head, a.kv_lora, dtype=bf16),
             empty(H, heads * a.v_head, dtype=bf16),
             SCALE_LOG2,

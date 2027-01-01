@@ -9,14 +9,20 @@ decoder's input RMSNorm.
 
 The roots:
 
-- e norm / h norm: per token, the embedding row (the replicated table:
-  SGLANG_ENABLE_EMBED_REPLICATION) through enorm, the previous hidden state
-  through hnorm, in FP32 rounded once to BF16 (stock fused_eh_norm): ``eh_in``.
+- e / h operands: per token, the embedding row (the replicated table:
+  SGLANG_ENABLE_EMBED_REPLICATION) times enorm's weight, the previous hidden
+  state times hnorm's, in FP32 rounded once to BF16: ``eh_in``. The norms'
+  rsqrt scales (from the rows' sums of squares) are left out: they are per
+  token and half, so they scale the GEMM's FP32 sums at publish instead, and
+  the eh weight stream waits for no norm (stock fused_eh_norm rounds the
+  scaled product: the same BF16 operand and FP32 sums, the scale applied after
+  the rounding instead of before).
 - eh: this rank's 6144 / world eh_proj output rows (column parallel, a row
   slice of the weight, 37.7 MB at TP4) over the whole K = 12288, as FP32
   partials of 12 K chunks.
-- publish: per (token, 128 columns), the chunk-order sum rounded to BF16 (the
-  GEMM's output) into this rank's symmetric slice.
+- publish: per (token, 128 columns), each half's chunk-order sum times its
+  rsqrt scale, their sum rounded to BF16 (the GEMM's output) into this rank's
+  symmetric slice.
 - gather + norm: per token, every rank's slice in rank order: the residual (the
   eh output), and the decoder's input RMSNorm of it.
 
@@ -109,14 +115,16 @@ def glm5_3_draft_eh(
 
     rows, hidden = prev_hidden.shape
     n_local, eh_k = eh_local.shape
-    assert rows <= 8 and eh_k == 2 * hidden
+    assert rows <= 64 and eh_k == 2 * hidden
     dev = prev_hidden.device
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     eps = 1e-5
     norm_n = 1024
     norm_blocks = hidden // norm_n
     chunks = 12
+    half_chunks = 6  # the e half's K chunks, then the h half's
     chunk_k = eh_k // chunks
+    assert half_chunks * chunk_k == hidden
     gather_n = 512
     gather_blocks = n_local // gather_n
     eh_in = torch.empty((rows, eh_k), dtype=torch.bfloat16, device=dev)
@@ -138,36 +146,23 @@ def glm5_3_draft_eh(
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # Sums of squares per (token, 1024-column block): the embedding row's, the
-    # previous hidden state's.
-    for es_t, es_b in hl.tile([rows, norm_blocks], block_size=[1, 1]):
-        es_tok = input_ids[es_t]
-        es_x = hl.load(
-            embed, [es_tok[:, None], (es_b.begin * norm_n + hl.arange(norm_n))[None, :]]
-        ).to(torch.float32)
-        norm_ss[es_t, 0, es_b] = torch.sum(es_x * es_x, dim=1)[:, None]
-    for hs_t, hs_b in hl.tile([rows, norm_blocks], block_size=[1, 1]):
-        hs_x = prev_hidden[hs_t, hs_b.begin * norm_n + hl.arange(norm_n)].to(
-            torch.float32
-        )
-        norm_ss[hs_t, 1, hs_b] = torch.sum(hs_x * hs_x, dim=1)[:, None]
-
-    # e norm / h norm per (token, block): enorm / hnorm in FP32, rounded once
-    # (stock fused_eh_norm).
+    # e / h operands per (token, 1024-column block): the row times its norm's
+    # weight in FP32, rounded once to BF16 (the GEMM operand), and the block's
+    # sum of squares (the row's rsqrt scale applies at publish).
     for en_t, en_b in hl.tile([rows, norm_blocks], block_size=[1, 1]):
         en_tok = input_ids[en_t]
-        en_inv = torch.rsqrt(torch.sum(norm_ss[en_t, 0, :], dim=1) / hidden + eps)
         en_cols = en_b.begin * norm_n + hl.arange(norm_n)
         en_x = hl.load(embed, [en_tok[:, None], en_cols[None, :]]).to(torch.float32)
+        norm_ss[en_t, 0, en_b] = torch.sum(en_x * en_x, dim=1)[:, None]
         eh_in_halves[en_t, 0, en_cols] = (
-            en_x * en_inv[:, None] * enorm[en_cols].to(torch.float32)[None, :]
+            en_x * enorm[en_cols].to(torch.float32)[None, :]
         ).to(torch.bfloat16)
     for hn_t, hn_b in hl.tile([rows, norm_blocks], block_size=[1, 1]):
-        hn_inv = torch.rsqrt(torch.sum(norm_ss[hn_t, 1, :], dim=1) / hidden + eps)
         hn_cols = hn_b.begin * norm_n + hl.arange(norm_n)
         hn_x = prev_hidden[hn_t, hn_cols].to(torch.float32)
+        norm_ss[hn_t, 1, hn_b] = torch.sum(hn_x * hn_x, dim=1)[:, None]
         eh_in_halves[hn_t, 1, hn_cols] = (
-            hn_x * hn_inv[:, None] * hnorm[hn_cols].to(torch.float32)[None, :]
+            hn_x * hnorm[hn_cols].to(torch.float32)[None, :]
         ).to(torch.bfloat16)
 
     # eh: this rank's output rows, FP32 partials of the K chunks.
@@ -181,12 +176,21 @@ def glm5_3_draft_eh(
             )
         eh_parts[eh_c.begin, eh_t, eh_n] = eh_acc.T
 
-    # Publish per (token, 128 columns): the chunk-order sum rounded to BF16.
+    # Publish per (token, 128 columns): each half's chunk-order sum times its
+    # rsqrt scale (enorm's, hnorm's: FP32), their sum rounded to BF16.
     for pb_t, pb_n in hl.tile([rows, n_local], block_size=[1, 128]):
-        pb_x = eh_parts[0, pb_t.begin, pb_n]
-        for pb_c in hl.static_range(1, chunks):
-            pb_x = pb_x + eh_parts[pb_c, pb_t.begin, pb_n]
-        symmetric_eh[pb_t.begin, pb_n] = pb_x.to(torch.bfloat16)
+        pb_tok = pb_t.begin
+        pb_e_inv = torch.rsqrt(torch.sum(norm_ss[pb_tok, 0, :]) / hidden + eps)
+        pb_h_inv = torch.rsqrt(torch.sum(norm_ss[pb_tok, 1, :]) / hidden + eps)
+        pb_e = eh_parts[0, pb_tok, pb_n]
+        for pb_c in hl.static_range(1, half_chunks):
+            pb_e = pb_e + eh_parts[pb_c, pb_tok, pb_n]
+        pb_h = eh_parts[half_chunks, pb_tok, pb_n]
+        for pb_c in hl.static_range(half_chunks + 1, chunks):
+            pb_h = pb_h + eh_parts[pb_c, pb_tok, pb_n]
+        symmetric_eh[pb_tok, pb_n] = (pb_e * pb_e_inv + pb_h * pb_h_inv).to(
+            torch.bfloat16
+        )
 
     hl.pdl_launch_dependents()
     # Gather per (token, 512-column block of a slice): every rank's block (one
