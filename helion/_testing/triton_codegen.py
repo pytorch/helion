@@ -266,6 +266,7 @@ def use_triton_cpu_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
 # The libdevice functions the interpreter runs with NumPy. The result
 # is converted to the return type of the CUDA declaration below.
 _INTERPRETED_LIBDEVICE = (
+    "ceil",
     "copysign",
     "floor",
     "fmod",
@@ -282,7 +283,7 @@ _INTERPRETED_LIBDEVICE = (
 # the float32 forms of these read a subnormal operand as a zero of its sign
 # and return one for a subnormal result (measured on a B200; the float64
 # forms are not flushed).
-_FLUSHED_LIBDEVICE = ("__nv_floorf", "__nv_fmodf")
+_FLUSHED_LIBDEVICE = ("__nv_ceilf", "__nv_floorf", "__nv_fmodf")
 
 
 def _interpret_libdevice(monkeypatch: pytest.MonkeyPatch) -> None:

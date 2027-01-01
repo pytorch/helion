@@ -2193,7 +2193,19 @@ class CompileEnvironment:
         if not self.inline_config_symbols:
             return expr
         free = expr.free_symbols
-        symbols = [symbol for symbol in self.inline_config_symbols if symbol in free]
+        # A tunable traced with an integer default may be selected as a
+        # float in pointwise arithmetic. Let codegen print that selection
+        # with its sign and precision, as it does for a float default.
+        symbols = [
+            symbol
+            for symbol in self.inline_config_symbols
+            if symbol in free
+            and not (
+                (entry := self.config_value_expressions[symbol]).operation == "config"
+                and isinstance(key := entry.arguments[0], str)
+                and isinstance(config[key], float)
+            )
+        ]
         if not symbols:
             return expr
         # pyrefly: ignore [bad-return]

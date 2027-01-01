@@ -48,10 +48,12 @@ from helion._testing.host_scalars import HALFWAY_ARGUMENTS
 from helion._testing.host_scalars import LARGE_WHOLE_ARGUMENTS
 from helion._testing.host_scalars import REFUSED_ROUNDINGS
 from helion._testing.host_scalars import ZERO_ROUNDED_ARGUMENTS
+from helion._testing.host_scalars import conditional_quotient
 from helion._testing.host_scalars import floor_added
 from helion._testing.host_scalars import floor_of_a_quotient
 from helion._testing.host_scalars import host_floor_into_integers
 from helion._testing.host_scalars import host_floor_into_integers_in_python
+from helion._testing.host_scalars import negative_block_quotient
 from helion._testing.host_scalars import pytorch_drops
 from helion._testing.host_scalars import rounded_and_compared
 from helion._testing.host_scalars import rounded_and_compared_in_python
@@ -61,6 +63,8 @@ from helion._testing.host_scalars import rounded_stored_and_inverted_in_python
 from helion._testing.host_scalars import rounded_to_a_decimal
 from helion._testing.host_scalars import rounded_to_the_nearest
 from helion._testing.host_scalars import rounding_arithmetic_into_integers
+from helion._testing.host_scalars import truncated_float_remainder
+from helion._testing.host_scalars import truncated_int_quotient
 from helion._testing.max_min_dim_kernels import extremum_rows
 from helion._testing.max_min_dim_kernels import mean_decomposed_through_max
 from helion.autotuner.accuracy import _chunked_assert_close
@@ -1607,6 +1611,144 @@ class TestPallas(TestCase):
                     self.assertTrue(
                         torch.equal(result, host_floor_into_integers_in_python(x, s))
                     )
+
+    def test_truncation_of_a_quotient_and_a_remainder(self) -> None:
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+
+        def parity(x: torch.Tensor, s: float, r: float) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + math.trunc(s % r) % 2
+            return out
+
+        for fn, cases in (
+            (truncated_int_quotient, ((-7, 3, -2),)),
+            (truncated_float_remainder, ((7.5, 2.0, 1), (2**32 + 0.5, 2.0**33, 2**32))),
+            (parity, ((2**32 + 1.5, 2.0**33, 1), (7.5, -3.0, 1))),
+        ):
+            kernel = helion.kernel(
+                fn,
+                backend="pallas",
+                static_shapes=True,
+                config=helion.Config(block_sizes=[8]),
+            )
+            for a, b, expected in cases:
+                torch.testing.assert_close(
+                    kernel(x, a, b), x + expected, atol=0, rtol=0
+                )
+
+    @parametrize("branch", [False, True])
+    def test_arithmetic_after_truncating_a_float_remainder(self, branch: bool) -> None:
+        def shifted(
+            x: torch.Tensor, s: float, r: float, branch: hl.constexpr
+        ) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                if branch:
+                    if x[0] > 0:
+                        out[tile] = x[tile] + (math.trunc(s % r) + 1)
+                else:
+                    out[tile] = x[tile] + (math.trunc(s % r) + 1)
+            return out
+
+        x = torch.ones(128, device=DEVICE)
+        kernel = helion.kernel(
+            shifted,
+            backend="pallas",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[128]),
+        )
+        # Cross int32 at the addition and at the launch. Near an fp32
+        # midpoint, rounding before the addition changes the result.
+        for s, r in (
+            (7.5, 2.0),
+            (2.0**31 - 1, 2.0**33),
+            (2.0**32, 2.0**33),
+            (2.0**32 + 256, 2.0**33),
+            (-(2.0**32) - 0.5, -(2.0**33)),
+            (2.0**53 + 2**29, 2.0**54),
+            (7.5, -3.0),
+        ):
+            torch.testing.assert_close(
+                kernel(x, s, r, branch), x + (math.trunc(s % r) + 1), atol=0, rtol=0
+            )
+        if branch:
+            torch.testing.assert_close(
+                kernel(-x, 1.0, 0.0, branch), torch.zeros_like(x)
+            )
+        else:
+            with self.assertRaises(ZeroDivisionError):
+                kernel(x, 1.0, 0.0, branch)
+
+    def test_rounded_integer_operands_of_float_fills_and_stores(self) -> None:
+        def fills(x: torch.Tensor, s: float, r: float) -> torch.Tensor:
+            out = torch.empty((4, x.size(0)), dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                k = math.trunc(s % r) + 1
+                out[0, tile] = k
+                out[1, tile] = hl.full([tile], k, dtype=x.dtype)
+                out[2, tile] = x[tile].masked_fill(x[tile] > 0, k)
+                out[3, tile] = x[tile] + ((k * 2 - 1) % 7)
+            return out
+
+        x = torch.ones(128, device=DEVICE)
+        kernel = helion.kernel(
+            fills,
+            backend="pallas",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[128]),
+        )
+        for s in (7.5, 2.0**32 + 256, 2.0**53 + 2**29):
+            r = 2.0**54
+            k = math.trunc(s % r) + 1
+            row = torch.full_like(x, k)
+            expected = torch.stack([row, row, row, x + ((k * 2 - 1) % 7)])
+            torch.testing.assert_close(kernel(x, s, r), expected, atol=0, rtol=0)
+
+    def test_scalar_quotients_under_control_flow(self) -> None:
+        def guarded(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                if n > 0:
+                    out[tile] = x[tile] + math.trunc(n / m)
+                else:
+                    out[tile] = x[tile]
+            return out
+
+        x = torch.ones(8, device=DEVICE)
+        kernel = helion.kernel(
+            guarded,
+            backend="pallas",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[8]),
+        )
+        torch.testing.assert_close(kernel(x, 7, 3), x + 2)
+        torch.testing.assert_close(kernel(x, -7, 0), x)
+        with self.assertRaises(ZeroDivisionError):
+            kernel(x, 7, 0)
+
+        # Only the device can decide this predicate. A bad divisor must
+        # not fail while preparing the arguments of a skipped branch.
+        device_guard = helion.kernel(
+            conditional_quotient,
+            backend="pallas",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[8]),
+        )
+        torch.testing.assert_close(device_guard(x, 7, 3), x + 2)
+        torch.testing.assert_close(device_guard(-x, 7, 0), -x)
+
+    def test_negative_block_quotients(self) -> None:
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        kernel = helion.kernel(
+            negative_block_quotient,
+            backend="pallas",
+            static_shapes=True,
+            config=helion.Config(),
+        )
+        torch.testing.assert_close(
+            kernel(x), torch.stack([x - 1] * 5 + [x - 5]), atol=0, rtol=0
+        )
 
     def test_a_scalar_function_without_a_pallas_form_is_refused(self) -> None:
         # ``round(s, 1)`` would be Inductor's Triton text, a NameError when

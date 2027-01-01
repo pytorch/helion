@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import sys
 from types import ModuleType
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -20,7 +19,9 @@ pytestmark = pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "fixed_end", [False, True], ids=["dynamic-stop", "folded-stop"]
 )
-def test_shifted_tile_end_casts_integer_bounds(fixed_end: bool) -> None:
+def test_shifted_tile_end_casts_integer_bounds(
+    fixed_end: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # FlyDSL refuses debug_dtype_asserts (they are Triton checks), which the
     # dtype-asserts job turns on for every kernel.
     @helion.kernel(backend="flydsl", static_shapes=False, debug_dtype_asserts=False)
@@ -31,7 +32,10 @@ def test_shifted_tile_end_casts_integer_bounds(fixed_end: bool) -> None:
             out[tile, :] = out[tile, :] + tile.end
 
     # Rendering only checks that the SDK can be imported; no ROCm device is needed.
-    with cpu_render_target(), patch.dict(sys.modules, flydsl=ModuleType("flydsl")):
+    # Restore just the stub. Restoring all of sys.modules would unload
+    # lazy compiler imports while leaving their pytree registrations live.
+    monkeypatch.setitem(sys.modules, "flydsl", ModuleType("flydsl"))
+    with cpu_render_target():
         bound = cpu_bind(shifted, (torch.empty(9, 256), fixed_end))
         source = bound.to_code(helion.Config(block_sizes=[4]))
     # Dynamic stops clamp against zero; a fixed stop folds stop - block_size.
@@ -40,7 +44,9 @@ def test_shifted_tile_end_casts_integer_bounds(fixed_end: bool) -> None:
 
 @skipIfRefEagerMark("renders FlyDSL source, which ref mode does not build")
 @pytest.mark.parametrize("columns", [32, 256])
-def test_a_rolled_row_that_a_while_loop_changes_is_refused(columns: int) -> None:
+def test_a_rolled_row_that_a_while_loop_changes_is_refused(
+    columns: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Without a loop over its chunks the 64 threads read elements 0 to 63 of a wide row,
     # and their sum takes all 64 lanes of a narrow one.
     @helion.kernel(backend="flydsl", static_shapes=True, debug_dtype_asserts=False)
@@ -53,7 +59,8 @@ def test_a_rolled_row_that_a_while_loop_changes_is_refused(columns: int) -> None
                 step = step + 1
             out[row] = a.sum(-1)
 
-    with cpu_render_target(), patch.dict(sys.modules, flydsl=ModuleType("flydsl")):
+    monkeypatch.setitem(sys.modules, "flydsl", ModuleType("flydsl"))
+    with cpu_render_target():
         bound = cpu_bind(fn, (torch.empty(4, columns), torch.empty(4)))
         with pytest.raises(helion.exc.NestedDeviceLoopsConflict):
             bound.to_code(helion.Config(block_sizes=[1], reduction_loops=[16]))

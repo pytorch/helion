@@ -7,6 +7,7 @@ import symtable
 import textwrap
 import typing
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import torch
 
@@ -18,7 +19,10 @@ from .host_function import KernelDefinition
 from .tensor_utils import patch_tensor_factories
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     import types
+
+    import sympy
 
     from .compile_environment import CompileEnvironment
 
@@ -80,7 +84,7 @@ class KernelCompiler:
         """
         try:
             hf = self.parse(fn, fake_args, constexpr_args)
-            with hf, self._compilation_context():
+            with hf, self._compilation_context() as observed:
                 self.unroll(hf)
                 if rewrite_ast:
                     hf.backend_rewrote_ast = self.customize_ast(hf)
@@ -93,6 +97,7 @@ class KernelCompiler:
                 resolve_stable_tensor_aliases(hf)
                 self.lower(hf)
                 self.env.check_config_values_unspecialized()
+                hf.compiler_state.guard_quotient_hints(observed)
             return hf
         finally:
             self.env.clear_container_identities()
@@ -231,7 +236,7 @@ class KernelCompiler:
                 warning(exc.NestedTileUnderGridCollapse())
 
     @contextlib.contextmanager
-    def _compilation_context(self) -> typing.Generator[None, None, None]:
+    def _compilation_context(self) -> typing.Generator[set[sympy.Basic], None, None]:
         with (
             # Disable autocast so that compilation reflects the actual dtypes
             # written in the kernel, not the caller's mixed-precision context.
@@ -244,4 +249,24 @@ class KernelCompiler:
             HostFunction._suppress_guards_if_profiler_enabled(self.env),
             torch.device(self.env.device),
         ):
-            yield
+            observed: set[sympy.Basic] = set()
+            shape_env = self.env.shape_env
+            if not shape_env._suppress_guards_tls():
+                yield observed
+                return
+
+            # During profiling there are no guards or replacements to
+            # tell us which int(q) hints a Python consumer read. Observe
+            # evaluations on this trace's ShapeEnv only. Wrapping normal
+            # evaluations would change the reported source of a guard.
+            evaluate: Callable[..., sympy.Basic] = shape_env.evaluate_expr
+
+            def observe(
+                orig_expr: sympy.Basic, *args: object, **kwargs: object
+            ) -> sympy.Basic:
+                result = evaluate(orig_expr, *args, **kwargs)
+                observed.update(orig_expr.free_symbols)
+                return result
+
+            with patch.object(shape_env, "evaluate_expr", observe):
+                yield observed

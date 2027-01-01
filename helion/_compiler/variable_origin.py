@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -317,11 +318,36 @@ class ClosureOrigin(WrappedOrigin):
 
 
 @dataclasses.dataclass
-class ScalarArithmeticOrigin(HostOrigin):
-    """An ordered, non-raising float operation over existing host scalars."""
+class ConfiguredBlockSizeOrigin(HostOrigin):
+    """A configured tile width as a number in the Python wrapper."""
 
-    op: type[ast.operator | ast.unaryop]
+    block_id: int
+
+    def host_str(self) -> str:
+        from .compile_environment import CompileEnvironment
+        from .device_function import DeviceFunction
+        from .host_function import HostFunction
+
+        block = CompileEnvironment.current().block_sizes[self.block_id]
+        config = DeviceFunction.current().config
+        return HostFunction.current().literal_expr(
+            block.from_config_assert(config), config
+        )
+
+
+@dataclasses.dataclass
+class ScalarArithmeticOrigin(HostOrigin):
+    """An ordered operation over existing host scalars."""
+
+    op: type[ast.operator | ast.unaryop | ast.cmpop] | Origin
     operands: tuple[Origin | int | float | bool, ...]
+    integer: bool = False
+
+    @functools.cached_property
+    def guarded(self) -> bool:
+        return self.op in (ast.Div, ast.FloorDiv, ast.Mod) or any(
+            isinstance(arg, Origin) and guarded_arithmetic(arg) for arg in self.operands
+        )
 
     def host_str(self) -> str:
         from .host_function import HostFunction
@@ -336,13 +362,26 @@ class ScalarArithmeticOrigin(HostOrigin):
             else ast.Constant(value=value)
             for value in self.operands
         ]
-        if issubclass(self.op, ast.unaryop):
+        expr: ast.expr
+        if isinstance(self.op, Origin):
+            expr = ast.Call(
+                func=ast.parse(self.op.host_str(), mode="eval").body,
+                args=args,
+                keywords=[],
+            )
+        elif issubclass(self.op, ast.cmpop):
+            expr = ast.Compare(left=args[0], ops=[self.op()], comparators=[args[1]])
+        elif issubclass(self.op, ast.unaryop):
             expr = ast.UnaryOp(op=self.op(), operand=args[0])
         else:
             expr = ast.BinOp(left=args[0], op=self.op(), right=args[1])
         return ast.unparse(expr)
 
     def suggest_var_name(self) -> str:
+        if self.integer:
+            return "host_integer"
+        if isinstance(self.op, type) and issubclass(self.op, ast.cmpop):
+            return "quotient_compare"
         return "host_float"
 
     def depth(self) -> int:
@@ -350,6 +389,34 @@ class ScalarArithmeticOrigin(HostOrigin):
             (value.depth() for value in self.operands if isinstance(value, Origin)),
             default=0,
         )
+
+
+@dataclasses.dataclass
+class ScalarRoundingOrigin(HostOrigin):
+    """An integer computed from the original Python scalar before launch."""
+
+    function: Origin
+    operand: Origin
+
+    def host_str(self) -> str:
+        return f"{self.function.host_str()}({self.operand.host_str()})"
+
+    def suggest_var_name(self) -> str:
+        return "host_integer"
+
+
+def integer_arithmetic(origin: Origin) -> bool:
+    """An integer produced by a host rounding or arithmetic on its result."""
+    return isinstance(origin, ScalarRoundingOrigin) or (
+        isinstance(origin, ScalarArithmeticOrigin) and origin.integer
+    )
+
+
+def guarded_arithmetic(origin: Origin) -> bool:
+    """The wrapper may evaluate this only when the device statement runs."""
+    return isinstance(origin, ScalarRoundingOrigin) or (
+        isinstance(origin, ScalarArithmeticOrigin) and origin.guarded
+    )
 
 
 @dataclasses.dataclass

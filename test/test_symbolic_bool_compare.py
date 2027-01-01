@@ -330,8 +330,6 @@ def _not_of_a_float_comparison_equals_0(
     out: torch.Tensor, x: torch.Tensor, a: float, n: int
 ) -> torch.Tensor:
     for tile in hl.tile(x.size(0)):
-        # Compared with False in place of 0 this would add 1 for a NaN,
-        # where Python adds 0: the value of the `not` is `a <= 5.0`.
         out[0, tile] = x[tile] + ((not (a > 5.0)) == 0)
     return out
 
@@ -340,8 +338,6 @@ def _folded_float_comparisons_equal_1(
     out: torch.Tensor, x: torch.Tensor, a: float, n: int
 ) -> torch.Tensor:
     for tile in hl.tile(x.size(0)):
-        # sympy folds the `|` to `true`: no float is left in the value, and
-        # Python's answer for a NaN is False.
         out[0, tile] = x[tile] + (((a > 5.0) | (a <= 5.0)) == 1)
     return out
 
@@ -371,9 +367,7 @@ def test_a_symbolic_bool_beside_0_or_1_is_refused(
 ) -> None:
     """sympy's ``Eq`` of a relation and an integer is false: the answer would
     be ``False`` for ``==`` and ``True`` for ``!=`` whatever the bool is.
-    Whatever the bool compares: it is not computed from the bool's value,
-    which for a comparison of a float can be wrong for a NaN in ways that the
-    value does not show."""
+    This holds whatever operands the bool compares."""
     _refused(
         function,
         f"`{spelling}` is not supported in device code between a symbolic bool "

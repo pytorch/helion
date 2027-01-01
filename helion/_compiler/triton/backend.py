@@ -210,6 +210,44 @@ class TritonBackend(Backend):
             return self.inductor_op_overrides().constant(value, torch.float32)
         return super().scalar_literal_expr(value)
 
+    @property
+    def double_tunable_math(self) -> bool:
+        from torch._inductor.utils import device_supports_fp64
+
+        from ..compile_environment import CompileEnvironment
+
+        return device_supports_fp64(CompileEnvironment.current().device)
+
+    @property
+    def host_tunable_math(self) -> bool:
+        return self.uses_triton_compiler and not self.double_tunable_math
+
+    def scalar_float_operand_ast(
+        self, x: ast.AST, value: torch.SymFloat | float, *, computes_in_float64: bool
+    ) -> ast.AST:
+        from ..scalar_expressions import mixed_tunable_float
+
+        if (
+            not computes_in_float64
+            and isinstance(value, torch.SymFloat)
+            and mixed_tunable_float(value.node.expr)
+        ):
+            # Narrow the completed scalar sum before tensor arithmetic.
+            return self.cast_ast(x, torch.float32)
+        # A residual scalar operation on a quotient can have a double
+        # result. Do not widen fp32 tensor arithmetic or a loop carry.
+        if not computes_in_float64 and isinstance(value, torch.SymFloat):
+            from ..device_function import DeviceFunction
+
+            fn = DeviceFunction.current()
+            if fn.quotient_arguments:
+                expr = value._sympy_()
+                if not expr.is_Symbol and not expr.free_symbols.isdisjoint(
+                    fn.quotient_arguments
+                ):
+                    return self.cast_ast(x, torch.float32)
+        return x
+
     def exchanged_node_operands(
         self,
         cg: CodegenInterface,
@@ -218,7 +256,10 @@ class TritonBackend(Backend):
     ) -> dict[torch.fx.Node, ast.AST]:
         from ..compile_environment import CompileEnvironment
 
-        if not CompileEnvironment.current().tunable_values:
+        if (
+            not CompileEnvironment.current().tunable_values
+            and not cg.device_function.quotient_arguments
+        ):
             return {}
         from .overrides import config_float_operands
 
@@ -1099,6 +1140,20 @@ class TritonBackend(Backend):
 
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
         return f"tl.cast({expr_str}, {dtype_str})"
+
+    @property
+    def _lift_host_division(self) -> bool:
+        return self.codegen_name == "triton"
+
+    @property
+    def _checks_scalar_errors(self) -> bool:
+        # TileIR shares the Triton frontend and its device_error_stmt,
+        # including for the existing scale preconditions.
+        return True
+
+    @property
+    def _scalar_integer_range(self) -> tuple[int, int]:
+        return -(2**63), 2**64
 
     @property
     def integer_quotient_truncates(self) -> bool:
@@ -3010,6 +3065,16 @@ class TileIRHandlerOpOverrides(TritonHandlerOpOverrides):
 
 class TileIRBackend(TritonBackend):
     """TileIR code generation backend (extends Triton)."""
+
+    @property
+    def _rounds_scalars_on_host(self) -> bool:
+        return True
+
+    def _device_scalar_rounding(self, *, rounded: str, operand: str) -> str:
+        # The float-to-integer cast already truncates toward zero.
+        if rounded != "trunc":
+            operand = f"tl.{rounded}({operand})"
+        return f"tl.cast({operand}, tl.int64)"
 
     @property
     def name(self) -> str:

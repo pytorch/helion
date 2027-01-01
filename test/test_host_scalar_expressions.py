@@ -9,8 +9,12 @@ kernels on a GPU.
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 import functools
 import math
+import operator
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -21,11 +25,13 @@ import torch
 from torch._inductor.codegen.triton import TritonPrinter
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.utils._sympy.functions import CeilToInt
+from torch.utils._sympy.functions import FloatTrueDiv
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import FloorToInt
 from torch.utils._sympy.functions import IntTrueDiv
 from torch.utils._sympy.functions import PythonMod
 from torch.utils._sympy.functions import RoundToInt
+from torch.utils._sympy.functions import ToFloat
 from torch.utils._sympy.functions import TruncToFloat
 from torch.utils._sympy.functions import TruncToInt
 
@@ -36,12 +42,16 @@ from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute.printer import cute_texpr
 from helion._compiler.flydsl.backend import FlyDSLBackend
 from helion._compiler.host_function import FloatSymbol
+from helion._compiler.host_function import HostFunction
 from helion._compiler.host_function import named_symbol
 from helion._compiler.metal.msl_ast_walker import _ast_expr_to_msl
 from helion._compiler.metal.printer import _SignedIndexPrinter
 from helion._compiler.metal.printer import metal_texpr
 from helion._compiler.pallas.printer import pallas_texpr
+from helion._compiler.scalar_expressions import FloatAdd
+from helion._compiler.scalar_expressions import FloatMul
 from helion._compiler.triton import printer as triton_printer
+from helion._compiler.type_info import NumericType
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEagerMark
@@ -51,37 +61,51 @@ from helion._testing.cpu_generated_code import run_on_cpu
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.host_scalars import DECIMAL_ARGUMENTS
+from helion._testing.host_scalars import QUOTIENT_ARGUMENTS
 from helion._testing.host_scalars import REFUSED_ROUNDINGS
+from helion._testing.host_scalars import compare_quotient
+from helion._testing.host_scalars import conditional_quotient
+from helion._testing.host_scalars import device_quotient_rows
 from helion._testing.host_scalars import extent_of_a_rounded_argument
+from helion._testing.host_scalars import float_divmod_readers
+from helion._testing.host_scalars import float_divmod_readers_in_python
+from helion._testing.host_scalars import float_floor_rows
 from helion._testing.host_scalars import floats_computed_by_the_host
 from helion._testing.host_scalars import floor_of_a_min_of_float_scalars
 from helion._testing.host_scalars import floor_of_a_quotient
 from helion._testing.host_scalars import floor_of_an_int_quotient
 from helion._testing.host_scalars import index_bound_and_condition
+from helion._testing.host_scalars import integer_quotient_readers
+from helion._testing.host_scalars import integer_quotient_readers_in_python
 from helion._testing.host_scalars import max_of_a_float_and_an_int
 from helion._testing.host_scalars import min_and_max_of_int_scalars
 from helion._testing.host_scalars import min_of_float_scalars
+from helion._testing.host_scalars import negative_block_quotient
 from helion._testing.host_scalars import power_computed_by_the_host
 from helion._testing.host_scalars import power_of_arguments
 from helion._testing.host_scalars import power_of_integer_arguments
 from helion._testing.host_scalars import quotient_rounded_to_a_decimal
 from helion._testing.host_scalars import rounded_and_compared
+from helion._testing.host_scalars import rounded_and_compared_in_python
 from helion._testing.host_scalars import rounded_by_the_host
 from helion._testing.host_scalars import rounded_for_floats
 from helion._testing.host_scalars import rounded_for_integers
 from helion._testing.host_scalars import rounded_into_a_compare_and_swap
 from helion._testing.host_scalars import rounded_into_an_atomic
+from helion._testing.host_scalars import rounded_scalar_rows
 from helion._testing.host_scalars import rounded_to_a_decimal
 from helion._testing.host_scalars import rounded_to_the_nearest
 from helion._testing.host_scalars import signed_arithmetic_beside_a_float
 from helion._testing.host_scalars import square_of_an_integer_argument
 from helion._testing.host_scalars import truncated_float_remainder
 from helion._testing.host_scalars import truncated_int_quotient
+from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
 pytestmark = [
@@ -119,11 +143,7 @@ def _inductor_rounding(rounding: str, operand: str) -> str:
     return text.replace("operand", operand)
 
 
-_TILEIR_KEEPS_THE_SCALAR = (
-    "TileIR does not round a float scalar (it stays unrounded, or is a "
-    "libdevice call that TileIR's compiler fails on): KNOWN_GAPS.md, "
-    "float-scalar-rounding-without-libdevice"
-)
+_TRITON_ROUNDING_TEXT = "TileIR computes these roundings in the host wrapper"
 
 
 @functools.cache
@@ -132,7 +152,7 @@ def _rounded_and_compared_code() -> str:
 
 
 @onlyBackends(["triton"])
-@skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+@skipIfTileIR(_TRITON_ROUNDING_TEXT)
 def test_a_float_argument_s_roundings_reach_the_code() -> None:
     # The argument's symbol was named as an integer, and a PyTorch that
     # takes the rounding of an integer symbol for the integer dropped it:
@@ -156,7 +176,7 @@ def test_a_float_argument_s_roundings_reach_the_code() -> None:
 
 
 @onlyBackends(["triton"])
-@skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+@skipIfTileIR(_TRITON_ROUNDING_TEXT)
 def test_a_float_takes_a_rounding_with_no_integer_in_between() -> None:
     # An int64 does not hold a whole float from 2**63, for which the kernel
     # was right while the rounding was dropped.  Where a float takes one
@@ -206,12 +226,11 @@ def test_a_float_takes_a_rounding_with_no_integer_in_between() -> None:
     code = _code(rounded_to_the_nearest, (x, 1.5))
     nearest = "libdevice.nearbyint(tl.cast(s, tl.float64)) + 0.0"
     assert f"tl.cast({nearest}, tl.float32)" in code
-    # An ``int`` argument's quotient keeps Inductor's text as it did: its
-    # helper's path for an integer is exact, and a cast to float64 is not
-    # (a quotient of integers is a float32 there: KNOWN_GAPS.md,
-    # int-quotient-divided-in-float32).
+    # The wrapper floors the Python quotient before the ABI can narrow it.
     code = _code(floor_of_an_int_quotient, (x, 3))
-    assert f"floor = {_inductor_rounding('floor', 'n / 2')}" in code
+    assert "scalar_value = n / 2" in code
+    assert ".floor(scalar_value)" in code
+    assert "rounding_to_int" not in code
 
 
 @onlyBackends(["triton", "cute"])
@@ -232,6 +251,112 @@ def test_a_float_argument_s_comparisons_reach_the_code() -> None:
     assert "ne = s != 1.5" in code
 
 
+def _negate_float_comparison(a: float) -> bool:
+    return torch.sym_not(a > 5.0)
+
+
+def _float_predicates(x: torch.Tensor, a: float) -> torch.Tensor:
+    out = torch.empty([13, x.size(0)], dtype=x.dtype, device=x.device)
+    for t in hl.tile(x.size(0)):
+        p = a > 5.0
+        q = a <= 5.0
+        out[0, t] = x[t] + p
+        out[1, t] = x[t] + (not q)
+        out[2, t] = x[t] + (p ^ True)
+        out[3, t] = x[t] + _negate_float_comparison(a)
+        out[4, t] = x[t] + (p | q)
+        out[5, t] = x[t] + (p or q)
+        out[6, t] = x[t] + (p ^ q)
+        out[7, t] = x[t] + (not (a >= 5.0))
+        out[8, t] = x[t] + (not (a < 5.0) and not (a >= 5.0))
+        out[9, t] = x[t] + (a == a)
+        out[10, t] = x[t] + (a != a)
+        out[11, t] = x[t] + (a <= a)
+        out[12, t] = x[t] + (a >= a)
+    return out
+
+
+@onlyBackends(["triton", "cute", "pallas"])
+def test_float_comparisons_keep_unordered_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _get_backend()
+    x = torch.arange(16, dtype=torch.float32)
+    if backend == "pallas":
+        kernel = helion.kernel(
+            _float_predicates,
+            backend="pallas",
+            static_shapes=True,
+            pallas_interpret=True,
+            config=helion.Config(block_sizes=[16]),
+        )
+    else:
+        with cpu_render_target():
+            bound = cpu_bind(
+                helion.kernel(_float_predicates, static_shapes=True), (x, 5.0)
+            )
+            code = bound.to_code(bound.config_spec.default_config())
+            # The equality proof used at control-flow joins must account
+            # for NaN too. Check the actual values the frontend traced.
+            with bound.env:
+                values = {
+                    n.target: n.meta["val"]
+                    for graph in bound.host_function.device_ir.graphs
+                    for n in graph.graph.nodes
+                    if isinstance(n.meta.get("val"), torch.SymBool)
+                    and n.args[-1:] == (5.0,)
+                }
+                assert not NumericType.known_equal(
+                    values[operator.gt], torch.sym_not(values[operator.le])
+                )
+    for a in (math.nan, -math.inf, 5.0, 6.0, math.inf):
+        p, q = a > 5.0, a <= 5.0
+        rows = [
+            p,
+            not q,
+            p ^ True,
+            not p,
+            p | q,
+            p or q,
+            p ^ q,
+            not (a >= 5.0),
+            not (a < 5.0) and not (a >= 5.0),
+            a == a,
+            a != a,
+            a <= a,
+            a >= a,
+        ]
+        expected = x + torch.tensor(rows)[:, None]
+        actual = (
+            kernel(x, a)
+            if backend == "pallas"
+            else run_on_cpu(backend, code, (x, a), tmp_path, monkeypatch)
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@onlyBackends(["triton", "cute"])
+def test_negated_float_comparison_in_while(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def apply(x: torch.Tensor, a: float, stop: float) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            b = a
+            v = x[t]
+            while torch.sym_not(b <= 5.0):
+                v = v + 1
+                b = stop
+            out[t] = v
+        return out
+
+    x = torch.zeros(16)
+    code = _code(apply, (x, 6.0, 4.0))
+    for a in (math.nan, 5.0):
+        actual = run_on_cpu(_get_backend(), code, (x, a, 4.0), tmp_path, monkeypatch)
+        torch.testing.assert_close(actual, x + (not (a <= 5.0)))
+
+
 @onlyBackends(["triton", "cute"])
 def test_a_float_that_the_host_computes_is_an_argument() -> None:
     # ``s // r`` and ``float(math.ceil(s))`` in host statements are floats
@@ -250,7 +375,7 @@ def test_a_float_that_the_host_computes_is_an_argument() -> None:
 
 
 @onlyBackends(["triton"])
-@skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+@skipIfTileIR(_TRITON_ROUNDING_TEXT)
 def test_a_rounded_argument_is_a_bound_and_a_condition_in_the_code() -> None:
     # The bound was the float itself where PyTorch dropped the rounding of
     # an integer symbol, and the condition was ``if False:``.
@@ -366,38 +491,146 @@ def test_the_float_truncation_takes_the_float_type_of_the_environment() -> None:
         assert text == form.replace("TYPE", float_type)
 
 
-def test_tileir_keeps_a_float_scalar_s_rounding_as_it_was() -> None:
-    # TileIR's compiler fails on the libdevice calls of a rounding.  Where
-    # PyTorch dropped the rounding while the scalar's symbol was named an
-    # integer, the floor, ceiling and truncation of a float scalar stay the
-    # scalar there, as on every backend before (KNOWN_GAPS.md,
-    # float-scalar-rounding-without-libdevice); where it kept the rounding,
-    # the text is Inductor's, on which TileIR fails as before.  Printed
-    # without TileIR's driver, which selecting the backend asks for.
-    s, r = FloatSymbol("s"), FloatSymbol("r")
-    remainder = "triton_helpers.remainder_integer(s, r)"
+def test_tileir_rounds_device_scalars_without_libdevice() -> None:
     backend = get_backend_class("tileir")()
     environment = SimpleNamespace(backend=backend, device=torch.device("cpu"))
     with patch.object(CompileEnvironment, "current", return_value=environment):
         printer = triton_printer.HelionTritonPrinter()
+        # A preserved operand that reduced to s used to take that same
+        # path. Never introduce a libdevice call on the builds that
+        # elided the rounding.
+        s, r = FloatSymbol("s"), FloatSymbol("r")
+        preserved = FloatAdd(FloatAdd(s, r), FloatMul(-1, r))
+        assert "libdevice" not in printer.doprint(CeilToInt(preserved))
         for name, rounding in _ROUNDINGS.items():
-            # The scalar, and a remainder of scalars, whose helper calls no
-            # libdevice: each beside what it was as an integer.
-            for operand, integer, text in (
-                (s, _N, "s"),
-                (PythonMod(s, r), PythonMod(_N, _M), remainder),
-            ):
-                if isinstance(rounding(integer), rounding):
-                    text = _inductor_rounding(name, f"tl.cast({text}, tl.float64)")
-                assert printer.doprint(rounding(operand)) == text
-        # A rounding that PyTorch kept for integers is Inductor's text,
-        # which TileIR fails on as before, and so is ``round(s)``.
-        kept = printer.doprint(FloorToInt(2 * s))
-        assert kept == _inductor_rounding("floor", "tl.cast(2*s, tl.float64)")
-        assert printer.doprint(RoundToInt(s)) == "libdevice.llrint(s).to(tl.int64)"
-        # Among float tensors TileIR has no float rounding either: the
-        # operand is what the printer writes.
-        assert not backend.rounds_floats_as_floats
+            operand = "s" if name == "trunc" else f"tl.{name}(s)"
+            assert (
+                printer.doprint(rounding(FloatSymbol("s")))
+                == f"tl.cast({operand}, tl.int64)"
+            )
+        # A device offset prevents host evaluation. These are still
+        # fp32 divisions (KNOWN_GAPS.md, float-arguments-read-as-fp32).
+        quotient = FloatTrueDiv(FloatSymbol("s"), ToFloat(_N + 1))
+        division = printer.doprint(quotient)
+        assert printer.doprint(TruncToInt(quotient)) == f"tl.cast({division}, tl.int64)"
+        assert (
+            printer.doprint(CeilToInt(quotient))
+            == f"tl.cast(tl.ceil({division}), tl.int64)"
+        )
+
+
+@pytest.mark.parametrize("backend", ["tileir", "flydsl"])
+def test_rounding_without_libdevice(
+    backend: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ENABLE_TILE", "1")
+    x = torch.zeros(4, 256)
+    kernel = helion.kernel(
+        rounded_scalar_rows,
+        backend=backend,
+        static_shapes=True,
+        debug_dtype_asserts=False,
+    )
+    monkeypatch.setitem(sys.modules, "flydsl", ModuleType("flydsl"))
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x, 1.5))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "libdevice" not in code and "rounding_to_int" not in code
+    wrapper = _recorded_wrapper(code, "host_integer")
+    for s in (1.5, -1.5, 3.0, 1 + 2**-30):
+        values = wrapper(x, s)
+        assert values == [math.floor(s), math.ceil(s), math.trunc(s)]
+        assert all(type(v) is int for v in values)
+        if backend == "tileir":
+            actual = run_on_cpu("triton", code, (x, s), tmp_path, monkeypatch)
+            expected = x + math.floor(s) + math.ceil(s) + 2 * math.trunc(s)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        else:
+            with pytest.raises(ValueError):
+                wrapper(x, math.nan)
+
+
+def _recorded_wrapper(
+    code: str, prefix: str | tuple[str, ...]
+) -> Callable[..., list[object]]:
+    # Execute the generated wrapper with a recording launcher. No driver
+    # or SDK is needed to check the actual runtime values and their types.
+    tree = ast.parse(code)
+    device = next(node for node in tree.body if isinstance(node, ast.FunctionDef))
+    parameters = [arg.arg for arg in device.args.args]
+    wrapper = tree.body[-1]
+    assert isinstance(wrapper, ast.FunctionDef)
+    tree.body = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.Import) and n.names[0].name in ("builtins", "math")
+    ]
+    tree.body.append(wrapper)
+    scope = {
+        "torch": torch,
+        device.name: None,
+        "_default_launcher": None,
+        "_default_flydsl_launcher": None,
+        "_default_metal_launcher": None,
+    }
+    exec(compile(tree, "<scalar wrapper>", "exec"), scope)
+    values: list[object] = []
+
+    def record(*args: object, **kwargs: object) -> None:
+        values.extend(
+            v for k, v in zip(parameters, args[2:], strict=True) if k.startswith(prefix)
+        )
+
+    def call(*args: object) -> list[object]:
+        values.clear()
+        scope[wrapper.name](*args, _launcher=record)
+        return values
+
+    return call
+
+
+@pytest.mark.parametrize("backend", ["tileir", "flydsl"])
+def test_scalar_floor_division_without_libdevice(
+    backend: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ENABLE_TILE", "1")
+    x = torch.ones(4, 256)
+    kernel = helion.kernel(
+        float_floor_rows, backend=backend, static_shapes=True, debug_dtype_asserts=False
+    )
+    monkeypatch.setitem(sys.modules, "flydsl", ModuleType("flydsl"))
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x, 1.0, 0.1))
+        code = bound.to_code(helion.Config(block_sizes=[4]))
+    wrapper = _recorded_wrapper(code, "host_float")
+    for s, r in ((1.0, 0.1), (7.0, 0.1), (7.5, -3.0)):
+        assert wrapper(x, s, r) == [s // r]
+        if backend == "tileir":
+            actual = run_on_cpu("triton", code, (x, s, r), tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, x + s // r, rtol=0, atol=0)
+    with pytest.raises(ZeroDivisionError):
+        wrapper(x, 1.0, 0.0)
+
+
+def test_tileir_uses_the_original_integer_in_a_comparison_beside_float_reads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ENABLE_TILE", "1")
+    x = torch.ones(8)
+    kernel = helion.kernel(
+        rounded_and_compared,
+        backend="tileir",
+        static_shapes=True,
+        debug_dtype_asserts=False,
+    )
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x, 1.5))
+        code = bound.to_code(bound.config_spec.default_config())
+    for s in (1.5, -1.5, 2.0**65):
+        actual = run_on_cpu("triton", code, (x, s), tmp_path, monkeypatch)
+        torch.testing.assert_close(
+            actual, rounded_and_compared_in_python(x, s), rtol=0, atol=0
+        )
 
 
 def test_a_float_scalar_s_rounding_is_the_backend_s_where_pytorch_dropped_it() -> None:
@@ -590,6 +823,96 @@ def test_metal_refuses_a_scalar_function_it_has_no_text_for() -> None:
             bound.to_code(bound.config_spec.default_config())
 
 
+def test_metal_can_skip_an_invalid_division() -> None:
+    x = torch.ones(8)
+    kernel = helion.kernel(conditional_quotient, backend="metal", static_shapes=True)
+    bound = kernel.bind((x, -7, 3))
+    wrapper = _recorded_wrapper(
+        bound.to_code(bound.config_spec.default_config()), "host_integer"
+    )
+    assert wrapper(x, -7, 3) == [-2]
+    assert wrapper(-x, -7, 0) == [0]
+
+
+def test_metal_can_skip_a_comparison_of_an_invalid_division() -> None:
+    def compare(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            if x[0] > 0:
+                out[tile] = x[tile] + (math.trunc(n / m) > 1)
+            else:
+                out[tile] = x[tile]
+        return out
+
+    x = torch.ones(8)
+    bound = helion.kernel(compare, backend="metal", static_shapes=True).bind((x, 7, 3))
+    wrapper = _recorded_wrapper(
+        bound.to_code(bound.config_spec.default_config()), "quotient_compare"
+    )
+    # The Metal launcher accepts int and float by value. A bool would
+    # be rejected before the device could skip the branch.
+    for args, expected in (((-x, 7, 0), 0), ((x, 7, 3), 1)):
+        values = wrapper(*args)
+        assert values == [expected] and type(values[0]) is int
+
+
+def _conditional_rows(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if tile.begin == 4:
+            out[tile, :] = x[tile, :] + math.trunc(n / m)
+        else:
+            out[tile, :] = x[tile, :]
+    return out
+
+
+@pytest.mark.parametrize("rows", [4, 8])
+def test_flydsl_traps_a_failed_division_only_in_the_reading_tile(
+    rows: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(rows, 256)
+    kernel = helion.kernel(
+        _conditional_rows,
+        backend="flydsl",
+        static_shapes=True,
+        debug_dtype_asserts=False,
+    )
+    monkeypatch.setitem(sys.modules, "flydsl", ModuleType("flydsl"))
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x, -7, 3))
+        code = bound.to_code(helion.Config(block_sizes=[4]))
+    # The first tile skips the division. The second (if present) must
+    # trap before reading the placeholder, only when the division failed.
+    wrapper = _recorded_wrapper(code, ("scalar_failed", "host_integer"))
+    assert wrapper(x, 7, 0) == [True, 0]
+    assert wrapper(x, -7, 3) == [False, -2]
+    assert "from flydsl._mlir.dialects import llvm as _flydsl_llvm" in code
+    branch, check = (n for n in ast.walk(ast.parse(code)) if isinstance(n, ast.If))
+    assert check in branch.body
+    assert ast.unparse(check) == "if scalar_failed:\n    _flydsl_llvm.intr_trap()"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_flydsl_narrows_a_double_only_for_the_tensor_operand(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = helion.kernel(
+        device_quotient_rows,
+        backend="flydsl",
+        static_shapes=True,
+        debug_dtype_asserts=False,
+    )
+    x = torch.ones(4, 256, dtype=dtype)
+    s = 1.0 - 2**-30
+    monkeypatch.setitem(sys.modules, "flydsl", ModuleType("flydsl"))
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x, s))
+        code = bound.to_code(helion.Config(block_sizes=[4]))
+    assert _recorded_wrapper(code, "s")(x, s) == [s]
+    assert "fmath.trunc(s / " in code
+    assert ("fx.Float32(s)" in code) == (dtype == torch.float32)
+
+
 def test_flydsl_refuses_a_scalar_function_it_has_no_text_for() -> None:
     # A FlyDSL module has no ``tl_math``, ``triton_helpers`` or ``libdevice``.
     with cpu_render_target():
@@ -600,25 +923,25 @@ def test_flydsl_refuses_a_scalar_function_it_has_no_text_for() -> None:
     ):
         backend.sympy_printer_expr(sympy.Abs(s))
     assert backend.sympy_printer_expr(2 * s) == "2*s"
-    # Where PyTorch dropped the rounding of an integer symbol, the floor of
-    # a float scalar was the scalar, and stays it (KNOWN_GAPS.md,
-    # float-scalar-rounding-without-libdevice); where it kept the rounding,
-    # the floor was text that names ``libdevice``, as ``round(s)`` was.
+    # Any residual device operation uses native math, even on versions
+    # of PyTorch that simplify roundings of integer symbols.
     environment = SimpleNamespace(backend=backend, device=torch.device("cpu"))
     with patch.object(CompileEnvironment, "current", return_value=environment):
-        floor = FloorToInt(FloatSymbol("s"))
-        if _DROPS_AN_INTEGER_S_ROUNDING:
-            assert backend.sympy_printer_expr(floor) == "s"
-        else:
-            with pytest.raises(
-                exc.BackendUnsupported,
-                match=r"'flydsl'.*scalar expression FloorToInt",
-            ):
-                backend.sympy_printer_expr(floor)
+        for name, rounding in _ROUNDINGS.items():
+            rendered = backend.sympy_printer_expr(rounding(FloatSymbol("s")))
+            assert rendered == f"fmath.{name}(s).to(fx.Int64)"
         with pytest.raises(
             exc.BackendUnsupported, match=r"'flydsl'.*scalar expression RoundToInt"
         ):
             backend.sympy_printer_expr(RoundToInt(FloatSymbol("s")))
+        quotient = FloatTrueDiv(FloatSymbol("s"), FloatSymbol("r"))
+        with pytest.raises(exc.BackendUnsupported, match="FloorToInt"):
+            backend.sympy_printer_expr(ToFloat(FloorToInt(quotient)))
+        residual = FloatTrueDiv(FloatSymbol("s"), ToFloat(_N + 1))
+        division = backend.sympy_printer_expr(residual)
+        for name in ("ceil", "trunc"):
+            rendered = backend.sympy_printer_expr(_ROUNDINGS[name](residual))
+            assert rendered == f"fmath.{name}({division}).to(fx.Int64)"
         # The rounding of a remainder is refused with or without the
         # rounding around it: the remainder's text names ``triton_helpers``,
         # as it did.
@@ -678,7 +1001,7 @@ def test_a_min_and_a_max_of_int_scalars_bind() -> None:
 
 
 def test_pytorch_rewrites_two_truncations_of_scalars() -> None:
-    # KNOWN_GAPS.md, scalar-truncation-rewritten-before-lowering: what
+    # The upstream rewrites the compiler has to avoid. This is what
     # Helion is handed for ``math.trunc(n / m)`` of ints and for
     # ``math.trunc(s % r)`` of floats.  The first is rewritten when an
     # expression is simplified, the second when it is built, by a PyTorch
@@ -700,27 +1023,569 @@ def test_pytorch_rewrites_two_truncations_of_scalars() -> None:
     assert isinstance(CeilToInt(PythonMod(s, r)), CeilToInt)
 
 
-@onlyBackends(["triton"])
-def test_a_truncation_that_pytorch_rewrites_computes_another_number(
+@onlyBackends(["triton", "cute"])
+def test_truncation_of_an_integer_quotient_and_a_float_remainder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # KNOWN_GAPS.md, scalar-truncation-rewritten-before-lowering.
     x = torch.arange(8, dtype=torch.float32)
-    # ``math.trunc(-7 / 3)`` is -2; the kernel divides with a floor: -3.
-    code = _code(truncated_int_quotient, (x, -7, 3))
-    assert "triton_helpers.div_floor_integer(n, m)" in code
-    result = run_on_cpu("triton", code, (x, -7, 3), tmp_path, monkeypatch)
-    torch.testing.assert_close(result, x - 3)
+    backend = _get_backend()
+    for fn, pairs in (
+        (truncated_int_quotient, ((-7, 3), (7, -3), (9, 2))),
+        (truncated_float_remainder, ((7.5, 2.0), (7.5, -3.0), (-1.5, 3.0))),
+    ):
+        code = _code(fn, (x, *pairs[0]))
+        for a, b in pairs:
+            value = a / b if fn is truncated_int_quotient else a % b
+            result = run_on_cpu(backend, code, (x, a, b), tmp_path, monkeypatch)
+            torch.testing.assert_close(result, x + math.trunc(value), rtol=0, atol=0)
+
+
+@onlyBackends(["triton"])
+def test_integer_division_before_conversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(8, dtype=torch.float64)
+    code = _code(integer_quotient_readers, (x, -7, 3))
+    assert ast.unparse(ast.parse(code)).count(" = n / m\n") == 1
+    assert "bitcast=True" in code
+    for n, m in QUOTIENT_ARGUMENTS:
+        args = (x, n, m)
+        result = run_on_cpu("triton", code, args, tmp_path, monkeypatch)
+        torch.testing.assert_close(
+            result, integer_quotient_readers_in_python(*args), rtol=0, atol=0
+        )
+
+
+@onlyBackends(["triton"])
+def test_float_floor_division_is_not_floor_of_quotient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(8, dtype=torch.float64)
+    code = _code(float_divmod_readers, (x, 1.0, 0.1))
+    for s, r in (
+        (1.0, 0.1),
+        (7.0, 0.1),
+        (2.5, 0.1),
+        (0.7, 0.1),
+        (-1.0, 0.1),
+        (7.5, -3.0),
+        (-0.0, 1.0),
+        (0.0, -1.0),
+    ):
+        args = (x, s, r)
+        result = run_on_cpu("triton", code, args, tmp_path, monkeypatch)
+        expected = float_divmod_readers_in_python(*args)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        assert isinstance(result, torch.Tensor)
+        assert torch.equal(result.signbit(), expected.signbit())
+
+
+@onlyBackends(["triton"])
+def test_compare_both_sides_in_the_same_precision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.zeros(8)
+    code = _code(compare_quotient, (x, 7, 3, 7 / 3, 1.0))
+    assert ast.unparse(ast.parse(code).body[-1]).count(" = s / r\n") == 1
+    for s, r in (
+        (7 / 3, 1.0),
+        (math.nextafter(7 / 3, math.inf), 1.0),
+        (7.0, 3.0),
+        (math.nextafter(7.0, math.inf), 3.0),
+    ):
+        result = run_on_cpu("triton", code, (x, 7, 3, s, r), tmp_path, monkeypatch)
+        compare = x + (s / r == 7 / 3)
+        expected = torch.stack(
+            [x + (s == 7 / 3), x + 1, x + math.floor(7 / 3 - s), compare, compare]
+        )
+        torch.testing.assert_close(result, expected)
+
+
+def _unrolled_quotient(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for _ in hl.static_range(int(n / m)):
+            acc = acc + 1
+        out[tile] = acc
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+def test_an_explicit_integer_quotient_can_still_be_unrolled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.arange(8, dtype=torch.float32)
+    kernel = helion.kernel(_unrolled_quotient, static_shapes=True)
+    with cpu_render_target():
+        for n, m in ((7, 3), (11, 3), (7, 2)):
+            args = (x, n, m)
+            bound = kernel.bind(args)
+            code = bound.to_code(bound.config_spec.default_config())
+            result = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+            torch.testing.assert_close(result, x + int(n / m))
+
+
+def _stored_quotient(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = n / m
+    return out
+
+
+@onlyBackends(["triton"])
+def test_quotient_precision_at_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for dtype in (torch.int64, torch.float32):
+        x = torch.zeros(8, dtype=dtype)
+        args = (x, 2**24 + 1, 1)
+        code = _code(_stored_quotient, args)
+        # No fp64 transport for the ordinary fp32 path.
+        assert ("bitcast=True" in code) == (dtype is torch.int64)
+        actual = run_on_cpu("triton", code, args, tmp_path, monkeypatch)
+        torch.testing.assert_close(
+            actual, torch.full_like(x, 2**24 + 1), rtol=0, atol=0
+        )
+
+
+def _skipped_divisions(
+    x: torch.Tensor, n: int, m: int, s: float, r: float
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if x[0] > 0:
+            out[tile] = (
+                torch.add(x[tile], x[tile], alpha=n / m)
+                + math.trunc(n / m)
+                + s // r
+                + torch.sym_int(s % r)
+            )
+        else:
+            out[tile] = x[tile]
+    return out
+
+
+@onlyBackends(["triton"])
+def test_divisions_in_a_skipped_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(8)
+    args = (x, -7, 3, 7.5, 2.0)
+    code = _code(_skipped_divisions, args)
+    result = run_on_cpu("triton", code, (-x, -7, 0, 7.5, 0.0), tmp_path, monkeypatch)
+    torch.testing.assert_close(result, -x)
+    result = run_on_cpu("triton", code, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, x + x * (-7 / 3) - 2 + 3 + 1)
+
+
+@onlyBackends(["triton", "cute"])
+def test_truncation_of_a_negative_block_width_quotient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.arange(8, dtype=torch.float32)
+    code = _code(negative_block_quotient, (x,))
+    result = run_on_cpu(_get_backend(), code, (x,), tmp_path, monkeypatch)
+    torch.testing.assert_close(result, torch.stack([x - 1] * 5 + [x - 5]))
+
+
+def _configured_quotients(x: torch.Tensor, n: int) -> torch.Tensor:
+    out = torch.empty((2, x.size(0)), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[0, tile] = x[tile] * (n / (tile.block_size - 1))
+        out[1, tile] = x[tile] + int((tile.block_size - n) / 3)
+    return out
+
+
+@onlyBackends(["triton"])
+def test_configured_width_and_runtime_argument_keep_their_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(8, dtype=torch.float64)
+    kernel = helion.kernel(_configured_quotients, static_shapes=True)
+    with cpu_render_target():
+        bound = kernel.bind((x, 7))
+        for width in (4, 8):
+            code = bound.to_code(helion.Config(block_sizes=[width]))
+            for n in (7, 9, 2**53 + 1):
+                assert kernel.bind((x, n)) is bound
+                actual = run_on_cpu("triton", code, (x, n), tmp_path, monkeypatch)
+                expected = torch.stack(
+                    [x * (n / (width - 1)), x + int((width - n) / 3)]
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _static_consumers(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile] + (4, 9)[int(n / m)]
+        acc = acc + (1, 2)[int(n / m) % 2]
+        for _ in hl.static_range(int(n / m + 1)):
+            acc = acc + 1
+        for _ in hl.static_range(int(x.size(0) / 8) - 1):
+            acc = acc + 2
+        out[tile] = acc
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+def test_static_consumers_guard_each_quotient_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = helion.kernel(_static_consumers, static_shapes=False)
+    with cpu_render_target():
+        for size, n, m in ((8, 3, 2), (8, 1, 2), (16, 1, 2), (16, 1, 1)):
+            x = torch.arange(size, dtype=torch.float32)
+            args = (x, n, m)
+            bound = kernel.bind(args)
+            code = bound.to_code(bound.config_spec.default_config())
+            result = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+            expected = (
+                x
+                + (4, 9)[int(n / m)]
+                + (1, 2)[int(n / m) % 2]
+                + int(n / m + 1)
+                + 2 * (size // 8 - 1)
+            )
+            torch.testing.assert_close(result, expected)
+
+
+def _repeated_tuple(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        count = int(n / m)
+        out[tile] = x[tile] + len((4, 9) * count)
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("suppress", [False, True])
+def test_implicit_python_integer_read_guards_the_original_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suppress: bool
+) -> None:
+    x = torch.zeros(8)
+    kernel = helion.kernel(_repeated_tuple, static_shapes=True)
+    with (
+        cpu_render_target(),
+        patch.object(
+            HostFunction,
+            "_suppress_guards_if_profiler_enabled",
+            lambda env: env.shape_env.suppress_guards(),
+        )
+        if suppress
+        else nullcontext(),
+    ):
+        for n, m in ((3, 2), (7, 2), (7, 3)):
+            args = (x, n, m)
+            bound = kernel.bind(args)
+            code = bound.to_code(bound.config_spec.default_config())
+            actual = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, x + 2 * int(n / m))
+
+
+def _reduction_dimension(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.sum(x[tile].unsqueeze(1), dim=int(n / m))
+    return out
+
+
+@onlyBackends(["triton"])
+def test_a_reduction_dimension_reads_the_quotient_at_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = (torch.arange(8, dtype=torch.float32), 3, 2)
+    code = _code(_reduction_dimension, args)
+    actual = run_on_cpu("triton", code, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(actual, args[0])
+
+
+def _saved_grid_choices(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for _ in hl.grid(int(n / m)):
+            acc = acc + 1
+        for _ in hl.grid(3):
+            acc = acc + 2
+        out[tile] = acc
+    return out
+
+
+@onlyBackends(["triton"])
+def test_saved_static_ranges_keep_their_positions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = helion.kernel(_saved_grid_choices, static_shapes=True)
+    x = torch.zeros(8)
+    with cpu_render_target():
+        for n, choices in ((7, [True, False]), (29, [True])):
+            args = (x, n, 3)
+            bound = kernel.bind(args)
+            config = helion.Config(block_sizes=[8], static_ranges=choices)
+            code = bound.to_code(config)
+            assert len(bound.config_spec.static_ranges) == len(choices)
+            assert "tl.static_range" in code
+            result = run_on_cpu("triton", code, args, tmp_path, monkeypatch)
+            torch.testing.assert_close(result, x + int(n / 3) + 6)
+
+
+_CAPTURED_SCALE = 6
+
+
+def _quotient_domain(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        factor = hl.register_tunable("factor", EnumFragment((_CAPTURED_SCALE / 2,)))
+        out[tile] = x[tile] * factor
+    return out
+
+
+@onlyBackends(["triton"])
+def test_captured_division_supplies_a_concrete_tunable_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(8)
+    code = _code(_quotient_domain, (x,))
+    result = run_on_cpu("triton", code, (x,), tmp_path, monkeypatch)
+    torch.testing.assert_close(result, x * 3)
+
+
+def _scalar_trap(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> AbstractContextManager[object]:
+    if backend == "cute":
+        return pytest.raises(ArithmeticError, match="device trap")
+
+    from triton.runtime.errors import InterpreterError
+
+    from helion.runtime.triton import helpers
+
+    def device_error(message: str) -> None:
+        raise ArithmeticError(message)
+
+    # The CPU interpreter cannot run Triton's assertion builtin.
+    monkeypatch.setattr(helpers, "device_error", device_error)
+    return pytest.raises(InterpreterError, match="invalid scalar arithmetic")
+
+
+@onlyBackends(["triton", "cute"])
+def test_invalid_division_checks_only_the_branch_that_reads_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _get_backend()
+    x = torch.ones(8)
+    code = _code(conditional_quotient, (x, -7, 3))
+    skipped = run_on_cpu(backend, code, (-x, -7, 0), tmp_path, monkeypatch)
+    torch.testing.assert_close(skipped, -x)
+    taken = run_on_cpu(backend, code, (x, -7, 3), tmp_path, monkeypatch)
+    torch.testing.assert_close(taken, x - 2)
+    with _scalar_trap(backend, monkeypatch):
+        run_on_cpu(backend, code, (x, -7, 0), tmp_path, monkeypatch)
+
+
+@onlyBackends(["triton", "cute"])
+def test_out_of_range_integer_operand_is_never_sent_as_float(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(8, dtype=torch.int64)
     code = _code(truncated_float_remainder, (x, 7.5, 2.0))
-    if not _DROPS_A_REMAINDER_S_TRUNCATION:
-        # This PyTorch keeps the truncation, and the kernel truncates the
-        # remainder: that half of the gap is not there.  The truncation is
-        # a libdevice call, which Triton's interpreter does not run, so
-        # the code is what the CPU shows.
-        remainder = "tl.cast(triton_helpers.remainder_integer(s, r), tl.float64)"
-        assert f"trunc = {_inductor_rounding('trunc', remainder)}" in code
-        return
-    # ``math.trunc(7.5 % 2.0)`` is 1; the kernel adds the remainder, 1.5.
-    assert "'trunc'" not in code
-    result = run_on_cpu("triton", code, (x, 7.5, 2.0), tmp_path, monkeypatch)
-    torch.testing.assert_close(result, x + 1.5)
+    for s, r in ((2.0**63 + 2048, 2.0**64), (2.0**65, 2.0**66)):
+        with pytest.raises(OverflowError, match="scalar integer out of range"):
+            run_on_cpu(_get_backend(), code, (x, s, r), tmp_path, monkeypatch)
+
+
+def _store_truncated_remainder(x: torch.Tensor, s: float, r: float) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = math.trunc(s % r)
+    return out
+
+
+@onlyBackends(["triton"])
+def test_uint64_launch_value_is_reserved_for_floating_consumers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s, r = 2.0**63 + 2048, 2.0**64
+    for dtype in (torch.int64, torch.float64):
+        x = torch.zeros(8, dtype=dtype)
+        args = (x, s, r)
+        code = _code(_store_truncated_remainder, args)
+        if dtype is torch.int64:
+            with pytest.raises(OverflowError, match="scalar integer out of range"):
+                run_on_cpu("triton", code, args, tmp_path, monkeypatch)
+        else:
+            actual = run_on_cpu("triton", code, args, tmp_path, monkeypatch)
+            torch.testing.assert_close(actual, x + s, rtol=0, atol=0)
+
+
+def _mixed_integer_reads(
+    x: torch.Tensor, s: float, r: float, n: int, device_test: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty((2, x.size(0)), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        k = math.trunc(s % r)
+        out[0, tile] = k
+        take = x[0] > 0 if device_test else n > 0
+        if take:
+            out[1, tile] = k + 1
+        else:
+            out[1, tile] = x[tile]
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("device_test", [False, True])
+def test_signed_range_is_checked_only_where_an_integer_is_read(
+    device_test: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _get_backend()
+    x = torch.ones(8, dtype=torch.float64 if backend == "triton" else torch.float32)
+    args = (x, 7.5, 2.0, 1, device_test)
+    code = _code(_mixed_integer_reads, args)
+    assert ast.unparse(ast.parse(code).body[-1]).count(" = s % r\n") == 1
+    actual = run_on_cpu(backend, code, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(actual, torch.stack([x, x + 1]))
+    # The first result fits Triton's unsigned ABI, the second needs a
+    # float. The unused integer operand must stay integral in both cases.
+    for s, r in ((2.0**63 + 2048, 2.0**64), (2.0**65, 2.0**66)):
+        skipped = (-x, s, r, 0, device_test)
+        actual = run_on_cpu(backend, code, skipped, tmp_path, monkeypatch)
+        expected = torch.stack([torch.full_like(x, s), -x])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        error = (
+            _scalar_trap(backend, monkeypatch)
+            if device_test
+            else pytest.raises(OverflowError, match="scalar integer out of range")
+        )
+        with error:
+            run_on_cpu(backend, code, (x, s, r, 1, device_test), tmp_path, monkeypatch)
+
+
+def _integer_arithmetic(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty((3, x.size(0)), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[0, tile] = math.trunc(n / m) // 2 + 1
+        out[1, tile] = math.trunc(n / m) % (2**31) + 1
+        out[2, tile] = math.floor(n / m) + 1
+    return out
+
+
+@onlyBackends(["triton"])
+@pytest.mark.parametrize("backend", ["triton", "tileir"])
+def test_integer_arithmetic_after_a_host_division_is_signed_int64(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if backend == "tileir":
+        monkeypatch.setenv("ENABLE_TILE", "1")
+    x = torch.zeros(8, dtype=torch.int64)
+    kernel = helion.kernel(_integer_arithmetic, backend=backend, static_shapes=True)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (x, 7, 3))
+        code = bound.to_code(bound.config_spec.default_config())
+    # Each host operation can return INT32_MAX, which the launcher
+    # passes as an int32. The addition in the kernel needs one more bit.
+    for n in (2**32 - 2, 2**31 - 1):
+        result = run_on_cpu("triton", code, (x, n, 1), tmp_path, monkeypatch)
+        expected = torch.stack([x + n // 2 + 1, x + n % (2**31) + 1, x + n + 1])
+        torch.testing.assert_close(result, expected)
+
+
+def _scaled_width(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((2, x.size(0)), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0), block_size=4):
+        out[0, tile] = math.trunc((-4503599627370497 * tile.block_size) / 3)
+        out[1, tile] = torch.sym_int((4503599627370497 * tile.block_size) / 3)
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+def test_scaled_width_truncates_the_rounded_python_quotient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.zeros(8, dtype=torch.int64)
+    code = _code(_scaled_width, (x,))
+    positive = 4503599627370497 * 4
+    value = math.trunc(positive / 3)
+    assert value == positive // 3 + 1
+    result = run_on_cpu(_get_backend(), code, (x,), tmp_path, monkeypatch)
+    torch.testing.assert_close(result, torch.stack([x - value, x + value]))
+
+
+def _list_store(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        items = [None, None]
+        alias = items
+        items[int(n / m)] = x[tile]
+        out[tile] = items[int(n / m)] + alias[int(n / m)]
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+def test_integer_quotient_selects_a_single_list_element_for_assignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.arange(8, dtype=torch.float32)
+    args = (x, 3, 2)
+    code = _code(_list_store, args)
+    result = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, x + x)
+
+
+def _compound_bounds(x: torch.Tensor, n: int, m: int, p: int, q: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for _ in hl.static_range(int(n / m) % int(p / q)):
+            acc = acc + 1
+        for _ in hl.grid(int(n / m) // int(p / q)):
+            acc = acc + 10
+        out[tile] = acc
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+def test_compound_static_ranges_guard_both_quotients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(8)
+    kernel = helion.kernel(_compound_bounds, static_shapes=True)
+    with cpu_render_target():
+        for n, m, p, q in ((11, 2, 7, 2), (11, 2, 7, 3), (13, 2, 7, 3)):
+            args = (x, n, m, p, q)
+            bound = kernel.bind(args)
+            assert len(bound.config_spec.static_ranges) == 1
+            code = bound.to_code(helion.Config(block_sizes=[8], static_ranges=[True]))
+            result = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+            a, b = int(n / m), int(p / q)
+            torch.testing.assert_close(result, x + a % b + 10 * (a // b))
+
+
+def _captured_bound(x: torch.Tensor, n: int) -> torch.Tensor:
+    scale = _CAPTURED_SCALE
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for _ in hl.static_range(int(scale / 2)):
+            acc = acc + 1
+        for _ in hl.static_range(int(_CAPTURED_SCALE / n)):
+            acc = acc + 10
+        out[tile] = acc
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+def test_static_quotient_guards_only_runtime_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.ones(8)
+    kernel = helion.kernel(_captured_bound, static_shapes=True)
+    with cpu_render_target():
+        for n in (2, 3):
+            args = (x, n)
+            bound = kernel.bind(args)
+            code = bound.to_code(bound.config_spec.default_config())
+            result = run_on_cpu(_get_backend(), code, args, tmp_path, monkeypatch)
+            torch.testing.assert_close(result, x + 3 + 10 * int(_CAPTURED_SCALE / n))

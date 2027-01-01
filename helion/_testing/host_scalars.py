@@ -58,6 +58,29 @@ def pytorch_drops(rounding: type[sympy.Function]) -> bool:
     return not isinstance(rounding(sympy.Symbol("n", integer=True)), rounding)
 
 
+def float_floor_rows(x: torch.Tensor, s: float, r: float) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile, :] = x[tile, :] + s // r
+    return out
+
+
+def device_quotient_rows(x: torch.Tensor, s: float) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile, :] = x[tile, :] + s + math.trunc(s / (tile.begin + 1))
+    return out
+
+
+def rounded_scalar_rows(x: torch.Tensor, s: float) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile, :] = (
+            x[tile, :] + math.floor(s) + math.ceil(s) + math.trunc(s) + torch.sym_int(s)
+        )
+    return out
+
+
 def rounded_and_compared(x: torch.Tensor, s: float) -> torch.Tensor:
     """Roundings of a float argument and of host values computed from it,
     and its comparisons with a number that has a fraction."""
@@ -592,4 +615,120 @@ def truncated_float_remainder(x: torch.Tensor, s: float, r: float) -> torch.Tens
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] + math.trunc(s % r)
+    return out
+
+
+# Include negative divisors, ties and integer operands which cannot first
+# be rounded to fp32 or even to fp64 without changing the quotient.
+QUOTIENT_ARGUMENTS = (
+    (-7, 3),
+    (7, -3),
+    (7, 3),
+    (3, 2),
+    (-5, 2),
+    (2**24 + 1, 1),
+    (2**31 - 1, 1),
+    (2**54 - 1, 2),
+    (2**53 + 1, 3),
+    (2**53, 2**53 + 1),
+)
+
+
+def integer_quotient_readers(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    """Each integer conversion, and a double consumer of the same quotient."""
+    out = torch.empty((13, x.size(0)), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        q = n / m
+        out[0, tile] = x[tile] * q
+        out[1, tile] = math.floor(n / m)
+        out[2, tile] = math.ceil(q)
+        out[3, tile] = math.trunc(n / m)
+        out[4, tile] = torch.sym_int(q)
+        out[5, tile] = int(n / m)
+        out[6, tile] = round(q)
+        out[7, tile] = (n / m + 9007199254740992.0) - 9007199254740992.0
+        out[8, tile] = n // m
+        out[9, tile] = q > 16777216
+        out[10, tile] = math.floor(q) + 1
+        out[11, tile] = float(q)
+        out[12, tile] = bool(q - 3.5)
+    return out
+
+
+def integer_quotient_readers_in_python(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    q = n / m
+    values = [
+        q,
+        math.floor(q),
+        math.ceil(q),
+        math.trunc(q),
+        int(q),
+        int(q),
+        round(q),
+        (q + 9007199254740992.0) - 9007199254740992.0,
+        n // m,
+        q > 16777216,
+        math.floor(q) + 1,
+        float(q),
+        bool(q - 3.5),
+    ]
+    result = (
+        torch.tensor(values, dtype=x.dtype, device=x.device)[:, None]
+        .expand(-1, x.size(0))
+        .clone()
+    )
+    result[0] *= x
+    return result
+
+
+def float_divmod_readers(x: torch.Tensor, s: float, r: float) -> torch.Tensor:
+    out = torch.empty((5, x.size(0)), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[0, tile] = s // 0.1
+        out[1, tile] = s // r
+        out[2, tile] = math.floor(s / r)
+        out[3, tile] = math.trunc(s % r)
+        out[4, tile] = torch.sym_int(s % r)
+    return out
+
+
+def float_divmod_readers_in_python(x: torch.Tensor, s: float, r: float) -> torch.Tensor:
+    values = [s // 0.1, s // r, math.floor(s / r), math.trunc(s % r), int(s % r)]
+    return torch.tensor(values, dtype=x.dtype, device=x.device)[:, None].expand(
+        -1, x.size(0)
+    )
+
+
+def compare_quotient(
+    x: torch.Tensor, n: int, m: int, s: float, r: float
+) -> torch.Tensor:
+    out = torch.empty((5, x.size(0)), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[0, tile] = n / m == s
+        out[1, tile] = n / m == 7 / 3
+        out[2, tile] = math.floor(n / m - s)
+        out[3, tile] = n / m == s / r
+        out[4, tile] = n / m == s / r
+    return out
+
+
+def negative_block_quotient(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((6, x.size(0)), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0), block_size=4):
+        out[0, tile] = x[tile] + int((-tile.block_size) / 3)
+        out[1, tile] = x[tile] + int((-tile.block_size - 1) / 3)
+        out[2, tile] = x[tile] + int((tile.block_size - 9) / 3)
+        out[3, tile] = x[tile] + int(-abs(9 - tile.block_size) / 3)
+        out[4, tile] = x[tile] + int(-max(tile.block_size + 1, 3) / 3)
+        out[5, tile] = x[tile] + int((-(tile.block_size**2) - 1) / 3)
+    return out
+
+
+def conditional_quotient(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if x[0] > 0:
+            out[tile] = x[tile] + math.trunc(n / m)
+        else:
+            out[tile] = x[tile]
     return out

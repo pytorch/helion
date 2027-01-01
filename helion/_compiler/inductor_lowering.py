@@ -56,6 +56,7 @@ from torch.utils._sympy.functions import FloorToInt
 from torch.utils._sympy.functions import IntTrueDiv
 from torch.utils._sympy.functions import PythonMod
 from torch.utils._sympy.functions import RoundToInt
+from torch.utils._sympy.functions import ToFloat
 from torch.utils._sympy.functions import TruncToInt
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.symbol import symbol_is_type
@@ -108,6 +109,7 @@ from .inductor_lowering_extra import settled_by_the_config
 from .inductor_lowering_extra import wrapped_by_eagers_sub
 from .node_masking import inductor_masked_value
 from .node_masking import mask_node_inputs
+from .scalar_expressions import OrderedFloat
 from .tensor_utils import exact_tensor_factories
 from .tensor_utils import sizes_tell_dims_apart
 
@@ -308,8 +310,14 @@ def float_rounding_dtype(node: Node, arg: Node) -> torch.dtype | None:
     if (
         not CompileEnvironment.current().backend.rounds_floats_as_floats
         or float_rounding(arg.meta["val"]) is None
-        or not _is_a_number_of(node, arg)
     ):
+        return None
+    return float_operand_dtype(node, arg)
+
+
+def float_operand_dtype(node: Node, arg: Node) -> torch.dtype | None:
+    """The dtype of a scalar taken as a floating operand, if any."""
+    if not _is_a_number_of(node, arg):
         return None
     dtypes = [
         value.dtype
@@ -2428,9 +2436,8 @@ class _NoConfigScalar(Exception):
 # Python's operations on scalars as a device graph records them.  Each takes
 # Python numbers and returns what Python computes for it.  ``//`` of floats
 # is none of them: the graph has the floor of the quotient in its place
-# (PyTorch's ``SymFloat.__floordiv__``), one too high where the exact
-# quotient lies just below a whole number, as it was (KNOWN_GAPS.md,
-# host-scalar-float-floor-division).
+# (PyTorch's ``SymFloat.__floordiv__``). Backends with _lift_host_division
+# preserve host operands' // before that rewrite.
 _SCALAR_OPERATIONS: frozenset[object] = frozenset(
     {
         operator.add,
@@ -2451,15 +2458,11 @@ _SCALAR_OPERATIONS: frozenset[object] = frozenset(
 
 
 def _is_of_tunables_exactly(node: Node) -> bool:
-    """Whether ``node`` is an integer whose expression has the number that Python has:
-    integer arithmetic on tunables that the device loop declares, where a float is only
-    rounded, and only a tunable itself or a quotient of integers.  ``n // 2``,
-    ``math.ceil(g) + 5`` and ``math.ceil(n / 3)`` are such integers.
+    """Whether an integer's expression keeps the operations that produced it.
 
-    A nested loop has an integer from outside as its expression only.  Where another
-    float is rounded, as in ``math.ceil(h + 0.1 + 2.2)`` or
-    ``math.floor(n * 0.29 * 100)``, sympy combines the constants, and the integer can be
-    another one.
+    A nested loop captures an outer integer by expression alone. A rounding
+    of ordered arithmetic on tunables, like ``math.floor(n * 0.29 * 100)``,
+    can be replayed there, as can a quotient of integers.
 
     Each loop reads its own copy of a tunable, which counts as the tunable here.  If a
     loop assigns the copy again, ``config_scalar_value`` has no number for the integer
@@ -2481,11 +2484,21 @@ def _is_of_tunables_exactly(node: Node) -> bool:
     }
 
     def exact(part: sympy.Basic) -> bool:
-        if isinstance(part, (CeilToInt, FloorToInt, RoundToInt, TruncToInt)):
-            (number,) = part.args
-            return number in declared or (
-                isinstance(number, IntTrueDiv) and all(map(exact, number.args))
-            )
+        if part in declared or isinstance(part, sympy.Float):
+            return True
+        if isinstance(
+            part,
+            (
+                OrderedFloat,
+                ToFloat,
+                IntTrueDiv,
+                CeilToInt,
+                FloorToInt,
+                RoundToInt,
+                TruncToInt,
+            ),
+        ):
+            return all(map(exact, part.args))
         # pyrefly: ignore [missing-attribute]
         return bool(part.is_integer) and all(map(exact, part.args))
 
@@ -2525,9 +2538,8 @@ def config_scalar_value(
     scalar, and where a statement raises for the config (a division by a
     tunable that is zero).
 
-    The scalar's expression has the same symbols and another order: sympy
-    combines the constants of a sum, so ``(h + 0.1) + 0.2`` is ``h + 0.3`` to
-    it, a double beside the statement's for some ``h``.
+    The FX operations also preserve literal signs, including -0.0 which
+    SymPy cannot distinguish from +0.0.
 
     Whether a loop carries a copied name is not asked here: the caller
     knows that the scalar is a value of the config
@@ -2605,32 +2617,7 @@ class SympyExprLowering(Lowering):
             )
             if isinstance(value, float):
                 backend = CompileEnvironment.current().backend
-                literal = expr_from_string(backend.scalar_literal_expr(value))
-                if isinstance(literal, ast.Constant) and any(
-                    _reads_by_name(user) for user in node.users
-                ):
-                    # A statement that takes a variable.  The expression is
-                    # one where it names a copy (``q = t``, ``e = q + 0.25``):
-                    # the number gets that variable.  Where it is a number
-                    # too (``e = t + 0.25``) there is none, as there was.  In
-                    # ``((q + 2.0) + 1.0) - 1.0`` the text of the expression is
-                    # the number that its first step got, so the symbols count.
-                    expression = device_function.user_sympy_expr(self.expr)
-                    if isinstance(
-                        expr_from_string(expression), ast.Constant
-                    ) and not device_function.reads_a_variable(self.expr):
-                        raise backend.unsupported(
-                            "a float that the device loop computes from "
-                            "tunables that it declares (`e = t + 0.25`) and that "
-                            "is zero or more, where a nested loop or a branch "
-                            "assigns the name again or a branch reads it: those "
-                            "statements take a variable, and the kernel's code "
-                            f"has the number ({value!r}) for `{node.name}`. "
-                            "Compute it from a copy of the tunable (`q = t`, "
-                            "then `e = q + 0.25`)"
-                        )
-                    return ctx.cg.lift(literal, prefix=node.name)
-                return literal
+                return expr_from_string(backend.scalar_literal_expr(value))
         return expr_from_string(device_function.user_sympy_expr(self.expr))
 
     def get_masked_value(self, node: torch.fx.Node) -> float | bool | None:
@@ -3705,6 +3692,8 @@ class GraphInterpreter(LoweringContext, Interpreter):
             self.cg.record_codegen_result(node, result)
 
     def run_node(self, n: Node) -> object:
+        from ..language import _tracing_ops
+
         if n in self.replayed_scales:
             return None
         if self.cg.device_function.inband_polls:
@@ -3768,12 +3757,43 @@ class GraphInterpreter(LoweringContext, Interpreter):
                         return result
                     assert isinstance(result, ast.expr)
                     if len(n.users) > 0:
+                        val = n.meta["val"]
+                        named_float = isinstance(val, torch.SymFloat) and any(
+                            _reads_by_name(user) for user in n.users
+                        )
+                        if (
+                            named_float
+                            and n.target is not getitem
+                            and n.target is not _tracing_ops._new_var
+                            and val.node.expr
+                            in HostFunction.current().compiler_state.double_joins
+                        ):
+                            # Give both definitions the join's type, including
+                            # the initial value of a loop. A getitem only names
+                            # an output already defined in the child graph.
+                            backend = CompileEnvironment.current().backend
+                            result = expr_from_string(
+                                backend.full_expr([], "{x}", torch.float64), x=result
+                            )
+                            assert isinstance(result, ast.expr)
                         if not isinstance(result, (ast.Name, ast.Constant)):
                             name = self._create_named_result(n, result)
                             result = create(ast.Name, id=name, ctx=ast.Load())
-                        elif isinstance(
-                            result, ast.Name
-                        ) and self._shares_a_rebound_variable(n, result):
+                        elif isinstance(result, ast.Constant) and named_float:
+                            # Branches and joins refer to the variable by
+                            # name, including when a config settled the
+                            # expression to a literal after tracing.
+                            result = self.cg.lift(result, prefix=n.name)
+                        elif isinstance(result, ast.Name) and (
+                            self._shares_a_rebound_variable(n, result)
+                            or (
+                                named_float
+                                and isinstance(lowering, SympyExprLowering)
+                                and lowering.expr.has(OrderedFloat)
+                            )
+                        ):
+                            # A host-computed sum can be a launch argument.
+                            # A phi may rename a local, never that argument.
                             name = self.cg.device_function.new_var(n.name)
                             self.cg.add_statement(
                                 statement_from_string(
@@ -3781,7 +3801,6 @@ class GraphInterpreter(LoweringContext, Interpreter):
                                 )
                             )
                             result = create(ast.Name, id=name, ctx=ast.Load())
-                        val = n.meta["val"]
                         expr = getattr(getattr(val, "node", None), "_expr", None)
                         if not isinstance(expr, sympy.Expr) and isinstance(
                             val, torch.SymInt

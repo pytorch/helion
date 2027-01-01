@@ -9,6 +9,8 @@ it is not importable.
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -18,6 +20,9 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing.host_scalars import device_quotient_rows
+from helion._testing.host_scalars import float_floor_rows
+from helion._testing.host_scalars import rounded_scalar_rows
 import helion.language as hl
 
 pytest.importorskip("flydsl")
@@ -154,6 +159,43 @@ class TestFlydslElementwise(TestCase):
                     kernel = helion.kernel(backend="flydsl", autotune_effort=effort)(fn)
                     with self.assertRaisesRegex(exc.BackendUnsupported, message):
                         kernel(*args)
+
+    def test_rounded_float_argument(self) -> None:
+        rounded = helion.kernel(
+            rounded_scalar_rows,
+            backend="flydsl",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[4]),
+        )
+        x = torch.ones(4, 256, device=DEVICE)
+        for s in (1.5, -1.5, 3.0):
+            expected = x + math.floor(s) + math.ceil(s) + 2 * math.trunc(s)
+            torch.testing.assert_close(rounded(x, s), expected, rtol=0, atol=0)
+
+    def test_device_quotient_keeps_the_python_float(self) -> None:
+        kernel = helion.kernel(
+            device_quotient_rows,
+            backend="flydsl",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[4]),
+        )
+        x = -torch.ones(4, 256, device=DEVICE)
+        # Both operands round to 1 in fp32. Only the second truncates to 1.
+        for s in (1.0 - 2**-30, 1.0 + 2**-30):
+            torch.testing.assert_close(
+                kernel(x, s), x + s + math.trunc(s), rtol=0, atol=0
+            )
+
+    def test_float_floor_division(self) -> None:
+        divided = helion.kernel(
+            float_floor_rows,
+            backend="flydsl",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[4]),
+        )
+        x = torch.ones(4, 256, device=DEVICE)
+        for s, r in ((1.0, 0.1), (7.0, 0.1), (7.5, -3.0)):
+            torch.testing.assert_close(divided(x, s, r), x + s // r, rtol=0, atol=0)
 
     def test_elementwise_map_no_reduction(self) -> None:
         # Non-reduction path: grid mapping + elementwise + load/store, no fold.

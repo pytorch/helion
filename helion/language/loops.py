@@ -37,6 +37,7 @@ from .._compiler.type_info import SequenceType
 from .._compiler.type_info import TensorType
 from .._compiler.type_info import TileIndexType
 from .._compiler.type_info import TypeInfo
+from .._compiler.type_info import specialize_quotient
 from .._compiler.variable_origin import GetItemOrigin
 from ..autotuner.config_spec import ConfigSpec
 from ..autotuner.config_spec import FlattenLoopSpec
@@ -225,7 +226,7 @@ def _not_none(value: TypeInfo | None) -> TypeGuard[TypeInfo]:
 
 def _to_proxy(value: TypeInfo) -> object:
     try:
-        return value.proxy()
+        return specialize_quotient(value.proxy())
     except NotImplementedError:
         raise exc.IncorrectTileUsage(
             f"expected IntLike or list[IntLike], got {value!s}"
@@ -1451,6 +1452,9 @@ def _(
         begin_val = 0
         end_val = begin_or_end
 
+    begin_val = specialize_quotient(begin_val)
+    end_val = specialize_quotient(end_val)
+    step = specialize_quotient(step)
     if (
         not isinstance(begin_val, int)
         or not isinstance(end_val, int)

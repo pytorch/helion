@@ -2213,10 +2213,8 @@ def test_a_sum_over_a_zero_fill_keeps_its_mask(dtype: torch.dtype) -> None:
 
 @_READS_CODE
 @skipIfTileIR(
-    "TileIR rounds no float scalar as a float (KNOWN_GAPS.md, "
-    "float-scalar-rounding-without-libdevice): its fill takes the integer "
-    "rounding, which no fp8 conversion takes (integer-number-stored-into-an-"
-    "fp8-tensor)"
+    "TileIR computes an integer in the wrapper. The fill's integer to fp8 "
+    "conversion is unsupported (integer-number-stored-into-an-fp8-tensor)"
 )
 @pytest.mark.cpu_render
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)

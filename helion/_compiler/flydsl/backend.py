@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from ...runtime.kernel import BoundKernel
     from ..compile_environment import CompileEnvironment
     from ..device_function import DeviceBodyContext
+    from ..device_function import DeviceFunction
     from ..device_ir import GraphInfo
     from ..tile_dispatch import TileStrategyDispatch
 
@@ -67,6 +68,26 @@ def _has_user_tiled_reduction(env: CompileEnvironment) -> bool:
 
 class FlyDSLBackend(Backend):
     """FlyDSL (ROCm) code generation backend."""
+
+    @property
+    def _lift_host_division(self) -> bool:
+        return True
+
+    @property
+    def _rounds_scalars_on_host(self) -> bool:
+        return True
+
+    def _scalar_error_check(self, fn: DeviceFunction, failure: str) -> str:
+        from ..device_function import SymbolArgument
+
+        # The JIT launcher shares its compiled kernel across scalar values.
+        # Pass a runtime predicate and emit LLVM's trap in the device branch.
+        failed = fn.new_var("scalar_failed")
+        fn.arguments.append(SymbolArgument(failed, failure))
+        return f"if {failed}:\n    _flydsl_llvm.intr_trap()"
+
+    def _device_scalar_rounding(self, *, rounded: str, operand: str) -> str:
+        return f"fmath.{rounded}({operand}).to(fx.Int64)"
 
     _DTYPE_MAP: ClassVar[dict[torch.dtype, str]] = {
         torch.float16: "fx.Float16",
@@ -249,6 +270,7 @@ class FlyDSLBackend(Backend):
         return {
             "torch": "import torch",
             "flyc": "import flydsl.compiler as flyc",
+            "_flydsl_llvm": "from flydsl._mlir.dialects import llvm as _flydsl_llvm",
             "fx": "import flydsl.expr as fx",
             "fmath": "from flydsl.expr import math as fmath",
             "arith": "from flydsl.expr import arith",
@@ -290,8 +312,15 @@ class FlyDSLBackend(Backend):
         # ``tl_math.abs``, the floor of a float quotient a ``triton_helpers``
         # call) and fail when the kernel is traced: refuse it when it is
         # printed, as the op handler does an op without a form.
+        from torch.utils._sympy.functions import FloatTrueDiv
+        from torch.utils._sympy.functions import FloorToInt
+
         from ..triton.printer import names_triton_module
 
+        # Host // has already been lifted. A remaining quotient under a
+        # floor can be a device //, for which fmath.floor(a / b) is wrong.
+        if any(node.has(FloatTrueDiv) for node in expr.atoms(FloorToInt)):
+            raise exc.BackendUnsupported(self.name, f"scalar expression {expr}")
         text = super().sympy_printer_expr(expr)
         if names_triton_module(text):
             raise exc.BackendUnsupported(self.name, f"scalar expression {expr}")
@@ -305,8 +334,14 @@ class FlyDSLBackend(Backend):
 
     def cast_scalar_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         # A bare scalar has no ``.to``; use the fx dtype constructor instead.
-        # Only index_expr scalars route here, never Vector casts.
         return expr_from_string(f"{self.dtype_str(target_dtype)}({{x}})", x=x)
+
+    def scalar_float_operand_ast(
+        self, x: ast.AST, value: torch.SymFloat | float, *, computes_in_float64: bool
+    ) -> ast.AST:
+        # A Float64 scalar promotes a FlyDSL vector to Float64. Narrow at
+        # the tensor operation, after any scalar arithmetic or comparison.
+        return x if computes_in_float64 else self.cast_scalar_ast(x, torch.float32)
 
     def expands_broadcast_dims(self) -> bool:
         # FlyDSL per-thread vectors carry the tile/row axis implicitly, so a

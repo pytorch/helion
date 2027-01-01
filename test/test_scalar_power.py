@@ -1592,19 +1592,17 @@ def test_metal_power_by_a_float_that_both_arms_assign_compiles() -> None:
 
 @skipUnlessBackends(["cute"])
 def test_cute_number_of_the_config_ahead_of_a_loop_that_rebinds_it() -> None:
-    """A loop or a branch reads the value ahead of it by the name of its
-    variable.  A number that the device loop computes from a copy of a
-    tunable is bound to one there; one computed from the tunable itself
-    that is zero or more has none, and is refused by name (a negative one
-    is an expression, which has its variable)."""
+    """An initial value computed from the tunable itself or a copy needs
+    a variable even when the selected value is a positive literal."""
     copied = _number_of_a_copy_ahead_of_the_loop_that_rebinds
-    body = _cute_body(copied, h=0.25)
-    (name,) = re.findall(r"^\s+(\w+) = 0\.5$", body, re.MULTILINE)
-    # The loop's sum is assigned to the same name.
-    assert len(re.findall(rf"^\s+{name} = ", body, re.MULTILINE)) == 2
     direct = _number_ahead_of_the_loop_that_rebinds
-    with pytest.raises(exc.BackendUnsupported, match="computes from tunables"):
-        _cute_body(direct, h=0.25)
+    for fn in (copied, direct):
+        body = _cute_body(fn, h=0.25)
+        (name,) = re.findall(r"^\s+(\w+) = 0\.5$", body, re.MULTILINE)
+        # The loop reads the previous value and assigns its sum to the
+        # same name, including for the formerly refused direct case.
+        assert f"load * {name}" in body
+        assert len(re.findall(rf"^\s+{name} = ", body, re.MULTILINE)) == 2
     negative = _cute_body(direct, h=-0.75)
     assert len(re.findall(r"^\s+\w+ = -0\.5$", negative, re.MULTILINE)) == 1
 

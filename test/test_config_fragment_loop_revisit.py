@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -207,6 +208,20 @@ def test_derived_tunable_keeps_runtime_and_block_symbols(kind, selected):
                 # Some scalars are evaluated in the host wrapper, others on
                 # device. Both paths must use the current runtime tensor extent.
                 constants = {}
+                # Device expressions can materialize double operands
+                # explicitly. Model those constructors without hiding a
+                # cast to a narrower dtype or dropping the runtime name.
+                if "tl" in names:
+
+                    def full(shape, value, dtype):
+                        assert shape == [] and dtype is float
+                        return float(value)
+
+                    constants["tl"] = SimpleNamespace(full=full, float64=float)
+                    names.remove("tl")
+                if "cutlass" in names:
+                    constants["cutlass"] = SimpleNamespace(Float64=float)
+                    names.remove("cutlass")
                 if "_BLOCK_SIZE_0" in names:
                     (block,) = [
                         item.value
