@@ -21,6 +21,8 @@ import cuda.bindings.driver as _standalone_cuda_driver
 from cuda.bindings.driver import CUstream  # noqa: F401  # Emitted wrapper annotation.
 import cutlass
 from cutlass._mlir import ir as _standalone_ir
+from cutlass._mlir.dialects import arith as _standalone_arith
+from cutlass._mlir.dialects import llvm as _standalone_llvm
 from cutlass.base_dsl.compiler import ExtraCompilerOpts
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
@@ -444,8 +446,8 @@ cast("Any", _StandaloneCuTeDSL).mangle_name = _standalone_mangler(
 )
 
 
-def _standalone_align_int64(_dsl: object, module: Any, _name: str) -> None:  # noqa: ANN401
-    """State the alignment of the loads and stores of 64-bit integers.
+def _standalone_align_int64(op: Any) -> None:  # noqa: ANN401
+    """State the alignment of a load or a store of a 64-bit integer.
 
     The DSL's ``Pointer.load`` and ``Pointer.store`` state none, and LLVM then
     takes that of its default data layout, 4 bytes for an ``i64`` (8 for a
@@ -455,37 +457,155 @@ def _standalone_align_int64(_dsl: object, module: Any, _name: str) -> None:  # n
     the launch checked: an address that is a multiple of 4 alone keeps the two
     accesses. (An address that the kernel reads itself, a row of a stack tensor,
     was one access before: ``cute.make_ptr`` tells LLVM that it is a multiple of
-    the element's size.)
-
-    The DSL calls it with the traced module, before its passes
-    (``trace_finalize_hooks``)."""
-
+    the element's size.)"""
     ir = cast("Any", _standalone_ir)
-    advance = ir.WalkResult.ADVANCE
-    int64 = ir.IntegerType.get_signless(64, context=module.context)
-    eight = ir.IntegerAttr.get(int64, 8)
+    if op.name == "llvm.load":
+        word, address = op.results[0], op.operands[0]
+    else:
+        word, address = op.operands
+    source = address.owner
+    int64 = ir.IntegerType.get_signless(64, context=op.context)
+    if (
+        word.type != int64
+        or "alignment" in op.attributes
+        or isinstance(source, ir.Block)
+        or source.name != "builtin.unrealized_conversion_cast"
+    ):
+        return
+    pointer = source.operands[0]
+    if isinstance(pointer, cute.Pointer) and pointer.alignment >= 8:
+        op.attributes["alignment"] = ir.IntegerAttr.get(int64, 8)
+
+
+_STANDALONE_EXTREMA = (
+    "arith.maximumf",
+    "arith.maxnumf",
+    "arith.minimumf",
+    "arith.minnumf",
+)
+
+
+def _standalone_selects(op: Any) -> bool:  # noqa: ANN401
+    """Whether ``op`` takes one of two computed floats: ``torch.maximum(a, b)`` or
+    ``a if c else b``. Not ``torch.relu(a)`` nor the value of a masked load, ``a if mask
+    else 0``: beside a number ptxas has lost no operand."""
+    ir = cast("Any", _standalone_ir)
+
+    def computed(value: Any) -> bool:  # noqa: ANN401
+        return isinstance(value.owner, ir.Block) or value.owner.name != "arith.constant"
+
+    if op.name in _STANDALONE_EXTREMA:
+        return all(map(computed, op.operands))
+    if op.name not in ("arith.select", "scf.if"):
+        return False
+    # (To take a tensor out of such a list would trace a cute.get_iter of it into the
+    # kernel, which crashes nvidia-cutlass-dsl 4.9.0. Its type comes without that.)
+    floats = [
+        i for i, type_ in enumerate(op.results.types) if isinstance(type_, ir.FloatType)
+    ]
+    if op.name == "arith.select":
+        return bool(floats) and all(map(computed, list(op.operands)[1:]))
+    # What the scf.yield at the end of each branch names
+    yields = [list(region.blocks[0])[-1].operands for region in op.regions if floats]
+    return any(all(computed(values[i]) for values in yields) for i in floats)
+
+
+def _standalone_widen_halves(ops: Sequence[Any]) -> None:
+    """Take operations on bf16 and fp16 values in fp32, and round their results.
+
+    In
+
+        out0[i] = a[i] + b[i]
+        out1[i] = torch.maximum(b[i] + b[i], a[i])
+
+    LLVM adds 16-bit values (``add.bf16``), also where the kernel adds them in fp32 and
+    rounds the sum. ptxas joins two such operations in one instruction behind the
+    selects. But it also lets a select write over an operand, as if no one read it again
+    (13.4.59 at -O1 to -O3, which nvidia-cutlass-dsl 4.8.1 and 4.9.0 embed, for sm_80 to
+    sm_103a):
+
+        LDG.E.U16 R15, [...]          // a[i]
+        @!P0 SEL R15, R15, R12, !P3   // out1[i]
+        PRMT R15, R15, 0x5410, R4     // (out1[i], a[i + 1])
+        HADD2.BF16_V2 R8, R15, R8     // (out1[i] + b[i], a[i + 1] + b[i + 1])
+
+    Where only the sums were in fp32 it did the same to two comparisons, so every
+    operation that takes 16-bit values goes. LLVM brings the sum back from arith.extf,
+    but not from a shift of the bits of a bf16 value or from assembly. The sum has the
+    same bits:
+
+        shl.b32 %r2, %r1, 16          // a[i]
+        add.rn.f32 %r4, %r2, %r3
+        cvt.rn.bf16.f32 %rs1, %r4
+
+    LLVM still writes ``neg.bf16`` for a negated fp32 value that is rounded. ptxas joins
+    two of those as well, but has lost no operand of one."""
+    ir, arith = cast("Any", _standalone_ir), _standalone_arith
+    llvm = _standalone_llvm
+    for op in ops:
+        context, (result,) = op.context, op.results
+        place = {"loc": op.location, "ip": ir.InsertionPoint(op)}
+        fp32 = ir.F32Type.get(context=context)
+        int32, int16 = (
+            ir.IntegerType.get_signless(bits, context=context) for bits in (32, 16)
+        )
+        operands = []
+        for value in op.operands:
+            if isinstance(value.type, ir.BF16Type):
+                bits = arith.extui(int32, arith.bitcast(int16, value, **place), **place)
+                sixteen = arith.constant(int32, 16, **place)
+                value = arith.bitcast(fp32, arith.shli(bits, sixteen, **place), **place)
+            elif isinstance(value.type, ir.F16Type):
+                value = llvm.inline_asm(
+                    fp32,
+                    [arith.bitcast(int16, value, **place)],
+                    "cvt.f32.f16 $0, $1;",
+                    "=f,h",
+                    has_side_effects=False,
+                    is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT,
+                    **place,
+                )
+            operands.append(value)
+        half = isinstance(result.type, (ir.BF16Type, ir.F16Type))
+        if op.name == "arith.extf" and result.type == fp32:
+            (value,) = operands
+        else:
+            attributes = {name: op.attributes[name] for name in op.attributes}
+            dtype = fp32 if half else result.type
+            (value,) = ir.Operation.create(
+                op.name, [dtype], operands, attributes, **place
+            ).results
+        if half:
+            value = arith.truncf(result.type, value, **place)
+        result.replace_all_uses_with(value)
+
+
+def _standalone_finalize_trace(_dsl: object, module: Any, _name: str) -> None:  # noqa: ANN401
+    """The DSL calls this with the traced module, before its passes
+    (``trace_finalize_hooks``)."""
+    ir = cast("Any", _standalone_ir)
+    halves: list[Any] = []
+    selects = False
+
+    def takes_halves(op: Any) -> bool:  # noqa: ANN401
+        return op.name not in ("arith.select", "arith.bitcast") and any(
+            isinstance(value.type, (ir.BF16Type, ir.F16Type)) for value in op.operands
+        )
 
     def visit(op: Any) -> object:  # noqa: ANN401
-        if op.name == "llvm.load":
-            word, address = op.results[0], op.operands[0]
-        elif op.name == "llvm.store":
-            word, address = op.operands
-        else:
-            return advance
-        source = address.owner
-        if (
-            word.type != int64
-            or "alignment" in op.attributes
-            or isinstance(source, ir.Block)
-            or source.name != "builtin.unrealized_conversion_cast"
-        ):
-            return advance
-        pointer = source.operands[0]
-        if isinstance(pointer, cute.Pointer) and pointer.alignment >= 8:
-            op.attributes["alignment"] = eight
-        return advance
+        nonlocal selects
+        if op.name in ("llvm.load", "llvm.store"):
+            _standalone_align_int64(op)
+            return ir.WalkResult.ADVANCE
+        if op.name.startswith(("arith.", "math.")) and takes_halves(op):
+            halves.append(op)
+        selects = selects or _standalone_selects(op)
+        return ir.WalkResult.ADVANCE
 
     module.operation.walk(visit)
+    if selects:
+        _standalone_widen_halves(halves)
 
 
 def _standalone_compile(
@@ -594,7 +714,7 @@ def _standalone_compile(
         _STANDALONE_NAMES.neutral = True
         try:
             return cute.compile[tuple(compile_options)](
-                wrapper, *launch_args, trace_finalize_hooks=_standalone_align_int64
+                wrapper, *launch_args, trace_finalize_hooks=_standalone_finalize_trace
             )
         finally:
             _STANDALONE_NAMES.neutral = outer
