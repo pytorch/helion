@@ -43,6 +43,7 @@ from .._compiler.variable_origin import TileIdOrigin
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .._compiler.device_ir import ForLoopGraphInfo
     from .._compiler.device_ir import GraphInfo
@@ -6937,6 +6938,164 @@ def _forward_has_root_matmul(forward_graph: torch.fx.Graph) -> bool:
     return False
 
 
+def _summed_product(
+    bound: BoundKernel, loop: Node, info: ForLoopGraphInfo
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """The matrices and the product (as traced) of a loop over tiles of K that adds up the
+    products of its tiles and does nothing else: ``acc = acc + a[m, k] @ b[k, n]``, as an
+    ``addmm`` or a ``baddbmm`` too, with ``a`` and ``b`` cast or transposed.
+
+    None for any other loop.  Among them are loops that other tiles would not change, but
+    where that takes more to see: one that computes its matrices from what it loads, whose
+    last tile has to be masked again, or that loads at a place or a width of its tile."""
+    from .._compiler.matmul_utils import matmul_operand_indices
+
+    aten = torch.ops.aten
+    (k,) = info.block_ids
+    products = matmul_operand_indices()
+    # What the loop takes, and what it gives a new value in each step.
+    taken = iter(cast("Sequence[object]", loop.args[3]))
+    carried = [
+        phi.args[0]
+        for output in loop.users
+        for phi in output.users
+        if getattr(phi.target, "__name__", "") == "_phi" and phi.args[1] is output
+    ]
+    # What each value is: an index, (a part of) a matrix, the product, the sum that the
+    # loop carries, or that sum with the product added.
+    kinds: dict[object, str] = {}
+    found = None
+    for node in info.graph.nodes:
+        name = getattr(node.target, "__name__", "")
+        if node.op == "output":
+            return found if [kinds.get(v) for v in node.args[0]] == ["new"] else None
+        if node.op == "placeholder":
+            if next(taken) not in carried:
+                return None
+            kinds[node] = "sum"
+        elif name == "_get_symnode" or node.target is aten.sym_size.int:
+            origin = _index_origin(node, bound)
+            if type(origin) is not BlockSizeOrigin and not (
+                isinstance(origin, GridOrigin) and origin.block_id != k
+            ):
+                return None
+            kinds[node] = "index"
+        elif name == "_host_tensor":
+            kinds[node] = "matrix"
+        elif name == "load":
+            # (no mask, and no index that is loaded or computed)
+            indices = [kinds[v] for v in node.all_input_nodes if v is not node.args[0]]
+            if {*indices} != {"index"} or {*node.args[2:]} - {None} or node.kwargs:
+                return None
+            kinds[node] = "matrix"
+        elif name == "_new_var":
+            kinds[node] = kinds[node.args[0]]
+        elif name == "convert_element_type.default":
+            kind = kinds[node.args[0]]
+            if kind not in ("matrix", "product") or not node.args[1].is_floating_point:
+                return None
+            kinds[node] = kind
+        elif node.target in (aten.transpose.int, aten.permute.default):
+            if kinds[node.args[0]] != "matrix":
+                return None
+            kinds[node] = "matrix"
+        elif node.target in products and name.split(".")[0] not in (
+            "dot",
+            "dot_scaled",
+        ):
+            sides = [node.args[position] for position in products[node.target]]
+            others = [kinds[v] for v in node.all_input_nodes if v not in sides]
+            if (
+                found is not None
+                or [kinds[side] for side in sides] != ["matrix", "matrix"]
+                or others not in ([], ["sum"])
+                or {"alpha", "beta"} & {*node.kwargs}
+            ):
+                return None
+            left, right = (side.meta["val"] for side in sides)
+            found = left, right, node.meta["val"]
+            kinds[node] = "new" if others else "product"
+        elif node.target is aten.add.Tensor and not node.kwargs:
+            if sorted(kinds.get(v, "") for v in node.args) != ["product", "sum"]:
+                return None
+            kinds[node] = "new"
+        else:
+            return None
+    return None
+
+
+def _keep_product_slices_apart(
+    bound: BoundKernel, graphs: Sequence[GraphInfo], block_sizes: dict[int, int]
+) -> None:
+    """Choose other K tiles for the backward of a sum of products
+    (``_summed_product``) where those of the forward are as large as another dimension of
+    the product, for a backend that needs it (``Backend.tells_equal_slices_apart``).
+
+    The backward multiplies the gradient by one K tile of an operand after the other,
+    ``grad[:, :] @ b_tile[:, :].T``, which has M rows and a K tile of columns.  Such a
+    kernel is refused where these are as many.  So it takes tiles twice as large then, or
+    four times where N is that.  (With tiles half as large, more of the slices would fit
+    in the threads of a block than there are thread axes.)"""
+    from .._compiler.device_ir import ForLoopGraphInfo
+
+    env = bound.env
+    specs = env.config_spec.block_sizes
+    if env.backend.tells_equal_slices_apart():
+        return
+    assert bound.host_function is not None
+    grid = {
+        block
+        for blocks in bound.host_function.device_ir.grid_block_ids
+        for block in blocks
+    }
+    loops = [
+        (node, info)
+        for parent in graphs
+        for node in parent.graph.nodes
+        if getattr(node.target, "__name__", "") == "_for_loop"
+        and isinstance(info := graphs[cast("int", node.args[0])], ForLoopGraphInfo)
+    ]
+    blocks = [block for _, info in loops for block in info.block_ids]
+    for loop, info in loops:
+        if len(info.block_ids) != 1:
+            continue
+        k = info.block_ids[0]
+        # Tiles of this loop alone, and not of ``hl.register_block_size``, whose size any
+        # part of the kernel can read.
+        if (
+            k in grid
+            or blocks.count(k) != 1
+            or k not in specs.valid_block_ids()
+            or specs.block_id_lookup(k).registered_bounds is not None
+        ):
+            continue
+        with bound.host_function:
+            matched = _summed_product(bound, loop, info)
+            if matched is None:
+                continue
+            left, right, product = matched
+            dims = [env.get_block_id(dim) for dim in product.shape]
+            inner = [
+                env.get_block_id(left.shape[-1]),
+                env.get_block_id(right.shape[-2]),
+            ]
+            if inner != [k, k] or k in dims:
+                continue
+            extents = [
+                extent
+                for dim, block in zip(product.shape, dims, strict=True)
+                if isinstance(
+                    extent := dim if block is None else env.block_sizes[block].size,
+                    (int, torch.SymInt),
+                )
+            ]
+            if len(extents) != len(dims):
+                continue
+            others = {env.size_hint(extent) for extent in extents} - {1}
+        while block_sizes[k] in others:
+            block_sizes[k] *= 2
+
+
 def _extract_forward_untiled_inputs(
     forward_graph: torch.fx.Graph, subscripts: _Subscripts
 ) -> frozenset[str]:
@@ -8133,6 +8292,7 @@ def backward(
                 config_block_sizes[bs_info.block_id] = int(
                     bs_info.block_size_source.value
                 )
+        _keep_product_slices_apart(analysis_bound, graphs, config_block_sizes)
         # AOT sees whole tensors. A scan that restarts in each forward
         # tile cannot be represented by one aten.cumsum over that axis.
         scan_tiles: dict[str, int] = {}

@@ -2344,6 +2344,26 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             atol=2e-2,
         )
 
+    def test_a_product_with_a_dimension_as_long_as_a_k_tile(self):
+        # The backward multiplies whole slices: the gradient of the first operand has M
+        # rows and a K tile of columns, that of the second a K tile of rows and N columns.
+        # On CuTe two axes with one size have one lane, and K tiles of 16 were refused.
+        bmm = import_example("bmm").bmm
+        for m, k, n in ((16, 48, 64), (32, 48, 16), (16, 16, 8)):
+            config = helion.Config(block_sizes=[1, 16, 16, 16])
+            self._check_backward(
+                helion.kernel(bmm.fn, static_shapes=True, config=config),
+                torch.bmm,
+                2,
+                inputs_fn=lambda m=m, k=k, n=n: [
+                    torch.randn(4, m, k, device=DEVICE),
+                    torch.randn(4, k, n, device=DEVICE),
+                ],
+                grad_shape=(4, m, n),
+                rtol=1e-2,
+                atol=2e-2,
+            )
+
     def test_example_softmax(self):
         softmax = import_example("softmax").softmax
 
