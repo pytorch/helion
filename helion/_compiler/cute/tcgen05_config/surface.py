@@ -767,6 +767,7 @@ def allow_cluster_m2_search(
     edge_pair128_only: bool = False,
     whole_k: bool = False,
     k_tail: bool = False,
+    clips: bool = False,
 ) -> None:
     if (
         state.has_col_reduction_sink
@@ -789,6 +790,7 @@ def allow_cluster_m2_search(
         edge_pair128_only=edge_pair128_only,
         whole_k=whole_k,
         k_tail=k_tail,
+        clips=clips,
     )
     restrict_cluster_m_search(state, (1, 2))
 
@@ -1952,6 +1954,7 @@ def narrow_autotune_to_validated_configs(
     cluster_m2_edge_pair128_only: bool = False,
     cluster_m2_whole_k: bool = False,
     cluster_m2_k_tail: bool = False,
+    cluster_m2_clips: bool = False,
     ab_stages_three_dtype_bytes: int | None = None,
     ab_stages_three_device: torch.device | None = None,
     ab_stages_three_output_dtype_bytes: int | None = None,
@@ -2010,6 +2013,7 @@ def narrow_autotune_to_validated_configs(
             edge_pair128_only=cluster_m2_edge_pair128_only,
             whole_k=cluster_m2_whole_k,
             k_tail=cluster_m2_k_tail,
+            clips=cluster_m2_clips,
         )
     else:
         restrict_cluster_m_search(state, (1,))
@@ -2080,11 +2084,13 @@ def ragged_pair_searched(state: CuteTcgen05Config) -> bool:
 
     The extents are no part of it, as ``autotune_multi`` takes only bindings with the
     same choices. The other searches with pairs have them on the tiles of their
-    families.
+    families, but for the one whose pairs take any extents (``clips``): it has them on
+    256 rows, and the pairs of 128 rows come from here.
 
     Pairs launch persistent. A search of one CTA leaves that out where the extents have
     a partial tile, but a product in a loop of the tile loop, say, cannot run so."""
     extents = state.matmul_compile_time_static_extents
+    constraints = state.cluster_m2_search_constraints
     return (
         state.matmul_input_dtype in (torch.float16, torch.bfloat16)
         and extents is not None
@@ -2102,7 +2108,7 @@ def ragged_pair_searched(state: CuteTcgen05Config) -> bool:
         and not state.kernel_has_atomics
         and not state.contraction_under_device_if
         and state.member_count == 1
-        and state.cluster_m2_search_constraints is None
+        and (constraints is None or constraints.clips)
         and not state.full_tile_added_pairing
         and state.n_edge_cluster_schedule_facts is None
         and not paired_pipeline_search_enabled(state)

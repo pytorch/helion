@@ -81,9 +81,15 @@ def test_a_search_samples_pairs_over_ragged_edges(
         )
         pairs = _sampled_pairs(bound.config_spec, 60)
         assert 5 <= len(pairs) <= 40
+        assert any(pair.block_sizes[0] == 128 for pair in pairs)
         for pair in pairs:
             bm, bn, bk = pair.block_sizes[:3]
-            assert bm in (128, 256) and bn in (64, 128, 256) and bk == 64
+            assert bm in (128, 256) and bn in (64, 128, 256)
+            if pair.config.get("tcgen05_cta_group") != "two":
+                # (A pair of ``clips``, which has any K tile.)
+                assert products == 1 and bm == 256
+                continue
+            assert bk == 64
             assert extents[0] > bm // 2 and extents[1] > bn // 2
         for pair in pairs[:4]:
             assert "CtaGroup.TWO" in bound.to_code(pair)

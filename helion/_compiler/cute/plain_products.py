@@ -58,23 +58,36 @@ if TYPE_CHECKING:
 def _tf32_program_is_faster(m: int, n: int, k: int) -> bool:
     """Whether the tensor-core programs compute an FP32 product in less time than plain
     loops.  They have no tile of fewer than 32 columns, start later, and compute 64 rows
-    at least; a thread of a plain loop adds up K alone.  The best of a search on GB300,
-    in microseconds:
+    at least; a thread of a plain loop adds up K alone, and one element of it after
+    another where K is no multiple of 16.  The best of a search on GB300, in
+    microseconds:
 
         M x K x N              plain loops    tensor cores
           64 x   64 x   64         1.3             1.8
-         128 x  256 x  256         2.1             2.3
+         128 x  128 x  128         1.5             2.1
+         192 x  192 x  192         1.8             2.1
+         200 x  256 x  256         2.1             2.3
         4096 x   32 x   64         1.8             1.9
-        1024 x 1024 x   16         3.4            90.6
-        4096 x 4096 x   16        15.5             531
+        1024 x 1024 x   16         3.6             3.9
+        4096 x 4096 x   16        13.9            14.6
           16 x 1024 x  256         3.6             4.6
           64 x 1024 x   64         3.6             2.3
          256 x  256 x  256         2.3             2.3
         1024 x 1024 x   32         3.6             3.3
            2 x 4096 x 1024        12.5             9.8
           16 x 4096 x  512        11.4             6.2
+         128 x  100 x  128         2.0             2.1
+         100 x  100 x  100         3.1             2.3
+         200 x  200 x  200         9.5             2.3
+         256 x  200 x  256        11.9             2.3
+          33 x  500 x  700        12.3             3.6
+         200 x  300 x   40         5.9             3.1
     """
-    return n >= 32 and (m * n * k >= 2**24 or k >= (1024 if m >= 64 else 2048))
+    return n >= 32 and (
+        m * n * k >= 2**24
+        or k >= (1024 if m >= 64 else 2048)
+        or (k % 16 != 0 and m * n * k >= 1_000_000)
+    )
 
 
 @dataclasses.dataclass(frozen=True)

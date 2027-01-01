@@ -337,12 +337,16 @@ def test_the_promoted_default_stays_a_seed_beside_its_twin() -> None:
     default = spec.compiler_default_config
     assert default is not None
     assert _policies(default) == ("none", "none")
+    # (The default swaps the operands: it loads B as its A.)
+    assert default.config["tcgen05_swap_ab"] is True
     assert streamed_operand_l2_policies(spec.tcgen05, default.config) == {
-        B: "evict_first"
+        A: "evict_first"
     }
     seeds = spec.compiler_seed_configs
     index = seeds.index(default)
-    twin = helion.Config.from_dict({**default.config, B: "evict_first"})
+    # (Every seed but the default has the even grid, too.)
+    even = {"tcgen05_persistent_grid_rounds": "even"}
+    twin = helion.Config.from_dict({**default.config, A: "evict_first", **even})
     assert seeds[index + 1] == twin
     # no other seed that streams B is left plain (a swapped seed loads B as
     # its A, and its 8-row tile, two tiles along M, reads every panel twice)

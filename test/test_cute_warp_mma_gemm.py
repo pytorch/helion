@@ -47,6 +47,7 @@ from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_dense_tcgen05 import batched_gemm
 from helion._testing.cute_dense_tcgen05 import bind_bmm
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion._testing.cute_dependent_full_votes import dependent_dot_votes
 from helion._testing.cute_launcher import MARSHALLED_STEPS
 from helion._testing.cute_launcher import marshalled_launch
@@ -975,6 +976,7 @@ def test_family_keys_appear_only_where_admitted() -> None:
     assert FAMILY not in fields and WARPS not in fields
 
 
+@without_product_tile_default()
 def test_default_config_keeps_the_tcgen05_tile() -> None:
     # The widened floors do not move the base default below the tcgen05
     # family's own floor (its 16-row floor clamps to the 64-row tile); this
@@ -2784,12 +2786,13 @@ def test_a_gemm_kept_plain_has_the_swapped_tile_as_its_default() -> None:
     # The last shape is a small grid (64 CTAs) whose K loop of 16 k-blocks
     # is too short for the bind-time swap's default to split: it stays
     # plain too, on a ring of the K loop's eight 128-deep blocks where the
-    # seed's holds nine.
+    # seed's holds nine.  (Its tile of 8 rows is ``cute_product_tile``'s, on
+    # 128 CTAs: 3.1 us, as with 16.  All 32 rows of 8192 columns by a K of 4096
+    # in one tile, on as many CTAs, take 12.5 us, and 13.9 with 16.)
     for shape, tile, ring in (
         ((16, 4096, 4096), [8, 64, 128], None),
         ((32, 4096, 4096), [16, 64, 128], None),
-        ((32, 8192, 4096), [16, 64, 128], None),
-        ((32, 2048, 1024), [16, 64, 128], 8),
+        ((32, 2048, 1024), [8, 64, 128], 8),
     ):
         bound = _bind_gemm_k_major_b(shape, torch.bfloat16)
         with bound.env:
@@ -2802,7 +2805,7 @@ def test_a_gemm_kept_plain_has_the_swapped_tile_as_its_default() -> None:
         assert default["pid_type"] == "persistent_interleaved"
         assert default["tcgen05_split_k"] == 1
         assert default[FAMILY] == family.MATMUL_FAMILY_TCGEN05
-        expected = dict(first.config)
+        expected = dict(first.config) | {"block_sizes": tile}
         if ring is not None:
             assert expected["tcgen05_ab_stages"] == 9 and shape[2] // tile[2] == ring
             expected["tcgen05_ab_stages"] = ring

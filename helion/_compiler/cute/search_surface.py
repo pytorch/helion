@@ -22,6 +22,7 @@ import dataclasses
 import logging
 import operator
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 
 import sympy
@@ -85,9 +86,11 @@ def _cute_tcgen05_operands_tma_aligned(
     device_ir: DeviceIR,
     node: torch.fx.Node,
     candidate: _CuteMmaNode,
+    *,
+    outputs: bool = True,
 ) -> bool:
-    """Whether the host A/B operand tensors and every output tensor traced
-    from ``node`` have 16-byte-aligned strides and storage offsets (base
+    """Whether the host A/B operand tensors and, with ``outputs``, every output tensor
+    traced from ``node`` have 16-byte-aligned strides and storage offsets (base
     pointer alignment is verified by ``host_function_matmul_operands_tma_provable``
     once bound facts are registered)."""
     from .cute_mma import _trace_mma_to_stores
@@ -118,7 +121,7 @@ def _cute_tcgen05_operands_tma_aligned(
         if not isinstance(source_fake, torch.Tensor):
             return False
         tensors.append(source_fake)
-    for store in stores:
+    for store in stores if outputs else ():
         source = store.args[0] if store.args else None
         value = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
         if not isinstance(value, torch.Tensor):
@@ -445,9 +448,12 @@ def _needs_an_element_of_a_tile(
     return False
 
 
-def _cute_tcgen05_plain_epilogue(device_ir: DeviceIR, node: torch.fx.Node) -> bool:
-    """Whether one MMA's epilogue stores its tile once and reads no other
-    tensor: the store-chain analysis of
+def _cute_tcgen05_epilogue_operands(
+    device_ir: DeviceIR, node: torch.fx.Node
+) -> Literal["none", "vectors", "other"]:
+    """What else one MMA's epilogue reads that stores its tile once: ``"none"``, or
+    ``"vectors"``, tensors with one value for each row or each column (a bias, scales).
+    ``"other"`` for any other epilogue.  From the store-chain analysis of
     ``aux_tensor.host_function_has_tcgen05_aux_kernel_pattern``, which runs
     after planning (``tcgen05.aux_kernel_detected``)."""
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
@@ -455,11 +461,12 @@ def _cute_tcgen05_plain_epilogue(device_ir: DeviceIR, node: torch.fx.Node) -> bo
     stores = analyze_tcgen05_matmul_store_chains(
         device_ir.graphs, node, prove_aux_only_reorder=False
     )
-    return (
-        stores is not None
-        and len(stores) == 1
-        and not stores[0][1].auxiliary_tensor_loads
-    )
+    if stores is None or len(stores) != 1:
+        return "other"
+    loads = stores[0][1].auxiliary_tensor_loads
+    if any(load.broadcast_axis is None for load in loads):
+        return "other"
+    return "vectors" if loads else "none"
 
 
 def _cute_tcgen05_radix_store(
@@ -1612,7 +1619,6 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     if candidate.operands.rhs.rhs_fixed_n is not None
                     else None
                 ),
-                allow_small_m_sibling=multi_phase_swapped,
                 override_static_k=candidate.operands.hier_k_total,
                 prologue_static_k=(
                     candidate.operands.prologue.k_size
@@ -1628,9 +1634,14 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 simt_gemv_b_cast=simt_gemv_prologue_b_cast_facts(candidate.operands),
                 single_row_family=single_row_family,
                 host_layouts_bound=host_layouts_bound,
+                alone=(
+                    len(mma_candidates) == 1
+                    and candidate.staged_epilogue is None
+                    and not device_ir.noncanonical_task_origin_block_ids
+                ),
+                allow_small_m_sibling=multi_phase_swapped,
             )
 
-        multi_phase_swapped = False
         one_swap_group = (
             bool(mma_candidates)
             and not cast_candidates
@@ -1641,6 +1652,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             )
         )
         should_swap = False
+        multi_phase_swapped = False
         if one_swap_group and tcgen05_swap_ab_preferred(
             mma_candidates[0][0], mma_candidates[0][3], device_ir.graphs
         ):
@@ -1702,8 +1714,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             # swap every phase into the same transposed orientation so a narrow
             # sibling (r=16) shares the one-CTA tile (bm'=64/128, bn'=M) with
             # its wide partner (N=4096).
-            multi_phase_swapped = True
             should_swap = True
+            multi_phase_swapped = True
         if should_swap:
             # The kernel's admitted GEMM(s) over few rows run swapped
             # (``CuteTcgen05Config.swap_ab_nodes``): from here on the analysis
@@ -2227,10 +2239,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 flat_only=flat_only,
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
-                plain_epilogue=(
-                    False
+                epilogue_operands=(
+                    "other"
                     if is_dual_b
-                    else _cute_tcgen05_plain_epilogue(device_ir, mma_node)
+                    else _cute_tcgen05_epilogue_operands(device_ir, mma_node)
                 ),
                 radix_store=(
                     None
@@ -2239,6 +2251,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 ),
                 operands_tma_aligned=_cute_tcgen05_operands_tma_aligned(
                     device_ir, mma_node, candidate
+                ),
+                inputs_tma_aligned=_cute_tcgen05_operands_tma_aligned(
+                    device_ir, mma_node, candidate, outputs=False
                 ),
                 member_count=len(candidate.member_chains) or 1,
                 member_b_k_major=candidate.operands.rhs.matrix_major == "col",

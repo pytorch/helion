@@ -320,6 +320,9 @@ def test_products_that_plain_loops_compute_faster_stay() -> None:
         (1024, 1024, 32, fp32, False),
         (16, 1024, 256, fp32, True),
         (64, 1024, 64, fp32, False),  # one thread adds up a long K
+        (128, 100, 128, fp32, False),  # and a K of no whole blocks element by element
+        (100, 128, 128, fp32, True),
+        (70, 70, 70, fp32, True),
         (2, 2048, 256, fp32, False),
     ):
         bound = _bind(_added, *_matrices(m, k, n, dtype))

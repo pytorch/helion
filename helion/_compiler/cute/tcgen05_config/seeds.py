@@ -6962,6 +6962,47 @@ def dense_swap_ab_one_cta_tiles(
     ]
 
 
+def dense_swap_ab_seed(
+    state: CuteTcgen05Config, *, bm: int, bn: int, bk: int
+) -> Config | None:
+    """The swapped one-CTA tile of ``bm`` rows of A by ``bn`` columns of B, for a kernel
+    that has the option (``surface.dense_swap_ab_search_enabled``), or ``None`` where the
+    tile does not fit it."""
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if extents is None or fragments is None:
+        return None
+    _, n, k = extents
+    if (
+        not (isinstance(n, int) and isinstance(k, int))
+        or n % bn != 0
+        or k % bk != 0
+        or not all(
+            fragment.low <= size <= fragment.high
+            for fragment, size in zip(fragments, (bm, bn, bk), strict=True)
+        )
+    ):
+        return None
+    fit = smem.max_ab_stages_that_fit(state, bm=bn, bn=bm, bk=bk, cluster_m=1)
+    block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+    if fit <= 0 or block_sizes is None:
+        return None
+    return Config.from_dict(
+        {
+            "block_sizes": block_sizes,
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_ab_stages": fit,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            **({"tcgen05_split_k": 1} if surface.split_k_search_choices(state) else {}),
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+    )
+
+
 def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Swapped N,M one-CTA seeds for skinny-M (1 <= M < 64) 16-bit and FP8
     e4m3 dense GEMMs.
@@ -7024,41 +7065,11 @@ def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 )
             )
         return seeds_64
-    seeds: list[Config] = []
-    for bm, bn, bk in dense_swap_ab_one_cta_tiles(m, n, k, is_fp8=is_fp8):
-        if not (
-            bm_frag.low <= bm <= bm_frag.high
-            and bn_frag.low <= bn <= bn_frag.high
-            and bk_frag.low <= bk <= bk_frag.high
-        ):
-            continue
-        fit = smem.max_ab_stages_that_fit(state, bm=bn, bn=bm, bk=bk, cluster_m=1)
-        if fit <= 0:
-            continue
-        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
-        if block_sizes is None:
-            continue
-        seeds.append(
-            Config.from_dict(
-                {
-                    "block_sizes": block_sizes,
-                    "pid_type": "persistent_interleaved",
-                    "tcgen05_persistence_model": "static_persistent",
-                    "tcgen05_cluster_m": 1,
-                    "tcgen05_cluster_n": 1,
-                    "tcgen05_ab_stages": fit,
-                    "tcgen05_acc_stages": 2,
-                    "tcgen05_c_stages": 2,
-                    **(
-                        {"tcgen05_split_k": 1}
-                        if surface.split_k_search_choices(state)
-                        else {}
-                    ),
-                    TCGEN05_SWAP_AB_CONFIG_KEY: True,
-                }
-            )
-        )
-    return seeds
+    seeds = [
+        dense_swap_ab_seed(state, bm=bm, bn=bn, bk=bk)
+        for bm, bn, bk in dense_swap_ab_one_cta_tiles(m, n, k, is_fp8=is_fp8)
+    ]
+    return [seed for seed in seeds if seed is not None]
 
 
 def _narrow_col_reduction_seeds(

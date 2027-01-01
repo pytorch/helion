@@ -103,13 +103,12 @@ def test_a_wide_member_beside_a_router_gets_persistent_narrow_tiles() -> None:
     assert default["tcgen05_ab_stages"] == 6
 
 
-def test_a_k_tail_or_an_epilogue_operand_keeps_whole_tiles() -> None:
-    # The N-edge body takes K whole: K = 1000 has no 16-multiple packet, so
-    # 64x1000 into 8200 gets no N-edge tile. A bias row is an epilogue
-    # operand, which these seeds leave on whole tiles: the 64-row tiles
-    # divide N = 4096, and no width divides 4104.
+def test_an_epilogue_operand_keeps_whole_tiles() -> None:
+    # A bias row is an epilogue operand, which these seeds leave on whole
+    # tiles: the 64-row tiles divide N = 4096, and no width divides 4104.
+    # A plain product clips N beside a partial last step of K too (K = 1000).
     with gb300_target(), forbid_cuda_work():
-        assert not _edge_tiles(_cpu_spec(64, 1000, 8200).compiler_seed_configs, 8200)
+        assert _edge_tiles(_cpu_spec(64, 1000, 8200).compiler_seed_configs, 8200)
 
         def bias_seeds(n: int) -> list[helion.Config]:
             return matmul_bias._bind_isolated(

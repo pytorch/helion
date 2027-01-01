@@ -143,7 +143,8 @@ def test_a_tall_gemm_of_odd_rows_seeds_and_defaults_the_bulk_tile() -> None:
     # bf16 51200x85x256: the carrier's 128-wide N tile on one CTA, at each K
     # packet with the deepest ring beside the 21760-byte packed tile (six
     # stages of 128x128x64, three of 128x128x128), which repair keeps
-    # persistent; the default takes the first.
+    # persistent; the default takes the first. (The tiles of 64 rows are those
+    # of ``cute_product_tile``.)
     with gb300_target(), forbid_cuda_work():
         spec = _cpu_spec(51200, 256, 85)
         seeds = [
@@ -159,7 +160,12 @@ def test_a_tall_gemm_of_odd_rows_seeds_and_defaults_the_bulk_tile() -> None:
         default = dict(spec.default_config().config)
     assert {
         (tuple(seed["block_sizes"]), seed["tcgen05_ab_stages"]) for seed in seeds
-    } == {((128, 128, 64), 6), ((128, 128, 128), 3)}
+    } == {
+        ((128, 128, 64), 6),
+        ((128, 128, 128), 3),
+        ((64, 128, 64), 8),
+        ((64, 128, 128), 4),
+    }
     assert default["block_sizes"] == [128, 128, 64]
     assert default["pid_type"] == "persistent_interleaved"
     assert default["tcgen05_ab_stages"] == 6
@@ -220,18 +226,24 @@ def matmul_two_out(
 
 
 def test_unstaged_outputs_keep_the_base_default() -> None:
-    # Outputs codegen does not stage (an fp32 argument destination whose
-    # padded tile exceeds 64 KiB, a strided or column-major argument
+    # Outputs codegen does not stage (a strided or column-major argument
     # destination, and a two-output fanout kernel) get no odd-row seed and
     # keep the flat base default rather than landing on the predicated SIMT
-    # store.
+    # store. The padded 128x128 tile of an fp32 argument destination exceeds
+    # 64 KiB, and that of 64 rows does not.
     a = torch.empty(51200, 256, dtype=torch.bfloat16)
     b = torch.empty(85, 256, dtype=torch.bfloat16).t()
     with gb300_target(), forbid_cuda_work():
+        wide = matmul_out._bind_isolated(
+            (a, b, torch.empty(51200, 85, dtype=torch.float32))
+        )
+        config = wide.config_spec.default_config()
+        assert config.block_sizes == [64, 128, 64]
+        assert "tcgen05_staged_tile" in wide.to_code(config)
+        assert [128, 128, 64] not in [
+            seed.block_sizes for seed in wide.config_spec.compiler_seed_configs
+        ]
         specs = [
-            matmul_out._bind_isolated(
-                (a, b, torch.empty(51200, 85, dtype=torch.float32))
-            ).config_spec,
             matmul_out._bind_isolated(
                 (a, b, torch.empty(51200, 170, dtype=torch.bfloat16)[:, ::2])
             ).config_spec,
@@ -255,10 +267,10 @@ def test_unstaged_outputs_keep_the_base_default() -> None:
 
 
 def test_odd_rows_off_the_bulk_tile_get_no_seed() -> None:
-    # M off the 128-row tiles (51000: the persistent one-CTA kernel takes
-    # no M edge beside the N edge), a short GEMM (2048 rows), 4 columns
+    # M off the 128-row tiles (51000), a short GEMM (2048 rows), 4 columns
     # (no carrier tile), and a contraction under a device ``if`` get no
-    # such seed (and the device-``if`` kernel keeps the flat base default).
+    # such seed (and the device-``if`` kernel keeps the flat base default,
+    # where ``cute_product_tile`` has tiles for the others).
     with gb300_target(), forbid_cuda_work():
         specs = [_cpu_spec(m, 256, n) for m, n in ((51000, 85), (2048, 85), (51200, 4))]
         if_spec = matmul_if._bind_isolated(
@@ -269,12 +281,13 @@ def test_odd_rows_off_the_bulk_tile_get_no_seed() -> None:
         ).config_spec
         specs.append(if_spec)
         for spec in specs:
-            assert not [
-                seed
-                for seed in spec.compiler_seed_configs
-                if seed.config.get("pid_type") == "persistent_interleaved"
-                and seed.config.get("block_sizes", [0, 0])[1] == 128
-            ]
+            state = spec._cute_tcgen05_config
+            assert tcgen05_seeds.odd_row_tall_seed_configs(state) == []
+        assert not [
+            seed
+            for seed in if_spec.compiler_seed_configs
+            if seed.config.get("pid_type") == "persistent_interleaved"
+        ]
         assert if_spec.default_config().config.get("pid_type", "flat") == "flat"
 
 

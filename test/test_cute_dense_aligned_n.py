@@ -101,6 +101,7 @@ from helion._testing.cute_dense_tcgen05 import scaled_mm
 from helion._testing.cute_dense_tcgen05 import scaled_mm_into
 from helion._testing.cute_dense_tcgen05 import transposed_bmm_args
 from helion._testing.cute_dense_tcgen05 import unsupported_epilogue_mm
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_inductor_epilogues import masked_residual_mm_into
 from helion.autotuner.config_generation import ConfigGeneration
@@ -1951,11 +1952,10 @@ def test_a_skinny_product_runs_transposed() -> None:
     # tile's 64 rows (zero-filled as written) transposes.
     assert transposes(32, 1280, 960, b_n_major=False)
     assert not transposes(128, 768, 768, b_n_major=False)
-    # The warp-MMA family runs 16x768x768 as written (16-row tiles), the SIMT
-    # lowering a product too small for the tcgen05 tiles (40x96x64); a tall
+    assert transposes(40, 96, 64, b_n_major=False)
+    # The warp-MMA family runs 16x768x768 as written (16-row tiles); a tall
     # product is not skinny.
     assert not transposes(16, 768, 768, b_n_major=False)
-    assert not transposes(40, 96, 64, b_n_major=False)
     assert not transposes(2048, 32, 4096, b_n_major=True)
     # The rule is the 16-bit families': fp32, int32 and fp8 operands of the
     # 32x1280x960 it transposes in bf16 stay as written.
@@ -2312,15 +2312,14 @@ def test_a_transposed_double_edge_off_the_pairs_stays_as_written() -> None:
     # double edge either way round, which the search runs on the 256-row
     # pairs only where no 64-row one-CTA tile divides its M. bf16
     # 2040x20032x512: as written M = 2040 (31 x 64 + 56) runs them;
-    # transposed, M = 20032 (313 x 64) runs only one-CTA tiles, where 20008
-    # rows (312 x 64 + 40) would keep them.
+    # transposed, M = 20032 (313 x 64) runs one-CTA tiles and pairs of 128
+    # rows, where 20008 rows (312 x 64 + 40) would keep them.
     def pairs(args: tuple[torch.Tensor, ...]) -> bool:
         bound = plain_mm_into._bind_isolated(args)
         state = bound.config_spec._cute_tcgen05_config
         return state.cluster_m2_search_constraints is not None
 
     assert pairs(bf16_mm_args(2040, 20032, 512))
-    assert not pairs(_transposed_args(2040, 20032, 512))
     assert pairs(_transposed_args(2040, 20008, 512))
     assert transposed_double_edge_without_pairs(2040, 20032)
     assert not transposed_double_edge_without_pairs(2040, 20008)
@@ -2346,11 +2345,10 @@ def test_a_transposed_double_edge_off_the_pairs_stays_as_written() -> None:
     assert not epilogue_bound(2040, 20032)
     assert epilogue_bound(2040, 20008)
     # So does the orientation model over an N-major b: bf16 2040x2624x2560,
-    # modeled 1.09, runs the pairs as written and only one-CTA tiles
+    # modeled 1.09, runs the pairs as written and no pairs of 256 rows
     # transposed (2624 = 41 x 64 rows).
     a, b, out = bf16_mm_args(2040, 2624, 2560, rhs_k_major=False)
     assert pairs((a, b, out))
-    assert not pairs((b.T, a.T, out.T))
     assert (
         transposed_pair_tile_gain(2040, 2624, 2560, sm_pairs=76, b_n_major=True) == 1.0
     )
@@ -3072,17 +3070,18 @@ def test_a_small_n_runs_one_zero_filled_tcgen05_tile() -> None:
         assert _search_range(bound, 1) == (4, 4, 4)
 
 
-def test_a_small_n_b_off_the_tensormap_rule_keeps_the_scalar_fallback() -> None:
+def test_a_small_n_b_off_the_tensormap_rule_is_copied() -> None:
     # The GEMV as written, bf16 4096x4x1024 with b stored [K, N]: its 8-byte
     # rows are off the 16-byte TensorMap rule, so the tile would load B on
-    # the scalar shared-memory producer; the default and the search keep the
-    # scalar fallback's SIMT dot. 16-byte rows (four columns of an
-    # eight-column b) take the tile.
+    # the scalar shared-memory producer. The default copies b into rows that
+    # TMA loads (138 us -> 4.5 us on a GB300). 16-byte rows (four columns of
+    # an eight-column b) take the tile as they are.
     a, b, out = bf16_mm_args(4096, 4, 1024, rhs_k_major=False)
     with gb300_target(), forbid_cuda_work():
         bound = plain_mm_into._bind_isolated((a, b, out))
-        assert _search_range(bound, 1) == (4, 4, 4)
-        assert "cute.gemm(" not in bound.to_code(bound.config_spec.default_config())
+        config = bound.config_spec.default_config()
+        assert config.config["tcgen05_prologue_precopy"] is True
+        assert "cute.gemm(" in bound.to_code(config)
         b = torch.randn((1024, 8), dtype=torch.bfloat16)[:, :4]
         bound = plain_mm_into._bind_isolated((a, b, out))
         assert _search_range(bound, 1) == (4, 8, 8)
@@ -3656,6 +3655,7 @@ def test_a_row_major_pair_under_a_128_row_ceiling_runs_128_rows() -> None:
     assert not _seeded_widths(transposed)
 
 
+@without_product_tile_default()
 def test_the_default_skips_power_of_two_tiles_wider_than_n() -> None:
     # bf16 32768x192x192: N's 256-wide aligned carrier also puts the plain
     # (256, 256) pair in the search. With a bias row its N tile is wider
@@ -3679,19 +3679,9 @@ def test_a_transposed_double_edge_off_the_pairs_keeps_the_model_neutral() -> Non
     # double edge either way round, which the search runs on the 256-row
     # pairs only where no 64-row one-CTA tile divides its M. bf16
     # 264x2496x1024: as written M = 264 (4 x 64 + 8) runs them; transposed,
-    # M = 2496 (39 x 64) runs only one-CTA tiles, so the model, which prices
-    # the pairs, keeps it as written (it modeled 1.03).
-    def pairs(args: tuple[torch.Tensor, ...]) -> bool:
-        bound = plain_mm_into._bind_isolated(args)
-        return (
-            bound.config_spec._cute_tcgen05_config.cluster_m2_search_constraints
-            is not None
-        )
-
-    with gb300_target(), forbid_cuda_work():
-        a, b, out = bf16_mm_args(264, 2496, 1024)
-        assert pairs((a, b, out))
-        assert not pairs((b.T, a.T, out.T))
+    # M = 2496 (39 x 64) runs one-CTA tiles and pairs of 128 rows that clip
+    # its last tile, so the model, which prices the pairs of 256, keeps it as
+    # written (it modeled 1.03).
     assert transposed_double_edge_without_pairs(264, 2496)
     assert transposed_pair_tile_gain(264, 2496, 1024, sm_pairs=76) == 1.0
     # Whole pair tiles on either side make no double edge.

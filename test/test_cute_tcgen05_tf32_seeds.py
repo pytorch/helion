@@ -300,7 +300,12 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
     def test_tf32_pair_seeds_stage_the_16_bit_seeds_bytes(self) -> None:
         # 16384x3072x768: whole 256x256 tiles, an even count of N tiles (the
         # 2x2 seeds keep their cluster).
-        pairs = _pair_seeds(_bound(torch.float32, 16384, 3072, 768))
+        # (``cute_product_tile`` has a seed of 128 columns too.)
+        pairs = [
+            seed
+            for seed in _pair_seeds(_bound(torch.float32, 16384, 3072, 768))
+            if seed["block_sizes"][1] == 256
+        ]
         self.assertTrue(pairs)
         rings = {(seed["block_sizes"][2], seed["tcgen05_ab_stages"]) for seed in pairs}
         # Three 64-deep and six 32-deep stages: 192 KiB of ring either way,
@@ -320,10 +325,27 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
             deep,
         )
 
+    def test_one_cta_runs_an_fp32_product_shorter_than_its_tile_flat(self) -> None:
+        # Its persistent program takes a part of a step of K after a whole one, as at
+        # K = 24, but issues no load where K does not fill the first.
+        for k, pid_type in (
+            (8, "flat"),
+            (24, "persistent_interleaved"),
+            (32, "persistent_interleaved"),
+        ):
+            with self.subTest(k=k):
+                spec = _bound(torch.float32, 256, 192, k).config_spec
+                config = helion.Config(
+                    block_sizes=[64, 32, 16], pid_type="persistent_interleaved"
+                )
+                with _gb300():
+                    spec.normalize(config, _fix_invalid=True)
+                self.assertEqual(config.config["pid_type"], pid_type)
+
     def test_tf32_seeds_lower_to_the_tcgen05_pair(self) -> None:
         bound = _bound(torch.float32, 16384, 3072, 768)
         for seed in _pair_seeds(bound):
-            if seed["block_sizes"][2] != 32 or seed["tcgen05_cluster_n"] != 1:
+            if seed["block_sizes"][1:] != [256, 32] or seed["tcgen05_cluster_n"] != 1:
                 continue
             with _gb300():
                 code = bound.to_code(helion.Config.from_dict(seed))
@@ -470,9 +492,9 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
         )
 
     def test_tf32_tma_fallback_keeps_edge_lanes(self) -> None:
-        # A 33-column edge needs a mask. An unaligned row stride or a
-        # shifted first row of B prevents TMA, so the fallback still needs
-        # the lanes that define the mask.
+        # A 33-column edge needs a mask. A shifted first row of B prevents
+        # TMA, as does an unaligned row stride where no copy of B replaces it,
+        # so the fallback still needs the lanes that define the mask.
         x = torch.empty(65, 64, dtype=torch.float32)
         out = torch.empty(65, 33, dtype=torch.float32)
         with _gb300():
@@ -481,7 +503,15 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
                     y = torch.empty(64, stride, dtype=torch.float32)
                     y = y[:, offset : offset + 33]
                     bound = _gemm._bind_isolated((x, y, out))
-                    code = bound.to_code(bound.config_spec.default_config())
+                    config = bound.config_spec.default_config()
+                    if stride == 33:
+                        self.assertTrue(config.config["tcgen05_prologue_precopy"])
+                        self.assertIn("tcgen05.Field.ACCUMULATE", bound.to_code(config))
+                        config = helion.Config(
+                            block_sizes=config.block_sizes,
+                            tcgen05_prologue_precopy=False,
+                        )
+                    code = bound.to_code(config)
                     if stride == 36 and offset == 0:
                         self.assertIn("tcgen05.Field.ACCUMULATE", code)
                     else:

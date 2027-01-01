@@ -18926,8 +18926,8 @@ def _batched_tf32_tma_operands(
     search down: fp32 8 x [96, 96] @ [96, 96] under
     ``cute_flat_edge_tma=False`` (its search tiles divide the extents, 32
     rows, below the 64-row floor), two batched GEMMs in one kernel (two
-    analyses), fp32 8 x [32, 32] @ [32, 32] or a mixed-rank product (a rank-2
-    operand shared by the batches).
+    analyses), fp32 8 x [32, 32] @ [32, 16] (fewer columns than a tf32 tile
+    has) or a mixed-rank product (a rank-2 operand shared by the batches).
     A whole-tile config whose fp32 tcgen05 lowering
     ``_tcgen05_fp32_lowering_blocked`` refuses runs the scalar fallback, since
     the universal lowering declines a batched GEMM: over the K loop's lanes
@@ -18977,7 +18977,6 @@ def _batched_tf32_tma_operands(
             k,
             torch.float32,
             tf32=True,
-            batch=_static_int(env, lhs.source_fake.size(0)),
         )
     ):
         return False
@@ -21203,6 +21202,8 @@ class Tcgen05PipelinePlan:
     tcgen05_pid_is_persistent: bool
     tcgen05_static_output_tiles: bool
     tcgen05_static_full_tiles: bool
+    # Tiles of one CTA that TMA clips past M, N and K, when it loads and when it stores.
+    tcgen05_one_cta_clips: bool
     tcgen05_aligned_n_plan: DenseAlignedNPlan | None
     tcgen05_flat_edge_tma: bool
     tcgen05_edge_scalar_fallback_needs_inter_smem_a: bool
@@ -24540,6 +24541,20 @@ def plan_tcgen05_pipeline(
     # both boxes at (384, 256), even though neither box fits in full.
     # Testing either end instead of the origins skips the producer while
     # the MMA warp waits for its barrier.
+    # (``facts.one_cta_clips``: every tile takes the same loads and the same store.)
+    tcgen05_one_cta_clips = (
+        mma_impl == "tcgen05"
+        and tcgen05_use_tma_pipeline
+        and tcgen05_pid_is_persistent
+        and not tcgen05_requested_two_cta
+        and tcgen05_cluster_m == 1
+        and tcgen05_cluster_n_requested == 1
+        and grouped_mode is None
+        and facts.one_cta_clips(env.config_spec.tcgen05)
+        and (tcgen05_output_m_edge or tcgen05_output_n_edge or tcgen05_has_k_tail)
+        # (the producer issues no load for a tile that K does not fill once)
+        and k_total_size >= bk
+    )
     tcgen05_one_cta_ragged = (
         mma_impl == "tcgen05"
         and tcgen05_use_tma_pipeline
@@ -24577,6 +24592,7 @@ def plan_tcgen05_pipeline(
                 and tcgen05_cluster_m == 1
                 and tcgen05_cluster_n_requested == 1
             )
+            or tcgen05_one_cta_clips
         )
     )
     tcgen05_double_edge_output = tcgen05_output_m_edge and tcgen05_output_n_edge
@@ -24837,7 +24853,11 @@ def plan_tcgen05_pipeline(
         and (tcgen05_cluster_n_requested == 1 or tcgen05_even_n_cluster_edge)
         and not tcgen05_tile_m_edge
         and tcgen05_tile_n_edge
-        and (k_total_size % bk == 0 or tcgen05_single_edge_k_tail)
+        and (
+            k_total_size % bk == 0
+            or tcgen05_single_edge_k_tail
+            or tcgen05_one_cta_clips
+        )
         # Both supported tcgen05 CTA protocols can consume a general N
         # remainder through the role-local TMA producer.
         and (
@@ -25196,7 +25216,10 @@ def plan_tcgen05_pipeline(
         (
             tcgen05_role_local_double_edge_tma
             or tcgen05_role_local_m_edge_tma
-            or (tcgen05_role_local_n_edge_tma and tcgen05_is_two_cta)
+            or (
+                tcgen05_role_local_n_edge_tma
+                and (tcgen05_is_two_cta or tcgen05_one_cta_clips)
+            )
         )
         and (tcgen05_has_k_tail or tcgen05_two_cta_single_k_tile)
     )
@@ -25543,7 +25566,12 @@ def plan_tcgen05_pipeline(
         env.config_spec._cute_tcgen05_config, df.config.config
     )
     tcgen05_output_edge_tma_store_fits_smem = (
-        tcgen05_ab_stage_count_value <= TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
+        (
+            tcgen05_ab_stage_count_value <= TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
+            # (One CTA with 256 columns holds two stages of its operands and three of
+            # its output. A fourth is 256 KiB in all.)
+            and not tcgen05_one_cta_clips
+        )
         or (
             tcgen05_aligned_n_plan is not None
             and tcgen05_ab_stage_count_value <= tcgen05_aligned_n_plan.max_ab_stages
@@ -28776,6 +28804,7 @@ def plan_tcgen05_pipeline(
         tcgen05_pid_is_persistent=tcgen05_pid_is_persistent,
         tcgen05_static_output_tiles=tcgen05_static_output_tiles,
         tcgen05_static_full_tiles=tcgen05_static_full_tiles,
+        tcgen05_one_cta_clips=tcgen05_one_cta_clips,
         tcgen05_aligned_n_plan=tcgen05_aligned_n_plan,
         tcgen05_flat_edge_tma=tcgen05_flat_edge_tma,
         tcgen05_edge_scalar_fallback_needs_inter_smem_a=tcgen05_edge_scalar_fallback_needs_inter_smem_a,
@@ -32624,6 +32653,7 @@ def _emit_mma_pipeline(
             and plan.row_union_plan is None
             and (
                 plan.tcgen05_static_full_tiles
+                or plan.tcgen05_one_cta_clips
                 or (
                     plan.tcgen05_role_local_n_edge_tma
                     and (
@@ -32705,7 +32735,13 @@ def _emit_mma_pipeline(
             # subtile would free TMEM: the post-loop teardown frees it on
             # every CTA instead.
             and tcgen05_persistent_split_k_value == 1
-            and plan.tcgen05_static_full_tiles
+            and (
+                plan.tcgen05_static_full_tiles
+                # (threads that store the partial tiles free nothing)
+                or (
+                    plan.tcgen05_one_cta_clips and not tcgen05_tma_store_full_tiles_only
+                )
+            )
             and plan.tcgen05_use_tma_store_epilogue
             and plan.tcgen05_subtile_count == 1
             # one tile store; the accumulator's last site frees TMEM, whether
@@ -43229,16 +43265,32 @@ def _tcgen05_candidate_exceeds_smem(
 def _tcgen05_config_surface_registered() -> bool:
     """Whether the kernel registered the tcgen05 config surface
     (``enable_cute_tcgen05_search``: its operands passed the tcgen05 plan).
-    A kernel the plan refused (e.g. a batched 56x32 @ 32x56 window-attention
-    bmm under ``TCGEN05_MANY_SMALL_BATCHES`` matrices: a tiny GEMM, M below
-    64 with N or K below 128) has none of the tcgen05 fields its lowering
-    reads, so a tcgen05-shaped tile there takes another lowering (the warp
-    MMA where its tile matches, the universal one otherwise) instead of
-    failing on a missing ``tcgen05_warp_spec_ab_load_warps``."""
+    A kernel the plan refused (e.g. 32 x 8 @ 8 x 56: fewer than 64 rows, and
+    fewer than ``TCGEN05_FEW_ROWS_MIN_K`` steps of K) has none of the tcgen05
+    fields its lowering reads, so a tcgen05-shaped tile there takes another
+    lowering (the warp MMA where its tile matches, the universal one
+    otherwise) instead of failing on a missing
+    ``tcgen05_warp_spec_ab_load_warps``."""
     return (
         not CompileEnvironment.has_current()
         or CompileEnvironment.current().config_spec.tcgen05.search_enabled
     )
+
+
+def _small_tile_that_tma_cannot_load(
+    input_dtype: torch.dtype, bn: int, bk: int
+) -> bool:
+    """Whether a small product has a tile of 8 columns and 32 bytes of K of a K-major B,
+    which the tcgen05 pipeline refuses ("needs block_k * itemsize >= 64").  Small products
+    take tcgen05 tiles that were the warp MMA's before; this one stays there."""
+    if (
+        bn != 8
+        or bk * input_dtype.itemsize != 32
+        or not CompileEnvironment.has_current()
+    ):
+        return False
+    state = CompileEnvironment.current().config_spec._cute_tcgen05_config
+    return state.matmul_is_small and state.matmul_rhs_k_major_tma_b
 
 
 def _tcgen05_launch_available(input_dtype: torch.dtype) -> bool:
@@ -43361,6 +43413,7 @@ def _choose_mma_impl(
                 # a forced tcgen05 over a kernel that never registered the
                 # tcgen05 config surface, as on the automatic path
                 not _tcgen05_config_surface_registered()
+                or _small_tile_that_tma_cannot_load(input_dtype, bn, bk)
                 or _tcgen05_candidate_exceeds_smem(
                     input_dtype,
                     input_device=input_device,
@@ -43383,9 +43436,11 @@ def _choose_mma_impl(
         tcgen05_cluster_m=tcgen05_cluster_m,
         tcgen05_large_bn_proof=tcgen05_large_bn_proof,
     ):
-        tcgen05_ok = tcgen05_supports_input_dtype(
-            support, input_dtype
-        ) and _tcgen05_launch_available(input_dtype)
+        tcgen05_ok = (
+            tcgen05_supports_input_dtype(support, input_dtype)
+            and _tcgen05_launch_available(input_dtype)
+            and not _small_tile_that_tma_cannot_load(input_dtype, bn, bk)
+        )
         if tcgen05_ok and not _tcgen05_candidate_exceeds_smem(
             input_dtype,
             input_device=input_device,

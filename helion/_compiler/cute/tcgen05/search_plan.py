@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import math
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 
 import torch
@@ -44,6 +45,7 @@ from ..tcgen05_config import surface
 from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ..tcgen05_constants import TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN
 from ..tcgen05_constants import TCGEN05_EPILOGUE_BOUND_MIN_WAVES
+from ..tcgen05_constants import TCGEN05_FEW_ROWS_MIN_K
 from ..tcgen05_constants import TCGEN05_FIXED_N_TWO_CTA_TILES
 from ..tcgen05_constants import TCGEN05_K_TAIL_PERSISTENT_MIN_N
 from ..tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
@@ -251,39 +253,40 @@ def tcgen05_shape_rejected(
     tf32: bool = False,
     static_m: bool = True,
     static_n: bool = True,
-    batch: int | None = None,
     small_n_supported: bool = False,
+    alone: bool = True,
+    batch: int | None = None,
     allow_small_m_sibling: bool = False,
 ) -> bool:
     """Whether the planner leaves an ``m x n x k`` dot of ``dtype`` operands
     off the tcgen05 search for its shape alone (``m`` / ``n`` / ``k`` are the
     extents, or their hints where ``static_m`` / ``static_n`` say they are
-    dynamic). ``batch``: the static leading batch of a rank-3 operand, if any;
-    ``small_n_supported``: an N below the narrowest tile has a lowering (role-
-    local TMA or the scalar fallback). helion.inductor asks it too, before it
-    writes a dot's K loop (``helion.inductor.choices.dot_keeps_k_loop``)."""
+    dynamic). ``small_n_supported``: an N below the narrowest tile has a lowering
+    (role-local TMA or the scalar fallback). ``alone``: the kernel has no other product,
+    does not reduce the tile, starts its loops at zero, in unit steps, and leaves M and N
+    a block size of the tensor cores; ``batch``: of so many matrices, if there are several.
+    helion.inductor asks it too, before it writes a dot's K loop
+    (``helion.inductor.choices.dot_keeps_k_loop``)."""
     if not static_m:
         # A dynamic M keeps the 64-row floor.
         rows_rejected = m < 64
     else:
-        rows_rejected = (
-            m < 1
-            # Fewer than 64 static rows, a single one included, run as one
-            # zero-filled 64-row tile on the flat pipeline (decode GEMMs: bf16
-            # 16x14336x4096 27 us against the SIMT fallback's 358 us; a
-            # single row's block overshoots its extent of one,
-            # ``BlockSizeSpec.pads_unit_extent``). Only the memory-bound
-            # decode shapes profit from the padded tile; a tiny GEMM (33^3)
-            # keeps the SIMT lowering, which wins there (2.8 us against the
-            # tile's 13.8).
-            or (
-                m < 64
-                and (n < 128 or k < 128)
+        # Fewer than 64 static rows, a single one included, run as one zero-filled tile of
+        # 64 rows (``BlockSizeSpec.pads_unit_extent`` where there is one). Threads take
+        # longer for them at any size of the output, from the smallest K that was timed
+        # on. GB300, bf16, M x N x K, us, before any search:
+        #     1 x 32 x 4096   498 -> 6.15      8 x 8 x 80   12.0 -> 1.7
+        # Where the epilogue reduces the tile, or beside other products, it only pays for
+        # longer rows and for many matrices. The pipeline takes a tile by its index, so that
+        # a loop that starts elsewhere keeps the lowering that it had (KNOWN_GAPS.md,
+        # cute-tcgen05-gemm-misaddresses-offset-roots).
+        rows_rejected = m < 1 or (
+            m < 64
+            and (
+                k < TCGEN05_FEW_ROWS_MIN_K
+                if alone
+                else (n < 128 or k < 128)
                 and not (allow_small_m_sibling and m >= 8 and k >= 128)
-                # A batch of such matrices runs one zero-filled tile each
-                # and fills the machine (window attention's 32768 x
-                # 56x56x32: 14.0 ms on the SIMT lowering, 0.23 ms on the
-                # one-CTA 64x64x32 tile).
                 and (batch or 0) < TCGEN05_MANY_SMALL_BATCHES
             )
         )
@@ -294,6 +297,25 @@ def tcgen05_shape_rejected(
         or (static_n and n < min_n and not small_n_supported)
         or k < tcgen05_mma_k(dtype, tf32=tf32)
     )
+
+
+def _no_persistent_k_tile(
+    env: CompileEnvironment, k: int | torch.SymInt, static_k: int | None
+) -> bool:
+    """Whether a kernel that has to stay persistent (``autotune_force_persistent``) has no
+    K tile that K fills: a persistent CTA takes none that is deeper.  An fp32 product has K
+    tiles of 16 and more where the warp MMA multiplies it too, and K may be 8."""
+    block_id = env.get_block_id(k)
+    if static_k is None or block_id is None:
+        return False
+    spec = env.config_spec
+    if "flat" in spec.allowed_pid_types:
+        return False
+    try:
+        block = spec.block_sizes.block_id_lookup(block_id)
+    except KeyError:
+        return False
+    return static_k < block.min_size
 
 
 def tcgen05_transposes_skinny_product(
@@ -1495,7 +1517,7 @@ def batched_pair_matrix(
     double edge (``BackendUnsupported: tcgen05 SIMT edge epilogue
     double-edge output tiles ...``), so it keeps the flat one-CTA tiles."""
     return (
-        itemsize == 2
+        itemsize in (2, 4)
         and ab_tma
         and rank3_operand
         and static_m is not None
@@ -1681,6 +1703,55 @@ def _double_edge_pair_shape(
     )
 
 
+def _pairs_clip(
+    dtype: torch.dtype,
+    row_bytes: tuple[int | None, int | None],
+    *,
+    has_leading_passthrough: bool,
+    static_m: int,
+    static_n: int,
+    num_sms: int,
+) -> bool:
+    """Whether the CTA pairs run a GEMM of any extents: their TMA loads zero-fill what
+    lies past M, N and K, and their stores clip it.
+
+    Each CTA of a pair loads one half of its tile's rows of A and of its columns of B.
+    The families of edge tiles below need extents that their tiles nearly cover, so the
+    other GEMMs ran one-CTA tiles alone. It pays where the CTAs wait for their loads.
+    GB300, the best measured one-CTA tile and the best pair, in us:
+
+    - An fp32 GEMM (as tf32): 1500 x 1500 x 1500 21.5 and 16.6, 3000 x 3000 x 300 24.1
+      and 19.9, 10000 x 1000 x 100 17.9 and 11.8, 100000 x 256 x 130 70.8 and 54.4.
+      As for every pair, a quarter of the SMs has to get one, of 256 x 64 here.
+    - A 16-bit one whose rows (``row_bytes`` apart) are not whole cache lines, which TMA
+      loads more slowly: 10000 x 1000 x 104 9.4 and 8.0, 30000 x 504 x 200 16.9 and
+      12.9. Its smallest pairs have 128 rows.
+    """
+    if has_leading_passthrough:
+        return False
+    if dtype == torch.float32:
+        rows = TCGEN05_TWO_CTA_BLOCK_M
+    elif dtype in (torch.bfloat16, torch.float16) and any(
+        row is not None and row % 128 for row in row_bytes
+    ):
+        rows = TCGEN05_ONE_CTA_MAX_BLOCK_M
+    else:
+        return False
+    return _clipped_pairs_fill(static_m, static_n, rows=rows, num_sms=num_sms)
+
+
+def _clipped_pairs_fill(
+    static_m: int, static_n: int, *, rows: int, num_sms: int, matrices: int = 1
+) -> bool:
+    """Whether a quarter of the SMs get a pair of CTAs for a tile of ``rows`` x 64 of one
+    of the ``matrices``, the last ones cut at M and N, and both CTAs have rows of it."""
+    return (
+        num_sms > 0
+        and static_m > rows // 2
+        and matrices * -(-static_m // rows) * -(-static_n // 64) >= num_sms // 4
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class CuteTcgen05SearchPlan:
     """Immutable tcgen05 search limits for one MMA candidate.
@@ -1754,10 +1825,19 @@ class CuteTcgen05SearchPlan:
     # binding made for an unversioned AOT bundle, whose export does not
     # take the family's code (``search_surface.register_search_surface``).
     host_layouts_bound: bool = False
+    # The bytes from one row of A, and of B, to the next in the direction in which its
+    # elements are contiguous (``None`` where the strides are not known).
+    operand_row_bytes: tuple[int | None, int | None] = (None, None)
+    # ``_pairs_clip``, and the most rows of a tile where the kernel's pairs do not.
+    pairs_clip: bool = False
+    unclipped_max_m: int = TCGEN05_TWO_CTA_BLOCK_M
     # True when the search takes a small N's zero-filled tcgen05 tile
     # (``tcgen05_small_n_zero_fills``) over ``min_search_n``, the scalar
     # fallback's block, which stays the floor a provided config keeps.
     small_n_zero_fills: bool = False
+    # A small matrix (``cute_mma_dag.is_small_matrix``) has the zero-filled tile from the
+    # search and the default alone, too, and a provided config keeps its tiles.
+    is_small_matrix: bool = False
     # An 8-column tile of a K-major B that TMA loads: its rows need a K tile
     # of ``TCGEN05_SMALL_N_MIN_K_BYTES`` (``enable_cute_tcgen05_search``).
     narrow_k_major_b: bool = False
@@ -1833,7 +1913,6 @@ def _plan_cute_tcgen05_search_candidate(
     contraction_under_device_if: bool = False,
     dual_b_count: int = 1,
     override_static_n: int | None = None,
-    allow_small_m_sibling: bool = False,
     override_static_k: int | None = None,
     prologue_static_k: int | None = None,
     swapped_prologue: bool = False,
@@ -1841,6 +1920,8 @@ def _plan_cute_tcgen05_search_candidate(
     simt_gemv_b_cast: SimtGemvPrologueBCastFacts | None = None,
     single_row_family: bool = False,
     host_layouts_bound: bool = False,
+    alone: bool = True,
+    allow_small_m_sibling: bool = False,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -1864,6 +1945,10 @@ def _plan_cute_tcgen05_search_candidate(
     under an ``if`` the device decides, which compiles on the flat one-CTA
     tile alone: the tall narrow-N carrier, whose tiles are persistent, stays
     off for it.
+    ``alone`` says the kernel has no other product and does not reduce the tile
+    (to which the plan adds that a tile has the block sizes of M and N that the
+    kernel gives or registers), and ``allow_small_m_sibling`` that all of its
+    products are swapped (``tcgen05_shape_rejected``).
     """
     m, n, k = _dot_dimensions(lhs, rhs)
     env = CompileEnvironment.current()
@@ -1937,6 +2022,16 @@ def _plan_cute_tcgen05_search_candidate(
     is_tf32 = lhs.dtype == torch.float32 and cute_fp32_dot_uses_tf32()
     mma_k = tcgen05_mma_k(lhs.dtype, tf32=is_tf32)
     min_tcgen05_n = tcgen05_min_n(lhs.dtype, tf32=is_tf32)
+    # A few rows with a block size, given or registered, that no tile of the tensor cores
+    # has (``hl.register_block_size(4, 4)`` for N) keep the lowering that has it.
+    if alone and static_m is not None and static_m < 64:
+        alone = all(
+            any(_n_block_admits(env, extent, size) for size in sizes)
+            for extent, sizes in (
+                (m, (64, 128, 256)),
+                (n, [2**e for e in range(3, 9) if 2**e >= min_tcgen05_n]),
+            )
+        )
     # A batched GEMM's single column (the transposed product of a decode
     # bmm, out[i].T = b[i].T @ a[i].T over a one-row a[i]) runs as one
     # zero-filled tile of the narrowest N the ragged batched pipeline lowers:
@@ -2021,24 +2116,27 @@ def _plan_cute_tcgen05_search_candidate(
             tf32=is_tf32,
             static_m=static_m is not None,
             static_n=static_n is not None,
-            # the batch is a rank-3 operand's leading dimension, or the product
-            # of the two leading passthrough axes for a rank-4 nested [1, 1]
-            # operand (a leading passthrough over two rank-2 operands has none)
-            batch=shape_batch_extent,
             small_n_supported=(
                 supports_small_n_role_local_tma
                 or supports_small_n_scalar_fallback
                 or batched_unit_n
                 or swapped_prologue_narrow_n
             ),
+            alone=alone,
             allow_small_m_sibling=allow_small_m_sibling,
+            # (the leading dimension of a rank-3 operand, or the two axes in front of a
+            # rank-4 nested one; a leading passthrough over two rank-2 operands has none)
+            batch=shape_batch_extent,
         )
+        # (A 16-bit K of 33 to 63 has a tile of 64, which a CTA pair fills with zeros.)
+        or (lhs.dtype == torch.float32 and _no_persistent_k_tile(env, k, static_k))
     ):
         return reject()
     small_n_requires_role_local_tma = (
         is_small_n and not supports_small_n_scalar_fallback
     )
 
+    from ..cute_mma_dag import is_small_matrix
     from ..mma_support import get_cute_mma_support
 
     support = get_cute_mma_support()
@@ -2390,6 +2488,35 @@ def _plan_cute_tcgen05_search_candidate(
             # does for a rank-2 GEMM (bf16 16x1000^3 ran the SIMT fallback at
             # 182 us against cuBLAS's 37 us when the tiles had to divide the
             # extents).
+
+    def static_strides(tensor: torch.Tensor | None) -> tuple[int, ...] | None:
+        if tensor is None:
+            return None
+        strides = [_static_dim_value(env, stride) for stride in tensor.stride()]
+        if any(stride is None for stride in strides):
+            return None
+        return tuple(cast("list[int]", strides))
+
+    def row_bytes(tensor: torch.Tensor | None) -> int | None:
+        strides = static_strides(tensor)
+        if tensor is None or strides is None or 1 not in strides[-2:]:
+            return None
+        return max(strides[-2:]) * tensor.element_size()
+
+    operand_row_bytes = (row_bytes(lhs_source), row_bytes(rhs_source))
+    pairs_clip = (
+        static_m is not None
+        and static_n is not None
+        and _pairs_clip(
+            lhs.dtype,
+            operand_row_bytes,
+            has_leading_passthrough=has_leading_passthrough,
+            static_m=static_m,
+            static_n=static_n,
+            num_sms=_cuda_num_sms_or_zero(lhs.device),
+        )
+    )
+    unclipped_max_m = max_search_m
     if (
         static_m is not None
         and static_n is not None
@@ -2409,7 +2536,9 @@ def _plan_cute_tcgen05_search_candidate(
         )
         and not pair_matrix
     ):
-        max_search_m = min(max_search_m, 128)
+        unclipped_max_m = min(max_search_m, 128)
+        if not pairs_clip:
+            max_search_m = unclipped_max_m
     # A GEMM with fewer 128x128 output tiles than SMs is bound by per-CTA
     # fixed latency, not MMA throughput: more, narrower CTAs spread the work
     # (cuBLAS runs 256^3 as 128 CTAs of 64x8 tiles).  Operands that admit
@@ -2450,14 +2579,6 @@ def _plan_cute_tcgen05_search_candidate(
         or static_k % max_search_k != 0
     ):
         return reject()
-
-    def static_strides(tensor: torch.Tensor | None) -> tuple[int, ...] | None:
-        if tensor is None:
-            return None
-        strides = [_static_dim_value(env, stride) for stride in tensor.stride()]
-        if any(stride is None for stride in strides):
-            return None
-        return tuple(cast("list[int]", strides))
 
     lhs_source_major = _tcgen05_tma_matrix_major(
         lhs if lhs_source is None else lhs_source
@@ -2661,7 +2782,15 @@ def _plan_cute_tcgen05_search_candidate(
             tcgen05_family_admitted=not operand_casts,
             single_row=single_row,
             host_layouts_bound=host_layouts_bound,
+            operand_row_bytes=operand_row_bytes,
+            pairs_clip=pairs_clip,
+            unclipped_max_m=unclipped_max_m,
             small_n_zero_fills=small_n_zero_fills,
+            is_small_matrix=(
+                static_m is not None
+                and is_small_matrix(static_m, n_hint * dual_b_count, k_hint)
+                and (shape_batch_extent or 0) < TCGEN05_MANY_SMALL_BATCHES
+            ),
             narrow_k_major_b=(
                 min_search_n == max_search_n == 8
                 and static_k is not None
@@ -2722,9 +2851,10 @@ def enable_cute_tcgen05_search(
     flat_only: bool = False,
     output_dtype_bytes: int | None = None,
     output_stores: int = 1,
-    plain_epilogue: bool = False,
+    epilogue_operands: Literal["none", "vectors", "other"] = "other",
     radix_store: tuple[RadixStoreLayout, int] | None = None,
     operands_tma_aligned: bool = True,
+    inputs_tma_aligned: bool = True,
     member_count: int = 1,
     member_b_k_major: bool = True,
     member_major: bool = False,
@@ -2769,8 +2899,9 @@ def enable_cute_tcgen05_search(
     (``search_surface._stores_beside_the_epilogue``);
     ``output_dtype_bytes`` / ``output_stores`` size the TMA-store rings the
     AB-stage fit estimate charges (``None``: AB-only estimate);
-    ``plain_epilogue``: the epilogue stores the tile once and reads no other
-    tensor (the 128-row pairs' plain GEMMs); ``radix_store``: the
+    ``epilogue_operands``: what an epilogue that stores the tile once reads
+    beside it (``search_surface._cute_tcgen05_epilogue_operands``; ``"none"``
+    for the 128-row pairs' plain GEMMs); ``radix_store``: the
     hierarchical (view/permute) destination layout that it stores through
     and the element size (``radix_store``), which the 128-row pairs do not
     render;
@@ -2783,13 +2914,56 @@ def enable_cute_tcgen05_search(
     spec = env.config_spec
     if flat_only:
         # These admit families of persistent tiles.
-        plain_epilogue = dense_swap_ab_plain_kernel = False
+        epilogue_operands = "other"
+        dense_swap_ab_plain_kernel = False
+    plain_epilogue = epilogue_operands == "none"
     if radix_store is not None:
         # Sequences of 64 tokens are runs of 64 rows, which the 128-row
         # floor of a tall search would cross.
         layout, element_bytes = radix_store
         tallest, _ = layout.one_cta_tiles(element_bytes)[0]
         plan = dataclasses.replace(plan, min_search_m=min(plan.min_search_m, tallest))
+    plain_products = (
+        plain_epilogue
+        and radix_store is None
+        and member_count == 1
+        and dual_b_count == 1
+        and prologue_side is None
+        and not a_side_k_reduction
+        and not spec.tcgen05.has_reduction_sink
+        and not plan.contraction_under_device_if
+    )
+    plain_product = plain_products and not has_leading_passthrough
+    pairs_clip = (
+        plan.pairs_clip
+        and plain_product
+        and (
+            inputs_tma_aligned
+            or (input_dtype is torch.float32 and bool(spec.tcgen05.precopies))
+        )
+    )
+    # The pairs of a batch take any K that is longer than a tile, as those above (us on
+    # GB300, against tiles that are launched one by one, for 32 matrices of M x N x K =
+    # 1000 x 1024 x 96: 13.8 and 26.8 in bf16, 25.7 and 55.3 in fp32).
+    batch_pairs_clip = (
+        plan.batched_pair_matrix
+        and plain_products
+        and plan.static_m is not None
+        and plan.static_n is not None
+        and _clipped_pairs_fill(
+            plan.static_m,
+            plan.static_n,
+            rows=TCGEN05_TWO_CTA_BLOCK_M,
+            num_sms=_cuda_num_sms_or_zero(lhs.device),
+            matrices=plan.leading_work_multiplier,
+        )
+    )
+    pairs_clip |= batch_pairs_clip
+    if plan.pairs_clip and not pairs_clip:
+        # (the planner kept 256 rows for them where neither M nor N is whole)
+        plan = dataclasses.replace(
+            plan, max_search_m=min(plan.max_search_m, plan.unclipped_max_m)
+        )
     spec.tcgen05.member_count = member_count
     spec.tcgen05.member_b_k_major = member_b_k_major
     spec.tcgen05.member_major = member_major
@@ -2883,6 +3057,8 @@ def enable_cute_tcgen05_search(
         # store clipped there (``tcgen05_batched_pair128_m_edge``).
         max_search_m = TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
     spec.tcgen05.search_enabled = True
+    spec.tcgen05.epilogue_operands = "other" if radix_store else epilogue_operands
+    spec.tcgen05.operand_row_bytes = plan.operand_row_bytes
     spec.tcgen05.dual_b_count = dual_b_count
     spec.tcgen05.dual_b_shared_rhs = dual_b_shared_rhs
     spec.tcgen05.dual_b_has_preact = dual_b_has_preact
@@ -2977,6 +3153,7 @@ def enable_cute_tcgen05_search(
     spec._cute_tcgen05_config.contraction_under_device_if = (
         plan.contraction_under_device_if
     )
+    only_pairs = False
     edge_k_tail_shape = False
     # 16-bit output edges (M or N not a multiple of the widest tile, K whole)
     # that the persistent schedules run: TMA zero-fills the A/B rows past the
@@ -3181,14 +3358,36 @@ def enable_cute_tcgen05_search(
         # whole: only a K tail needs the edge family's clamped K box, and FP8
         # keeps its proved exact-tile restoration. (25216x768x3072 and
         # 4096x8008x2560 came out exact on the two-CTA tile as well.)
-        allow_whole_k_persistent_pid_types = static_k % max_search_k == 0 and (
-            output_edge_shape
-            or (static_m % max_search_m == 0 and static_n % max_search_n == 0)
-            # a members loop runs on the persistent producer only, its edge
-            # tiles clipped by the TMA loads and stores (8000x1000x4096 and
-            # 4000x712x1024 exact on GB300)
-            or member_count > 1
-            or (dual_b_count > 1 and static_n % max_search_n == 0)
+        # (Also where TMA cannot load the rows as they are. The repair gives such a
+        # kernel the flat program, and ``autotune_multi`` takes shapes with and
+        # without copies of the operands together.)
+        spec._cute_tcgen05_config.one_cta_clips = (
+            plain_product
+            and not spec._cute_tcgen05_config.swap_ab
+            and input_dtype in (torch.float32, torch.float16, torch.bfloat16)
+        )
+        if (
+            spec._cute_tcgen05_config.one_cta_clips
+            and plan.min_search_m > TCGEN05_ONE_CTA_MIN_BLOCK_M
+            and -(-static_m // 128) * -(-static_n // 128)
+            < _cuda_num_sms_or_zero(lhs.device)
+        ):
+            # The planner has tiles of 64 rows for few tiles, where they divide M.
+            plan = dataclasses.replace(plan, min_search_m=TCGEN05_ONE_CTA_MIN_BLOCK_M)
+        # The pairs of an fp32 GEMM, and of a batch, are the family that it has.
+        only_pairs = pairs_clip and (input_dtype is torch.float32 or batch_pairs_clip)
+        allow_whole_k_persistent_pid_types = (
+            only_pairs
+            or static_k % max_search_k == 0
+            and (
+                output_edge_shape
+                or (static_m % max_search_m == 0 and static_n % max_search_n == 0)
+                # a members loop runs on the persistent producer only, its edge
+                # tiles clipped by the TMA loads and stores (8000x1000x4096 and
+                # 4000x712x1024 exact on GB300)
+                or member_count > 1
+                or (dual_b_count > 1 and static_n % max_search_n == 0)
+            )
         )
         allow_small_n_persistent_pid_types = (
             plan.is_small_n
@@ -3265,7 +3464,7 @@ def enable_cute_tcgen05_search(
             and static_k % max_search_k != 0
             and max_search_n >= TCGEN05_TWO_CTA_BLOCK_N
         )
-        allow_full_tile_cluster_m2_search = (
+        allow_full_tile_cluster_m2_search = only_pairs or (
             (allow_whole_k_persistent_pid_types or allow_batched_pair_k_tail)
             and (
                 (
@@ -3315,7 +3514,7 @@ def enable_cute_tcgen05_search(
         # 256x256 two-CTA grid leaves most SMs idle (below, the small-grid
         # demotion turns cluster_m=2 search off when even the narrowest of
         # these tiles cannot fill a quarter of the SMs).
-        allow_one_wave_cluster_m2_search = (
+        allow_one_wave_cluster_m2_search = only_pairs or (
             allow_full_tile_cluster_m2_search
             # (a K tail runs on the 256x256 pairs alone)
             and not allow_batched_pair_k_tail
@@ -3347,6 +3546,7 @@ def enable_cute_tcgen05_search(
         or allow_edge_cluster_m2_search
         or allow_fp8_small_grid_cluster_m2_search
         or allow_single_k_tile_two_cta_search
+        or pairs_clip
     )
     # True when only the one-wave tiles clear the quarter-wave gate below:
     # the 256x256 two-CTA families then stay off (their seeds, the FFI
@@ -3380,6 +3580,7 @@ def enable_cute_tcgen05_search(
     spec._cute_tcgen05_config.single_row_gemm = plan.single_row and warp_mma_admitted
     spec._cute_tcgen05_config.host_layouts_bound = plan.host_layouts_bound
     spec._cute_tcgen05_config.tcgen05_min_search_m = plan.min_search_m
+    spec._cute_tcgen05_config.matmul_is_small = plan.is_small_matrix
     dense_swap_ab_admitted = (
         plan.dense_swap_ab_eligible
         and dense_swap_ab_plain_kernel
@@ -3514,7 +3715,11 @@ def enable_cute_tcgen05_search(
                     * -(-static_m // TCGEN05_TWO_CTA_BLOCK_M)
                     * -(-static_n // 64),
                 )
-            if work_clusters < num_sms // 4 and not edge_pair128_only:
+            if (
+                work_clusters < num_sms // 4
+                and not edge_pair128_only
+                and not pairs_clip
+            ):
                 allow_cluster_m2_search = False
                 allow_edge_cluster_m2_search = False
                 allow_fp8_small_grid_cluster_m2_search = False
@@ -3522,6 +3727,25 @@ def enable_cute_tcgen05_search(
                 allow_single_k_tile_two_cta_search = False
     # (its persistent schedules are the pairs': none without them)
     allow_batched_pair_k_tail = allow_batched_pair_k_tail and allow_cluster_m2_search
+    if (
+        not allow_cluster_m2_search
+        and plain_product
+        and inputs_tma_aligned
+        and input_dtype in (torch.float16, torch.bfloat16)
+        and static_m is not None
+        and static_n is not None
+        and static_k is not None
+        and static_m % TCGEN05_ONE_CTA_MAX_BLOCK_M != 0
+        and static_n > 64
+        and _clipped_pairs_fill(
+            static_m, static_n, rows=TCGEN05_ONE_CTA_MAX_BLOCK_M, num_sms=num_sms
+        )
+    ):
+        # No family above has a pair for these rows: they fill no tile of 128, and too few
+        # of 256.  The pairs of ``_pairs_clip`` run them.  GB300, bf16 operands in whole
+        # cache lines, the best one-CTA tile and the best pair: 1000 x 504 x 4096 7.96 and
+        # 7.14 us, 500 x 1000 x 2048 4.76 and 4.13, 1000 x 1000 x 1024 4.11 and 3.78.
+        pairs_clip = allow_cluster_m2_search = True
     if (
         output_edge_shape
         and allow_whole_k_persistent_pid_types
@@ -3587,6 +3811,7 @@ def enable_cute_tcgen05_search(
             or allow_small_n_persistent_pid_types
             or allow_k_tail_persistent_pid_types
             or allow_single_k_tile_two_cta_search
+            or spec._cute_tcgen05_config.one_cta_clips
             # (the 128-row pairs' own schedules: ``batched_pair128_matrix``)
             or batched_pair128
             or batched_one_cta_ragged
@@ -3606,6 +3831,7 @@ def enable_cute_tcgen05_search(
         cluster_m2_edge_pair128_only=edge_pair128_only,
         cluster_m2_whole_k=cluster_m2_whole_k,
         cluster_m2_k_tail=allow_batched_pair_k_tail,
+        cluster_m2_clips=pairs_clip,
         ab_stages_three_dtype_bytes=lhs.dtype.itemsize,
         ab_stages_three_device=lhs.device,
         ab_stages_three_output_dtype_bytes=output_dtype_bytes,
@@ -3667,7 +3893,16 @@ def enable_cute_tcgen05_search(
         else:
             floor = plan.min_search_n
             min_size = min(WARP_MMA_MIN_BN, floor) if warp_mma_admitted else floor
-        env.block_sizes[block_idx].update_min_block(min_size, allow_flattened=True)
+        if plan.is_small_matrix:
+            # block_sizes=[8, 4, 16] for 32 x 64 x 64 is a tile of the universal MMA. As
+            # one of [64, 8, 16] CuTe could not load its rows of 32 bytes of a K-major B.
+            with contextlib.suppress(KeyError):
+                block_spec = spec.block_sizes.block_id_lookup(block_idx)
+                if block_spec.registered_bounds is None:
+                    block_spec.allow_overshoot(min_size)
+                    block_spec.autotuner_min = max(block_spec.autotuner_min, min_size)
+        else:
+            env.block_sizes[block_idx].update_min_block(min_size, allow_flattened=True)
         if plan.fragment_tile_min is not None and axis_name in ("m", "n"):
             # Raising min_size would also resize an explicit [16, 16, 16]
             # to a 128x64 store instead of reporting its missing layout.

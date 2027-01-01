@@ -45,6 +45,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_codegen import require_cute_codegen
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion.autotuner.precompile_future import _load_compiled_fn
 from helion.autotuner.precompile_future import _serialize_compiled_fn
 from helion.autotuner.precompile_future import _unload_compiled_fn
@@ -958,6 +959,7 @@ def _export_on_the_cpu(kernel: helion.Kernel, args: tuple[object, ...]) -> str:
         )
 
 
+@without_product_tile_default()
 def test_builtin_kernel_and_parameter_keep_the_launch_grid_and_signature() -> None:
     @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
     def type(x, y, max=3, min=4):  # noqa: A001, A002 - public names can be builtins

@@ -27,6 +27,7 @@ from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_fragment import IntegerFragment
 from ....autotuner.config_fragment import PowerOfTwoFragment
 from ....exc import InvalidConfig
+from .. import mma_support
 from ..cache_hint_forms import STAGED_LOAD_L2_HINTS
 from ..cp_async_operand import TCGEN05_CP_ASYNC_A_BLOCK_KS
 from ..cp_async_operand import TCGEN05_CP_ASYNC_A_TILE_M
@@ -2172,8 +2173,10 @@ def _normalize_warp_mma_family(
     # floors always clamped an under-sized request (``BlockSizeSpec``
     # raises a value below ``min_size`` silently, so a pinned
     # ``block_sizes=[16, 16, 32]`` on a tcgen05 kernel keeps running the
-    # 64-row tile it always ran).
+    # 64-row tile it always ran). A small matrix always ran that one on warp MMAs.
     if view is None or not (state.warp_mma_admitted or state.simt_gemv_admitted):
+        return
+    if state.matmul_is_small and not fix_invalid:
         return
     block_sizes, m_index, n_index, _k_index = view
     m_floor = (
@@ -2210,6 +2213,8 @@ def _one_wave_two_cta_tile_is_valid(
     if extents is None:
         return False
     m, n, _k = extents
+    constraints = state.cluster_m2_search_constraints
+    clips = constraints is not None and constraints.clips
     return (
         type(bm) is int
         and type(bn) is int
@@ -2217,8 +2222,8 @@ def _one_wave_two_cta_tile_is_valid(
         and bn in TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS
         and isinstance(m, int)
         and isinstance(n, int)
-        and (m % bm == 0 or state.output_edge_persistent_admitted)
-        and n % bn == 0
+        and (m % bm == 0 or state.output_edge_persistent_admitted or clips)
+        and (n % bn == 0 or clips)
     )
 
 
@@ -2350,6 +2355,12 @@ def cluster_m2_bk_is_valid(
         return False
     if constraints.whole_k:
         return bk == constraints.static_k
+    if constraints.clips:
+        # (no pair clips its only tile of K along with an edge of M and one of N)
+        return (
+            bk <= constraints.static_k
+            and -(-constraints.static_k // bk) <= constraints.max_k_tiles
+        )
     if constraints.allow_single_k_tile:
         return bk == TCGEN05_WHOLE_K_TILE_MIN and 0 < constraints.static_k < bk
     if constraints.allow_edge_k_tail_family:
@@ -2705,8 +2716,15 @@ def plain_pair128_admitted(state: CuteTcgen05Config) -> bool:
     runs 64 pairs of 256x64 (each CTA streams 128 + 32 operand rows per K
     step) at 10.2 us, 64 pairs of 128x128 (64 + 64 rows) at 8.3 us
     (cuBLAS 7.75; GB300, CUDA graphs over cold inputs, 13 AB stages).
+
+    So may one whose pairs clip any tile (``_keep_clipped_pair``).
     """
-    return bool(plain_pair128_widths(state))
+    constraints = state.cluster_m2_search_constraints
+    return bool(plain_pair128_widths(state)) or (
+        constraints is not None
+        and constraints.clips
+        and state.matmul_input_dtype in (torch.bfloat16, torch.float16)
+    )
 
 
 def edge_pair128_rowvec_aux(state: CuteTcgen05Config) -> bool:
@@ -2934,6 +2952,12 @@ def _block_index_admits(state: CuteTcgen05Config, index: int, size: int) -> bool
     return spec.min_size <= size and fragment.low <= size <= fragment.high
 
 
+def _ragged_pair_rows(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The rows of the pairs that ``ragged_pair_searched`` samples. (Where the pairs of
+    256 rows clip their tiles, ``_keep_clipped_pair``, they are ``auto`` ones.)"""
+    return (128, 256) if state.cluster_m2_search_constraints is None else (128,)
+
+
 def _clipped_pair_supported(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> bool:
@@ -2960,7 +2984,7 @@ def _clipped_pair_supported(
         isinstance(m, int)
         and isinstance(n, int)
         and isinstance(k, int)
-        and bm in (128, 256)
+        and bm in _ragged_pair_rows(state)
         and bn in (64, 128, 256)
         and blocks[k_index] == 64
         and (m % 128 != 0 or n % 64 != 0 or k % 64 != 0)
@@ -2985,7 +3009,11 @@ def _project_ragged_pair(state: CuteTcgen05Config, config: dict[str, object]) ->
     ):
         return False
     block_sizes, *indices = view
-    domains = (128, 256), (64, 128, 256), (64,)
+    rows = _ragged_pair_rows(state)
+    if 256 not in rows and cast("int", block_sizes[indices[0]]) > max(rows):
+        # (It has the tile of an ``auto`` pair.)
+        return False
+    domains = rows, (64, 128, 256), (64,)
     for index, extent, domain in zip(indices, extents, domains, strict=True):
         sampled = cast("int", block_sizes[index])
         sizes = [
@@ -3036,6 +3064,39 @@ def _pair128_block_ks(
     )
 
 
+def _keep_clipped_pair(state: CuteTcgen05Config, config: dict[str, object]) -> bool:
+    """Leave a sampled CTA pair the tile it has, if the pairs of the GEMM clip their tiles
+    (``Tcgen05ClusterM2SearchConstraints.clips``) and it is one of theirs: 256 rows, or
+    128 of 16-bit operands (``tcgen05_cta_group="two"``), by 64, 128 or 256 columns."""
+    constraints = state.cluster_m2_search_constraints
+    view = facts._matmul_config_view(state, config)
+    if constraints is None or view is None:
+        return False
+    blocks, m_index, n_index, k_index = view
+    bm, bn, bk = blocks[m_index], blocks[n_index], blocks[k_index]
+    small = config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
+    if (
+        bm != (TCGEN05_ONE_CTA_MAX_BLOCK_M if small else TCGEN05_TWO_CTA_BLOCK_M)
+        or (small and state.matmul_input_dtype is torch.float32)
+        or bn not in (64, 128, 256)
+        or type(bk) is not int
+        or not cluster_m2_bk_is_valid(bk, constraints)
+    ):
+        return False
+    if _cluster_n2_n_tile_refusal(state, config) is not None:
+        config["tcgen05_cluster_n"] = 1
+    _fix_batched_cluster_n2_search_config(state, config, bn)
+    config["pid_type"] = TCGEN05_TWO_CTA_SEED_PID_TYPE
+    config.pop("epilogue_subtile", None)
+    fit = smem.pair_ab_stage_fit(
+        state, config, bm=cast("int", bm), bn=cast("int", bn), bk=bk, cluster_m=2
+    )
+    stages = config.get("tcgen05_ab_stages", 2)
+    if fit > 0 and (type(stages) is not int or stages > fit):
+        config["tcgen05_ab_stages"] = fit
+    return True
+
+
 def _project_pair128_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> bool:
@@ -3077,7 +3138,7 @@ def _project_pair128_search_config(
         isinstance(bk, int)
         and not isinstance(bk, bool)
         and cluster_m2_bk_is_valid(bk, constraints)
-        and (edge or bk in pair_bks)
+        and (bk in pair_bks or (edge and bk > max(pair_bks)))
     ):
         bk = next(iter(_pair128_block_ks(state, pair_bks)), None)
         if bk is None:
@@ -4440,6 +4501,8 @@ def _fix_cluster_m2_search_config(
         return
     if TCGEN05_TWO_CTA_SEED_PID_TYPE not in state.allowed_pid_types:
         config["tcgen05_cluster_m"] = 1
+        return
+    if constraints.clips and _keep_clipped_pair(state, config):
         return
     if constraints.allow_single_k_tile:
         # Single partial K tile (32 < K < 64) on a persistent CtaGroup.TWO
@@ -6477,16 +6540,67 @@ def dense_swap_ab_refusal(
     return None
 
 
+def _swapped_tile(
+    state: CuteTcgen05Config, config: dict[str, object], *, pair: bool
+) -> tuple[int, int, int] | None:
+    """The M, N and K of the swapped tile that a sample gets, the ones it has if they are
+    those of such a tile."""
+    view = facts._matmul_config_view(state, config)
+    if view is None:
+        return None
+    blocks, mi, ni, ki = view
+    bm, bn, bk = blocks[mi], blocks[ni], blocks[ki]
+    extents = state.matmul_compile_time_static_extents
+    is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
+    swap_ms = _allowed_swap_ab_block_ms(extents, is_fp8=is_fp8)
+    swap_ks = tcgen05_swap_ab_block_ks(is_fp8)
+    if (
+        not isinstance(bk, int)
+        or bk not in swap_ks
+        or (
+            extents is not None and isinstance(extents[2], int) and extents[2] % bk != 0
+        )
+    ):
+        bk = swap_ks[0]
+    if pair:
+        return TCGEN05_ONE_CTA_MIN_BLOCK_M, 128, bk
+    if (
+        not isinstance(bn, int)
+        or bn not in TCGEN05_SWAP_AB_BLOCK_NKS
+        or (
+            extents is not None and isinstance(extents[1], int) and extents[1] % bn != 0
+        )
+    ):
+        bn = 64
+    return bm if isinstance(bm, int) and bm in swap_ms else swap_ms[0], bn, bk
+
+
+def _registered_ranges_hold(
+    state: CuteTcgen05Config, tile: tuple[int, int, int]
+) -> bool:
+    """Whether the sizes that the kernel registers for M, N and K
+    (``hl.register_block_size``), if any, include those of ``tile``."""
+    indices = facts._matmul_block_indices(state)
+    if indices is None:
+        return True
+    ranges = [state.config_spec.block_sizes[i].registered_bounds for i in indices]
+    return all(
+        bounds is None or bounds[0] <= size <= bounds[1]
+        for bounds, size in zip(ranges, tile, strict=True)
+    )
+
+
 def _normalize_skinny_swap_ab(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
     """Keep skinny-M (``1 <= M < 64`` one-CTA, or wide-N 16-bit ``M == 64``
     2-CTA swapped ``128x64``) ``tcgen05_swap_ab=True`` within its validated
     N,M envelope, and keep non-swapped tcgen05 configs at
-    ``bm >= state.tcgen05_min_search_m``."""
+    ``bm >= state.tcgen05_min_search_m``, but for provided ones of a small matrix."""
     if config.get(SWAP_AB_KEY) is not True:
         if (
             state.dense_swap_ab_eligible
+            and (fix_invalid or not state.matmul_is_small)
             and config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
             == MATMUL_FAMILY_TCGEN05
         ):
@@ -6507,6 +6621,11 @@ def _normalize_skinny_swap_ab(
             config[SWAP_AB_KEY] = False
             return
         want_two_cta = _dense_swap_ab_m64_two_cta_admissible(state)
+        tile = _swapped_tile(state, config, pair=want_two_cta)
+        if tile is not None and not _registered_ranges_hold(state, tile):
+            config[SWAP_AB_KEY] = False
+            _normalize_skinny_swap_ab(state, config, fix_invalid=fix_invalid)
+            return
         if "tcgen05_cluster_m" in config:
             config["tcgen05_cluster_m"] = 2 if want_two_cta else 1
         if "tcgen05_cluster_n" in config:
@@ -6567,31 +6686,8 @@ def _normalize_skinny_swap_ab(
             raw_blocks, mi, ni, ki = view
             blocks = list(raw_blocks)
             config["block_sizes"] = blocks
-            is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
-            swap_ms = _allowed_swap_ab_block_ms(extents, is_fp8=is_fp8)
-            swap_ks = tcgen05_swap_ab_block_ks(is_fp8)
-            if want_two_cta:
-                blocks[mi] = TCGEN05_ONE_CTA_MIN_BLOCK_M
-                blocks[ni] = 128
-            else:
-                if blocks[mi] not in swap_ms:
-                    blocks[mi] = swap_ms[0]
-                bn_val = blocks[ni]
-                if bn_val not in TCGEN05_SWAP_AB_BLOCK_NKS or (
-                    extents is not None
-                    and isinstance(extents[1], int)
-                    and isinstance(bn_val, int)
-                    and extents[1] % bn_val != 0
-                ):
-                    blocks[ni] = 64
-            bk_val = blocks[ki]
-            if bk_val not in swap_ks or (
-                extents is not None
-                and isinstance(extents[2], int)
-                and isinstance(bk_val, int)
-                and extents[2] % bk_val != 0
-            ):
-                blocks[ki] = swap_ks[0]
+            assert tile is not None
+            blocks[mi], blocks[ni], blocks[ki] = tile
             bm_val = blocks[mi]
             if (
                 config.get("pid_type") == "flat"
@@ -11072,6 +11168,7 @@ def _fix_cluster_m1_persistent_search_config(
         constraints is not None
         and constraints.allow_edge_k_tail_family
         and "flat" in state.allowed_pid_types
+        and not facts.one_cta_clips(state)
     ):
         # persistent_interleaved stays in the flat enum so cluster_m=2
         # edge-family samples can encode; cluster_m=1 samples from the
@@ -11109,6 +11206,24 @@ def _fix_cluster_m1_persistent_search_config(
         # Seed transfer can reach this projection before validation.
         return
     extents = state.matmul_compile_time_static_extents
+    if facts.one_cta_clips(state) and config.get("tcgen05_cluster_n", 1) == 1:
+        loaded_by_tma = (
+            state.matmul_inputs_tma_provable
+            or config.get(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY) is True
+        )
+        k = extents[2] if extents is not None else None
+        if loaded_by_tma and not (type(k) is int and k < bk):
+            return
+        # A persistent CTA cannot run this tile.
+        if "flat" in state.allowed_pid_types:
+            config["pid_type"] = "flat"
+            return
+        # A kernel that has to stay persistent takes the deepest K tile that K fills, if
+        # its range has one.  Otherwise it is repaired as below, like all others.
+        for size in (64, 32, 16) if loaded_by_tma else ():
+            if size <= cast("int", k) and _block_admits(state, 2, size):
+                block_sizes[k_index] = size
+                return
     batched_one_cta_ragged_ok = (
         state.batched_one_cta_ragged_persistent
         and not state.aux_kernel_detected
@@ -11141,6 +11256,9 @@ def _fix_cluster_m1_persistent_search_config(
         and (
             extents[2] < bk
             or (extents[2] % bk != 0 and (extents[0] % bm != 0 or extents[1] % bn != 0))
+            # (one CTA has no persistent program for the K tail of an fp32 product:
+            # ``cute_mma``'s ``tcgen05_preserve_tma_for_one_cta_k_tail``)
+            or (extents[2] % bk != 0 and state.matmul_input_dtype is torch.float32)
             or _partial_m_needs_flat(state, bm)
             or (
                 state.batched_one_cta_ragged_persistent
@@ -13704,13 +13822,23 @@ def normalize_pre_pid_type(
             if key not in config:
                 continue
             strategy_fragment = strategy_validation_fragments.get(key)
-            default_value = (
+            default_value: object = (
                 strategy_fragment.default()
                 if strategy_fragment is not None
                 # The layout-override keys have no fragment here; ``None``
                 # is their inert value.
                 else None
             )
+            if (
+                key == TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
+                and mma_support.get_cute_mma_support().tcgen05_f16bf16
+            ):
+                # Inert: what the schedule implies. The default of another shape
+                # names it. A target without the tensor cores refuses it: the
+                # ahead-of-time config of a GPU that has them gives way there.
+                default_value = surface.strategy_field_default(
+                    key, pid_type=config.get("pid_type")
+                )
             if fix_invalid or config[key] == default_value:
                 config.pop(key, None)
             else:

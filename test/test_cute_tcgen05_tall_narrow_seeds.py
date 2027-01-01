@@ -10,6 +10,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.tcgen05_config import seeds as tcgen05_seeds
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
@@ -56,7 +57,8 @@ def test_a_tall_narrow_gemm_gets_its_one_narrow_width() -> None:
     # transposed): 224 standard 128x128 tiles fill the 148 SMs, so the
     # small-grid seeds used to stop here. Its 16-column tile now runs at 64
     # and 128 rows, at the deepest AB ring that fits, with the direct-store
-    # twin; the search's repair keeps them persistent.
+    # twin; the search's repair keeps them persistent. (``cute_product_tile``
+    # adds the 64-deep steps of K.)
     with gb300_target(), forbid_cuda_work():
         spec = _cpu_spec(28672, 4096, 16)
         seeds = _persistent(spec.compiler_seed_configs)
@@ -81,6 +83,8 @@ def test_a_tall_narrow_gemm_gets_its_one_narrow_width() -> None:
         ((64, 16, 128), 9, "direct"),
         ((128, 16, 128), 5, None),
         ((128, 16, 128), 5, "direct"),
+        ((64, 16, 64), 12, None),
+        ((128, 16, 64), 11, None),
     }
     assert {
         (tuple(config["block_sizes"]), config["tcgen05_ab_stages"])
@@ -109,12 +113,14 @@ def test_a_tall_short_k_ring_prefetches_the_next_tiles() -> None:
 
 def test_no_narrow_width_covers_a_wide_or_ragged_n() -> None:
     # No small-grid width (64 columns at most) covers 85 columns, nor 24 in
-    # one whole tile: a tall GEMM gets no narrow tile.
+    # one whole tile: a tall GEMM gets no narrow tile of theirs. (The tiles of
+    # ``cute_product_tile`` clip the 24 columns.)
     with gb300_target(), forbid_cuda_work():
         for n in (85, 24):
+            state = _cpu_spec(51200, 256, n)._cute_tcgen05_config
             assert not [
                 seed
-                for seed in _persistent(_cpu_spec(51200, 256, n).compiler_seed_configs)
+                for seed in _persistent(tcgen05_seeds._small_grid_seed_configs(state))
                 if cast("list[int]", seed["block_sizes"])[1] <= 64
             ]
 

@@ -23,7 +23,8 @@ from . import cute_warp_mma_gemm
 from . import dense_aligned_n
 from . import stage_aligned_operands
 from . import tcgen05_constants
-from .cute_mma_dag import mma_dag_takes_row
+from .cute_mma_dag import is_small_matrix
+from .cute_mma_dag import small_matrix_reads_k_whole
 from .dense_aligned_n import dense_aligned_n_sixteen_bit
 from .dense_aligned_n import transposed_pair_tile_orientation
 from .emitters import lane_packets
@@ -31,7 +32,6 @@ from .stage_aligned_operands import STAGED_ALIGNMENT_BYTES
 from .stage_aligned_operands import STAGING_MIN_ELEMENTS
 from .tcgen05 import search_plan
 from .tcgen05.search_plan import tcgen05_copies_n_major_b
-from .tcgen05.search_plan import tcgen05_min_n
 from .tcgen05.search_plan import tcgen05_shape_rejected
 from .tcgen05.search_plan import tcgen05_small_n_zero_fills
 from .tcgen05.search_plan import tcgen05_transposes_epilogue_bound_product
@@ -48,9 +48,6 @@ if TYPE_CHECKING:
     import torch
 
     from ..inductor_matmul import MatmulFacts
-
-# The longest K a batch of small matrices reads whole (MatmulPlan.whole_k).
-SMALL_MATRIX_WHOLE_K_MAX = 128
 
 # The modules whose code decides the plan, which rules_key() hashes.
 RULE_MODULES = (
@@ -121,18 +118,16 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         return MatmulPlan(**plan)
     if native:
         small_n = facts.rank == 2 and tcgen05_small_n_zero_fills(m, n, k, facts.dtype)
-        plan["keep_k_loop"] = not tcgen05_shape_rejected(
-            m, n, k, facts.dtype, small_n_supported=small_n
+        # (Not measured yet: the tensor cores for the K loop of a small matrix.)
+        plan["keep_k_loop"] = not is_small_matrix(m, n, k) and not (
+            tcgen05_shape_rejected(m, n, k, facts.dtype, small_n_supported=small_n)
         )
         # Asked without the batch: however many small matrices a batch holds,
         # the stored product runs them.
         plan["whole_k"] = (
             facts.rank == 3
             and facts.out_dtype == facts.dtype
-            and tcgen05_shape_rejected(m, n, k, facts.dtype)
-            and n >= tcgen05_min_n(facts.dtype)
-            and k <= SMALL_MATRIX_WHOLE_K_MAX
-            and mma_dag_takes_row(k)
+            and small_matrix_reads_k_whole(m, n, k, facts.dtype)
         )
     a, b = facts.a_strides, facts.b_strides
     if facts.rank == 3:
@@ -216,7 +211,8 @@ def _transposes(
         return tcgen05_transposes_wide_tf32_product(m, n, k, facts.dtype, **rule_args)
     if not dense_aligned_n_sixteen_bit(facts.dtype):
         return False
-    if (
+    # (A small matrix has its K whole, not the K loop that these rules were timed with.)
+    if not is_small_matrix(m, n, k) and (
         tcgen05_transposes_skinny_product(
             m,
             n,

@@ -92,6 +92,7 @@ from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
 from helion._testing.cute_dense_tcgen05 import scaled_mm
 from helion._testing.cute_dense_tcgen05 import user_bound_mm
 from helion._testing.cute_dense_tcgen05 import vector_scaled_mm
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_inductor_epilogues import INDUCTOR_EPILOGUES
 from helion._testing.cute_inductor_epilogues import dropout_mm_into
@@ -563,15 +564,30 @@ def _k_block_max(bound: BoundKernel) -> int:
     return fragments[2].high
 
 
-def test_output_edge_admits_two_cta_pairs_and_flattens_one_cta_partial_tiles() -> None:
+@pytest.mark.parametrize(
+    ("bias", "one_cta_pid_type"),
+    ((False, "persistent_interleaved"), (True, "flat")),
+    ids=("plain", "bias"),
+)
+def test_output_edge_admits_two_cta_pairs_and_the_one_cta_tiles_of_a_plain_product(
+    bias: bool, one_cta_pid_type: str
+) -> None:
     """Ragged M, whole K: persistent and CtaGroup.TWO search on 64-deep K tiles.
 
-    One-CTA persistent kernels do not run ragged-M tiles (the host
-    multi-tile guard; only N-edge tiles take the one-CTA partial-output
-    store), so the search flattens their partial-tile samples while the
+    A plain product's one-CTA persistent kernel clips the last rows of M as the
+    pairs do. One whose epilogue reads a tensor does not run ragged-M tiles (the
+    host multi-tile guard; only N-edge tiles take the one-CTA partial-output
+    store), so the search flattens its partial-tile samples while the
     two-CTA pairs keep their persistent schedule.
     """
-    bound = _plain_bind(1000, 4096, 2880)
+    m, n, k = 1000, 4096, 2880
+    a, b, out = bf16_mm_args(m, n, k)
+    with gb300_target(), forbid_cuda_work():
+        bound = (
+            bias_mm_into._bind_isolated((a, b, torch.empty(n, dtype=b.dtype), out))
+            if bias
+            else plain_mm_into._bind_isolated((a, b, out))
+        )
     state = bound.config_spec._cute_tcgen05_config
     assert "persistent_interleaved" in bound.config_spec.allowed_pid_types
     constraints = state.cluster_m2_search_constraints
@@ -586,7 +602,7 @@ def test_output_edge_admits_two_cta_pairs_and_flattens_one_cta_partial_tiles() -
         "tcgen05_cluster_m": 1,
     }
     repair._fix_cluster_m1_persistent_search_config(state, one_cta)
-    assert one_cta["pid_type"] == "flat"
+    assert one_cta["pid_type"] == one_cta_pid_type
     pair = {
         "block_sizes": [256, 256, 64],
         "pid_type": "persistent_interleaved",
@@ -634,11 +650,11 @@ def test_output_edge_admits_double_edge_whole_k_pairs() -> None:
 
 
 def test_double_edge_without_pairs_keeps_the_one_cta_m_ceiling() -> None:
-    """bf16 1000x1000x4096 is a double edge of 16 256x256 pairs, under the
+    """bf16 200x1000x4096 is a double edge of 32 128x64 pairs, under the
     quarter-wave gate: with no pair to run it, the flat pipeline takes it at
     the planner's one-CTA M ceiling, which a double edge keeps unless its
     pairs run it."""
-    bound = _plain_bind(1000, 1000, 4096)
+    bound = _plain_bind(200, 1000, 4096)
     state = bound.config_spec._cute_tcgen05_config
     assert state.cluster_m2_search_constraints is None
     fragments = facts._matmul_block_fragments(state)
@@ -1242,18 +1258,19 @@ def test_straddled_output_rows_seed_wide_subtile_rounds() -> None:
 
 def test_m_edge_without_a_reachable_pair_keeps_the_flat_search() -> None:
     """An M ragged for every one-CTA tile height runs persistent only
-    through the CtaGroup.TWO pairs: bf16 1000x128x2880 has four pairs, under
-    the quarter-wave gate, so the search stays flat with its 128-deep K
-    tiles (no whole-K cap), and a persistent one-CTA config is repaired to
-    the flat pid type. An M of whole 128-row tiles (1152x1792x4096, 35
-    pairs) keeps the persistent one-CTA tiles, as do an M of whole 64-row
-    tiles (1088x128x2880) and an N edge over whole 64-row tiles
-    (64x9000x4096)."""
+    through the CtaGroup.TWO pairs where an epilogue reads a tensor: with a
+    bias, bf16 1000x128x2880 has four pairs, under the quarter-wave gate, so
+    the search stays flat with its 128-deep K tiles (no whole-K cap), and a
+    persistent one-CTA config is repaired to the flat pid type. A plain
+    product keeps it, and clips the last rows. An M of whole 128-row tiles
+    (1152x1792x4096, 35 pairs) keeps the persistent one-CTA tiles, as do an M
+    of whole 64-row tiles (1088x128x2880) and an N edge over whole 64-row
+    tiles (64x9000x4096)."""
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
     ):
-        bound, whole_rows, half_rows, n_edge = (
+        plain, whole_rows, half_rows, n_edge = (
             plain_mm._bind_isolated(
                 (
                     torch.empty((m, k), dtype=torch.bfloat16),
@@ -1267,6 +1284,10 @@ def test_m_edge_without_a_reachable_pair_keeps_the_flat_search() -> None:
                 (64, 9000, 4096),
             )
         )
+        a, b, out = bf16_mm_args(1000, 128, 2880, rhs_k_major=False)
+        bound = bias_mm_into._bind_isolated(
+            (a, b, torch.empty(128, dtype=b.dtype), out)
+        )
         spec = bound.config_spec
         persistent = {
             "block_sizes": [128, 128, 64],
@@ -1279,7 +1300,7 @@ def test_m_edge_without_a_reachable_pair_keeps_the_flat_search() -> None:
     view = facts._matmul_block_fragments(spec.tcgen05)
     assert view is not None
     assert view[2].high == 128
-    for other in (whole_rows, half_rows, n_edge):
+    for other in (plain, whole_rows, half_rows, n_edge):
         assert "persistent_interleaved" in other.config_spec.allowed_pid_types
 
 
@@ -2851,28 +2872,31 @@ def _scaled_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    ("shape", "block_sizes", "pid_type", "ab_stages"),
+    ("shape", "block_sizes", "pid_type", "ctas", "ab_stages"),
     (
-        # four k-blocks: flat, two AB stages
-        ((1024, 256, 64, 256), [1, 128, 64, 64], "flat", 2),
-        # 64 rows by the widest dividing N tile; eight k-blocks: persistent
-        ((384, 64, 512, 512), [1, 64, 256, 64], "persistent_blocked", 4),
-        # K below one 64-deep k-block (one AB stage for its one k-block), and
-        # not whole in them: 32-deep blocks
-        ((1024, 128, 128, 32), [1, 128, 128, 32], "flat", 1),
-        ((1024, 128, 128, 96), [1, 128, 128, 32], "flat", 2),
+        # whole tiles, one after another, with a deep ring of operands: 31.0 us
+        # on GB300, 37.3 with a launch for each
+        ((1024, 256, 64, 256), [1, 128, 64, 64], "persistent_interleaved", 1, 8),
+        # 64 rows by the widest dividing N tile; eight k-blocks
+        ((384, 64, 512, 512), [1, 64, 256, 64], "persistent_interleaved", 1, 4),
+        # K below one 64-deep k-block: a 32-deep one (9.0 us, 11.2 launched)
+        ((1024, 128, 128, 32), [1, 128, 128, 32], "persistent_interleaved", 1, 12),
+        # K ends within a 64-deep block: a pair, whose TMA fills the rest with
+        # zeros (14.4 us, 16.9 with one CTA and 32-deep blocks)
+        ((1024, 128, 128, 96), [1, 128, 128, 64], "persistent_blocked", 2, 12),
     ),
 )
-def test_narrow_batched_default_takes_the_one_cta_tile(
+def test_narrow_batched_default_takes_the_tile_of_its_extents(
     shape: tuple[int, int, int, int],
     block_sizes: list[int],
     pid_type: str,
+    ctas: int,
     ab_stages: int,
 ) -> None:
     """Per-batch matrices narrower than 128 rows or columns, or with a K not
-    whole in 64-deep k-blocks, default to the one-CTA tile of their extents
-    (B200, of the ATen GEMM: 1024 x 256x64x256 + scale 1.09, 384 x
-    64x512x512 1.03, 1024 x 128x128x32 0.98), not the 64x16 base."""
+    whole in 64-deep k-blocks, default to the tile of their extents (B200, of
+    the ATen GEMM: 1024 x 256x64x256 + scale 1.09, 384 x 64x512x512 1.03,
+    1024 x 128x128x32 0.98), not the 64x16 base."""
     batch, m, n, k = shape
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
@@ -2889,11 +2913,10 @@ def test_narrow_batched_default_takes_the_one_cta_tile(
     assert config.block_sizes == block_sizes
     assert config.config["pid_type"] == pid_type
     assert config.config["tcgen05_ab_stages"] == ab_stages
-    assert config.config["tcgen05_cluster_m"] == 1
+    assert config.config["tcgen05_cluster_m"] == ctas
     # the persistent CTAs walk the batches slowest, ungrouped
-    if pid_type == "persistent_blocked":
-        assert config.config["tcgen05_batch_raster"] == "batch_slowest"
-        assert config.config["l2_groupings"] == [1]
+    assert config.config["tcgen05_batch_raster"] == "batch_slowest"
+    assert config.config["l2_groupings"] == [1]
 
 
 # Rows of 201 bf16 (402 bytes) take no 16-byte store: the flat 64x128 tile
@@ -3181,7 +3204,11 @@ def test_two_unaligned_outputs_keep_the_direct_store() -> None:
     config = {
         "block_sizes": [64, 128, 64],
         "pid_type": "flat",
+        "tcgen05_persistence_model": "non_persistent",
         "tcgen05_ab_stages": 2,
+        "tcgen05_cluster_m": 1,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_cta_group": "auto",
     }
 
     def unaligned() -> torch.Tensor:
@@ -3252,28 +3279,30 @@ def test_batched_pair_default_walks_batches_slowest(
 
 # Window attention's batches of matrices inside one tile.
 @pytest.mark.parametrize(
-    ("shape", "a_m_major", "b_k_major", "block_sizes"),
+    ("shape", "a_m_major", "b_k_major", "block_sizes", "ctas"),
     (
         # 112-byte rows TMA addresses
-        ((4096, 56, 56, 32), False, False, [1, 64, 64, 32]),
+        ((4096, 56, 56, 32), False, False, [1, 64, 64, 32], 1),
         # 49 columns: 98-byte output rows, a K-major B
-        ((4096, 49, 49, 32), False, True, [1, 64, 64, 32]),
+        ((4096, 49, 49, 32), False, True, [1, 64, 64, 32], 1),
         # a 49-deep K: two 32-deep k-blocks, an M-major A
-        ((4096, 32, 49, 49), True, False, [1, 64, 64, 32]),
-        # 200 rows: a partial last 64-row tile per matrix
-        ((768, 200, 64, 200), False, False, [1, 64, 64, 64]),
+        ((4096, 32, 49, 49), True, False, [1, 64, 64, 32], 1),
+        # 200 rows: a partial last pair per matrix (GB300: 19.3 us, and 25.1
+        # with a launch for each 64 rows)
+        ((768, 200, 64, 200), False, False, [1, 128, 64, 128], 2),
         # 196 columns (392-byte output rows): 128-wide tiles
-        ((768, 196, 196, 64), False, True, [1, 64, 128, 64]),
+        ((768, 196, 196, 64), False, True, [1, 64, 128, 64], 1),
     ),
 )
-def test_many_small_batched_matrices_take_one_tile_each(
+def test_many_small_batched_matrices_take_zero_filled_tiles(
     shape: tuple[int, int, int, int],
     a_m_major: bool,
     b_k_major: bool,
     block_sizes: list[int],
+    ctas: int,
 ) -> None:
-    """Many batched matrices smaller than one tile run one zero-filled
-    one-CTA tile each, not the SIMT lowering or the base 64x16x16 tile
+    """Many batched matrices about as large as one tile run in zero-filled
+    tiles, not the SIMT lowering or the base 64x16x16 tile
     (B200, of the ATen bmm: 32768 x 56x56x32 0.010 -> 0.59, 32768 x
     49x49x32 0.023 -> 0.93, 32768 x 32x49x49 0.068 -> 1.34, 768 x
     200x64x200 0.008 -> 0.73, 768 x 196x196x64 0.016 -> 0.79)."""
@@ -3296,8 +3325,8 @@ def test_many_small_batched_matrices_take_one_tile_each(
         config = bound.config_spec.default_config()
         bound.to_code(config)
     assert config.block_sizes == block_sizes
-    assert config.config["pid_type"] == "flat"
-    assert config.config["tcgen05_cluster_m"] == 1
+    assert config.config["tcgen05_cluster_m"] == ctas
+    assert (config.config["pid_type"] == "flat") is (ctas == 1)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -3362,11 +3391,10 @@ def test_batched_output_wider_than_n_stores_stop_at_the_gemm_extents() -> None:
     assert any("cute.make_layout((128, 64, arg2_shape0)," in line for line in body)
 
 
-def test_partial_narrow_batched_tile_stays_flat() -> None:
-    """N = 16 takes a 32-wide tile, partial in every matrix: a partial
-    batched tile runs only on the flat launch, so the default stays flat
-    over eight k-blocks instead of a persistent tile the generic lowering
-    took."""
+def test_a_narrow_batch_takes_a_persistent_tile_that_it_fills() -> None:
+    """N = 16 leaves a 32-wide tile, the narrowest that the ragged batched
+    pipeline lowers, partial in every matrix, for which a CTA is launched. A
+    16-wide one is whole, so that a persistent CTA takes one after another."""
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
@@ -3381,8 +3409,8 @@ def test_partial_narrow_batched_tile_stays_flat() -> None:
         )
         config = bound.config_spec.default_config()
         code = bound.to_code(config)
-    assert config.block_sizes == [1, 128, 32, 64]
-    assert config.config["pid_type"] == "flat"
+    assert config.block_sizes == [1, 128, 16, 64]
+    assert config.config["pid_type"] == "persistent_interleaved"
     assert "cute.gemm(" in code
 
 
@@ -3401,10 +3429,13 @@ def test_one_cta_persistent_k_tail_keeps_the_tma_producer() -> None:
             pid_type="persistent_interleaved",
             tcgen05_persistence_model="static_persistent",
             tcgen05_ab_stages=4,
+            tcgen05_cluster_m=1,
+            tcgen05_cluster_n=1,
+            tcgen05_cta_group="auto",
         )
         code = bound.to_code(config)
     assert "_helion_tcgen05_persistent_total_tiles" not in code
-    assert "tcgen05_role_local_0_work_tile.is_valid_tile" in code
+    assert "tcgen05_role_local_0_tile_sched.initial_work_tile_info()" in code
     # the producer's guard on k-block 3, the last of its initial ring: it
     # starts inside K, so it is issued
     assert "(cutlass.Int32(768) < cutlass.Int32(1000))" in code
@@ -3447,14 +3478,14 @@ def test_untma_operand_batched_default_stays_flat() -> None:
 
 
 @pytest.mark.parametrize("mma_impl", ["auto", "tcgen05"])
-def test_few_small_batched_matrices_keep_the_simt_lowering(mma_impl: str) -> None:
-    """Below ``TCGEN05_MANY_SMALL_BATCHES`` small matrices keep the SIMT
-    lowering, and a tile as large as a tcgen05 one renders there without
-    the tcgen05 fields the kernel never registered, also under a forced
-    ``HELION_CUTE_MMA_IMPL=tcgen05``."""
+def test_few_rows_over_a_short_k_keep_the_simt_lowering(mma_impl: str) -> None:
+    """Matrices of fewer than 64 rows over fewer than ``TCGEN05_FEW_ROWS_MIN_K``
+    steps of K keep the SIMT lowering, and a tile as large as a tcgen05 one
+    renders there without the tcgen05 fields the kernel never registered, also
+    under a forced ``HELION_CUTE_MMA_IMPL=tcgen05``."""
     args = (
-        torch.empty((8, 56, 32), dtype=torch.bfloat16),
-        torch.empty((8, 32, 56), dtype=torch.bfloat16),
+        torch.empty((8, 56, 8), dtype=torch.bfloat16),
+        torch.empty((8, 8, 56), dtype=torch.bfloat16),
     )
     with (
         patch(
@@ -3466,7 +3497,7 @@ def test_few_small_batched_matrices_keep_the_simt_lowering(mma_impl: str) -> Non
         bound = _scaled_bmm._bind_isolated(args)
         assert not bound.config_spec.tcgen05.search_enabled
         config = bound.config_spec.default_config()
-        config.config["block_sizes"] = [1, 64, 64, 32]
+        config.config["block_sizes"] = [1, 64, 64, 8]
         code = bound.to_code(config)
     assert "blackwell_helpers.make_trivial_tiled_mma" not in code
 
@@ -3475,13 +3506,14 @@ def test_few_small_batched_matrices_keep_the_simt_lowering(mma_impl: str) -> Non
     ("batch", "m", "n", "k", "rejected"),
     [
         (None, 128, 256, 64, False),
-        # a tiny GEMM keeps the SIMT lowering
-        (None, 40, 96, 64, True),
+        # fewer rows than a tile has, unless K is short as well
+        (None, 40, 96, 64, False),
+        (None, 40, 96, 8, True),
         # K under one MMA step
         (None, 4096, 2048, 2, True),
-        # small matrices: a few keep the SIMT lowering, many fill the machine
-        (8, 56, 56, 32, True),
-        (8192, 56, 56, 32, False),
+        # as in a batch, of however many matrices
+        (8, 56, 56, 32, False),
+        (8192, 56, 56, 8, True),
         (768, 200, 200, 64, False),
     ],
 )
@@ -3505,7 +3537,7 @@ def test_shape_rejection_is_the_planners(
     ):
         bound = kernel._bind_isolated(args)
     assert bound.config_spec.tcgen05.search_enabled is not rejected
-    assert tcgen05_shape_rejected(m, n, k, torch.bfloat16, batch=batch) is rejected
+    assert tcgen05_shape_rejected(m, n, k, torch.bfloat16) is rejected
 
 
 def test_a_batch_of_matrices_one_pair_covers_seeds_that_pair() -> None:
@@ -3943,7 +3975,7 @@ def test_a_batch_of_ragged_matrices_runs_the_pairs_over_a_k_tail() -> None:
     38.7 (cuBLAS 36.7; GB300, CUDA graphs over cold inputs). The pairs are
     seeded and a sample keeps its tile, its k-block and its ring. A K that
     whole 64-deep k-blocks cover (1088) is capped to them and runs the
-    whole-K pairs; a batch too small for the pairs (2 x 1000x1000x1000: 32
+    whole-K pairs; a batch too small for the pairs (2 x 500x504x1000: 8
     pair tiles on 152 SMs) keeps the flat tiles."""
     kernel = helion.kernel(batched_gemm, backend="cute", static_shapes=True)
 
@@ -4006,7 +4038,10 @@ def test_a_batch_of_ragged_matrices_runs_the_pairs_over_a_k_tail() -> None:
     assert repair.cluster_m2_bk_is_valid(64, short_constraints)
     assert not repair.cluster_m2_bk_is_valid(128, short_constraints)
     assert ([1, 256, 256, 64], 6) in pair_seeds(short)
-    flat = spec(2, 1000, 1000, 1000)
+    # Two matrices fill the pairs with tiles of half as many columns: 8.6 us
+    # instead of 2214 in flat tiles (``torch.bmm``: 6.2).
+    assert ([1, 256, 128, 64], 8) in pair_seeds(spec(2, 1000, 1000, 1000))
+    flat = spec(2, 500, 504, 1000)
     assert flat._cute_tcgen05_config.cluster_m_search_choices == (1,)
     assert not pair_seeds(flat)
     for k, block_k in ((1024, 128), (1088, 64)):
@@ -5180,6 +5215,7 @@ def _bmm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
         out[bi, rows, cols] = acc.to(out.dtype)
 
 
+@without_product_tile_default()
 def test_one_cta_n_edge_default_survives_the_search_fixups() -> None:
     """The one-CTA 128x256 N-edge default is the deepest ring the search
     fixups keep persistent (an auxiliary edge epilogue's C ring goes to 4
@@ -5337,8 +5373,8 @@ def test_k_tail_shapes_take_the_edge_k_tail_family(
 ) -> None:
     """A K tail on whole M and N tiles runs the edge + K-tail CtaGroup.TWO
     family (bf16 2048x2560x8008: 0.92 of cuBLAS on its 256x256x64 seed, 0.75
-    on the flat winner), and the autotune-off default promotes that seed
-    instead of the flat 128x16 kernel (0.08)."""
+    on the flat winner), whose tile the autotune-off default takes instead of
+    the flat 128x16 kernel (0.08)."""
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
@@ -5350,9 +5386,16 @@ def test_k_tail_shapes_take_the_edge_k_tail_family(
     assert (constraints is not None and constraints.allow_edge_k_tail_family) == family
     if family:
         assert config.block_sizes == [256, 256, 64]
-        assert config.config["tcgen05_persistence_model"] == "clc_persistent"
-        # the family's deep bk=64 ring, as normalization keeps it
-        assert config.config["tcgen05_ab_stages"] == 5
+        assert config.config["tcgen05_cluster_m"] == 2
+        # the family's own seed, with its deep bk=64 ring as normalization keeps it
+        assert ([256, 256, 64], "clc_persistent", 5) in [
+            (
+                seed.config["block_sizes"],
+                seed.config.get("tcgen05_persistence_model"),
+                seed.config.get("tcgen05_ab_stages"),
+            )
+            for seed in bound.config_spec.compiler_seed_configs
+        ]
 
 
 def test_edge_k_tail_default_needs_the_dense_gemm_body() -> None:
@@ -5407,6 +5450,7 @@ def test_default_keeps_atomics_on_the_flat_base_default(m: int, n: int, k: int) 
     assert config.config.get("pid_type", "flat") == "flat"
 
 
+@without_product_tile_default()
 def test_small_grid_default_keeps_the_search_bounds() -> None:
     """Two 128x128 output tiles on 148 SMs: the search admits the 64-row
     one-CTA tile for grids smaller than the SM count (the 256-row operands
@@ -5436,6 +5480,7 @@ def test_small_grid_default_keeps_the_search_bounds() -> None:
     assert "persistent_interleaved" in spec.allowed_pid_types
 
 
+@without_product_tile_default()
 def test_small_grid_relu_default_is_the_pair_not_a_thread_local_tile() -> None:
     """A regular (ReLU) epilogue does not take the thread-local epilogue
     heuristic; the paired-pipeline seeds' 128-row pair is the default."""
@@ -5456,6 +5501,7 @@ def test_small_grid_relu_default_is_the_pair_not_a_thread_local_tile() -> None:
 
 
 @pytest.mark.parametrize(("m", "n", "k"), ((128, 9600, 4096), (1152, 1152, 1024)))
+@without_product_tile_default()
 def test_small_grid_default_takes_the_fewest_waves(m: int, n: int, k: int) -> None:
     """Where no 128-row pair fits one wave the small-grid default takes the
     one with the fewest (the 128x128 pair's two), not the flat 64x16 base
@@ -5504,7 +5550,9 @@ def test_small_grid_without_a_pair_splits_k(m: int, n: int, k: int, split: int) 
     """The flat one-CTA 64x64x64 tile, not the flat 64x16 base tile, over a
     K loop of 32 k-blocks or more splitting K into the most slices of at
     least four k-blocks whose CTAs three per SM hold (64 tiles of
-    32x4096x4096: four slices, 256 CTAs); unsplit over 16 k-blocks."""
+    32x4096x4096: four slices, 256 CTAs); unsplit over 16 k-blocks. A plain
+    product of fewer than 64 rows, or whose rows of a are no whole cache
+    lines, has it for a seed: ``cute_product_tile`` has the default."""
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
@@ -5515,7 +5563,14 @@ def test_small_grid_without_a_pair_splits_k(m: int, n: int, k: int, split: int) 
                 torch.empty((k, n), dtype=torch.bfloat16),
             )
         )
-        config = bound.config_spec.default_config()
+        spec = bound.config_spec
+        with bound.env:
+            seed = CuteTcgen05DefaultTileHeuristic.get_seed_config(
+                bound.env, bound.host_function.device_ir
+            )
+            assert seed is not None
+            generation = ConfigGeneration(spec)
+            _, config = generation.canonicalize_flat(generation.flatten(seed))
         source = bound.to_code(config)
     assert config.block_sizes == [64, 64, 64]
     assert config.config["pid_type"] == "flat"
@@ -5537,9 +5592,12 @@ def test_small_grid_without_a_pair_splits_k(m: int, n: int, k: int, split: int) 
         (64, 4096, 4000, 4, False),
     ),
 )
+@without_product_tile_default()
 def test_small_grid_split_k_default_edges(
     m: int, n: int, k: int, ab_stages: int, flat_edge_tma: bool
 ) -> None:
+    # (The rows of a lie in whole cache lines, also where K does not fill the last.
+    # Others take the tiles of ``cute_product_tile``.)
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
@@ -5552,7 +5610,7 @@ def test_small_grid_split_k_default_edges(
             cute_flat_edge_tma=flat_edge_tma,
         )._bind_isolated(
             (
-                torch.empty((m, k), dtype=torch.bfloat16),
+                torch.empty((m, -(-k // 64) * 64), dtype=torch.bfloat16)[:, :k],
                 torch.empty((k, n), dtype=torch.bfloat16),
             )
         )
@@ -5575,13 +5633,18 @@ def test_small_grid_split_k_default_edges(
     assert sample["tcgen05_split_k"] == (4 if flat_edge_tma and k >= 4 * 64 else 1)
 
 
-@pytest.mark.parametrize(("m", "n", "k"), ((320, 2048, 1000), (1280, 1600, 1000)))
-def test_single_edge_k_tail_runs_the_128_row_pair(m: int, n: int, k: int) -> None:
+@pytest.mark.parametrize(
+    ("m", "n", "k", "columns"), ((320, 2048, 1000, 128), (1280, 1600, 1000, 256))
+)
+def test_single_edge_k_tail_runs_the_128_row_pair(
+    m: int, n: int, k: int, columns: int
+) -> None:
     """One ragged edge (of the 256-row pair) with a 16-bit K tail joins the
-    edge + K-tail family, whose 128-row pair the small-grid default takes
-    (GB300, full-effort autotune, of cuBLAS: 320x2048x1000 0.57 on the flat
-    winner -> 0.71, 1280x1600x1000 0.70 -> 0.99): the role-local producer
-    issues the partial last K tile, which TMA zero-fills."""
+    edge + K-tail family, whose 128-row pair the default takes (GB300,
+    full-effort autotune, of cuBLAS: 320x2048x1000 0.57 on the flat winner ->
+    0.71, 1280x1600x1000 0.70 -> 0.99; the latter untuned: 8.2 us with 128
+    columns, 5.9 us with 256, cuBLAS 5.4 us): the role-local producer issues
+    the partial last K tile, which TMA zero-fills."""
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
@@ -5598,7 +5661,7 @@ def test_single_edge_k_tail_runs_the_128_row_pair(m: int, n: int, k: int) -> Non
         config = bound.config_spec.default_config()
         source = bound.to_code(config)
     assert constraints is not None and constraints.allow_edge_k_tail_family
-    assert config.block_sizes[:2] == [128, 128]
+    assert config.block_sizes[:2] == [128, columns]
     assert config.config["tcgen05_cta_group"] == "two"
     # the producer issues a K tile that starts inside K (``tile_offset_2 +
     # ... < K``), the partial last one included, not only tiles that end
@@ -5664,6 +5727,7 @@ def _pinned_k_block_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@without_product_tile_default()
 def test_split_k_default_counts_slices_on_the_tile_that_runs() -> None:
     """A K block pinned to 128 runs 128-deep k-blocks: 4096 deep holds 32,
     so eight slices of four (the 64-deep count would split in sixteen, two
@@ -6238,16 +6302,21 @@ def test_k_tail_runs_persistent_over_narrower_whole_n_tiles() -> None:
     the search admits the persistent one-CTA K-tail kernel over the 128-wide
     tiles and narrows its wider persistent samples to them, which then keep
     TMA; an N whose widest whole power-of-two tile is narrower (320: 64)
-    keeps ``k_tail_persistent_n = None`` (flattening 1-CTA K-tail persistent
-    samples while single-K-tile 2-CTA admits ``[256, 64, 64]`` at K = 56, and
-    staying flat-only at multi-K-block tails such as K = 88), and an N of
-    whole 256-wide tiles (512) is admitted as before, without narrowing."""
+    keeps ``k_tail_persistent_n = None``, and an N of whole 256-wide tiles
+    (512) is admitted as before, without narrowing. A plain product's program
+    clips the last tile of N too; with a bias, the search flattens the 1-CTA
+    K-tail persistent samples of an N of 320 (while single-K-tile 2-CTA admits
+    ``[256, 64, 64]`` at K = 56), and stays flat-only at multi-K-block tails
+    such as K = 88."""
 
-    def bind(n: int) -> BoundKernel:
+    def bind(n: int, k: int = 56, *, bias: bool = False) -> BoundKernel:
+        a, b, out = bf16_mm_args(16384, n, k, rhs_k_major=False)
         with gb300_target(), patch_target_facts(num_sm=152):
-            return plain_mm_into._bind_isolated(
-                bf16_mm_args(16384, n, 56, rhs_k_major=False)
-            )
+            if bias:
+                return bias_mm_into._bind_isolated(
+                    (a, b, torch.empty(n, dtype=b.dtype), out)
+                )
+            return plain_mm_into._bind_isolated((a, b, out))
 
     bound = bind(384)
     spec = bound.config_spec
@@ -6262,6 +6331,9 @@ def test_k_tail_runs_persistent_over_narrower_whole_n_tiles() -> None:
             "pid_type": "persistent_interleaved",
             "tcgen05_persistence_model": "static_persistent",
             "tcgen05_ab_stages": 3,
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_cta_group": "auto",
         }
     )
     with bound.env:
@@ -6274,43 +6346,42 @@ def test_k_tail_runs_persistent_over_narrower_whole_n_tiles() -> None:
     assert "tma_atom_a" in code
     assert "_helion_tcgen05_persistent_total_tiles" not in code
 
-    # At K = 56 (< 64), N = 320 (5 * 64) keeps k_tail_persistent_n = None
-    # (flattening ragged 1-CTA K-tail persistent samples so they never hit the
-    # host guard) while single-K-tile 2-CTA admits persistent [256, 64, 64]; a
-    # multi-K-block tail (K = 88) stays flat-only.
-    bound_n320 = bind(320)
-    n320_k56 = bound_n320.config_spec
-    assert n320_k56._cute_tcgen05_config.k_tail_persistent_n is None
-    one_cta_k56 = helion.Config(
-        **{
-            **n320_k56.default_config().config,
-            "block_sizes": [128, 128, 32],
-            "pid_type": "persistent_interleaved",
-            "tcgen05_persistence_model": "static_persistent",
-            "tcgen05_cluster_m": 1,
-        }
-    )
-    with bound_n320.env:
-        gen320 = ConfigGeneration(n320_k56)
-        _, canon320 = gen320.canonicalize_flat(gen320.flatten(one_cta_k56))
-    assert canon320.config["pid_type"] == "flat"
-    with gb300_target(), patch_target_facts(num_sm=152):
-        flat_only = plain_mm_into._bind_isolated(
-            bf16_mm_args(16384, 320, 88, rhs_k_major=False)
-        ).config_spec
+    # At K = 56 (< 64), N = 320 (5 * 64) keeps k_tail_persistent_n = None: the
+    # plain product clips its last tile, and beside a bias the ragged 1-CTA
+    # K-tail persistent samples go flat, so that they never hit the host guard.
+    for bias, pid_type in ((False, "persistent_interleaved"), (True, "flat")):
+        bound_n320 = bind(320, bias=bias)
+        n320_k56 = bound_n320.config_spec
+        assert n320_k56._cute_tcgen05_config.k_tail_persistent_n is None
+        one_cta_k56 = helion.Config(
+            **{
+                **n320_k56.default_config().config,
+                "block_sizes": [128, 128, 32],
+                "pid_type": "persistent_interleaved",
+                "tcgen05_persistence_model": "static_persistent",
+                "tcgen05_cluster_m": 1,
+            }
+        )
+        with bound_n320.env:
+            gen320 = ConfigGeneration(n320_k56)
+            _, canon320 = gen320.canonicalize_flat(gen320.flatten(one_cta_k56))
+        assert canon320.config["pid_type"] == pid_type
+        with gb300_target(), patch_target_facts(num_sm=152):
+            code = bound_n320.to_code(canon320)
+        assert "_helion_tcgen05_persistent_total_tiles" not in code
+    flat_only = bind(320, 88, bias=True).config_spec
     assert "persistent_interleaved" not in flat_only.allowed_pid_types
     assert flat_only._cute_tcgen05_config.k_tail_persistent_n is None
     whole = bind(512).config_spec
     assert "persistent_interleaved" in whole.allowed_pid_types
     assert whole._cute_tcgen05_config.k_tail_persistent_n is None
     # A registered N block size that leaves the 128-wide tile out keeps its
-    # 256 columns, whose persistent K-tail samples would stop at the host
-    # guard: flat tiles only, as before.
+    # 256 columns, whose last tile the persistent program clips.
     with gb300_target(), patch_target_facts(num_sm=152):
         registered = _registered_n_mm_into._bind_isolated(
             bf16_mm_args(16384, 384, 56, rhs_k_major=False)
         ).config_spec
-    assert "persistent_interleaved" not in registered.allowed_pid_types
+    assert "persistent_interleaved" in registered.allowed_pid_types
     assert registered._cute_tcgen05_config.k_tail_persistent_n is None
 
 

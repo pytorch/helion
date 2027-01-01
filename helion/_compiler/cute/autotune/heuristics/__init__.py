@@ -247,6 +247,7 @@ from .cute_packed_register_row import CutePackedRegisterRowHeuristic
 from .cute_packed_register_row import packed_register_row_seed_configs
 from .cute_packet_scans import CutePacketScanHeuristic
 from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
+from .cute_product_tile import CuteProductTileHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
 from .cute_radix_selection import register_radix_selection_coverage
 from .cute_ragged_k_gemm import CuteRaggedKGemmHeuristic
@@ -438,6 +439,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteFragmentWideCtaHeuristic,
     CuteCarriedFoldHeuristic,
     CuteWindowSpanSeedsHeuristic,
+    CuteProductTileHeuristic,
 )
 
 

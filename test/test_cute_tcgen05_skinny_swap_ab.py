@@ -536,7 +536,7 @@ def test_dense_swap_ab_normalization_refusals_and_fuzz() -> None:
         spec.normalize(repaired_non_swap, _fix_invalid=True)
         assert repaired_non_swap["block_sizes"][0] == 64
 
-        # Non-swapped persistent one-CTA on partial M flattens to flat.
+        # Non-swapped persistent one-CTA on partial M clips the tile.
         pers_non_swap = dict(base)
         pers_non_swap["block_sizes"] = [64, 64, 64]
         pers_non_swap["pid_type"] = "persistent_interleaved"
@@ -545,7 +545,7 @@ def test_dense_swap_ab_normalization_refusals_and_fuzz() -> None:
         if "tcgen05_split_k" in pers_non_swap:
             pers_non_swap["tcgen05_split_k"] = 1
         spec.normalize(pers_non_swap, _fix_invalid=True)
-        assert pers_non_swap["pid_type"] == "flat"
+        assert pers_non_swap["pid_type"] == "persistent_interleaved"
 
         # Invalid swap-AB combinations fail strict refusal: bn=128 / bk=128 not
         # dividing N=192 / K=192, cluster_m=2, split_k=2, dynamic_clc, and

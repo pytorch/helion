@@ -3064,6 +3064,22 @@ def one_cta_prologue_edges(state: CuteTcgen05Config) -> bool:
     )
 
 
+def one_cta_clips(state: CuteTcgen05Config) -> bool:
+    """Whether the persistent program of one CTA takes any tile of the product where TMA
+    loads both operands: it fills what a tile has past M, N and K with zeros when it
+    loads, and leaves it out when it stores."""
+    return (
+        state.one_cta_clips
+        and state.matmul_stores_tiles
+        and not state.prologue_active
+        and not state.a_side_k_reduction
+        and not state.swap_ab
+        and not state.has_reduction_sink
+        and not state.has_col_reduction_sink
+        and not state.aux_kernel_detected
+    )
+
+
 def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:
     """Whether static extents and per-axis block bounds admit at least one
     persistent operand-prologue tile supported by

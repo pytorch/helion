@@ -1417,7 +1417,7 @@ class TestCuteLowerings(unittest.TestCase):
         )
         self.assertNotIn("while tcgen05_role_local", tcgen05_code)
         self.assertIn("'rhs_tma_order': (0, 1)", transposed_code)
-        self.assertIn("while tcgen05_role_local", transposed_code)
+        self.assertIn("tcgen05_role_local_0_work_tile", transposed_code)
         self.assertIn("MmaUniversalOp", transposed_universal_code)
         for name, actual in (
             ("universal", universal_actual),
@@ -6486,11 +6486,12 @@ class TestCuteLowerings(unittest.TestCase):
         now disable AB TMA loads so every K iteration follows the scalar SMEM
         fill path. Partial tiles still need the fallback barriers in the shared
         loop, so static edge shapes must not opt into the role-local path.
+        A product that adds nothing to the sum does (``facts.one_cta_clips``).
         """
 
         @helion.kernel(backend="cute")
         def cute_matmul_persistent_partial(
-            x: torch.Tensor, y: torch.Tensor
+            x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor
         ) -> torch.Tensor:
             m, k = x.size()
             _, n = y.size()
@@ -6499,12 +6500,13 @@ class TestCuteLowerings(unittest.TestCase):
                 acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
                 for tile_k in hl.tile(k):
                     acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = acc.to(x.dtype)
+                out[tile_m, tile_n] = (acc + bias[tile_n]).to(x.dtype)
             return out
 
         args = (
             torch.randn(96, 32, device=DEVICE, dtype=torch.float16),
             torch.randn(32, 128, device=DEVICE, dtype=torch.float16),
+            torch.randn(128, device=DEVICE, dtype=torch.float16),
         )
         with patch_cute_mma_support():
             bound = cute_matmul_persistent_partial.bind(args)
@@ -11720,9 +11722,9 @@ class TestCuteLowerings(unittest.TestCase):
                         bound.set_config(config)
                         code = bound.to_code(config)
                         self.assertIn("PipelineTmaUmma.create", code)
-                        self.assertIn("while tcgen05_role_local", code)
+                        # (one tile for each CTA: no loop)
+                        self.assertIn("tcgen05_role_local_0_work_tile", code)
                         self.assertNotIn("while tcgen05_work_tile_valid", code)
-                        self.assertNotIn("PipelineTmaStore.create", code)
                         actual = bound(x, y)
                     torch.testing.assert_close(
                         actual,
