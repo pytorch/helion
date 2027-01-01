@@ -13,6 +13,7 @@ import torch
 
 import helion
 from helion._testing import cute_offline
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion._testing.cute_epilogue import gb300_render_target
 import helion.language as hl
 from helion.runtime.cute import sass_check
@@ -54,7 +55,9 @@ def _render(
             "tcgen05_ab_stages": 16,
         }
     )
-    with gb300_render_target():
+    # (The default splits K over clusters of CTAs. With a pair of CTAs in its place the
+    # split would go through a workspace on the GPU.)
+    with gb300_render_target(), without_product_tile_default():
         bound = kernel._bind_isolated(_operands())
         values = bound.config_spec.default_config().config | config
         bound.config_spec.normalize(values, _fix_invalid=True)
