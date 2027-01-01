@@ -1518,13 +1518,12 @@ def _prepare_quack_direct(
         operands: dict[str, Any] = {}
         if bias is not None:
             operands["mRowVecBroadcast"] = bias
-        c_act = None
         if scales_residual:
             assert residual is not None
             # The residual itself goes to the kernel on every call, which
             # scales it there (_quack_scaled_residual_act_mod): nothing of
             # the epilogue is computed ahead of the timed call.
-            c_act = residual
+            operands["c"] = residual
             operands["alpha"] = 1.25
             operands["beta"] = 0.5
 
@@ -1532,7 +1531,6 @@ def _prepare_quack_direct(
             mod(
                 a,
                 b,
-                c_act,
                 out=outs,
                 store_d=False,
                 config=gemm_config,
