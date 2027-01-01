@@ -16,6 +16,9 @@ from helion.autotuner import HandoffBundle
 from helion.autotuner import HandoffCaseResult
 from helion.autotuner import HandoffEvaluation
 from helion.autotuner import HandoffRequest
+from helion.autotuner.benchmark_provider import _SEARCHED_CASES
+from helion.autotuner.benchmark_provider import _SearchedCases
+from helion.autotuner.benchmark_provider import _searching_for
 from helion.autotuner.handoff_agent import MAX_CONSECUTIVE_INVALID_PROPOSALS
 from helion.autotuner.handoff_agent import _noise
 from helion.autotuner.handoff_agent import _write_sources
@@ -318,7 +321,8 @@ def test_deadline_while_agent_works_has_no_extra_round(bundle, monkeypatch):
 
 
 def test_agent_runs_outside_of_the_search(bundle, monkeypatch):
-    """What it compiles goes to the cache of the user."""
+    """What it compiles goes to the cache of the user, and a kernel that it calls or tunes
+    has a search of its own."""
     monkeypatch.setattr(
         HandoffBundle, "evaluate", lambda workspace, **kwargs: evaluation(workspace, 10)
     )
@@ -326,13 +330,18 @@ def test_agent_runs_outside_of_the_search(bundle, monkeypatch):
 
     def agent(request):
         seen.append(variable_here("THE_CACHE_DIR_OF_A_BACKEND"))
+        seen.append(_SEARCHED_CASES.get())
 
-    with temporary_cache_directory("THE_CACHE_DIR_OF_A_BACKEND", "helion_a_test_"):
+    cases = _SearchedCases(None, [], 0)
+    with (
+        temporary_cache_directory("THE_CACHE_DIR_OF_A_BACKEND", "helion_a_test_"),
+        _searching_for(cases),
+    ):
         result = bundle.run_agent_rounds(agent, budget_seconds=30)
         with pytest.raises(ValueError, match="must replace"):
             bundle.run_agent(agent)
     assert result.stop_reason == "agent_stopped"
-    assert seen == [None, None]
+    assert seen == [None] * 4
 
 
 def test_baseline_failure_does_not_call_agent(bundle, monkeypatch):

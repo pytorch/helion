@@ -400,8 +400,12 @@ def begin_search(bound: BoundKernel[Any], args: Sequence[object]) -> None:
     (``CuteStridedReductionHeuristic.strided_reduction``): such a search ranks the
     seeds again without them, and the next search of ``bound`` alone with them."""
     state = cute_env_state(bound.env)
+    first = None
     state.searched_reduction_extents.clear()
-    first = args.cases[0][1] if isinstance(args, _MultiShapeAutotuneArgs) else None
+    if isinstance(args, _MultiShapeAutotuneArgs):
+        first = args.cases[0][1]
+        for case, _ in args.cases:
+            cute_env_state(case.env).searched_reduction_extents.clear()
     if state.joint_search == (first is not None):
         return
     state.joint_search = first is not None

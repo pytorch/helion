@@ -326,6 +326,7 @@ def _fail_in_child(
     result_path: str,
     shape_state: object = None,
     launch_args: object = None,
+    search_args: object = (),
 ) -> None:
     """Fork target standing in for a render that fails in the worker only."""
     render_pool._write_result_file(
@@ -346,6 +347,7 @@ def _sleep_in_child(
     result_path: str,
     shape_state: object = None,
     launch_args: object = None,
+    search_args: object = (),
 ) -> None:
     """Fork target standing in for a worker that does not finish."""
     time.sleep(600)
@@ -359,6 +361,7 @@ def _leave_a_deaf_sleeper(
     result_path: str,
     shape_state: object = None,
     launch_args: object = None,
+    search_args: object = (),
 ) -> None:
     """Fork target standing in for a worker whose code generation started a
     process that ignores SIGTERM."""
@@ -411,6 +414,7 @@ def _leave_malformed_result(
     result_path: str,
     shape_state: object = None,
     launch_args: object = None,
+    search_args: object = (),
 ) -> None:
     """Fork target standing in for a worker whose result loads and is not
     what a render leaves: a source without its record and time."""
@@ -1440,11 +1444,18 @@ class TestRenderPool(TestCase):
             result_path: str,
             shape_state: object = None,
             launch_args: object = None,
+            search_args: object = (),
         ) -> None:
             if config == slow:
                 time.sleep(3600)
             real_render(  # pyrefly: ignore[bad-argument-type]
-                kernel, config, facts, result_path, shape_state, launch_args
+                kernel,
+                config,
+                facts,
+                result_path,
+                shape_state,
+                launch_args,
+                search_args,
             )
 
         parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
@@ -1532,6 +1543,7 @@ class TestRenderPool(TestCase):
             result_path: str,
             shape_state: object = None,
             launch_args: object = None,
+            search_args: object = (),
         ) -> None:
             # A result with a record of the backend that the searching
             # process cannot unpickle: its class is not importable there.
@@ -2267,6 +2279,7 @@ class TestRenderPoolTriton(TestCase):
             result_path: str,
             shape_state: object = None,
             launch_args: object = None,
+            search_args: object = (),
         ) -> None:
             """Fork target: every other config fails in the worker; the ones
             between render there to a state the parent does not have."""

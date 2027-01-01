@@ -256,7 +256,8 @@ configs, as in a search with time: the untuned config and the random configs cou
 against those places, and can leave none where there are four or fewer of them.) A
 multi-shape search (`Kernel.autotune_multi`) has three attempts for all its batches,
 those two included, and times every one of them: it returns the fastest of its first
-three seeds that run.
+three seeds that run. (Where it starts again at other bindings of the kernel, it has
+three more.)
 
 What earlier searches of the kernel returned is timed behind that first batch, and takes
 none of these attempts. The newest of it is timed also when the time budget is spent, so

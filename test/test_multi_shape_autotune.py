@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -34,15 +35,21 @@ from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import _INSTALLING_SHARED_WINNER
+from helion.autotuner.benchmark_provider import _SEARCHED_CASES
+from helion.autotuner.benchmark_provider import _SEARCHING_CANDIDATES
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeAggregation
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeReference
 from helion.autotuner.benchmark_provider import _aggregate_multi_shape_timings
+from helion.autotuner.benchmark_provider import _ArgumentsLeftBinding
 from helion.autotuner.benchmark_provider import _format_selected_multi_shape_measurement
 from helion.autotuner.benchmark_provider import _materialize_multi_shape_config
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+from helion.autotuner.benchmark_provider import _SearchedCases
+from helion.autotuner.benchmark_provider import _searching_candidates
+from helion.autotuner.benchmark_provider import _searching_for
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import LoopOrderSpec
@@ -281,6 +288,7 @@ class _RuntimeBoundKernel:
         )
         self.settings = settings
         self.config_spec = _RuntimeConfigSpec()
+        self._cache_managed = True
         self.env = SimpleNamespace(
             backend=backend,
             device=torch.device("cuda", 0),
@@ -289,6 +297,7 @@ class _RuntimeBoundKernel:
         )
         self.compile_config = Mock()
         self._install_config = Mock()
+        self._forget_unrendered_configs = Mock()
         # A backend that holds no unsearched config to an override: the
         # default of ``BoundKernel._unsearched_config``.
         self._unsearched_config = Mock(side_effect=lambda config, report=False: config)
@@ -512,6 +521,8 @@ class TestMultiShapeRuntime(unittest.TestCase):
         kernel._constexpr_params = frozenset()
         kernel._cute_structural_policy = None
         kernel._specialization_generation = 0
+        kernel._bind_lock = threading.RLock()
+        kernel._bound_kernels = {}
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
         kernel.bind = Mock(side_effect=bounds)
         kernel._base_specialization_key = Mock(
@@ -621,6 +632,8 @@ class TestMultiShapeRuntime(unittest.TestCase):
         kernel._constexpr_params = frozenset()
         kernel._cute_structural_policy = None
         kernel._specialization_generation = 0
+        kernel._bind_lock = threading.RLock()
+        kernel._bound_kernels = {}
         kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
         kernel.bind = Mock(side_effect=bounds)
         kernel._base_specialization_key = Mock(
@@ -1852,6 +1865,45 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
         self.assertEqual(windows, [(1, 37)])
         self.assertEqual(provider.args.reference_latencies, (3.0,))
 
+    def test_functions_of_the_application_run_outside_of_the_search(self) -> None:
+        # They can call other kernels, whose configs are then no candidates.
+        contexts: list[tuple[str, bool, bool]] = []
+
+        def seen(what: str) -> None:
+            contexts.append(
+                (what, _SEARCHING_CANDIDATES.get(), _SEARCHED_CASES.get() is None)
+            )
+
+        spec = _make_config_spec()
+        case = _FakeBoundKernel(spec, [2.0])
+        case.settings.autotune_baseline_fn = lambda *args: seen("baseline")
+        provider, _ = self._make_provider([case], relative_to="baseline")
+        provider.args.allow_resident_timing = True
+
+        def do_bench(fn: Callable[[], object], **kwargs: object) -> float:
+            fn()
+            return 1e-6
+
+        checked = object.__new__(LocalBenchmarkProvider)
+        checked.settings = Settings(
+            autotune_baseline_accuracy_check_fn=lambda actual, expected: seen("check")
+        )
+        checked._output_shape_block_indices = ()
+        checked._baseline_output = checked._baseline_post_args = None
+        searched = Mock(spec=_SearchedCases, cache=None)
+        with (
+            patch.object(LocalBenchmarkProvider, "_compared_arg_indices", (0,)),
+            patch.object(benchmark_provider_module, "do_bench", do_bench),
+            _searching_for(searched),
+            _searching_candidates(),
+        ):
+            provider.setup()
+            assert checked._validate_against_baseline(Config(), None, ())
+            assert _SEARCHING_CANDIDATES.get() and _SEARCHED_CASES.get() is searched
+        assert (
+            contexts == [("baseline", False, True)] * 2 + [("check", False, True)] * 2
+        )
+
     def test_explicit_graph_opt_out_keeps_the_short_baseline_timer(self) -> None:
         settings = Settings(
             autotune_benchmark_subprocess=False,
@@ -1954,6 +2006,33 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
 
         children = cast("list[_FakeLocalBenchmarkProvider]", provider.children)
         self.assertEqual([child.cleanup_count for child in children], [1, 1])
+
+    def test_a_search_that_leaves_its_bindings_cleans_up(self) -> None:
+        """What a child raises for it is no failure of its shape."""
+        spec = _make_config_spec()
+        cases = [_FakeBoundKernel(spec, [2.0]) for _ in range(2)]
+        provider, _ = self._make_provider(cases, relative_to="default")
+        cases[1].error = _ArgumentsLeftBinding(None)  # type: ignore[assignment]
+        with self.assertRaises(_ArgumentsLeftBinding):
+            provider.setup()
+        children = cast("list[_FakeLocalBenchmarkProvider]", provider.children)
+        self.assertEqual([child.cleanup_count for child in children], [1, 1])
+
+        made: list[_FakeLocalBenchmarkProvider] = []
+        make = _FakeLocalBenchmarkProvider.__init__
+
+        def leave(child: _FakeLocalBenchmarkProvider, **kwargs: object) -> None:
+            if made:
+                raise _ArgumentsLeftBinding(None)
+            make(child, **kwargs)  # type: ignore[arg-type]
+            made.append(child)
+
+        with (
+            patch.object(_FakeLocalBenchmarkProvider, "__init__", leave),
+            self.assertRaises(_ArgumentsLeftBinding),
+        ):
+            self._make_provider(cases)
+        self.assertEqual([child.cleanup_count for child in made], [1])
 
     def test_rebenchmark_reruns_joint_pipeline_and_records_latest_failure(self) -> None:
         spec = _make_config_spec()

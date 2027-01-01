@@ -336,6 +336,7 @@ class AutotuningLogger:
     @contextlib.contextmanager
     def autotune_tracing(self, algorithm: str) -> Iterator[None]:
         """Trace an entire search, sharing the clock across nested search stages."""
+        from .benchmark_provider import _ArgumentsLeftBinding
         from .handoff import _HandoffStop
 
         filename = self._settings.autotune_log
@@ -375,6 +376,9 @@ class AutotuningLogger:
                 status = "ok"
             except _HandoffStop:
                 status = "handoff"
+                raise
+            except _ArgumentsLeftBinding:
+                status = "left"
                 raise
             finally:
                 if active is not None:

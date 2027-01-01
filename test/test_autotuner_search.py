@@ -1583,9 +1583,8 @@ class TestSearchRandomState(TestCase):
     def test_aot_measurement_puts_the_callers_stream_back(self) -> None:
         """AOT ``measure`` mode prepares the search and times its stored
         configs without searching; the caller's stream goes on after it.
-        Without stored configs it then searches on the same, prepared
-        search (``AOTAutotuneCache.autotune``), which draws its seed's
-        stream and puts the caller's back as any search does."""
+        A search on the same, prepared search draws its seed's stream and
+        puts the caller's back as any search does."""
         caller = random.Random(4)
         expected = [caller.random() for _ in range(6)]
         random.seed(4)
@@ -1594,12 +1593,12 @@ class TestSearchRandomState(TestCase):
         def measure_all_configs() -> list[tuple[helion.Config, float]]:
             prepare_search(search)
             random.random()
-            return []
+            return [(helion.Config(), 1.0)]
 
         cache = SimpleNamespace(
             autotuner=search, _measure_all_configs=measure_all_configs
         )
-        self.assertEqual(AOTAutotuneCache.measure_all_configs(cache), [])  # pyrefly: ignore[bad-argument-type]
+        self.assertEqual(len(AOTAutotuneCache.measure_all_configs(cache)), 1)  # pyrefly: ignore[bad-argument-type]
         self.assertEqual([random.random() for _ in range(3)], expected[:3])
         drawn: list[float] = []
 

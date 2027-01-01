@@ -1199,7 +1199,9 @@ class Settings(_Settings):
             "at quick effort."
         ),
         "autotune_budget_seconds": (
-            "Wall-clock budget in seconds for the entire autotune. When the "
+            "Wall-clock budget in seconds for the entire autotune, without the "
+            "time that a call waits for another one that searches for the same "
+            "inputs. When the "
             "budget is exceeded the search returns the best config found so "
             "far. The budget is checked between generations and before each "
             "config's compile (with a precompile pool also before each "

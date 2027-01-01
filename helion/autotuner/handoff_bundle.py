@@ -26,6 +26,7 @@ from .accuracy import keyable_accuracy_check
 from .accuracy import same_values
 from .benchmark_provider import _materialize_multi_shape_config
 from .benchmark_provider import _MultiShapeAutotuneArgs
+from .benchmark_provider import _outside_of_the_search
 from .benchmarking import do_bench_generic
 from .benchmarking import synchronize_device
 from .handoff_agent import HandoffAgentResult
@@ -104,7 +105,7 @@ class HandoffBundle:
         """Apply one agent proposal and evaluate it; round selection is separate."""
         paths = set(self.sources)
         request = HandoffRequest(self.prompt, self.sources, None, math.inf)
-        with outside_of_searches():
+        with outside_of_searches(), _outside_of_the_search():
             replacements = agent(request)
         if not replacements or not replacements.keys() <= paths:
             raise ValueError(
@@ -429,9 +430,9 @@ def build_handoff(
                 reference_kind = "confirmed_original"
             else:
                 reference_args = _clone_inputs(inputs)
-                with outside_of_searches():
+                with outside_of_searches(), _outside_of_the_search():
                     output = reference(*reference_args)
-                synchronize_device()
+                    synchronize_device()
         _save_inputs((output, entry_post_args), case_dir / "reference.pt")
         accuracy = _accuracy(bound.settings, output, entry_inputs, entry_post_args)
         case_metadata.append(

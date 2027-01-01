@@ -485,8 +485,9 @@ def test_policy_aot_workflows_accept_the_resolved_policy(operation: str) -> None
         patch.object(cache, "_find_heuristic_file", return_value=None),
     ):
         getattr(cache, operation)()
-    assert prepare.call_count == int(operation == "measure_all_configs")
-    callback.assert_not_called()  # No collected configs exist in this fixture.
+    # No collected configs exist in this fixture.
+    prepare.assert_not_called()
+    callback.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["measure", "compile"])

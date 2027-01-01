@@ -4337,7 +4337,9 @@ class Backend(abc.ABC):
 
         from ..autotuner.base_cache import AutotuneCacheBase
         from ..autotuner.base_cache import is_search_off
+        from ..autotuner.benchmark_provider import _SEARCHED_CASES
         from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+        from ..autotuner.benchmark_provider import _outside_of_the_search
 
         # ``Kernel.autotune_multi`` asks the hook for unsearched configs of
         # each of its bindings, the anchor among them: for its carrier this
@@ -4362,7 +4364,13 @@ class Backend(abc.ABC):
             autotuner = FiniteSearch(bound_kernel, args, bound_kernel.configs)
         else:
             bound_kernel.settings.check_autotuning_disabled()
-            autotuner = bound_kernel.settings.autotuner_fn(bound_kernel, args, **kwargs)
+            with _outside_of_the_search():
+                autotuner = bound_kernel.settings.autotuner_fn(
+                    bound_kernel, args, **kwargs
+                )
+        searched = _SEARCHED_CASES.get()
+        if searched is not None and searched.tunes(bound_kernel):
+            searched.run_by(autotuner)
         if is_search_off.get():
             if not isinstance(autotuner, AutotuneCacheBase):
                 raise exc.NoConfigFound(": the autotuner has no cache")

@@ -82,6 +82,7 @@ from .base_cache import is_search_off
 from .base_search import _code_digest
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
+from .benchmark_provider import _searching_for
 from .benchmarking import l2_flush_sweep
 from .kernel_args import ArgsSnapshot
 
@@ -1116,13 +1117,31 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 f"shape={self.shape_key.stable_hash()}"
             )
 
+    def _put_unlaunched(self, config: Config) -> None:
+        if self.mode != "collect":
+            return
+        # (The cache of another binding has written the file since.)
+        self._tuned_configs = self._load_tuned_configs()
+        self._add_tuned_config(
+            kernel_name=self.kernel.kernel.name,
+            config=config,
+            shape_key=self.shape_key,
+            kernel_source_file=self.kernel.kernel.__code__.co_filename,
+            shape_features=self._extract_shape_features(),
+        )
+        self._save_tuned_configs()
+
     def measure_all_configs(self) -> list[tuple[Config, float]]:
         """
         Measure all known configs for the current shape.
         Returns list of (config, timing_ms) pairs.
         """
-        # (with the search's L2 flush sweep, ``autotune_l2_flush_sweep``)
-        with l2_flush_sweep(self.autotuner.settings.autotune_l2_flush_sweep):
+        # (with the search's L2 flush sweep, ``autotune_l2_flush_sweep``, and to the end:
+        # half of the configs under a key are no measurement of its shape)
+        with (
+            l2_flush_sweep(self.autotuner.settings.autotune_l2_flush_sweep),
+            _searching_for(None),
+        ):
             try:
                 with own_settings(self.autotuner.settings):
                     return self._measure_all_configs()
@@ -1133,14 +1152,16 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     def _measure_all_configs(self) -> list[tuple[Config, float]]:
         args = self.autotuner.args
-        self.autotuner._prepare()
         kernel_name = self.kernel.kernel.name
         all_configs = self._get_all_configs_for_kernel(kernel_name)
 
         if not all_configs:
+            # (The search that follows computes its baseline itself: it can leave its
+            # binding there.)
             log.warning(f"No configs found for kernel {kernel_name}")
             return []
 
+        self.autotuner._prepare()
         print(
             f"[AOT measure] Testing {len(all_configs)} configs for {kernel_name} "
             f"shape_hash={self.shape_key.stable_hash()[:8]}",

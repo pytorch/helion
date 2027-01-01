@@ -19,6 +19,7 @@ import struct
 import sys
 import textwrap
 import threading
+import time
 import types
 from typing import TYPE_CHECKING
 from typing import Any
@@ -128,8 +129,16 @@ from ..autotuner.base_search import _code_text
 from ..autotuner.base_search import _normalize_spec_key_str
 from ..autotuner.benchmark_prelude import PreludeRefused
 from ..autotuner.benchmark_prelude import PreludeSearchFailed
+from ..autotuner.benchmark_provider import _BUDGET_START
+from ..autotuner.benchmark_provider import _SEARCHED_CASES
 from ..autotuner.benchmark_provider import _SEARCHING_CANDIDATES
+from ..autotuner.benchmark_provider import _ArgumentsLeftBinding
 from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
+from ..autotuner.benchmark_provider import _budget_since
+from ..autotuner.benchmark_provider import _LeftSearch
+from ..autotuner.benchmark_provider import _NotRestored
+from ..autotuner.benchmark_provider import _SearchedCases
+from ..autotuner.benchmark_provider import _searching_for
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import ConfigSpecFragment
 from ..autotuner.config_fragment import _immutable_fragment_key
@@ -174,6 +183,7 @@ if TYPE_CHECKING:
     from .._compiler.device_ir import DeviceIR
     from .._compiler.host_function import HostFunction
     from ..autotuner import ConfigSpec
+    from ..autotuner.base_cache import AutotuneCacheBase
     from ..autotuner.base_cache import BoundKernelInMemoryCacheKey
     from .cute.structural_config import CuteStructuralPolicyRequest
     from .cute.structural_policy import CuteStructuralPolicy
@@ -472,6 +482,57 @@ class _TensorKeyReads:
                 "strides, dtype, storage, storage offset and function defaults "
                 "stable while Helion reads and traces the inputs."
             )
+
+
+class _KeptLocks(threading.local):
+    """What lets go of the locks that the thread keeps at bindings which its searches have
+    left (``_keeping``)."""
+
+    def __init__(self) -> None:
+        self.held: list[contextlib.ExitStack] = []
+
+
+_KEPT_LOCKS = _KeptLocks()
+
+
+class _FirstCompileLock:
+    """The lock of a binding, for the call that finds its config and compiles it.
+
+    The search of that call can go on at another binding.  The call keeps this lock then:
+    another one would search here beside it otherwise, and each of them would slow down the
+    kernels that the other one times.
+
+    But a thread that has to wait for such a lock lets go of those that it only keeps.
+    The one that it waits for can need them, as ``autotune_baseline_fn`` can call the
+    kernel with the arguments of a binding that was left."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def acquire(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            for held in _KEPT_LOCKS.held:
+                held.close()
+            self._lock.acquire()
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+@contextlib.contextmanager
+def _keeping(held: contextlib.ExitStack) -> Generator[None, None, None]:
+    """While a search goes on at another binding than the one whose lock is ``held``."""
+    _KEPT_LOCKS.held.append(held)
+    try:
+        yield
+    finally:
+        _KEPT_LOCKS.held.remove(held)
 
 
 class _FunctionWalk(threading.local):
@@ -4903,7 +4964,8 @@ class Kernel(Generic[_R]):
         binding adds).  The bindings that the cache holds for the signature
         leave it: what the new extractors give for the arguments that they
         were bound with is not known, and their calls bind again, against
-        the extended schema.
+        the extended schema.  (But for those of a search:
+        ``_keys_of_searched_cases``.)
 
         Bindings of one signature can also key different alignment guards
         for one program: the signature does not tell views of one tensor
@@ -5103,6 +5165,9 @@ class Kernel(Generic[_R]):
                         if (expected := _hint_keyed_value(bound_kernel, extractor))
                         is not None
                     )
+                    keys_of_cases = self._keys_of_searched_cases(
+                        bound_kernel, signature, updated_extractors, current_results
+                    )
                     for alias_signature, alias in tried_aliases.items():
                         alias_arg_count = len(full_args) - len(alias.trailing_defaults)
                         alias_args = full_args[:alias_arg_count]
@@ -5187,6 +5252,16 @@ class Kernel(Generic[_R]):
             # binds against the extended schema, and so does the call whose
             # compile this is (``BoundKernel._call_with_bound_args``).
             # Outside a call the key is the binding's own, extended.
+            # The bindings of a search keep their place under the keys of its cases.
+            for key, bound in keys_of_cases.items():
+                if (
+                    bound._reset_generation == self._reset_generation
+                    and bound not in self._bound_kernels.values()
+                    and bound._record_runtime_input_specialization_results(
+                        updated_extractors, key.extra_results
+                    )
+                ):
+                    self._bound_kernels.setdefault(key, bound)
             return True
 
     def _key_holds_for_generated_code(
@@ -6729,20 +6804,23 @@ class Kernel(Generic[_R]):
 
         Returns:
             The config selected for the supplied specializations, which each of
-            them compiles and installs. One exception: a config that no search
-            under ``autotune_config_overrides`` produced (a cache hit, a
-            default) is installed as the backend holds it to those overrides
-            for each binding. The call then returns the config the first
-            specialization installs, and a specialization that installs
-            another one says so on stderr.
+            them compiles and installs. (Two argument sets can share one until the
+            code of a config tells them apart. During the search, it starts again with
+            one for each, in what is left of its budget, and without a set whose own one
+            has another search space. If the config that is installed tells them apart,
+            each new one gets it as well, unless it does not take it, which raises for a
+            config of the application. stderr names the sets that get no config: their
+            calls find one as if they had not been in ``arg_sets``. A winner of the
+            autotune cache that code generation refuses starts a new search, and none of
+            them keeps it.) Two exceptions: a config
+            that no search under ``autotune_config_overrides`` produced (a cache
+            hit, a default) is installed as the backend holds it to those overrides
+            for each binding, and one that refuses a default installs what its calls
+            run then. The call then returns the config the first
+            specialization installs (or the winner, if the first set gets none), and a
+            specialization that installs another one says so on stderr.
         """
         from ..autotuner.benchmark_provider import LocalBenchmarkProvider
-        from ..autotuner.benchmark_provider import _has_valid_multi_shape_measurement
-        from ..autotuner.benchmark_provider import _installing_shared_winner
-        from ..autotuner.benchmark_provider import _materialize_multi_shape_config
-        from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
-        from ..autotuner.benchmark_provider import _resident_baseline_graphs
-        from ..autotuner.benchmark_provider import _RetryMultiShapeOnEvents
 
         if aggregation not in ("geomean", "max"):
             raise exc.InvalidAPIUsage(
@@ -6855,6 +6933,56 @@ class Kernel(Generic[_R]):
             except RecursionError as error:
                 raise self._endless_read(error) from error
 
+        left: list[AutotuneCacheBase | None] = []
+        searched_arg_sets = dict(enumerate(normalized_arg_sets))
+        started = time.perf_counter()
+        while True:
+            try:
+                with _budget_since(started if left else None):
+                    config = self._autotune_cases(
+                        searched_arg_sets,
+                        restarted=bool(left),
+                        aggregation=aggregation,
+                        relative_to=relative_to,
+                        cache_tag=cache_tag,
+                        force=force,
+                        **options,
+                    )
+                break
+            except _ArgumentsLeftBinding as error:
+                # Cases that shared a binding have two now.  Each is measured, and
+                # configured, on its own.  (Or all have another entry in the cache: a
+                # winner that code generation refuses published a key first.)
+                log.info("The search starts again at the bindings of its arguments.")
+                left.append(error.cache)
+        if len(searched_arg_sets) == len(normalized_arg_sets):
+            # (Else no search has measured the winner for the key of all.)
+            for cache in left:
+                if cache is not None:
+                    cache._save_for_left_search(config)
+        return config
+
+    def _autotune_cases(
+        self,
+        arg_sets: dict[int, tuple[object, ...]],
+        *,
+        restarted: bool,
+        aggregation: Literal["geomean", "max"],
+        relative_to: Literal["default", "baseline"] | None,
+        cache_tag: str | None,
+        force: bool,
+        **options: object,
+    ) -> Config:
+        """``autotune_multi`` of the bindings that ``arg_sets`` have now.  A search that
+        starts again goes on without a set whose binding has another search space, and
+        takes it out of ``arg_sets``."""
+        from ..autotuner.benchmark_provider import _has_valid_multi_shape_measurement
+        from ..autotuner.benchmark_provider import _installing_shared_winner
+        from ..autotuner.benchmark_provider import _materialize_multi_shape_config
+        from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+        from ..autotuner.benchmark_provider import _resident_baseline_graphs
+        from ..autotuner.benchmark_provider import _RetryMultiShapeOnEvents
+
         # The bind of a later case can change what the signature of an earlier
         # one is keyed on: a compiler fact that its binding registers
         # (``_extend_compiler_seed_specializations``), a value that its
@@ -6874,13 +7002,12 @@ class Kernel(Generic[_R]):
         generation: int | None = None
         while generation != self._specialization_generation:
             generation = self._specialization_generation
-            bound_before = [bound_kernel for bound_kernel, _ in cases]
-            cases, case_keys, fresh_bounds = [], [], []
-            previous_reads, watched = watched, []
-            for case_index, normalized_args in enumerate(normalized_arg_sets):
-                bound_kernel = (
-                    bound_before[case_index] if case_index < len(bound_before) else None
-                )
+            # (Empty in the first pass, and shorter behind one that a reset ended.)
+            bound_before = dict(zip(arg_sets, cases, strict=False))
+            previous_reads = dict(zip(arg_sets, watched, strict=False))
+            cases, case_keys, fresh_bounds, watched = [], [], [], []
+            for case_index, normalized_args in arg_sets.items():
+                bound_kernel, _ = bound_before.get(case_index, (None, None))
                 if (
                     bound_kernel is None
                     or not bound_kernel.env.requires_fresh_binding
@@ -7015,8 +7142,18 @@ class Kernel(Generic[_R]):
                 if field[0] not in ignored
             )
 
+        def without_config(indices: Sequence[int], why: str) -> None:
+            print(
+                f"autotune_multi gives {', '.join(f'arg_sets[{i}]' for i in indices)} "
+                "no config: the code of a config needs a binding of its own there, "
+                f"{why}. A call with these arguments finds its config as if it had not "
+                "been in arg_sets.",
+                file=sys.stderr,
+            )
+
+        others: list[int] = []
         anchor_fingerprint = effective_fingerprint(anchor)
-        for case_index, (bound_kernel, _) in enumerate(cases):
+        for case_index, (bound_kernel, _) in zip(arg_sets, cases, strict=True):
             if bound_kernel.env.process_group_name is not None:
                 raise exc.InvalidAPIUsage(
                     "autotune_multi does not support a bound kernel with a process group"
@@ -7037,10 +7174,20 @@ class Kernel(Generic[_R]):
                 )
             fingerprint = effective_fingerprint(bound_kernel)
             if fingerprint != anchor_fingerprint:
+                if restarted:
+                    # It shared the anchor's binding until the code of a config told them
+                    # apart, which no caller can know.
+                    others.append(case_index)
+                    continue
                 raise exc.InvalidAPIUsage(
                     "autotune_multi requires structurally compatible ConfigSpec "
                     f"instances; arg_sets[{case_index}] is incompatible with the anchor"
                 )
+        if others:
+            without_config(others, "which has another search space")
+            for case_index in others:
+                del arg_sets[case_index]
+            raise _ArgumentsLeftBinding(None)
         allow_resident_timing = relative_to == "baseline" and _resident_baseline_graphs(
             self.settings, canonical_device, anchor.env.backend
         )
@@ -7055,8 +7202,13 @@ class Kernel(Generic[_R]):
         )
         ephemeral = anchor.env.backend.make_ephemeral_cache()
         ctx = ephemeral if ephemeral is not None else contextlib.nullcontext()
+        # (The generation that the cases were bound and keyed at, not one that another
+        # thread has published since.)
+        assert generation is not None
+        searched = self._searched_cases(cases, generation)
+        assert searched is not None
         anchor._selected_from_cache = None
-        with ctx:
+        with ctx, _searching_for(searched):
             while True:
                 multi_args = _MultiShapeAutotuneArgs(
                     cases=tuple(cases),
@@ -7065,6 +7217,7 @@ class Kernel(Generic[_R]):
                     cache_tag=cache_tag,
                     workload_key=workload_key,
                     allow_resident_timing=allow_resident_timing,
+                    arg_set_indices=tuple(arg_sets),
                 )
                 try:
                     config = anchor.env.backend.autotune(
@@ -7084,6 +7237,27 @@ class Kernel(Generic[_R]):
                         "Restarting the full search with ordinary timings."
                     )
                     allow_resident_timing = False
+                except _NotRestored:
+                    raise
+                except (
+                    exc.AutotuneError,
+                    exc.InvalidConfig,
+                    exc.NoConfigFound,
+                ) as error:
+                    # (As in ``BoundKernel.autotune``.  The set-up of a case wraps the
+                    # error of its search.)
+                    failure = error
+                    if isinstance(error.__cause__, exc.BaseError):
+                        failure = error.__cause__
+                    moved = []
+                    for bound_kernel, args in cases:
+                        with bound_kernel._compiling_for(args):
+                            moved.append(
+                                bound_kernel._binding_after_failed_search(args, failure)
+                            )
+                    if not any(moved):
+                        raise
+                    raise _ArgumentsLeftBinding(searched.cache) from error
         if multi_args.search_started and not multi_args.found_valid_config:
             raise exc.NoConfigFound
         if multi_args.search_started and not _has_valid_multi_shape_measurement(
@@ -7117,30 +7291,47 @@ class Kernel(Generic[_R]):
                 )
                 for bound_kernel in unique_bound_kernels
             ]
-        # The call returns what the anchor installs.
-        returned = selected[0][1]
-        for bound_kernel, compiled in selected[1:]:
-            if compiled != returned:
-                decorator = bound_kernel.format_kernel_decorator(
-                    compiled, bound_kernel.settings
-                )
-                print(
-                    "autotune_config_overrides change the selected config by "
-                    "binding; a specialization installs another config than "
-                    f"the one returned:\n\t{decorator}",
-                    file=sys.stderr,
-                )
-        # A searched winner that a case's shape normalizes differently from
-        # the anchor's installs silently there; a config the application
-        # passed warns on each binding as any provided config does.
-        with contextlib.nullcontext() if given else _installing_shared_winner():
-            if ephemeral is not None:
-                for bound_kernel, compiled in selected:
-                    bound_kernel.env.backend.finalize_ephemeral_cache(
-                        bound_kernel, compiled
-                    )
+        set_aside = force and self._selects_given_config()
+        # Whether the autotune cache had the winner.
+        stored = not (force or anchor.settings.force_autotune) and (
+            anchor._selected_from_cache is config
+        )
+        # The winner as each binding's overrides leave it, and what the binding runs, which
+        # is another one where it refuses a default.
+        held: dict[BoundKernel[_R], Config] = dict(selected)
+        installed: dict[BoundKernel[_R], Config] = {}
+        refused: set[BoundKernel[_R]] = set()
+        bindings = [bound_kernel for bound_kernel, _ in cases]
+        # What each binding had, and what it has of this call.
+        before: dict[
+            BoundKernel[_R],
+            tuple[
+                Callable[..., _R] | None,
+                tuple[Config | None, bool],
+                tuple[Config | None, bool],
+            ],
+        ] = {}
 
-            try:
+        def install(bound_kernel: BoundKernel[_R], compiled: Config) -> None:
+            had = bound_kernel._install_config(compiled, was_set=set_aside)
+            if stored:
+                before[bound_kernel] = had
+
+        retune = False
+        try:
+            # A searched winner that a case's shape normalizes differently from
+            # the anchor's installs silently there; a config the application
+            # passed warns on each binding as any provided config does.
+            with (
+                contextlib.nullcontext() if given else _installing_shared_winner(),
+                _searching_for(searched),
+            ):
+                if ephemeral is not None:
+                    for bound_kernel, compiled in selected:
+                        bound_kernel.env.backend.finalize_ephemeral_cache(
+                            bound_kernel, compiled
+                        )
+
                 selected = [
                     (
                         bound_kernel,
@@ -7150,38 +7341,80 @@ class Kernel(Generic[_R]):
                     )
                     for bound_kernel, compiled in selected
                 ]
-            except exc.BackendUnsupported:
-                # A stored winner that the cache answered with and that a
-                # binding's code generation refuses is a miss, by the rule
-                # and the exceptions of ``BoundKernel.autotune``: no binding
-                # has installed it, and the forced call below searches once
-                # and stores its winner over the entry.  One search answers
-                # for a workload, whose key is the entry's: the anchor
-                # remembers it, and a later refused hit raises.
-                if (
-                    force
-                    or anchor.settings.force_autotune
-                    or anchor._selected_from_cache is not config
-                    or os.environ.get("HELION_ASSERT_CACHE_HIT") == "1"
-                    or workload_key in anchor._retuned_multi_cache_refusals
-                ):
-                    raise
-                retune = True
-            else:
-                retune = False
-                returned = selected[0][1]
-                set_aside = force and self._selects_given_config()
+                installed.update(selected)
                 for bound_kernel, compiled in selected:
-                    bound_kernel._install_config(compiled, was_set=set_aside)
-        if retune:
+                    install(bound_kernel, compiled)
+                # That can publish a key which gives cases other bindings: the code of a
+                # config from the autotune cache is new here, and CuTe keys the thread
+                # layout of a config where it is installed.  These bindings get the
+                # config as well.
+                while (
+                    generation != self._specialization_generation
+                    and not torch.compiler.is_compiling()
+                ):
+                    generation = self._specialization_generation
+                    try:
+                        bindings = searched.rebind()
+                    except exc.BackendUnsupported:
+                        # (An error of a trace, which refuses no config: the winner
+                        # stays where it is installed.)
+                        stored = False
+                        raise
+                    for bound_kernel in dict.fromkeys(bindings):
+                        if bound_kernel in installed or bound_kernel in refused:
+                            continue
+                        try:
+                            compiled = (
+                                winner
+                                if given
+                                else bound_kernel._unsearched_config(winner)
+                            )
+                            held[bound_kernel] = compiled
+                            installed[bound_kernel], _ = bound_kernel._with_fallback(
+                                compiled,
+                                functools.partial(install, bound_kernel),
+                                force=force,
+                            )
+                        except (exc.InvalidConfig, exc.BackendUnsupported) as error:
+                            if given or (
+                                stored and isinstance(error, exc.BackendUnsupported)
+                            ):
+                                raise
+                            refused.add(bound_kernel)
+        except exc.BackendUnsupported as error:
+            # A stored winner that the cache answered with and that a
+            # binding's code generation refuses is a miss, by the rule and the
+            # exceptions of ``BoundKernel.autotune``: no binding keeps it.
+            if not stored:
+                raise
+            for bound_kernel, (run, config_in_place, installed_here) in before.items():
+                # (Not over what another thread has set since, and not where a key has
+                # retired the binding, which has no config then.)
+                if bound_kernel._config_in_place is installed_here:
+                    bound_kernel._run = run
+                    bound_kernel._config_in_place = config_in_place
+            if os.environ.get("HELION_ASSERT_CACHE_HIT") == "1":
+                raise
+            # One search answers for a workload, whose key is the entry's:
+            # the anchor remembers it, and a later refused hit raises.
+            keyed_anew = searched.keyed_anew()
+            if not keyed_anew and workload_key in anchor._retuned_multi_cache_refusals:
+                raise
             log.warning(
                 "Code generation refuses the cached config of %s; tuning it again",
                 self.name,
             )
+            if keyed_anew:
+                # The cases have another entry now, and maybe other bindings.
+                raise _ArgumentsLeftBinding(searched.cache) from error
+            retune = True
+        if retune:
+            # A forced search, which stores its winner over the entry.
             anchor._retuned_multi_cache_refusals.add(workload_key)
             try:
-                return self.autotune_multi(
+                return self._autotune_cases(
                     arg_sets,
+                    restarted=restarted,
                     aggregation=aggregation,
                     relative_to=relative_to,
                     cache_tag=cache_tag,
@@ -7193,9 +7426,178 @@ class Kernel(Generic[_R]):
                     # A search that was interrupted is no answer.
                     anchor._retuned_multi_cache_refusals.discard(workload_key)
                 raise
+        if refused_by := [
+            case_index
+            for case_index, bound_kernel in zip(arg_sets, bindings, strict=True)
+            if bound_kernel not in installed
+        ]:
+            without_config(refused_by, "which does not take the winner of the search")
+        # The call returns what the first case has, and the winner as it was installed
+        # before the bindings changed if the first case has none.
+        first = bindings[0] if bindings[0] in installed else anchor
+        returned = installed[first]
+        for bound_kernel in dict.fromkeys(bindings):
+            compiled = installed.get(bound_kernel, returned)
+            if compiled != returned:
+                decorator = bound_kernel.format_kernel_decorator(
+                    compiled, bound_kernel.settings
+                )
+                why = (
+                    "autotune_config_overrides change the selected config by binding"
+                    if held[bound_kernel] != held[first]
+                    else "a binding refuses the default config"
+                )
+                print(
+                    f"{why}; a specialization installs another config than the one "
+                    f"returned:\n\t{decorator}",
+                    file=sys.stderr,
+                )
         for bound_kernel, selection_key in fresh_bounds:
             bound_kernel._remember_fresh_selection(selection_key)
         return returned
+
+    def _search_on(
+        self,
+        left: _LeftSearch,
+        args: tuple[object, ...],
+        configure: Callable[[BoundKernel[_R], int], tuple[Config, bool] | _LeftSearch],
+    ) -> tuple[BoundKernel[_R], Config, bool]:
+        """Go on with a search that ``left`` its binding, at the one that ``args`` have
+        now.  ``configure`` gives that one a config, as ``BoundKernel._autotune_here``
+        does.  Returns the binding, its config, and whether a search found that.
+
+        Another call with such arguments can search there already.  Two searches of one
+        binding share its compile cache, so this one waits."""
+        while True:
+            bound = self.bind(args)
+            waits, budget_start = time.perf_counter(), left.budget_start
+            with contextlib.ExitStack() as held:
+                held.enter_context(bound._first_compile_lock)
+                if budget_start is not None:
+                    budget_start += time.perf_counter() - waits
+                generation = self._specialization_generation
+                if bound._binding_to_search(args) is not bound:
+                    # The search that it waited for has published another key.
+                    left = left._replace(budget_start=budget_start)
+                    continue
+                with _budget_since(budget_start):
+                    result = configure(bound, generation)
+                if isinstance(result, _LeftSearch):
+                    with _keeping(held):
+                        bound, config, found = self._search_on(result, args, configure)
+                else:
+                    config, found = result
+            if found and left.cache is not None:
+                left.cache._save_for_left_search(config)
+            return bound, config, found
+
+    def _binding_with_config(
+        self,
+        args: tuple[object, ...],
+        left: _LeftSearch | None = None,
+        *,
+        reports: bool = False,
+    ) -> BoundKernel[_R]:
+        """The binding of a call with ``args``, once it has a config and its code.  For a
+        call whose search ``left`` another one, too.  ``reports``: that config, if it is
+        new (``Settings.print_repro``)."""
+        args = self.normalize_args(*args)
+        while True:
+            bound, *_ = self._search_on(
+                left or _LeftSearch(None, None),
+                args,
+                lambda bound, _: bound._config_for_call(args, reports=reports),
+            )
+            if bound._binding_to_search(args) is bound:
+                return bound
+            # The code of its config has told the arguments apart once more.
+            left = None
+
+    def _searched_cases(
+        self,
+        cases: Sequence[tuple[BoundKernel[_R], tuple[object, ...]]],
+        generation: int,
+        *,
+        stays: bool = False,
+    ) -> _SearchedCases | None:
+        """For ``_searching_for``: a search of ``cases`` that starts again if one of them
+        has another binding by now.  None in a process group, whose ranks would not start
+        alike (``BoundKernel._binding_after_failed_search``)."""
+        if any(bound.env.process_group_name is not None for bound, _ in cases):
+            return None
+        for bound, _ in cases:
+            # The search before this one asked for its own arguments alone whether the
+            # sources of its render workers serve them.
+            bound._forget_unrendered_configs()
+        return _SearchedCases(self, cases, generation, stays)
+
+    def _keys_of_searched_cases(
+        self,
+        compiled: BoundKernel,
+        signature: tuple[Hashable, ...],
+        extractors: Sequence[Callable[[Sequence[object]], Hashable]],
+        results: Sequence[Hashable],
+    ) -> dict[BoundKernelInMemoryCacheKey, BoundKernel]:
+        """The keys of the search's bindings under ``extractors``, the schema that
+        ``signature`` gets now: for ``_extend_bound_kernel_specializations``, whose
+        ``compiled`` has come across the new ones at arguments that give ``results``.
+
+        No other binding of the signature can stay in the cache, as nobody has the
+        arguments there that would give its key the new results.  For those of a search
+        its cases have them.  With two cases that differ in ``x``, and a config that keys
+        ``out`` as well::
+
+            autotune_multi([(x1, out1), (x2, out2)])  # keyed by x: two bindings
+            out_desc.store(
+                ...
+            )  # in the code of the first: keyed by x and out from now on
+
+        ``(x2, out2)`` gives the second its new key.  Without that, the search would find
+        a new binding there, and start again for each such config.
+
+        A binding has the key of one case: that whose arguments give the old key, and
+        each new extractor the value that the binding's code rests on."""
+        from ..autotuner.base_cache import BoundKernelInMemoryCacheKey
+
+        keys: dict[BoundKernelInMemoryCacheKey, BoundKernel] = {}
+        if (searched := _SEARCHED_CASES.get()) is None:
+            return keys
+        held = {
+            bound: key
+            for key, bound in self._bound_kernels.items()
+            if key.specialization_key == signature
+        }
+        for bound, args in searched.cases:
+            if (old := held.get(bound)) is None or bound in keys.values():
+                continue
+            key = BoundKernelInMemoryCacheKey(
+                signature,
+                tuple(extractor(args) for extractor in extractors),
+                compiler_seed_results=tuple(
+                    extractor(args)
+                    for extractor in self._compiler_seed_specialize_extra.get(
+                        signature, ()
+                    )
+                ),
+            )
+            if (
+                key.extra_results[: len(old.extra_results)] == old.extra_results
+                and key.compiler_seed_results == old.compiler_seed_results
+                and all(
+                    result == expected
+                    for extractor, result, at_hand in zip(
+                        extractors, key.extra_results, results, strict=True
+                    )
+                    if (
+                        expected := at_hand
+                        if bound is compiled and _hint_keyed(extractor) is None
+                        else _hint_keyed_value(bound, extractor)
+                    )
+                    is not None
+                )
+            ):
+                keys[key] = bound
+        return keys
 
     def __call__(self, *args: object, **kwargs: object) -> _R:
         """
@@ -7807,7 +8209,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             for name, value in zip(self.kernel.signature.parameters, args, strict=False)
             if isinstance(value, ConstExpr)
         )
-        self._first_compile_lock = threading.RLock()
+        self._first_compile_lock = _FirstCompileLock()
         self._backward_compiled: (
             tuple[Kernel[object], str, BoundKernel[object]] | None
         ) = None
@@ -8608,6 +9010,13 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         normalized = self._normalized_config_copy(self._normalize_config(config))
         self._primed_renders[normalized] = (code, record)
 
+    def _forget_unrendered_configs(self) -> None:
+        """Drop the configs whose code came from a render worker: this process has
+        published nothing of what it rests on."""
+        for config in list(self._render_only_configs):
+            self._compile_cache.pop(config, None)
+        self._render_only_configs.clear()
+
     def _forget_compiled_configs(self) -> None:
         """Drop the code that the binding has compiled, or was handed, for
         configs, so that ``compile_config`` generates each again: for a
@@ -9197,7 +9606,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         If config= or configs= is provided to helion.kernel(), the search will be restricted to
         the provided configs.  Use force=True to ignore the provided configs.
 
-        Mutates self so that `__call__` will run the best config found.
+        Mutates self so that `__call__` will run the best config found.  If the code of a
+        config shows that ``args`` belong to another binding of the kernel, the search goes
+        on there, and that one gets the config.
 
         Args:
             args: Example arguments used for benchmarking during autotuning.
@@ -9208,19 +9619,46 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             Config: The best configuration found during autotuning.
         """
         normalized_args = self.kernel.normalize_args(*args)
+        generation = self.kernel._specialization_generation
+        rebound = self._binding_to_search(normalized_args)
+        if rebound is not self:
+            return rebound.autotune(normalized_args, force=force, **kwargs)
+
+        def search(
+            bound: BoundKernel[_R], generation: int
+        ) -> tuple[Config, bool] | _LeftSearch:
+            return bound._autotune_here(
+                normalized_args, generation, force=force, options=kwargs
+            )
+
+        result = search(self, generation)
+        if isinstance(result, _LeftSearch):
+            return self.kernel._search_on(result, normalized_args, search)[1]
+        config, _ = result
+        return config
+
+    def _binding_to_search(self, args: tuple[object, ...]) -> BoundKernel[_R]:
+        """The cached binding that ``args`` specialize to. Not while compiling: bind()
+        then returns an isolated one, and tuning that would leave this one, which
+        Inductor's lowering holds, without a config."""
+        if not self._cache_managed or torch.compiler.is_compiling():
+            return self
+        return self.kernel.bind(args)
+
+    def _autotune_here(
+        self,
+        normalized_args: tuple[object, ...],
+        generation: int,
+        *,
+        force: bool,
+        stays: bool = False,
+        options: dict[str, object],
+    ) -> tuple[Config, bool] | _LeftSearch:
+        """``autotune`` of this binding, which the arguments had at ``generation``: the
+        config, and whether a search found it (or the application's ``set_config``).
+        ``stays``: the caller takes the config of this binding, whatever code shows."""
         selection_key = self._fresh_selection_key
-        retune = False
-        # Hand the search to the cached bound these args specialize to. Not while
-        # compiling: bind() then returns an isolated bound, and tuning that one
-        # would leave this bound, which Inductor's lowering holds, without a config.
-        if self._cache_managed and not torch.compiler.is_compiling():
-            rebound = self.kernel.bind(normalized_args)
-            if rebound is not self:
-                return rebound.autotune(
-                    normalized_args,
-                    force=force,
-                    **kwargs,
-                )
+        started = _BUDGET_START.get() or time.perf_counter()
         # What the search and the compile of its config publish late is
         # answered by the arguments of the search
         # (``_extend_descriptor_specializations``), which code generation
@@ -9230,18 +9668,32 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 config, was_set = self._retained_fresh_selection()
                 if config is not None:
                     self._install_config(config, was_set=was_set)
-                    return config
+                    return config, not was_set
             ephemeral = self.env.backend.make_ephemeral_cache()
             ctx = ephemeral if ephemeral is not None else contextlib.nullcontext()
+            searched = self.kernel._searched_cases(
+                [(self, normalized_args)], generation, stays=stays
+            )
             self._selected_from_cache = None
+            left = refused = None
+            # (Another thread can have published a key since the bind, and a hit of the
+            # autotune cache does not ask.)
+            stay = searched is None or searched.stay()
             try:
-                with ctx:
+                if not stay:
+                    raise _ArgumentsLeftBinding(None)
+                with ctx, _searching_for(searched):
                     config = self.env.backend.autotune(
                         self,
                         normalized_args,
                         force=force,
-                        **kwargs,
+                        **options,
                     )
+            except _ArgumentsLeftBinding as error:
+                # This binding was made for other arguments, and the code of a config
+                # does not serve these.  The search goes to their own binding.
+                log.info("The search goes on at the binding of its arguments.")
+                left = _LeftSearch(error.cache, started)
             except (exc.InvalidConfig, exc.NoConfigFound) as error:
                 # The search ended without a config: its reference config
                 # and the fallbacks of that did not run on the arguments, or
@@ -9251,9 +9703,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 # at other sizes.  The backend keys what sets them apart
                 # (``Backend.after_failed_search``), and the search goes to
                 # the binding of the arguments, as above.
-                rebound = self._binding_after_failed_search(normalized_args, error)
-                if rebound is None:
+                if (
+                    stays
+                    or self._binding_after_failed_search(normalized_args, error) is None
+                ):
                     raise
+                left = _LeftSearch(None if searched is None else searched.cache, None)
             else:
                 if ephemeral is not None:
                     self.env.backend.finalize_ephemeral_cache(self, config)
@@ -9286,7 +9741,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         or self.env.process_group_name is not None
                     ):
                         raise
-                    if self._retuned_cache_refusal:
+                    keyed_anew = (
+                        searched is not None
+                        and self._cache_managed
+                        and searched.keyed_anew()
+                    )
+                    if self._retuned_cache_refusal and not keyed_anew:
                         # A search has answered a refusal for this binding
                         # in this process: no second one, whichever entry
                         # the cache holds now.  The binding compiles what it
@@ -9295,22 +9755,31 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         if self._retuned_config is None:
                             raise
                         self._install_config(self._retuned_config)
-                        return self._retuned_config
+                        return self._retuned_config, True
                     log.warning(
                         "Code generation refuses the cached config of %s; "
                         "tuning it again",
                         self.kernel.name,
                     )
-                    rebound, force, retune = self, True, True
+                    if searched is not None and keyed_anew:
+                        # Its code published a key first.  The arguments have
+                        # another entry now, and maybe another binding.  What
+                        # they get replaces the entry here as well.
+                        refused = searched.cache
+                        if (
+                            not stays
+                            or self._binding_to_search(normalized_args) is not self
+                        ):
+                            left = _LeftSearch(refused, started)
                 else:
                     if self._retuned_cache_refusal:
                         self._retuned_config = self._config
                     self._remember_fresh_selection(selection_key)
-                    return config
+                    return config, True
         # Past the handlers, which hold what the failed search allocated and
         # the refusal's traceback.
-        if not retune:
-            return rebound.autotune(normalized_args, force=force, **kwargs)
+        if left is not None:
+            return left
         # The search that answers the refusal.  However it ends, it is the
         # only one: the binding keeps what it compiles from it, which is
         # nothing where the search raises or goes on to another binding,
@@ -9323,13 +9792,36 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # alone answers.
         self._retuned_cache_refusal, self._retuned_config = True, None
         try:
-            return rebound.autotune(normalized_args, force=force, **kwargs)
+            result = self._autotune_here(
+                normalized_args, generation, force=True, stays=stays, options=options
+            )
         except (PreludeRefused, PreludeSearchFailed):
             self._retuned_cache_refusal = False
             raise
         except BaseException as error:
             self._retuned_cache_refusal = isinstance(error, Exception)
             raise
+        if refused is not None and not isinstance(result, _LeftSearch):
+            config, _ = result
+            refused._save_for_left_search(config)
+        return result
+
+    def _config_for_call(
+        self, args: tuple[object, ...], *, reports: bool
+    ) -> tuple[Config, bool] | _LeftSearch:
+        """For ``Kernel._search_on``: a call takes the config that is here by now."""
+        if self._run is None:
+            with self._compiling_for(args):
+                if (left := self.ensure_config_exists(args)) is not None:
+                    return left
+            if reports and self._binding_to_search(args) is self:
+                # (Else the call runs another one.)
+                self.maybe_log_repro(log.warning, args)
+        config, was_set = self._config_in_place
+        if config is None:
+            # A late key of another thread has retired the binding since.
+            return _LeftSearch(None, None)
+        return config, not was_set
 
     def _binding_after_failed_search(
         self, args: tuple[object, ...], error: exc.BaseError
@@ -9379,13 +9871,21 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     def _config(self, config: Config | None) -> None:
         self._config_in_place = config, config is not None
 
-    def _install_config(self, config: ConfigLike, *, was_set: bool = False) -> None:
+    def _install_config(
+        self, config: ConfigLike, *, was_set: bool = False
+    ) -> tuple[
+        Callable[..., _R] | None,
+        tuple[Config | None, bool],
+        tuple[Config | None, bool],
+    ]:
         """``set_config`` for Helion's own calls, which install the kernel's own config or
-        what a search found."""
+        what a search found.  Returns the launcher and the config that were in place, and
+        the config that is now."""
         requested_config = config
         config = self._normalize_config(config)
-        self._run = self.env.backend.guard_launches(self, self.compile_config(config))
-        self._config_in_place = config, was_set
+        run = self.env.backend.guard_launches(self, self.compile_config(config))
+        replaced, in_place = (self._run, self._config_in_place), (config, was_set)
+        self._run, self._config_in_place = run, in_place
         repro_config = (
             requested_config
             if isinstance(requested_config, StructuralConfig)
@@ -9394,6 +9894,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         counters["best_config_decorator"][
             self.format_kernel_decorator(repro_config, self.settings)
         ] = 1
+        return *replaced, in_place
 
     def _specialize_extra(self) -> list[Callable[[Sequence[object]], Hashable]]:
         """
@@ -9868,6 +10369,16 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         if self._cache_managed and not in_render_worker():
             return self._guarded_input_facts()
         return None
+
+    def _code_serves(self, args: Sequence[object]) -> bool:
+        """Whether ``args`` have the facts on input sizes that the code of a render worker
+        rests on, as the binding's own arguments do.  (The worker publishes no key.  It
+        cannot generate code that rests on the values of a tensor on the device.)"""
+        return not self._cache_managed or all(
+            (expected := _hint_keyed_value(self, fact)) is None
+            or fact(args) == expected
+            for fact in self._guarded_input_facts()
+        )
 
     def _guarded_input_facts(
         self,
@@ -10346,26 +10857,41 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             raise RuntimeError("no config provided and no implicit config available")
         return config
 
-    def ensure_config_exists(self, args: Sequence[object]) -> None:
+    def ensure_config_exists(
+        self, args: Sequence[object], *, stays: bool = False
+    ) -> _LeftSearch | None:
         """
         Ensure a config is available, triggering autotuning if needed.
 
         Retained autotune selections precede implicit configs (from a configs
-        list or default). Otherwise, autotune with the provided args.
+        list or default). Otherwise, autotune with the provided args. If these
+        belong to another binding of the kernel, this one gets no config, and
+        the caller goes on there (``Kernel._search_on``). ``stays`` is for Inductor's
+        lowering, which renders the code of this binding: a search that has begun
+        here does not leave then.
         """
         if self._config is not None:
-            return  # Already have a config
+            return None  # Already have a config
         config, was_set = self._retained_fresh_selection()
         if config is not None:
             self._install_config(config, was_set=was_set)
         elif self._config is not None:
-            return  # From another thread, whose set_config() stays one.
+            return None  # From another thread, whose set_config() stays one.
         elif (config := self._user_provided_config()) is not None:
             with measure("BoundKernel.set_config"):
                 self._set_implicit_config(config)
         else:
             with measure("BoundKernel.autotune"):
-                self.autotune(args, force=False)
+                normalized_args = self.kernel.normalize_args(*args)
+                generation = self.kernel._specialization_generation
+                if self._binding_to_search(normalized_args) is not self:
+                    return _LeftSearch(None, _BUDGET_START.get())
+                result = self._autotune_here(
+                    normalized_args, generation, force=False, stays=stays, options={}
+                )
+                if isinstance(result, _LeftSearch):
+                    return result
+        return None
 
     def _set_implicit_config(self, config: Config) -> None:
         self._with_fallback(config, self._install_config)
@@ -10560,13 +11086,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             return rebound(*args)
 
         if self._run is None:
-            with self._first_compile_lock:
+            with contextlib.ExitStack() as held:
+                held.enter_context(self._first_compile_lock)
                 # Another caller may have discovered a late specialization while
                 # this caller waited for the first compile.
                 rebound = self._binding_of_call(args)
-                if rebound is not self:
-                    return rebound(*args)
-                if self._run is None:
+                if rebound is self and self._run is None:
                     if is_ref_mode_enabled(self.kernel.settings):
                         if self._config is None:
                             self._config_in_place = self._user_provided_config(), False
@@ -10574,7 +11099,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     # With the defaults that the call leaves out: the
                     # extractors of the signature read by position.
                     with self._compiling_for(self.kernel.normalize_args(*args)):
-                        self.ensure_config_exists(args)
+                        left = self.ensure_config_exists(args)
                     # The compile may have published a late specialization
                     # that this call answers differently from the binding: a
                     # value that the code takes from the bind-time hints (the
@@ -10587,17 +11112,26 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     # another call took it out of the cache while this call
                     # waited, or its own search ended without a config and
                     # keyed what sets the arguments apart, and the search
-                    # went to the binding that the cache holds for them
-                    # (``autotune``).
-                    rebound = (
-                        self.kernel.bind(args)
-                        if self._run is None
-                        else self._binding_of_call(args)
-                    )
-                    if rebound is not self:
-                        return rebound(*args)
-                    assert self._run is not None
-                    self.maybe_log_repro(log.warning, self.kernel.normalize_args(*args))
+                    # goes on at the binding that the cache holds for them.
+                    if isinstance(left, _LeftSearch):
+                        with _keeping(held):
+                            rebound = self.kernel._binding_with_config(
+                                args, left, reports=True
+                            )
+                    else:
+                        rebound = (
+                            self.kernel.bind(args)
+                            if self._run is None
+                            else self._binding_of_call(args)
+                        )
+                        if rebound is self:
+                            self.maybe_log_repro(
+                                log.warning, self.kernel.normalize_args(*args)
+                            )
+            # (Not under the lock of this binding: this call only waits at the other one.)
+            if rebound is not self:
+                return rebound(*args)
+            assert self._run is not None
 
         result = self._run(*args)
         if not is_compiling and self._cache_managed:

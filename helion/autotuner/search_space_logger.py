@@ -140,8 +140,9 @@ class SearchSpaceReport:
     configs_tested: int = 0
     explored_valid: int = 0
     explored_invalid: int = 0
-    # "ok", "failed" (no config selected), or "handoff" (stopped early for
-    # source optimization); ``error_type`` names the failure's exception.
+    # "ok", "failed" (no config selected), "handoff" (stopped early for
+    # source optimization) or "left" (goes on at another binding, in a report of its
+    # own); ``error_type`` names the failure's exception.
     outcome: str = "ok"
     error_type: str | None = None
 

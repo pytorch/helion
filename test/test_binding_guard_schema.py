@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import ast
+from contextlib import ExitStack
 from contextlib import contextmanager
 from contextlib import nullcontext
 from dataclasses import dataclass
 import gc
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 import types
 from typing import NamedTuple
+from unittest.mock import Mock
 from unittest.mock import patch
 import warnings
 import weakref
@@ -28,7 +32,10 @@ from helion import _compat
 from helion._argument_device import _find_argument_device
 from helion._compiler.backend_registry import get_backend_class
 from helion._compiler.compile_environment import RuntimeInputSpecialization
+from helion._compiler.cute.runtime_hooks import begin_search
+from helion._compiler.cute.state import cute_env_state
 from helion._compiler.host_function import HostFunction
+from helion._hardware import HardwareInfo
 from helion._testing import _get_backend
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
@@ -39,21 +46,45 @@ from helion._testing.binding_observation import (
 from helion._testing.binding_observation import scalar_additions as _offset
 from helion._testing.binding_observation import tensor_that_dispatches_its_strides
 from helion._testing.cpu_generated_code import run_on_cpu
+from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner import BooleanFragment
+from helion.autotuner import LFBOTreeSearch
 from helion.autotuner import LocalAutotuneCache
+from helion.autotuner import StrictLocalAutotuneCache
+from helion.autotuner.aot_cache import AOTAutotuneCache
+from helion.autotuner.base_cache import AutotuneCacheBase
+from helion.autotuner.base_search import BaseAutotuner
 from helion.autotuner.base_search import BaseSearch
+from helion.autotuner.benchmark_provider import _BUDGET_START
+from helion.autotuner.benchmark_provider import _SEARCHED_CASES
+from helion.autotuner.benchmark_provider import _SEARCHING_CANDIDATES
+from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.benchmark_provider import _budget_since
+from helion.autotuner.benchmark_provider import _materialize_multi_shape_config
+from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+from helion.autotuner.benchmark_provider import _NotRestored
+from helion.autotuner.benchmark_provider import _outside_of_the_search
+from helion.autotuner.benchmark_provider import _require_arguments_stay
+from helion.autotuner.benchmark_provider import _SearchedCases
+from helion.autotuner.benchmark_provider import _searching_candidates
+from helion.autotuner.benchmark_provider import _searching_for
+from helion.autotuner.benchmark_provider import _take_budget_start
+from helion.autotuner.config_spec import ConfigSpec
 import helion.language as hl
 from helion.language.constexpr import ConstExpr
+from helion.runtime.kernel import _KEPT_LOCKS
 from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import Kernel
 from helion.runtime.kernel import PreparedMetadataSpecializationExtractor
 from helion.runtime.kernel import _CompilerSeedSpecializationExtractor
 from helion.runtime.kernel import _default_functions
 from helion.runtime.kernel import _default_key_is_fixed
+from helion.runtime.kernel import _FirstCompileLock
 from helion.runtime.kernel import _GuardedInputFact
 from helion.runtime.kernel import _input_tensor_layouts
 from helion.runtime.kernel import _input_tensor_metadata
 from helion.runtime.kernel import _input_tensors_laid_out_as
+from helion.runtime.kernel import _keeping
 from helion.runtime.kernel import _RuntimeInputSpecializationExtractor
 from helion.runtime.kernel import _specialization_extractors
 from helion.runtime.kernel import _SpecializationAlias
@@ -4413,6 +4444,1908 @@ def test_multi_shape_configures_the_bindings_that_a_later_case_leaves():
     assert first == repeated
     for _signature, _extras, compiler_seed_results in first[-1]:
         assert "input_tensor_metadata" in {fact for fact, _ in compiler_seed_results}
+
+
+def _store_twice_the_rows(x, out):
+    for tile in hl.tile(x.size(0)):
+        out[tile, :] = x[tile, :] * 2
+
+
+@contextmanager
+def _searches_on_cpu(*hows):
+    """Searches of a config for each of ``hows`` (a pointer and a box), which generate
+    code and launch nothing.  Yields one list for each search: the arguments and the
+    binding of every config that it would launch."""
+    searches = []
+
+    def search(self, *, skip_cache=False):
+        multi = isinstance(self.args, _MultiShapeAutotuneArgs)
+        cases = self.args.cases if multi else ((self.kernel, self.args),)
+        searches.append([])
+        for how in hows or ("pointer", "tensor_descriptor"):
+            config = helion.Config(block_sizes=[16], indexing=[how] * 2)
+            for bound, args in cases:
+                provider = object.__new__(LocalBenchmarkProvider)
+                provider.kernel, provider.settings = bound, bound.settings
+                provider.config_spec, provider.args = bound.config_spec, args
+                provider._faulted = provider._last_baseline_config = None
+                compiled = provider._compile_baseline_config(config)
+                assert not isinstance(compiled, Exception), compiled
+                searches[-1].append((args, bound))
+        if multi:
+            self.args.search_started = self.args.found_valid_config = True
+            timed = _materialize_multi_shape_config(self.config_spec, config)
+            of_each = (1.0,) * len(cases)
+            self.args.measurements[repr(timed)] = (of_each, 1.0, of_each)
+        return config
+
+    device = torch.device("cuda", 0)
+    kernel, cache = "helion.runtime.kernel", "helion.autotuner.local_cache"
+    make_cache = LocalAutotuneCache.__init__
+
+    def cache_of_a_gpu(self, *args, **kwargs):
+        with patch("torch.cuda.is_available", return_value=True):
+            make_cache(self, *args, **kwargs)
+
+    with (
+        cpu_render_target(capability=(9, 0), fake_device_sm_count=132),
+        patch("helion._compat._supports_tensor_descriptor", return_value=True),
+        patch(f"{kernel}._canonicalize_multi_shape_device", return_value=device),
+        patch(f"{kernel}._current_device_index", return_value=0),
+        patch(f"{cache}.extract_device", return_value=device),
+        patch(f"{cache}.get_device_name", return_value="a GPU"),
+        patch.object(LocalAutotuneCache, "__init__", cache_of_a_gpu),
+        # (A subclass can count its entries, and is a cache with none as well.)
+        patch.object(LocalAutotuneCache, "__len__", lambda _: 0, create=True),
+        patch.object(LocalBenchmarkProvider, "_precompile_pool_enabled", bool),
+        patch.object(LFBOTreeSearch, "autotune", search),
+        patch.object(
+            get_backend_class("triton"), "guard_launches", lambda *_: lambda *_: None
+        ),
+    ):
+        yield searches
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("route", ["autotune_multi", "bound", "call"])
+def test_a_search_leaves_a_binding_whose_code_does_not_serve_its_arguments(
+    route, tmp_path, monkeypatch
+):
+    """``out`` has as many rows as ``x``, or more.  One binding serves both until a
+    config stores by box, whose code is right only for the first::
+
+        out_desc.store([offset_0, 0], value)  # writes the rows behind x's last, too
+
+    The searches went on with it: ``autotune_multi`` left the second call without a
+    config, and a search of the second call measured the code of the first."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    # (Sizes below 257 set two calls apart at their bind already: a box can be that wide.)
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+
+    def tune():
+        """What a process has for the two calls, and what it searched."""
+        kernel = helion.kernel(
+            _store_twice_the_rows,
+            static_shapes=False,
+            backend="triton",
+            autotune_effort="quick",
+        )
+        with _searches_on_cpu() as searches:
+            first = kernel.bind(same)
+            assert kernel.bind(longer) is first
+            if route == "autotune_multi":
+                kernel.autotune_multi([same, longer], cache_tag="rows", force=False)
+            else:
+                if route == "bound":
+                    first.autotune(longer, force=False)
+                kernel(*longer)
+            second = kernel.bind(longer)
+        assert second is not first and second._config is not None
+        if route == "autotune_multi":
+            assert first._config is not None
+        return first, second, searches
+
+    first, second, searches = tune()
+    # The first search ends at the box, which it launches for nobody.
+    cases = 2 if route == "autotune_multi" else 1
+    assert [len(launches) for launches in searches] == [cases, 2 * cases]
+    for args, bound in searches[-1]:
+        assert bound is (first if args[1] is same[1] else second)
+    # A later process finds the winner, though it asks for that of the one binding first.
+    monkeypatch.setenv("HELION_ASSERT_CACHE_HIT", "1")
+    *_, searches = tune()
+    assert not searches
+
+
+def _has(lock):
+    """Whether this thread has the lock of a binding."""
+    return lock._lock._is_owned()
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize(
+    "route",
+    [
+        "call",
+        "forced",
+        "set",
+        "moved",
+        "moved, forced",
+        "moved again",
+        "moved again and set",
+    ],
+)
+def test_a_search_goes_on_behind_another_call_at_its_new_binding(
+    route, tmp_path, monkeypatch
+):
+    """Another call with the longer ``out`` finds the new binding as soon as it exists.
+    Two searches of one binding would share its compile cache.  So this one waits, and
+    has nothing to search then, unless its caller asked for a search.  It keeps a config
+    that ``set_config`` gave the binding meanwhile, and goes on once more where the
+    arguments have yet another binding by then, or get one during its own search.  The
+    winner is saved for each binding that a search left.  A call that need not wait keeps
+    the locks of those, so that no search starts there beside its own."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    kernel = helion.kernel(
+        _store_twice_the_rows,
+        static_shapes=False,
+        backend="triton",
+        autotune_effort="quick",
+    )
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    kept = helion.Config(block_sizes=[8], indexing=["pointer"] * 2)
+    searches, arrives = threading.Event(), threading.Event()
+    order, budgets, saved, passed, locked, errors = [], [], [], [], [], []
+    alone = []
+
+    def call_as_well():
+        try:
+            kernel(*longer)
+        except BaseException as error:
+            errors.append(error)
+
+    other = threading.Thread(target=call_as_well, daemon=True)
+
+    def move(bound):
+        """The arguments get another binding than ``bound``."""
+        passed.append(bound)
+        with bound._compiling_for(longer):
+            bound._extend_descriptor_specializations(
+                {},
+                ["rows"],
+                lambda _: PreparedMetadataSpecializationExtractor(_Rows()),
+            )
+
+    class _Observed:
+        """The lock of the new binding, which says that the first call has come to it."""
+
+        def __init__(self, lock):
+            self.lock, self._lock = lock, lock._lock
+
+        def __enter__(self):
+            arrives.set()
+            self.lock.acquire()
+            if route in ("moved", "moved, forced") and not passed:
+                move(kernel.bind(longer))
+
+        def __exit__(self, *_):
+            self.lock.release()
+
+    class _Rows:
+        """As the keys of a backend.  The code of ``passed`` rests on another number."""
+
+        def __call__(self, values):
+            return values[1].size(0)
+
+        def bound_value(self, env):
+            return 0 if env is passed[0].env else None
+
+    def beside(first):
+        """What happens at the new binding while the first search ends."""
+        bound = kernel.bind(longer)
+        assert bound is not first
+        if route in ("call", "forced"):
+            other.start()
+            assert searches.wait(60)
+        elif route == "set":
+            bound.set_config(kept)
+        elif route in ("moved", "moved, forced"):
+            bound._first_compile_lock = _Observed(bound._first_compile_lock)
+
+    with (
+        _searches_on_cpu(),
+        patch.object(
+            LocalAutotuneCache,
+            "_save_for_left_search",
+            lambda self, config: saved.append((self.kernel, config)),
+        ),
+    ):
+        first, search = kernel.bind(same), LFBOTreeSearch.autotune
+
+        def search_beside(self, *, skip_cache=False):
+            mine = threading.current_thread() is not other
+            order.append(("mine" if mine else "other", "starts", self.kernel))
+            if self.kernel is not first:
+                locked.append(_has(self.kernel._first_compile_lock))
+            try:
+                if not mine:
+                    bound = self.kernel
+                    bound._first_compile_lock = _Observed(bound._first_compile_lock)
+                    searches.set()
+                    assert arrives.wait(60)
+                    time.sleep(0.2)
+                elif self.kernel is not first:
+                    alone.append(
+                        [_has(b._first_compile_lock) for b in (first, *passed)]
+                    )
+                    budgets.append(_take_budget_start())
+                    arrives.set()
+                    if route.startswith("moved again") and not passed:
+                        move(self.kernel)
+                        if route.endswith("set"):
+                            kernel.bind(longer).set_config(kept)
+                return search(self, skip_cache=skip_cache)
+            finally:
+                order.append(("mine" if mine else "other", "ends", self.kernel))
+                if self.kernel is first:
+                    beside(first)
+
+        with patch.object(LFBOTreeSearch, "autotune", search_beside):
+            began = time.perf_counter()
+            if route.endswith("forced"):
+                first.autotune(longer)
+            else:
+                kernel(*longer)
+            if other.ident is not None:
+                other.join(60)
+                assert not other.is_alive() and not errors
+        tuned = kernel.bind(longer)
+    assert tuned is not first and first._config is None and tuned._config is not None
+    whose = {"call": "mo", "forced": "mom", "set": "m", "moved again": "mmm"}
+    whose = whose.get(route, "mm")
+    names, bounds = {"m": "mine", "o": "other"}, [first, tuned, tuned]
+    if route.startswith("moved again"):
+        bounds = [first, *passed, tuned]
+    assert order == [
+        (names[who], what, bound)
+        for who, bound in zip(whose, bounds, strict=False)
+        for what in ("starts", "ends")
+    ]
+    if route.endswith("set"):
+        assert tuned._config == kept and not saved
+    else:
+        left = bounds[: 2 if route == "moved again" else 1]
+        assert saved == [(bound, tuned._config) for bound in reversed(left)]
+    assert bool(passed) == route.startswith("moved") and tuned not in passed
+    assert all(locked) and len(locked) == len(whose) - 1
+    # The time that it waited is no part of its budget.
+    waited = 0.2 if route == "forced" else 0
+    assert all(budget >= began + waited for budget in budgets)
+    assert len(budgets) == whose.count("m") - 1
+    # An explicit ``autotune`` has no lock at its first binding.  Another binding whose
+    # lock it waited for is none that it has left.
+    kept = {
+        "forced": [[False]],
+        "moved": [[True, False]],
+        "moved, forced": [[False, False]],
+        "moved again": [[True], [True, True]],
+        "moved again and set": [[True]],
+    }
+    assert alone == kept.get(route, [])
+    assert not _KEPT_LOCKS.held
+
+
+def test_a_thread_that_waits_lets_go_of_each_lock_that_it_keeps():
+    """Of two bindings that its searches have left.  The thread that it waits for needs
+    both."""
+    left, earlier, wanted = (_FirstCompileLock() for _ in range(3))
+    has, got = threading.Event(), []
+
+    def needs_both():
+        with wanted:
+            has.set()
+            got.extend(lock._lock.acquire(timeout=60) for lock in (earlier, left))
+            for lock, taken in zip((earlier, left), got, strict=True):
+                if taken:
+                    lock.release()
+
+    other = threading.Thread(target=needs_both, daemon=True)
+    with ExitStack() as first, ExitStack() as second:
+        first.enter_context(earlier)
+        with _keeping(first):
+            second.enter_context(left)
+            with _keeping(second):
+                other.start()
+                assert has.wait(60)
+                with wanted:
+                    assert got == [True, True]
+    other.join(60)
+    assert not _KEPT_LOCKS.held
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize(
+    ("called", "later"), [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_a_baseline_function_can_call_its_kernel_beside_another_thread(
+    called, later, tmp_path, monkeypatch
+):
+    """One thread searches for the longer ``out``.  Its baseline function calls the kernel
+    with the shorter one, whose binding another thread has just left, to wait for the
+    first.  Each held the lock that the other one waited for.
+
+    Or the two meet ``later``: the one that left the shorter one's binding has started its
+    search for the longer one, and its baseline function calls the kernel with a third
+    size.  Another thread searches for that one, and calls the kernel with the first."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    kernel = helion.kernel(
+        _store_twice_the_rows,
+        static_shapes=False,
+        backend="triton",
+        autotune_effort="quick",
+    )
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    # (Below 257 rows a call has a binding of its own from the start.)
+    third = (x[:40], torch.empty(40, 64))
+    meets = third if later else longer
+    left, waits = threading.Event(), threading.Event()
+    errors, bindings = [], []
+
+    def guarded(function):
+        def run():
+            try:
+                function()
+            except BaseException as error:
+                errors.append(error)
+
+        return run
+
+    def leave():
+        if called:
+            kernel(*longer)
+        else:
+            bindings[0].autotune(longer)
+
+    first_thread = threading.Thread(target=guarded(leave), daemon=True)
+    second_thread = threading.Thread(
+        target=guarded(lambda: kernel(*meets)), daemon=True
+    )
+
+    def meet():
+        """The first thread comes to the lock that the second one has."""
+        second_thread.start()
+        assert left.wait(60)
+        threading.Timer(0.2, waits.set).start()
+
+    with _searches_on_cpu():
+        bindings.append(kernel.bind(same))
+        search = LFBOTreeSearch.autotune
+
+        def search_with_a_baseline(self, *, skip_cache=False):
+            if threading.current_thread() is second_thread:
+                if not left.is_set():
+                    left.set()
+                    assert waits.wait(60)
+                    with _outside_of_the_search():
+                        kernel(*same)
+                return search(self, skip_cache=skip_cache)
+            if later and self.kernel is not bindings[0] and not left.is_set():
+                assert _has(bindings[0]._first_compile_lock) == called
+                meet()
+                with _outside_of_the_search():
+                    kernel(*third)
+            try:
+                return search(self, skip_cache=skip_cache)
+            finally:
+                if not later and not left.is_set():
+                    assert kernel.bind(longer) is not self.kernel
+                    meet()
+
+        with patch.object(LFBOTreeSearch, "autotune", search_with_a_baseline):
+            first_thread.start()
+            first_thread.join(60)
+            second_thread.join(60)
+        assert not first_thread.is_alive() and not second_thread.is_alive()
+        assert not errors
+        for args in (same, longer, meets):
+            assert kernel.bind(args)._run is not None
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("then", ["runs", "moves", "is retired"])
+@pytest.mark.parametrize("route", ["call", "jax_fn"])
+def test_a_call_runs_the_binding_that_its_search_ended_at(
+    route, then, tmp_path, monkeypatch
+):
+    """``Kernel.jax_fn`` takes the code of a binding itself, without a call of it.  And a
+    key that comes with the config that a search found can move the arguments once more, or
+    take the code from its binding.  A call reports (``print_repro``) the config that it
+    runs, once."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    kernel = helion.kernel(
+        _store_twice_the_rows,
+        static_shapes=False,
+        backend="triton",
+        autotune_effort="quick",
+    )
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    install, moved, reported = BoundKernel._install_config, [], []
+
+    class _Rows:
+        """As the keys of a backend.  The code of ``moved`` rests on another number."""
+
+        def __call__(self, values):
+            return values[1].size(0)
+
+        def bound_value(self, env):
+            return 0 if env is moved[0].env else None
+
+    def install_and_move(bound, config, **options):
+        installed = install(bound, config, **options)
+        if then != "runs" and not moved:
+            moved.append(bound)
+            retires = patch.object(
+                BoundKernel,
+                "_record_runtime_input_specialization_results",
+                lambda *_: False,
+            )
+            with retires if then == "is retired" else nullcontext():
+                bound._extend_descriptor_specializations(
+                    {},
+                    ["rows"],
+                    lambda _: PreparedMetadataSpecializationExtractor(_Rows()),
+                )
+            assert (bound._run is None) == (then == "is retired")
+        return installed
+
+    def launch(_, bound, run):
+        return lambda *args, _launcher=None: (bound, args)
+
+    with (
+        _searches_on_cpu(),
+        patch.object(get_backend_class("triton"), "guard_launches", launch),
+        patch.object(BoundKernel, "_install_config", install_and_move),
+        patch.object(
+            BoundKernel, "maybe_log_repro", lambda self, *_: reported.append(self)
+        ),
+    ):
+        first = kernel.bind(same)
+        ran, args = (kernel if route == "call" else kernel.jax_fn)(*longer)
+        assert ran is kernel.bind(longer) and ran not in (first, *moved)
+    assert first._run is None and args[1] is longer[1]
+    assert bool(moved) == (then != "runs")
+    assert reported == ([ran] if route == "call" else [])
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize(
+    ("found", "keyed"), [(True, False), (True, True), (False, False)]
+)
+def test_the_search_of_a_lowering_stays_at_its_binding(
+    found, keyed, tmp_path, monkeypatch
+):
+    """Inductor renders the code of the binding that it has lowered, whatever other one
+    the code of a config gives the graph's inputs in the search.  Where they have it
+    before (``keyed``), the lowering ends in an error: the code of its binding can be wrong
+    for them.  PyTorch lowers a backward graph at its first run, where nothing tells the
+    search that it is one of a compile."""
+    if not _compat.supports_torch_compile_template_lowering():
+        pytest.skip("this PyTorch build lacks Helion's template lowering")
+    from helion._compiler._inductor.template_buffer import HelionTemplateBuffer
+
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    kernel = helion.kernel(
+        _store_twice_the_rows,
+        static_shapes=False,
+        backend="triton",
+        autotune_effort="quick",
+    )
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+
+    class _Rendered(Exception):
+        """With the config of the code."""
+
+    def render(self, config, **_):
+        raise _Rendered(config)
+
+    def finds_nothing(self, *, skip_cache=False):
+        raise helion.exc.NoConfigFound
+
+    def tell_apart(bound):
+        bound.to_code(
+            helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+        )
+        assert kernel.bind(longer) is not bound
+
+    with (
+        _searches_on_cpu() as searches,
+        patch.object(HelionTemplateBuffer, "_build_and_unparse", render),
+        nullcontext()
+        if found
+        else patch.object(LFBOTreeSearch, "autotune", finds_nothing),
+        # What a backend keys after a failed search moves no lowering, either.
+        patch.object(
+            get_backend_class("triton"),
+            "after_failed_search",
+            lambda _, bound, args: tell_apart(bound),
+        ),
+    ):
+        bound = kernel.bind(same)
+        if keyed:
+            tell_apart(bound)
+        template = HelionTemplateBuffer.__new__(HelionTemplateBuffer)
+        template._helion_kernel, template._bound_kernel = kernel, bound
+        template._autotune_args, template._output_spec = longer, {}
+        template._symbolic_input_layouts, template._symbolic_strides = (
+            False,
+            frozenset(),
+        )
+        template._cloned_inputs, template._shared_views = frozenset(), False
+        ends = _Rendered if found else helion.exc.NoConfigFound
+        if keyed:
+            ends = AssertionError
+        with pytest.raises(ends) as raised:
+            template._finalize_codegen({})
+        if keyed:
+            assert bound._run is None and not searches
+            return
+        if found:
+            assert raised.value.args == (bound._config,)
+            assert kernel.bind(longer) is not bound
+            assert [binding for _, binding in searches[0]] == [bound] * 2
+        assert len(searches) == found
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("called", [False, True])
+def test_a_search_that_goes_on_is_that_of_its_caller(called, tmp_path, monkeypatch):
+    """Its autotuner gets the caller's options again, whatever their names, and a call
+    reports the config that it runs (``print_repro``) once."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    given, reported = [], []
+
+    def tuner(bound, args, **options):
+        given.append((bound, options))
+        return LocalAutotuneCache(LFBOTreeSearch(bound, args))
+
+    kernel = helion.kernel(
+        _store_twice_the_rows, static_shapes=False, backend="triton", autotuner_fn=tuner
+    )
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    options = dict.fromkeys(
+        ("generation", "for_call", "options", "budget_start", "behind"), 7
+    )
+    with (
+        _searches_on_cpu(),
+        patch.object(
+            BoundKernel,
+            "maybe_log_repro",
+            lambda self, log, args, config=None: reported.append((self, args)),
+        ),
+    ):
+        first = kernel.bind(same)
+        if called:
+            kernel(*longer)
+        else:
+            first.autotune(longer, **options)
+        second = kernel.bind(longer)
+        assert second is not first
+        kernel(*longer)
+    options = {} if called else options
+    assert given == [(first, options), (second, options)]
+    assert [bound for bound, _ in reported] == [second] * called
+    assert all(args[1] is longer[1] for _, args in reported)
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_refused_winner_of_the_cache_is_not_the_config_from_before(
+    tmp_path, monkeypatch
+):
+    """``BoundKernel.autotune`` searches for a binding that has a config, too.  Its search
+    goes on at the same binding where the refused code keys these arguments alike."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    args = (torch.empty(300, 64), torch.empty(300, 64))
+    compile_config = BoundKernel.compile_config
+
+    def refuse_boxes(bound, config=None, **options):
+        run = compile_config(bound, config, **options)
+        if config.indexing[-1] == "tensor_descriptor":
+            raise helion.exc.BackendUnsupported("triton", "a box (test)")
+        return run
+
+    def tune(how):
+        kernel = helion.kernel(
+            _store_twice_the_rows,
+            static_shapes=False,
+            backend="triton",
+            autotune_effort="quick",
+        )
+        before = helion.Config(block_sizes=[8], indexing=["pointer"] * 2)
+        with _searches_on_cpu(how) as searches:
+            bound = kernel.bind(args)
+            bound.set_config(before)
+            returned = bound.autotune(args, force=False)
+            assert kernel.bind(args) is bound
+        assert bound._config == returned != before
+        return returned.indexing[-1], len(searches)
+
+    assert tune("tensor_descriptor") == ("tensor_descriptor", 1)
+    with patch.object(BoundKernel, "compile_config", refuse_boxes):
+        assert tune("pointer") == ("pointer", 1)
+
+
+def _store_seven_times_the_rows(x, out):
+    for tile in hl.tile(x.size(0)):
+        out[tile, :] = x[tile, :] * 7
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize("inside", ["other kernel", "same binding"])
+def test_a_baseline_function_tunes_outside_of_the_search(
+    inside, joint, tmp_path, monkeypatch
+):
+    """``autotune_baseline_fn`` can tune a kernel, by a cache of its own as here or by a
+    graph whose fusion is tuned.  The search around it leaves its binding::
+
+        out_desc.store([offset_0, 0], value)  # not the code of the longer ``out``
+
+    Its winner replaced the entry of the search inside, which was given up as well where
+    the one around it had come to that code already."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+    kept = helion.Config(block_sizes=[4], indexing=["pointer"] * 2)
+    contexts, entries, outside = [], [], []
+
+    def search_inside(self, *, skip_cache=False):
+        _require_arguments_stay(self.kernel)
+        contexts.append((_SEARCHING_CANDIDATES.get(), _take_budget_start() > began))
+        return kept
+
+    def baseline(*args):
+        outside.append((_SEARCHING_CANDIDATES.get(), _SEARCHED_CASES.get()))
+        if not entries:
+            entries.append(LocalAutotuneCache(LFBOTreeSearch(*inner)))
+            with patch.object(LFBOTreeSearch, "autotune", search_inside):
+                assert entries[0].autotune() == kept
+
+    outer, other = (
+        helion.kernel(
+            function,
+            static_shapes=False,
+            backend="triton",
+            autotune_effort="quick",
+            autotune_baseline_fn=baseline,
+        )
+        for function in (_store_twice_the_rows, _store_seven_times_the_rows)
+    )
+    with _searches_on_cpu() as searches:
+        first = outer.bind(same)
+        inner = (first if inside == "same binding" else other.bind(same)), same
+        search = LFBOTreeSearch.autotune
+
+        def search_with_a_baseline(self, *, skip_cache=False):
+            if not entries:
+                first.compile_config(box)
+                provider = object.__new__(LocalBenchmarkProvider)
+                provider.kernel, provider.settings = first, first.settings
+                provider.args = same
+                with _searching_candidates():
+                    provider._custom_baseline()
+            return search(self, skip_cache=skip_cache)
+
+        began = time.perf_counter()
+        with (
+            patch.object(LFBOTreeSearch, "autotune", search_with_a_baseline),
+            _budget_since(began - 60),
+        ):
+            if joint:
+                outer.autotune_multi([same, longer], cache_tag="rows")
+            else:
+                first.autotune(longer)
+        assert contexts == [(False, True)] and len(searches) == 2
+        assert outside == [(False, None)]
+        assert outer.bind(longer) is not first
+        assert entries[0].get() == kept
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize(
+    ("inside", "compiled_first", "cached"),
+    [
+        ("other kernel", False, "yes"),
+        ("other kernel", True, "yes"),
+        ("other kernel, by the hook", False, "yes"),
+        ("other arguments", False, "yes"),
+        ("other arguments", True, "yes"),
+        ("other arguments", False, "no"),
+        ("hit", False, "yes"),
+        ("hit", True, "yes"),
+        # (In an autotuner of the application around it.)
+        ("other arguments", True, "handed on"),
+        ("hit", True, "handed on"),
+    ],
+)
+def test_an_autotuner_can_tune_something_else_in_its_search(
+    inside, compiled_first, cached, tmp_path, monkeypatch
+):
+    """An autotuner of the application (``autotuner_fn``) runs inside of the search.  With
+    a cache of its own it can tune another kernel there, or this binding for arguments
+    that stay.  The search around it leaves the binding, be it ``cached`` or not.
+    Its winner is not saved there, and the search inside is not given up where the box is
+    compiled already."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+    kept = helion.Config(block_sizes=[4], indexing=["pointer"] * 2)
+    entries = []
+
+    def search_of_the_other(self, *, skip_cache=False):
+        assert inside != "hit"
+        _require_arguments_stay(self.kernel)
+        return kept
+
+    class _TunesAnother(LFBOTreeSearch):
+        def autotune(self, *, skip_cache=False):
+            if not entries:
+                if compiled_first:
+                    first.compile_config(box)
+                tuned = other.bind(same) if "other kernel" in inside else first
+                entries.append(LocalAutotuneCache(LFBOTreeSearch(tuned, same)))
+                if inside == "hit":
+                    entries[0].put(kept)
+                with patch.object(LFBOTreeSearch, "autotune", search_of_the_other):
+                    if "hook" in inside:
+                        found = tuned.env.backend.autotune(tuned, same, force=False)
+                    else:
+                        found = entries[0].autotune()
+                assert found == kept
+            return super().autotune(skip_cache=skip_cache)
+
+    options = {"static_shapes": False, "backend": "triton", "autotune_effort": "quick"}
+    other = helion.kernel(
+        _store_seven_times_the_rows, autotuner_fn=lambda *_, **__: entries[0], **options
+    )
+    outer = helion.kernel(
+        _store_twice_the_rows,
+        autotuner_fn=lambda bound, args, **_: around[cached](
+            _TunesAnother(bound, args)
+        ),
+        **options,
+    )
+    around = {
+        "yes": LocalAutotuneCache,
+        "no": lambda search: search,
+        "handed on": lambda search: _HandsOn(LocalAutotuneCache(search)),
+    }
+    with _searches_on_cpu() as searches:
+        first = outer.bind(same)
+        first.autotune(longer)
+        assert len(searches) == 2 and outer.bind(longer) is not first
+        # Before any box, the arguments that stay and those of the search around them
+        # have one key, whose entry the last of the two winners replaces.
+        one_key = "kernel" not in inside and not compiled_first and cached != "no"
+        entry, last = entries[0].get(), box if one_key else kept
+        assert (entry.block_sizes, entry.indexing) == (last.block_sizes, last.indexing)
+
+
+class _HandsOn(BaseAutotuner):
+    """An autotuner of the application around Helion's."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def autotune(self, *, skip_cache=False):
+        return self.inner.autotune(skip_cache=skip_cache)
+
+
+def _copies_of_the_tensors(bound, args):
+    return LocalAutotuneCache(LFBOTreeSearch(bound, [arg.detach() for arg in args]))
+
+
+def _behind_another_cache(bound, args):
+    entry = LocalAutotuneCache(LFBOTreeSearch(bound, args))
+    with patch.object(LFBOTreeSearch, "autotune", lambda *_, **__: _POINTERS):
+        assert entry.autotune(skip_cache=True) == _POINTERS
+    return StrictLocalAutotuneCache(LFBOTreeSearch(bound, args))
+
+
+def _handed_on(bound, args):
+    return _HandsOn(LocalAutotuneCache(LFBOTreeSearch(bound, args)))
+
+
+def _handed_on_behind_others(bound, args):
+    def search_of_another_kernel(*_, **__):
+        assert _SEARCHED_CASES.get() is None
+        return _POINTERS
+
+    class AsksFirst(_HandsOn):
+        def autotune(self, *, skip_cache=False):
+            _behind_another_cache(bound, args)
+            options = {"static_shapes": False, "backend": "triton"}
+            another = helion.kernel(_store_seven_times_the_rows, **options).bind(args)
+            entry = LocalAutotuneCache(LFBOTreeSearch(another, args))
+            with patch.object(LFBOTreeSearch, "autotune", search_of_another_kernel):
+                entry.autotune(skip_cache=True)
+            return super().autotune(skip_cache=skip_cache)
+
+    return AsksFirst(StrictLocalAutotuneCache(LFBOTreeSearch(bound, args)))
+
+
+_POINTERS = helion.Config(block_sizes=[4], indexing=["pointer"] * 2)
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize(
+    "make",
+    [
+        _copies_of_the_tensors,
+        _behind_another_cache,
+        _handed_on,
+        _handed_on_behind_others,
+    ],
+)
+def test_the_search_of_an_applications_autotuner_leaves_its_binding(
+    make, tmp_path, monkeypatch
+):
+    """Whatever tensors it takes, whether it asks another cache before, and in which
+    autotuner it stands.  The winner is saved by its cache, and by no other."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    x, saved, made = torch.empty(300, 64), [], []
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+
+    def autotuner_fn(bound, args, **_):
+        assert _SEARCHED_CASES.get() is _BUDGET_START.get() is None
+        made.append(make(bound, args))
+        return made[-1]
+
+    kernel = helion.kernel(
+        _store_twice_the_rows,
+        static_shapes=False,
+        backend="triton",
+        autotune_effort="quick",
+        autotuner_fn=autotuner_fn,
+    )
+    with (
+        _searches_on_cpu() as searches,
+        patch.object(
+            LocalAutotuneCache, "_save_for_left_search", lambda *by: saved.append(by)
+        ),
+    ):
+        first = kernel.bind(same)
+        kernel(*longer)
+        second = kernel.bind(longer)
+        assert second is not first and [len(launches) for launches in searches] == [
+            1,
+            2,
+        ]
+        assert {bound for _, bound in searches[1]} == {second}
+    selected, _ = (getattr(autotuner, "inner", autotuner) for autotuner in made)
+    assert saved == [(selected, second._config)]
+
+
+# A call or the sets of ``autotune_multi``, by their rows of ``out``, and whether each
+# binding refuses the box, or only those that are not the one of 300 and 400 rows.
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize(
+    ("calls", "each"),
+    [
+        # Its code tells a longer ``out`` from the binding's.
+        ("call 400", True),
+        ("400", True),
+        ("300 400", True),
+        # The two share a binding, which takes the box; that of the longer one refuses.
+        ("300 400", False),
+        ("400 300", False),
+        # The key separates nobody, and the entry has it from now on.
+        ("call 300", True),
+        ("lower 300", True),
+        ("lower 300 compiling", True),
+        # (While torch.compile runs, a bind makes a binding of its own.)
+        ("bound 300 compiling", True),
+        ("lower 400", True),
+        ("300 40", False),
+        # Another thread publishes it between the bind and the search.
+        ("300 early", True),
+    ],
+)
+def test_a_refused_winner_of_the_cache_is_tuned_again_whatever_its_code_keyed(
+    calls, each, tmp_path, monkeypatch, caplog
+):
+    """The autotune cache holds a box, whose code keys the kernel.  Code generation then
+    refuses it.  The search that follows is one of the arguments' own binding, no binding
+    keeps the box, and a later process finds the new winner in its place.  A call reports
+    its config (``print_repro``) once."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    # (By its sizes below 257 that of 40 rows has a binding of its own from the start.)
+    sets = {
+        rows: (torch.empty(min(rows, 300), 64), torch.empty(rows, 64))
+        for rows in (300, 400, 40)
+    }
+    rows = [int(n) for n in re.findall(r"\d+", calls)]
+    compile_config, shared, reported = BoundKernel.compile_config, [], []
+    backend_class, early = get_backend_class("triton"), []
+    make_ephemeral_cache = backend_class.make_ephemeral_cache
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+
+    def publish_first(backend):
+        if early:
+            early.pop().to_code(box)
+        return make_ephemeral_cache(backend)
+
+    def refuse_boxes(bound, config=None, **options):
+        run = compile_config(bound, config, **options)
+        refuses = each or bound is not shared[-1]
+        if refuses and config.indexing[-1] == "tensor_descriptor":
+            raise helion.exc.BackendUnsupported("triton", "a box (test)")
+        return run
+
+    def tune(*hows, refuse=True):
+        kernel = helion.kernel(
+            _store_twice_the_rows,
+            static_shapes=False,
+            backend="triton",
+            autotune_effort="quick",
+        )
+        with _searches_on_cpu(*hows) as searches:
+            shared.append(kernel.bind(sets[300]))
+            assert kernel.bind(sets[400]) is shared[-1]
+            if refuse and "early" in calls:
+                early.append(shared[-1])
+            with (
+                patch.object(backend_class, "make_ephemeral_cache", publish_first),
+                patch.object(
+                    BoundKernel,
+                    "maybe_log_repro",
+                    lambda self, *_: reported.append(self),
+                ),
+                patch.object(BoundKernel, "compile_config", refuse_boxes)
+                if refuse
+                else nullcontext(),
+            ):
+                if "call" in calls:
+                    kernel(*sets[rows[0]])
+                elif "lower" in calls or "bound" in calls:
+                    compiling = "compiling" in calls
+                    with patch("torch.compiler.is_compiling", lambda: compiling):
+                        if "lower" in calls:
+                            shared[-1].ensure_config_exists(sets[rows[0]], stays=True)
+                        else:
+                            shared[-1].autotune(sets[rows[0]], force=False)
+                else:
+                    kernel.autotune_multi(
+                        [sets[n] for n in rows], cache_tag="rows", force=False
+                    )
+            configs = [kernel.bind(sets[n])._config for n in rows]
+        return [config and config.indexing[-1] for config in configs], searches
+
+    tune("tensor_descriptor", refuse=False)
+    # Where the application asserts cache hits, the refusal is raised.
+    monkeypatch.setenv("HELION_ASSERT_CACHE_HIT", "1")
+    with pytest.raises(helion.exc.BackendUnsupported, match="a box"):
+        tune()
+    monkeypatch.delenv("HELION_ASSERT_CACHE_HIT")
+    caplog.clear()
+    reported.clear()
+    hows, searches = tune("pointer")
+    if calls == "lower 400":
+        # The code of the lowered binding is wrong for them: it gets no config.
+        assert hows == [None] and shared[-1]._config is None and not searches
+        return
+    (launches,) = searches
+    assert hows == ["pointer"] * len(rows)
+    assert reported == ([launches[0][1]] if "call" in calls else [])
+    assert "tuning it again" in caplog.text
+    assert len({bound for _, bound in launches}) == len(launches) == len(rows)
+    if "bound" in calls:
+        # (The refused entry stays, as before: an explicit ``autotune`` of a binding does
+        # not ask for a new key while torch.compile runs.)
+        return
+    monkeypatch.setenv("HELION_ASSERT_CACHE_HIT", "1")
+    hows, searches = tune()
+    assert not searches and hows == ["pointer"] * len(rows)
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("meanwhile", [None, "installed", "refused"])
+def test_a_refused_winner_of_the_cache_leaves_each_binding_what_it_had(
+    meanwhile, monkeypatch
+):
+    """Two sets share a binding, which has installed the box of the cache when that of the
+    longer ``out`` refuses it.  The search that follows finds nothing: the shared one has
+    the config that the application set, before the call or while the box is ``installed``
+    there or ``refused``."""
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    own, newer, box = (
+        helion.Config(block_sizes=[block], indexing=[how] * 2)
+        for block, how in ((32, "pointer"), (8, "pointer"), (16, "tensor_descriptor"))
+    )
+    compile_config = BoundKernel.compile_config
+    format_decorator = BoundKernel.format_kernel_decorator
+
+    def set_newer():
+        shared.set_config(newer)
+        had[:] = shared._run, shared._config_in_place
+
+    def refuse_boxes(bound, config=None, **options):
+        run = compile_config(bound, config, **options)
+        if bound is not shared and config.indexing[-1] == "tensor_descriptor":
+            if meanwhile == "refused":
+                set_newer()
+            raise helion.exc.BackendUnsupported("triton", "a box (test)")
+        return run
+
+    def format_box(bound, config, settings):
+        # (The last step of an install.)
+        if meanwhile == "installed" and bound._config.indexing == box.indexing:
+            set_newer()
+        return format_decorator(bound, config, settings)
+
+    with _searches_on_cpu():
+        shared = kernel.bind(same)
+        shared.set_config(own)
+        had = [shared._run, shared._config_in_place]
+        answers = iter([box])
+
+        def autotune(backend, anchor, args, **options):
+            anchor._selected_from_cache = next(answers, None)
+            if anchor._selected_from_cache is None:
+                raise helion.exc.NoConfigFound
+            return anchor._selected_from_cache
+
+        with (
+            patch.object(BoundKernel, "compile_config", refuse_boxes),
+            patch.object(BoundKernel, "format_kernel_decorator", format_box),
+            patch.object(get_backend_class("triton"), "autotune", autotune),
+            pytest.raises(helion.exc.NoConfigFound),
+        ):
+            kernel.autotune_multi([same, longer], cache_tag="rows", force=False)
+        assert kernel.bind(longer) is not shared is kernel.bind(same)
+    assert [shared._run, shared._config_in_place] == had
+    assert had[1] == (newer if meanwhile else own, True)
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_binding_that_cannot_be_made_is_no_refused_winner(monkeypatch):
+    """The box of the cache is installed, and its key asks for another binding of the
+    longer ``out``.  An error of that bind is raised, and no search follows: the box stays
+    where it is installed."""
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    x = torch.empty(300, 64)
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+    searches = []
+
+    def autotune(backend, anchor, args, **options):
+        searches.append(options["force"])
+        anchor._selected_from_cache = box
+        return box
+
+    failure = helion.exc.BackendUnsupported("triton", "a trace (test)")
+    with _searches_on_cpu():
+        with (
+            patch.object(get_backend_class("triton"), "autotune", autotune),
+            patch.object(_SearchedCases, "rebind", side_effect=failure),
+            pytest.raises(helion.exc.BackendUnsupported, match="a trace"),
+        ):
+            kernel.autotune_multi(
+                [(x, torch.empty(300, 64)), (x, torch.empty(400, 64))],
+                cache_tag="rows",
+                force=False,
+            )
+        assert kernel.bind((x, torch.empty(300, 64)))._config.indexing == box.indexing
+    assert searches == [False]
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_binding_that_cannot_be_made_is_no_failed_search():
+    """Ahead of its search a call asks whether it still has its binding.  An error of that
+    bind is raised: no search has failed that the backend could be asked about."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    args = torch.empty(300, 64), torch.empty(300, 64)
+    failure = helion.exc.InvalidConfig("a trace (test)")
+    with (
+        _searches_on_cpu(),
+        patch.object(_SearchedCases, "stay", side_effect=failure),
+        patch.object(
+            BoundKernel, "_binding_after_failed_search", side_effect=AssertionError
+        ),
+        pytest.raises(helion.exc.InvalidConfig, match="a trace"),
+    ):
+        kernel.bind(args).autotune(args)
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("route", ["autotune_multi", "call", "call, early", "hit"])
+def test_a_search_sees_a_key_that_is_published_between_the_bind_and_its_start(
+    route, tmp_path, monkeypatch
+):
+    """Another thread compiles a box then.  The first config is not launched on the
+    binding that the arguments had before, and one of the cache not installed there."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    kernel = helion.kernel(
+        _store_twice_the_rows,
+        static_shapes=False,
+        backend="triton",
+        autotune_effort="quick",
+    )
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    box, pointer = (
+        helion.Config(block_sizes=[16], indexing=[how] * 2)
+        for how in ("tensor_descriptor", "pointer")
+    )
+    backend_class = get_backend_class("triton")
+    given_config, boxes = BoundKernel._user_provided_config, [box]
+    make_ephemeral_cache = backend_class.make_ephemeral_cache
+
+    def publish():
+        if boxes:
+            shared.to_code(boxes.pop())
+
+    def publish_first(backend):
+        publish()
+        return make_ephemeral_cache(backend)
+
+    def publish_early(bound):
+        """Ahead of the search, which is told which keys the kernel has."""
+        if route == "call, early":
+            publish()
+        return given_config(bound)
+
+    with _searches_on_cpu("pointer") as searches:
+        shared = kernel.bind(same)
+        assert kernel.bind(longer) is shared
+        with (
+            patch.object(backend_class, "make_ephemeral_cache", publish_first),
+            patch.object(BoundKernel, "_user_provided_config", publish_early),
+            patch.object(backend_class, "autotune", return_value=pointer)
+            if route == "hit"
+            else nullcontext(),
+        ):
+            if route == "autotune_multi":
+                kernel.autotune_multi([same, longer], cache_tag="rows")
+            else:
+                kernel(*longer)
+        launches = [launch for search in searches for launch in search]
+        assert not boxes and bool(launches) == (route != "hit")
+        assert all(kernel.bind(args) is bound for args, bound in launches)
+        assert kernel.bind(longer) is not shared
+        assert kernel.bind(longer)._config is not None
+        assert (shared._config is None) == (route != "autotune_multi")
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("given", [False, True])
+def test_a_call_that_waited_goes_to_the_binding_that_it_has_by_then(
+    given, tmp_path, monkeypatch
+):
+    """Another thread has compiled a box at the shared binding meanwhile."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    box, pointer = (
+        helion.Config(block_sizes=[16], indexing=[how] * 2)
+        for how in ("tensor_descriptor", "pointer")
+    )
+    kernel = helion.kernel(
+        _store_twice_the_rows,
+        config=pointer if given else None,
+        static_shapes=False,
+        backend="triton",
+        autotune_effort="quick",
+    )
+    x, waited = torch.empty(300, 64), []
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+
+    class _HeldBefore:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def __enter__(self):
+            if not waited:
+                waited.append(shared.to_code(box))
+            self.lock.acquire()
+
+        def __exit__(self, *_):
+            self.lock.release()
+
+    with _searches_on_cpu("pointer"):
+        shared = kernel.bind(same)
+        assert kernel.bind(longer) is shared
+        shared._first_compile_lock = _HeldBefore(shared._first_compile_lock)
+        kernel(*longer)
+        assert waited and shared._run is None
+        assert kernel.bind(longer)._config == pointer
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_search_leaves_only_a_binding_of_the_cache():
+    """Any other bind returns a new binding each time, and a search that left for it
+    would not end.  The ranks of a process group would not leave alike."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    x = torch.empty(300, 64)
+    longer = (x, torch.empty(400, 64))
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+    with _searches_on_cpu():
+        bound = kernel.bind((x, torch.empty(300, 64)))
+        generation = kernel._specialization_generation
+        stay = kernel._searched_cases([(bound, longer)], generation).stay
+        with patch.object(bound, "_cache_managed", False):
+            stay_uncached = kernel._searched_cases([(bound, longer)], generation).stay
+        with patch.object(bound.env, "process_group_name", "ranks"):
+            assert kernel._searched_cases([(bound, longer)], generation) is None
+        # No bind is asked for where no code was generated that keys something.
+        with patch.object(kernel, "bind", side_effect=AssertionError):
+            assert stay()
+        bound.to_code(box)
+        with patch("torch.compiler.is_compiling", return_value=True):
+            assert stay()
+        assert not stay()
+        with patch.object(bound, "_cache_managed", False):
+            assert stay_uncached()
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("given", [False, True])
+def test_multi_shape_configures_the_bindings_that_an_installed_config_makes(
+    given, capsys
+):
+    """A config from the cache has no code yet, and what it publishes where it is
+    installed can give a case a binding of its own.  That one gets the config, too, as
+    the overrides leave it for this binding.  One that refuses it is named on stderr, and
+    its next call searches; a config that the application gives is refused."""
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    pointer, box = (
+        helion.Config(block_sizes=[16], indexing=[how] * 2)
+        for how in ("pointer", "tensor_descriptor")
+    )
+    backend = get_backend_class("triton")
+    install, unsearched = BoundKernel._install_config, BoundKernel._unsearched_config
+
+    def is_longer(bound):
+        return bound.fake_args[1].size(0) == 400
+
+    def tune(arg_sets=(same, longer)):
+        kernel = helion.kernel(
+            _store_twice_the_rows,
+            static_shapes=False,
+            backend="triton",
+            **({"config": box} if given else {}),
+        )
+        first = kernel.bind(same)
+        capsys.readouterr()
+        with patch.object(backend, "autotune", return_value=box) as searches:
+            config = kernel.autotune_multi(arg_sets, cache_tag="rows", force=not given)
+        assert searches.call_count == 1 and kernel.bind(same) is first
+        second = kernel.bind(longer)
+        assert second is not first
+        return config, first._config, second._config, capsys.readouterr().err
+
+    def refuse(bound, config, *, was_set=False):
+        if is_longer(bound):
+            raise helion.exc.InvalidConfig("another search space")
+        install(bound, config, was_set=was_set)
+
+    def held(bound, config, *, report=False):
+        config = unsearched(bound, config, report=report)
+        return pointer if is_longer(bound) else config
+
+    with _searches_on_cpu():
+        config, first, second, said = tune()
+        assert first == second == config and not said
+        with patch.object(BoundKernel, "_install_config", refuse):
+            if given:
+                with pytest.raises(helion.exc.InvalidConfig, match="search space"):
+                    tune()
+                return
+            for arg_sets in ((same, longer), (longer, same), (longer,)):
+                config, first, second, said = tune(arg_sets)
+                assert first == config and second is None
+                index = [args is longer for args in arg_sets].index(True)
+                assert f"gives arg_sets[{index}] no config" in said
+                assert "does not take the winner" in said
+        # The call returns what the first case has, whichever binding that is by now.
+        for arg_sets in ((same, longer), (longer, same)):
+            with patch.object(BoundKernel, "_unsearched_config", held):
+                config, first, second, said = tune(arg_sets)
+            assert first != second and config == (
+                first if arg_sets[0] is same else second
+            )
+            assert "installs another config than the one returned" in said
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("refusing", [300, 400])
+def test_multi_shape_falls_back_at_each_binding_that_refuses_the_default(
+    refusing, capsys
+):
+    """Without a search each binding gets the default, or what a call runs where that is
+    refused.  Also one that a case has only since: the box keys the rows, and so does the
+    comparison below where it holds."""
+    kernel = helion.kernel(
+        _store_twice_the_rows,
+        static_shapes=False,
+        backend="triton",
+        autotune_effort="none",
+    )
+    x = torch.empty(300, 64)
+    arg_sets = [(x, torch.empty(rows, 64)) for rows in (300, 400)]
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+    backend, compiled = get_backend_class("triton"), BoundKernel.compile_config
+
+    def refuse(bound, config, **options):
+        if config.block_sizes == [16] and bound.fake_args[1].size(0) == refusing:
+            raise helion.exc.BackendUnsupported("triton", "a box (test)")
+        return compiled(bound, config, **options)
+
+    with (
+        _searches_on_cpu(),
+        patch.object(backend, "autotune", return_value=box),
+        patch.object(BoundKernel, "compile_config", refuse),
+    ):
+        returned = kernel.autotune_multi(arg_sets, cache_tag="rows", force=False)
+        bindings = [kernel.bind(args) for args in arg_sets]
+    assert bindings[0] is not bindings[1] and returned == bindings[0]._config
+    default = bindings[0].config_spec.default_config().block_sizes
+    blocks = [default if rows == refusing else [16] for rows in (300, 400)]
+    assert [bound._config.block_sizes for bound in bindings] == blocks != [[16]] * 2
+    said = capsys.readouterr().err
+    assert "a binding refuses the default config; a specialization installs" in said
+    assert "no config" not in said and "autotune_config_overrides" not in said
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_multi_shape_asks_each_binding_that_an_installed_config_makes(capsys):
+    """Two sets share a new binding that refuses the config, and a later key gives one of
+    them a binding that takes it."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    x = torch.empty(300, 64)
+    arg_sets = [(x, torch.empty(rows, 64)) for rows in (300, 400, 500)]
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+    install = BoundKernel._install_config
+
+    def refuse(bound, config, *, was_set=False):
+        if bound.fake_args[1].size(0) == 400:
+            with bound._compiling_for(arg_sets[1]):
+                bound._extend_descriptor_specializations(
+                    {},
+                    ["rows"],
+                    lambda _: PreparedMetadataSpecializationExtractor(
+                        lambda values: values[1].size(0)
+                    ),
+                )
+            raise helion.exc.InvalidConfig("not for 400 rows")
+        install(bound, config, was_set=was_set)
+
+    with (
+        _searches_on_cpu(),
+        patch.object(get_backend_class("triton"), "autotune", return_value=box),
+        patch.object(BoundKernel, "_install_config", refuse),
+    ):
+        kernel.autotune_multi(arg_sets, cache_tag="rows")
+        configs = [kernel.bind(args)._config for args in arg_sets]
+    assert [config is None for config in configs] == [False, True, False]
+    assert "gives arg_sets[1] no config" in capsys.readouterr().err
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("split", [False, True])
+def test_multi_shape_goes_on_without_a_case_that_has_another_search_space(
+    split, capsys, tmp_path, monkeypatch
+):
+    """Where the cases differ from the start the call refuses them, as before.  Where
+    they shared a binding until the code of a config told them apart, no caller could
+    know, and the search goes on with the others.  Its winner says nothing of all."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    other = longer if split else (torch.empty(40, 64), torch.empty(40, 64))
+    fingerprint, bounds = ConfigSpec.structural_fingerprint, []
+
+    def own_fingerprint(spec, **options):
+        own = bounds[-1].kernel.bind(same).config_spec
+        return fingerprint(spec, **options) + (() if spec is own else (("other", 1),))
+
+    def one_more_key(self, *, skip_cache=False):
+        if len(self.args.cases) == 2:
+            # (It takes the binding of the case that was left out from the cache.)
+            for bound, args in self.args.cases:
+                with bound._compiling_for(args):
+                    bound._extend_descriptor_specializations(
+                        {},
+                        ["columns"],
+                        lambda _: PreparedMetadataSpecializationExtractor(
+                            lambda values: values[0].size(1)
+                        ),
+                    )
+                _require_arguments_stay(bound)
+        return search(self, skip_cache=skip_cache)
+
+    def tune():
+        kernel = helion.kernel(
+            _store_twice_the_rows,
+            static_shapes=False,
+            backend="triton",
+            autotune_effort="quick",
+        )
+        bounds.append(kernel.bind(same))
+        assert (kernel.bind(other) is bounds[-1]) is split
+        kernel.autotune_multi([same, other, same], cache_tag="rows", force=False)
+        assert bounds[-1]._config is not None and kernel.bind(other)._config is None
+        said = capsys.readouterr().err
+        assert "gives arg_sets[1] no config" in said and "another search space" in said
+        return said
+
+    with _searches_on_cpu() as searches:
+        search = LFBOTreeSearch.autotune
+        with (
+            patch.object(LFBOTreeSearch, "autotune", one_more_key),
+            patch.object(ConfigSpec, "structural_fingerprint", own_fingerprint),
+        ):
+            if not split:
+                with pytest.raises(helion.exc.InvalidAPIUsage, match=r"arg_sets\[1\]"):
+                    tune()
+                return
+            said = tune()
+            tune()
+    # What the search says of its result counts the sets as the caller does.
+    named = re.findall(r"^ *(arg_sets\[\d\]) tensor_shapes=", said, re.MULTILINE)
+    assert named == ["arg_sets[0]", "arg_sets[2]"]
+    # A search that the second set ends, and one of the others.  A new kernel with the
+    # same cache on disk has to come across the split as well, and finds the second one.
+    assert [{args[1].size(0) for args, _ in each} for each in searches] == [
+        {300, 400},
+        {300},
+        {300, 400},
+    ]
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_key_that_separates_no_cases_ends_no_search():
+    """A late key takes the other bindings of its signature out of the cache, since their
+    arguments are not at hand.  A search has those of its cases, and their bindings keep
+    their place under the new key.  Without that, the search would start again for each
+    key, and what the other binding publishes later would be dropped: its code would
+    serve calls that differ in just that."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    # (By their sizes below 257 the two have bindings of their own from the start.)
+    arg_sets = [(torch.empty(n, 64), torch.empty(n, 64)) for n in (300, 40)]
+    config = helion.Config(block_sizes=[16], indexing=["pointer"] * 2)
+    starts, installs = [], []
+
+    def publish(bound, name, dim):
+        bound._extend_descriptor_specializations(
+            {},
+            [name],
+            lambda _: PreparedMetadataSpecializationExtractor(
+                lambda values: values[0].size(dim)
+            ),
+        )
+
+    def search(backend, anchor, multi_args, **options):
+        starts.append([bound for bound, _ in multi_args.cases])
+        assert len(starts) == 1, "the search started again"
+        for (bound, args), name in zip(multi_args.cases, ("one", "two"), strict=True):
+            with bound._compiling_for(args):
+                publish(bound, name, 0)
+            _require_arguments_stay(bound)
+        return config
+
+    def install(bound, config, *, was_set=False):
+        installs.append(bound)
+        assert len(installs) < 9, "the config is installed for ever"
+        first = bound is starts[0][0]
+        publish(bound, "rows" if first else "columns", 0 if first else 1)
+        bound._config = config
+
+    with (
+        _searches_on_cpu(),
+        patch.object(get_backend_class("triton"), "autotune", search),
+        patch.object(BoundKernel, "_install_config", install),
+    ):
+        first = kernel.bind(arg_sets[0])
+        kernel.autotune_multi(arg_sets, cache_tag="rows")
+        assert starts == [installs] and starts[0][0] is first is not starts[0][1]
+        assert [kernel.bind(args) for args in arg_sets] == starts[0]
+        assert all(bound._config is not None for bound in starts[0])
+        wider = (torch.empty(40, 80), torch.empty(40, 80))
+        assert kernel.bind(wider) is not starts[0][1]
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_search_asks_again_after_a_bind_that_failed():
+    """The next config must not run on a binding of other arguments because the check of
+    this one ended in an error, which counts as a failure of its config."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    x = torch.empty(300, 64)
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+    with _searches_on_cpu():
+        bound = kernel.bind((x, torch.empty(300, 64)))
+        longer = (x, torch.empty(400, 64))
+        searched = kernel._searched_cases(
+            [(bound, longer)], kernel._specialization_generation
+        )
+        bound.to_code(box)
+        failure = helion.exc.InvalidConfig("this once")
+        with (
+            patch.object(kernel, "bind", side_effect=failure),
+            pytest.raises(helion.exc.InvalidConfig, match="this once"),
+        ):
+            searched.stay()
+        assert not searched.stay()
+        # Once it is settled, only another key can change it.
+        own = (x, torch.empty(300, 64))
+        searched = kernel._searched_cases(
+            [(kernel.bind(own), own)], kernel._specialization_generation - 1
+        )
+        assert searched.stay()
+        with patch.object(kernel, "bind", side_effect=failure):
+            assert searched.stay()
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("rests_on", ["the bind", "nothing known"])
+def test_a_binding_does_not_take_the_key_of_arguments_that_it_does_not_serve(rests_on):
+    """A search can run on a binding that was made for other arguments, and so can a case
+    of a joint search.  A new key then names the class of these.  The binding must not go
+    there: its code would serve all calls of that class."""
+
+    class Rows:
+        """As the keys of a backend: ``bound_value`` is what the code rests on."""
+
+        def __call__(self, values):
+            return values[1].size(0)
+
+        def bound_value(self, env):
+            return env.bound_rows if rests_on == "the bind" else None
+
+    def publish(bound, name):
+        bound._extend_descriptor_specializations(
+            {}, [name], lambda _: PreparedMetadataSpecializationExtractor(Rows())
+        )
+
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    short, long = ((torch.empty(n, 64), torch.empty(n, 64)) for n in (40, 300))
+    longer = (long[0], torch.empty(400, 64))
+    with _searches_on_cpu():
+        first, second = kernel.bind(short), kernel.bind(long)
+        first.env.bound_rows, second.env.bound_rows = 40, 300
+        assert kernel.bind(longer) is second is not first
+        if rests_on == "the bind":
+            # The case of ``second`` has ``longer``, which nothing told apart so far.
+            cases, compiled = [(first, short), (second, longer)], (first, short)
+        else:
+            # ``second`` has the key of ``long`` by now, and ``longer`` another one.
+            with second._compiling_for(long):
+                publish(second, "rows")
+            assert kernel.bind(long) is second is not kernel.bind(longer)
+            cases, compiled = [(second, longer)], (second, longer)
+        bound, args = compiled
+        searched = _SearchedCases(kernel, cases, kernel._specialization_generation)
+        with _searching_for(searched), bound._compiling_for(args):
+            publish(bound, "another")
+        assert kernel.bind(longer) is not second
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_search_forgets_the_worker_sources_of_the_one_before():
+    """A worker was asked whether its source serves the arguments of that search only."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    x = torch.empty(300, 64)
+    rendered, loaded = (
+        helion.Config(block_sizes=[size], indexing=["pointer"] * 2) for size in (16, 32)
+    )
+    with _searches_on_cpu():
+        bound = kernel.bind((x, x.clone()))
+        for config in (rendered, loaded):
+            bound.compile_config(config)
+        bound._render_only_configs[bound._normalized_config_copy(loaded)] = None
+        kernel._searched_cases([(bound, (x, x.clone()))], 0)
+    kept = [
+        bound._normalized_config_copy(config) in bound._compile_cache
+        for config in (rendered, loaded)
+    ]
+    assert kept == [True, False] and not bound._render_only_configs
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("joint", [False, True])
+def test_a_search_that_starts_again_has_what_is_left_of_its_budget(joint):
+    """``autotune_budget_seconds`` is that of the whole call."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+    starts = []
+
+    def search(backend, bound, args, **options):
+        starts.append([_take_budget_start(), _take_budget_start()])
+        for tuned, _ in args.cases if joint else [(bound, args)]:
+            with _searching_candidates():
+                tuned.compile_config(box)
+            _require_arguments_stay(tuned)
+        return box
+
+    with (
+        _searches_on_cpu(),
+        patch.object(get_backend_class("triton"), "autotune", search),
+    ):
+        first = kernel.bind(same)
+        before = time.perf_counter()
+        if joint:
+            kernel.autotune_multi([same, longer], cache_tag="rows")
+        else:
+            first.autotune(longer)
+    (began, _), (again, next_trial) = starts
+    assert before <= again <= began < next_trial
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_search_reads_when_its_budget_began():
+    """The next trial of best-of-K has a budget of its own, as before."""
+    x = torch.empty(300, 64)
+    with _searches_on_cpu():
+        kernel = helion.kernel(
+            _store_twice_the_rows, static_shapes=False, backend="triton"
+        )
+        args = (x, x.clone())
+        trials = [BaseSearch(kernel.bind(args), args) for _ in range(2)]
+        began = time.perf_counter() - 60
+        with _budget_since(began):
+            for trial in trials:
+                trial._benchmark_provider_cls = Mock()
+                trial._prepare()
+                trial._restore_caller_random_state()
+        assert trials[0]._autotune_budget_start == began
+        assert trials[1]._autotune_budget_start > began + 59
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("route", ["joint", "joint, wrapped", "single"])
+def test_a_search_that_fails_goes_on_at_the_bindings_of_its_cases(
+    route, tmp_path, monkeypatch
+):
+    """What the backend keys after a failed search (``Backend.after_failed_search``)
+    gives a case a binding of its own.  A later process finds the winner without that
+    search, though it asks for the one binding first."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(400, 64))
+    backend, cause, searches = get_backend_class("triton"), None, []
+
+    def fail(search, *, skip_cache=False):
+        joint = isinstance(search.args, _MultiShapeAutotuneArgs)
+        cases = search.args.cases if joint else ((search.kernel, search.args),)
+        searches.append([bound for bound, _ in cases])
+        assert len(searches) < 5, "the search starts again for ever"
+        if all(bound is not first or args[1] is same[1] for bound, args in cases):
+            return pointer(search, skip_cache=skip_cache)
+        failure = helion.exc.InvalidConfig("laid out for fewer rows")
+        failure.__cause__ = cause
+        if route == "joint, wrapped":
+            raise helion.exc.AutotuneError("Failed to set up a case") from failure
+        raise failure
+
+    class Rows:
+        """As the keys of a backend, this one knows what a binding was made for."""
+
+        def __call__(self, values):
+            return values[1].size(0)
+
+        def bound_value(self, env):
+            return 300 if env is first.env else None
+
+    seen = {}
+
+    def key_the_rows(backend, bound, args):
+        if args[1].size(0) > 300:
+            bound._extend_descriptor_specializations(
+                seen,
+                ["rows"],
+                lambda _: PreparedMetadataSpecializationExtractor(Rows()),
+            )
+
+    def tune(kernel):
+        if route == "single":
+            kernel.bind(same).autotune(longer, force=False)
+        else:
+            kernel.autotune_multi([same, longer], cache_tag="rows", force=False)
+
+    def make():
+        return helion.kernel(
+            _store_twice_the_rows,
+            static_shapes=False,
+            backend="triton",
+            autotune_effort="quick",
+        )
+
+    refused = pytest.raises(helion.exc.BaseError, match="fewer rows|set up a case")
+    with _searches_on_cpu("pointer"):
+        pointer = LFBOTreeSearch.autotune
+        with patch.object(LFBOTreeSearch, "autotune", fail):
+            kernel = make()
+            first = kernel.bind(same)
+            # (It keys nothing here.)
+            with refused:
+                tune(kernel)
+            assert len(searches) == 1
+            with patch.object(backend, "after_failed_search", key_the_rows):
+                # An error that can leave the device in a bad state ends the call.
+                cause = RuntimeError("CUDA error: illegal memory access")
+                with refused:
+                    tune(kernel)
+                assert len(searches) == 2
+                cause = None
+                tune(kernel)
+            assert len(searches) == 4
+            second = kernel.bind(longer)
+            assert second is not first and second._config is not None
+            assert route == "single" or kernel.bind(same)._config is not None
+            monkeypatch.setenv("HELION_ASSERT_CACHE_HIT", "1")
+            tune(make())
+        assert len(searches) == 4
+
+
+@onlyBackends(["cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_joint_search_forgets_what_earlier_ones_compiled_for_each_case():
+    """A failed search asks the bindings of all its cases for what its configs showed,
+    and an earlier search of one of them has left its own there."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="cute")
+    arg_sets = [(torch.empty(n, 64), torch.empty(n, 64)) for n in (300, 40)]
+    bounds = [cpu_bind(kernel, args) for args in arg_sets]
+    states = [cute_env_state(bound.env) for bound in bounds]
+    for state in states:
+        state.searched_reduction_extents.append("a bucket")
+    joint = _MultiShapeAutotuneArgs(
+        cases=tuple(zip(bounds, arg_sets, strict=True)),
+        aggregation="geomean",
+        relative_to=None,
+        cache_tag=None,
+        workload_key=(),
+    )
+    begin_search(bounds[0], joint)
+    assert not any(state.searched_reduction_extents for state in states)
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_joint_search_that_leaves_the_arguments_changed_ends_the_call():
+    """No search may go on with what the candidates of this one wrote."""
+    kernel = helion.kernel(_store_twice_the_rows, static_shapes=False, backend="triton")
+    x = torch.empty(300, 64)
+    arg_sets = [(x, torch.empty(300, 64)), (x, torch.empty(400, 64))]
+    backend = get_backend_class("triton")
+    with (
+        _searches_on_cpu(),
+        patch.object(backend, "autotune", side_effect=_NotRestored("out")),
+        patch.object(backend, "after_failed_search", side_effect=AssertionError),
+        pytest.raises(_NotRestored),
+    ):
+        kernel.autotune_multi(arg_sets, cache_tag="rows")
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("aot", [False, True])
+def test_a_winner_is_saved_for_the_binding_that_its_search_left(
+    aot, tmp_path, monkeypatch
+):
+    """Nothing is launched for that: the code of the binding does not serve the
+    arguments.  A config that the binding refuses is not saved, since a later process
+    would stop at it, where it can search again."""
+    for name in ("HELION_CACHE_DIR", "HELION_AOT_DATA_DIR"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("HELION_AOT_MODE", "collect")
+    monkeypatch.delenv("HELION_SKIP_CACHE", raising=False)
+    make = AOTAutotuneCache if aot else LocalAutotuneCache
+    x = torch.empty(300, 64)
+    args = (x, torch.empty(400, 64))
+    hardware = HardwareInfo("cuda", "a GPU", "13.0", "sm90")
+    with (
+        _searches_on_cpu(),
+        patch("helion.autotuner.aot_cache.get_hardware_info", return_value=hardware),
+        patch.object(BoundKernel, "compile_config", side_effect=AssertionError),
+    ):
+        kernel = helion.kernel(
+            _store_twice_the_rows, static_shapes=False, backend="triton"
+        )
+        bound = kernel.bind(args)
+        left = make(BaseSearch(bound, args))
+        with patch.dict(os.environ, {"HELION_SKIP_CACHE": "1"}):
+            left._save_for_left_search(helion.Config(block_sizes=[32]))
+        assert make(BaseSearch(bound, args)).get() is None
+        left._save_for_left_search(helion.Config(block_sizes=[3]))
+        assert make(BaseSearch(bound, args)).get() is None
+        if aot:
+            # No other mode of this cache keeps what a search found.
+            left.mode = "measure"
+            left._save_for_left_search(helion.Config(block_sizes=[32]))
+            left.mode = "collect"
+            assert make(BaseSearch(bound, args)).get() is None
+        # (The ``put`` of another cache can run the config.)
+        with patch.object(AutotuneCacheBase, "put", side_effect=AssertionError):
+            AutotuneCacheBase._put_unlaunched(left, helion.Config(block_sizes=[32]))
+        # Another binding has saved its config, behind the reads above.
+        other_args = (torch.empty(40, 64), torch.empty(40, 64))
+        other = make(BaseSearch(kernel.bind(other_args), other_args))
+        other._save_for_left_search(helion.Config(block_sizes=[64]))
+        left._save_for_left_search(helion.Config(block_sizes=[32]))
+        for bind_args, rows in ((args, 32), (other_args, 64)):
+            saved = make(BaseSearch(kernel.bind(bind_args), bind_args)).get()
+            assert saved is not None and saved.block_sizes == [rows]
 
 
 @onlyBackends(["triton", "cute"])

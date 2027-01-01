@@ -90,6 +90,10 @@ from helion.autotuner.aot_structural_policy import policy_path
 from helion.autotuner.base_cache import AutotuneCacheBase
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.benchmark_provider import _ArgumentsLeftBinding
+from helion.autotuner.benchmark_provider import _require_arguments_stay
+from helion.autotuner.benchmark_provider import _SearchedCases
+from helion.autotuner.benchmark_provider import _searching_for
 from helion.autotuner.finite_search import FiniteSearch
 from helion.autotuner.heuristic_generator import PerformanceTarget
 from helion.autotuner.heuristic_generator import ShapeConfigData
@@ -4844,6 +4848,87 @@ def test_measure_mode_times_a_stored_config_as_the_kernel_compiles_it(
             cache._run_measure_fn_workflow()
         assert [config.block_sizes for config in compiled] == [[64]] * 4
         assert measured()[2:] == [{"block_sizes": [16]}, {"block_sizes": [32]}] * 2
+
+
+@onlyBackends(["triton", "cute"])
+def test_measure_mode_times_each_config_on_one_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A search goes on at another binding once a config sets its arguments apart from
+    the first one.  A measurement does not: with half of the configs under one key, a
+    heuristic would take the others for ones that this shape cannot run."""
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HELION_AOT_MODE", "measure")
+    args = (torch.arange(8, dtype=torch.float32),)
+    hardware = HardwareInfo("cuda", "CPU bookkeeping proof", "0", "sm100")
+
+    def benchmark(config: Config) -> SimpleNamespace:
+        _require_arguments_stay(bound)
+        return SimpleNamespace(perf=1.0)
+
+    with (
+        cpu_render_target(),
+        patch.object(aot_cache_module, "get_hardware_info", return_value=hardware),
+    ):
+        bound = cpu_bind(_explicit_aot_pointwise, args)
+        search = LFBOTreeSearch(bound, args)
+        search.benchmark_provider = Mock()
+        cache = AOTAutotuneCache(search)
+        for size in (16, 32):
+            config = Config(block_sizes=[size])
+            cache._add_tuned_config(bound.kernel.name, config, cache.shape_key)
+        with (
+            _searching_for(
+                Mock(
+                    spec=_SearchedCases,
+                    stay=lambda: False,
+                    tunes=lambda kernel: kernel is bound,
+                    cache=None,
+                )
+            ),
+            patch.object(search, "_prepare"),
+            patch.object(search, "benchmark", benchmark),
+        ):
+            assert len(cache.measure_all_configs()) == 2
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_search_without_a_config_to_measure_can_leave_its_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The measurement finds no config.  The search that follows is one like any other: it
+    leaves with the first code that does not serve its arguments, and launches none."""
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HELION_AOT_MODE", "measure")
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+    args = (torch.arange(8, dtype=torch.float32),)
+    hardware = HardwareInfo("cuda", "CPU bookkeeping proof", "0", "sm100")
+    launched: list[object] = []
+
+    def baseline(provider: LocalBenchmarkProvider) -> tuple[object, set[int], None]:
+        config = Config(block_sizes=[16])
+        launched.append(provider._compile_baseline_config(config))
+        return None, set(), None
+
+    with (
+        cpu_render_target(),
+        patch.object(aot_cache_module, "get_hardware_info", return_value=hardware),
+        patch.object(LocalBenchmarkProvider, "_compute_baseline", baseline),
+    ):
+        bound = cpu_bind(_explicit_aot_pointwise, args)
+        monkeypatch.setattr(bound.settings, "autotune_best_of_k", 1)
+        cache = AOTAutotuneCache(LFBOTreeSearch(bound, args))
+        searched = Mock(
+            spec=_SearchedCases,
+            stay=lambda: False,
+            cache=cache,
+            asked_by=lambda _: contextlib.nullcontext(),
+        )
+        with _searching_for(searched), pytest.raises(_ArgumentsLeftBinding):
+            cache.autotune()
+    assert not launched
 
 
 @onlyBackends(["triton", "cute"])
