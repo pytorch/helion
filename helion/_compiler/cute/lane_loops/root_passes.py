@@ -56,6 +56,7 @@ from .row_copies import separate_scan_stores
 from .row_copies import with_copies_apart
 from .split import interchange_lane_outside_serial_reductions
 from .split import sink_lane_loops_into_uniform_branches
+from .split import split_atomic_sweeps
 from .split import split_lane_loop_reductions
 from .tile_trips import serialize_tile_lane_trips
 
@@ -187,6 +188,12 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     }
     lane_uniform_names = _scalar_uniform_names(
         codegen.device_function.preamble, lane_argument_names, lane_rename_groups
+    )
+    split_atomic_sweeps(
+        fn.body,
+        lane_rename_groups,
+        fn.cute_state.uniform_comparison_marker,
+        uniform_names=lane_uniform_names,
     )
     # The passes below rewrite, validate or restore
     # ``_helion_lane_reduce`` markers and leave a body without

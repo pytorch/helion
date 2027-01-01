@@ -728,6 +728,90 @@ def test_an_atomic_with_barriers_around_it_is_refused_in_such_a_loop(kernel) -> 
         _code(kernel)
 
 
+def test_standalone_broadcast_under_a_disjoint_flag() -> None:
+    @helion.kernel(**_KERNEL)
+    def count_and_copy(x, counter, flag):
+        out = torch.zeros_like(x)
+        for row, col in hl.tile(x.shape):
+            if flag[0] > 0:
+                old = hl.atomic_add(counter, [0], 1)
+                out[row, col] = x[row, col] + old
+        return out
+
+    args = (torch.empty((8, 64)), torch.zeros(1, dtype=torch.int32), torch.ones(1))
+    bound = cpu_bind(count_and_copy, args)
+    with bound.env.without_storage_facts():
+        code = bound.to_code(
+            helion.Config(
+                block_sizes=[4, 32], num_threads=[4, 32], cute_vector_widths=[1, 1]
+            )
+        )
+    assert "_atomic_prev_smem" in code
+    assert _barriers_inside(code, ast.If, 1) == 2
+
+
+@pytest.mark.parametrize("loop", [False, True])
+def test_standalone_barrier_guards_the_loaded_condition(loop: bool) -> None:
+    @helion.kernel(**_KERNEL)
+    def release(z, flag, count, repeat: hl.constexpr):
+        for t in hl.tile(z.size(0)):
+            z[t] = 0
+            if repeat:
+                for _ in hl.grid(flag[0]):
+                    hl.atomic_add(count, [t], 1, sem="release")
+            elif flag[0] > 0:
+                hl.atomic_add(count, [t], 1, sem="release")
+
+    z = torch.ones(64, dtype=torch.int32)
+    count = torch.zeros_like(z)
+    args = z, z[:1].clone(), count, loop
+    bound = cpu_bind(release, args)
+    with bound.env.without_storage_facts():
+        code = bound.to_code(helion.Config(block_sizes=[64], num_threads=[64]))
+    execute_thread_program(code, args)
+    torch.testing.assert_close(count, torch.ones_like(count))
+    z.fill_(1)
+    count.zero_()
+    # The store precedes the flag load. A snapshot would change what
+    # the test reads. Reject this alias before any thread can wait.
+    with pytest.raises(ValueError, match="aliasing"):
+        execute_thread_program(code, (z, z[-1:], count, loop))
+    assert z.all() and not count.any()
+
+
+def test_standalone_release_under_a_disjoint_flag() -> None:
+    @helion.kernel(**_KERNEL)
+    def release(z, flag, count):
+        for t in hl.tile(z.size(0)):
+            z[t] = 0
+            if flag[0] > 0:
+                hl.atomic_add(count, [t], 1, sem="release")
+
+    z = torch.ones(64, dtype=torch.int32)
+    count = torch.zeros_like(z)
+    args = (z, z[:1].clone(), count)
+    bound = cpu_bind(release, args)
+    with bound.env.without_storage_facts():
+        code = bound.to_code(helion.Config(block_sizes=[64], num_threads=[64]))
+    assert _barriers_inside(code, ast.If, 1) == 1
+    execute_thread_program(code, args)
+    assert torch.equal(count, torch.ones_like(count))
+
+
+def test_standalone_loop_keeps_equal_loads_of_a_disjoint_bound() -> None:
+    # ids[c] varies by thread but both reads give the same value. Each
+    # thread runs the loop twice and reaches both iterations' barriers.
+    args = _arguments()
+    bound = cpu_bind(_two_from_a_loaded_place, args)
+    with bound.env.without_storage_facts():
+        code = bound.to_code(helion.Config(block_sizes=[8], num_threads=[8]))
+    assert _barriers_inside(code, ast.For, 2)
+    a, ids, x, out = args
+    execute_thread_program(code, args)
+    assert torch.equal(a, x)
+    assert torch.equal(out, x[torch.arange(8), ids][:, None].expand_as(out))
+
+
 @helion.kernel(**_KERNEL)
 def _two_halves_of_one_tensor(a, ids, x, out):
     # In a branch the walk over the accesses orders no two tensors on CuTe.

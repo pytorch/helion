@@ -88,8 +88,11 @@ HELION_ATOMIC_INDEXED_AXES_ATTR = "_helion_atomic_indexed_axes"
 # A loop that copies a row into an array of the thread's own registers and writes
 # nothing else (``scan_ops.cute_reread``).  ``lane_loops.row_copies`` places it.
 HELION_ROW_COPY_ATTR = "_helion_row_copy"
-# Root graph id and other arguments whose stores can overwrite the row.
+# Root id for a scan retry (None for a gather), and names whose stores
+# can overwrite the row at an unknown relative offset.
 HELION_ROW_COPY_ALIASES_ATTR = "_helion_row_copy_aliases"
+# The id of the FX call whose test or trip count may control a barrier.
+HELION_BARRIER_CONTROL_ATTR = "_helion_barrier_control"
 
 # The destination and a description of the broadcast slice pair walked
 # by this loop (memory_ops). The same threads own every iteration.

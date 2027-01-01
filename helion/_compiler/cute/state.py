@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from .host_zero_fills import ZeroFill
     from .idle_blocks import IdleTest
     from .iota_utils import FreeArangeLanes
+    from .loop_lengths import BarrierControl
     from .loop_lengths import DivergentCalls
     from .materialized_fission import MaterializedFissionPlan
     from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
@@ -372,6 +373,14 @@ class CuteCodegenState:
     gather_device_range_guards: dict[
         int, tuple[ast.AST | None, dict[str, int | None]]
     ] = dataclasses.field(default_factory=dict)
+    # Standalone rereads and the launch arguments that can overwrite them.
+    reread_writers: dict[torch.Tensor, set[torch.Tensor]] = dataclasses.field(
+        default_factory=dict
+    )
+    # Position of each source load whose gather may need to save the row.
+    gather_sites: dict[torch.fx.Node, tuple[list[ast.AST], tuple[ast.AST, ...]]] = (
+        dataclasses.field(default_factory=dict)
+    )
     # The storage byte behind a boolean load or dtype view.
     bool_storage_bytes: dict[torch.fx.Node, str] = dataclasses.field(
         default_factory=dict
@@ -418,6 +427,8 @@ class CuteCodegenState:
     # of a CTA take differently, and those of both that one more barrier can hang
     # (``loop_lengths.py``).
     divergent_calls: DivergentCalls | None = None
+    # A separate proof for conditional waits in code that has no input guards.
+    barrier_control: BarrierControl | None = None
     # ``loop_lengths._roots_that_hold``.
     roots_that_hold: frozenset[int] | None = None
     # The carried folds planned for the device loops (``carried_fold_lowering``):

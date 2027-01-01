@@ -55,6 +55,8 @@ from helion._compiler.cute.cache_policy_loads import CachePolicy
 from helion._compiler.cute.cutedsl_compat import readonly_packet_load_supported
 from helion._compiler.cute.fuse_fma import fuse_fma
 from helion._compiler.cute.lane_loops import root_passes
+from helion._compiler.cute.lane_loops.placement import ATOMIC_SWEEP_LANES
+from helion._compiler.cute.lane_loops.split import split_atomic_sweeps
 from helion._compiler.cute.packet_access import match_packet_access
 from helion._compiler.cute.sink_vector_loops import VloopSinkNotApplied
 from helion._compiler.cute.state import CuteRootPlans
@@ -71,6 +73,7 @@ from helion._testing import patch_target_facts
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import multi_shape_fingerprint
+from helion._testing.cute_thread_model import execute_thread_program
 from helion._testing.cute_vloop_sink_kernels import FRAGMENT_REDUCE
 from helion._testing.cute_vloop_sink_kernels import TWO_STAGE_REDUCE
 from helion._testing.cute_vloop_sink_kernels import _sink_config
@@ -998,41 +1001,257 @@ def _atomic_then_load_of_the_second_column(
     return out
 
 
-def test_a_load_of_a_later_lanes_element_after_the_atomics_runs_per_lane(
-    cpu_only: None,
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", cute_rng_stream="word0"
+)
+def _dropout_after_atomics(
+    x: torch.Tensor, count: torch.Tensor, seeds: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        keep = hl.rand([tile], seed=seeds[0]) > 0.1
+        hl.atomic_add(count, [tile], 1.0)
+        second = count[tile.begin + 1]
+        out[tile] = keep.to(torch.float32) * x[tile] * second
+    return out
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", cute_rng_stream="word0"
+)
+def _two_atomic_reads(
+    x: torch.Tensor, y: torch.Tensor, seeds: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        keep = hl.rand([tile], seed=seeds[0]) > 0.1
+        old = hl.atomic_add(x, [tile], 1.0)
+        one = x[tile.begin + 1]
+        old_y = hl.atomic_add(y, [tile], 2.0)
+        two = y[tile.begin + 2]
+        out[tile] = keep.to(torch.float32) * (old * one + old_y * two)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _packet_before_atomic(
+    x: torch.Tensor, count: torch.Tensor, before: torch.Tensor
+) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty_like(count)
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    for tile_n in hl.tile(n, block_size=block_n):
+        before[tile_n] = tile_n.index.to(torch.float32) * 3
+        old = hl.atomic_add(count, [tile_n], 1.0)
+        acc = old * count[tile_n.id * block_n + 1]
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc += torch.sum(x[tile_m, tile_n].to(torch.float32), dim=0)
+        out[tile_n] = acc
+    return out
+
+
+def _atomic_rows() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    x = ((torch.arange(1024 * 32) * 7 + 3) % 9 - 4).reshape(1024, 32).bfloat16()
+    count = torch.arange(1, 33).float()
+    expected = count * (count[1::16] + 1).repeat_interleave(16) + x.float().sum(0)
+    return x, count, expected
+
+
+@pytest.mark.parametrize(("threads", "width"), [(4, 4), (2, 4), (4, 1), (1, 16)])
+def test_a_load_of_a_later_lanes_element_waits_for_the_whole_tile(
+    cpu_only: None, threads: int, width: int
 ) -> None:
-    """KNOWN_GAPS.md, cute-load-behind-per-lane-atomics-reads-early-lanes:
-    ``second = count[tile_n.id * B + 1]`` after ``hl.atomic_add(count,
-    [tile_n], 1)``, four columns per thread.  The load stands in the
-    columns' lane loop behind each lane's atomic and barrier, so the first
-    lane loads the element that the second lane's atomic bumps before that
-    atomic runs, where the program loads it after every atomic of the
-    tile."""
-    x = torch.empty(1024, 1024, dtype=torch.bfloat16)
-    count = torch.empty(1024, dtype=torch.float32)
+    """Keep the old value of each atomic through the read of the second
+    element, including when a thread walks several vector packets."""
+    x, count, expected = _atomic_rows()
     code = _cpu_code(
         _atomic_then_load_of_the_second_column,
         (x, count),
+        **_sink_config(
+            block_sizes=[1024, 16], num_threads=[1, threads], vec=[1, width]
+        ),
+    )
+    _assert_defined_before_use(code)
+    assert "add = 1 + _BLOCK_SIZE_1 * tile_id" in code
+    if width > 1:
+        assert "_vsink_vec" in code
+    if width == 4:
+        assert "_cute_store_u32_vec" in code
+    for reverse in (False, True):
+        cells = count.clone()
+        run = execute_thread_program(code, (x, cells), reverse_threads=reverse)
+        torch.testing.assert_close(run.result, expected, atol=0, rtol=0)
+        torch.testing.assert_close(cells, count + 1)
+
+
+def test_an_earlier_packet_store_still_flushes_its_words(cpu_only: None) -> None:
+    x, count, expected = _atomic_rows()
+    before = torch.full_like(count, -5)
+    args = (x, count, before)
+    code = _cpu_code(
+        _packet_before_atomic,
+        args,
         **_sink_config(block_sizes=[1024, 16], num_threads=[1, 4], vec=[1, 4]),
     )
-    assert "add = 1 + _BLOCK_SIZE_1 * tile_id" in code
-    (loop,) = [
-        node
-        for node in ast.walk(ast.parse(code))
-        if isinstance(node, ast.For)
-        and isinstance(node.target, ast.Name)
-        and node.target.id == "vec_lane_1"
-        and any("cute.arch.atomic_add(" in ast.unparse(stmt) for stmt in node.body)
-    ]
-    lines = [ast.unparse(stmt) for stmt in loop.body]
-    atomic = next(i for i, line in enumerate(lines) if "atomic_add(" in line)
-    barrier = lines.index("cute.arch.sync_threads()")
-    load = next(
-        i
-        for i, line in enumerate(lines)
-        if line.startswith("second = (count.iterator + cutlass.Int32(add)")
+    assert "_cute_store_u32_vec(before.iterator" in code
+    run = execute_thread_program(code, args)
+    torch.testing.assert_close(run.result, expected, atol=0, rtol=0)
+    torch.testing.assert_close(before, torch.arange(32).float() * 3)
+
+
+def test_a_dropout_mask_survives_the_atomic_sweep(cpu_only: None) -> None:
+    x = torch.arange(1, 17).float()
+    count = 10 * x - 7
+    args = (x, count.clone(), torch.tensor([12345]))
+    code = _cpu_code(_dropout_after_atomics, args, block_sizes=[8], num_threads=[1])
+    assert code.count("keep = _helion_uniform_all") == 1
+    expected = x * (count[1::8] + 1).repeat_interleave(8)
+    expected[[1, 6, 14]] = 0
+    run = execute_thread_program(code, args)
+    torch.testing.assert_close(run.result, expected, atol=0, rtol=0)
+    torch.testing.assert_close(args[1], count + 1)
+
+
+def test_gather_row_survives_the_atomic_sweep(cpu_only: None) -> None:
+    @helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        cute_rng_stream="word0",
     )
-    assert atomic < barrier < load
+    def gather_after_atomics(x, count, index, seeds):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            keep = hl.rand([tile], seed=seeds[0]) > 0.1
+            saved = x[tile]
+            hl.atomic_add(count, [tile], 1.0)
+            second = count[tile.begin + 1]
+            x[tile] = 0.0
+            out[tile] = (
+                keep.to(torch.float32) * torch.gather(saved, 0, index[tile]) * second
+            )
+        return out
+
+    x = torch.arange(1, 9).float()
+    count = 10 * x - 7
+    args = (x.clone(), count.clone(), torch.arange(8).flip(0), torch.tensor([12345]))
+    code = _cpu_code(gather_after_atomics, args, block_sizes=[8], num_threads=[1])
+    assert code.count("for gather_pos in") == 1
+    assert "gather_row_lanes" not in code
+    expected = x.flip(0) * (count[1] + 1)
+    expected[[1, 6]] = 0
+    run = execute_thread_program(code, args)
+    assert torch.equal(run.result, expected)
+    assert torch.equal(args[0], torch.zeros_like(x))
+    assert torch.equal(args[1], count + 1)
+
+
+def test_an_atomic_sweep_keeps_distinct_rows(cpu_only: None) -> None:
+    @helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        cute_rng_stream="word0",
+    )
+    def gather_after_atomics(x, count, index, seeds):
+        out = torch.empty_like(x)
+        for row, col in hl.tile(x.shape):
+            keep = hl.rand([row, col], seed=seeds[0]) > 0.1
+            saved = x[row, col]
+            hl.atomic_add(count, [row, col], 1.0)
+            second = count[row.begin + 1, col]
+            x[row, col] = index[row, col].float()
+            out[row, col] = (
+                keep.to(torch.float32)
+                * torch.gather(saved, 1, x[row, col].long())
+                * second[None, :]
+            )
+        return out
+
+    x = torch.arange(1, 17).float().view(2, 8)
+    count = 10 * x - 7
+    args = (
+        x.clone(),
+        count.clone(),
+        torch.arange(8).flip(0).repeat(2, 1),
+        torch.tensor([12345]),
+    )
+    code = _cpu_code(gather_after_atomics, args, block_sizes=[2, 8], num_threads=[1, 8])
+    assert "gather_row" in code
+    assert "gather_row_lanes" not in code
+    expected = x.flip(1) * (count[1] + 1)
+    expected.view(-1)[[1, 6, 14]] = 0
+    run = execute_thread_program(code, args)
+    assert torch.equal(run.result, expected)
+    assert torch.equal(args[0], args[2].float())
+    assert torch.equal(args[1], count + 1)
+
+
+def test_compare_exchange_keeps_the_old_integer_through_the_sweep(
+    cpu_only: None,
+) -> None:
+    @helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        cute_rng_stream="word0",
+    )
+    def compare_exchange(count, seeds):
+        out = torch.empty_like(count)
+        for tile in hl.tile(count.size(0)):
+            keep = hl.rand([tile], seed=seeds[0]) > 0.1
+            old = hl.atomic_cas(count, [tile], 1, 2)
+            second = count[tile.begin + 1]
+            out[tile] = keep.to(torch.int64) * old + second
+        return out
+
+    count = torch.arange(8) + 2**40 + 1
+    count[1] = 1
+    args = (count.clone(), torch.tensor([12345]))
+    code = _cpu_code(compare_exchange, args, block_sizes=[8], num_threads=[1])
+    assert "old_lanes = cute.make_rmem_tensor(8, cutlass.Int64)" in code
+    expected = count + 2
+    expected[[1, 6]] = 2
+    run = execute_thread_program(code, args)
+    assert torch.equal(run.result, expected)
+    count[1] = 2
+    assert torch.equal(args[0], count)
+
+
+@pytest.mark.parametrize("lane", ["lane", "removed_lane"])
+def test_unplaced_atomic_sweep_is_reported(lane: str) -> None:
+    body = ast.parse("for lane in range(2):\n    if enabled:\n        update()")
+    (update,) = [stmt for stmt in ast.walk(body) if isinstance(stmt, ast.Expr)]
+    setattr(update, ATOMIC_SWEEP_LANES, {lane})
+    with pytest.raises(helion.exc.BackendUnsupported, match="atomic sweep"):
+        split_atomic_sweeps([*body.body], {}, None)
+
+
+def test_two_atomic_sweeps_preserve_both_old_values_and_masks(cpu_only: None) -> None:
+    x = torch.arange(1, 14).float()
+    y = 10 * x - 7
+    args = (x.clone(), y.clone(), torch.tensor([12345]))
+    code = _cpu_code(_two_atomic_reads, args, block_sizes=[8], num_threads=[1])
+    first = (x[1::8] + 1).repeat_interleave(8)[:13]
+    second = (y[2::8] + 2).repeat_interleave(8)[:13]
+    expected = x * first + y * second
+    expected[[1, 6]] = 0
+    run = execute_thread_program(code, args)
+    torch.testing.assert_close(run.result, expected, atol=0, rtol=0)
+    torch.testing.assert_close(args[0], x + 1)
+    torch.testing.assert_close(args[1], y + 2)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_column_sum_observes_the_updated_second_element() -> None:
+    x, count, expected = _atomic_rows()
+    args = (x.to(DEVICE), count.to(DEVICE))
+    config = _sink_config(block_sizes=[1024, 16], num_threads=[1, 4], vec=[1, 4])
+    _, out = code_and_output(_atomic_then_load_of_the_second_column, args, **config)
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(args[1].cpu(), count + 1)
 
 
 def test_a_gathered_value_is_not_recomputed_after_the_atomic(cpu_only: None) -> None:

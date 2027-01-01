@@ -41,10 +41,13 @@ the DSL folds two integer constants as Python does.
 from __future__ import annotations
 
 import ast
+import ctypes
 import inspect
 import itertools
 import math
 import operator
+import re
+import struct
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -58,6 +61,46 @@ from .cute_cta_emulator import _numeric_extremum
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing_extensions import Self
+
+
+class _Uint32(int):
+    def __new__(cls, value: int) -> Self:
+        return int.__new__(cls, int(value) & 0xFFFFFFFF)
+
+
+class _Float32(float):
+    def __new__(cls, value: float) -> Self:
+        # An explicit cast rounds even when the next operation widens
+        # again (a double product passed through .float() to an atomic).
+        return float.__new__(cls, ctypes.c_float(value).value)
+
+    def bitcast(self, target: type) -> _Uint32:
+        assert target is _Uint32
+        return _Uint32(struct.unpack("I", struct.pack("f", self))[0])
+
+
+class _Uint16(int):
+    mlir_type = torch.uint16
+
+    def bitcast(self, target: object) -> float:
+        assert target is _bfloat16
+        return struct.unpack("f", struct.pack("I", self << 16))[0]
+
+
+def _bfloat16(value: float) -> float:
+    return torch.tensor(value, dtype=torch.bfloat16).item()
+
+
+def _multiply_word(
+    args: tuple[int], *, asm: str, constraints: str, dtype: type, is_pure: bool
+) -> int:
+    """One high or low word of a Philox round's unsigned product."""
+    match = re.search(r"mul\.(lo|hi)\.u32 product, (\d+), operand1;", asm)
+    assert is_pure and constraints == "=l,l" and match is not None
+    (word,) = args
+    product = (word & 0xFFFFFFFF) * int(match[2])
+    return product >> 32 if match[1] == "hi" else product & 0xFFFFFFFF
 
 
 class ThreadProgramRun(NamedTuple):
@@ -304,19 +347,24 @@ def execute_thread_program(
     *,
     reverse_ctas: bool = False,
     reverse_threads: bool = False,
+    members: tuple[torch.Tensor, ...] = (),
 ) -> ThreadProgramRun:
     """Call the wrapper of ``source`` with ``inputs``, running the kernel
-    for every launched CTA and thread in turn."""
+    for every launched CTA and thread in turn. Only addresses of ``members``
+    are valid for pointer-table accesses."""
     stored: dict[tuple[int, int], list[float]] = {}
     current: dict[str, tuple[int, ...]] = {"block": (0, 0, 0), "thread": (0, 0, 0)}
     launches: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
 
     class Pointer:
-        def __init__(self, tensor: torch.Tensor, offset: int = 0) -> None:
+        def __init__(
+            self, tensor: torch.Tensor, offset: int = 0, *, member: bool = False
+        ) -> None:
             self.tensor, self.offset = tensor, int(offset)
+            self.member = member
 
         def __add__(self, offset: int) -> Pointer:
-            return Pointer(self.tensor, self.offset + int(offset))
+            return Pointer(self.tensor, self.offset + int(offset), member=self.member)
 
         def _element(self) -> tuple[torch.Tensor, int]:
             tensor = self.tensor
@@ -335,13 +383,24 @@ def execute_thread_program(
 
         def load(self) -> float:
             storage, offset = self._element()
-            return storage[offset].item()
+            value = storage[offset].item()
+            if self.member and storage.dtype in (torch.uint8, torch.uint32):
+                # The DSL returns signed native registers for these pointers.
+                width = 1 << torch.iinfo(storage.dtype).bits
+                return value - width if value >= width // 2 else value
+            return value
 
         def store(self, value: float) -> None:
             storage, offset = self._element()
             key = (self.tensor.untyped_storage().data_ptr(), offset)
             stored.setdefault(key, []).append(float(value))
             storage[offset] = value
+
+    addresses = {tensor.data_ptr(): tensor for tensor in members}
+
+    def make_ptr(dtype: object, address: int, space: str) -> Pointer:
+        assert space == "gmem"
+        return Pointer(addresses[address], member=True)
 
     class TensorArgument:
         def __init__(self, tensor: torch.Tensor) -> None:
@@ -364,6 +423,26 @@ def execute_thread_program(
     def fmax(left: float, right: float, *, nan: bool) -> float:
         assert not math.isnan(left) and not math.isnan(right)
         return max(left, right)
+
+    def atomic_cas(pointer: Pointer, *, cmp: int, val: int, sem: str) -> float:
+        old = pointer.load()
+        if old == cmp:
+            pointer.store(val)
+        return old
+
+    def vector_load(
+        pointer: Pointer, vector: tuple[list[int], torch.dtype]
+    ) -> list[int]:
+        (width,), dtype = vector
+        storage, offset = pointer._element()
+        assert storage.dtype is torch.bfloat16 and dtype is torch.uint16
+        assert offset + width <= storage.numel()
+        return storage[offset : offset + width].view(dtype).tolist()
+
+    def vector_store(pointer: Pointer, words: list[int]) -> None:
+        assert pointer.tensor.dtype is torch.float32
+        for i, word in enumerate(words):
+            (pointer + i).store(struct.unpack("f", struct.pack("I", word))[0])
 
     def launcher(
         function: Callable[..., Any],
@@ -435,6 +514,8 @@ def execute_thread_program(
         body.append(node)
     namespace: dict[str, Any] = {
         "torch": torch,
+        # A persistent grid runs all of its tiles on one simulated SM.
+        "helion": SimpleNamespace(runtime=SimpleNamespace(get_num_sm=lambda device: 1)),
         "operator": operator,
         "_source_module": source_module,
         "_cute_numeric_extremum": _numeric_extremum,
@@ -442,10 +523,17 @@ def execute_thread_program(
         "_cute_checked_block_dims": checked_thread_block_dims,
         "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
         "cutlass": SimpleNamespace(
+            BFloat16=_bfloat16,
+            Uint16=_Uint16,
+            Int8=lambda value: (int(value) + 128) % 256 - 128,
+            Uint32=_Uint32,
+            Uint64=lambda value: int(value) % (1 << 64),
+            Uint8=lambda value: int(value) % 256,
+            Int16=lambda value: (int(value) + 32768) % 65536 - 32768,
             Int32=int,
             Int64=int,
-            Float32=float,
-            BFloat16=float,
+            Float32=_Float32,
+            Float64=float,
             Boolean=bool,
             range_constexpr=range,
         ),
@@ -456,7 +544,11 @@ def execute_thread_program(
                 thread_idx=lambda: current["thread"],
                 atomic_add=atomic_add,
                 fmax=fmax,
+                atomic_cas=atomic_cas,
+                load=vector_load,
             ),
+            make_ptr=make_ptr,
+            AddressSpace=SimpleNamespace(gmem="gmem"),
             crd2idx=lambda place, layout: sum(map(operator.mul, place, layout.stride)),
             # A thread's own array of one dimension, which starts with zeros here.
             make_rmem_tensor=lambda size, dtype: (
@@ -471,6 +563,11 @@ def execute_thread_program(
         ),
         "_default_cute_launcher": launcher,
         "_grouped_reduce": _grouped_reduce,
+        "ir": SimpleNamespace(
+            VectorType=SimpleNamespace(get=lambda shape, dtype: (shape, dtype))
+        ),
+        "_cute_store_u32_vec": vector_store,
+        "_cute_inline_asm_elementwise": _multiply_word,
         "_warp_reduction": _warp_reduction,
         "_mod": _mod,
         "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),

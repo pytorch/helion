@@ -71,6 +71,8 @@ class CuteScalarLoadSite:
 
 
 CUTE_SCALAR_LOAD_SITE_META = "cute_scalar_load_site"
+# The lanes of the preceding store that must finish before an index load.
+CUTE_GATHER_INDEX_BARRIER = "cute_gather_index_barrier"
 
 
 @dataclasses.dataclass(frozen=True)

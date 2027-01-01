@@ -110,6 +110,8 @@ from .state import cute_env_state
 from .view_ops import _may_write_loaded_tensor
 from .view_ops import calls_are_checked
 from .view_ops import no_call_is_asked
+from .view_ops import nodes_run_by
+from .view_ops import record_reread_writer
 from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
@@ -516,20 +518,6 @@ def _is_elementwise(target: object) -> bool:
     )
 
 
-def _run_by(state: CodegenState, nodes: Iterable[Node]) -> Iterator[Node]:
-    """``nodes`` and those of the loops and branches that they run with this config."""
-    from ..device_ir import control_flow_child_graph_ids
-
-    for node in nodes:
-        yield node
-        children = control_flow_child_graph_ids(node)
-        if node.target is _if:
-            taken = state.device_function.constexpr_taken_graph_id(node)
-            children = children if taken is None else (taken,)
-        for graph_id in children:
-            yield from _run_by(state, state.get_graph(graph_id).graph.nodes)
-
-
 def _lie_apart(evaluator: _Evaluator, load: Node, store: Node) -> bool:
     """Whether ``store`` writes no element that ``load`` read, in one iteration of the
     loops around the two, which access one storage.
@@ -767,14 +755,15 @@ def _stores_before_reread(
     A call may pass the memory of ``x`` for another argument ``y``. Their
     fake storages say nothing about their relative offsets. A serial scan
     can order these accesses in one lane nest (``_scan_through_views``).
-    A copy already needed for another write is still refused beside them.
+    A copy already needed for another write is refused beside them
+    unless the standalone launcher checks the other writers.
     Memory that is stored through a stack tensor is none that the kernel
     loads (``hl.store``)."""
     reader, root = state.fx_node, state.codegen.current_root_graph_info
     assert reader is not None and root is not None
     env = CompileEnvironment.current()
     proof = None if calls_are_checked(env) else no_call_is_asked
-    run = _run_by(state, root.graph.nodes)
+    run = nodes_run_by(state.codegen, root.graph.nodes)
     writes = {
         node
         for node in run
@@ -786,6 +775,13 @@ def _stores_before_reread(
 
     evaluator = state.device_function._config_evaluator()
     others = {store for store in writes if _storage(store) is not _storage(load)}
+    if others and not calls_are_checked(env):
+        # A disjoint pair of the binding stays disjoint at launch: the
+        # wrapper supplies a snapshot when the call overlaps the row.
+        for other in others:
+            record_reread_writer(state.codegen, load, other)
+        writes -= others
+        others = set()
     stores = {
         store for store in writes - others if not _lie_apart(evaluator, load, store)
     }
@@ -803,7 +799,7 @@ def _stores_before_reread(
         return check_views()
     nodes = list(reader.graph.nodes)
     here = nodes.index(reader)
-    between = _run_by(state, nodes[nodes.index(load) + 1 : here])
+    between = nodes_run_by(state.codegen, nodes[nodes.index(load) + 1 : here])
     if stores.isdisjoint(between):
         block_id = env.canonical_block_id(axis.block_id)
         if block_id not in _cute_lane_blocks(state.codegen):
@@ -920,7 +916,7 @@ def _lanes_find_the_loaded_row(
     others = (stores - results) & (ahead | behind)
     if not others:
         return True
-    reduces = any(map(is_reduction, _run_by(state, root.graph.nodes)))
+    reduces = any(map(is_reduction, nodes_run_by(state.codegen, root.graph.nodes)))
     held = HeldByLanes(state, axis)
     for write in others:
         repeated = write in behind and (reduces or write in ahead)
@@ -1021,8 +1017,8 @@ def _around_in_the_lanes(
         caller = callers.get(current.graph)
         tiles = None if caller is None else _tile_loop_graph_id(state, caller, block_id)
         alone = caller is not None and caller.target is not _if and tiles is None
-        ahead.update(_run_by(state, nodes if alone else nodes[:at]))
-        behind.update(_run_by(state, nodes if alone else nodes[at + 1 :]))
+        ahead.update(nodes_run_by(state.codegen, nodes if alone else nodes[:at]))
+        behind.update(nodes_run_by(state.codegen, nodes if alone else nodes[at + 1 :]))
         if tiles is not None:
             graph_id = tiles
             break
@@ -1089,7 +1085,7 @@ def _ahead_of_branches(
         ahead = itertools.takewhile(
             lambda n, last=node: n is not last, node.graph.nodes
         )
-        if not stores.isdisjoint(_run_by(state, ahead)):
+        if not stores.isdisjoint(nodes_run_by(state.codegen, ahead)):
             break
         node = caller
         if state.device_function.constexpr_taken_graph_id(node) is not None:
@@ -1132,6 +1128,75 @@ def _can_lift_scan_copy(
     # stream's copy can precede this one. The store check already
     # established that no earlier write reaches this load.
     return all(map(_is_movable, body[:at]))
+
+
+def row_copy_position(
+    state: CodegenState, body: list[ast.AST], before: tuple[ast.AST, ...]
+) -> int:
+    """Insert the row where its source was loaded, before a possible write."""
+    grid = state.codegen.current_grid_state
+    assert grid is not None and grid.hoist_parent_statements is not None
+    if grid.undistributable_lane_vars & grid.constexpr_lane_vars:
+        # The lanes of a slice around a vector of rows, which no pass takes apart: each
+        # would copy the row again behind the stores of the lanes before it::
+        #
+        #     for synthetic_lane_2 in cutlass.range_constexpr(4):
+        #         for vec_lane_0 in cutlass.range_constexpr(4):
+        #             for reread_i in range(32): ...
+        #             x....store(...)
+        #             z....store(...)  # an element of the slice for each lane
+        #
+        # The row is none of that slice's.  A slice with a sorted or scanned row for each
+        # of its elements has no ``reduction_loops`` slot, and so no register tile: a
+        # sort gives values and indices, in which the slice's dim counts twice, and a
+        # scan takes no such loop at all (``ReductionRoller.should_go_in_inner_graph``).
+        raise RegisterTileUnsupported("a row that the loop stores to is copied")
+    # Behind what stood ahead of the load and still does: a packet of a later load takes
+    # the definitions that it needs out of a loop's body.
+    ahead = set(map(id, before))
+    return max((i for i, node in enumerate(body, 1) if id(node) in ahead), default=0)
+
+
+def emit_row_copy(
+    state: CodegenState,
+    body: list[ast.AST],
+    at: int,
+    row: str,
+    step: str,
+    extent: int | str,
+    dtype: str,
+    value: str,
+    aliases: set[str],
+    *,
+    retry_scan: bool = False,
+) -> None:
+    """Save a guarded row once per thread. Only a scan has an alternative
+    layout to retry if the lane passes cannot order an aliasing store.
+    """
+    grid = state.codegen.current_grid_state
+    assert grid is not None and grid.hoist_parent_statements is not None
+    copy = statement_from_string(
+        f"for {step} in range(cutlass.Int32(0), cutlass.Int32({extent}), cutlass.Int32(1)):\n"
+        f"    {row}[{step}] = {value}"
+    )
+    # Both kinds use the same row storage and repetition checks. Scans
+    # have their own placement across branches in _ahead_of_branches.
+    setattr(copy, HELION_ROW_COPY_ATTR, "scan" if retry_scan else "gather")
+    if aliases:
+        root = state.codegen.current_root_graph_info
+        assert root is not None
+        setattr(
+            copy,
+            HELION_ROW_COPY_ALIASES_ATTR,
+            (root.graph_id if retry_scan else None, aliases),
+        )
+    body.insert(at, copy)
+    declaration = statement_from_string(
+        f"{row} = cute.make_rmem_tensor({extent}, {dtype})"
+    )
+    # Not in the body, where each loop over a thread's lanes would repeat it along with
+    # all that reads it.
+    grid.hoist_parent_statements.append(declaration)
 
 
 def cute_reread(
@@ -1186,40 +1251,14 @@ def cute_reread(
     stores = _stores_before_reread(state, load.node, axis, k, onward)
     if not stores:
         return in_memory
-    grid = state.codegen.current_grid_state
-    assert grid is not None and grid.hoist_parent_statements is not None
-    if grid.undistributable_lane_vars & grid.constexpr_lane_vars:
-        # The lanes of a slice around a vector of rows, which no pass takes apart: each
-        # would copy the row again behind the stores of the lanes before it::
-        #
-        #     for synthetic_lane_2 in cutlass.range_constexpr(4):
-        #         for vec_lane_0 in cutlass.range_constexpr(4):
-        #             for reread_i in range(32): ...
-        #             x....store(...)
-        #             z....store(...)  # an element of the slice for each lane
-        #
-        # The row is none of that slice's.  A slice with a sorted or scanned row for each
-        # of its elements has no ``reduction_loops`` slot, and so no register tile: a
-        # sort gives values and indices, in which the slice's dim counts twice, and a
-        # scan takes no such loop at all (``ReductionRoller.should_go_in_inner_graph``).
-        raise RegisterTileUnsupported("a row that the loop stores to is copied")
-    # Behind what stood ahead of the load and still does: a packet of a later load takes
-    # the definitions that it needs out of a loop's body.
-    ahead = set(map(id, load.ahead))
-    at = max(
-        (i for i, node in enumerate(load.statements, 1) if id(node) in ahead), default=0
-    )
+    at = row_copy_position(state, load.statements, load.ahead)
     names = set(ReadWrites.from_ast(ast.parse(in_memory("0"))).reads)
     body, at = _ahead_of_branches(state, load, stores, at, names)
     aliases = {w for w in stores if _storage(w) is not _storage(load.node)}
     row = state.device_function.new_var("reread_row", dce=False)
     step = state.device_function.new_var("reread_i")
     value = in_memory(step, guarded=body is load.statements)
-    copy = statement_from_string(
-        f"for {step} in range(cutlass.Int32(0), cutlass.Int32({axis.extent}), cutlass.Int32(1)):\n"
-        f"    {row}[{step}] = {value}"
-    )
-    setattr(copy, HELION_ROW_COPY_ATTR, True)
+    written: set[str] = set()
     if aliases:
         # Calls to tensor_arg register arguments in graph order, even
         # though the barrier pass needs only the set of names.
@@ -1229,11 +1268,12 @@ def cute_reread(
             raise ScanViewsUnplaced(root.graph_id)
         written = {
             state.device_function.tensor_arg(cast("Node", w.args[0]).meta["val"]).name
-            for w in _run_by(state, root.graph.nodes)
+            for w in nodes_run_by(state.codegen, root.graph.nodes)
             if w in aliases
         }
-        setattr(copy, HELION_ROW_COPY_ALIASES_ATTR, (root.graph_id, written))
-    body.insert(at, copy)
+    emit_row_copy(
+        state, body, at, row, step, axis.extent, dtype, value, written, retry_scan=True
+    )
     if onward is not None and any(
         not _same_elements(load.node, write) for write in stores
     ):
@@ -1254,12 +1294,6 @@ def cute_reread(
                         stmt.value.body = element
                     else:
                         stmt.value = element
-    declaration = statement_from_string(
-        f"{row} = cute.make_rmem_tensor({axis.extent}, {dtype})"
-    )
-    # Not in the body, where each loop over a thread's lanes would repeat it along with
-    # all that reads it.
-    grid.hoist_parent_statements.append(declaration)
     return lambda position: f"{row}[{position}]"
 
 

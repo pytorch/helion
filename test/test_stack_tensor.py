@@ -492,9 +492,9 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
         self.assertTrue(torch.all(backing[8:] == -37))
         backing.fill_(-37)
-        with self.assertRaisesRegex(Exception, "TYPE_UNSTABLE_JOIN"):
-            code_and_output(joined, (*args, False))
-        self.assertTrue(torch.all(backing == -37))
+        _, result = code_and_output(joined, (*args, False))
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        self.assertTrue(torch.all(backing[8:] == -37))
 
     @onlyBackends(["cute"])
     def test_unsigned_member_and_lane_loop_use_the_reduction_producer(self):
@@ -594,26 +594,30 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(result, values[0].long().expand_as(result))
 
     @onlyBackends(["cute"])
-    def test_runtime_unsigned_member_mask_keeps_its_existing_join(self):
+    def test_runtime_unsigned_member_mask_and_partial_tile(self):
         @helion.kernel(autotune_effort="none", static_shapes=True)
         def masked(member, ptr, flags, output):
             for tile in hl.tile(member.size(0), block_size=8):
                 bank = hl.stacktensor_like(member, ptr[0])
                 word = hl.load(bank, [tile], extra_mask=flags[tile])
-                output[tile] = word.to(torch.int64)
+                output[tile, 0] = word.to(torch.int64)
+                output[tile, 1] = bank[tile].to(torch.int64)
 
-        member = torch.arange(248, 256, dtype=torch.uint8, device=DEVICE)
-        ptr = torch.tensor([member.data_ptr()], dtype=torch.uint64, device=DEVICE)
-        flags = torch.tensor([True, False] * 4, device=DEVICE)
-        output = torch.full((10,), -37, dtype=torch.int64, device=DEVICE)
-        with self.assertRaisesRegex(Exception, "TYPE_UNSTABLE_JOIN") as raised:
-            code_and_output(masked, (member, ptr, flags, output[:8]))
-        self.assertIn("Int8", str(raised.exception))
-        self.assertIn("Uint8", str(raised.exception))
-        torch.testing.assert_close(output, torch.full_like(output, -37))
+        for dtype in (torch.uint8, torch.uint32):
+            top = torch.iinfo(dtype).max
+            words = top - torch.arange(13, device=DEVICE)
+            member = words.to(dtype)
+            ptr = torch.tensor([member.data_ptr()], dtype=torch.uint64, device=DEVICE)
+            flags = words % 2 == 0
+            output = torch.full((16, 2), -37, dtype=torch.int64, device=DEVICE)
+            expected = output.clone()
+            expected[:13, 0] = torch.where(flags, words, 0)
+            expected[:13, 1] = words
+            code_and_output(masked, (member, ptr, flags, output[:13]))
+            torch.testing.assert_close(output, expected)
 
     @onlyBackends(["cute"])
-    def test_raw_member_selects_keep_their_carrier_but_numeric_uses_are_unsigned(self):
+    def test_raw_member_selects_and_numeric_uses_are_unsigned(self):
         @helion.kernel(autotune_effort="none", static_shapes=True)
         def observe(example, ptr, other, out, kind: hl.constexpr):
             for tile in hl.tile(example.numel(), block_size=8):
@@ -645,17 +649,12 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
         for kind in ("raw-pair", "mixed-pair", "where", "sum", "maximum", "argmax"):
             other = ordinary.to(torch.int8) if kind == "where" else ordinary
             backing = torch.full((9, 2), -917, device=DEVICE, dtype=torch.int64)
-            if kind == "mixed-pair":
-                with self.assertRaisesRegex(Exception, "TYPE_UNSTABLE_JOIN") as error:
-                    code_and_output(observe, (words, ptr, other, backing[:8], kind))
-                self.assertIn("Int8", str(error.exception))
-                self.assertIn("Uint8", str(error.exception))
-                torch.testing.assert_close(backing, torch.full_like(backing, -917))
-                continue
             code_and_output(observe, (words, ptr, other, backing[:8], kind))
             correct = torch.full_like(backing, -917)
             if kind == "raw-pair":
                 correct[:8] = torch.stack((words, words), -1)
+            elif kind == "mixed-pair":
+                correct[:8] = torch.stack((words, ordinary), -1)
             elif kind == "where":
                 correct[:8, 0] = torch.where(
                     torch.arange(8, device=DEVICE) % 2 == 0, words, other

@@ -357,8 +357,7 @@ class CuteHandlerOpOverrides(HandlerOpOverrides):
         selected: bool,
     ) -> str | None:
         if name == "bitwise_right_shift":
-            # An unsigned pointer-table member word that the kernel holds
-            # signed is shifted in its own type (``_unsigned_binary``).
+            # Shift the member in its declared width.
             converted = self._unsigned_binary(handler, name, x, y)
             if converted is not None:
                 return converted
@@ -397,11 +396,8 @@ class CuteHandlerOpOverrides(HandlerOpOverrides):
         other: object,
         dtype: torch.dtype,
     ) -> str | None:
-        # A kernel whose unsigned pointer-table members keep their signed
-        # words (``uses_unsigned_member_values``) computes on a member in the
-        # DSL's type of its read, a signed integer: a shift of one takes
-        # that type (``_unsigned_binary``), and a select of it and of a
-        # ``cutlass.Uint32`` zero did not compile (TYPE_UNSTABLE_JOIN).
+        # An operation on an unsigned member can still have a promoted
+        # carrier (for example a shift by a literal). Match its other arm.
         env = CompileEnvironment.current()
         if dtype.is_signed or not cute_env_state(env).uses_unsigned_member_values:
             return None

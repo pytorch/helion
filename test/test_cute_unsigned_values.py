@@ -47,6 +47,7 @@ from helion._compiler.packed_values import _OWN_PLACES
 from helion._compiler.packed_values import refuse_packed_operations
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_thread_model import execute_thread_program
 from helion._testing.unsigned_value_kernels import CROSS_WARP
 from helion._testing.unsigned_value_kernels import ROW_FRAGMENTS
 from helion._testing.unsigned_value_kernels import SERIAL_RESCAN
@@ -259,17 +260,73 @@ def test_element_reads_of_an_unsigned_tensor_are_cast_to_its_dtype(
     assert len(loads) == 2
     assert all(load.startswith(f"cutlass.{cutlass_name}((") for load in loads)
     # The element of a stack tensor: a pointer made from a table's entry.
-    # A uint8 or uint32 member that the kernel computes on keeps its
-    # signed word, which is restored where it is computed on.
     element = rf"= cutlass\.{cutlass_name}\(\(cute\.make_ptr\(cutlass\.{cutlass_name}, "
-    held = 1 if cutlass_name == "Uint64" else 0
-    assert len(re.findall(element, _code("stack", cutlass_name))) == held
+    assert len(re.findall(element, _code("stack", cutlass_name))) == 1
     if cutlass_name == "Uint8":
         return  # no atomic takes 8-bit elements
     # The element of a host vector that an atomic over an ``hl.arange`` index
     # takes for each entry: the DSL picks the unsigned maximum by its type.
     operand = rf"val=cutlass\.{cutlass_name}\(x\[_tensor_index_i\]\), "
     assert len(re.findall(operand, _code("arange_atomic", cutlass_name))) == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.uint32])
+def test_unsigned_pointer_selection_with_a_mask_and_a_tail(dtype: torch.dtype) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def select(example, pointers, other, enabled, out):
+        for tile in hl.tile(example.size(0), block_size=8):
+            bank = hl.stacktensor_like(example, pointers[1])
+            word = hl.load(bank, [tile], extra_mask=enabled[tile])
+            out[tile, :] = hl.join(word, other[tile]).long()
+
+    words = torch.iinfo(dtype).max - torch.arange(13)
+    member = words.to(dtype)
+    example = torch.zeros_like(member)
+    pointers = torch.tensor([example.data_ptr(), member.data_ptr()], dtype=torch.uint64)
+    other = (words - 5).to(dtype)
+    enabled = words % 2 == 0
+    backing = torch.full((16, 2), -37)
+    args = (example, pointers, other, enabled, backing[:13])
+    bound = cpu_bind(select, args)
+    code = bound.to_code(bound.config_spec.default_config())
+    carrier = f"cutlass.Uint{torch.iinfo(dtype).bits}"
+    (read,) = [line for line in code.splitlines() if "cute.make_ptr(" in line]
+    assert f"{carrier}((cute.make_ptr(" in read and f"else {carrier}(0)" in read
+    run = execute_thread_program(code, args, members=(member,))
+    assert len(run.stored) == 26 and all(len(v) == 1 for v in run.stored.values())
+    expected = torch.stack((torch.where(enabled, words, 0), other.long()), dim=1)
+    assert torch.equal(backing[:13], expected)
+    assert torch.all(backing[13:] == -37)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.uint32])
+def test_masked_member_copy_through_selected_pointers(dtype: torch.dtype) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def copy(example, pointers, enabled):
+        for tile in hl.tile(example.size(0), block_size=8):
+            src = hl.stacktensor_like(example, pointers[1])
+            dst = hl.stacktensor_like(example, pointers[2])
+            dst[tile] = hl.load(src, [tile], extra_mask=enabled[0])
+
+    words = torch.iinfo(dtype).max - torch.arange(13)
+    member = words.to(dtype)
+    example = torch.zeros_like(member)
+    backing = torch.full((16,), 37, dtype=dtype)
+    dest = backing[1:14]
+    pointers = torch.tensor(
+        [value.data_ptr() for value in (example, member, dest)], dtype=torch.uint64
+    )
+    enabled = torch.tensor([True])
+    args = (example, pointers, enabled)
+    bound = cpu_bind(copy, args)
+    code = bound.to_code(bound.config_spec.default_config())
+    for live in (True, False):
+        enabled.fill_(live)
+        run = execute_thread_program(code, args, members=(member, dest))
+        assert len(run.stored) == 13 and all(len(v) == 1 for v in run.stored.values())
+        expected = torch.full((16,), 37, dtype=torch.int64)
+        expected[1:14] = words if live else 0
+        assert torch.equal(backing.long(), expected)
 
 
 def _gather_reads(cutlass_name: str) -> tuple[str, str]:

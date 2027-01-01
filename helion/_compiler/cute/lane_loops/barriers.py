@@ -200,6 +200,7 @@ from ...ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from ...ast_read_writes import ReadWrites
 from ...program_id import PersistentPhase
 from ...program_id import selects_a_root_loop
+from .._ast_pass_utils import HELION_ROW_COPY_ALIASES_ATTR
 from .._ast_pass_utils import HELION_STORE_SLICE_LOOP_ATTR
 from .._ast_pass_utils import _backward_slice
 from .._ast_pass_utils import call_path_str
@@ -1593,6 +1594,11 @@ def add_thread_barriers(
                 if any(value is None for value in values)
                 else [value for value in values if value is not None]
             )
+        # An overlapping row can have a different logical coordinate at
+        # the same address, even when the two names canonicalize to one.
+        if aliases := getattr(node, HELION_ROW_COPY_ALIASES_ATTR, None):
+            for alias in aliases[1]:
+                result[canonical(alias)] = None
         return result
 
     address_terms: dict[int, dict[str, list[list[set[str]]]]] = {}

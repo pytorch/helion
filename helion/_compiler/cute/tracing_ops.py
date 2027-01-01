@@ -38,6 +38,7 @@ from ..type_info import GridIndexType
 from ..type_info import IterType
 from ..type_info import SequenceType
 from ..type_info import TileIndexType
+from ._ast_pass_utils import HELION_BARRIER_CONTROL_ATTR
 from .block_uniform import block_uniform
 from .dtypes import masked_select_dtype
 from .emitters.memory_access import cute_mask_beside_dims
@@ -151,19 +152,37 @@ def _without_iterations(state: CodegenState) -> CodegenState:
     return state._replace(ast_args=args)
 
 
+def _mark_barrier_control(state: CodegenState, kind: type[ast.stmt]) -> None:
+    """Keep the controlling call on the statement through lane placement.
+
+    A synthetic loop around the statement does not inherit the loads
+    that control it.
+    """
+    from .loop_lengths import barrier_control
+
+    call = state.fx_node
+    if call is None or id(call) not in barrier_control(state.codegen).reads:
+        return
+    for _, stmt in state.codegen.statements_owned_by_node(call):
+        if isinstance(stmt, kind):
+            setattr(stmt, HELION_BARRIER_CONTROL_ATTR, id(call))
+
+
 def _device_loop(state: CodegenState) -> list[object]:
     """The loop, as divergent control flow if threads run it a different number of times: some skip a barrier inside."""
     from .loop_lengths import divergent_loops
 
     state = _without_iterations(state)
     graph = state.get_graph(state.proxy_arg(0))
-    if state.fx_node not in divergent_loops(state.codegen):
-        return graph.codegen(state)
-    statements = state.codegen.statements_stack[-1]
-    before = len(statements)
-    with state.codegen.divergent_control_flow():
+    if state.fx_node in divergent_loops(state.codegen):
+        statements = state.codegen.statements_stack[-1]
+        before = len(statements)
+        with state.codegen.divergent_control_flow():
+            results = graph.codegen(state)
+        _refuse_barriers(statements[before:])
+    else:
         results = graph.codegen(state)
-    _refuse_barriers(statements[before:])
+    _mark_barrier_control(state, ast.For)
     return results
 
 
@@ -176,6 +195,7 @@ def _cute_while_loop_codegen(state: CodegenState) -> object:
     results = state.get_graph(state.proxy_arg(1)).codegen(state)
     if state.fx_node in divergent_branches(state.codegen):
         _refuse_barriers(statements[before:])
+    _mark_barrier_control(state, ast.While)
     return results
 
 
@@ -387,6 +407,7 @@ def _(state: CodegenState) -> list[object]:
     if uniform:
         setattr(if_ast_node, HELION_BLOCK_UNIFORM_ATTR, True)
     state.add_statement(if_ast_node)
+    _mark_barrier_control(state, ast.If)
 
     return cast(
         "list[object]",

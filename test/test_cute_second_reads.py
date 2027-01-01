@@ -83,7 +83,9 @@ from __future__ import annotations
 import ast
 import dataclasses
 import re
+from typing import TYPE_CHECKING
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -97,16 +99,22 @@ from helion._compiler.cute.target_facts import TargetFacts
 from helion._compiler.runtime_tensor_guards import (
     _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY,
 )
+from helion._testing import import_path
 from helion._testing.cute_codegen import codegen_skip_reason
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import kernel_body
 from helion._testing.cute_codegen import patch_target_facts
+from helion._testing.cute_thread_model import execute_thread_program
 from helion.autotuner.aot_compile import _standalone_call_key
+from helion.autotuner.aot_compile import generate_standalone_file
 from helion.autotuner.aot_structural_export import _export_classifiers
 from helion.autotuner.aot_structural_export import _export_guard_key
 from helion.autotuner.aot_structural_export import export_runtime_guards
 import helion.language as hl
 from helion.runtime.cute.standalone_launcher import _standalone_validate_aliases
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # Source checks, in the CPU lane: CUDA hidden and native compilation
 # forbidden.
@@ -117,6 +125,268 @@ _KERNEL: dict[str, Any] = {
     "static_shapes": True,
     "autotune_effort": "none",
 }
+
+
+@helion.kernel(**_KERNEL)
+def _split_saved(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    left = torch.empty_like(x[:, 0])
+    right = torch.empty_like(left)
+    for rows in hl.tile(x.size(0)):
+        value = x[rows, :]
+        y[rows, :] = 0.0
+        left[rows], right[rows] = hl.split(value)
+    return left, right
+
+
+@helion.kernel(**_KERNEL)
+def _sort_saved(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for rows in hl.tile(x.size(0)):
+        value = x[rows, :]
+        y[rows, :] = 0.0
+        out[rows, :], _ = torch.sort(value, dim=-1)
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def _topk_saved(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x[:, :1])
+    for rows in hl.tile(x.size(0)):
+        value = x[rows, :]
+        y[rows, :] = 0.0
+        out[rows, :], _ = torch.topk(value, 1, dim=-1)
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def _scan_saved(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for rows, cols in hl.tile(x.shape):
+        value = x[rows, cols]
+        y[rows, cols] = 0.0
+        out[rows, cols] = torch.cumsum(value, 1)
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def _reshape_saved(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, a, b = x.shape
+    out = torch.empty([m, a * b], device=x.device, dtype=x.dtype)
+    for rows in hl.tile(m):
+        value = x[rows, :, :]
+        y[rows, :, :] = 0.0
+        out[rows, :] = value.reshape(rows, a * b)
+    return out
+
+
+@helion.kernel(**_KERNEL)
+def _mm_saved(x: torch.Tensor, y: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for rows in hl.tile(x.size(0)):
+        value = x[rows, :]
+        y[rows, :] = 0.0
+        out[rows, :] = value @ rhs[:, :]
+    return out
+
+
+def test_standalone_split_checks_each_call(tmp_path: Path) -> None:
+    x = torch.arange(2048.0).reshape(1024, 2)
+    y = x.clone()
+    bound = cpu_bind(_split_saved, (x, y))
+    config = helion.Config(block_sizes=[8], num_threads=[8, 2])
+    assert "_cute_reread_input" not in bound.to_code(config)
+    with (
+        bound.env.without_storage_facts(),
+        bound.env.without_per_call_facts(static_aot=True),
+    ):
+        code = bound.to_code(config)
+    assert "split_smem" not in code
+    for offset in (None, 0, 2):
+        storage = torch.arange(2050.0)
+        source = storage[:2048].view_as(x)
+        dest = y if offset is None else storage[offset : offset + 2048].view_as(x)
+        run = execute_thread_program(code, (source, dest), reverse_ctas=offset == 0)
+        assert torch.equal(torch.stack(run.result, 1), x)
+        assert torch.equal(dest, torch.zeros_like(dest))
+
+    # Exercise the actual AOT file, including the renaming of helper globals.
+    path = generate_standalone_file(
+        "_split_saved",
+        [code],
+        "",
+        tmp_path,
+        dispatch_keys=[_standalone_call_key((x, y))],
+    )
+    exported = import_path(path)._split_saved
+    launch = Mock()
+    exported(x, y, _launcher=launch)
+    assert launch.call_args.args[2] is x
+    exported(x, x, _launcher=launch)
+    copy, dest = launch.call_args.args[2:4]
+    assert copy is not x and dest is x and torch.equal(copy, x)
+
+
+def test_standalone_masked_split_needs_no_alias_check(tmp_path: Path) -> None:
+    @helion.kernel(**_KERNEL)
+    def masked_split(x, y, flags):
+        out = torch.empty_like(x)
+        for rows, cols in hl.tile(x.shape):
+            y[rows, cols] = 0.0
+            value = hl.load(x, [rows, cols], extra_mask=flags[rows, cols])
+            left, right = hl.split(value.reshape([rows, cols.block_size // 2, 2]))
+            out[rows, cols] = hl.join(right, left).reshape([rows, cols])
+        return out
+
+    x = torch.arange(128.0).view(4, 32)
+    flags = x > 4
+    bound = cpu_bind(masked_split, (x, x.clone(), flags))
+    with bound.env.without_storage_facts():
+        code = bound.to_code(helion.Config(block_sizes=[4, 32]))
+    assert "split_smem" in code
+    exported = import_path(
+        generate_standalone_file("masked_split", [code], "", tmp_path)
+    ).masked_split
+    launch = Mock()
+    exported(x, x, flags, _launcher=launch)
+    assert sum(arg is x for arg in launch.call_args.args) == 2
+    assert "_cute_reread_input" not in code
+
+
+def test_standalone_sort_ignores_a_dead_store() -> None:
+    @helion.kernel(**_KERNEL)
+    def sort_then_store(x, y):
+        out = torch.empty_like(x)
+        for rows in hl.tile(x.size(0)):
+            value = x[rows, :]
+            y[rows, :] = 0.0
+            out[rows, :], _ = torch.sort(value, dim=-1)
+            if rows.block_size > 1:
+                x[rows, :] = 0.0
+        return out
+
+    x = torch.arange(64.0).view(4, 16).flip(1)
+    bound = cpu_bind(sort_then_store, (x, x.clone()))
+    with bound.env.without_storage_facts():
+        code = bound.to_code(helion.Config(block_sizes=[1], num_threads=[1, 16]))
+    expected = x.sort(dim=1).values
+    result = execute_thread_program(code, (x, x)).result
+    assert torch.equal(result, expected)
+    assert torch.equal(x, torch.zeros_like(x))
+
+
+def test_standalone_split_reserves_the_names_of_the_alias_helpers(
+    tmp_path: Path,
+) -> None:
+    @helion.kernel(**_KERNEL)
+    def _cute_reread_apart(_cute_reread_input, _cute_reread_span):
+        left = torch.empty_like(_cute_reread_input[:, 0])
+        right = torch.empty_like(left)
+        for rows in hl.tile(_cute_reread_input.size(0)):
+            value = _cute_reread_input[rows, :]
+            _cute_reread_span[rows, :] = 0.0
+            left[rows], right[rows] = hl.split(value)
+        return left, right
+
+    data = torch.arange(64.0).reshape(16, 4)
+    x, y = data[:, :2], data[:, 2:]
+    bound = cpu_bind(_cute_reread_apart, (x, torch.empty_strided(x.shape, x.stride())))
+    with bound.env.without_storage_facts():
+        code = bound.to_code(helion.Config(block_sizes=[8], num_threads=[8, 2]))
+    path = generate_standalone_file("_cute_reread_apart", [code], "", tmp_path)
+    exported = import_path(path)._cute_reread_apart
+    launch = Mock()
+    exported(x, y, _launcher=launch)
+    assert launch.call_args.args[2] is x
+    exported(x, x, _launcher=launch)
+    copy, dest = launch.call_args.args[2:4]
+    assert copy is not x and dest is x and torch.equal(copy, x)
+
+
+def test_standalone_snapshot_preserves_the_input_strides(tmp_path: Path) -> None:
+    data = torch.arange(64.0).reshape(16, 4)
+    x = data[:, 1:3]
+    dest = torch.empty_strided(x.shape, x.stride())
+    bound = cpu_bind(_split_saved, (x, dest))
+    with bound.env.without_storage_facts():
+        code = bound.to_code(helion.Config(block_sizes=[8], num_threads=[8, 2]))
+    expected = x.clone()
+    result = execute_thread_program(code, (x, x)).result
+    assert torch.equal(torch.stack(result, 1), expected)
+    assert torch.equal(x, torch.zeros_like(x))
+
+    # Two interleaved views do not need a copy even though their address
+    # spans overlap. The dynamic file shares the static file's check.
+    path = generate_standalone_file("_split_saved", [code], "", tmp_path)
+    # import_path caches by file stem. Use a different one from the static file.
+    exported = import_path(
+        path.rename(tmp_path / "dynamic_split_saved.py")
+    )._split_saved
+    left, right = data[:, :2], data[:, 2:]
+    launch = Mock()
+    exported(left, right, _launcher=launch)
+    assert launch.call_args.args[2] is left
+    exported(x, x, _launcher=launch)
+    snapshot = launch.call_args.args[2]
+    assert snapshot is not x and snapshot.stride() == x.stride()
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape", "config", "pattern"),
+    [
+        (
+            _sort_saved,
+            (4, 16),
+            {"block_sizes": [1], "num_threads": [1, 16]},
+            "sort_probe",
+        ),
+        (
+            _topk_saved,
+            (4, 16),
+            {"block_sizes": [1], "num_threads": [1, 16]},
+            "sort_probe",
+        ),
+        (
+            _scan_saved,
+            (4, 16),
+            {"block_sizes": [1, 16], "num_threads": [1, 4]},
+            "for scan_i",
+        ),
+        (_reshape_saved, (4, 4, 8), {"block_sizes": [1]}, "reread_"),
+        (_mm_saved, (4, 16), {"block_sizes": [1]}, "for serial_k"),
+    ],
+)
+def test_standalone_rereads_precede_an_aliased_store(
+    kernel: helion.Kernel,
+    shape: tuple[int, ...],
+    config: dict[str, list[int]],
+    pattern: str,
+) -> None:
+    x = torch.arange(torch.Size(shape).numel(), 0, -1, dtype=torch.float32).reshape(
+        shape
+    )
+    extra = ()
+    if kernel is _mm_saved:
+        extra = (torch.eye(16),)
+        expected = x.clone()
+    elif kernel is _sort_saved:
+        expected = x.sort(dim=-1).values
+    elif kernel is _topk_saved:
+        expected = x.topk(1, dim=-1).values
+    elif kernel is _scan_saved:
+        expected = x.cumsum(1)
+    else:
+        expected = x.flatten(1).clone()
+    bound = cpu_bind(kernel, (x, x.clone(), *extra))
+    with bound.env.without_storage_facts():
+        code = bound.to_code(helion.Config.from_dict(config))
+    assert pattern in code
+    for reverse in (False, True):
+        source = x.clone()
+        run = execute_thread_program(
+            code, (source, source, *extra), reverse_threads=reverse
+        )
+        assert torch.equal(run.result, expected)
+        assert torch.equal(source, torch.zeros_like(source))
 
 
 def test_unsigned_member_coordinate_widens_before_addressing_a_large_tensor() -> None:

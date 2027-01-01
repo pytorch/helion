@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 from .... import exc
+from ...ast_extension import expr_from_string
 from ...ast_extension import iter_statements
 from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
@@ -46,6 +47,7 @@ from .._ast_pass_utils import HELION_ROW_COPY_ALIASES_ATTR
 from .._ast_pass_utils import HELION_ROW_COPY_ATTR
 from .._ast_pass_utils import _backward_slice
 from .._ast_pass_utils import _is_proven_relocatable_assignment
+from .._ast_pass_utils import assigned_name
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import exposed_reads
 from .._ast_pass_utils import tensor_roots_may_alias
@@ -194,7 +196,7 @@ def separate_scan_stores(
 
 
 def _is_row_copy(node: ast.AST) -> bool:
-    return getattr(node, HELION_ROW_COPY_ATTR, False)
+    return bool(getattr(node, HELION_ROW_COPY_ATTR, False))
 
 
 def _runs_lanes(node: ast.AST) -> TypeGuard[ast.For]:
@@ -382,6 +384,44 @@ def with_copies_apart(
     }
 
 
+def expand_swept_rows(
+    body: list[ast.AST], slots: Mapping[str, tuple[int, str]]
+) -> None:
+    """Keep a row per lane when a sweep separates its copy from its use.
+
+    The allocation from emit_row_copy is outside all the lane loops.
+    Keep its element type and index both the copy and the later reads
+    by the same flattened lane number, including any vector lanes.
+    """
+    offsets: dict[str, str] = {}
+    for stmt in iter_statements(body):
+        name = assigned_name(stmt)
+        if name is None or name not in slots:
+            continue
+        assert isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)
+        count, slot = slots[name]
+        width = ast.unparse(stmt.value.args[0])
+        offsets[name] = f"({slot}) * ({width})"
+        stmt.value.args[0] = cast("ast.expr", expr_from_string(f"{count} * ({width})"))
+    assert offsets.keys() == slots.keys()
+    accesses = {
+        node
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in offsets
+    }
+    for access in accesses:
+        assert isinstance(access.value, ast.Name)
+        access.slice = cast(
+            "ast.expr",
+            expr_from_string(
+                f"{offsets[access.value.id]} + {{index}}", index=access.slice
+            ),
+        )
+
+
 def check_row_copies(body: list[ast.AST], renames: Mapping[str, str]) -> None:
     """Refuse a lane loop that would repeat the copy of a row behind a store to it."""
     for loop in filter(_runs_lanes, iter_statements(body)):
@@ -392,7 +432,8 @@ def check_row_copies(body: list[ast.AST], renames: Mapping[str, str]) -> None:
             )
             stored = row & _canonical(written, renames)
             if stored and not _reads_the_lane(copy, loop, renames):
-                if aliases := getattr(copy, HELION_ROW_COPY_ALIASES_ATTR, None):
+                aliases = getattr(copy, HELION_ROW_COPY_ALIASES_ATTR, None)
+                if aliases and aliases[0] is not None:
                     raise ScanViewsUnplaced(aliases[0])
                 raise unplaceable_nest_error(
                     f"a lane-invariant load of {', '.join(sorted(stored))} would "
@@ -415,7 +456,18 @@ def _reads_the_lane(copy: ast.stmt, loop: ast.For, renames: Mapping[str, str]) -
         definitions.append(
             (_canonical(written, renames), _canonical(read.reads, renames))
         )
-    needed = _canonical(ReadWrites.from_ast(copy).reads, renames)
+    # The destination may now have a slot per swept lane. Only the
+    # source address and its guard tell us whether the row itself varies.
+    needed = _canonical(
+        (
+            name
+            for write in iter_statements([copy])
+            if isinstance(write, ast.Assign)
+            and any(isinstance(target, ast.Subscript) for target in write.targets)
+            for name in ReadWrites.from_ast(write.value).reads
+        ),
+        renames,
+    )
     size = -1
     while size != len(needed):
         size = len(needed)

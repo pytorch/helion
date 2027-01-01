@@ -2399,7 +2399,7 @@ def test_a_copy_that_would_repeat_is_refused(
         _generated(kernel, args, block_sizes=[1], **config)
 
 
-def test_a_module_that_checks_no_call_takes_two_arguments_for_one_memory() -> None:
+def test_a_standalone_row_copy_checks_its_other_writers() -> None:
     x = _permuted_rows()
     bound = helion.kernel(
         _store_by_another_name_behind_the_load,
@@ -2408,20 +2408,25 @@ def test_a_module_that_checks_no_call_takes_two_arguments_for_one_memory() -> No
         autotune_cache="AOTAutotuneCache",
     ).bind((x, torch.zeros(4, 16), x.clone(), torch.zeros(4, 16)))
     config = helion.Config(block_sizes=[1], num_threads=[1, 16])
-    refused = "may have the same memory"
-    # The calls of the binding itself are checked.
+    # The binding's calls are already checked. An unversioned module
+    # with a store to x itself must check its other writers before launch:
+    # replacing x with a private argument would also redirect its store.
     assert "reread_row" in bound.to_code(config)
-    with (
-        bound.env.without_storage_facts(),
-        pytest.raises(helion.exc.BackendUnsupported, match=refused),
-    ):
-        bound.to_code(config)
-    # Else a search of the cache could choose a config that its module cannot hold.
+    with bound.env.without_storage_facts():
+        code = bound.to_code(config)
+    out = torch.zeros_like(x)
+    source = torch.full_like(x, -12)
+    value = x.clone()
+    execute_thread_program(code, (value, out.clone(), source, out))
+    assert torch.equal(out, x.sort(-1).values)
+    assert torch.equal(value, source)
+    with pytest.raises(ValueError, match="aliasing"):
+        execute_thread_program(code, (x, x, source, out))
     cache = object.__new__(AOTAutotuneCache)
     cache.kernel = bound
     cache._hold_to_exported_code(bound)
-    with pytest.raises(helion.exc.BackendUnsupported, match=refused):
-        bound.to_code(config)
+    with pytest.raises(ValueError, match="aliasing"):
+        execute_thread_program(bound.to_code(config), (x, x, source, out))
     # As a structural policy leaves these two flags: its module checks each call.
     bound.config_spec.unversioned_aot_bundle = False
     bound.config_spec.unversioned_aot_owner = False

@@ -2406,14 +2406,23 @@ def _zero_filled_packets(s: _DeviceBodyState) -> set[str]:
 def _issue_packets_first(s: _DeviceBodyState) -> None:
     # Last of the structural passes: it inlines the one-trip tile loops whose
     # lane loops share packets, so the passes that match tile loops ran.
+    from ..lane_memory_order import pairs_proven_for_the_calls
     from ..one_trip_packets import issue_packets_first
 
     ctx = s.ctx
+    # A scalar index load can cross a CTA barrier and a store here,
+    # even if order_gathers left it behind the store in the FX graph.
+    tensors = {
+        arg.name: arg.fake_value for arg in s.fn.arguments if isinstance(arg, TensorArg)
+    }
+    disjoint = pairs_proven_for_the_calls(
+        ctx.env, tensors, ctx.proven_disjoint_tensor_pairs
+    )
     s.kernel_body = issue_packets_first(
         s.kernel_body,
         constexpr_values=ctx.constexpr_values,
         tensor_names=ctx.tensor_arg_names,
-        proven_disjoint_tensor_pairs=ctx.proven_disjoint_tensor_pairs,
+        proven_disjoint_tensor_pairs=disjoint,
         rename_groups=ctx.rename_groups,
         thread_block_dims=ctx.exact_thread_block_dims,
     )

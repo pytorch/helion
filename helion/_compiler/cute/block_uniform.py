@@ -27,6 +27,7 @@ from ..variable_origin import TileEndOrigin
 from ..variable_origin import TileIdOrigin
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     import sympy
@@ -165,12 +166,18 @@ def written_tensors() -> list[torch.Tensor] | None:
     return [*found.values()]
 
 
-def loads_none_of(written: Sequence[torch.Tensor] | None, load: torch.fx.Node) -> bool:
+def loads_none_of(
+    written: Sequence[torch.Tensor] | None,
+    load: torch.fx.Node,
+    *,
+    runtime_proof: Callable[[torch.Tensor, torch.Tensor], bool] | None = None,
+) -> bool:
     """Whether ``load`` reads none of ``written_tensors``, also not for a tensor of one element in its subscript.
 
     Every written tensor's possible host-storage origins are proved disjoint
     from every loaded origin. Fresh allocations and bound input-span guards count
-    only while their provenance remains valid.
+    only while their provenance remains valid. By default this is a proof
+    for the binding. A new gather wait needs the launcher's proof instead.
     """
     from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 
@@ -181,7 +188,9 @@ def loads_none_of(written: Sequence[torch.Tensor] | None, load: torch.fx.Node) -
     return all(
         tensor is not None
         and all(
-            tensors_have_proven_disjoint_storage(env, tensor, other)
+            tensors_have_proven_disjoint_storage(
+                env, tensor, other, runtime_proof=runtime_proof
+            )
             for other in written
         )
         for tensor in loaded

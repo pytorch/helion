@@ -1180,11 +1180,12 @@ class CuteDeviceFunctionState:
         # pipeline under ``cute_scalar_load_hints`` or
         # ``cute_narrow_load_hints``
         # (``scalar_policy_loads.hint_element_loads``).  The first load slot
-        # of the tensor, in lowering order, that names such a policy sets it
+        # of the tensor, in config order, that names such a policy sets it
         # (``cache_policy_loads.element_load_hint``).  None for a tensor that
         # takes no hint: one of its 2-byte element loads spells out a policy
         # of its own (``spelled_hint_excludes_element_hints``).
         self.element_load_hints: dict[str, tuple[str, str] | None] = {}
+        self.element_load_hint_slots: dict[str, int] = {}
         # Tensor name -> the cache policy every load of a bf16, fp16 or int16
         # tensor names, or None once two of its loads name different ones
         # (``cache_policy_loads.record_element_packet_policy``), under any

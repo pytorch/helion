@@ -51,6 +51,8 @@ from .dtypes import e5m2_with_infinity_text
 from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .indexing import match_cute_stack_reshape_rhs
+from .view_ops import _tensor_written_anywhere
+from .view_ops import record_rereads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -547,6 +549,7 @@ def emit_cute_serial_scalar_mm_from_loads(
         )
         return expr_from_string("{lhs} * {rhs}", lhs=lhs_value, rhs=rhs_value)
 
+    record_rereads(ctx.cg, lhs_node, rhs_node)
     ctx.cg.add_statement(
         statement_from_string(f"{result_var} = {{term}}", term=term_at("0"))
     )
@@ -639,7 +642,6 @@ def _cute_matmul_reread_unsafe(cg: CodegenInterface, load_node: Node) -> bool:
     so the tensor must not be written anywhere in the kernel.
     """
     from ..generate_ast import GenerateAST
-    from .view_ops import _tensor_written_anywhere
 
     return not isinstance(cg, GenerateAST) or _tensor_written_anywhere(cg, load_node)
 
@@ -939,6 +941,7 @@ def emit_cute_serial_mm_from_load_views(
     if lhs_k_extent != rhs_k_extent or lhs_k_extent < 1:
         return None
 
+    record_rereads(cg, lhs.load_node, rhs.load_node)
     narrowed_dtype = cute_narrowed_product_dtype(
         lhs_val.dtype, rhs_val.dtype, acc_dtype, out_dtype
     )
@@ -1127,9 +1130,8 @@ def cute_outer_accumulates_result(
     return cute_outer_accumulator_node(fx_node, is_acc_none=is_acc_none) is not None
 
 
-# Pure dtype / layout changes and lane-invariant scaling between a matmul and
-# the ``hl.atomic_add`` that consumes it.  Each is linear in the matmul result,
-# so adding the per-K-lane partial products separately gives the same total.
+# Layout changes and lane-invariant scaling between a matmul and its
+# ``hl.atomic_add``. Only chains with lossless conversions can add partials.
 _CUTE_ATOMIC_LINEAR_PASSTHROUGH_TARGETS = frozenset(
     {
         torch.ops.aten.clone.default,
@@ -1187,6 +1189,7 @@ class CuteAtomicLaneRoute(enum.Enum):
 def cute_atomic_consumer_lane_route(
     fx_node: torch.fx.Node | None,
     *,
+    reduction_dtype: torch.dtype | None,
     is_acc_none: bool,
     get_graph: Callable[[int], GraphInfo],
 ) -> CuteAtomicLaneRoute:
@@ -1201,14 +1204,16 @@ def cute_atomic_consumer_lane_route(
     so callers decide after resolving the lane variable.
 
     ``PER_LANE``: ``hl.atomic_add`` is the only consumer of a bare fp32/fp64
-    matmul result, separated from it by nothing but linear, lane-invariant
-    transforms (views, widening float casts, multiplication or division by a
-    Python number).  Each lane's partial sum is then atomically added on its
-    own.
+    or non-narrowing integer matmul result, separated from it by nothing
+    but linear, lane-invariant transforms (views, widening float casts,
+    multiplication or division by a Python number). Each lane's partial
+    sum is then atomically added on its own.
 
-    ``OWNED``: the same chain, but the matmul result is half precision, so
-    every per-lane partial would be rounded before its add.  The owned
-    product-sum marker completes the K sum first (or its lane scheduler
+    ``OWNED``: the same chain, but the matmul result is half precision or
+    converts the sum to another integer type, or the chain or the atomic
+    makes a lossy conversion. Each partial would be rounded, truncated or
+    wrapped before its add. The owned product-sum marker completes
+    the K sum first (or its lane scheduler
     declines the lowering).
 
     Any other route to an atomic op (a second user, a tensor or
@@ -1221,15 +1226,30 @@ def cute_atomic_consumer_lane_route(
     """
     if fx_node is None:
         return CuteAtomicLaneRoute.NONE
-    if is_acc_none and _linear_atomic_add_consumer(fx_node) is not None:
+    if is_acc_none and (chain := _atomic_add_chain(fx_node)) is not None:
+        consumer, exact = chain
+        if not exact:
+            return CuteAtomicLaneRoute.OWNED
         val = fx_node.meta["val"]
         assert isinstance(val, torch.Tensor)
-        # Per-lane partials are exact in an integer that holds the sum and carry
-        # one fp32 rounding each; half-precision results would stack one rounding
-        # per K lane, so they take the owned product-sum route instead.  So should
-        # an integer that does not hold the sum, which each K lane converts to on
-        # its own (KNOWN_GAPS.md, cute-atomic-converts-a-product-per-lane).
-        if val.dtype in (torch.float32, torch.float64) or not val.is_floating_point():
+        # atomic_add converts its value to the target's dtype even when
+        # the chain has no explicit cast. A scale can also have changed
+        # the kind of the value since the dot. Read the destination itself.
+        # Half-output promotion changes its dtype but leaves the unused
+        # return value of the atomic at its original dtype.
+        operand = _atomic_value_argument(consumer)
+        destination = consumer.args[0]
+        assert isinstance(operand, torch.fx.Node)
+        assert isinstance(destination, torch.fx.Node)
+        target = destination.meta["val"].dtype
+        incoming = operand.meta["val"].dtype
+        if (
+            val.dtype in (torch.float32, torch.float64)
+            and _dtype_holds(target, incoming)
+        ) or (
+            not val.is_floating_point()
+            and val.dtype == reduction_dtype == incoming == target
+        ):
             return CuteAtomicLaneRoute.PER_LANE
         return CuteAtomicLaneRoute.OWNED
     if _reaches_atomic_value(fx_node, set(), get_graph):
@@ -1255,14 +1275,17 @@ def _atomic_value_argument(user: torch.fx.Node) -> object:
 
 def cute_per_lane_atomic_consumer(fx_node: torch.fx.Node) -> torch.fx.Node:
     """The ``hl.atomic_add`` node a ``PER_LANE``-routed matmul's partials reach."""
-    consumer = _linear_atomic_add_consumer(fx_node)
-    assert consumer is not None
-    return consumer
+    chain = _atomic_add_chain(fx_node)
+    assert chain is not None and chain[1]
+    return chain[0]
 
 
-def _linear_atomic_add_consumer(fx_node: torch.fx.Node) -> torch.fx.Node | None:
-    """The ``hl.atomic_add`` whose value is *fx_node* through linear ops alone, or None."""
+def _atomic_add_chain(fx_node: torch.fx.Node) -> tuple[torch.fx.Node, bool] | None:
+    """A single atomic add reached through views, casts and scalar scales,
+    and whether every conversion on the way preserves the input dtype's values.
+    """
     node = fx_node
+    exact = True
     while True:
         users = [user for user in node.users if isinstance(user, torch.fx.Node)]
         if len(users) != 1:
@@ -1271,18 +1294,11 @@ def _linear_atomic_add_consumer(fx_node: torch.fx.Node) -> torch.fx.Node | None:
         if user.op != "call_function":
             return None
         if user.target is atomic_add:
-            return user if _atomic_value_argument(user) is node else None
+            return (user, exact) if _atomic_value_argument(user) is node else None
         if user.target is torch.ops.prims.convert_element_type.default:
-            # Each lane's partial is cast before its atomic add, so only a
-            # cast that keeps every fp32 partial exact may stay in the chain.
             if user.args[1] not in (torch.float32, torch.float64):
                 return None
-            node = user
-            continue
-        if user.target in _CUTE_ATOMIC_LINEAR_PASSTHROUGH_TARGETS:
-            node = user
-            continue
-        if user.target in _CUTE_ATOMIC_LINEAR_SCALE_TARGETS and len(user.args) == 2:
+        elif user.target in _CUTE_ATOMIC_LINEAR_SCALE_TARGETS and len(user.args) == 2:
             lhs, rhs = user.args
             other = rhs if lhs is node else lhs
             is_division = user.target in (
@@ -1293,9 +1309,11 @@ def _linear_atomic_add_consumer(fx_node: torch.fx.Node) -> torch.fx.Node | None:
                 return None
             if not isinstance(other, (int, float)) or isinstance(other, bool):
                 return None
-            node = user
-            continue
-        return None
+        elif user.target not in _CUTE_ATOMIC_LINEAR_PASSTHROUGH_TARGETS:
+            return None
+        # Widening later cannot undo rounding a partial on an earlier edge.
+        exact = exact and _dtype_holds(user.meta["val"].dtype, node.meta["val"].dtype)
+        node = user
 
 
 def _subgraph_placeholders(
@@ -1746,7 +1764,10 @@ def cute_rematerialize_rhs_at_index_override(
     previous = dict(cute_state.tcgen05.matmul_operand_index_override)
     cute_state.tcgen05.matmul_operand_index_override = {n_block_id: index_expr}
     try:
-        return _cute_recodegen_load(state)
+        result = _cute_recodegen_load(state)
+        if result is not None:
+            record_rereads(cg, load_node)
+        return result
     finally:
         cute_state.tcgen05.matmul_operand_index_override = previous
 
@@ -2289,6 +2310,7 @@ def emit_cute_synthetic_lane_fold_mm(
         element = _cute_fold_element(cg, fold, value)
         if element is not None:
             elements += f", {side}_element=lambda {value}: {ast.unparse(element)}"
+    record_rereads(cg, lhs_fold.load_node, rhs_fold.load_node)
     cg.add_statement(
         f"{acc_var} = _cute_fold_dot({lhs_base}, {lhs_step}, {rhs_base}, {rhs_step}, "
         f"cutlass.Boolean({valid}), {reduction_str}(0), k={k_extent}, "

@@ -134,15 +134,20 @@ from typing import cast
 from .... import exc
 from ...ast_extension import create
 from ...ast_extension import expr_from_string
+from ...ast_extension import iter_statements
 from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
+from ...ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from ...ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from ...ast_read_writes import ReadWrites
+from .._ast_pass_utils import HELION_BARRIER_CONTROL_ATTR
+from .._ast_pass_utils import HELION_ROW_COPY_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_assignment
 from .._ast_pass_utils import assigned_name
 from .._ast_pass_utils import deep_clone
+from .._ast_pass_utils import substitute_names
 from .._ast_pass_utils import tensor_roots_may_alias
 from .barriers import add_thread_barriers
 from .markers import _HELION_LANE_REDUCE_MARKER
@@ -1408,6 +1413,7 @@ def _inexact_nest(
     # the statements; the effect of an inline asm the kernel declares impure
     # is not known, and its nest is judged as it always was, by every name a
     # statement reads before assigning it.
+    deferred_updates: dict[ast.AST, set[str]] = {}
     opaque = any(_has_impure_inline_asm(s.node) for s in statements)
     for depth, scope in enumerate(scopes):
         lane_var = scope.lane_var
@@ -1513,13 +1519,26 @@ def _inexact_nest(
                     continue
                 shared = statement.tensors & other.tensors
                 if deferred_atomics and other_varies:
-                    shared -= _loaded_behind_atomic(statement, other, renames)
+                    deferred = _loaded_behind_atomic(statement, other, renames)
+                    if deferred:
+                        # The load needs all the updates, including those of
+                        # the later lanes. Keep the nest for barrier placement
+                        # and split it once the vector wrappers are in place.
+                        deferred_updates.setdefault(other.node, set()).add(lane_var)
+                        shared -= deferred
                 if not shared:
                     continue
                 reason = _repetition_conflict(statement, other, other_varies, shared)
                 if reason is not None:
                     return f"{reason} once per {lane_var}"
+    # Only an accepted nest needs these cuts. Failed attempts may
+    # instead distribute the atomics and loads into different loops.
+    for node, lanes in deferred_updates.items():
+        setattr(node, ATOMIC_SWEEP_LANES, frozenset(lanes))
     return None
+
+
+ATOMIC_SWEEP_LANES = "_helion_atomic_sweep_lanes"
 
 
 def _loaded_behind_atomic(
@@ -1533,14 +1552,9 @@ def _loaded_behind_atomic(
     whose tensor no name tells (``_writes_an_unnamed_tensor``) keeps every
     conflict.
 
-    In a body behind placeholders (``deferred_atomics``) such a load is no
-    finding of the full nest: the nest was kept unchecked before the
-    distribution read the placeholders, and the thread-barrier pass orders
-    each lane's load after that lane's atomic.  The load then reads the
-    atomics of the lanes up to its own, which is the program's value where
-    the first lane's atomic writes the element and not where a later
-    lane's does; telling the two apart takes the lane each atomic writes
-    (KNOWN_GAPS.md, cute-load-behind-per-lane-atomics-reads-early-lanes).
+    In a body behind placeholders, defer the load to the second pass of
+    ``split_atomic_sweeps``. The barrier pass still places any required
+    cross-thread wait between the atomic and the load.
     """
     if not other.atomic or _has_unseen_accesses(repeated):
         return set()
@@ -1568,13 +1582,19 @@ def _require_exact_nest(
     full_nest: bool,
     renames: Mapping[str, str],
     last_candidate: bool = False,
+    deferred_atomics: bool = False,
 ) -> None:
     """Raise unless the nest is the tile program.  ``last_candidate`` says
     the other nest is none either: the full nest is checked after no
     placement was found, or the placement after the full nest failed
     (``unplaceable_nest_error``)."""
     reason = _inexact_nest(
-        statements, scopes, attached, full_nest=full_nest, renames=renames
+        statements,
+        scopes,
+        attached,
+        full_nest=full_nest,
+        renames=renames,
+        deferred_atomics=deferred_atomics,
     )
     if reason is not None:
         if last_candidate:
@@ -1651,6 +1671,88 @@ def _prepare(
         rename_groups,
     )
     return statements, scopes, attached
+
+
+def _separate_guarded_gather_copies(
+    body: list[ast.AST], scopes: list[LaneScope]
+) -> None:
+    """Give a leading gather copy its own guard if it can leave a lane loop.
+
+    Placement treats an if as one statement. Keeping a copy with a
+    per-column store would repeat the copy after each column's store.
+    Keep the same conditions on the copy, including nested guards.
+    Only pure setup can precede it, and its destination is private.
+    """
+
+    def gather_copy(stmt: ast.stmt) -> bool:
+        return getattr(stmt, HELION_ROW_COPY_ATTR, None) == "gather"
+
+    def take(side: list[ast.stmt]) -> tuple[list[ast.stmt], list[ast.stmt]]:
+        for i, stmt in enumerate(side):
+            if gather_copy(stmt):
+                reads = ReadWrites.from_ast(stmt).reads
+                if all(not scope.names.isdisjoint(reads) for scope in scopes):
+                    break
+                end = i + 1
+                while end < len(side) and gather_copy(side[end]):
+                    end += 1
+                if end == len(side):
+                    break
+                copies: list[ast.stmt] = [deep_clone(copy) for copy in side[i:end]]
+                rest = side[end:]
+            elif isinstance(stmt, ast.If) and (pair := separate(stmt)):
+                copies = [pair[0]]
+                rest = [pair[1], *side[i + 1 :]]
+            elif (
+                _is_proven_relocatable_assignment(stmt, allow_load=False)
+                and not _tensor_accesses(stmt)[0]
+            ):
+                continue
+            else:
+                break
+            # The second guard still needs these names. Inline their
+            # definitions in the copy to avoid rebinding a condition.
+            for setup in reversed(side[:i]):
+                name = assigned_name(setup)
+                assert name is not None and isinstance(setup, ast.Assign)
+                for copy in copies:
+                    substitute_names(copy, {name: setup.value}, clone=deep_clone)
+            return copies, [*side[:i], *rest]
+        return [], side
+
+    def separate(guard: ast.If) -> tuple[ast.If, ast.If] | None:
+        if not getattr(guard, HELION_BLOCK_UNIFORM_ATTR, False) or not isinstance(
+            guard.test, ast.Name
+        ):
+            return None
+        first, then = take(guard.body)
+        other, otherwise = take(guard.orelse)
+        if not first and not other:
+            return None
+
+        def guarded(left: list[ast.stmt], right: list[ast.stmt]) -> ast.If:
+            result = create(
+                ast.If,
+                test=deep_clone(guard.test),
+                body=left or [ast.Pass()],
+                orelse=right,
+            )
+            setattr(result, HELION_BLOCK_UNIFORM_ATTR, True)
+            if call := getattr(guard, HELION_BARRIER_CONTROL_ATTR, None):
+                setattr(result, HELION_BARRIER_CONTROL_ATTR, call)
+            return result
+
+        return guarded(first, other), guarded(then, otherwise)
+
+    for i in reversed(range(len(body))):
+        guard = body[i]
+        if (
+            isinstance(guard, ast.If)
+            and getattr(guard, HELION_BLOCK_UNIFORM_ATTR, False)
+            and any(map(gather_copy, iter_statements([guard])))
+            and (pair := separate(guard))
+        ):
+            body[i : i + 1] = pair
 
 
 def distribute_lane_loops(
@@ -1734,6 +1836,7 @@ def distribute_lane_loops(
         is None
     ):
         return None
+    _separate_guarded_gather_copies(body, scopes)
     statements, scopes, attached = _prepare(
         body,
         scopes,
@@ -1741,6 +1844,21 @@ def distribute_lane_loops(
         reduces,
         unnamed_writes_every_tensor=unnamed_writes_every_tensor,
     )
+    # A snapshot must leave the lanes that overwrite its row. Keep an
+    # atomic's dependent read in its lanes for the sweep split even
+    # when the full nest cannot stay together because of that copy.
+    defer_atomics = placeholders and any(
+        getattr(node, HELION_ROW_COPY_ATTR, False) for node in body
+    )
+    if defer_atomics:
+        for update in statements:
+            if not update.atomic:
+                continue
+            for read in statements[update.index + 1 :]:
+                if update.tensors_written & read.tensors_read and _loaded_behind_atomic(
+                    read, update, rename_groups
+                ):
+                    read.lanes.update(update.dataflow_lanes)
     placement = None
     if _propagate_lanes(statements, scopes, attached):
         _pin_repeated_atomics(
@@ -1781,6 +1899,7 @@ def distribute_lane_loops(
         full_nest=False,
         renames=rename_groups,
         last_candidate=keep_exact,
+        deferred_atomics=defer_atomics,
     )
     every = {scope.lane_var for scope in scopes}
     if all(statement.lanes == every for statement in statements):
