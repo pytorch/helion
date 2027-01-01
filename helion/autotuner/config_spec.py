@@ -6215,7 +6215,9 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
         self.allow_full_extent = allow_full_extent
         # Why the dim stays persistent, for one that keeps its slot without a
         # loop: an effectful replay, a store or an atomic along the dim that no
-        # loop can run, or a dim older versions offered a loop
+        # loop can run, a loop that may compute other values in a kernel whose
+        # narrower row rolls (``DeviceIR.rows_beside_wider_ones``), or a dim
+        # older versions offered a loop
         # (``DeviceIR.register_rollable_reductions``).  The slot stays, so
         # the configs they saved line up with this version's by position,
         # but its value is pinned to None and the search space leaves it out.

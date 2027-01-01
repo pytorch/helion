@@ -2245,6 +2245,16 @@ def _record_view_aliases(bound: BoundKernel, groups: Sequence[Sequence[str]]) ->
             if aliases.get(storage, storage) in canonical and storage != first:
                 aliases[storage] = first
 
+    # Nor can the bind tell that a loop over a row beside a wider one computes the same
+    # (``ReductionRoller.computes_the_same_rolled``): its example tensors lie apart.
+    if rows := host.device_ir.rows_beside_wider_ones:
+        bound.config_spec.pin_reduction_loops(
+            rows,
+            "another dim's loop has a store along it, and two inputs may share memory",
+        )
+        with bound.env, host:
+            host.device_ir._offer_reduction_fusion()
+
     # A loop needing a new CTA barrier cannot be warp-specialized.
     specs = bound.config_spec.range_warp_specialize
     if specs:

@@ -10587,7 +10587,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Area: reduction rolling (`ReductionRoller`,
   `helion/_compiler/roll_reduction.py`), every backend that rolls reductions
   (not Pallas), with `reduction_loops` set and overlapping views stored and
-  loaded over the reduction dim, or both stored over it.
+  loaded over the reduction dim, or both stored over it. On Triton also a
+  coordinate that the host code takes from a tensor the sweep stores to.
 - What is wrong: statements share a sweep that runs a chunk at a time,
   and `_effect_may_change_read` proves no store against a load of its own
   sweep. Nothing compares two stores. With `buf` 32 x 80 bf16 on B200 at `block_sizes [4]`,
@@ -10632,12 +10633,40 @@ inputs with two seeds, six element layouts and three loop layouts.
   [1, 1]`) a later chunk of `a` overwrites an earlier one of `b`: of the
   33 x 141 elements that the two views share, all but five are wrong in
   each of 40 launches on a B200, on Triton and on CuTe.
+
+  Two more kernels reach a later chunk through one tensor, on Triton (H100):
+
+  ```python
+  # z = buf.unfold(1, 64, 1), buf: 32 x 65 random integers (fp32)
+  for r in hl.tile(z.size(0)):
+      z[r, 1, :] = z[r, 0, :] + 1
+
+  # c: 1 x 3 x 64 twos (int64), x: 1 x 64 and q: 1 x 3 x 64 zeros
+  i = c[0, 0, c.size(2) - 1]
+  for r in hl.tile(x.size(0)):
+      c[r, 0, :] = c[r, 0, :] - 1
+      q[r, i, :] = x[r, :] + 1
+  ```
+
+  At `block_sizes [1]`, `reduction_loops [32]` the first has 62 of 4,096
+  elements wrong. In the second the first chunk stores its 32 ones to row 2 of
+  `q`, not to row 1, as each chunk loads `i` again. With 8,192 columns the
+  default config is wrong in both. CuTe is right with the first and refuses
+  the second in chunks.
 - Since: on `main` when the entry was added (reproduced at `2058e0628`,
-  with the same values; the third kernel at `2360f7d77`).
+  with the same values; the third kernel at `2360f7d77`, the last two at
+  `003ebefee`).
 - Why deferred: ending the sweep or refusing to roll needs a per-element
   proof over view offsets and strides, where the binding keys only whether
   two storages, or on CuTe the elements of two views, lie apart. It changes
-  which configs roll on every backend and needs lanes and timings.
+  which configs roll on every backend and needs lanes and timings. Storages
+  alone are too coarse: `i = c[0, 1, 0]` above, and `z[r, 0, :] = z[r, 0, :] + 1`,
+  are right at Triton's default config with rows of 2**21 elements, and do
+  not compile with the row whole. Nor can the sweep always end ahead of the
+  statement that reads `i`. With `row = c[r, 0, :]`, `c[r, 0, :] = row - 1`,
+  `q[r, i, :] = row + 1` the second sweep would load `row` again behind the
+  store to it, which the roller refuses. With `i = c[0, 1, 0]` that kernel is
+  right today, also at 2**21 elements.
 - Pinned by: none on a device. The CuTe render of one sweep over views
   shifted like the second kernel's (a load of `x` per element ahead of the
   store of `dst`) is in
@@ -12520,6 +12549,80 @@ inputs with two seeds, six element layouts and three loop layouts.
   path through the branch, and those of the whole loop. A row that stays
   persistent instead does not compile on Triton above 2**20 columns.
 - Pinned by: none.
+
+## number-as-long-as-a-rolled-row-takes-its-chunk
+
+- Area: `CompileEnvironment.resolve_block_id` in kernels with `reduction_loops` set (the
+  default for long rows), Triton (Gluon and TileIR were not run). CuTe is right.
+- What is wrong: a value has a second dim whose size the kernel gives as a number, and
+  that is the length of a rolled row. The number is taken for the row, so the dim has the
+  lanes of one chunk:
+
+  ```python
+  for r in hl.tile(x.size(0)):       # x: 8 x 64 random integers (fp32), s: 8 x 64
+      s[r, :] = x[r, :, None].expand(-1, -1, 64).sum(-1)
+  ```
+
+  At `block_sizes [1]`, `reduction_loops [8]`, 501 of 512 elements of `s` are wrong
+  (H100): `s[0, j]` adds up 8 copies of `x[0, j % 8]`, of `x[0, j % 8 + 8]` and so on for
+  all 8 chunks, and not 64 of `x[0, j]`. The default config is wrong from 1,024 columns on
+  (8,024 of 8,192 elements, chunks of 128).
+- Since: on `main` when the entry was added (003ebefee).
+- Why deferred: the number needs a dim of its own in the tile, and placement, masks and
+  loops of every backend find the block of a dim by its size. Keeping the row whole instead
+  refuses kernels that are right today: `.sum((1, 2))` of such a value is right in chunks,
+  where two of these errors cancel, and with 2,048 columns it does not compile whole.
+- Pinned by: none. `ReductionRoller.computes_the_same_rolled` keeps such a row whole beside
+  a wider one that rolls (`test/test_rolled_reduction_stores.py::test_a_row_stays_whole_beside_another_one_if_its_loop_may_differ`).
+
+## narrower-row-stays-whole-in-tiles-that-are-too-large
+
+- Area: `DeviceIR._pin_unplaced_followers`, Triton (Gluon and TileIR share the rule and
+  were not run), kernels with two rows of which one body stores a single value along the
+  wider one and also goes along the narrower one.
+- What is wrong: the narrower row stays whole, and its tile can have more than 2**20
+  elements, which Triton refuses. So no config compiles:
+
+  ```python
+  for r in hl.tile(x.size(0)):       # x: [8, 512, 4096]
+      if x[0, 0, 0] < 99:
+          out[r, :] = x[r, :, :].sum(-1)
+      else:
+          hl.atomic_add(z, [r], x[r, 0, 0])
+      p[r, :] = y[r, 0][:, None].expand(-1, y.size(1))
+  for r in hl.tile(y.size(0)):       # y: [8, 1024]
+      s[r, :] = y[r, :] * 2
+  ```
+
+  A loop over the 512 would run the `else` once per chunk. Such rows stay whole
+  (`ReductionRoller.computes_the_same_rolled`), also where nothing takes the `else`. The
+  same with `first = y[r, 1] + 0.0; first += 1; z[r] = first` and the sum without a branch
+  in place of the `if` and its `else`. With static shapes, at `block_sizes=[1, 1]`,
+  `reduction_loops=[8, None]`, both were right before #5988 (H100).
+
+  The row stays whole as well
+  - with `static_shapes=False`, as the binding also serves calls whose rows fit in a tile;
+  - if a tunable sets the block size, which then counts as 1, as
+    `block_size=helion.next_power_of_2(rows)` with a `rows` of two or more;
+  - if the only tile that is too large has up to 2**22 elements and is that of a store or
+    an atomic for whose value `trace_pointwise_chain` finds a chain, as for
+    `o[r, :, None] * d[None, None, :]`, which `epilogue_subtile` may cut in four.
+
+  Where it rolls, the kernel's other rows do so by the same rule. A wider one stays whole
+  beside `z[r, 1, :] = z[r, 0, :] + 1` if `z` overlaps itself, and with more than 2**20
+  elements that refuses the kernel.
+
+  And an export refuses a config that rolls such a row, as it asks no call whether two
+  tensors overlap.
+- Since: #5988 (2d7be890c).
+- Why deferred: a loop over such a row is wrong in other kernels
+  (`rolled-branch-runs-once-per-chunk`, `loop-beside-an-update-in-place`), and telling
+  the two apart takes the fixes of those entries. With dynamic shapes each call would
+  have to ask for the size of its rows, and two bindings of a kernel that do not read the
+  same facts of a call trace it again each time.
+- Pinned by: `test/test_rolled_reduction_stores.py::test_a_row_that_stays_whole_ignores_its_chunk`,
+  `::test_two_rows_stay_as_they_were_with_dynamic_shapes`,
+  `::test_a_wider_row_stays_whole_if_its_loop_may_compute_something_else`.
 
 ## cute-stack-takes-one-member-beside-as-many-rows
 

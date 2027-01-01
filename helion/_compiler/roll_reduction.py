@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import itertools
 import operator
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch.fx import map_arg
@@ -29,6 +31,7 @@ from ..language.reduce_ops import histogram
 from ..language.scan_ops import _associative_scan
 from ..language.view_ops import join as hl_join
 from ..language.view_ops import split as hl_split
+from ..language.view_ops import subscript
 from .aten_lowering import aten_lowering_dispatch
 from .aten_lowering import topk_args
 from .compile_environment import CompileEnvironment
@@ -38,13 +41,17 @@ from .indexing_strategy import _padded_iota_dims_once
 from .indexing_strategy import load_index_axes
 from .indexing_strategy import padded_index_dims
 from .inductor_lowering import APIFuncLowering
+from .inductor_lowering import InductorLowering
 from .inductor_lowering import ReductionLowering
 from .literal_dims import IDENTITY_TARGETS
+from .loop_dependency_checker import memory_effects
 from .loop_dependency_checker import memory_write_target
 from .loop_dependency_checker import reaches_through_pointers
 from .node_masking import LaneReads
 from .runtime_tensor_guards import register_tensor_alias_specializations
+from .runtime_tensor_guards import storage_query
 from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
+from .utils import dim_subscripts
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -79,10 +86,40 @@ _SELECTIONS: tuple[object, ...] = (
 )
 
 
+_ADD_OR_DROP_A_DIM: tuple[object, ...] = (
+    subscript,
+    torch.ops.aten.unsqueeze.default,
+    torch.ops.aten.squeeze.dim,
+)
+
+# What a loop over a dim runs for a chunk as for the whole dim, beside what lowers through
+# Inductor and the loads, the writes and the loops that ``computes_the_same_rolled`` checks.
+_LOOP_AS_PERSISTENT: tuple[object, ...] = (
+    _if,
+    operator.getitem,
+    torch.ops.prims.iota.default,
+    *_ADD_OR_DROP_A_DIM,
+    torch.ops.aten.permute.default,
+    _tracing_ops._phi,
+)
+
+
 # Marks a reduction of values computed outside the loop from a free
 # ``hl.arange``: on CuTe it rolls for the computed-fragment lowering, and
 # ``LoopedReductionStrategy`` refuses it otherwise.
 FREE_IOTA_REDUCTION_META = "helion_free_iota_reduction"
+
+
+def _is_the_same_view(node: torch.fx.Node) -> bool:
+    """Whether ``node`` is a ``view`` that adds or drops dims of one element only."""
+    if node.target is not torch.ops.aten.view.default:
+        return False
+    env = CompileEnvironment.current()
+    before, after = (
+        [size for size in value.meta["val"].shape if not env.known_equal(size, 1)]
+        for value in (cast("torch.fx.Node", node.args[0]), node)
+    )
+    return len(before) == len(after) and all(map(env.known_equal, before, after))
 
 
 class EffectfulReductionReplay(NotImplementedError):
@@ -242,12 +279,16 @@ class ReductionRoller:
         written = memory_write_target(effect)
         if written is None or read.target is not load:
             return True
-        loaded = read.args[0]
+        return self._may_share_memory(written, read.args[0])
+
+    def _may_share_memory(self, written: object, other: object) -> bool:
+        """Whether the tensor ``written`` and the tensor ``other`` may share an element, as
+        far as the binding knows."""
         if not isinstance(written, torch.fx.Node) or not isinstance(
-            loaded, torch.fx.Node
+            other, torch.fx.Node
         ):
             return True
-        destination, source = written.meta.get("val"), loaded.meta.get("val")
+        destination, source = written.meta.get("val"), other.meta.get("val")
         if not isinstance(destination, torch.Tensor) or not isinstance(
             source, torch.Tensor
         ):
@@ -602,6 +643,161 @@ class ReductionRoller:
                 "outside the loop that may differ along the dim"
             )
         return None
+
+    def computes_the_same_rolled(self) -> bool:
+        """Whether a loop over the dim surely computes what a persistent dim does.
+
+        Not if names of the kernel share variables (KNOWN_GAPS.md,
+        loop-beside-an-update-in-place), or if the loop has
+
+        - a branch or a loop with a statement that does not go along the dim: it runs once
+          per chunk (rolled-branch-runs-once-per-chunk);
+        - a branch or a loop that binds a variable to a reduction
+          (rolled-reduction-bound-by-a-for-loop-or-a-branch,
+          while-loop-reduction-binding-dropped-when-rolled);
+        - a value with a second dim of that length, as ``v[:, :, None].expand(-1, -1, 64)``
+          of a row of 64: its tile has one chunk for both;
+        - a value from outside it with a dim of that length, which only the kernel's text
+          says: ``label[r].expand(64)`` has the lanes of a chunk there, which
+          ``hl.histogram`` would count, and ``torch.stack`` has all its members in each
+          chunk.  But pointwise operations, loads, stores and atomics may take one value
+          along the row or a view of it, also as a mask or as the place of each element;
+        - a store of elements that another access can reach in another chunk
+          (rolled-sweep-interleaves-overlapping-views): any access of the tensor if one of
+          the two goes by places, ``x[r, places]``, also the same one in another trip;
+        - a coordinate in a tensor that the kernel stores to: each chunk loads the ``i`` of
+          ``q[r, i, :]`` again, an element of a host tensor."""
+        length = self.rdim.size
+        if HostFunction.current().compiler_state.names_share_variables or not (
+            isinstance(length, (int, torch.SymInt))
+        ):
+            return False
+        # DeviceIR imports the roller, so resolve its graph helpers lazily.
+        from .device_ir import control_flow_calls
+        from .device_ir import control_flow_child_graph_ids
+
+        # Each graph ahead of those that it calls.
+        graphs = [
+            self.device_ir.graphs[i].graph
+            for i in sorted(self.graph_id_to_info, reverse=True)
+        ]
+        in_loop = {
+            node
+            for graph in graphs
+            for node in graph.nodes
+            if self.should_go_in_inner_graph(node)
+        }
+        repeated: set[torch.fx.Graph] = set()
+        for graph in graphs:
+            for call in control_flow_calls(graph):
+                for child_id in control_flow_child_graph_ids(call):
+                    child = self.device_ir.graphs[child_id].graph
+                    if graph in repeated or call.target is not _if:
+                        repeated.add(child)
+                    used = in_loop.intersection(child.nodes)
+                    if any(
+                        map(self.is_reduction, child.output_node().all_input_nodes)
+                    ) or (
+                        call in in_loop
+                        and not used.issuperset(filter(self.is_nontrivial, child.nodes))
+                    ):
+                        return False
+        env = CompileEnvironment.current()
+
+        def keeps_places(node: torch.fx.Node) -> bool:
+            return (
+                self._is_pointwise(node)
+                or node.target in _ADD_OR_DROP_A_DIM
+                or _is_the_same_view(node)
+            )
+
+        for node in itertools.chain.from_iterable(graph.nodes for graph in graphs):
+            val = node.meta.get("val")
+            # (An input of a graph is checked where the caller computes it: a branch or a
+            # loop that takes one is no pointwise operation.)
+            if (
+                not isinstance(val, torch.Tensor)
+                or node.op == "placeholder"
+                or node.target is _host_tensor
+            ):
+                continue
+            dims = [env.resolve_block_id(size) for size in val.shape]
+            count = dims.count(self.rdim.block_id)
+            if node in in_loop:
+                if count > 1:
+                    return False
+            elif count and not (
+                self.is_follower(node)  # (an atomic, which nothing reads)
+                or keeps_places(node)
+                and all(
+                    keeps_places(user) or user.target in _MEMORY_OPS
+                    for user in node.users
+                )
+            ):
+                return False
+        # Each access along the dim with its tensor and the dims of that it walks, or None.
+        accesses: list[tuple[torch.fx.Node, torch.Tensor, list[int] | None]] = []
+        for node in in_loop:
+            if node.target is load or memory_write_target(node) is not None:
+                if not isinstance(node.args[0], torch.fx.Node):
+                    return False
+                tensor = node.args[0].meta["val"]
+                accesses.append((node, tensor, self._walked_dims(node, length)))
+            elif not (
+                isinstance(node.meta["lowering"], InductorLowering)
+                or self._is_pointwise(node)
+                or is_for_loop_target(node.target)
+                or node.target in _LOOP_AS_PERSISTENT
+                or _is_the_same_view(node)
+            ):
+                return False
+        written: list[object] = []
+        coordinates: list[object] = []
+        for graph in graphs:
+            for node in graph.nodes:
+                looped = node in in_loop or self.is_follower(node)
+                for effect in memory_effects(node):
+                    if effect.kind != "read":
+                        written.append(effect.target)
+                    elif looped and effect.reach == "coordinate":
+                        coordinates.append(effect.target)
+        with storage_query(env, allow_unbound=self.allow_unbound_alias_facts):
+            return not any(
+                self._may_share_memory(target, coordinate)
+                for target in written
+                for coordinate in coordinates
+            ) and not any(
+                memory_write_target(node) is not None
+                and (node is not other or node.graph in repeated)
+                and not (
+                    tensor is other_tensor
+                    and dims is not None
+                    and dims == other_dims
+                    # Not ``buf.unfold(1, 4, 1)``, whose own rows share elements.
+                    and env.layout_is_non_overlapping(tensor)
+                )
+                and self._may_share_memory(node.args[0], other.args[0])
+                for node, tensor, dims in accesses
+                for other, other_tensor, other_dims in accesses
+            )
+
+    def _walked_dims(
+        self, access: torch.fx.Node, length: int | torch.SymInt
+    ) -> list[int] | None:
+        """The dims of its tensor that ``access`` walks along the rolled dim of ``length``
+        elements, or None if it reaches them in another way than by ``x[r, :]``."""
+        target, index = access.args[:2]
+        assert isinstance(target, torch.fx.Node) and isinstance(index, (list, tuple))
+        tensor = target.meta["val"]
+        env = CompileEnvironment.current()
+        dims = [
+            dim
+            for dim, entry in dim_subscripts(tensor.ndim, index)
+            if entry == slice(None) and env.known_equal(tensor.size(dim), length)
+        ]
+        if len(dims) != self._count_rdim_axes_in_subscript(target, index):
+            return None
+        return dims
 
     def takes_places(
         self, in_loop: Collection[torch.fx.Node], followers: Iterable[torch.fx.Node]

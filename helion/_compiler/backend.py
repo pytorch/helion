@@ -1232,7 +1232,8 @@ class Backend(abc.ABC):
 
         The code that such a binding compiled before the hold is not what
         it generates afterwards, and the cache drops it.  A backend that
-        generates the same code either way keeps it.
+        generates the same code either way keeps it, but for a kernel with a
+        row that an export refuses to roll (``DeviceIR.rows_beside_wider_ones``).
         """
         return False
 
