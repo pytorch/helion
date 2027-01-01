@@ -51,8 +51,66 @@ def _is_sm100() -> bool:
     return major == 10
 
 
+@helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+def _quotients(x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, device=x.device)
+    for m, k in hl.tile(x.shape):
+        out[m, k] = x[m, k].to(torch.float32) / d[m][:, None]
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="cute", autotune_effort="none")
+def _quotients_times(
+    x: torch.Tensor, d: torch.Tensor, z: torch.Tensor, w: torch.Tensor
+) -> torch.Tensor:
+    """(x / d + z) @ w, a value of d and one of z per row. Without an infinity, the
+    product with the identity has each element of the operand on its own."""
+    m, n = x.size(0), w.size(1)
+    out = torch.empty([m, n], dtype=w.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(x.size(1)):
+            q = x[tm, tk] / d[tm][:, None] + z[tm][:, None]
+            q = q.clamp(-1e30, 1e30)
+            acc = torch.addmm(acc, q.to(w.dtype), w[tk, tn])
+        out[tm, tn] = acc.to(w.dtype)
+    return out
+
+
 @unittest.skipUnless(_is_sm100(), "SM100 Blackwell tcgen05 GPU required")
 class TestCuteTcgen05OperandPrologueGPU(TestCase):
+    @onlyBackends(["cute"])
+    def test_rows_divided_by_any_value_sm100(self) -> None:
+        # The loop over K multiplies by the reciprocal of a row where that has the
+        # bits of the division: for 0 and from 2**-126 to 2**126. One FMA for q + z
+        # would round some elements another way.
+        low, high = torch.tensor([2.0**-126, 2.0**126], device=DEVICE)
+        zero = torch.zeros((), device=DEVICE)
+        values = [0.0, -0.0, 1e-45, -1e-39, -3e38, math.inf, math.nan]
+        special = torch.stack(
+            [low, high, low.nextafter(zero), high.nextafter(1 / zero)]
+            + [torch.tensor(value, device=DEVICE) for value in values]
+        )
+        g = torch.Generator(DEVICE).manual_seed(0)
+        x = torch.randn(2048, 512, device=DEVICE, generator=g)
+        d, z = torch.randn(2, 2048, device=DEVICE, generator=g)
+        rows = torch.arange(0, 2048, 9, device=DEVICE)
+        d[rows] = special[rows % special.numel()]
+        z[rows] = 0
+        # Quotients that a float32 holds, but for a divisor of 0.
+        x[rows] *= torch.where(d[rows].abs() > 1, 2.0**100, 2.0**-100)[:, None]
+        x, eye = x.bfloat16(), torch.eye(512, device=DEVICE, dtype=torch.bfloat16)
+        bound = _quotients_times.bind((x, d, z, eye))
+        code = bound.to_code(bound.config_spec.default_config())
+        self.assertIn("if _ap_unscaled:", code)
+        torch.testing.assert_close(
+            bound(x, d, z, eye),
+            (_quotients(x, d) + z[:, None]).clamp(-1e30, 1e30).bfloat16() @ eye,
+            rtol=0,
+            atol=0,
+            equal_nan=True,
+        )
+
     @onlyBackends(["cute"])
     def test_side_a_prologues_sm100(self) -> None:
         torch.manual_seed(0)

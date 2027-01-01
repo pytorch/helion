@@ -1121,6 +1121,25 @@ def _bf16_roundtrip_f32x2_ptx(
 
 
 @dsl_user_op
+def rounded_mul_f32x2(
+    x: Float32 | cute.TensorSSA,
+    y: Float32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Float32 | cute.TensorSSA:
+    """``x * y`` in packed ``f32x2`` pairs, rounded before the next operation.
+    A plain ``x * y + z`` may become one FMA."""
+
+    def _chunk(xs: list[_F32Pair]) -> list[_F32Pair]:
+        return [cute.arch.mul_packed_f32x2(p, (y, y)) for p in xs]
+
+    return _apply_packed_f32x2(
+        x, _chunk, lambda v: _chunk([(v, v)])[0][0], loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
 def bf16_roundtrip_f32x2(
     x: Float32 | cute.TensorSSA,
     *,

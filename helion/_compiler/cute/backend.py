@@ -306,6 +306,7 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_gelu_erf_exact_f32x2",
         "_cute_gelu_tanh_exact_f32x2",
         "_cute_log1p_exact_f32x2",
+        "_cute_rounded_mul_f32x2",
         "_cute_sigmoid_approx_ftz_f32",
         "_cute_silu_exact_f32x2",
         "_cute_stg_v2_f32",
@@ -4845,6 +4846,10 @@ class CuteBackend(Backend):
             "_cute_bf16_roundtrip_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2"
+            ),
+            "_cute_rounded_mul_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "rounded_mul_f32x2 as _cute_rounded_mul_f32x2"
             ),
             "_cute_silu_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "

@@ -1373,7 +1373,7 @@ def codegen_tcgen05_staged_epilogue(
                 inp for step in plan.stage2_dag.steps for inp in step.input_nodes
             } | {tile_store.value_node}
             rcp_s1b_nodes: set[torch.fx.Node] = set()
-            rcp_div_nodes: set[torch.fx.Node] = set()
+            rcp_divisors: dict[torch.fx.Node, torch.fx.Node] = {}
             if env.settings.fast_math:
                 for cand in s1b_only_nodes:
                     if cand not in s2_input_nodes or cand is tile_store.value_node:
@@ -1408,7 +1408,7 @@ def codegen_tcgen05_staged_epilogue(
                             break
                     if only_div_denom and div_steps:
                         rcp_s1b_nodes.add(cand)
-                        rcp_div_nodes.update(div_steps)
+                        rcp_divisors.update(dict.fromkeys(div_steps, cand))
             s1b_scalar_vecs = {}
             for s1b_node, s1b_var in s1b_bound.items():
                 if s1b_node in s2_input_nodes and s1b_node not in s1_bound:
@@ -1442,7 +1442,9 @@ def codegen_tcgen05_staged_epilogue(
                 df.new_var,
                 sub_lines,
                 prefix="tcgen05_st_s2",
-                rcp_div_nodes=frozenset(rcp_div_nodes),
+                quotients={
+                    div: f"({{x}}) * ({s2_env[d]})" for div, d in rcp_divisors.items()
+                },
             )
             q_v = s2_bound[tile_store.value_node]
             q_spec = plan.stage2_dag.output_specs[tile_store.value_node]
