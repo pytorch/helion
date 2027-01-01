@@ -19,6 +19,7 @@ from .atomic_privatization import added_storages
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Mapping
 
     from ..compile_environment import CompileEnvironment
     from ..device_ir import DeviceIR
@@ -30,8 +31,25 @@ _COUNTERS = frozenset({tile_index, torch.ops.prims.iota.default})
 def slotted_storages(
     env: CompileEnvironment, device_ir: DeviceIR, *, allow_unbound: bool = False
 ) -> frozenset[int]:
-    """The storages (``id(tensor.untyped_storage())``) whose adds can take slots: a
-    thread can come back to an element with one of them (``LookedUp``)."""
+    """The storages (``id(tensor.untyped_storage())``) whose adds can take slots."""
+    return with_sums(looked_up_storages(env, device_ir, allow_unbound=allow_unbound))
+
+
+def with_sums(storages: Mapping[int, tuple[torch.Tensor, ...]]) -> frozenset[int]:
+    """Those of ``storages`` whose elements have a type that a thread can add up."""
+    return frozenset(
+        storage
+        for storage, views in storages.items()
+        if all(_has_sums(view.dtype) for view in views)
+    )
+
+
+def looked_up_storages(
+    env: CompileEnvironment, device_ir: DeviceIR, *, allow_unbound: bool = False
+) -> dict[int, tuple[torch.Tensor, ...]]:
+    """The storages that the kernel does nothing with but relaxed adds
+    (``added_storages``), one of which a thread can come back to an element with
+    (``LookedUp``), each with the kernel's views of it."""
     looked_up = {
         id(target.meta["val"].untyped_storage())
         for info in device_ir.graphs
@@ -41,14 +59,13 @@ def slotted_storages(
         and LookedUp.by(env, node.args[1], device_ir).again
     }
     if not looked_up:
-        return frozenset()
+        return {}
     added = added_storages(env, device_ir, allow_unbound=allow_unbound)
-    return frozenset(
-        storage
+    return {
+        storage: views
         for storage, views in added.items()
-        if storage in looked_up
-        and all(_has_sums(view.dtype) and view.ndim > 0 for view in views)
-    )
+        if storage in looked_up and all(view.ndim > 0 for view in views)
+    }
 
 
 def _has_sums(dtype: torch.dtype) -> bool:
