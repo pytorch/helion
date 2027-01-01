@@ -2036,7 +2036,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             max_mismatched_abs_diff=mod.MAX_MISMATCHED_ABS_DIFF,
         )
 
-    @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
     def test_xsa(self):
         args = (
             torch.randn(2, 32, 1024, 64, dtype=HALF_DTYPE, device=DEVICE),
@@ -2052,7 +2051,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             block_sizes=[1, 64, 32],
         )
 
-    @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
     def test_xsa_near_zero_v(self):
         q = torch.randn(2, 4, 128, 64, dtype=HALF_DTYPE, device=DEVICE)
         k = torch.randn_like(q)
@@ -3522,14 +3520,10 @@ class TestExamples(RefEagerTestBase, TestCase):
     def test_gather_gemv(self):
         self._check_gather_gemv(torch.float32)
 
-    @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
     def test_gather_gemv_half(self):
         self._check_gather_gemv(HALF_DTYPE, atol=0.2, rtol=0.2)
 
-    # On Pallas ``gather_gemv`` is the kernel that converts the whole table
-    # before its loop, as it did for every backend: the interpreter then
-    # stops where test_gather_gemv_half does.
-    @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
+    # The Pallas kernel converts the whole table before its loop.
     def test_gather_gemv_int8(self):
         """The tritonbench operator's input format: one-byte weights, which
         the kernel converts to the vector's dtype tile by tile, the backend's
@@ -5253,12 +5247,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
 
     @skipIfRefEager("scalar_prefetch indexing not supported in ref interpreter")
-    @xfailIfPallas(
-        "the (B, H, M) lse is stored one head per grid step, but H is the sublane "
-        "dim of its TPU block and a block of 1 head is not expressible, so the "
-        "Pallas backend keeps the whole H extent in the block and each step "
-        "leaves the other heads' rows undefined"
-    )
     @xfailIfTileIR("tileir fails to compile flex attention")
     def test_flex_attention_block_mask_lse(self):
         """The LSE matches torch.logsumexp over the dense mask (natural log; -inf for
@@ -5362,13 +5350,11 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @skipIfA10G("failure on a10g")
     @skipIfCudaCapabilityLessThan((9, 0), reason="se_block CUDA path requires H100+")
-    @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
     def test_se_block_fwd(self):
         self._check_se_block_fwd(128, 128)
 
     @skipIfA10G("failure on a10g")
     @skipIfCudaCapabilityLessThan((9, 0), reason="se_block CUDA path requires H100+")
-    @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
     def test_se_block_fwd_wide_rows(self):
         # w is 512 KB at n = 512: the forward tiles the output columns and
         # the reduction, so no config needs a whole row of w on chip (the

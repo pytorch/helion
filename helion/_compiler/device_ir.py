@@ -296,7 +296,7 @@ def _extremum_with_index(
     computes it: the index of the first extremum, or of the first NaN, and
     the element at that index.  The index is the backend's argreduce, and a
     backend whose argreduce can return another of equal extrema
-    (``Backend.argreduce_returns_first_extremum``: Pallas) refuses the pair
+    (``Backend.argreduce_returns_first_extremum``) refuses the pair
     where device code keeps it (``_note_extrema_with_index``).
 
     Inductor lowers the pair as one node with two outputs, which Helion's
@@ -6857,6 +6857,22 @@ class WalkDeviceAST(NodeVisitor):
             node.target, result, DeviceOrigin(current_location()), address=address
         )
 
+    def _load_subscript(self, node: ast.Subscript) -> torch.Tensor:
+        from .indexing_strategy import SUBSCRIPT_LOAD_META
+
+        # Mark only the load made here. An explicit hl.load can run
+        # inside a Python helper without a visit_Call of its own.
+        result = hl.load(
+            self.visit(node.value),  # pyrefly: ignore [bad-argument-type]
+            self._subscript_slice_proxy(node.slice),
+        )
+        mode = proxy_tensor.get_proxy_mode()
+        if mode is not None:
+            slot = proxy_tensor.get_proxy_slot(result, mode.tracer, default=None)
+            if isinstance(slot, proxy_tensor._ProxyTensor):
+                slot.proxy.node.meta[SUBSCRIPT_LOAD_META] = True
+        return result
+
     def visit_Subscript(self, node: ast.Subscript) -> object:
         value = node.value
         assert isinstance(value, ExtendedAST)
@@ -6893,8 +6909,7 @@ class WalkDeviceAST(NodeVisitor):
             raise exc.InvalidSequenceSubscription(node.slice)
         # Check StackTensorType before DictType since StackTensorType inherits from DictType
         if isinstance(type_info, StackTensorType):
-            # pyrefly: ignore [bad-argument-type]
-            return hl.load(self.visit(value), self._subscript_slice_proxy(node.slice))
+            return self._load_subscript(node)
         if isinstance(type_info, DictType):
             mapping = self.visit(value)
             key_value = specialize_quotient(self.visit(node.slice))
@@ -6910,8 +6925,7 @@ class WalkDeviceAST(NodeVisitor):
                 f"Dict subscript must be a literal str or int, got {type(key_value).__name__}"
             )
         if type_info is not None and type_info.origin.is_host():
-            # pyrefly: ignore [bad-argument-type]
-            return hl.load(self.visit(value), self._subscript_slice_proxy(node.slice))
+            return self._load_subscript(node)
         assert isinstance(node, ExtendedAST)
         if node._type_info is None:
             return self._untyped_subscript(node)
@@ -7255,6 +7269,28 @@ class WalkDeviceAST(NodeVisitor):
                     and op._schema.is_mutable
                 ):
                     base.copy_(result.reshape(()))
+            # A non-contiguous reshape can trace as clone followed by a
+            # view with every size resolved. Preserve the inferred axis
+            # for backends that track the run-time length of a slice.
+            dims: object = None
+            if func is torch.reshape or func is torch.Tensor.reshape:
+                dims = kwargs.get("shape", args[1:])
+            elif (
+                isinstance(func_type_info, TensorAttributeType)
+                and func_type_info.attr() == "reshape"
+            ):
+                dims = kwargs.get("shape", args)
+            if isinstance(dims, (tuple, list)):
+                if len(dims) == 1 and isinstance(dims[0], (tuple, list)):
+                    dims = dims[0]
+                for axis, dim in enumerate(dims):
+                    if type(dim) is int and dim == -1:
+                        slot = proxy_tensor.get_proxy_slot(
+                            result, mode.tracer, default=None
+                        )
+                        if isinstance(slot, proxy_tensor._ProxyTensor):
+                            slot.proxy.node.meta["inferred_reshape_dim"] = axis
+                        break
         if len(args) == 1 and not kwargs and (func is tuple or func is list):
             if result is args[0]:
                 self.expression_origins[node] = arg_origins[0]

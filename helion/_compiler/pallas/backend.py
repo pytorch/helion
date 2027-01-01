@@ -30,6 +30,7 @@ from ..backend import dedupe_preserve_order
 from ..backend import read_launcher_source
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from typing import Literal
 
     import sympy
@@ -44,12 +45,23 @@ if TYPE_CHECKING:
     from ...runtime.settings import DotPrecision
     from ..aten_lowering import Lowering
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
+    from ..autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
+    from ..compile_environment import CompileEnvironment
     from ..device_function import Argument
     from ..device_function import DeviceBodyContext
+    from ..device_function import DeviceFunction
+    from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
+    from ..emitter_protocols import KernelGenerator
+    from ..emitter_protocols import RootEmitter
+    from ..generate_ast import GenerateAST
+    from ..helper_function import CodegenInterface
     from ..host_function import HostFunction
+    from ..inductor_lowering import GraphInterpreter
     from ..tile_dispatch import TileStrategyDispatch
     from .compact_worklist import CompactWorklistPlan
+    from .host_views import HostViews
+    from .integer_operands import IntegerOperands
 
     InductorOpOverrides = OpsHandler[Any]
     # Unlike the launcher's concrete _BlockSpecInfo, a template can still
@@ -202,6 +214,18 @@ def _embedded_helper_source(body: str) -> str:
         for node in ast.walk(ast.parse(body))
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
     }
+    if "_PallasView" in read or "_PallasOffsetRef" in read:
+        from .codegen import _pallas_shift
+
+        blocks.append(inspect.getsource(_pallas_shift))
+    if "_PallasView" in read:
+        from .host_views import _PallasView
+
+        blocks.append(inspect.getsource(_PallasView))
+    if "_PallasOffsetRef" in read:
+        from .codegen import _PallasOffsetRef
+
+        blocks.append(inspect.getsource(_PallasOffsetRef))
     truth = [
         name for name in ("_helion_or", "_helion_and", "_helion_not") if name in read
     ]
@@ -510,6 +534,8 @@ class PallasBackend(Backend):
             "_helion_and": "from helion._compiler.pallas.truth_ops import _helion_and",
             "_helion_or": "from helion._compiler.pallas.truth_ops import _helion_or",
             "_helion_not": "from helion._compiler.pallas.truth_ops import _helion_not",
+            "_PallasView": "from helion._compiler.pallas.host_views import _PallasView",
+            "_PallasOffsetRef": "from helion._compiler.pallas.codegen import _PallasOffsetRef",
             "flatten_worklist": "from helion.runtime.pallas.compact_worklist import flatten_worklist",
             "fill_owner_tiles": "from helion.runtime.pallas.compact_worklist import fill_owner_tiles",
         }
@@ -554,6 +580,13 @@ class PallasBackend(Backend):
                 "the generated code calls a helper of that name (give the "
                 "kernel another name)",
             )
+        from .integer_operands import IntegerOperands
+
+        state = ctx.device_function.backend_state
+        assert isinstance(state, IntegerOperands)
+        if state.status is not None:
+            fn_def.args.kwonlyargs.append(ast.arg(arg=state.status))
+            fn_def.args.kw_defaults.append(ast.Constant(None))
         trailing = super().finalize_kernel_def(fn_def, prefix, ctx)
         # Keep the argument ABI with the device function so it survives
         # JAX export, which replaces the generated Torch host wrapper.
@@ -590,9 +623,98 @@ class PallasBackend(Backend):
     def supports_config_key(self, key: str) -> bool:
         return key in self._PALLAS_SUPPORTED_KEYS
 
+    def new_device_state(self, config: Config) -> IntegerOperands:
+        from .integer_operands import IntegerOperands
+
+        return IntegerOperands()
+
+    def new_env_state(self) -> HostViews:
+        from .host_views import HostViews
+
+        return HostViews()
+
+    def host_structural_facts(
+        self, host_function: HostFunction, config_spec: ConfigSpec
+    ) -> None:
+        from .host_views import record_host_views
+
+        record_host_views(host_function)
+
+    def register_search_surface(
+        self, device_ir: DeviceIR, config_spec: ConfigSpec
+    ) -> None:
+        from .plan_tiling import register_tile_bounds
+
+        register_tile_bounds(device_ir.graphs)
+
+    def register_seed_facts(
+        self, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        from .host_views import HostViews
+
+        if not env.settings.static_shapes and HostViews.current().writable_reshape:
+            # A different stride can turn a view into a copy or vice
+            # versa. The number of writable refs depends on that choice.
+            return frozenset({"input_tensor_metadata"})
+        return frozenset()
+
+    def kernel_generators(self) -> tuple[KernelGenerator, ...]:
+        from .root_loops import ORDERED_ROOTS
+
+        return (ORDERED_ROOTS,)
+
+    def lower_dependency_phases_as_ordered_launches(
+        self, host: HostFunction, ir: DeviceIR
+    ) -> bool:
+        return (
+            ir.tile_dependency_graph is not None
+            and not ir.tile_dependency_graph.crosses_ranks()
+        )
+
     def flattened_tile_shares_one_index(self) -> bool:
         # A flattened loop flattens the grid only; each tile keeps its block.
         return False
+
+    def codegen_config(self, config: Config) -> Config:
+        from ..compile_environment import CompileEnvironment
+        from .host_views import HostViews
+        from .plan_tiling import TileIndexWithOffsetPattern
+        from .plan_tiling import shifted_tile
+
+        # A flat element count divided by the product of the block sizes
+        # does not count rectangular windows if any axis has a tail. A
+        # shifted tile also needs its own absolute coordinate.
+        env = CompileEnvironment.current()
+        windows = HostViews.current().grid_windows
+
+        physical = list(config.flatten_loops)
+        for i, spec in enumerate(env.config_spec.flatten_loops):
+            if physical[i] and len(spec.block_ids) > 1:
+                for bid in spec.block_ids:
+                    block = env.block_sizes[bid]
+                    width = block.from_config(config)
+                    if (
+                        shifted_tile(env, bid)
+                        or not isinstance(width, int)
+                        or not block.known_multiple(width)
+                        or any(
+                            TileIndexWithOffsetPattern(bid, 0, False).needs_bounds(
+                                env, size
+                            )
+                            for size in windows.get(bid, ())
+                        )
+                    ):
+                        physical[i] = False
+                        break
+
+        if physical == config.flatten_loops:
+            return config
+        if (
+            config.get("pallas_worklist_grouping")
+            and self._compact_plan(config) is not None
+        ):
+            return config
+        return type(config).from_dict({**config.config, "flatten_loops": physical})
 
     def program_id_expr(self, dim: int, *, index_dtype: str) -> str:
         return f"pl.program_id({dim})"
@@ -791,6 +913,36 @@ class PallasBackend(Backend):
                 "a 0-dim tensor as a bound of a loop outside device code",
             )
 
+    def transform_launch_grid(self, fn: DeviceFunction, grid_expr: ast.AST) -> ast.AST:
+        from ..device_function import TensorArg
+
+        if not any(isinstance(node, ast.Subscript) for node in ast.walk(grid_expr)):
+            return grid_expr
+        tensors = {a.name: a for a in fn.arguments if isinstance(a, TensorArg)}
+
+        class HostGrid(ast.NodeTransformer):
+            def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+                # Grid counts reuse the device coordinate expression. Read
+                # the original tensor on the host, before doing arithmetic.
+                if (
+                    isinstance(node.value, ast.Name)
+                    and node.value.id in tensors
+                    and isinstance(node.slice, ast.Constant)
+                    and node.slice.value == 0
+                ):
+                    arg = tensors[node.value.id]
+                    return expr_from_string(f"({arg.host_str()})[0].item()")
+                return node
+
+            def visit_Call(self, node: ast.Call) -> ast.AST:
+                # The device widens coordinates before subtraction. A
+                # Python integer is already wide enough.
+                if ast.unparse(node.func) == "lax.convert_element_type":
+                    return self.visit(node.args[0])
+                return self.generic_visit(node)
+
+        return HostGrid().visit(grid_expr)
+
     def full_expr(
         self, shape_dims: list[str], value_expr: str, dtype: torch.dtype
     ) -> str:
@@ -840,20 +992,6 @@ class PallasBackend(Backend):
     def is_indexed_reduction(self, reduction_type: str) -> bool:
         return reduction_type in {"argmin", "argmax"}
 
-    @property
-    def argreduce_returns_first_extremum(self) -> bool:
-        """False.  On a TPU, CI's Pallas TPU job (JAX 0.12.1) measured this
-        backend's argmax, ``jnp.argmax`` of the block, as the index of
-        ``torch.max`` over a dim: for rows that repeat their maximum it
-        returned the last of the equal maxima, where eager returns the first,
-        and for a row of 28 elements that are all -inf the index 127, outside
-        the row.  ``pallas-interpret`` returns the first.  ``jnp.argmin``
-        lowers to the same Mosaic ``tpu.reduce_index`` and was not run on a
-        TPU.  ``torch.argmax`` and ``torch.argmin`` keep this argreduce
-        (KNOWN_GAPS.md,
-        pallas-tpu-argreduce-returns-the-last-of-equal-extrema)."""
-        return False
-
     def argreduce_result_expr(
         self,
         input_name: str,
@@ -867,11 +1005,20 @@ class PallasBackend(Backend):
         threads_in_group: int | None = None,
         dtype: torch.dtype | None = None,
     ) -> str:
-        fn = "jnp.argmax" if reduction_type == "argmax" else "jnp.argmin"
-        return (
-            f"lax.convert_element_type("
-            f"{fn}({input_name}, axis={dim}), {self.dtype_str(output_dtype)})"
-        )
+        # Mosaic reduce_index can choose the last tie, even a padding
+        # lane on an all-infinite row. Reduce actual positions instead.
+        # NaNs win ahead of numbers. Put their nonnegative positions in
+        # the negative half of int32, preserving order, then undo the tag.
+        reduce = "jnp.max" if reduction_type == "argmax" else "jnp.min"
+        extremum = f"{reduce}({input_name}, axis={dim}, keepdims=True)"
+        index = f"lax.convert_element_type({index_value}, jnp.int32)"
+        candidate = f"jnp.where({input_name} == {extremum}, {index}, 2147483647)"
+        if dtype is None or dtype.is_floating_point:
+            candidate = f"jnp.where(jnp.isnan({input_name}), {index} | -2147483648, {candidate})"
+        first = f"jnp.min({candidate}, axis={dim})"
+        if dtype is None or dtype.is_floating_point:
+            first = f"({first} & 2147483647)"
+        return self.cast_expr(first, self.dtype_str(output_dtype))
 
     def argreduce_loop_update_statements(
         self,
@@ -883,19 +1030,18 @@ class PallasBackend(Backend):
         index: str,
         dtype: torch.dtype | None = None,
     ) -> list[str]:
-        if reduction_type == "argmin":
-            better = (
-                f"(({value}) < ({acc})) | "
-                f"((({value}) == ({acc})) & (({index}) < ({acc_index})))"
-            )
-        else:
-            better = (
-                f"(({value}) > ({acc})) | "
-                f"((({value}) == ({acc})) & (({index}) < ({acc_index})))"
-            )
+        compare = "<" if reduction_type == "argmin" else ">"
+        wins = f"(({value}) {compare} ({acc}))"
+        ties = f"(({value}) == ({acc}))"
+        if dtype is None or dtype.is_floating_point:
+            wins += f" | (jnp.isnan({value}) & ~jnp.isnan({acc}))"
+            ties += f" | (jnp.isnan({value}) & jnp.isnan({acc}))"
+        better = f"{wins} | (({ties}) & (({index}) < ({acc_index})))"
+        # Compare against the old accumulator in both statements. Updating
+        # the value first would make a new winner look like a tie.
         return [
-            f"{acc} = jnp.where({better}, {value}, {acc})",
             f"{acc_index} = jnp.where({better}, {index}, {acc_index})",
+            f"{acc} = jnp.where({better}, {value}, {acc})",
         ]
 
     def where_expr(self, mask: str, true_val: str, false_val: str) -> str:
@@ -1277,9 +1423,10 @@ class PallasBackend(Backend):
             tensor = arg.fake_value
             dim_tilings = device_fn.pallas_tensor_dim_tilings.get(id(tensor))
             if dim_tilings is None:
-                # this means this tensor isn't accessed at all in the kernel
+                # A scalar grid bound has no indexed memory ops. Keep
+                # every other tensor's transfer windows.
                 result.append(None)
-                return None
+                continue
             block_shape: list[int | None] = []
             grid_dims: list[_GridDim] = []
             scalar_indices = device_fn.pallas_grid_scalar_indices.get(id(tensor), {})
@@ -1304,12 +1451,15 @@ class PallasBackend(Backend):
                     if isinstance(bs, int):
                         block_shape.append(bs)
                         dim_size = tensor.shape[d]
-                        # When the block covers the entire tensor
-                        # dimension there is only one tile, so the grid
-                        # index must be constant 0 — iterating would
-                        # read out-of-bounds (e.g. bias [1, N] with
-                        # block_size > 1).
-                        if isinstance(dim_size, int) and dim_size <= bs:
+                        # A single panel usually needs only a constant
+                        # zero. Retain the axis if the grid could outlast
+                        # it. The launcher clamps its map to zero and
+                        # detects repeated writes after other blocks.
+                        if (
+                            isinstance(dim_size, int)
+                            and dim_size <= bs
+                            and not dim_tiling.clamp_block
+                        ):
                             grid_dims.append(None)
                         elif flat_decomp is not None and bid in flat_decomp:
                             grid_dims.append(flat_decomp[bid])
@@ -1363,11 +1513,13 @@ class PallasBackend(Backend):
 
         Returns ``[(arg_index, tensor_dim, block_size, extra_pad), ...]``
         or ``None``.  The launcher computes the actual pad amount at runtime
-        as ``(-tensor.shape[dim]) % block_size + extra_pad``.
+        as ``(-tensor.shape[dim]) % block_size + extra_pad`` for nonempty
+        axes. An empty axis gets one full physical block at zero.
 
         ``extra_pad`` is 0 when the tile loop starts at offset 0,
         ``begin % block_size`` for a constant begin offset, or
-        ``block_size - 1`` for a data-dependent begin.
+        ``block_size - 1`` for a data-dependent begin, or one block for
+        an interpreted pipeline's fully dropped writes.
         """
         if sorted_args is None:
             return None
@@ -1398,7 +1550,13 @@ class PallasBackend(Backend):
                         extra_by_bs: dict[int, int] = {}
                         for block_id, extra_pad in blocks.items():
                             bs = env.block_sizes[block_id].from_config(config)
-                            if isinstance(bs, int) and bs > 1:
+                            if isinstance(bs, int) and (
+                                bs > 1
+                                or extra_pad > 0
+                                or (
+                                    bs == 1 and not (isinstance(size, int) and size > 0)
+                                )
+                            ):
                                 extra_by_bs[bs] = max(extra_by_bs.get(bs, 0), extra_pad)
                         result.extend(
                             (i, dim, bs, extra_pad)
@@ -1814,14 +1972,14 @@ class PallasBackend(Backend):
         has_barrier: bool,
         sorted_args: list[Argument] | None = None,
     ) -> list[str]:
-        # Determine which arg positions are outputs.  A tensor is an output if:
-        #   1. It was created inside the function body (not in input_sources), OR
-        #   2. It is a function parameter that is mutated in-place (e.g. x[tile] += ...)
+        # Written inputs, including host views of inputs, need writeback
+        # even when the wrapper returns their base under another name.
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
         from ..device_function import TensorArg
         from ..host_function import HostFunction
         from ..variable_origin import BlockSizeOrigin
+        from .host_views import shared_outputs
         from .internal_scratch import top_level_empty_names
 
         device_fn = DeviceFunction.current()
@@ -1836,7 +1994,12 @@ class PallasBackend(Backend):
             env = CompileEnvironment.current()
             host_fn = HostFunction.current()
             read_names, write_names = device_fn.get_tensor_read_write_names()
-            mutated_params = write_names & {a.arg for a in host_fn.args.args}
+            for group in shared_outputs(device_fn).values():
+                # A pair of siblings can write an allocation that the
+                # device body never names directly.
+                name = group.base.name
+                read_names.add(name)
+                write_names.add(name)
             input_storages = {id(t.untyped_storage()) for t in env.input_sources}
             # Only tensors allocated with torch.empty/empty_like/new_empty can be
             # output-only — their initial values are undefined, so it's safe
@@ -1845,21 +2008,14 @@ class PallasBackend(Backend):
             # preserved via VMEM BlockSpecs.
             empty_vars = top_level_empty_names(host_fn)
             for i, arg in enumerate(sorted_args):
-                if not isinstance(arg, TensorArg):
+                if not isinstance(arg, TensorArg) or arg.name not in write_names:
                     continue
-                arg_name = arg.host_str()
+                output_indices.append(i)
                 if (
-                    id(arg.fake_value.untyped_storage()) not in input_storages
-                    and arg_name in write_names
+                    id(arg.fake_value.untyped_storage()) in input_storages
+                    or arg.name in read_names
+                    or arg.host_str() not in empty_vars
                 ):
-                    # Tensor created inside the function body (output)
-                    output_indices.append(i)
-                    if arg_name in read_names or arg_name not in empty_vars:
-                        # Also read by the kernel (e.g. broadcast result)
-                        inplace_indices.append(i)
-                elif arg_name in mutated_params:
-                    # Input tensor mutated in-place
-                    output_indices.append(i)
                     inplace_indices.append(i)
 
         # Collect output-only tensor names so codegen can retarget their
@@ -2222,6 +2378,41 @@ class PallasBackend(Backend):
             return self.default_launcher_name
         return self.build_launcher_name(device_fn.config)
 
+    def finalize_host_statements(
+        self, codegen: GenerateAST, host: HostFunction, statements: list[ast.AST]
+    ) -> tuple[list[ast.AST], list[ast.AST]]:
+        from .integer_operands import IntegerOperands
+
+        fn = codegen.device_function
+        state = fn.backend_state
+        assert isinstance(state, IntegerOperands)
+        return state.guard_launch(fn, statements), []
+
+    def end_root_loop(
+        self, codegen: GenerateAST, root: GraphInfo, owner: RootEmitter | None
+    ) -> None:
+        from .host_views import bind_shared_outputs
+
+        bind_shared_outputs(codegen.device_function)
+
+    def exchanged_node_operands(
+        self,
+        cg: CodegenInterface,
+        node: torch.fx.Node,
+        operand_env: Mapping[torch.fx.Node, object],
+    ) -> dict[torch.fx.Node, ast.AST]:
+        from .integer_operands import integer_operands
+        from .slice_lengths import slice_operands
+
+        return integer_operands(cg, node) | slice_operands(cg, node, operand_env)
+
+    def codegen_node(self, interp: GraphInterpreter, node: torch.fx.Node) -> object:
+        if node.target in (torch.ops.aten.mean.dim, torch.ops.aten.mean.default):
+            from .slice_lengths import slice_mean
+
+            return slice_mean(interp, node)
+        return NotImplemented
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from .aten_lowering import _has_foldable_dot_lhs_cast
         from .aten_lowering import cat_lowering_pallas
@@ -2257,12 +2448,14 @@ class PallasBackend(Backend):
 
         env = CompileEnvironment.current()
 
+        from .host_views import plan_shared_outputs
         from .internal_scratch import plan_internal_scratch
 
         plan_internal_scratch(
             include_local_temporaries=bool(config.get("pallas_internal_scratch", False))
         )
         plan_tiling(graphs, config, tile_strategy)
+        outputs = plan_shared_outputs(graphs)
         build_tensorcore_plans(graphs, config)
 
         # compact_worklist_* is per-CONFIG state, but one CompileEnvironment is
@@ -2289,13 +2482,35 @@ class PallasBackend(Backend):
 
         plan_grid_indirect_accesses(graphs)
 
+        from .plan_tiling import order_output_windows
         from .plan_tiling import plan_grid_scalar_indices
 
         plan_grid_scalar_indices(graphs, config, tile_strategy)
+        order_output_windows(outputs, tile_strategy)
 
         from .view_ops import plan_resident_ref_views
 
         plan_resident_ref_views(graphs, config)
+
+    @staticmethod
+    def _compact_plan(config: Config) -> CompactWorklistPlan | None:
+        """Return the plan the requested grouping can actually use."""
+        from ..host_function import HostFunction
+        from .compact_worklist import detect_compact_worklist_plan
+
+        try:
+            detected = detect_compact_worklist_plan(HostFunction.current())
+        except exc.InvalidConfig:
+            return None
+        if detected.static_inner_loops and (
+            config.get("pallas_loop_type", "unroll") != "unroll"
+            or config.get("pallas_worklist_grouping", 1) != 1
+        ):
+            return None
+        return dataclasses.replace(
+            detected,
+            grouping=cast("int", config.get("pallas_worklist_grouping", 1)),
+        )
 
     def _setup_compact_worklist(self, graphs: list[GraphInfo], config: Config) -> None:
         """Detect + stash the compact-worklist plan before device codegen.
@@ -2318,30 +2533,13 @@ class PallasBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
         from ..host_function import HostFunction
-        from .compact_worklist import detect_compact_worklist_plan
         from .compact_worklist import metadata_arg_names
 
         env = CompileEnvironment.current()
         host_fn = HostFunction.current()
-        try:
-            detected = detect_compact_worklist_plan(host_fn)
-        except exc.InvalidConfig:
-            # Kernel doesn't support compact-worklist grouping — leave
-            # env.compact_worklist_plan = None so downstream lowering paths
-            # gated on `plan is not None` skip cleanly.
+        plan = self._compact_plan(config)
+        if plan is None:
             return
-        if detected.static_inner_loops and (
-            config.get("pallas_loop_type", "unroll") != "unroll"
-            or config.get("pallas_worklist_grouping", 1) != 1
-        ):
-            # Static inner loops run over the blocks of one work item
-            # (``pallas_loop_type='unroll'``), one compact block per item.
-            # Other loop types and groupings keep the per-owner lowering.
-            return
-        plan = dataclasses.replace(
-            detected,
-            grouping=cast("int", config.get("pallas_worklist_grouping", 1)),
-        )
         env.compact_worklist_plan = plan
 
         device_fn = DeviceFunction.current()
@@ -2705,6 +2903,10 @@ def capture_jax_launch_metadata(
     ``inputs[i].shape[d]`` expressions rather than baked sample constants. The AST
     builder (:func:`build_jax_fn_ast`) turns this into the emitted entrypoint.
 
+    Standalone source describes a single launch whose grid is independent
+    of tensor data. Multiple launches and tensor-valued bounds are supported
+    by the runtime adapter when their grid sizes are concrete.
+
     Kernels using unsupported advanced Pallas features or int64/uint64/float64
     args raise ``NotImplementedError``. Distributed remote-copy kernels capture
     their scratch descriptors, HBM/SMEM placements, dynamic-shape padding, and
@@ -2714,7 +2916,42 @@ def capture_jax_launch_metadata(
     on real tensors).
     """
     kernel = bound.kernel
-    compiled = bound.compile_config(config)
+    assert bound.host_function is not None
+    ir = bound.host_function.device_ir
+    if len(ir.root_ids) > 1:
+        raise NotImplementedError(
+            "to_code(jax_fn=True) requires a single Pallas launch. "
+            "Use kernel.jax_fn for consecutive root loops."
+        )
+    # A tensor-valued bound has no host extent. Capture uses uninitialized
+    # sample tensors, so even a successful probe would freeze a bogus grid.
+    if any(
+        bound.env.block_sizes[bid].size is None
+        for axes in ir.grid_block_ids
+        for bid in axes
+    ):
+        raise NotImplementedError(
+            "to_code(jax_fn=True) cannot capture a tensor-valued root loop bound"
+        )
+    from .host_views import HostViews
+
+    views = bound.env.backend_state
+    assert isinstance(views, HostViews)
+    if views.grid_windows or views.tile_bounds:
+        # The export runs without dispatch. A cached ordinary wrapper
+        # may have omitted the size arguments used for clipping because
+        # the binding checked a prefix at dispatch. Capture the wrapper
+        # with exactly the same assumptions as the exported kernel, and
+        # leave the binding's own compile cache alone.
+        from torch._inductor.codecache import PyCodeCache
+
+        from ..generate_ast import host_expressions_as_written
+
+        with bound.env.without_per_call_facts(), host_expressions_as_written():
+            source = bound.to_code(config)
+        compiled = getattr(PyCodeCache.load(source), kernel.name)
+    else:
+        compiled = bound.compile_config(config)
     # Record which input dims are symbolic (dynamic) BEFORE the capture run below:
     # running the compiled wrapper once specializes ``bound.fake_args``' symbols to
     # the concrete sample sizes, which would otherwise erase them before the

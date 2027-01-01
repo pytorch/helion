@@ -6539,6 +6539,11 @@ class PerDimIndexing:
         return len(self.broadcast_dims) > 0
 
 
+SUBSCRIPT_LOAD_META = "subscript_load"
+"""Set on the load of ``src[index]``. A bare tile in a subscript is a
+slice, whereas ``hl.load(src, [tile])`` uses the tile's coordinates."""
+
+
 SUBSCRIPT_ASSIGNMENT_META = "subscript_assignment"
 """Set in the meta of a store that the device IR made from a subscript
 assignment (``dst[index] = value``): type propagation compared that value's

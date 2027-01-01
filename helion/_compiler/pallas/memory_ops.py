@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 def _(state: CodegenState) -> None:
     from ... import exc
     from .dma import emit_immediate_indirect_transfer
+    from .integer_operands import memory_value
     from .tensorcore_plan import TENSORCORE_PLAN_META
     from .tensorcore_plan import DmaScatterPlan
     from .tensorcore_plan import OneHotScatterPlan
@@ -38,7 +39,7 @@ def _(state: CodegenState) -> None:
     tensor = state.proxy_arg(0)
     subscript = state.proxy_arg(1)
     assert isinstance(subscript, (list, tuple))
-    value = state.ast_arg(2)
+    value = memory_value(state, 2, state.ast_arg(2))
     assert isinstance(tensor, torch.Tensor)
     pallas_codegen.decline_paired_tile_index_store(
         state, subscript, tensor, state.proxy_arg(2)
@@ -123,7 +124,10 @@ def _(state: CodegenState) -> None:
 
     if isinstance(plan, OneHotScatterPlan):
         value = emit_scatter_store(state, plan.plan, name, idx_str, value)
-    write = statement_from_string(f"{name}[{idx_str}] = {{value}}", value=value)
+    value = pallas_codegen.merge_partial_store(
+        state, tensor, subscript, parts, name, idx_str, value
+    )
+    write = pallas_codegen.store_statement(state, tensor, name, idx_str, value)
     if checks:
         from .tracing_ops import _pl_when
 

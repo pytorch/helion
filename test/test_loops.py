@@ -1600,9 +1600,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         code, result = code_and_output(fn, args)
         torch.testing.assert_close(result, args[0] + 1)
 
-    @xfailIfPallas(
-        "in-place mutation of unpacked tuple args not detected by pallas launcher"
-    )
     def test_multiple_for_loop_1d(self):
         @helion.kernel
         def addToBoth(a, b, c):
@@ -1627,9 +1624,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         for e, c in zip(eager_results, compiled_result, strict=False):
             torch.testing.assert_close(e, c)
 
-    @xfailIfPallas(
-        "in-place mutation of unpacked tuple args not detected by pallas launcher"
-    )
     def test_multiple_for_loop_2d(self):
         @helion.kernel
         def addToBoth(a, b, c):
@@ -1662,9 +1656,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         for e, c in zip(eager_results, compiled_result, strict=False):
             torch.testing.assert_close(e, c)
 
-    @xfailIfPallas(
-        "in-place mutation of unpacked tuple args not detected by pallas launcher"
-    )
     def test_multiple_for_loop_2d_multiple_tile(self):
         @helion.kernel
         def addToBoth(a, b, c):

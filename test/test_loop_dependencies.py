@@ -301,6 +301,12 @@ class TestTileDependencyAnalysis(TestCase):
     @skipIfRefEager("Loop dependency checks are not performed in ref eager mode")
     def test_implicit_dependency_lowering_is_rejected_when_unsupported(self) -> None:
         backend = _get_backend()
+        if backend == "pallas":
+            # Consecutive root grids run in separate launches. The
+            # second grid must see the first one's completed writes.
+            x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+            torch.testing.assert_close(implicit_tile_dependency_chain(x), (x + 1) * 2)
+            return
         if (backend in ("triton", "cute") and is_cuda()) or (
             backend == "triton" and is_rocm()
         ):

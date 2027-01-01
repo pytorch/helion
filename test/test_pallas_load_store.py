@@ -19,9 +19,8 @@ from helion._testing import xfailIfPallasInterpret
 import helion.language as hl
 
 # TODO(tcombes): JAX Pallas interpret mode can't trace these emit_pipeline
-# kernels.  The jagged reads use a dynamic pl.ds / BoundedSlice BlockSpec, and
-# the static matmul calls pl.program_id inside the pipeline body.  They pass on
-# real TPU; drop the xfail when interpret supports them.
+# kernels. The jagged reads use a dynamic pl.ds / BoundedSlice BlockSpec.
+# They pass on real TPU. Drop the xfail when interpret supports them.
 _XFAIL_INTERPRET = (
     "emit_pipeline dynamic pl.ds / program_id BlockSpecs unsupported in JAX "
     "Pallas interpret mode"
@@ -2360,11 +2359,16 @@ class TestPallasVmemScalarLoad(TestCase):
         # A full-window store for equal runtime row counts must not be
         # reused when the last tile would overwrite live output rows.
         shorter = torch.randn(6, 29, 128, device=DEVICE)
-        bound = update.bind((shorter, initial.to(DEVICE), -3))
-        partial = bound.to_code(
-            helion.Config(block_sizes=[16], pallas_loop_type="emit_pipeline")
+        for i in range(-2, 1):
+            expected[i] = -1
+            expected[i, :29] = shorter[i + 1].cpu() + i
+        _, actual = code_and_output(
+            update,
+            (shorter, initial.clone().to(DEVICE), -3),
+            block_sizes=[16],
+            pallas_loop_type="emit_pipeline",
         )
-        self.assertIn("pl.BoundedSlice", partial)
+        torch.testing.assert_close(actual.cpu(), expected)
 
     def test_grid_selector_with_nonzero_start(self) -> None:
         @helion.kernel(backend="pallas", static_shapes=True)
@@ -2654,7 +2658,7 @@ class TestPallasInnerLoopWindows(TestCase):
     """One tensor accessed at several windows inside an inner loop."""
 
     @parametrize("kernel", [gate_up_product, up_gate_product])
-    @parametrize("loop_type", _LOOP_TYPES_XFAIL_INTERPRET)
+    @parametrize("loop_type", _LOOP_TYPES)
     def test_tile_and_offset_tile_windows(self, kernel, loop_type: str) -> None:
         torch.manual_seed(0)
         x = torch.randint(-2, 3, (64, 256)).to(DEVICE, torch.float32)

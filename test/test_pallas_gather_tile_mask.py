@@ -258,8 +258,7 @@ class TestPallasGatherTileMask(TestCase):
         untouched, and an explicit ``hl.arange`` beside it is an index tensor
         again.  ``1.0 / x[b:b + 2]`` stored through a slice that Python clips,
         ``[-7:-5]`` (row 0) and ``[5:7]`` (row 5), stores eager's value in
-        that row: the position past the stop loads 0 and names no row, and
-        its ``1.0 / 0`` is kept out of the one-hot products.  The inputs are
+        that row. The position past the stop names no destination row.  The inputs are
         made on the host and copied to the device for each launch."""
         x = torch.randn(6, 8, 128)
         out = torch.randn(6, 8, 128)
@@ -309,19 +308,20 @@ class TestPallasGatherTileMask(TestCase):
         _assert_equal(result.cpu(), x)
 
     def test_a_gather_over_a_flattened_tile(self) -> None:
-        """A gather under a flattened loop whose tile has a mask (``n`` is an
-        int argument).  That mask is one vector over the flattened block,
-        which fits no layout of the value, so the gather is not selected by
-        it, as on origin/main."""
+        """A gather retains separate row and column masks for a tail."""
         x = torch.randn(2, 8, 128)
         out = torch.randn(2, 8, 128)
-        _, result = code_and_output(
-            a_gather_over_a_flattened_tile,
-            (x.clone().to(DEVICE), out.clone().to(DEVICE), 128),
-            block_sizes=[8, 128],
-            flatten_loops=[True],
-        )
-        _assert_equal(result.cpu(), x)
+        for n, grouping in ((128, 0), (100, 0), (100, 1)):
+            expected = out.clone()
+            expected[:, :, :n] = x[:, :, :n]
+            _, result = code_and_output(
+                a_gather_over_a_flattened_tile,
+                (x.clone().to(DEVICE), out.clone().to(DEVICE), n),
+                block_sizes=[8, 128],
+                flatten_loops=[True],
+                pallas_worklist_grouping=grouping,
+            )
+            _assert_equal(result.cpu(), expected)
 
     def test_a_gather_through_an_inner_tile_under_a_flattened_tile(self) -> None:
         """A gather under a flattened outer tile keeps the term of its inner
@@ -344,16 +344,15 @@ class TestPallasGatherTileMask(TestCase):
     def test_a_gather_beside_an_inner_tile_under_a_flattened_tile(self) -> None:
         """A gather whose inner tile indexes the table beside an index tensor,
         under a flattened outer tile: the inner tile's term is laid out by the
-        value's rank, (1, 32, 1, 1) for a (2, 32, 8, 128) value.  The tile
-        covers 31 of 32 rows and the store writes its whole block
-        (KNOWN_GAPS.md, pallas-tile-loop-over-part-of-a-dim), so row 31 gets
-        the masked 0, which is eager's for an ``out`` of zeros."""
+        value's rank, (1, 32, 1, 1) for a (2, 32, 8, 128) value.  The store
+        preserves the existing last row."""
         table = torch.randn(2, 32, 8, 128)
-        expected = torch.zeros(2, 32, 8, 128)
+        out = torch.randn_like(table)
+        expected = out.clone()
         expected[:, :31] = table[:, :31]
         _, result = code_and_output(
             a_gather_beside_an_inner_tile_under_a_flattened_tile,
-            (table.clone().to(DEVICE), torch.zeros(2, 32, 8, 128).to(DEVICE)),
+            (table.clone().to(DEVICE), out.to(DEVICE)),
             block_sizes=[8, 128, 32],
             flatten_loops=[True],
             pallas_loop_type="unroll",
@@ -379,17 +378,11 @@ class TestPallasGatherTileMask(TestCase):
         )
         _assert_equal(result.cpu(), torch.ones(2, 8, 128))
 
-    def test_a_clipped_slice_keeps_its_traced_length(self) -> None:
-        """Pins KNOWN_GAPS.md, pallas-slice-shorter-than-its-traced-range.
-        ``x[b:b + 2]`` at ``b = -7`` is ``x[0:1]`` in Python, which eager
-        broadcasts into both rows of ``out[hl.arange(-6, -4)]``.  The range
-        keeps its two positions: the first is row 0, the second is past the
-        stop and loads 0, so row 0 gets ``x[0]`` and row 1 gets 0."""
-        x = torch.randn(6)
+    def test_a_clipped_slice_broadcasts_a_single_row(self) -> None:
+        x = torch.arange(6, dtype=torch.float32) - 8
         out = torch.randn(6)
         expected = out.clone()
-        expected[0] = x[0]
-        expected[1] = 0.0
+        expected[:2] = x[-7:-5]
         for loop_type in ("unroll", "fori_loop", "emit_pipeline"):
             with self.subTest(pallas_loop_type=loop_type):
                 _, result = code_and_output(
@@ -398,6 +391,145 @@ class TestPallasGatherTileMask(TestCase):
                     pallas_loop_type=loop_type,
                 )
                 _assert_equal(result.cpu(), expected)
+
+    def test_clipped_slice_reductions(self) -> None:
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def reduce(x, start: int):
+            sums = torch.zeros([1], dtype=x.dtype, device=x.device)
+            means = torch.zeros_like(sums)
+            maxima = torch.zeros_like(sums)
+            minima = torch.zeros_like(sums)
+            for p in hl.grid(1):
+                b = p + start
+                data = x[b : b + 4] + 1
+                sums[p] = data.sum()
+                means[p] = data.mean()
+                maxima[p] = data.amax()
+                minima[p] = (-data).amin()
+            return sums, means, maxima, minima
+
+        x = torch.arange(6, dtype=torch.float32, device=DEVICE) - 10
+        for start in (-9, -8, -6, 1, 3, 5):
+            v = x[start : start + 4] + 1
+            expected = (v.sum(), v.mean(), v.amax(), (-v).amin())
+            torch.testing.assert_close(
+                reduce(x, start), tuple(s.reshape(1) for s in expected)
+            )
+
+    def test_clipped_slice_through_views(self) -> None:
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def reduce(x, start: int):
+            maxima = torch.empty(8, dtype=x.dtype, device=x.device)
+            means = torch.empty_like(maxima)
+            flat = torch.empty(1, dtype=x.dtype, device=x.device)
+            rows = torch.empty(4, dtype=x.dtype, device=x.device)
+            cols = torch.empty_like(rows)
+            for p in hl.grid(1):
+                b = p + start
+                data = x[b : b + 4, :]
+                transposed = data.permute(1, 0)
+                maxima[:] = transposed.amax(1)
+                means[:] = data.view(-1, 8).mean(0)
+                flat[p] = transposed.reshape(-1).mean()
+                rows[:] = transposed.reshape(4, -1).mean(1)
+                cols[:] = torch.reshape(transposed, (-1, 4)).mean(0)
+            return maxima, means, flat, rows, cols
+
+        x = torch.arange(48, device=DEVICE, dtype=torch.float32).reshape(6, 8) - 50
+        for start in (3, 1, 5, -9):
+            data = x[start : start + 4]
+            torch.testing.assert_close(
+                reduce(x, start),
+                (
+                    data.amax(0),
+                    data.mean(0),
+                    data.mean().reshape(1),
+                    data.T.reshape(4, -1).mean(1),
+                    data.T.reshape(-1, 4).mean(0),
+                ),
+            )
+
+    def test_clipped_slice_unsqueeze_and_expand(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def reduce(x, start: int):
+            maxima = torch.empty(1, dtype=x.dtype, device=x.device)
+            means = torch.empty(8, dtype=x.dtype, device=x.device)
+            for p in hl.grid(1):
+                b = p + start
+                row = x[b : b + 4].unsqueeze(0)
+                maxima[:] = row.amax(-1)
+                means[:] = row.expand(8, -1).mean(1)
+            return maxima, means
+
+        x = torch.arange(6, device=DEVICE, dtype=torch.float32) - 10
+        for start in (3, 5):
+            data = x[start : start + 4]
+            _, result = code_and_output(reduce, (x, start))
+            torch.testing.assert_close(
+                result, (data.amax().reshape(1), data.mean().expand(8))
+            )
+
+    def test_clipped_slice_through_singleton_reductions(self) -> None:
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def reduce(x, start: int):
+            out = torch.empty(5, dtype=x.dtype, device=x.device)
+            for p in hl.grid(1):
+                b = p + start
+                data = x[b : b + 4]
+                col = data.unsqueeze(-1)
+                out[0] = col.sum(-1).amax(0)
+                out[1] = data.unsqueeze(0).mean(0).amax(0)
+                out[2] = col.amax(-1).amax(0)
+                out[3] = col.prod(-1).amax(0)
+                out[4] = col.sum(-1, keepdim=True).amax(0)[0]
+            return out
+
+        x = torch.arange(6, dtype=torch.float32, device=DEVICE) - 10
+        for start in (3, 5, 1):
+            torch.testing.assert_close(
+                reduce(x, start), x[start : start + 4].amax().expand(5)
+            )
+
+    def test_clipped_slice_with_fixed_width_operand(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def broadcast(x, v):
+            out = torch.empty_like(v)
+            for p in hl.grid(1):
+                b = p - 7
+                out[:, :] = x[:, b : b + 2] + v[:, :]
+            return out
+
+        x = torch.randn(8, 6, device=DEVICE)
+        v = torch.randn(8, 2, device=DEVICE)
+        _, result = code_and_output(broadcast, (x, v))
+        torch.testing.assert_close(result, x[:, :1] + v)
+
+    def test_empty_slice_sum_and_mean(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def reduce(x):
+            out = torch.empty(4, dtype=x.dtype, device=x.device)
+            for p in hl.grid(1):
+                b = p - 1
+                data = x[b : b + 2] + 1
+                out[p] = data.sum()
+                out[p + 1] = data.mean()
+                # A traced width of one is a pointwise op in Inductor.
+                single = x[b : b + 1] + 1
+                out[p + 2] = single.sum()
+                out[p + 3] = single.mean()
+            return out
+
+        x = torch.ones(6, device=DEVICE)
+        _, result = code_and_output(reduce, (x,))
+        torch.testing.assert_close(
+            result.cpu(), torch.tensor([0.0, float("nan")] * 2), equal_nan=True
+        )
 
     def test_index_tensor_tiled_by_the_grid(self) -> None:
         """One grid tile of 128 over 100 indices: the mask has the block's

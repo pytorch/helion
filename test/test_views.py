@@ -29,7 +29,6 @@ from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessChunkLowering
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfPallas
-from helion._testing import xfailIfPallasInterpret
 from helion._testing.squeeze_overloads import squeeze_overloads
 from helion._testing.tensor_views import chunk_unbind_axes
 import helion.language as hl
@@ -1002,7 +1001,6 @@ class TestViews(RefEagerTestBase, TestCase):
         expected = input_tensor * scale_tensor[0]
         torch.testing.assert_close(result, expected)
 
-    @xfailIfPallasInterpret("jax interpret-mode discharge bug on pipeline buffers")
     def test_reshape_input_types(self):
         @helion.kernel(static_shapes=True)
         def reshape_reduction_dim(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

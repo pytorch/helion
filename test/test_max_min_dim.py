@@ -9,9 +9,8 @@ take: every backend stopped with an internal error (for these tensors
 reduction "'tuple' object has no attribute 'dtype'").  The pair is now
 traced as eager computes it (``_extremum_with_index``): an ``argmax`` or
 ``argmin``, then the element at that index, which is not the ``amax`` of a
-row whose maximum is a zero of both signs; Pallas, whose argmax on a TPU
-returned the last of equal maxima, refuses the pair instead
-(``test_pallas.py``).  Triton's generated code runs on the CPU in
+row whose maximum is a zero of both signs. Pallas selects the first
+matching index explicitly (``test_pallas.py``). Triton's generated code runs on the CPU in
 Triton's interpreter and has to give eager's values bit for bit (NaN as
 NaN) and eager's indices, and it has to compile for an NVIDIA
 GPU where this Triton can (the interpreter does not check the types of

@@ -13,6 +13,7 @@ from collections.abc import Mapping
 import contextlib
 import dataclasses
 import logging
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
@@ -2252,9 +2253,23 @@ def _compute_pipeline_or_dma_extra_pad(
     bs_val = state.device_function.resolved_block_size(bid)
     if not isinstance(bs_val, int):
         return 0
+    if _uses_signed_dma_window(state, bid):
+        # A fixed trip length says nothing about the start of the
+        # transfer. A clipped slice can begin on the last physical row.
+        return bs_val - 1
     if loop_dim_index is not None:
         extent = _fixed_loop_extent(state, loop_dim_index)
         if extent is not None and extent % bs_val == 0:
+            # Enclosing a device range in aligned rows can add a
+            # partial iteration even when the original length divides
+            # evenly. A sublane-aligned start can land at any multiple
+            # of gcd(sublane, block) within a physical block.
+            sublane = state.device_function.aligned_tiles.get(bid)
+            if (
+                sublane is not None
+                and CompileEnvironment.current().compact_worklist_plan is None
+            ):
+                return bs_val - math.gcd(sublane, bs_val)
             return 0
     alignment = pallas_codegen.loop_begin_alignment(begin_expr, state)
     if alignment is not None and alignment % bs_val == 0:
@@ -2293,10 +2308,18 @@ def _active_loop_begin_expr(state: CodegenState, block_id: int) -> str:
     return info.begin_var_name or "0"
 
 
+def _scratch_index(state: CodegenState, sname: str) -> str:
+    """Mosaic requires scalar access to SMEM and vector access to VMEM."""
+    if any(
+        scratch.name == sname and scratch.scratch_type == "smem"
+        for scratch in state.device_function._scratch_args
+    ):
+        return "0"
+    return state.device_function.scratch_read_slice(sname) or "..."
+
+
 def _scratch_read(state: CodegenState, sname: str) -> str:
-    """Read expression for a scratch buffer, slicing if padded for TPU."""
-    sl = state.device_function.scratch_read_slice(sname)
-    return f"{sname}[{sl}]" if sl else f"{sname}[...]"
+    return f"{sname}[{_scratch_index(state, sname)}]"
 
 
 def _scratch_write_stmt(state: CodegenState, sname: str, val: ast.AST) -> ast.AST:
@@ -2305,8 +2328,12 @@ def _scratch_write_stmt(state: CodegenState, sname: str, val: ast.AST) -> ast.AS
     Always dereferences source refs with [...] or slice to avoid
     "Cannot store a Ref into another Ref" errors.
     """
-    sl = state.device_function.scratch_read_slice(sname)
-    idx = sl or "..."
+    idx = _scratch_index(state, sname)
+    if idx == "0":
+        # A scalar can start as a Python literal, including under jax x64.
+        return statement_from_string(
+            f"{sname}[0] = jnp.asarray({{val}}, dtype={sname}.dtype)", val=val
+        )
     # Always dereference source -- it may be a scratch ref
     if isinstance(val, ast.Name):
         src_sl = state.device_function.scratch_read_slice(val.id)
@@ -2373,17 +2400,17 @@ def _setup_loop_carried_state(
     args: list[ast.AST],
     proxy_args: list[object],
     env: CompileEnvironment,
-) -> tuple[list[str], list[object], set[int]]:
-    """Set up scratch VMEM buffers for loop-carried state.
+) -> tuple[list[str], list[tuple[str, str]], set[int]]:
+    """Set up scratch buffers for loop-carried tensors and scalars.
 
     Returns (scratch_names, result_vars, carried) where:
     - scratch_names[i] is the scratch buffer name for arg i (empty if not carried)
-    - result_vars contains (result_name, scratch_name) tuples for carried tensors
+    - result_vars contains (result_name, scratch_name) tuples for carried values
     - carried is the set of carried arg indices
     """
     carried = _loop_carried_indices(state, len(args))
     scratch_names: list[str] = []
-    result_vars: list[object] = []
+    result_vars: list[tuple[str, str]] = []
 
     for i, (arg_ast, proxy) in enumerate(zip(args, proxy_args, strict=True)):
         if i not in carried:
@@ -2393,19 +2420,20 @@ def _setup_loop_carried_state(
             assert isinstance(arg_ast, ast.Name)
             shape = _resolve_shape(proxy, env, state.config)
             dtype = proxy.dtype
-            scratch_name = state.device_function.register_scratch(
-                shape, dtype, name_hint=f"scratch_{i}"
-            )
-            # Initialize scratch with the arg value.
-            state.add_statement(_scratch_write_stmt(state, scratch_name, arg_ast))
-            scratch_names.append(scratch_name)
-
-            # Result will be read after loop
-            result_name = state.device_function.new_var(f"state_{i}")
-            result_vars.append((result_name, scratch_name))
+            space = "vmem"
         else:
-            scratch_names.append("")
-            result_vars.append(arg_ast)
+            # LiftGraphArgs and _phi carry only floating-point scalars.
+            assert isinstance(proxy, (torch.SymFloat, float))
+            shape = (1,)
+            space = "smem"
+            dtype = torch.float32
+        scratch_name = state.device_function.register_scratch(
+            shape, dtype, name_hint=f"scratch_{i}", scratch_type=space
+        )
+        state.add_statement(_scratch_write_stmt(state, scratch_name, arg_ast))
+        scratch_names.append(scratch_name)
+        result_name = state.device_function.new_var(f"state_{i}")
+        result_vars.append((result_name, scratch_name))
 
     return scratch_names, result_vars, carried
 
@@ -2462,24 +2490,19 @@ def _write_back_loop_carried(
 
 def _read_final_loop_state(
     state: CodegenState,
-    result_vars: list[object],
+    result_vars: list[tuple[str, str]],
 ) -> list[ast.AST] | None:
     """After loop: read final loop-carried state from scratch."""
     if not result_vars:
         return None
     final_results: list[ast.AST] = []
-    for rv in result_vars:
-        if isinstance(rv, tuple):
-            result_name, scratch_name = rv
-            state.add_statement(
-                statement_from_string(
-                    f"{result_name} = {_scratch_read(state, scratch_name)}"
-                )
+    for result_name, scratch_name in result_vars:
+        state.add_statement(
+            statement_from_string(
+                f"{result_name} = {_scratch_read(state, scratch_name)}"
             )
-            final_results.append(expr_from_string(result_name))
-        else:
-            assert isinstance(rv, ast.AST)
-            final_results.append(rv)
+        )
+        final_results.append(expr_from_string(result_name))
     return final_results
 
 
@@ -3531,6 +3554,212 @@ def _annotate_provable_sublane_alignment(
     return f"pl.multiple_of({offset_expr}, {sublane_alignment})"
 
 
+def _bounded_dma_extent(
+    state: CodegenState, tensor: torch.Tensor, dim: int
+) -> str | None:
+    """Logical extent of a zero-based stream that can run past this tensor."""
+    from .codegen import _static_extent
+
+    tilings = state.device_function.pallas_tensor_dim_tilings.get(id(tensor))
+    if tilings and tilings[dim].clamp_block and tilings[dim].can_tile:
+        return _static_extent(tensor, dim)
+    return None
+
+
+def _bounded_dma_index(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    dim: int,
+    bid: int,
+    index: str,
+    *,
+    element_offset: bool = False,
+) -> str:
+    """Select the last physical block for overrunning, zero-based transfers.
+
+    This is the inner-loop counterpart of the launcher's BlockSpec
+    clamp. Both the pipeline index map and a fori transfer (in element
+    units) must select it. The body handles slices and explicit indices
+    differently, but either can use the same full block.
+    """
+    size = _bounded_dma_extent(state, tensor, dim)
+    if size is None:
+        return index
+    width = state.device_function.resolved_block_size(bid)
+    assert isinstance(width, int)
+    last = f"max(0, ({size} - 1) // {width})"
+    if element_offset:
+        last = f"{last} * {width}"
+    return f"jnp.minimum(({index}), {last})"
+
+
+def _bounded_writeback_size(width: str, start: str, end: str, extent: str) -> str:
+    # Measure against the logical start before clamping the physical
+    # address. Every iteration past the last block must transfer zero.
+    return f"jnp.clip(jnp.minimum(({end}), {extent}) - ({start}), 0, {width})"
+
+
+def _uses_signed_dma_window(state: CodegenState, bid: int) -> bool:
+    env = CompileEnvironment.current()
+    return (
+        env.compact_worklist_plan is None
+        and bid not in state.device_function.aligned_tiles
+        and bid not in env.config_spec.literal_root_grid_steps
+        and any(isinstance(b, torch.Tensor) for b, _ in env.loop_starts.get(bid, ()))
+    )
+
+
+def _signed_dma_window(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    dim: int,
+    bid: int,
+    start: str,
+    width: str,
+    *,
+    trim: bool = False,
+) -> tuple[str, str]:
+    """Use the same logical slice in the transfer and the loop body.
+
+    A fixed-width read can cross into padding. Only an exact writeback
+    also needs the clipped stop. Aligned windows (including carry) and
+    compact worklists already have their own coordinate transform.
+    """
+    from .codegen import _static_extent
+    from .slice_lengths import slice_bound_expr
+
+    if not _uses_signed_dma_window(state, bid):
+        return start, width
+    size = _static_extent(tensor, dim)
+    if trim:
+        lo = slice_bound_expr(start, size)
+        hi = slice_bound_expr(f"({start}) + ({width})", size)
+        width = f"jnp.maximum(0, {hi} - {lo})"
+    return slice_bound_expr(start, size, physical_start=True), width
+
+
+def _partial_store_axes(
+    state: CodegenState, graph_info: GraphInfo, block_ids: list[int], *, pipeline: bool
+) -> dict[int, set[int]]:
+    """Axes where a fixed-size writeback may overwrite a live suffix.
+
+    The body merges the old destination in these lanes. A staged store
+    needs an input transfer for the same window before that merge.
+    Device-bounded ragged windows retain their exact DMA/carry protocol.
+    """
+    from .codegen import _tile_needs_mask
+    from .plan_tiling import TilePattern
+
+    env = CompileEnvironment.current()
+    result: dict[int, set[int]] = {}
+    if env.compact_worklist_plan is not None:
+        return result
+    infos = _loop_dim_infos(state, block_ids, env)
+    for access in _own_memory_accesses(graph_info):
+        if access.kind is not MemoryAccessKind.STORE:
+            continue
+        dim = -1
+        for pattern, index in zip(access.patterns, access.subscript, strict=True):
+            if index is None:
+                continue
+            dim += 1
+            if not isinstance(pattern, TilePattern):
+                continue
+            bid = pattern.block_id
+            block = env.block_sizes[bid]
+            width = state.device_function.resolved_block_size(bid)
+            if (
+                bid in infos
+                and pattern.signed_window is not None
+                and pattern.signed_window.block_aligned
+            ):
+                # Fixed-size DMA must preserve both a live suffix and
+                # the whole final panel on a fully out-of-range step.
+                # Only leading axes can transfer an exact number of
+                # elements on TPU. The interpreter needs static sizes.
+                if env.settings.pallas_interpret or dim >= access.tensor.ndim - 2:
+                    result.setdefault(id(access.tensor), set()).add(bid)
+                continue
+            if (
+                not isinstance(width, int)
+                or block.known_multiple(width)
+                or bid in state.device_function.carry_tiles
+            ):
+                continue
+            if bid in infos:
+                info = infos[bid]
+                if not env.settings.pallas_interpret and (
+                    pipeline or dim < access.tensor.ndim - 2
+                ):
+                    # Retain native exact-size transfers wherever the
+                    # scheduler can clamp the writeback itself.
+                    continue
+                if not isinstance(block.size, (int, torch.SymInt)) or (
+                    info.begin_var_name == "0"
+                    and info.is_end_matching_keyed(access.tensor.shape[dim])
+                ):
+                    continue
+            elif not _tile_needs_mask(state, pattern, access.tensor, dim):
+                continue
+            result.setdefault(id(access.tensor), set()).add(bid)
+        access.node.meta["pallas_merge_axes"] = result.get(id(access.tensor), set())
+    return result
+
+
+def _clamped_output_reads(
+    state: CodegenState,
+    graph_info: GraphInfo,
+    block_ids: list[int],
+    outputs: set[int],
+) -> set[int]:
+    """Find staged loads that may read the previous iteration's output.
+
+    A store beyond the last panel is dropped, but an explicit, unmasked
+    coordinate reads the edge of the last real panel. Even a dominating
+    store at the same subscript cannot supply that value. A slice is
+    empty there and a masked load returns zero.
+    """
+    from .plan_tiling import TilePattern
+
+    if not outputs or CompileEnvironment.current().compact_worklist_plan is not None:
+        return set()
+    return {
+        id(access.tensor)
+        for access in (
+            *_own_memory_accesses(graph_info),
+            *_descendant_memory_accesses(graph_info, state),
+        )
+        if access.kind is MemoryAccessKind.LOAD
+        and id(access.tensor) in outputs
+        and access.node.args[2] is None
+        and any(
+            isinstance(pattern, TilePattern)
+            and pattern.block_id in block_ids
+            and pattern.block_id not in state.device_function.aligned_tiles
+            and pattern.signed_window is not None
+            and pattern.signed_window.block_aligned
+            and not pattern.signed_window.as_slice
+            for pattern in access.patterns
+        )
+    }
+
+
+_LoopTensorPlan = tuple[
+    list[tuple[torch.Tensor, tuple[object, ...], str]],
+    list[tuple[int, ...]],
+    set[int],
+]
+
+
+@dataclasses.dataclass(frozen=True)
+class _OrderedPipeline:
+    """Keep the pipeline's tile placement when only DMA ordering changes."""
+
+    window: InnerLoopWindow
+    tensors: _LoopTensorPlan
+    clamped_reads: set[int]
+
+
 def _codegen_emit_pipeline(state: CodegenState) -> object:
     """Emit inner device loops using pltpu.emit_pipeline.
 
@@ -3591,14 +3820,28 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
     # Pipelined tensors flow through emit_pipeline's per-iter Buffered
     # BlockSpec; the rest stay on the outer pallas_call BlockSpec
     # (escape clause `bs == as`) and are closure-read from the body.
-    all_tensor_info, _vmem_shapes, pipelined_tensor_ids = _classify_pipelined_tensors(
+    tensors = _classify_pipelined_tensors(
         loop_window.loaded,
         loop_window.stored,
         block_ids,
         loop_window.slice_size_exprs,
         env,
         state,
+        pipeline=True,
     )
+    all_tensor_info, _vmem_shapes, pipelined_tensor_ids = tensors
+    if clamped_reads := _clamped_output_reads(
+        state,
+        graph_info,
+        block_ids,
+        pipelined_tensor_ids.intersection(loop_window.stored),
+    ):
+        # A prefetched input can predate the last writeback. Order this
+        # loop's transfers, but keep the same HBM vs VMEM decision as
+        # sibling pipelines that share these arguments.
+        return _codegen_fori_loop(
+            state, ordered=_OrderedPipeline(loop_window, tensors, clamped_reads)
+        )
 
     # Build in_specs and out_specs
     in_tensors: list[tuple[torch.Tensor, str]] = []
@@ -3639,6 +3882,7 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
     block_id_to_info = _loop_dim_infos(
         state, block_ids, env, state.device_function.aligned_tiles
     )
+    partial_axes = _partial_store_axes(state, graph_info, block_ids, pipeline=True)
 
     def _make_block_spec(
         fake: torch.Tensor, subscript_meta: Sequence[object], is_store: bool = False
@@ -3683,6 +3927,32 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                 )
                 begin_is_zero = begin_expr == "0"
                 end_expr = loop_window.end_exprs[bid_idx]
+                if is_store and (extent := _bounded_dma_extent(state, fake, dim_idx)):
+                    index = lambda_params[bid_idx]
+                    if env.settings.pallas_interpret:
+                        # The interpreter cannot discharge a traced DMA
+                        # size. Send fully dropped stores to one padding
+                        # block. Reusing the final real block here could
+                        # restore a prefetch from before its last update.
+                        from ...language.memory_ops import _record_pad_info
+
+                        width = _inner_loop_block_size(state, bid)
+                        _record_pad_info(state, fake, dim_idx, bid, width)
+                        block_shape_parts.append(slice_size_expr)
+                        lambda_parts.append(
+                            f"jnp.minimum({index}, -(-{extent} // {width}))"
+                        )
+                    else:
+                        start = f"({index}) * ({iter_step_expr})"
+                        count = _bounded_writeback_size(
+                            slice_size_expr, start, end_expr, extent
+                        )
+                        start = _bounded_dma_index(
+                            state, fake, dim_idx, bid, start, element_offset=True
+                        )
+                        block_shape_parts.append(f"pl.BoundedSlice({slice_size_expr})")
+                        lambda_parts.append(f"pl.ds({start}, {count})")
+                    continue
                 dim_size = shape[dim_idx]
                 # When the loop ends on a block boundary, every transfer
                 # has a fixed size even if the backing extent is symbolic.
@@ -3723,7 +3993,9 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                 # Stores also need a clamped extent when a partial final
                 # tile could overwrite live rows beyond the end of the loop.
                 if not begin_is_zero or (
-                    is_store and not (ends_on_block or covers_dim)
+                    is_store
+                    and not (ends_on_block or covers_dim)
+                    and bid not in partial_axes.get(id(fake), ())
                 ):
                     # Dynamic ``pl.ds`` at the true element offset, with a
                     # ``pl.BoundedSlice`` block shape (required for ds-style
@@ -3751,7 +4023,11 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                             )
                             if physical_mask_plan is not None:
                                 dim_expr = candidate_dim_expr
-                    if is_store and not is_carry:
+                    if (
+                        is_store
+                        and not is_carry
+                        and bid not in partial_axes.get(id(fake), ())
+                    ):
                         # Clamp the store extent to min(block, end - offset) so a
                         # short final tile writes only its valid rows
                         # [begin, end) instead of overrunning into the next
@@ -3798,6 +4074,9 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                         clamped_to_tensor = True
                     else:
                         size_expr = pipeline_slice_size_expr
+                    start_expr, size_expr = _signed_dma_window(
+                        state, fake, dim_idx, bid, start_expr, size_expr, trim=is_store
+                    )
                     start_expr = _annotate_provable_sublane_alignment(
                         state, bid, start_expr
                     )
@@ -3815,7 +4094,11 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                     ):
                         lambda_parts.append("0")
                     elif iter_step_expr == slice_size_expr:
-                        lambda_parts.append(lambda_params[bid_idx])
+                        lambda_parts.append(
+                            _bounded_dma_index(
+                                state, fake, dim_idx, bid, lambda_params[bid_idx]
+                            )
+                        )
                     else:
                         lambda_parts.append(
                             f"(({begin_expr}) + ({lambda_params[bid_idx]}) * ({iter_step_expr})) // ({slice_size_expr})"
@@ -3826,15 +4109,27 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                 # Outer grid dim -- select via captured program_id variable
                 pid_var = _bid_to_pid_var[bid]
                 bs_var = state.device_function.block_size_var(bid)
+                if (
+                    bs_var
+                    and bid not in env.config_spec.literal_root_grid_steps
+                    and _active_loop_begin_expr(state, bid) != "0"
+                ):
+                    block_shape_parts.append(f"pl.BoundedSlice({bs_var})")
+                    lambda_parts.append(
+                        f"pl.ds({state.codegen.offset_var(bid)}, {bs_var})"
+                    )
+                    _record_loop_pad(state, fake, dim_idx, bid)
+                    continue
                 if bs_var:
                     block_shape_parts.append(bs_var)
                     _record_loop_pad(state, fake, dim_idx, bid)
                 else:
                     block_shape_parts.append(str(int(shape[dim_idx])))
+                grid_index = pallas_codegen.root_grid_index(
+                    state, fake, dim_idx, idx_meta, pid_var
+                )
                 lambda_parts.append(
-                    pallas_codegen.root_grid_index(
-                        state, fake, dim_idx, idx_meta, pid_var
-                    )
+                    _bounded_dma_index(state, fake, dim_idx, bid, grid_index)
                 )
             elif bid is not None and is_dynamic_bound_tile(state, bid):
                 # Jagged row tile from an inner pipeline. Always emitted, as
@@ -3843,6 +4138,10 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                 block_m = state.device_function.block_size_var(bid)
                 start_expr = _annotate_provable_sublane_alignment(
                     state, bid, state.codegen.offset_var(bid)
+                )
+                assert block_m is not None
+                start_expr, block_m = _signed_dma_window(
+                    state, fake, dim_idx, bid, start_expr, block_m
                 )
                 block_shape_parts.append(f"pl.BoundedSlice({block_m})")
                 lambda_parts.append(f"pl.ds({start_expr}, {block_m})")
@@ -3953,7 +4252,7 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
 
     # --- Handle loop-carried state as scratch VMEM buffers ---
     scratch_names: list[str] = []
-    result_vars: list[object] = []
+    result_vars: list[tuple[str, str]] = []
     carried: set[int] = set()
     if has_loop_state:
         scratch_names, result_vars, carried = _setup_loop_carried_state(
@@ -3995,6 +4294,19 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
         in_tensors.append((fake, hbm_name))
         in_specs.append(_make_load_block_spec(fake, sub_meta))
         body_params.append(vmem_name)
+        pipeline_in_args.append(_make_hbm_slice(fake, hbm_name, sub_meta))
+
+    # Output stages start uninitialized. Read the same fixed-size window
+    # through an input stage before applying the store's lane mask.
+    prefills: dict[int, str] = {}
+    for fake, _tensor_node, sub_meta in loop_window.stored.values():
+        if id(fake) not in pipelined_tensor_ids or id(fake) not in partial_axes:
+            continue
+        hbm_name = state.device_function.tensor_arg(fake).name
+        previous = state.device_function.new_var(f"{hbm_name}_previous")
+        prefills[id(fake)] = previous
+        body_params.append(previous)
+        in_specs.append(_make_store_block_spec(fake, sub_meta))
         pipeline_in_args.append(_make_hbm_slice(fake, hbm_name, sub_meta))
 
     for fake, _tensor_node, sub_meta in loop_window.stored.values():
@@ -4132,7 +4444,12 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
             fake, sub_meta, body_params[idx]
         )
         idx += 1
+    idx += len(prefills)
     for fake, hbm_name in out_tensors:
+        if (previous := prefills.get(id(fake))) is not None:
+            body_stmts.insert(
+                0, statement_from_string(f"{body_params[idx]}[...] = {previous}[...]")
+            )
         sub_meta = loop_window.stored[id(fake)][2]
         tensor_to_dma_scratch[hbm_name] = _dma_scratch_ref(
             fake, sub_meta, body_params[idx]
@@ -4210,6 +4527,24 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
     pipeline_grid_parts = [*loop_window.grid_parts]
     if group_size > 1:
         pipeline_grid_parts[0] = f"({pipeline_grid_parts[0]}) // {group_size}"
+    from .integer_operands import IntegerOperands
+
+    integers = device_fn.backend_state
+    assert isinstance(integers, IntegerOperands)
+    if (
+        env.settings.pallas_interpret
+        and pipelined_tensor_ids
+        and (
+            any_non_pipelined
+            or integers.status is not None
+            or any(not isinstance(proxy_args[i], torch.Tensor) for i in carried)
+        )
+    ):
+        # A static step count makes JAX use lax.scan, whose interpreter
+        # discharges the buffered refs incorrectly when the pipeline also
+        # closes over a resident ref. A traced count selects lax.fori_loop
+        # with the same count, windows and double buffering.
+        pipeline_grid_parts[0] = f"jnp.int32({pipeline_grid_parts[0]})"
     grid_str = ", ".join(pipeline_grid_parts)
     in_specs_str = ", ".join(in_specs) if in_specs else ""
     out_specs_str = ", ".join(out_specs) if out_specs else ""
@@ -4639,7 +4974,9 @@ def _reads_scatter_target(access: MemoryAccess) -> bool:
     )
 
 
-def _loop_direct_storages(state: CodegenState, device_ir: DeviceIR) -> set[int]:
+def _loop_direct_storages(
+    state: CodegenState, device_ir: DeviceIR, *, pipeline: bool
+) -> set[int]:
     """Use one backing reference for accesses that cannot share a staged tile.
 
     The memory space belongs to the whole kernel. An inner branch may
@@ -4651,7 +4988,11 @@ def _loop_direct_storages(state: CodegenState, device_ir: DeviceIR) -> set[int]:
     from ...language.memory_ops import load
     from ..device_ir import ForLoopGraphInfo
     from ..device_ir import control_flow_child_graph_ids
+    from .host_views import shared_outputs
     from .plan_tiling import ContiguousRangeIndexPattern
+    from .plan_tiling import TileIndexWithOffsetPattern
+    from .plan_tiling import TilePattern
+    from .plan_tiling import broadcast_tile
 
     def reads_written_storage(index: torch.fx.Node, written: set[int]) -> bool:
         pending = [index]
@@ -4673,10 +5014,12 @@ def _loop_direct_storages(state: CodegenState, device_ir: DeviceIR) -> set[int]:
             pending.extend(node.all_input_nodes)
         return False
 
-    pipeline = state.config.get("pallas_loop_type") == "emit_pipeline"
     direct = _emit_pipeline_read_before_write_storages(device_ir) if pipeline else set()
+    # A separate staging buffer for each alias would split their writes.
+    direct.update(shared_outputs(state.device_function))
     conditional_groups: list[set[int]] = []
-    interpret = CompileEnvironment.current().settings.pallas_interpret
+    env = CompileEnvironment.current()
+    interpret = env.settings.pallas_interpret
 
     def window(access: MemoryAccess) -> tuple[object, ...] | None:
         # New axes change the value's rank but consume no tensor axis.
@@ -4735,9 +5078,93 @@ def _loop_direct_storages(state: CodegenState, device_ir: DeviceIR) -> set[int]:
             if access.kind is not MemoryAccessKind.LOAD
         }
         for access in accesses:
-            # emit_pipeline loads the whole axis and slices in VMEM.
-            # Its outputs, however, cannot leave any columns unwritten.
-            # A fori DMA would pair a narrow HBM slice with a wide scratch.
+            # DMA would advance a broadcast axis through padding. An
+            # offset index instead selects a subwindow of the whole
+            # staged axis. Writing back the whole stage would clobber
+            # other windows, and a partial load may need extra padding.
+            dim = -1
+            for pattern, index in zip(access.patterns, access.subscript, strict=True):
+                if index is None:
+                    continue
+                dim += 1
+                size = access.tensor.shape[dim]
+                if isinstance(pattern, TilePattern):
+                    bid = pattern.block_id
+                    resident = broadcast_tile(env, bid, size)
+                    if (
+                        pattern.signed_window is not None
+                        and bid not in state.device_function.aligned_tiles
+                        and env.compact_worklist_plan is None
+                    ):
+                        if pattern.signed_window.block_aligned:
+                            # Only the loop that owns the axis can trim
+                            # its writeback. A grouped stage also spans
+                            # more than the one block the map selects.
+                            tiling = state.device_function.pallas_tensor_dim_tilings[
+                                id(access.tensor)
+                            ][dim]
+                            resident |= (
+                                (
+                                    access.kind is not MemoryAccessKind.LOAD
+                                    and bid not in info.block_ids
+                                )
+                                or not tiling.can_tile
+                                or (
+                                    pipeline
+                                    and state.config.get(
+                                        "pallas_emit_pipeline_group_size", 1
+                                    )
+                                    != 1
+                                )
+                            )
+                        else:
+                            # Ragged DMA can select a contiguous slice. Only
+                            # the owning loop can trim a partial writeback.
+                            resident |= not pattern.signed_window.as_slice or (
+                                access.kind is MemoryAccessKind.STORE
+                                and bid not in info.block_ids
+                            )
+                elif isinstance(pattern, TileIndexWithOffsetPattern):
+                    bid = pattern.block_id
+                    width = _inner_loop_block_size(state, bid)
+                    resident = (
+                        access.kind is MemoryAccessKind.STORE
+                        or pattern.may_wrap
+                        or pattern.as_slice
+                        or (
+                            isinstance(index, torch.fx.Node)
+                            and isinstance(index.meta.get("val"), torch.SymInt)
+                        )
+                        or not env.block_sizes[bid].known_multiple(width)
+                        # The stage holds the full unpadded axis.
+                        or (
+                            (not isinstance(size, int) or size < width)
+                            and pattern.needs_bounds(env, size)
+                        )
+                    )
+                else:
+                    continue
+                if resident:
+                    direct.add(id(access.tensor.untyped_storage()))
+                    break
+            if pipeline and interpret:
+                # The interpreter turns even a fixed BoundedSlice into a
+                # traced DMA size on a tiled axis. Keep shifted operands
+                # resident and slice the VMEM ref by absolute offset.
+                if any(
+                    isinstance(pattern, TilePattern)
+                    and any(
+                        isinstance(begin, (int, torch.SymInt))
+                        and not (isinstance(begin, int) and begin == 0)
+                        for begin, _ in env.loop_starts.get(pattern.block_id, ())
+                    )
+                    for pattern in access.patterns
+                ):
+                    direct.add(id(access.tensor.untyped_storage()))
+            # Pipeline inputs stage the whole axis and slice in VMEM,
+            # including when their transfers must run in order. Ordinary
+            # fori DMA takes its HBM slice directly from the subscript.
+            # Neither schedule can leave output columns unwritten.
             if not pipeline or access.kind is MemoryAccessKind.STORE:
                 if any(
                     isinstance(index, slice)
@@ -4789,11 +5216,9 @@ def _classify_pipelined_tensors(
     slice_size_exprs: Sequence[str],
     env: CompileEnvironment,
     state: CodegenState,
-) -> tuple[
-    list[tuple[torch.Tensor, tuple[object, ...], str]],
-    list[tuple[int, ...]],
-    set[int],
-]:
+    *,
+    pipeline: bool,
+) -> _LoopTensorPlan:
     """Build (all_tensor_info, vmem_shapes, pipelined_ids) for an inner loop.
 
     A tensor is eligible for the inner-DMA path (HBM ref + small VMEM scratch
@@ -4863,7 +5288,9 @@ def _classify_pipelined_tensors(
             if isinstance(val, torch.Tensor):
                 atomic_storages.add(id(val.untyped_storage()))
 
-    direct_storages = atomic_storages | _loop_direct_storages(state, device_ir)
+    direct_storages = atomic_storages | _loop_direct_storages(
+        state, device_ir, pipeline=pipeline
+    )
     pipelined_ids: set[int] = set()
     for (fake, sub_meta, direction), vmem_shape in zip(
         all_tensor_info, vmem_shapes, strict=True
@@ -5327,7 +5754,12 @@ def _hoist_nested_fori_prefetch(
     return True
 
 
-def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> object:
+def _codegen_fori_loop(
+    state: CodegenState,
+    *,
+    static_unroll: bool = False,
+    ordered: _OrderedPipeline | None = None,
+) -> object:
     """Emit inner device loops using jax.lax.fori_loop.
 
     Tensors admitted by the existing streaming classifier use explicit DMA.
@@ -5351,22 +5783,33 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     args, proxy_args = _loop_values(state)
     has_loop_state = len(args) > 0
 
-    loop_window = _build_inner_loop_window(state, graph_info, block_ids, env)
+    loop_window = (
+        ordered.window
+        if ordered is not None
+        else _build_inner_loop_window(state, graph_info, block_ids, env)
+    )
     grid_parts = loop_window.grid_parts
     placeholders = list(graph_info.graph.find_nodes(op="placeholder"))
     # A masked scalar store can be skipped, and a one-hot scatter
-    # preserves rows it does not name. Prefill the existing output
-    # scratch, retaining the store node for its scalar panel address.
+    # preserves rows it does not name. A clamped load in a child graph
+    # also needs a prefill even when the loop itself only stores.
+    # Retain the store node for its scalar panel address.
     initial_reads = dict(loop_window.loaded)
+    partial_axes = _partial_store_axes(state, graph_info, block_ids, pipeline=False)
     for access in _own_memory_accesses(graph_info):
         key = id(access.tensor)
         if key not in loop_window.stored or access.kind is not MemoryAccessKind.STORE:
             continue
         subscript = loop_window.stored[key][2]
-        if _reads_scatter_target(access) or (
-            access.node.args[3] is True
-            and any(
-                isinstance(idx, torch.Tensor) and idx.ndim == 0 for idx in subscript
+        if (
+            key in partial_axes
+            or (ordered is not None and key in ordered.clamped_reads)
+            or _reads_scatter_target(access)
+            or (
+                access.node.args[3] is True
+                and any(
+                    isinstance(idx, torch.Tensor) and idx.ndim == 0 for idx in subscript
+                )
             )
         ):
             initial_reads.setdefault(key, (access.tensor, access.node, subscript))
@@ -5389,7 +5832,7 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
 
     # --- Handle loop-carried state as scratch VMEM buffers ---
     scratch_names: list[str] = []
-    result_vars: list[object] = []
+    result_vars: list[tuple[str, str]] = []
     carried: set[int] = set()
     if has_loop_state:
         scratch_names, result_vars, carried = _setup_loop_carried_state(
@@ -5415,13 +5858,18 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     # avoids forcing every tensor onto the non-DMA path when a lone
     # non-pipelined tensor is present (which would load full outer-block
     # tiles into VMEM and may OOM at large shapes).
-    all_tensor_info, vmem_shapes, pipelined_tensor_ids = _classify_pipelined_tensors(
-        loop_window.loaded,
-        loop_window.stored,
-        block_ids,
-        loop_window.slice_size_exprs,
-        env,
-        state,
+    all_tensor_info, vmem_shapes, pipelined_tensor_ids = (
+        ordered.tensors
+        if ordered is not None
+        else _classify_pipelined_tensors(
+            loop_window.loaded,
+            loop_window.stored,
+            block_ids,
+            loop_window.slice_size_exprs,
+            env,
+            state,
+            pipeline=False,
+        )
     )
     # Indirect addresses must be available before the graph body so the
     # scheduler can form the next iteration's HBM Refs. Keep their producer
@@ -5483,12 +5931,10 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     dma_stores: list[ScheduledDmaTransfer] = []
     scheduled_by_hbm_name: dict[str, ScheduledDmaTransfer] = {}
     memory_op_to_dma_scratch: dict[torch.fx.Node, DmaResources] = {}
-    # compact_worklist shares this lowering but keeps its compact/resident routes.
-    # Ordinary fori loops and explicitly buffered static unrolls honor the
-    # per-input depth; other callers keep the historical single-buffer route.
-    load_buffer_counts_active = state.config.get("pallas_loop_type") in (
-        "fori_loop",
-        "unroll",
+    # Only ordinary fori and buffered unroll configs carry per-input
+    # counts. An ordered pipeline always waits for the current transfer.
+    load_buffer_counts = (
+        [] if ordered is not None else state.config.pallas_load_buffer_count
     )
 
     # Buffer-count slots index tensor inputs, not lifted runtime scalar inputs.
@@ -5546,8 +5992,8 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
             id(fake), input_slots_by_storage.get(storage_id)
         )
         load_buffer_count = (
-            state.config.pallas_load_buffer_count[input_slots[0]]
-            if load_buffer_counts_active
+            load_buffer_counts[input_slots[0]]
+            if load_buffer_counts
             and transfer.direction == "load"
             and not computed_indirect_index
             and storage_id not in stored_tensor_storages
@@ -5636,11 +6082,17 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
         scheduled = scheduled_by_hbm_name.get(hbm_name)
         if scheduled is None or hbm_name in prefetched_load_tensors:
             continue
+        if ordered is not None:
+            # Match the pipeline BlockSpec and the full-width scratch.
+            # The body applies bounded slices to the staged tile.
+            sub_meta = tuple(
+                slice(None) if isinstance(index, slice) else index for index in sub_meta
+            )
         immediate_loads.append(
             ScheduledDmaTransfer(
                 DmaTransfer(
                     tensor=fake,
-                    subscript=tuple(sub_meta),
+                    subscript=sub_meta,
                     direction="load",
                 ),
                 scheduled.resources,
@@ -5817,14 +6269,41 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                     continue
                 dim_idx_expr = iteration_indices[bid_idx]
                 offset_expr = f"({begin_expr}) + ({dim_idx_expr}) * ({iter_step_expr})"
-                annotated_offset_expr = _annotate_provable_sublane_alignment(
-                    state, bid, offset_expr
-                )
                 # Mosaic requires the lane (/128) and sublane (/8) VMEM dims to
                 # stay tile-aligned, so only clamp dims outside the last two; a
                 # ragged store on a last-two dim can't clamp and is rejected.
-                if clamp and bid in state.device_function.carry_tiles:
-                    # Ordered carry: copy the whole block.
+                trim = False
+                exact = (
+                    _bounded_dma_extent(state, fake, dim_idx)
+                    if clamp and bid not in partial_axes.get(id(fake), ())
+                    else None
+                )
+                if exact is not None:
+                    slice_size_expr = _bounded_writeback_size(
+                        slice_size_expr,
+                        offset_expr,
+                        loop_window.end_exprs[bid_idx],
+                        exact,
+                    )
+                    trim = True
+                elif clamp and (
+                    bid in state.device_function.carry_tiles
+                    or slice_size_expr == "1"
+                    or bid in partial_axes.get(id(fake), ())
+                    or (
+                        env.settings.pallas_interpret
+                        and begin_expr == "0"
+                        and env.compact_worklist_plan is None
+                        and not static_unroll
+                        and isinstance(env.block_sizes[bid].size, (int, torch.SymInt))
+                    )
+                ):
+                    # Ordered carry copies the whole block. A stepped grid
+                    # transfers one element at each live coordinate, so a
+                    # dynamic clamp there cannot shorten the transfer. In
+                    # the interpreter a zero-based write either ends on a
+                    # full block, lands in padding, or merges partial_axes.
+                    # A traced transfer size would fail even for full blocks.
                     vmem_parts.append(":")
                 elif clamp and dim_idx < len(shape) - 2:
                     end_expr = loop_window.end_exprs[bid_idx]
@@ -5835,8 +6314,7 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                     slice_size_expr = (
                         f"{minimum}({slice_size_expr}, ({end_expr}) - ({offset_expr}))"
                     )
-                    vmem_parts.append(f"pl.ds(0, {slice_size_expr})")
-                    vmem_needs_slice = True
+                    trim = True
                 elif clamp and is_dynamic_bound_tile(state, bid):
                     raise NotImplementedError(
                         "Pallas: a ragged (data-dependent) store whose tiled "
@@ -5849,9 +6327,22 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                     )
                 else:
                     vmem_parts.append(":")
+                offset_expr, slice_size_expr = _signed_dma_window(
+                    state, fake, dim_idx, bid, offset_expr, slice_size_expr, trim=trim
+                )
+                offset_expr = _bounded_dma_index(
+                    state, fake, dim_idx, bid, offset_expr, element_offset=True
+                )
+                if trim:
+                    vmem_parts.append(f"pl.ds(0, {slice_size_expr})")
+                    vmem_needs_slice = True
+                annotated_offset_expr = _annotate_provable_sublane_alignment(
+                    state, bid, offset_expr
+                )
                 hbm_parts.append(f"pl.ds({annotated_offset_expr}, {slice_size_expr})")
                 hbm_needs_slice = True
-                _record_loop_pad(state, fake, dim_idx, bid, begin_expr, bid_idx)
+                if exact is None:
+                    _record_loop_pad(state, fake, dim_idx, bid, begin_expr, bid_idx)
             elif bid is not None and bid not in block_ids:
                 # Outer grid dim: use grid offset
                 grid_loops = state.codegen.active_device_loops.get(bid)
@@ -5904,6 +6395,12 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                     if bs_var and not _is_unaligned_full_dim(
                         state, env, fake, dim_idx, bid
                     ):
+                        offset, bs_var = _signed_dma_window(
+                            state, fake, dim_idx, bid, offset, bs_var
+                        )
+                        offset = _bounded_dma_index(
+                            state, fake, dim_idx, bid, offset, element_offset=True
+                        )
                         hbm_parts.append(f"pl.ds({offset}, {bs_var})")
                         hbm_needs_slice = True
                         _record_loop_pad(state, fake, dim_idx, bid)
@@ -6614,6 +7111,13 @@ def _tile_mask_expr(
     """The mask of the active tiles over ``tensor``'s dims (of the canonical
     ``block_ids`` only, if given) as a float tensor broadcast to its shape,
     or None when no such dim has a masked tile."""
+    from .slice_lengths import SLICE_LENGTHS
+
+    assert state.fx_node is not None
+    source = state.fx_node.args[0]
+    lengths = (
+        source.meta.get(SLICE_LENGTHS, {}) if isinstance(source, torch.fx.Node) else {}
+    )
     mask_exprs: list[str] = []
     input_sizes = [*tensor.size()]
     env = CompileEnvironment.current()
@@ -6625,6 +7129,11 @@ def _tile_mask_expr(
         ):
             continue
         mask_var = state.codegen.mask_var(index)
+        # A load deferred through a permutation still needs its clipped
+        # slice length. The loop mask alone can include missing rows.
+        if dim in lengths:
+            width = state.device_function.resolved_block_size(index)
+            mask_var = f"jnp.arange({width}, dtype=jnp.int32) < ({lengths[dim]})"
         physical_bounds = _pipeline_physical_mask_bounds(state, index)
         if mask_var is None and not physical_bounds:
             continue

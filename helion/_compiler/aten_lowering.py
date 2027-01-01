@@ -752,17 +752,25 @@ def _pallas_argreduce(ctx: LoweringContext, node: Node, reduction_type: str) -> 
     assert isinstance(tensor, ast.AST)
     input_val, dim, keepdim = _argreduce_schema(node)
     assert isinstance(input_val, torch.Tensor)
-    fn = "argmax" if reduction_type == "argmax" else "argmin"
     backend = CompileEnvironment.current().backend
-    dtype_str = backend.dtype_str(node.meta["val"].dtype)
     if dim is None:
         flat_shape = ctx.cg.device_function.tile_strategy.shape_str([input_val.numel()])
-        tensor = expr_from_string(
-            backend.reshape_expr("{tensor}", flat_shape), tensor=tensor
+        tensor = ctx.cg.lift(
+            expr_from_string(
+                backend.reshape_expr("{tensor}", flat_shape), tensor=tensor
+            ),
+            dce=True,
+            prefix="flat",
         )
-        reduced = f"{dtype_str}(jnp.{fn}({{tensor}}, axis=0))"
-    else:
-        reduced = f"{dtype_str}(jnp.{fn}({{tensor}}, axis={dim}))"
+        dim = 0
+    reduced = backend.argreduce_result_expr(
+        "{tensor}",
+        f"lax.broadcasted_iota(jnp.int32, {{tensor}}.shape, {dim})",
+        reduction_type,
+        dim,
+        node.meta["val"].dtype,
+        dtype=input_val.dtype,
+    )
     if keepdim:
         output_val = node.meta["val"]
         assert isinstance(output_val, torch.Tensor)

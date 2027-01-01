@@ -10,9 +10,12 @@ from ... import exc
 from ...language import distributed_ops
 from ...language import memory_ops
 from ...language.atomic_ops import ATOMIC_OPS
+from ..ast_extension import ExtendedAST
 from ..compile_environment import CompileEnvironment
 from ..device_function import DeviceFunction
 from ..host_function import HostFunction
+from ..type_info import TensorType
+from ..type_info import TypeInfo
 
 _EMPTY_FACTORIES = frozenset({"empty", "empty_like", "new_empty"})
 
@@ -20,16 +23,48 @@ _EMPTY_FACTORIES = frozenset({"empty", "empty_like", "new_empty"})
 def top_level_empty_names(host: HostFunction) -> set[str]:
     """Host allocations whose initial contents the launcher may discard."""
     names: set[str] = set()
+    allocations: dict[int, str] = {}
+
+    def exclude_alias(info: TypeInfo) -> None:
+        if isinstance(info, TensorType):
+            storage = id(info.fake_value.untyped_storage())
+            if storage in allocations:
+                names.discard(allocations[storage])
+
     for statement in host.body:
+        if (
+            isinstance(statement, ast.For)
+            and isinstance(statement, ExtendedAST)
+            and statement._root_id is not None
+        ):
+            break
+        # Rebinding an output-only name cannot update a host alias that
+        # has already captured its meta placeholder. Inspect the traced
+        # storage, so e.g. empty_like(y) does not count as a view of y.
+        if allocations:
+            for node in ast.walk(statement):
+                if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    continue
+                value = node.value
+                if isinstance(value, ExtendedAST) and value._type_info is not None:
+                    value._type_info.tree_map(exclude_alias)
         if (
             isinstance(statement, ast.Assign)
             and len(statement.targets) == 1
             and isinstance(statement.targets[0], ast.Name)
+            # Both scratch promotion and output-only allocation are keyed
+            # by name. A later binding may have initialized contents.
+            and host.binding_counts[statement.targets[0].id] == 1
             and isinstance(statement.value, ast.Call)
             and isinstance(statement.value.func, ast.Attribute)
             and statement.value.func.attr in _EMPTY_FACTORIES
+            and isinstance(statement.value, ExtendedAST)
+            and isinstance(statement.value._type_info, TensorType)
         ):
             names.add(statement.targets[0].id)
+            allocations[id(statement.value._type_info.fake_value.untyped_storage())] = (
+                statement.targets[0].id
+            )
     return names
 
 

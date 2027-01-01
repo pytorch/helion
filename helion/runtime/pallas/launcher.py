@@ -561,7 +561,7 @@ def _pallas_grid_repeats_panel(
     shape: tuple[int, ...],
     block_info: tuple[tuple[int | None, ...], tuple[_BlockSpecGridDim, ...]] | None,
 ) -> bool:
-    """Can a transformed root grid visit the same output panel twice?
+    """Can a clamped coordinate alias or a grid revisit an earlier panel?
 
     Within [-size, size), two distinct coordinates alias exactly when
     they differ by size. Outside that range the index map also clamps.
@@ -574,10 +574,18 @@ def _pallas_grid_repeats_panel(
     unique: set[int] = set()
     for size, block, coord in zip(shape, *block_info, strict=True):
         if isinstance(coord, int):
+            if grid[coord] <= 1:
+                continue
             # Even a plain grid coordinate is clamped at the last
             # block. A later masked program must not undo its writes.
             panels = max(1, -(-size // max(1, block or size)))
             (repeated if grid[coord] > panels else unique).add(coord)
+            continue
+        if isinstance(coord, tuple) and coord[0] == "scalar":
+            # A metadata table need not be a permutation. Do not read
+            # device values at dispatch to try to prove uniqueness.
+            if grid[coord[2]] > 1:
+                repeated.add(coord[2])
             continue
         if not isinstance(coord, tuple) or len(coord) != 4:
             continue
@@ -596,7 +604,13 @@ def _pallas_grid_repeats_panel(
             unique.add(axis)
     # Another dimension indexed by the same coordinate can still
     # distinguish the panels, as in out[i, i] with unequal extents.
-    return bool(repeated - unique)
+    if repeated - unique:
+        return True
+    # Every omitted axis must run faster than every varying panel
+    # coordinate. Otherwise it restarts the same sequence of panels.
+    # This can be unavoidable, e.g. a grid writing both a matrix and
+    # its transpose when each is blocked only along the rows.
+    return any(grid[i] > 1 and i not in unique for i in range(max(unique, default=0)))
 
 
 def _pallas_shared_output_plan(
@@ -655,51 +669,32 @@ def _pallas_build_block_specs(
     """Build ``in_specs`` and ``out_specs`` for the launcher.
 
     ``block_spec_info`` is indexed by position among *all* tensor args.
+    SMEM indices use original argument positions, including non-tensors
+    such as view layouts before an overflow status ref.
     ``output_only_indices`` lists tensor positions excluded from
     ``tensor_arg_indices``; they are merged back to compute the mapping.
     """
     if block_spec_info is None or len(grid) == 0:
         return None, None
 
-    all_positions = sorted(set(tensor_arg_indices) | set(output_only_indices or []))
-    all_arg_to_tensor_pos = {orig: tpos for tpos, orig in enumerate(all_positions)}
+    positions = _pallas_tensor_pos_map(tensor_arg_indices, output_only_indices)
+    smem_set = set(_smem_arg_indices or [])
 
-    in_specs = []
-    for idx in tensor_arg_indices:
+    def _spec_for(idx: int) -> object:
         t = args[idx]
         assert _is_torch_tensor_or_jax_array(t)
-        tensor_pos = all_arg_to_tensor_pos[idx]
-        should_use_smem = tensor_pos in (_smem_arg_indices or [])
-        in_specs.append(
-            _pallas_make_block_spec(
-                pl,
-                jnp,
-                pltpu,
-                t,
-                block_spec_info[tensor_pos],
-                should_use_smem,
-                num_scalar_prefetch,
-            )
+        return _pallas_make_block_spec(
+            pl,
+            jnp,
+            pltpu,
+            t,
+            block_spec_info[positions[idx]],
+            idx in smem_set,
+            num_scalar_prefetch,
         )
 
-    out_specs_list = []
-    for idx in output_indices:
-        t = args[idx]
-        assert _is_torch_tensor_or_jax_array(t)
-        tensor_pos = all_arg_to_tensor_pos[idx]
-        should_use_smem = tensor_pos in (_smem_arg_indices or [])
-        out_specs_list.append(
-            _pallas_make_block_spec(
-                pl,
-                jnp,
-                pltpu,
-                t,
-                block_spec_info[tensor_pos],
-                should_use_smem,
-                num_scalar_prefetch,
-            )
-        )
-
+    in_specs = [_spec_for(idx) for idx in tensor_arg_indices]
+    out_specs_list = [_spec_for(idx) for idx in output_indices]
     out_specs = out_specs_list if len(out_specs_list) > 1 else out_specs_list[0]
     return in_specs, out_specs
 
@@ -730,8 +725,7 @@ def _pallas_build_pipeline_specs(
     """
     hbm_set = set(hbm_arg_indices or [])
     smem_set = set(smem_arg_indices or [])
-    all_positions = sorted(set(tensor_arg_indices) | set(output_only_indices or []))
-    arg_to_tpos = {orig: tpos for tpos, orig in enumerate(all_positions)}
+    arg_to_tpos = _pallas_tensor_pos_map(tensor_arg_indices, output_only_indices)
 
     def _spec_for(idx: int) -> object:
         if idx in hbm_set:
@@ -740,7 +734,7 @@ def _pallas_build_pipeline_specs(
         t = args[idx]
         assert _is_torch_tensor_or_jax_array(t)
         return _pallas_make_block_spec(
-            pl, jnp, pltpu, t, block_spec_info[tpos], tpos in smem_set
+            pl, jnp, pltpu, t, block_spec_info[tpos], idx in smem_set
         )
 
     in_specs = [_spec_for(idx) for idx in tensor_arg_indices]
@@ -1176,6 +1170,12 @@ def _pallas_collect_outputs(
     return tuple(output_only_results)
 
 
+def _pallas_ds_padding(size: int, block_size: int, extra_pad: int) -> int:
+    # Even an empty logical slice issues a full physical transfer at zero.
+    # The usual rounding and start misalignment together can be one short.
+    return (-size) % block_size + extra_pad if size else block_size
+
+
 def _pallas_apply_ds_padding_fast(
     args: tuple[object, ...],
     _ds_pad_dims: list[tuple[int, int, int, int]],
@@ -1190,7 +1190,9 @@ def _pallas_apply_ds_padding_fast(
         a = args[arg_idx] if args_list is None else args_list[arg_idx]
         if not isinstance(a, torch.Tensor):
             continue
-        pad_amount = (-_pallas_logical_shape(a)[dim]) % block_size + extra_pad
+        pad_amount = _pallas_ds_padding(
+            _pallas_logical_shape(a)[dim], block_size, extra_pad
+        )
         if pad_amount == 0:
             continue
         any_padding = True
@@ -1669,8 +1671,8 @@ def _pallas_apply_ds_padding(
     """Pad tensor args so ``pl.ds(offset, block_size)`` never reads OOB.
 
     ``_ds_pad_dims`` contains ``(arg_index, dim, block_size, extra_pad)``
-    tuples.  The pad amount is ``(-tensor.shape[dim]) % block_size +
-    extra_pad``, where *extra_pad* accounts for non-zero loop begins.
+    tuples. Round up to at least one block and allow for non-zero loop
+    begins on nonempty axes.
 
     Returns the padded args tuple and a dict mapping output arg indices
     to their original (unpadded) tensors for post-call copy-back.
@@ -1682,7 +1684,9 @@ def _pallas_apply_ds_padding(
         a = args_list[arg_idx]
         if not isinstance(a, torch.Tensor):
             continue
-        pad_amount = (-_pallas_logical_shape(a)[dim]) % block_size + extra_pad
+        pad_amount = _pallas_ds_padding(
+            _pallas_logical_shape(a)[dim], block_size, extra_pad
+        )
         if pad_amount == 0:
             continue
         if arg_idx in output_set and arg_idx not in orig_output_tensors:
@@ -1765,8 +1769,8 @@ def _pallas_build_scratch_shapes(
 
     Each entry is either ``(shape, dtype_str, scratch_type)`` or the
     legacy 2-tuple ``(shape, dtype_str)`` form (``scratch_type``
-    defaults to ``"vmem"``).  Supported scratch types: ``"vmem"`` and
-    ``"dma_semaphore"``.
+    defaults to ``"vmem"``). Supported scratch types are ``"vmem"``,
+    ``"smem"`` and ``"dma_semaphore"``.
     """
     _jnp_dtype_map = _pallas_jnp_dtype_map()
     scratch_shapes: list[object] = []
@@ -1781,9 +1785,8 @@ def _pallas_build_scratch_shapes(
         else:
             assert dtype_str is not None
             jnp_dtype = _jnp_dtype_map.get(dtype_str, jnp.float32)  # type: ignore[union-attr]
-            scratch_shapes.append(
-                pltpu.VMEM(shape, jnp_dtype)  # type: ignore[union-attr]  # pyrefly: ignore[bad-argument-type]
-            )
+            memory = pltpu.SMEM if scratch_type == "smem" else pltpu.VMEM  # type: ignore[union-attr]
+            scratch_shapes.append(memory(shape, jnp_dtype))
     return scratch_shapes
 
 
@@ -1855,6 +1858,7 @@ def _pallas_pl_kernel_jit_fn(
     input_output_aliases: dict[int, int],
     partial_outputs: set[int],
     repeated_outputs: set[int],
+    scalar_positions: tuple[int, ...],
     interpret: bool,
     collective_id: int | None,
     use_low_level_scheduler: bool,
@@ -1908,13 +1912,15 @@ def _pallas_pl_kernel_jit_fn(
     n_io = n_inputs + n_outputs
     # Positions (within [inputs..., outputs...]) that go through the
     # pipeline; the rest are raw pass-through refs.
-    pipe_positions = [i for i in range(n_inputs) if i not in hbm_in_positions]
+    pipe_positions = [
+        i
+        for i in range(n_inputs)
+        if i not in hbm_in_positions and i not in scalar_positions
+    ]
     pipe_positions += [
         n_inputs + i for i in range(n_outputs) if i not in hbm_out_positions
     ]
     all_specs = list(in_specs) + out_specs_seq
-    pipe_in_specs = [all_specs[p] for p in pipe_positions if p < n_inputs]
-    pipe_out_specs = [all_specs[p] for p in pipe_positions if p >= n_inputs]
 
     mesh = pltpu.TensorCoreMesh(axis_name="_helion_core", num_cores=1)  # type: ignore[union-attr]
     scratch_kw = _pallas_kernel_scratch_kwarg(pl)
@@ -1931,6 +1937,15 @@ def _pallas_pl_kernel_jit_fn(
         memory = spec.memory_space or pltpu.VMEM
         output = cast("jax.ShapeDtypeStruct", out_shape_seq[pos])
         scratch_shapes.append(memory(spec.block_shape, output.dtype))
+
+    # A direct PrefetchScalarGridSpec cannot synchronize revisited
+    # outputs. Keep its int32 metadata in SMEM for both the kernel
+    # and the pipeline's index maps, as in the compact worklist.
+    scalar_start = len(scratch_shapes)
+    for p in scalar_positions:
+        scratch_shapes.append(
+            pltpu.SMEM(_pallas_logical_shape(input_args[p]), jnp.int32)
+        )
 
     # A fixed-size sync_copy would overrun a partial last panel. Native
     # emit_pipeline handles short transfers, but its dynamic DMA size is a
@@ -1994,15 +2009,35 @@ def _pallas_pl_kernel_jit_fn(
     def run_pipeline(
         io_any: Sequence[object], scratch_refs: tuple[object, ...]
     ) -> None:
+        scalar_refs = scratch_refs[scalar_start:]
+        for p, ref in zip(scalar_positions, scalar_refs, strict=True):
+            pltpu.sync_copy(io_any[p], ref)
+
+        def pipe_spec(p: int) -> object:
+            spec = cast("_PanelSpec", all_specs[p])
+            if not scalar_refs:
+                return spec
+            return pl.BlockSpec(
+                spec.block_shape,
+                lambda *indices: spec.index_map(*indices, *scalar_refs),
+                memory_space=spec.memory_space,
+            )
+
         def pipeline_body(*block_refs: object) -> None:
             merged = list(io_any)
+            for p, ref in zip(scalar_positions, scalar_refs, strict=True):
+                merged[p] = ref
             for p, block in zip(pipe_positions, block_refs, strict=True):
                 merged[p] = block
             windows = []
             for (p, spec), block in zip(
-                repeated_specs.items(), scratch_refs[n_scratch:], strict=True
+                repeated_specs.items(),
+                scratch_refs[n_scratch:scalar_start],
+                strict=True,
             ):
-                indices = spec.index_map(*(pl.program_id(i) for i in range(len(grid))))
+                indices = spec.index_map(
+                    *(pl.program_id(i) for i in range(len(grid))), *scalar_refs
+                )
                 slices = tuple(
                     pl.ds(index * size, size)
                     for index, size in zip(indices, spec.block_shape, strict=True)
@@ -2018,8 +2053,8 @@ def _pallas_pl_kernel_jit_fn(
         pltpu.emit_pipeline(  # type: ignore[union-attr]
             pipeline_body,
             grid=pipeline_grid,
-            in_specs=pipe_in_specs,
-            out_specs=pipe_out_specs,
+            in_specs=[pipe_spec(p) for p in pipe_positions if p < n_inputs],
+            out_specs=[pipe_spec(p) for p in pipe_positions if p >= n_inputs],
         )(*(io_any[p] for p in pipe_positions))
 
     # ``jax.new_ref`` models physical HBM aliases for real TPU execution, but
@@ -2156,103 +2191,57 @@ class _PallasCompileResult:
 def _pallas_scalar_prefetch_grid_dims(
     grid: tuple[int, ...],
     block_spec_info: _BlockSpecInfo,
+    output_positions: list[int],
 ) -> tuple[_PallasDimensionSemantic, ...]:
-    """Mark grid axes that drive indirect BlockSpec windows as ordered."""
-    semantics: list[_PallasDimensionSemantic] = ["parallel"] * len(grid)
+    """Only a prefix of independent output coordinates can run in parallel."""
+    parallel = set(range(len(grid)))
+    for pos in output_positions:
+        entry = block_spec_info[pos]
+        if entry is None:
+            parallel.clear()
+            break
+        parallel.intersection_update(_pallas_grid_dims_used_by_block_spec(entry))
     for block_info in block_spec_info:
         if block_info is None:
             continue
         for selector in block_info[1]:
-            if (
-                isinstance(selector, tuple)
-                and isinstance(selector[0], str)
-                and selector[0] == "scalar"
-            ):
-                semantics[selector[2]] = "arbitrary"
-    return tuple(semantics)
+            if isinstance(selector, tuple) and selector[0] == "scalar":
+                parallel.discard(selector[2])
+    first_ordered = next((i for i in range(len(grid)) if i not in parallel), len(grid))
+    return ("parallel",) * first_ordered + ("arbitrary",) * (len(grid) - first_ordered)
 
 
 def _pallas_scalar_prefetch_jit_fn(
     pl: object,
-    jnp: object,
     pltpu: object,
-    pallas_kernel: object,
+    base_kernel: object,
     grid: tuple[int, ...],
-    args: tuple[object, ...],
     *,
-    scalar_arg_indices: list[int],
-    tensor_arg_indices: list[int],
-    output_only_indices: list[int],
-    non_tensor_args: dict[int, object],
-    n_tensor_inputs: int,
-    arg_to_tensor_pos: dict[int, int],
-    inplace_positions: set[int],
-    output_indices: list[int],
-    block_spec_info: _BlockSpecInfo,
-    smem_arg_indices: list[int] | None,
+    scalar_positions: tuple[int, ...],
+    all_in_specs: list[object],
+    out_specs: object,
+    dimension_semantics: tuple[_PallasDimensionSemantic, ...],
     scratch_shapes: list[object],
     out_shape_arg: object,
-    pallas_aliases: dict[int, int],
     collective_id: int | None,
     use_low_level_scheduler: bool,
     interpret: bool,
 ) -> Callable[..., object]:
-    """Build a direct Pallas call whose BlockSpecs use prefetched scalars."""
-    if inplace_positions:
-        raise RuntimeError(
-            "grid scalar-prefetch lowering currently requires output-only results"
-        )
-
-    scalar_set = set(scalar_arg_indices)
-    if not scalar_set.issubset(tensor_arg_indices):
-        raise RuntimeError("grid scalar-prefetch arguments must be tensor inputs")
-    data_arg_indices = [i for i in tensor_arg_indices if i not in scalar_set]
-    num_scalar_prefetch = len(scalar_arg_indices)
-
-    all_in_specs, out_specs = _pallas_build_block_specs(
-        pl,
-        jnp,
-        pltpu,
-        grid,
-        args,
-        tensor_arg_indices,
-        output_indices,
-        block_spec_info,
-        smem_arg_indices,
-        output_only_indices,
-        num_scalar_prefetch,
-    )
-    assert all_in_specs is not None and out_specs is not None
-    input_spec_by_arg = dict(zip(tensor_arg_indices, all_in_specs, strict=True))
-    in_specs = [input_spec_by_arg[index] for index in data_arg_indices]
-
-    base_kernel = _pallas_make_reordered_kernel(
-        pallas_kernel,
-        args,
-        tensor_arg_indices,
-        non_tensor_args,
-        n_tensor_inputs,
-        output_indices,
-        inplace_positions,
-        arg_to_tensor_pos,
-        n_extra_refs=len(scratch_shapes),
-        _smem_arg_indices=smem_arg_indices,
-    )
+    """Use a direct Pallas call when no output needs synchronous copies."""
+    n_inputs = len(all_in_specs)
+    data_positions = [p for p in range(n_inputs) if p not in scalar_positions]
+    # PrefetchScalarGridSpec takes all metadata first. The same specs
+    # and kernel drive the synchronous path in original input order.
+    input_order = (*scalar_positions, *data_positions)
+    inverse = [0] * n_inputs
+    for i, pos in enumerate(input_order):
+        inverse[pos] = i
 
     def reordered_kernel(*refs: object) -> None:
-        scalar_refs = refs[:num_scalar_prefetch]
-        data_end = num_scalar_prefetch + len(data_arg_indices)
-        data_refs = refs[num_scalar_prefetch:data_end]
-        trailing_refs = refs[data_end:]
-        ref_by_arg = {
-            **dict(zip(scalar_arg_indices, scalar_refs, strict=True)),
-            **dict(zip(data_arg_indices, data_refs, strict=True)),
-        }
-        ordered_inputs = [ref_by_arg[index] for index in tensor_arg_indices]
-        base_kernel(*ordered_inputs, *trailing_refs)  # type: ignore[operator]
+        base_kernel(*(refs[p] for p in inverse), *refs[n_inputs:])  # type: ignore[operator]
 
     compiler_params: dict[str, object] = {
-        "dimension_semantics": _pallas_scalar_prefetch_grid_dims(grid, block_spec_info),
+        "dimension_semantics": dimension_semantics,
         "vmem_limit_bytes": _get_vmem_limit_bytes(pltpu, interpret),
     }
     if use_low_level_scheduler:
@@ -2260,37 +2249,22 @@ def _pallas_scalar_prefetch_jit_fn(
     if collective_id is not None:
         compiler_params["collective_id"] = collective_id
 
-    data_pos_by_arg = {index: pos for pos, index in enumerate(data_arg_indices)}
-    call_aliases = {
-        num_scalar_prefetch + data_pos_by_arg[tensor_arg_indices[input_pos]]: out_pos
-        for input_pos, out_pos in pallas_aliases.items()
-        if tensor_arg_indices[input_pos] in data_pos_by_arg
-    }
     call = pl.pallas_call(  # type: ignore[union-attr]
         reordered_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(  # type: ignore[union-attr]
-            num_scalar_prefetch=num_scalar_prefetch,
-            in_specs=in_specs,
+            num_scalar_prefetch=len(scalar_positions),
+            in_specs=[all_in_specs[p] for p in data_positions],
             out_specs=out_specs,
             grid=grid,
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(**compiler_params),  # type: ignore[union-attr]
-        input_output_aliases=call_aliases,
         out_shape=out_shape_arg,
         interpret=interpret,
     )
 
-    tensor_pos_by_arg = {index: pos for pos, index in enumerate(tensor_arg_indices)}
-
     def jit_fn(*jax_inputs: object) -> object:
-        scalar_inputs = [
-            jax_inputs[tensor_pos_by_arg[index]] for index in scalar_arg_indices
-        ]
-        data_inputs = [
-            jax_inputs[tensor_pos_by_arg[index]] for index in data_arg_indices
-        ]
-        return call(*scalar_inputs, *data_inputs)  # type: ignore[operator]
+        return call(*(jax_inputs[p] for p in input_order))  # type: ignore[operator]
 
     return _x64_scoped_jit_fn(jit_fn)
 
@@ -2467,24 +2441,29 @@ def _pallas_compile_jit_fn(
         _block_spec_info,
     )
 
-    # Two discriminators drive the spec-building path — either forces
-    # the pipeline-spec route:
-    #   1. ``_hbm_arg_indices`` non-empty: some tensor needs a raw
-    #      pass-through ref rather than a plain BlockSpec.
-    #   2. ``_scratch_shapes`` non-empty: the kernel registered VMEM
-    #      buffers or DMA semaphores.
+    # Raw HBM refs and scratch kernels use pipeline specs. Scalar
+    # prefetch needs the metadata arity in every index map, including
+    # when repeated panels require a pipeline instead of a direct call.
     needs_pipeline_specs = bool(_hbm_arg_indices) or bool(_scratch_shapes)
     has_scratch = bool(_scratch_shapes)
     scalar_prefetch_args = _grid_scalar_prefetch_arg_indices or []
-    if scalar_prefetch_args and _hbm_arg_indices:
-        raise RuntimeError(
-            "grid scalar-prefetch lowering does not support raw HBM arguments"
-        )
-    if needs_pipeline_specs:
+    if scalar_prefetch_args:
+        if _hbm_arg_indices:
+            raise RuntimeError(
+                "grid scalar-prefetch lowering does not support raw HBM arguments"
+            )
+        if not set(scalar_prefetch_args).issubset(tensor_arg_indices):
+            raise RuntimeError("grid scalar-prefetch arguments must be tensor inputs")
+    scalar_positions = tuple(arg_to_tensor_pos[i] for i in scalar_prefetch_args)
+    scratch_shapes = (
+        _pallas_build_scratch_shapes(pltpu, jnp, _scratch_shapes or [])
+        if has_scratch
+        else []
+    )
+    if needs_pipeline_specs and not scalar_prefetch_args:
         assert _block_spec_info is not None, (
             "pallas pipeline / scratch kernels require _block_spec_info from codegen"
         )
-        scratch_shapes = _pallas_build_scratch_shapes(pltpu, jnp, _scratch_shapes or [])
         in_specs, out_specs = _pallas_build_pipeline_specs(
             pl,
             jnp,
@@ -2510,14 +2489,14 @@ def _pallas_compile_jit_fn(
             _block_spec_info,
             _smem_arg_indices,
             output_only_indices,
+            len(scalar_prefetch_args),
         )
-        scratch_shapes = []
 
     hbm_set = set(_hbm_arg_indices or [])
     partial_outputs: set[int] = set()
     repeated_outputs: set[int] = set()
+    positions = _pallas_tensor_pos_map(tensor_arg_indices, output_only_indices)
     if _block_spec_info is not None and grid:
-        positions = _pallas_tensor_pos_map(tensor_arg_indices, output_only_indices)
         for out_pos, arg in enumerate(_output_indices):
             if arg in hbm_set:
                 continue
@@ -2568,28 +2547,25 @@ def _pallas_compile_jit_fn(
             _pipeline_vmem_bytes,
         )
 
-    if scalar_prefetch_args:
+    # A checked launch can append an in-place overflow status to an
+    # otherwise output-only grid. Use the ordered pipeline to carry its
+    # value across programs, with the same prefetched metadata.
+    if scalar_positions and not repeated_outputs and not inplace_positions:
         assert _block_spec_info is not None
+        assert in_specs is not None and out_specs is not None
         jit_fn = _pallas_scalar_prefetch_jit_fn(
             pl,
-            jnp,
             pltpu,
-            pallas_kernel,
+            reordered_kernel,
             grid,
-            args,
-            scalar_arg_indices=scalar_prefetch_args,
-            tensor_arg_indices=tensor_arg_indices,
-            output_only_indices=output_only_indices,
-            non_tensor_args=non_tensor_args,
-            n_tensor_inputs=n_tensor_inputs,
-            arg_to_tensor_pos=arg_to_tensor_pos,
-            inplace_positions=inplace_positions,
-            output_indices=_output_indices,
-            block_spec_info=_block_spec_info,
-            smem_arg_indices=_smem_arg_indices,
+            scalar_positions=scalar_positions,
+            all_in_specs=in_specs,
+            out_specs=out_specs,
+            dimension_semantics=_pallas_scalar_prefetch_grid_dims(
+                grid, _block_spec_info, [positions[i] for i in _output_indices]
+            ),
             scratch_shapes=scratch_shapes,
             out_shape_arg=out_shape_arg,
-            pallas_aliases=pallas_aliases,
             collective_id=_collective_id,
             use_low_level_scheduler=_use_low_level_scheduler,
             interpret=interpret,
@@ -2607,16 +2583,12 @@ def _pallas_compile_jit_fn(
         launch_in_specs = in_specs
         launch_out_specs = out_specs
         if launch_in_specs is None:
-            all_positions = sorted(set(tensor_arg_indices) | set(output_only_indices))
-            all_arg_to_tpos = {orig: tpos for tpos, orig in enumerate(all_positions)}
             smem_set = set(_smem_arg_indices or [])
 
             def _full_spec(idx: int) -> object:
                 t = args[idx]
                 assert _is_torch_tensor_or_jax_array(t)
-                return _pallas_make_block_spec(
-                    pl, jnp, pltpu, t, None, all_arg_to_tpos[idx] in smem_set
-                )
+                return _pallas_make_block_spec(pl, jnp, pltpu, t, None, idx in smem_set)
 
             launch_in_specs = [_full_spec(idx) for idx in tensor_arg_indices]
             out_list = [_full_spec(idx) for idx in _output_indices]
@@ -2644,6 +2616,7 @@ def _pallas_compile_jit_fn(
             input_output_aliases=pallas_aliases,
             partial_outputs=partial_outputs,
             repeated_outputs=repeated_outputs,
+            scalar_positions=scalar_positions,
             interpret=interpret,
             collective_id=_collective_id,
             use_low_level_scheduler=_use_low_level_scheduler,
@@ -2741,7 +2714,7 @@ def _pallas_jax_call(
         padded = list(jax_args)
         for pos, dim, block_size, extra_pad in ds_pad_dims:
             value = cast("jax.Array", padded[pos])
-            pad_amount = (-value.shape[dim]) % block_size + extra_pad
+            pad_amount = _pallas_ds_padding(value.shape[dim], block_size, extra_pad)
             if pad_amount:
                 if pos in output_indices:
                     orig_shapes.setdefault(pos, value.shape)
@@ -3008,6 +2981,7 @@ def default_pallas_launcher(
     _compact_active_mask_arg_index: int = -1,
     _compact_ordered_window: int = 0,
     _pipeline_vmem_bytes: int = 0,
+    _overflow_check: Callable[[int], None] | None = None,
     **kwargs: object,
 ) -> object:
     """Unified Pallas kernel launcher for TPU (or CPU with interpret=True).
@@ -3096,6 +3070,21 @@ def default_pallas_launcher(
             _compact_active_mask_arg_index,
             _compact_ordered_window,
         )
+    # A device branch may skip an overflowing conversion. Only this
+    # exceptional launch needs private outputs until the status is known.
+    # Guarding the store in the body alone would still let the scheduler
+    # write uninitialized VMEM back to the caller through a DMA.
+    checked_writes: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    if _overflow_check is not None:
+        assert _inplace_indices and _inplace_indices[-1] == len(args) - 1
+        checked_writes = []
+        checked_args = list(args)
+        for pos in _inplace_indices[:-1]:
+            tensor = cast("torch.Tensor", args[pos])
+            private = tensor.detach().clone()
+            checked_writes.append((tensor, private))
+            checked_args[pos] = private
+        args = tuple(checked_args)
     scratch_key = tuple(
         (tuple(shape), dtype, kind) for shape, dtype, kind in (_scratch_shapes or [])
     )
@@ -3195,6 +3184,10 @@ def default_pallas_launcher(
         cache_attr=_PALLAS_CACHE_ATTR,
         _ds_pad_dims=_ds_pad_dims,
     )
+    if _overflow_check is not None:
+        _overflow_check(int(cast("torch.Tensor", args[-1]).item()))
+        assert checked_writes is not None
+        writeback = [*(writeback or ()), *checked_writes]
     if writeback is None:
         return result
     for tensor, value in writeback:
