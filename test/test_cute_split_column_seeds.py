@@ -585,6 +585,157 @@ def test_a_grid_that_leaves_sms_idle_gets_no_threads_on_three_axes() -> None:
     assert _three_axes(bound, (1, 1)) == []
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sums_over_whole_planes(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """The column sums of ``a + b``, ``[z, y, rows, C]``, over the rows and all of y, which
+    has a tile of a fixed size, and those of the first rows.  (The sum over ``every_y`` runs
+    as threads, so the kernel has thread counts for the tile along y too.  A block that no
+    loop uses makes up for its missing block size.)"""
+    z, y, rows, n = a.size()
+    out = torch.empty([z, n], dtype=torch.float32, device=a.device)
+    hl.register_block_size(1, 8)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n], block_size=[None, y, None]):
+        every_y = hl.arange(y)[None, :, None]
+        first = [tile_z.index[:, None, None], every_y, 0, tile_c.index[None, None, :]]
+        head = torch.sum(hl.load(a, first).to(torch.float32), dim=1)
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            acc = acc + torch.sum(row, dim=-2)
+        out[tile_z, tile_c] = head + acc.sum(1)
+    return out
+
+
+def test_an_axis_of_a_fixed_block_size_keeps_the_start_configs() -> None:
+    """``b`` lies along y, whose block has no entry among the block sizes of a config."""
+    size = (11, 8, 90, 104)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    spec = _bind(_sums_over_whole_planes, planes, 1).config_spec
+    y = spec.num_threads.valid_block_ids()[-1]
+    assert y not in spec.block_sizes.valid_block_ids()
+    assert "cute_split_column_reduction" in spec.autotuner_heuristics
+
+
+@pytest.mark.parametrize("order", [(114, 132), (132, 114)])
+def test_a_device_of_fewer_sms_binds_again_and_gets_threads_on_three_axes(
+    order: tuple[int, int],
+) -> None:
+    # 120 CTAs fill 114 SMs, and leave some of 132 idle.
+    kernel = helion.kernel(
+        _paired_plane_sums.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    size = (10, 32, 4, 96)
+    planes = (_planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16))
+    args = (*planes, _planes(size, torch.bfloat16))
+    seeded = {}
+    for num_sm in order:
+        # The CPU arguments stand for a device's: ``Kernel.bind`` keys them on that
+        # device's SM count (a CPU tensor's key has none).
+        with cpu_render_target(
+            fake_device_sm_count=num_sm,
+            num_sm=num_sm,
+            reduction_smem_budget_bytes=232448,
+        ):
+            spec = kernel.bind(args).config_spec
+        seeded[num_sm] = "cute_split_column_reduction" in spec.autotuner_heuristics
+    assert seeded == {114: True, 132: False}
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _counted_plane_sums(
+    a: torch.Tensor, b: torch.Tensor, count: torch.Tensor, less: hl.constexpr
+) -> torch.Tensor:
+    """The column sums of ``a + b`` over as many rows as ``count`` says, or (``less``) of
+    the rows of ``b`` but the last one less those of ``a``: one block for two lengths."""
+    z, y, rows, n = a.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=a.device)
+    size = hl.register_block_size(1, 128)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        if less:
+            for tile_r in hl.tile(rows, block_size=size):
+                row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+                acc = acc + torch.sum(row, dim=-2)
+            mean = acc
+            acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+            for tile_r in hl.tile(rows - 1, block_size=size):
+                row = b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+                acc = acc + torch.sum(row - mean[:, :, None, :], dim=-2)
+        else:
+            for tile_r in hl.tile(count[0], block_size=size):
+                row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+                row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+                acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+    return total
+
+
+@pytest.mark.parametrize("less", [False, True])
+def test_loops_without_one_length_keep_their_seeds(less: bool) -> None:
+    """The older start configs, which do not depend on the layout of the second tensor.
+    One with threads on three axes would open options of the search at some extents only."""
+    size = (11, 88, 90, 104)
+    count = torch.empty(1, dtype=torch.int64)
+    a, b = _planes(size, torch.bfloat16), _planes_along_y(size, torch.bfloat16)
+    bound = _bind(_counted_plane_sums, (a, b, count, less), 1)
+    alike = _bind(_counted_plane_sums, (a, torch.empty_like(a), count, less), 1)
+    assert "cute_split_column_reduction" in bound.config_spec.autotuner_heuristics
+    seeds = bound.config_spec.compiler_seed_configs
+    assert seeds == alike.config_spec.compiler_seed_configs
+    assert _three_axes(bound, (2, 3)) == []
+    bound.to_code(seeds[0])
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sums_of_counted_planes(a: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
+    """The column sums of as many planes of ``a``, ``[z, rows, C]``, as ``count`` says."""
+    z, rows, n = a.size()
+    total = torch.zeros([z, n], dtype=torch.float32, device=a.device)
+    for tile_z, tile_c in hl.tile([count, n]):
+        acc = hl.zeros([tile_z, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_r, tile_c].to(torch.float32)
+            acc = acc + torch.sum(row, dim=1)
+        total[tile_z, tile_c] = acc
+    return total
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sums_beside_fewer_planes(
+    a: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The column sums of ``a``, and twice ``w`` in tiles of the same block sizes over
+    fewer planes: one block for two lengths."""
+    z, rows, n = a.size()
+    total = torch.empty([z, n], dtype=torch.float32, device=a.device)
+    double = torch.empty_like(w)
+    sizes = [hl.register_block_size(1, 64), hl.register_block_size(1, 64)]
+    for tile_z, tile_c in hl.tile([z, n], block_size=sizes):
+        acc = hl.zeros([tile_z, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_r, tile_c].to(torch.float32)
+            acc = acc + torch.sum(row, dim=1)
+        total[tile_z, tile_c] = acc
+    for tile_z, tile_c in hl.tile([w.size(0), n], block_size=sizes):
+        double[tile_z, tile_c] = w[tile_z, tile_c] * 2
+    return total, double
+
+
+@pytest.mark.parametrize("beside", [False, True])
+def test_grids_without_one_length_keep_their_seeds(beside: bool) -> None:
+    a = torch.empty(8, 90, 104, dtype=torch.bfloat16)
+    if beside:
+        w = torch.empty(4, 104, dtype=torch.bfloat16)
+        spec = _bind(_sums_beside_fewer_planes, (a, w), 1).config_spec
+    else:
+        spec = _bind(_sums_of_counted_planes, (a, torch.tensor(8)), 1).config_spec
+    assert "cute_split_column_reduction" in spec.autotuner_heuristics
+
+
 def test_tensors_along_the_columns_get_no_threads_on_three_axes() -> None:
     size = (11, 88, 90, 104)
     planes = [_planes(size, torch.bfloat16) for _ in range(3)]
@@ -750,6 +901,27 @@ def _sums_stored_through_pointers(
     return total
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sums_read_through_a_pointer(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, ptrs: torch.Tensor
+) -> torch.Tensor:
+    """``out`` gets the rows ``a + b``.  Their column sums also take the rows of the tensor
+    that ``ptrs`` points to, which can be ``out``."""
+    z, y, rows, n = b.size()
+    total = torch.empty([z, y, n], dtype=torch.float32, device=b.device)
+    for tile_z, tile_y, tile_c in hl.tile([z, y, n]):
+        acc = hl.zeros([tile_z, tile_y, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = a[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            row = row + b[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            out[tile_z, tile_y, tile_r, tile_c] = row.to(out.dtype)
+            behind = hl.stacktensor_like(out, ptrs[0])
+            row = row + behind[tile_z, tile_y, tile_r, tile_c].to(torch.float32)
+            acc = acc + torch.sum(row, dim=-2)
+        total[tile_z, tile_y, tile_c] = acc
+    return total
+
+
 def test_rows_that_may_meet_get_no_threads_on_three_axes() -> None:
     """The backend refuses a thread several rows there, where its passes over them would
     bring a load ahead of a store, or two stores into one place.  It takes an update in
@@ -809,6 +981,11 @@ def test_rows_that_may_meet_get_no_threads_on_three_axes() -> None:
         _bind(
             _sums_stored_through_pointers,
             (planes, along_y, planes, torch.empty(2, dtype=torch.uint64)),
+            1,
+        ),
+        _bind(
+            _sums_read_through_a_pointer,
+            (planes, along_y, placed, torch.empty(1, dtype=torch.uint64)),
             1,
         ),
     ):

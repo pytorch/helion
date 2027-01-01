@@ -7298,7 +7298,7 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: CuTe search space (`cute_flat_fields`) of a pointwise kernel with
   an outer-invariant operand along its contiguous axis, or of a sum over a
-  slice, and `Kernel.autotune_multi`.
+  slice or a loop, and `Kernel.autotune_multi`.
 - What is wrong: The search varies `cute_vloop_sink` and `cute_lane_unroll`
   only when a seed sets them, and
   `CutePointwiseVecHeuristic._broadcast_hoist_seeds` fits some extents
@@ -7330,6 +7330,26 @@ inputs with two seeds, six element layouts and three loop layouts.
   and `cute_lane_unroll`, which `cute_strided_reduction_sites` opens for the
   second, and in `cute_grid_lane_jam`, which a seed of the second opens. fp16
   and fp32 behave the same. int32 and fp64 differ in `cute_grid_lane_jam` alone.
+
+  A sum over a loop beside two or more grid axes has the same, since its seeds
+  (`CuteSplitColumnReductionHeuristic`) fit by the extents, by the layouts and by
+  the SMs:
+
+  ```python
+  for tile_z, tile_x in hl.tile(out.size()):
+      acc = hl.zeros([tile_z, tile_x], dtype=torch.float32)
+      for tile_r in hl.tile(a.size(1)):
+          row = a[tile_z, tile_r, tile_x].float() + b[tile_z, tile_r, tile_x].float()
+          acc = acc + torch.sum(row, dim=1)
+      out[tile_z, tile_x] = acc
+  ```
+
+  With bf16 `a` of `[z, 4, 104]` and `b = torch.empty(4, 104, z,
+  dtype=torch.bfloat16).permute(2, 0, 1)` (bound on a CPU with 152 modeled SMs), a
+  `z` of 320 has a seed that opens `cute_vloop_sink` and `cute_lane_unroll`, and one
+  of 288 has none. That seed is newer than this entry (#6063). Those of longer loops
+  are not, nor are those beside one grid axis (`CuteColumnReductionHeuristic`): sums
+  of bf16 `[4096, 4096]` over the rows have them, and of `[4000, 4001]` not.
 - Since: on `main` when the entry was added.
 - Why deferred: Opening or closing the knobs at every extent changes what
   searches time and choose for working kernels, and needs a census and
