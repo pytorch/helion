@@ -12,6 +12,7 @@ import operator
 import threading
 from typing import TYPE_CHECKING
 from typing import ClassVar
+from typing import Literal
 from typing import NamedTuple
 from typing import cast
 
@@ -21,9 +22,11 @@ import torch
 from torch._inductor.utils import triton_type
 from torch._prims_common import compute_required_storage_length
 from torch._prims_common import is_integer_dtype
+from torch.fx.experimental import proxy_tensor
 import torch.utils._pytree as pytree
 from torch.utils._sympy.functions import Max
 from torch.utils._sympy.functions import Min
+from torch.utils._sympy.functions import Where
 
 from .. import exc
 from .._compat import block_ptr_offsets_must_fit_int32
@@ -42,12 +45,19 @@ from .compile_environment import _symint_expr
 from .compile_environment import _to_sympy
 from .compile_environment import warning
 from .device_function import DeviceFunction
+from .device_function import substitute_configured_block_sizes
 from .dtype_utils import cast_ast
 from .dtype_utils import wrapped_integer
 from .host_function import HostFunction
 from .host_function import SymbolOrigin
 from .loop_dependency_checker import RESTORES_ITSELF_META
 from .loop_dependency_checker import memory_write_target
+from .tensor_utils import PADDED_VIEWS
+from .tensor_utils import broadcast_length
+from .tensor_utils import logical_bounds
+from .tensor_utils import logical_shape
+from .tensor_utils import reduction_axes
+from .tensor_utils import view_axis_positions
 from .utils import compute_slice_size
 from .utils import dim_subscripts
 from .utils import normalize_slice
@@ -729,21 +739,967 @@ LANE_PRESERVING_OPS = frozenset(
 )
 
 
+def _literal_expand_size(node: torch.fx.Node, axis: int) -> int | None:
+    """A literal target sets the length even when the backings already agree.
+
+    Only -1 or a symbolic target can inherit a selected input length.
+    """
+    if node.target is not torch.ops.aten.expand.default:
+        return None
+    shape = node.meta.get("declared_shape", node.args[1])
+    assert isinstance(shape, (tuple, list))
+    size = shape[axis]
+    return size if isinstance(size, int) and size > 0 else None
+
+
+def _fresh_axis_source(node: torch.fx.Node) -> torch.fx.Node | None:
+    """Scans and gathers produce fresh tensors with an input's shape."""
+    from ..language.scan_ops import _associative_scan
+
+    if node.target is torch.ops.aten.gather.default:
+        # Each index produces one output, regardless of the size of the
+        # source from which gather reads.
+        index = node.args[2]
+        assert isinstance(index, torch.fx.Node)
+        return index
+    scan = node.args[0] if node.target is operator.getitem else node
+    if not isinstance(scan, torch.fx.Node) or scan.target is not _associative_scan:
+        return None
+    source = scan.args[1]
+    if isinstance(source, (list, tuple)) and isinstance(node.args[1], int):
+        source = source[node.args[1]]
+    return source if isinstance(source, torch.fx.Node) else None
+
+
+_Lane = tuple[torch.fx.Node, int]
+
+
+class _ScanAxis(NamedTuple):
+    # A live scan is short but has no tile origin. A block factory has
+    # a tile origin but is wide. A live factory has hidden backing too.
+    mask: sympy.Basic
+    short: sympy.Basic = sympy.false
+    backed: sympy.Basic = sympy.false
+    # Only live tile origins clip a wide address. A short scan is
+    # independent once broadcast, even beside a masked block factory.
+    live: sympy.Basic = sympy.false
+
+    def reduction_mask(self) -> sympy.Basic:
+        return sympy.Or(self.mask, self.short)
+
+
+class _ScanAxes:
+    """Keep the width of an axis separate from its reduction mask.
+
+    A scan stacks a fresh axis. A scan of a load still has just the live
+    elements, but unlike the original load it broadcasts on a singleton
+    tail. Conversely a factory can have a whole block of values and still
+    carry the tile's reduction mask.
+    """
+
+    def __init__(self) -> None:
+        self.sources: set[_Lane] = set()
+        self.inputs: dict[_Lane, list[_Lane]] = {}
+        self.leaves: dict[_Lane, _ScanAxis] = {}
+        self.shared_index = False
+
+    def tile_masks(self, result: _Lane) -> dict[_Lane, _ScanAxis]:
+        """Compute the tile origins and live widths from the leaves up."""
+        from ..language import _tracing_ops
+        from ..language.atomic_ops import ATOMIC_OPS
+        from ..language.memory_ops import load
+
+        env = CompileEnvironment.current()
+        block = env.lane_block_id(result[0].meta["val"].size(result[1]))
+        masks = self.leaves.copy()
+
+        def needs_peer(arg: _Lane) -> sympy.Basic:
+            # Only an independent, non-singleton operand can supply the
+            # whole axis of a sum. Test this at the pointwise operation,
+            # before a load or a second scan introduces another axis.
+            mask = masks[arg].reduction_mask()
+            if mask is not sympy.true and env.logical_widths:
+                lengths = padding_lengths(arg[0])
+                if lengths and isinstance(live := lengths[arg[1]], LiveLength):
+                    delta = sympy.Mul(-1, live.width)
+                    singleton = sympy.Eq(
+                        sympy.Add(live.expr, delta), sympy.Add(1, delta)
+                    )
+                    return sympy.Or(mask, singleton)
+            return mask
+
+        pending = [result]
+        while pending:
+            lane = pending[-1]
+            node, axis = lane
+            if lane in self.leaves:
+                pending.pop()
+                continue
+            if lane not in masks:
+                # A carry's back edge supplies no new mask. Its initial
+                # value and any other input of the update still count.
+                masks[lane] = _ScanAxis(sympy.false)
+                pending.extend(
+                    arg
+                    for arg in self.inputs.get(lane, ())
+                    if arg[1] >= 0 and arg not in masks
+                )
+                continue
+            pending.pop()
+            inherited = [
+                (arg, dim)
+                for arg, dim in self.inputs.get(lane, ())
+                if dim >= 0
+                and isinstance(value := arg.meta.get("val"), torch.Tensor)
+                and env.lane_block_id(value.size(dim)) == block
+            ]
+            if not inherited:
+                live = node.meta.get("live_axes")
+                mask = _factory_uses_tile(live[axis] if live else None, node, axis)
+                masks[lane] = _ScanAxis(mask)
+                continue
+            short = sympy.And(*(masks[arg].short for arg in inherited))
+            if lane in self.sources:
+                masks[lane] = _ScanAxis(sympy.false, short)
+                continue
+            if len(inherited) == 1:
+                masks[lane] = masks[inherited[0]]
+                continue
+            if node.target in (torch.ops.aten.div.Tensor, torch.ops.aten.div_.Tensor):
+                # A live divisor has no value in the padding.
+                for arg in inherited:
+                    if arg[0] is node.args[1]:
+                        short = sympy.Or(
+                            short, sympy.And(masks[arg].short, masks[arg].mask)
+                        )
+            # A live view can hide a factory's full storage. Values already
+            # computed there must survive a later join with a full scan.
+            backed = sympy.And(
+                short, sympy.Or(*(masks[arg].backed for arg in inherited))
+            )
+            masked = sympy.Or(*(masks[arg].mask for arg in inherited))
+            if (
+                short is not sympy.true
+                and node.op != "placeholder"
+                and node.target not in ATOMIC_OPS
+                and node.target
+                not in (
+                    load,
+                    _tracing_ops._phi,
+                    torch.ops.aten.mul.Tensor,
+                    torch.ops.aten.mul_.Tensor,
+                )
+            ):
+                # A wide independent input exposes the padding. Among
+                # short inputs preserve any tile origin for later joins.
+                masked = sympy.And(
+                    sympy.Or(sympy.Not(short), masked),
+                    *(needs_peer(arg) for arg in inherited),
+                )
+            live_index = sympy.And(
+                masked, sympy.Or(*(masks[arg].live for arg in inherited))
+            )
+            masks[lane] = _ScanAxis(masked, short, backed, live_index)
+        return masks
+
+
+def scan_broadcasts(
+    node: torch.fx.Node, axis: int
+) -> Iterator[tuple[torch.fx.Node, int, bool, sympy.Basic]]:
+    """Short operands of a block-wide expression and when to repeat
+    their first element (a fresh scan axis) or pad them with zeros.
+    """
+    rank = node.meta["val"].ndim
+    if (
+        sum(
+            isinstance(value := arg.meta.get("val"), torch.Tensor)
+            and value.ndim >= rank - axis
+            for arg in node.all_input_nodes
+        )
+        < 2
+    ):
+        return
+    scanned = _ScanAxes()
+    if not (
+        isinstance(lane_extent(node, axis, selections=[], reduction_scans=scanned), str)
+        and scanned.sources
+        and scanned.leaves
+    ):
+        return
+    result = node, axis
+    masks = scanned.tile_masks(result)
+    for arg in scanned.inputs.get(result, ()):
+        if arg not in masks:
+            continue
+        source = masks[arg]
+        expand = sympy.And(
+            source.short, sympy.Not(masks[result].short), sympy.Not(source.backed)
+        )
+        if expand is sympy.false:
+            continue
+        for repeat, when in ((True, sympy.Not(source.mask)), (False, source.mask)):
+            condition = sympy.And(expand, when)
+            if condition is not sympy.false:
+                yield arg[0], arg[1], repeat, condition
+
+
+def lane_extent(
+    node: object,
+    dim: int,
+    *,
+    role: Literal["scan", "value", "index"] = "scan",
+    selections: list[LiveLength] | None = None,
+    reduction_scans: _ScanAxes | None = None,
+    legacy_axes: list[_Lane] | None = None,
+) -> int | torch.SymInt | Literal["block"] | None:
+    """Recover a declared literal width or a tile's live axis.
+
+    An operand's tile symbol alone is ambiguous. A factory declared
+    with tile.block_size uses the same symbol as a load of the live tile.
+    Only use that symbol when the axis comes from actual tile positions.
+    """
+    from ..language import _tracing_ops
+    from ..language import view_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+    from ..language.creation_ops import full
+    from ..language.memory_ops import load
+    from ..language.tile_ops import tile_index
+    from .inductor_lowering_extra import _REDUCES_FIRST_ARGUMENT
+
+    if not isinstance(node, torch.fx.Node):
+        return None
+    env = CompileEnvironment.current()
+    block = env.lane_block_id(node.meta["val"].size(dim))
+    pending = [(node, dim)]
+    seen: set[tuple[torch.fx.Node, int]] = set()
+    lengths: set[int] = set()
+    block_factory = False
+    tile: int | torch.SymInt | None = None
+    selected: int | torch.SymInt | None = None
+    while pending:
+        current, axis = pending.pop()
+        if (current, axis) in seen:
+            continue
+        seen.add((current, axis))
+        value = current.meta.get("val")
+        if not isinstance(value, torch.Tensor) or axis < 0:
+            continue
+        # A loop entry sees its initial value on the first trip and the
+        # previous update thereafter. The same choice reaches the exit phi.
+        choices = current.meta.get("tile_selection")
+        if legacy_axes is None and choices is not None and axis in choices:
+            if block is None or env.lane_block_id(value.size(axis)) != block:
+                continue
+            if (
+                reduction_scans is not None
+                and (joined := current.meta.get("scan_tile_selection", {}).get(axis))
+                is not None
+            ):
+                reduction_scans.leaves[current, axis] = joined
+                if joined.mask is not sympy.true:
+                    reduction_scans.sources.add((current, axis))
+                block_factory |= joined.short is not sympy.true
+                continue
+            choice = choices[axis]
+            if role == "index":
+                choice = current.meta.get("index_tile_selection", {}).get(axis, choice)
+            if choice == 0:
+                block_factory = True
+            elif choice == 1:
+                tile = value.size(axis)
+                if reduction_scans is not None:
+                    reduction_scans.leaves[current, axis] = _ScanAxis(
+                        sympy.true, sympy.true, live=sympy.true
+                    )
+            elif choice is not None and selections is not None:
+                selected = value.size(axis)
+                selections.append(choice)
+            continue
+        start = len(pending)
+        if current.target in (load, tile_index) or current.target in ATOMIC_OPS:
+            size = value.size(axis)
+            if legacy_axes is None and (
+                block is None or env.lane_block_id(size) != block
+            ):
+                continue
+            if current.target is tile_index:
+                tile = size
+                if legacy_axes is not None:
+                    legacy_axes.append((current, axis))
+                if reduction_scans is not None:
+                    reduction_scans.leaves[current, axis] = _ScanAxis(
+                        sympy.true, sympy.true, live=sympy.true
+                    )
+                continue
+            index = current.args[1]
+            assert isinstance(index, (tuple, list))
+            positions = value_dim_positions(index)
+            if len(positions) == value.ndim and is_tile_subscript(
+                index[positions[axis]]
+            ):
+                tile = size
+                if reduction_scans is not None:
+                    # record_tile_load gives a matrix its padding before
+                    # arithmetic. A live vector remains compact.
+                    reduction_scans.leaves[current, axis] = _ScanAxis(
+                        sympy.true,
+                        sympy.true,
+                        sympy.true if value.ndim > 1 else sympy.false,
+                        live=sympy.true,
+                    )
+            elif (axes := load_index_axes(current)) is not None:
+                for pos, destinations in axes.items():
+                    entry = index[pos]
+                    if isinstance(entry, torch.fx.Node) and axis in destinations:
+                        pending.append((entry, destinations.index(axis)))
+                if reduction_scans is not None and len(pending) > start + 1:
+                    reduction_scans.shared_index = True
+        elif current.target is torch.ops.prims.iota.default:
+            # An expression with a whole range has a value in every
+            # lane even beside a masked load. In an *index* the range
+            # still takes the tile mask. Never remove that mask here.
+            if block is not None and env.lane_block_id(value.size(axis)) == block:
+                if role == "value":
+                    return "block"
+                if role == "index":
+                    tile = value.size(axis)
+                if role == "index" or reduction_scans is not None:
+                    # The range itself still takes the index mask. A
+                    # gather that consumes the range has a fresh axis.
+                    block_factory |= axis in current.meta.get("full_block_axes", ())
+                if reduction_scans is not None:
+                    reduction_scans.leaves[current, axis] = _ScanAxis(
+                        sympy.true, live=sympy.true
+                    )
+        elif current.target in (full, torch.ops.aten.full.default):
+            shape = current.meta.get("declared_shape", current.args[0])
+            if isinstance(shape, (list, tuple)) and axis < len(shape):
+                size = shape[axis]
+                if isinstance(size, int) and size > 1:
+                    lengths.add(size)
+                elif (
+                    block is not None
+                    and env.lane_block_id(value.size(axis)) == block
+                    and "full_block_axes" in current.meta
+                ):
+                    live = current.meta.get("live_axes")
+                    if axis in current.meta["full_block_axes"] or (
+                        live and isinstance(live[axis], LiveLength)
+                    ):
+                        block_factory = True
+                    else:
+                        tile = value.size(axis)
+                        if reduction_scans is not None:
+                            reduction_scans.leaves[current, axis] = _ScanAxis(
+                                sympy.true, sympy.true, sympy.true, live=sympy.true
+                            )
+        elif (capture := _captured_value(current)) is not None:
+            pending.append((capture[0], axis))
+            if isinstance(capture[1], torch.fx.Node):
+                pending.append((capture[1], axis))
+        elif (shaped_by := _fresh_axis_source(current)) is not None:
+            if (
+                reduction_scans is not None
+                and env.lane_block_id(value.size(axis)) == block
+            ):
+                # A singleton in a fresh result can broadcast too.
+                reduction_scans.sources.add((current, axis))
+            pending.append((shaped_by, axis))
+        elif (reduction := _reduction_source(current)) is not None:
+            source, reduced = reduction
+            rank = source.meta["val"].ndim
+            if rank == value.ndim:
+                if axis not in reduced:
+                    pending.append((source, axis))
+            else:
+                surviving = [i for i in range(rank) if i not in reduced]
+                if len(surviving) == value.ndim:
+                    pending.append((source, surviving[axis]))
+        elif current.target is _tracing_ops._phi:
+            if (
+                legacy_axes is None
+                and block is not None
+                and not env.block_sizes[block].reduction
+            ):
+                # A single arm cannot prove a live tile. Only use a join
+                # analyzed above, where the origins of both arms are known.
+                continue
+            for side in current.args:
+                merged = _merged_source(side)
+                if isinstance(merged, torch.fx.Node):
+                    pending.append((merged, axis))
+        elif current.target in PADDED_VIEWS or current.target in (
+            view_ops.subscript,
+            _tracing_ops._mask_to,
+            torch.ops.aten.permute.default,
+        ):
+            source = current.args[0]
+            assert isinstance(source, torch.fx.Node)
+            if current.target is torch.ops.aten.permute.default:
+                order = current.args[1]
+                assert isinstance(order, (tuple, list))
+                position = order[axis]
+                assert isinstance(position, int)
+                pending.append((source, position % value.ndim))
+            elif (size := _literal_expand_size(current, axis)) is not None:
+                # Stop here for saved reduction slots too. The source
+                # could have had just one lane before the expansion.
+                if size > 1:
+                    lengths.add(size)
+            else:
+                original = source.meta["val"]
+                mapped = view_axis_positions(
+                    current.target, original.shape, value.shape
+                )
+                if mapped is not None and axis in mapped:
+                    pending.append((source, mapped.index(axis)))
+                elif (
+                    current.target is torch.ops.aten.expand.default
+                    and axis in current.meta.get("full_block_axes", ())
+                    and block is not None
+                    and env.lane_block_id(value.size(axis)) == block
+                ):
+                    block_factory = True
+        elif (
+            isinstance(current.target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in current.target.tags
+        ) or (
+            (reduction_scans is not None or legacy_axes is not None)
+            and (
+                _is_lowered_pointwise(current)
+                # A lowered statistic's final division gets its
+                # surviving lanes from the intermediate reduction.
+                or current.target in _REDUCES_FIRST_ARGUMENT
+                and "_extra_args" in current.kwargs
+            )
+        ):
+            for arg in current.all_input_nodes:
+                if isinstance(source := arg.meta.get("val"), torch.Tensor):
+                    pending.append((arg, axis + source.ndim - value.ndim))
+        if reduction_scans is not None and len(pending) > start:
+            reduction_scans.inputs[current, axis] = pending[start:]
+        if legacy_axes is not None:
+            # Visit index operands in subscript order, including when a
+            # load feeds another index. The old broadcast took the first
+            # non-unit axis after substituting the old factory sizes.
+            if len(pending) == start:
+                legacy_axes.append((current, axis))
+            else:
+                pending[start:] = reversed(pending[start:])
+    if reduction_scans is not None:
+        # A live input need not restrict another operand's independent
+        # axis. Decide that at each operation, in _ScanAxes.tile_masks.
+        return (
+            "block"
+            if (reduction_scans.sources or reduction_scans.shared_index)
+            and block_factory
+            and selected is None
+            else None
+        )
+    # A pointwise value can use a whole factory block, including the
+    # words computed from the padding of a second operand.
+    if block_factory and role != "index":
+        return "block"
+    if tile is not None or selected is not None:
+        # A full scan can give a sum its own independent axis. A plain
+        # block or a product with a tile load still uses live_indices.
+        if tile is not None and role == "index" and selections is not None:
+            selections.clear()
+        if (
+            (block_factory or selected is not None)
+            and role == "index"
+            and env.has_scan_or_gather
+            and (scan := _scan_axis(node, dim)) is not None
+        ):
+            # A fresh short scan broadcasts beside a full block. Only
+            # a still-short result or a live tile origin clips an index.
+            use = sympy.Or(scan.short, scan.live)
+            if selections is not None:
+                selections.clear()
+            if use is sympy.false:
+                return "block"
+            if use is not sympy.true and selections is not None:
+                selections.append(_tile_flag(use))
+        return tile if tile is not None else selected
+    if lengths:
+        return lengths.pop() if len(lengths) == 1 else None
+    return "block" if block_factory else None
+
+
+def _legacy_axis_size(node: torch.fx.Node, dim: int) -> sympy.Expr:
+    """Substitute the backing widths that size reads used to return."""
+    lengths = node.meta.get("live_axes")
+    if not lengths or not isinstance(length := lengths[dim], LiveLength):
+        return _to_sympy(node.meta["val"].size(dim))
+    widths = CompileEnvironment.current().logical_widths
+    old = length.expr.xreplace(
+        {
+            s: sympy.Integer(widths[s])
+            for s in length.expr.free_symbols.intersection(widths)
+        }
+    )
+    if isinstance(old, sympy.Integer) and old > 0:
+        return sympy.Integer(next_power_of_2(int(old)))
+    return old
+
+
+def legacy_reduction_size(node: torch.fx.Node) -> sympy.Expr | None:
+    """The separate dimension this widened reduction used to allocate.
+
+    Follow just the reduced lanes, through both arms of a join. Another
+    access may have the same backing with its indices in the opposite
+    order, or a different factory may have the same upper bound.
+    """
+    reduced = _reduction_source(node)
+    if reduced is None:
+        return None
+    source, axes = reduced
+    env = CompileEnvironment.current()
+    origins: list[_Lane] = []
+    for axis in axes:
+        lane_extent(source, axis, legacy_axes=origins)
+    for value, dim in origins:
+        size = _legacy_axis_size(value, dim)
+        if size == 1:
+            continue
+        if isinstance(size, sympy.Integer) and size <= 0:
+            return None
+        return size if env.get_block_id(size) is None else None
+    return None
+
+
+def _literal_padding(
+    node: torch.fx.Node, *, ranges_only: bool = False
+) -> tuple[int | None, ...] | None:
+    """Logical lengths on axes materialized as power-of-two vectors."""
+    from ..language.creation_ops import full
+
+    if node.target == torch.ops.prims.iota.default:
+        shape = (node.args[0],)
+    elif ranges_only or CompileEnvironment.current().codegen_name != "triton":
+        return None
+    elif node.target in (full, torch.ops.aten.full.default):
+        shape = node.meta.get("declared_shape", node.args[0])
+    elif node.target is torch.ops.aten.expand.default:
+        # An expanded axis has its own literal domain even if the source
+        # is an unpadded singleton. Inherited axes are handled as views.
+        shape = node.meta.get("declared_shape", node.args[1])
+    elif node.target is torch.ops.aten.stack.default:
+        values = node.args[0]
+        assert isinstance(values, (tuple, list))
+        axis = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
+        assert isinstance(axis, int)
+        shape = [1] * node.meta["val"].ndim
+        shape[axis] = len(values)
+    else:
+        return None
+    if not isinstance(shape, (tuple, list)):
+        return None
+    return tuple(
+        n if isinstance(n, int) and n > 0 and n.bit_count() != 1 else None
+        for n in shape
+    )
+
+
+def _reduction_source(node: torch.fx.Node) -> tuple[torch.fx.Node, set[int]] | None:
+    """Find surviving axes during tracing as well as after lowering."""
+    from ..language.reduce_ops import _reduce
+    from .inductor_lowering import ReductionLowering
+
+    if node.op != "call_function" or not isinstance(node.meta.get("val"), torch.Tensor):
+        return None
+    if isinstance(lowering := node.meta.get("lowering"), ReductionLowering):
+        source = lowering.input_nodes(node)[0]
+        return source, set(lowering.reduced_dims(node, source.meta["val"]))
+    call = node.args[0] if node.target is operator.getitem else node
+    if not isinstance(call, torch.fx.Node) or not call.args:
+        return None
+    if call.target is _reduce:
+        source = call.args[1]
+        if isinstance(source, (list, tuple)) and isinstance(node.args[1], int):
+            source = source[node.args[1]]
+        if not isinstance(source, torch.fx.Node):
+            return None
+        rank = source.meta["val"].ndim
+        dim = call.args[2]
+        return source, {dim % rank} if isinstance(dim, int) and rank else set(
+            range(rank)
+        )
+    source = call.args[0]
+    if not isinstance(source, torch.fx.Node) or not isinstance(
+        tensor := source.meta.get("val"), torch.Tensor
+    ):
+        return None
+    dim = call.args[1] if len(call.args) > 1 else call.kwargs.get("dim")
+    reduced = reduction_axes(call.target, dim, tensor.ndim)
+    return (source, reduced) if reduced is not None else None
+
+
+class LiveLength(NamedTuple):
+    """An axis whose logical length can differ from its allocation width."""
+
+    expr: sympy.Expr
+    width: int | sympy.Expr
+
+    def singleton_test(self, fn: DeviceFunction) -> str:
+        # A leading block constexpr can wrap the result of a nested
+        # tl.where in the interpreter. Resolve it before the comparison.
+        expr = substitute_configured_block_sizes(self.expr, fn.config)
+        return f"({fn.sympy_expr(expr)}) == 1"
+
+    @classmethod
+    def new(cls, width: int) -> LiveLength:
+        size = CompileEnvironment.current().create_unbacked_symint(hint=width)
+        symbol = size._sympy_()
+        assert isinstance(symbol, sympy.Symbol)
+        CompileEnvironment.current().logical_widths[symbol] = width
+        return cls(symbol, width)
+
+
+class _TileJoin(NamedTuple):
+    control: torch.fx.Node
+    axis: int
+    reads: list[torch.fx.Node]
+    left: object
+    right: object
+
+
+class TileFlags(NamedTuple):
+    """Combine live-tile choices at a pointwise expression feeding a join."""
+
+    flags: Sequence[LiveLength]
+    index: bool
+
+    def codegen(self, fn: DeviceFunction) -> str:
+        op = " | " if self.index else " & "
+        return op.join(fn.sympy_expr(f.expr) for f in dict.fromkeys(self.flags))
+
+
+def track_tile_selections(graphs: Sequence[GraphInfo]) -> None:
+    """Find joins that select a full block or a live tile of the same symbol.
+
+    The shape alone cannot distinguish them. Inspect complete graphs so
+    even a loop that first creates a full block in its body can carry the
+    choice. A loop's inputs break cycles while tracing its updates.
+    """
+    from ..language import _tracing_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+    from ..language.memory_ops import load
+    from ..language.memory_ops import store
+    from .device_ir import NodeArgsGraphInfo
+    from .device_ir import control_flow_child_graph_ids
+
+    env = CompileEnvironment.current()
+    # Like a scan, a gather has fresh axes, including when its result
+    # reaches a reduction through a capture or a branch.
+    if not env.has_scan_or_gather:
+        env.has_scan_or_gather = any(
+            info.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.gather.default
+            )
+            for info in graphs
+        )
+    phis = [
+        phi
+        for info in graphs
+        for phi in info.graph.find_nodes(op="call_function", target=_tracing_ops._phi)
+        if isinstance(phi.meta.get("val"), torch.Tensor) and phi.meta["val"].ndim
+    ]
+    # Ordinary tile subscripts take a mask directly, without inspecting
+    # their operands. A tensor index, scan or gather can observe a choice.
+    if not phis:
+        return
+    indexed = any(
+        (node.target in (load, store) or node.target in ATOMIC_OPS)
+        and any(
+            isinstance(arg, torch.fx.Node)
+            and isinstance(arg.meta.get("val"), torch.Tensor)
+            for arg in node.args[1]
+        )
+        for info in graphs
+        for node in info.graph.nodes
+        if node.op == "call_function"
+    )
+    if not indexed and not env.has_scan_or_gather:
+        return
+    joins = []
+    for phi in phis:
+        axes = [
+            i
+            for i, size in enumerate(phi.meta["val"].shape)
+            if (block := env.get_block_id(size)) is not None
+            and not env.block_sizes[block].reduction
+        ]
+        if not axes:
+            continue
+        left, right = phi.args
+        assert isinstance(left, torch.fx.Node) and isinstance(right, torch.fx.Node)
+        assert right.target is operator.getitem
+        control = right.args[0]
+        assert isinstance(control, torch.fx.Node)
+        reads = [phi]
+        if control.target is _tracing_ops._if:
+            # Branch outputs are arranged then before else.
+            if cast("int", left.args[1]) > cast("int", right.args[1]):
+                left, right = right, left
+        else:
+            for graph_id in control_flow_child_graph_ids(control):
+                body = graphs[graph_id]
+                assert isinstance(body, NodeArgsGraphInfo)
+                reads.extend(
+                    arg
+                    for arg, outer in zip(
+                        body.graph.find_nodes(op="placeholder"),
+                        body.node_args,
+                        strict=True,
+                    )
+                    if outer is left
+                )
+        lhs, rhs = _merged_source(left), _merged_source(right)
+        joins.extend(_TileJoin(control, axis, reads, lhs, rhs) for axis in axes)
+    if not joins:
+        return
+    # Multiple arms (and index/value uses of the same arm) can make the
+    # same choice. Share the scalar for identical constant alternatives.
+    shared: dict[tuple[torch.fx.Node, int, int], LiveLength] = {}
+    _resolve_tile_joins(joins, "value", shared)
+    if env.has_scan_or_gather:
+        _resolve_scan_joins(joins, shared, indexed=indexed)
+    # A pointwise expression needs every input to be a singleton for
+    # value broadcasting, but just one live input to restrict an index.
+    # A range also keeps its tile mask only when used as an address.
+    if indexed:
+        _resolve_tile_joins(joins, "index", shared)
+
+
+def _resolve_tile_joins(
+    joins: list[_TileJoin],
+    role: Literal["value", "index"],
+    shared: dict[tuple[torch.fx.Node, int, int], LiveLength],
+) -> None:
+    key = "tile_selection" if role == "value" else "index_tile_selection"
+    # These provisional names are only keys in the analysis. Allocate a
+    # device variable only for a choice with two proven origins.
+    slots = {LiveLength(sympy.Dummy(), 1): join for join in joins}
+    for slot, join in slots.items():
+        for read in join.reads:
+            read.meta.setdefault(key, {})[join.axis] = slot
+
+    def choice(source: object, axis: int) -> int | list[LiveLength] | None:
+        flags: list[LiveLength] = []
+        extent = lane_extent(source, axis, role=role, selections=flags)
+        if isinstance(extent, str):
+            return 0
+        if not isinstance(extent, torch.SymInt):
+            return None
+        return list(dict.fromkeys(flags)) or 1
+
+    changes = {
+        slot: (choice(join.left, join.axis), choice(join.right, join.axis))
+        for slot, join in slots.items()
+    }
+    # A carry can depend on another carry, including through an inner
+    # branch. Accumulate the possible origins until none can change.
+    origins: dict[LiveLength, set[int | None]] = {slot: set() for slot in slots}
+    changed = True
+    while changed:
+        changed = False
+        for slot, arms in changes.items():
+            before = len(origins[slot])
+            for arm in arms:
+                if isinstance(arm, list):
+                    for source in arm:
+                        # A scan's mask can already be a runtime
+                        # condition, independent of these index joins.
+                        origins[slot].update(origins.get(source, {0, 1}))
+                else:
+                    origins[slot].add(arm)
+            changed |= len(origins[slot]) != before
+
+    resolved: dict[LiveLength, int | LiveLength | None] = {}
+    for slot, found in origins.items():
+        if found != {0, 1}:
+            resolved[slot] = next(iter(found)) if len(found) == 1 else None
+            continue
+        left, right = changes[slot]
+        if isinstance(left, int) and isinstance(right, int):
+            pair = slots[slot].control, left, right
+            if pair not in shared:
+                shared[pair] = LiveLength.new(1)
+            resolved[slot] = shared[pair]
+        else:
+            resolved[slot] = LiveLength.new(1)
+
+    def assignment(arm: int | list[LiveLength] | None) -> int | TileFlags:
+        assert arm is not None
+        if isinstance(arm, int):
+            return arm
+        # One live source (1) suffices to mask an address. One full
+        # source (0) suffices to keep a value wide.
+        decisive = 1 if role == "index" else 0
+        flags = []
+        for source in arm:
+            origin = resolved.get(source, source)
+            if origin == decisive:
+                return decisive
+            if isinstance(origin, LiveLength):
+                flags.append(origin)
+        return TileFlags(flags, role == "index") if flags else 1 - decisive
+
+    for slot, join in slots.items():
+        result = resolved[slot]
+        if isinstance(result, LiveLength):
+            join.control.meta.setdefault("length_changes", {})[result] = tuple(
+                map(assignment, changes[slot])
+            )
+        for read in join.reads:
+            read.meta[key][join.axis] = result
+
+
+def _tile_flag(condition: sympy.Basic) -> LiveLength:
+    expr = Where(condition, sympy.Integer(1), sympy.Integer(0))
+    return LiveLength(cast("sympy.Expr", expr), 1)
+
+
+def _resolve_scan_joins(
+    joins: list[_TileJoin],
+    shared: dict[tuple[torch.fx.Node, int, int], LiveLength],
+    *,
+    indexed: bool,
+) -> None:
+    """Select the tile masks and hidden storage along with the value.
+
+    A scan resets these properties without changing the visible width.
+    As for widths, stop at other joins while walking an arm. This also
+    lets a loop use the current flags when computing its next ones.
+    """
+    slots = []
+    for join in joins:
+        live = join.reads[0].meta["tile_selection"][join.axis]
+        if live is None:
+            continue
+        short = sympy.Ne(live.expr if isinstance(live, LiveLength) else live, 0)
+        tile = _ScanAxis(
+            sympy.Dummy(),
+            short,
+            sympy.Dummy(),
+            sympy.Dummy() if indexed else sympy.false,
+        )
+        slots.append((join, tile))
+        for read in join.reads:
+            read.meta.setdefault("scan_tile_selection", {})[join.axis] = tile
+
+    def origin(source: object, axis: int) -> _ScanAxis:
+        assert isinstance(source, torch.fx.Node)
+        scanned = _ScanAxes()
+        lane_extent(source, axis, selections=[], reduction_scans=scanned)
+        return scanned.tile_masks((source, axis))[source, axis]
+
+    changes = {}
+    for join, tile in slots:
+        left = origin(join.left, join.axis)
+        right = origin(join.right, join.axis)
+        changes[tile.mask] = join.control, left.mask, right.mask
+        changes[tile.backed] = join.control, left.backed, right.backed
+        if indexed:
+            changes[tile.live] = join.control, left.live, right.live
+
+    # Fold identical arms, including a carry that keeps its initial flag.
+    known = {}
+    while True:
+        before = len(known)
+        for slot, (_, left, right) in changes.items():
+            if slot in known:
+                continue
+            initial = left.xreplace(known)
+            if (
+                initial in (sympy.true, sympy.false)
+                and right.xreplace(known).xreplace({slot: initial}) == initial
+            ):
+                known[slot] = initial
+        if len(known) == before:
+            break
+
+    flags = {}
+    for slot, (control, left, right) in changes.items():
+        if slot in known:
+            continue
+        a, b = left.xreplace(known), right.xreplace(known)
+        if a in (sympy.true, sympy.false) and b in (sympy.true, sympy.false):
+            pair = control, int(bool(a)), int(bool(b))
+            if pair not in shared:
+                shared[pair] = LiveLength.new(1)
+            flags[slot] = shared[pair]
+        else:
+            flags[slot] = LiveLength.new(1)
+    known.update({slot: sympy.Ne(flag.expr, 0) for slot, flag in flags.items()})
+
+    def assignment(expr: sympy.Basic) -> int | LiveLength:
+        if expr in flags:
+            return flags[expr]
+        condition = expr.xreplace(known)
+        if condition in (sympy.true, sympy.false):
+            return int(bool(condition))
+        return _tile_flag(condition)
+
+    for slot, flag in flags.items():
+        control, left, right = changes[slot]
+        control.meta.setdefault("length_changes", {})[flag] = (
+            assignment(left),
+            assignment(right),
+        )
+    for join, tile in slots:
+        resolved = _ScanAxis(
+            known[tile.mask],
+            tile.short,
+            known[tile.backed],
+            known[tile.live] if indexed else sympy.false,
+        )
+        for read in join.reads:
+            read.meta["scan_tile_selection"][join.axis] = resolved
+
+
+def selected_tile_mask(
+    mask: str,
+    selections: Sequence[LiveLength],
+    fn: DeviceFunction,
+    *,
+    index: bool = False,
+) -> str:
+    """Only an index with *all* sources full can bypass a tile mask."""
+    if not selections:
+        return mask
+    live = TileFlags(selections, index).codegen(fn)
+    # Triton's interpreter can widen a scalar/vector OR to an integer.
+    # Atomic masks need an actual boolean vector.
+    return f"((({mask}) | (({live}) == 0)) != 0)"
+
+
+Padding = tuple[int | LiveLength | None, ...]
+
+
+class PaddingMemo(dict[tuple[torch.fx.Node, bool], Padding | None]):
+    # An index may still require the range-only conflict check even when
+    # another operand supplies a known length for its result.
+    conflict: bool = False
+
+
 def _padded_iota_dims(
     node: object,
     *,
     through_loads: bool = False,
-    memo: dict[tuple[torch.fx.Node, bool], tuple[int | None, ...] | None] | None = None,
-) -> tuple[int | None, ...] | None:
-    """Per-dim lengths of the padded iotas ``node`` is computed lane-wise from.
+    memo: PaddingMemo | None = None,
+) -> Padding | None:
+    """Logical lengths on padded axes that reach ``node`` lane-wise.
 
     A static non-power-of-2 ``hl.arange`` is emitted as a power-of-2 range, and
     ``[:, None]`` subscripts, views in its own shape (``LANE_PRESERVING_OPS``)
     and pointwise ops (``rows[:, None] * 9 + cols``) keep its padding lanes in
     place, as does a Philox word drawn at each lane's offset
     (``random_ops._philox_word``); with ``through_loads``, so does a load
-    indexed by such a range (``_padded_load_dims``).  Entry ``d`` is the iota
-    length behind dim ``d``, or None where no padded iota feeds that dim.
+    indexed by such a range (``_padded_load_dims``). Triton also tracks
+    factory and stack axes, through scans and atomic results. An entry is
+    None where no padded axis feeds that dimension.
     """
     from ..language import _tracing_ops
     from ..language import memory_ops
@@ -752,10 +1708,21 @@ def _padded_iota_dims(
 
     if not isinstance(node, torch.fx.Node):
         return None
-    if memo is None and through_loads and not _kernel_has_padded_iota(node):
+    if memo is None and through_loads and not _kernel_has_padding(node):
         return None
     if memo is None:
-        memo = {}
+        memo = PaddingMemo()
+    if not isinstance(memo, _IndexWalkMemo):
+        if "live_axes" in node.meta:
+            memo.conflict = True
+            return node.meta["live_axes"]
+        if (
+            node.target is operator.getitem
+            and isinstance(parent := node.args[0], torch.fx.Node)
+            and "live_axes" in parent.meta
+        ):
+            # The mean and variance returned by var_mean have the same axes.
+            return parent.meta["live_axes"]
     if (captured := _captured_value(node)) is not None:
         value, update = captured
         held = _padded_iota_dims_once(value, through_loads, memo)
@@ -782,35 +1749,91 @@ def _padded_iota_dims(
         if found[0] == found[1]:
             return found[0]
         return _padding_differs(memo, *found)
-    if node.target == torch.ops.prims.iota.default:
-        length = node.args[0]
-        padded = isinstance(length, int) and length != next_power_of_2(length)
-        return (length if padded else None,)
+    literal = _literal_padding(node, ranges_only=isinstance(memo, _IndexWalkMemo))
+    if literal is not None and node.target is not torch.ops.aten.expand.default:
+        if node.target is torch.ops.aten.stack.default:
+            tensors = node.args[0]
+            assert isinstance(tensors, (list, tuple))
+            inherited = _padded_iota_dims_once(tensors[0], through_loads, memo)
+            if inherited is not None and len(inherited) + 1 == len(literal):
+                axis = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
+                assert isinstance(axis, int)
+                axis %= len(literal)
+                return (*inherited[:axis], literal[axis], *inherited[axis:])
+        return literal
     if through_loads and node.target is memory_ops.load:
         return _padded_load_dims(node, memo)
-    if node.target in LANE_PRESERVING_OPS:
-        base_node = node.args[0]
-        val = node.meta.get("val")
-        base_val = (
-            base_node.meta.get("val") if isinstance(base_node, torch.fx.Node) else None
-        )
-        # ``known_equal``: comparing the symbolic sizes would add guards.
+    if (
+        not isinstance(memo, _IndexWalkMemo)
+        and CompileEnvironment.current().codegen_name == "triton"
+    ):
+        from ..language.atomic_ops import ATOMIC_OPS
+
+        if node.target is _tracing_ops._mask_to:
+            return _padded_iota_dims_once(node.args[0], through_loads, memo)
+        if (reduction := _reduction_source(node)) is not None:
+            source, reduced = reduction
+            lengths = _padded_iota_dims_once(source, through_loads, memo)
+            if lengths is None:
+                return None
+            keep = node.meta["val"].ndim == len(lengths)
+            return tuple(
+                None if i in reduced else n
+                for i, n in enumerate(lengths)
+                if keep or i not in reduced
+            )
+        if through_loads and node.target in ATOMIC_OPS:
+            # An atomic returns one previous word per *address*, independent
+            # of the shape or validity of the value being added.
+            return _padded_load_dims(node, memo)
+        if (shaped_by := _fresh_axis_source(node)) is not None:
+            return _padded_iota_dims_once(shaped_by, through_loads, memo)
+        if node.target is torch.ops.aten.permute.default:
+            source = _padded_iota_dims_once(node.args[0], through_loads, memo)
+            if source is None:
+                return None
+            order = node.args[1]
+            assert isinstance(order, (tuple, list))
+            return tuple(source[i] for i in order if isinstance(i, int))
+    if node.target in PADDED_VIEWS:
+        base = node.args[0]
+        before = base.meta.get("val") if isinstance(base, torch.fx.Node) else None
+        after = node.meta.get("val")
+        if not isinstance(before, torch.Tensor) or not isinstance(after, torch.Tensor):
+            return None
         env = CompileEnvironment.current()
         if (
-            not isinstance(val, torch.Tensor)
-            or not isinstance(base_val, torch.Tensor)
-            or val.ndim != base_val.ndim
-            or not all(map(env.known_equal, val.shape, base_val.shape))
+            node.target in LANE_PRESERVING_OPS
+            and before.ndim == after.ndim
+            and all(map(env.known_equal, before.shape, after.shape))
         ):
+            return _padded_iota_dims_once(base, through_loads, memo)
+        if env.codegen_name != "triton" or isinstance(memo, _IndexWalkMemo):
             return None
-        return _padded_iota_dims_once(base_node, through_loads, memo)
+        positions = view_axis_positions(node.target, before.shape, after.shape)
+        if positions is None:
+            return None
+        lengths = _padded_iota_dims_once(base, through_loads, memo)
+        if lengths is None or len(lengths) != len(positions):
+            return literal
+        axes: list[int | LiveLength | None] = (
+            list(literal) if literal else [None] * after.ndim
+        )
+        for pos, length in zip(positions, lengths, strict=True):
+            if (
+                pos >= 0
+                and length is not None
+                and _literal_expand_size(node, pos) is None
+            ):
+                axes[pos] = length
+        return tuple(axes)
     if node.target is view_ops.subscript:
         base = _padded_iota_dims_once(node.args[0], through_loads, memo)
         index = node.args[1]
         if base is None or not isinstance(index, (list, tuple)):
             return None
         consumed = 0
-        dims: list[int | None] = []
+        dims: list[int | LiveLength | None] = []
         for item in index:
             if item is None:
                 dims.append(None)
@@ -838,9 +1861,42 @@ def _padded_iota_dims(
         for dim, length in enumerate(arg_dims):
             if length is None:
                 continue
-            if dims[offset + dim] not in (None, length):
-                return None
+            previous = dims[offset + dim]
+            if previous not in (None, length):
+                if isinstance(previous, LiveLength) and isinstance(length, LiveLength):
+                    if previous.width != length.width and 1 not in (
+                        previous.width,
+                        length.width,
+                    ):
+                        return None
+                    size = broadcast_length(previous.expr, length.expr)
+                    width = previous.width if length.width == 1 else length.width
+                    length = LiveLength(size, width)
+                elif isinstance(length, LiveLength):
+                    # A padded literal always has more than one lane.
+                    continue
+                elif not isinstance(previous, LiveLength):
+                    return None
             dims[offset + dim] = length
+    if CompileEnvironment.current().logical_widths:
+        # Unpadded operands have no entry in dims. A full axis beside a
+        # varying singleton determines the result size in either order.
+        for axis, length in enumerate(reversed(dims), 1):
+            if not isinstance(length, LiveLength):
+                continue
+            for peer in node.all_input_nodes:
+                value = peer.meta.get("val")
+                if not isinstance(value, torch.Tensor) or value.ndim < axis:
+                    continue
+                padding = memo.get((peer, through_loads))
+                if padding and len(padding) >= axis and padding[-axis] is not None:
+                    continue
+                size = value.size(-axis)
+                if (isinstance(size, int) and size != 1) or (
+                    isinstance(size, torch.SymInt) and size._sympy_() == length.width
+                ):
+                    dims[-axis] = None
+                    break
     return tuple(dims)
 
 
@@ -852,8 +1908,8 @@ _walk_depth = threading.local()
 def _padded_iota_dims_once(
     node: object,
     through_loads: bool,
-    memo: dict[tuple[torch.fx.Node, bool], tuple[int | None, ...] | None],
-) -> tuple[int | None, ...] | None:
+    memo: PaddingMemo,
+) -> Padding | None:
     """``_padded_iota_dims`` of a node one walk reaches, computed once.
 
     A value read along several paths (``row + row * 0.5``) is reached once per
@@ -1053,8 +2109,8 @@ def load_index_axes(node: torch.fx.Node) -> dict[int, list[int | None]] | None:
 
 def _padded_load_dims(
     node: torch.fx.Node,
-    memo: dict[tuple[torch.fx.Node, bool], tuple[int | None, ...] | None],
-) -> tuple[int | None, ...] | None:
+    memo: PaddingMemo,
+) -> Padding | None:
     """``_padded_iota_dims`` of a load: the padded iotas its tensor indices
     carry into the dims ``load_index_axes`` gives them.
 
@@ -1066,34 +2122,71 @@ def _padded_load_dims(
         return None
     assert isinstance(index, (list, tuple))
 
-    def lanes(position: int) -> tuple[int | None, ...] | None:
-        found = _padded_iota_dims_once(index[position], True, memo)
-        return (
-            found if found is not None and len(found) == len(axes[position]) else None
-        )
+    def lanes(position: int) -> Padding | None:
+        return _padded_iota_dims_once(index[position], True, memo)
 
-    return padded_index_dims(node, axes, lanes)
+    return padded_index_dims(node.meta["val"].shape, index, axes, lanes)
 
 
 def padded_index_dims(
-    node: torch.fx.Node,
+    shape: ShapeLike,
+    index: Sequence[object],
     axes: dict[int, list[int | None]],
-    lanes: Callable[[int], tuple[int | None, ...] | None],
-) -> tuple[int | None, ...] | None:
-    """The padded iotas the tensor indices of the load ``node`` carry into
-    its dims: each index's (``lanes``, by position) along the dims
-    ``load_index_axes`` gives it (``axes``); None where two of them meet in a
-    dim with different lengths."""
-    found: list[set[int]] = [set() for _ in range(node.meta["val"].ndim)]
+    lanes: Callable[[int], Padding | None],
+) -> Padding | None:
+    """Logical lengths of the axes made by a group of index tensors.
+
+    Only axes that actually coincide in ``index_axes`` broadcast. A selected
+    singleton takes the length of its peer, which may itself be selected.
+    A literal range still masks its own padding beside an unpadded index.
+    """
+    found: list[dict[int | LiveLength | None, tuple[int, int]]] = [{} for _ in shape]
     for position, dims in axes.items():
         if (lengths := lanes(position)) is None or len(lengths) != len(dims):
+            lengths = (None,) * len(dims)
+        for dim, (axis, length) in enumerate(zip(dims, lengths, strict=True)):
+            if axis is not None:
+                found[axis][length] = position, dim
+    result: list[int | LiveLength | None] = []
+    for axis, sources in enumerate(found):
+        if len(sources) <= 1:
+            result.append(next(iter(sources), None))
             continue
-        for axis, length in zip(dims, lengths, strict=True):
-            if axis is not None and length is not None:
-                found[axis].add(length)
-    if any(len(lengths) > 1 for lengths in found):
-        return None
-    return tuple(next(iter(lengths), None) for lengths in found)
+        fixed = [n for n in sources if isinstance(n, int)]
+        if len(fixed) > 1:
+            return None
+        size = shape[axis]
+        live = [n for n in sources if isinstance(n, LiveLength)]
+        if fixed or None in sources:
+            # Even a power-of-two peer can need padding when a selected
+            # index has a wider backing. Keep that peer's fixed bound.
+            length = fixed[0] if fixed else None
+            if live:
+                pos, dim = sources[length]
+                entry = index[pos]
+                if isinstance(entry, torch.fx.Node):
+                    entry = entry.meta["val"]
+                assert isinstance(entry, torch.Tensor)
+                peer = entry.size(dim)
+                # The result backing can depend on the configuration.
+                # Retain the fixed bound for shape reads even before we
+                # know whether this particular config needs a gather.
+                if isinstance(peer, int) and (
+                    not isinstance(size, int) or next_power_of_2(peer) < size
+                ):
+                    width = size if isinstance(size, int) else _to_sympy(size)
+                    result.append(LiveLength(sympy.Integer(length or peer), width))
+                    continue
+            result.append(length)
+            continue
+        # Right-fold so a chain of choices includes each suffix once.
+        expr = live[-1].expr
+        for other in reversed(live[:-1]):
+            expr = broadcast_length(other.expr, expr)
+        result.append(
+            LiveLength(expr, size if isinstance(size, int) else _to_sympy(size))
+        )
+    return tuple(result)
 
 
 def _kernel_nodes(node: torch.fx.Node) -> Iterator[torch.fx.Node]:
@@ -1106,16 +2199,25 @@ def _kernel_nodes(node: torch.fx.Node) -> Iterator[torch.fx.Node]:
         yield from graph.nodes
 
 
-def _kernel_has_padded_iota(node: torch.fx.Node) -> bool:
-    """Whether a graph of the kernel ``node`` belongs to holds a static
-    ``hl.arange`` whose length is not a power of two.  Without one no value
-    has padded lanes, and a walk through loads, which can cover the whole
-    graph feeding a reduction, is skipped: followed through a long chain of
-    gathers (``cols = a[cols]``), it would recurse past Python's limit."""
+def _kernel_has_padding(node: torch.fx.Node) -> bool:
+    """Skip walking potentially deep load chains in kernels without padding."""
+    from ..language.creation_ops import full
+
+    sources: set[object] = {torch.ops.prims.iota.default}
+    if CompileEnvironment.current().codegen_name == "triton":
+        sources.update(
+            (
+                full,
+                torch.ops.aten.full.default,
+                torch.ops.aten.stack.default,
+                torch.ops.aten.expand.default,
+            )
+        )
     return any(
-        other.target == torch.ops.prims.iota.default
-        and isinstance(length := other.args[0], int)
-        and length != next_power_of_2(length)
+        "tracing_input" in other.meta
+        or "live_axes" in other.meta
+        or other.target in sources
+        and _has_padding(_literal_padding(other))
         for other in _kernel_nodes(node)
     )
 
@@ -1169,7 +2271,7 @@ def _padded_lanes_among_inputs(node: torch.fx.Node) -> bool:
 
     ``_padded_iota_dims`` tells where it finds a padded literal range and
     takes every op it does not follow for one that has none, so its finding
-    none says nothing (the old values of an atomic over the range).  Here
+    none says nothing. Here
     every argument of every node is followed (a load's index, an atomic's),
     and a placeholder to the outer value it captures and, for a loop carry,
     to the carry's update.  The result of a loop or an ``if``, whose body is
@@ -1320,9 +2422,8 @@ def _lanes_in_code(
 
     One thing lays lanes out otherwise than the type: a pointwise operand
     of fewer dims lies where the lowering puts it
-    (``_operand_dims_in_code``).  Both operands of ``a[:, None] * 6 + a``
-    can lie along the first dim, and the second dim of the sum, six
-    elements by its type, is then one lane of the code.  The lanes pass
+    (``_operand_dims_in_code``). Some rewrites elide singleton axes and
+    placement then follows the block. The lanes pass
     through a subscript of ``None`` and full slices, a pointwise op,
     ``permute``, ``unsqueeze``, a value that a loop or branch body captures
     and one that a loop or branch gives.  Any other node has the lanes of
@@ -1543,6 +2644,8 @@ def _captured_value(node: torch.fx.Node) -> tuple[torch.fx.Node, object] | None:
         return (value, None) if isinstance(value, torch.fx.Node) else None
     if node.op != "placeholder":
         return None
+    if (outer := node.meta.get("tracing_input")) is not None:
+        return outer, None
     if (infos := _graph_infos(node)) is None:
         return None
     for info in infos:
@@ -1583,21 +2686,21 @@ def _captured_value(node: torch.fx.Node) -> tuple[torch.fx.Node, object] | None:
     return None
 
 
-class _IndexWalkMemo(dict):
-    """The memo of a walk for a load's or store's index
-    (``_padded_iota_mask``).  Where the values a loop or branch merges
-    disagree on their padded iotas, such a walk refuses the kernel
-    (``_padding_differs``): no one mask fits the lanes of every path."""
+class _IndexWalkMemo(PaddingMemo):
+    """Check the original range-only restriction on conflicting merges.
+    A newly visible factory or scan may share its padding with the other
+    arm, or take the branch's predicate (``padding_lengths``)."""
 
 
 def _padding_differs(
-    memo: dict[tuple[torch.fx.Node, bool], tuple[int | None, ...] | None],
-    *found: tuple[int | None, ...] | None,
+    memo: PaddingMemo,
+    *found: Padding | None,
 ) -> None:
     """The padding of merged values ``found`` that disagree: unknown (None),
     and a refusal for an index walk (``_IndexWalkMemo``) when one of them
     has a padded iota, whose lanes an unmasked access would then read or
     write in some iterations or branches."""
+    memo.conflict = True
     if isinstance(memo, _IndexWalkMemo) and any(map(_has_padding, found)):
         raise exc.BackendUnsupported(
             CompileEnvironment.current().backend.name,
@@ -1609,8 +2712,8 @@ def _padding_differs(
 def _merged_dims(
     side: object,
     through_loads: bool,
-    memo: dict[tuple[torch.fx.Node, bool], tuple[int | None, ...] | None],
-) -> tuple[int | None, ...] | None:
+    memo: PaddingMemo,
+) -> Padding | None:
     """``_padded_iota_dims`` of a value a ``_phi`` merges: of the loop body's
     output a loop's result names, and of the branch output or the outer value
     a branch passes through that an ``if`` result names
@@ -1643,7 +2746,7 @@ def _merged_dims(
     return _padded_iota_dims_once(outputs[index], through_loads, memo)
 
 
-def _has_padding(dims: tuple[int | None, ...] | None) -> bool:
+def _has_padding(dims: Padding | None) -> bool:
     """Whether a padded iota feeds one of ``dims`` (``_padded_iota_dims``)."""
     return dims is not None and any(length is not None for length in dims)
 
@@ -1697,6 +2800,11 @@ def _graph_infos(node: torch.fx.Node) -> Sequence[GraphInfo] | None:
     for infos in _device_ir_graphs():
         if any(info.graph is node.graph for info in infos):
             return infos
+        # A shape read during tracing can refer to a completed branch
+        # before the enclosing graph itself has been registered.
+        mode = proxy_tensor.get_proxy_mode()
+        if mode is not None and mode.tracer.graph is node.graph:
+            return infos
     return None
 
 
@@ -1722,11 +2830,231 @@ def _index_node(state: CodegenState, index_position: int) -> object:
         return None
 
 
+def padding_lengths(
+    node: torch.fx.Node,
+    *,
+    index: bool = False,
+) -> Padding | None:
+    """Logical lengths shared by shape reads, statistics and memory accesses."""
+    if not _kernel_has_padding(node):
+        return None
+    memo = PaddingMemo()
+    dims = _padded_iota_dims(node, through_loads=True, memo=memo)
+    if index and memo.conflict:
+        # Keep the existing refusal for range indices whose padding changes.
+        # The range-only walk deliberately ignores factory and scan metadata.
+        _padded_iota_dims(node, through_loads=True, memo=_IndexWalkMemo())
+    return dims
+
+
+def _scan_axis(node: torch.fx.Node, axis: int) -> _ScanAxis | None:
+    scanned = _ScanAxes()
+    if isinstance(lane_extent(node, axis, selections=[], reduction_scans=scanned), str):
+        return scanned.tile_masks((node, axis))[node, axis]
+    return None
+
+
+def reduction_uses_tile(
+    node: torch.fx.Node, axis: int, length: int | LiveLength | None
+) -> bool | sympy.Basic:
+    """Whether a reduction also clips this axis to the current tile.
+
+    A derived factory width can simplify to the tile's block symbol. As in
+    ref_mode.record_tile_shape, the block owns it only when the selected
+    size actually equals that width. A scan or gather axis is independent.
+    """
+    # A loop or branch can see the result only through a placeholder. Gate
+    # the walk once per kernel, then follow the actual operand across graphs.
+    env = CompileEnvironment.current()
+    if (
+        env.has_scan_or_gather or (env.logical_widths and env.has_padded_factories)
+    ) and (scan := _scan_axis(node, axis)) is not None:
+        mask = scan.reduction_mask()
+    else:
+        mask = _factory_uses_tile(length, node, axis)
+    if mask is sympy.true:
+        return True
+    return False if mask is sympy.false else mask
+
+
+def _factory_uses_tile(
+    length: int | LiveLength | None, node: torch.fx.Node, axis: int
+) -> sympy.Basic:
+    if isinstance(length, LiveLength):
+        width = length.width
+        if not isinstance(width, sympy.Symbol):
+            env = CompileEnvironment.current()
+            if (
+                not isinstance(width, sympy.Add)
+                or (block := env.widened_block_ids.get(width)) is None
+            ):
+                return sympy.true
+            width = env.block_sizes[block].symbol()
+        # Cancel BLOCK before rendering the condition. A constexpr on
+        # the left of a tensor sum can wrap the tensor in the interpreter.
+        return sympy.Eq(sympy.Add(length.expr, sympy.Mul(-1, width)), 0)
+    # A fixed BLOCK + c can share the backing of a varying size.
+    # It has no tile mask of its own.
+    if (
+        (widened := CompileEnvironment.current().widened_block_ids)
+        and isinstance(size := node.meta["val"].size(axis), torch.SymInt)
+        and isinstance(expr := size._sympy_(), sympy.Add)
+        and widened.get(expr) is not None
+    ):
+        return sympy.false
+    return sympy.true
+
+
+class _IndexLengths(NamedTuple):
+    masks: Padding
+    singletons: Padding
+    peer_mask: set[int]
+    widths: dict[int, int]
+
+
+def broadcast_width(src: SymIntLike, dest: SymIntLike, config: Config) -> int | None:
+    """New physical lane count when an operand needs a different backing."""
+    a = _resolve_configured_extent(src, config)
+    b = _resolve_configured_extent(dest, config)
+    if a is None or b is None:
+        return None
+    source = next_power_of_2(max(1, a))
+    target = next_power_of_2(max(1, b))
+    return target if source != target and source > 1 else None
+
+
+def selected_index_axes(
+    index: Sequence[object], positions: dict[int, list[int | None]]
+) -> Iterator[int]:
+    """Result axes on which a tensor index can have a selected length."""
+    for pos, dims in positions.items():
+        entry = index[pos]
+        assert isinstance(entry, torch.fx.Node)
+        if (domain := padding_lengths(entry)) and len(domain) == len(dims):
+            for dest, length in zip(dims, domain, strict=True):
+                if dest is not None and isinstance(length, LiveLength):
+                    yield dest
+
+
+def codegen_padding(
+    node: torch.fx.Node,
+    fn: DeviceFunction,
+    *,
+    index: bool = False,
+    physical_dims: Sequence[Sequence[int]] | None = None,
+    broadcast: _IndexLengths | None = None,
+) -> tuple[int | str | None, ...] | None:
+    """Replace runtime lengths by the mask over their backing lanes."""
+    dims = broadcast.masks if broadcast else padding_lengths(node, index=index)
+    if dims is None:
+        return None
+
+    def mask(length: LiveLength, axis: int) -> str:
+        rank = len(dims)
+        if physical_dims is not None:
+            axis += sum(map(len, physical_dims)) - rank
+            axis = next(i for i, group in enumerate(physical_dims) if axis in group)
+            rank = len(physical_dims)
+        width = length.width
+        if not isinstance(width, int):
+            from .inductor_lowering import to_symint
+
+            # The arithmetic node for this size is a device scalar.
+            # arange needs the same constexpr as the allocation.
+            (width,) = fn.tile_strategy.shape_dims([to_symint(width)])
+        size = fn.sympy_expr(length.expr)
+        if broadcast and axis in broadcast.peer_mask:
+            # Only the other index restricts a broadcast singleton. Use
+            # the rounded physical width, including for configured sums.
+            size = f"tl.where({length.singleton_test(fn)}, {width}, {size})"
+        return _lane_mask(width, size, axis, rank)
+
+    return tuple(
+        mask(length, i) if isinstance(length, LiveLength) else length
+        for i, length in enumerate(dims)
+    )
+
+
+def _broadcast_index_lengths(
+    state: CodegenState, index: Sequence[object], output_size: ShapeLike
+) -> dict[int, _IndexLengths]:
+    """Per index, the lengths to mask and the axes that may need lane zero.
+
+    Keep each index's own bounds on a non-singleton path, even for a
+    mismatched pair. When one length is one, the peer supplies the mask.
+    If all lengths are one, their broadcast still has just one lane.
+    """
+    _, axes = index_axes(index)
+    inputs = {
+        pos: padding_lengths(node, index=True) or (None,) * len(dims)
+        for pos, dims in axes.items()
+        if dims and isinstance(node := _index_node(state, pos), torch.fx.Node)
+    }
+    shared = padded_index_dims(output_size, index, axes, inputs.get)
+    if shared is None:
+        return {}
+    env = CompileEnvironment.current()
+    result = {}
+    masked: set[int] = set()
+    for pos, lengths in inputs.items():
+        if len(lengths) != len(axes[pos]):
+            continue
+        masks = list(lengths)
+        singletons: list[LiveLength | None] = [None] * len(lengths)
+        peer_mask: set[int] = set()
+        widths: dict[int, int] = {}
+        for dim, axis in enumerate(axes[pos]):
+            length = lengths[dim]
+            if axis is None:
+                continue
+            target = shared[axis]
+            entry = index[pos]
+            assert isinstance(entry, torch.Tensor)
+            if not isinstance(length, LiveLength):
+                if isinstance(target, LiveLength) and target.expr.is_Integer:
+                    dst = broadcast_width(
+                        entry.size(dim), output_size[axis], state.config
+                    )
+                    if dst is not None:
+                        widths[dim] = dst
+                        masks[dim] = LiveLength(target.expr, dst)
+                continue
+            dst = broadcast_width(entry.size(dim), output_size[axis], state.config)
+            if dst is not None:
+                widths[dim] = dst
+                masks[dim] = LiveLength(length.expr, dst)
+            if (
+                isinstance(target, LiveLength)
+                and not target.expr.is_Integer
+                and axis not in masked
+            ):
+                # The first length wins whenever it isn't one. Its mask
+                # also holds the result to one lane if all inputs are one.
+                masks[dim] = target
+                masked.add(axis)
+            if target == length:
+                continue
+            lower = logical_bounds(env, length.expr).lower
+            if lower > 1:
+                continue
+            singletons[dim] = length
+            if masks[dim] == target:
+                continue
+            if length.width == 2 and lower >= 1 and dim not in widths:
+                # The only non-singleton case already fills the backing.
+                masks[dim] = None
+            else:
+                peer_mask.add(dim)
+        result[pos] = _IndexLengths(tuple(masks), tuple(singletons), peer_mask, widths)
+    return result
+
+
 def _padded_iota_mask(
     state: CodegenState,
     index_position: int,
     masked: dict[int, set[int]],
     in_code: Callable[[torch.fx.Node], tuple[bool, ...] | None],
+    broadcast: _IndexLengths | None = None,
 ) -> str | None:
     """Mask the padding lanes of a padded-iota index at the given position.
 
@@ -1749,28 +3077,26 @@ def _padded_iota_mask(
             use for that walk keeps it, and its assertions, out of every
             kernel without a padded range; a caller that has asked for
             the other masks the index brings hands its answer on
+        broadcast: The index's lengths after broadcasting shared axes.
 
     Returns:
         The mask expression if the index is a padded iota, None otherwise
     """
     index_node = _index_node(state, index_position)
-    # A kernel without a padded range has no lane to mask.  The explicit
-    # memo starts the walk through loads past ``_padded_iota_dims``' own
-    # check of that, and through a long chain of gathers the walk recursed
-    # past Python's limit.
-    if not isinstance(index_node, torch.fx.Node) or not _kernel_has_padded_iota(
-        index_node
-    ):
+    if not isinstance(index_node, torch.fx.Node):
         return None
-    dims = _padded_iota_dims(index_node, through_loads=True, memo=_IndexWalkMemo())
+    dims = codegen_padding(
+        index_node, state.device_function, index=True, broadcast=broadcast
+    )
     if dims is None or all(length is None for length in dims):
         return None
     val = index_node.meta.get("val")
     known = in_code(index_node)
     terms = [
-        padded_lanes_mask(length, dim, len(dims))
+        length if isinstance(length, str) else padded_lanes_mask(length, dim, len(dims))
         for dim, length in enumerate(dims)
-        if length is not None
+        if isinstance(length, str)
+        or length is not None
         and not (
             _dim_masks_its_padding(length, masked.get(dim, set()))
             if known is None or known[dim]
@@ -1845,12 +3171,16 @@ def padded_lanes_mask(length: int, dim: int, ndim: int) -> str:
     """Triton's mask of the first ``length`` lanes, the elements, of a padded
     ``hl.arange`` along dim ``dim`` of an ``ndim``-dim value: it compares the
     lanes' positions, not their values."""
+    return _lane_mask(next_power_of_2(length), str(length), dim, ndim)
+
+
+def _lane_mask(width: int | str, length: str, dim: int, ndim: int) -> str:
     expand = (
         "[" + ", ".join(":" if d == dim else "None" for d in range(ndim)) + "]"
         if ndim > 1
         else ""
     )
-    return f"(tl.arange(0, {next_power_of_2(length)}) < {length}){expand}"
+    return f"(tl.arange(0, {width}) < {length}){expand}"
 
 
 def _get_tile_with_offset_info(
@@ -3296,8 +4626,9 @@ def operand_without_leading_ones(
       that stay are the region's: each one element, or the lanes of the
       region's dim it lies along (``_holds_the_lanes_of``: the same tile's
       block, or as many elements of a dim that no tile gives).  That is
-      asked of the dims as they are typed, whatever block the config
-      gives a tile: an operand has its reshape at every block size or at
+      asked of the dims as they are typed, including a selected index
+      axis already resized to the pointer's backing. Whatever block the
+      config gives a tile, an operand has its reshape at every block size or at
       none.  Triton refuses any other operand with the dims in place, as
       it did.  With them dropped it would broadcast wherever the block
       sizes let it (a tile's block of one element over a whole dim, four
@@ -3371,12 +4702,37 @@ def operand_without_leading_ones(
     trailing = dims[extra:]
     # The region's dim that the operand's first dim is aligned with
     first = len(region) - len(trailing)
+    groups = state.tile_strategy.physical_dims(region)
+    if (
+        (extra or len(groups) < len(region))
+        and (env := CompileEnvironment.current()).logical_widths
+        and env.has_padded_factories
+        and env.codegen_name == "triton"
+        and (node := state.fx_node) is not None
+        and isinstance(subscript := node.args[1], (tuple, list))
+    ):
+        # broadcast_singleton_tail has already aligned these operands
+        # to the pointer's backing. Drop a leading one from [1, 4] as
+        # [4] even if the original value was typed [1, 2].
+        rank, positions = index_axes(subscript, node)
+        if rank == len(region):
+            trailing = list(trailing)
+            for axis in selected_index_axes(subscript, positions):
+                if axis < first:
+                    continue
+                size = _resolve_configured_extent(trailing[axis - first], state.config)
+                if (
+                    size is not None
+                    and size > 1
+                    and _resolve_configured_extent(region[axis], state.config)
+                    is not None
+                ):
+                    trailing[axis - first] = region[axis]
     if extra and not all(
         one(size) or _holds_the_lanes_of(size, region[first + position])
         for position, size in enumerate(trailing)
     ):
         return operand
-    groups = state.tile_strategy.physical_dims(region)
     ahead = sum(1 for group in groups if group[-1] < first)
 
     def with_dims_ahead(value: ast.AST) -> ast.AST:
@@ -5902,6 +7258,47 @@ class SubscriptIndexing(NamedTuple):
         return output_size
 
     @staticmethod
+    def with_index_lengths(
+        result: torch.Tensor, index: Sequence[object]
+    ) -> torch.Tensor:
+        """Type a load or an atomic result with its address's live axes.
+
+        Keep the physical shape for allocation. A logical length can be a
+        scalar chosen by a branch, which cannot size a device allocation.
+        """
+        env = CompileEnvironment.current()
+        shapes = env.logical_factory_shapes
+        if not shapes or not any(
+            isinstance(entry, torch.Tensor) and entry in shapes for entry in index
+        ):
+            return result
+        rank, axes = index_axes(index)
+        if rank != result.ndim:
+            return result
+
+        def lanes(pos: int) -> Padding | None:
+            entry = index[pos]
+            if (
+                not isinstance(entry, torch.Tensor)
+                or (logical := shapes.get(entry)) is None
+            ):
+                return None
+            return tuple(
+                LiveLength(_to_sympy(n), w if isinstance(w, int) else _to_sympy(w))
+                if isinstance(n, torch.SymInt)
+                and _to_sympy(n).free_symbols.intersection(env.logical_widths)
+                else n
+                if isinstance(n, int) and n > 1 and n.bit_count() != 1
+                else None
+                for n, w in zip(logical, entry.shape, strict=True)
+            )
+
+        lengths = padded_index_dims(result.shape, index, axes, lanes)
+        if lengths is not None:
+            shapes[result] = logical_shape(shapes.get(result, result.shape), lengths)
+        return result
+
+    @staticmethod
     def _needs_int64(fake_value: torch.Tensor) -> bool:
         storage_offset = fake_value.storage_offset()
 
@@ -6027,6 +7424,7 @@ class SubscriptIndexing(NamedTuple):
         group = env.tensor_indexer_broadcast_group(index)
         assert group is None or not squeeze
         tensor_indexer_broadcast_dims = 0
+        broadcast_lengths: dict[int, _IndexLengths] | None = None
         # Track dimensions where we need to broadcast from size-1 to block_size
         size1_broadcast_dims: list[tuple[int, int | torch.SymInt]] = []
         if group is not None:
@@ -6038,6 +7436,13 @@ class SubscriptIndexing(NamedTuple):
             # (``tensor_indexer_broadcast_sources``): several 1-D indexers
             # get a dim each, any other set aligns at the last dim.
             is_cartesian = env.tensor_indexers_are_cartesian(tensor_indexers)
+            if (
+                env.logical_widths
+                and env.has_padded_factories
+                and len(tensor_indexers) > 1
+                and not is_cartesian
+            ):
+                broadcast_lengths = _broadcast_index_lengths(state, index, output_size)
             # 1-D index tensors index a dim each.  A 0-d index tensor among
             # them makes the set broadcast together instead (the rule's
             # other arm): they then share one dim, lane by lane (KNOWN_GAPS.md,
@@ -6207,6 +7612,17 @@ class SubscriptIndexing(NamedTuple):
         def _is_size_one(size: int | torch.SymInt) -> bool:
             return env.known_equal(size, 1)
 
+        def index_mask(position: int, axis: int, mask: str) -> str | None:
+            if env.codegen_name != "triton":
+                return mask
+            flags: list[LiveLength] = []
+            extent = lane_extent(
+                _index_node(state, position), axis, role="index", selections=flags
+            )
+            if isinstance(extent, str):
+                return None
+            return selected_tile_mask(mask, flags, state.device_function, index=True)
+
         def handle_broadcast_tensor(
             position: int,
             index_elem: torch.Tensor,
@@ -6295,8 +7711,9 @@ class SubscriptIndexing(NamedTuple):
             for p in positions:
                 # Several index tensors can share a position: they broadcast
                 # together, as they do beside a 0-d index tensor.  The
-                # position is typed by the first of them with more than one
-                # element there.  A tile's index tensor that does not type
+                # position usually takes its size from the first non-unit
+                # axis. Selected widths may need a larger common backing.
+                # A tile's index tensor that does not type
                 # it, behind another tile's or behind one that is no tile's,
                 # brings padding lanes that hold no index of its tensor.  The
                 # lines behind this loop give each index tensor the mask of
@@ -6339,10 +7756,20 @@ class SubscriptIndexing(NamedTuple):
                             "tensors that broadcast together, as beside a "
                             "0-d index tensor), where its mask has no place"
                         )
+                own_axis = 0 if is_cartesian else p - first_tensor_out_idx - offset
                 if (
                     p < len(output_size)
                     and (bid := env.get_block_id(output_size[p])) is not None
+                    # A literal dimension can be normalized to a
+                    # reduction block whose mask clips its padding.
+                    # A *tile* mask belongs only to that tile's axes.
+                    and (
+                        env.codegen_name != "triton"
+                        or env.block_sizes[bid].reduction
+                        or env.get_block_id(index_elem.size(own_axis)) == bid
+                    )
                     and (mv := state.codegen.mask_var(bid))
+                    and (mv := index_mask(position, own_axis, mv))
                 ):
                     masked_at.setdefault(p, set()).add(bid)
                     if env.is_jagged_tile(bid):
@@ -6393,6 +7820,7 @@ class SubscriptIndexing(NamedTuple):
                     (bid := env.get_block_id(index_elem.size(dim))) is not None
                     and not env.is_jagged_tile(bid)
                     and (mv := state.codegen.mask_var(bid))
+                    and (mv := index_mask(position, dim, mv))
                 ):
                     masked_at.setdefault(axis, set()).add(bid)
                     new_masks.setdefault(
@@ -6407,6 +7835,7 @@ class SubscriptIndexing(NamedTuple):
                 position,
                 {dim: masked_at.get(axis, set()) for dim, axis in lanes.items()},
                 lambda _index: in_code,
+                broadcast_lengths.get(position) if broadcast_lengths else None,
             )
             if iota_mask is not None:
                 new_masks.setdefault(f"({iota_mask}{expand})")
@@ -6649,8 +8078,28 @@ class SubscriptIndexing(NamedTuple):
                     block_dims.append(False)
                     index_values.append(f"({index_var})")
                     continue
+                operand = ast_index[n]
+                if (
+                    broadcast_lengths
+                    and n in broadcast_lengths
+                    and (
+                        any(broadcast_lengths[n].singletons)
+                        or broadcast_lengths[n].widths
+                    )
+                ):
+                    from .triton.tracing_ops import broadcast_selected_singletons
+
+                    source = _index_node(state, n)
+                    assert isinstance(source, torch.fx.Node)
+                    operand = broadcast_selected_singletons(
+                        state.codegen,
+                        source,
+                        operand,
+                        lengths=broadcast_lengths[n].singletons,
+                        widths=broadcast_lengths[n].widths,
+                    )
                 index_var = _indexer_in_index_dtype(
-                    state, k, state.codegen.lift(ast_index[n], prefix="index").id, dtype
+                    state, k, state.codegen.lift(operand, prefix="index").id, dtype
                 )
                 # Use broadcast handling for: multiple tensors, or single tensor with ndim > 1
                 if group is not None:
@@ -6680,8 +8129,10 @@ class SubscriptIndexing(NamedTuple):
                 # The one mask this entry takes is that of its first dim's
                 # position.
                 own_mask_blocks: dict[int, set[int]] = {}
-                if mask_block_id is not None and (
-                    mask_var := state.codegen.mask_var(mask_block_id)
+                if (
+                    mask_block_id is not None
+                    and (mask_var := state.codegen.mask_var(mask_block_id))
+                    and (mask_var := index_mask(n, 0, mask_var))
                 ):
                     masks = (
                         broadcast_masks if size_one and not for_store else mask_values
@@ -6696,7 +8147,10 @@ class SubscriptIndexing(NamedTuple):
                     )
                 iota_mask = _padded_iota_mask(state, n, own_mask_blocks, _dims_in_code)
                 if iota_mask is not None:
-                    mask_values.setdefault(f"({iota_mask}{expand})")
+                    masks = (
+                        broadcast_masks if size_one and not for_store else mask_values
+                    )
+                    masks.setdefault(f"({iota_mask}{expand})")
 
                 output_idx += k.ndim
             else:

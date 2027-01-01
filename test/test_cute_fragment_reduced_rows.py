@@ -243,6 +243,23 @@ def test_variance_already_uses_the_range_length() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _repeated_range_variance(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 3], device=x.device, dtype=x.dtype)
+    for i in hl.grid(x.size(0)):
+        rows = hl.arange(3).unsqueeze(1) * 10
+        values = (rows + hl.arange(3)).float()
+        out[i, hl.arange(3)] = hl.cumsum(values.var(-1), 0)
+    return out
+
+
+def test_repeated_range_variance() -> None:
+    x = _random(3, 3)
+    # Both ranges have three elements. Each row has variance one.
+    _check(_repeated_range_variance, {"x": x}, torch.tensor([[1.0, 2.0, 3.0]] * 3))
+    _check(_range_variance, {"x": x}, x.var(-1).cumsum(-1), exact=False)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _gram_of_pairs(x: torch.Tensor, with_sum: hl.constexpr):
     batch, rows, inner = x.shape
     gram = torch.empty([batch, 2, 2], dtype=x.dtype, device=x.device)
@@ -908,8 +925,7 @@ def _spread_of_a_repeat(x: torch.Tensor) -> torch.Tensor:
 
 
 def test_the_squared_deviations_of_twelve_lanes() -> None:
-    """The steps of a variance have sixteen in the trace, since two dims of ``x`` have
-    one size (``create_extra_node``)."""
+    """Three copies of the three selected columns contribute nine variances."""
     x = _random(12, 12)
     w = x[:, :7, :3].repeat(1, 1, 3)
     expected = (w.var(1) + 2 * w.mean(1)).cumsum(1)

@@ -7127,13 +7127,13 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
                 x = torch.randint(-4, 5, (rows, columns), device=DEVICE).float()
                 z = torch.randint(-4, 5, (columns, rows), device=DEVICE).float()
                 first, *_ = self.compile(lambda x, z: (x + z.t()).sum(0), x, z, tol=0)
-                self.assertIn("tile_r.index.reshape([1, 1, tile_r, 1])", first)
+                self.assertIn("tile_r.index.reshape([tile_r, 1])", first)
 
     def test_a_sum_over_rows_read_from_a_tensor(self):
         # The index of w sums the terms of z, i's value, y and x in this order:
         #     in2[tile_z.index.reshape([tile_z, 1, 1, 1])
-        #         + 6*tmp6.reshape([1, 1, rdim, 1])
-        #         + 42*tile_y.index.reshape([1, tile_y, 1, 1]) + 210*tile_x.index]
+        #         + 6*tmp6.reshape([rdim, 1])
+        #         + 42*tile_y.index.reshape([tile_y, 1, 1]) + 210*tile_x.index]
         # tmp6.reshape([rdim, 1]) lay at tile_y's dim, and Triton refused the
         # kernel: "Expected pointer argument to have shape [1, 64, 1] but got
         # [1, 1, 1]".
@@ -7152,7 +7152,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             ):
                 (source,) = self.compile(rows, x, w, i, tol=0)
                 self.assertEqual(len(pinned), 1)
-                self.assertRegex(source, r"6\*tmp\d+\.reshape\(\[1, 1, rdim, 1\]\)")
+                self.assertRegex(source, r"6\*tmp\d+\.reshape\(\[rdim, 1\]\)")
 
     def test_long_rdim_named_by_input(self):
         # A persistent rdim past UNROLLED_RDIM_MAX that the kernel names, for the

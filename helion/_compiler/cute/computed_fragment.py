@@ -449,7 +449,8 @@ class FragmentCompiler(
             fake = fake[node.meta["output_index"]]
         assert isinstance(fake, torch.Tensor)
         ranges = self.shape(lowering.buffer.data.ranges)
-        # The value of a helper node can have a padded size (``create_extra_node``).
+        # Use the lowering's own coordinates for its intermediate buffers,
+        # as create_extra_node does for their fake values.
         helper = node.target is _tracing_ops._inductor_lowering_extra
         result_shape = self.shape(lowering.buffer.get_size() if helper else fake.shape)
 

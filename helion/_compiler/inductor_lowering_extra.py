@@ -46,6 +46,7 @@ from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._prims_common import is_integer_dtype
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.utils._python_dispatch import _disable_current_modes
+from torch.utils._sympy.functions import Where
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.symbol import symbol_is_type
 
@@ -661,17 +662,80 @@ def padded_range_lengths(value: object, ndim: int) -> tuple[int | None, ...]:
     dims = _padded_iota_dims(value, through_loads=True)
     if dims is None or len(dims) != ndim:
         return none
-    return dims
+    return tuple(d if isinstance(d, int) else None for d in dims)
 
 
-def _padded_range_lengths(ndim: int) -> tuple[int | None, ...]:
+def _padded_range_lengths(ndim: int) -> tuple[int | sympy.Expr | None, ...]:
     """``padded_range_lengths`` of the reduced value, the first argument of
     the ``mean``, ``var`` or ``var_mean`` being lowered, whose lowering reads
     it here once."""
     node = V.graph.current_node
     if node is None or node.target not in _REDUCES_FIRST_ARGUMENT:
         return (None,) * ndim
-    return padded_range_lengths(node.args[0], ndim)
+    from .compile_environment import CompileEnvironment
+    from .indexing_strategy import LiveLength
+    from .indexing_strategy import padding_lengths
+    from .indexing_strategy import reduction_uses_tile
+    from .tensor_utils import reduction_axes
+
+    env = CompileEnvironment.current()
+    source = node.args[0]
+    if env.codegen_name != "triton" or not isinstance(source, torch.fx.Node):
+        return padded_range_lengths(source, ndim)
+    lengths = padding_lengths(source) or (None,) * ndim
+    tensor = source.meta.get("val")
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or len(lengths) != ndim
+        or tensor.ndim != ndim
+    ):
+        return (None,) * ndim
+    # The final pointwise division reads an extra buffer. Inductor
+    # drops the original tensor edge in strip_unused_inputs, so preserve
+    # its surviving logical axes before that happens.
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    reduced = reduction_axes(node.target, dim, ndim)
+    if any(lengths) and reduced and len(reduced) < ndim:
+        result = node.meta["val"]
+        if isinstance(result, tuple):
+            result = result[0]
+        node.meta["live_axes"] = tuple(
+            None if i in reduced else n
+            for i, n in enumerate(lengths)
+            if result.ndim == ndim or i not in reduced
+        )
+    counts = []
+    for axis, length in enumerate(lengths):
+        count = length.expr if isinstance(length, LiveLength) else length
+        size = tensor.size(axis)
+        if (
+            isinstance(size, torch.SymInt)
+            and (reduced is None or axis in reduced)
+            and (block := env.lane_block_id(size)) is not None
+            and not env.block_sizes[block].reduction
+        ):
+            use = reduction_uses_tile(source, axis, length)
+            if use is False and count is None:
+                count = size._sympy_()
+            elif not isinstance(use, bool):
+                # Select the adjustment to BLOCK. Keeping the constexpr
+                # outside tl.where also works in the interpreter.
+                width = env.block_sizes[block].symbol()
+                if count is None:
+                    count = width
+                assert isinstance(width, sympy.Expr) and isinstance(count, sympy.Expr)
+                delta = sympy.Mul(-1, width)
+                count = sympy.Add(
+                    width,
+                    Where(
+                        use,
+                        sympy.Add(_reduced_dim_extent(width, None), delta),
+                        sympy.Add(count, delta),
+                    ),
+                )
+        assert count is None or isinstance(count, (int, sympy.Expr))
+        counts.append(count)
+    return tuple(counts)
 
 
 _JAGGED_MEAN_UNSUPPORTED = (
@@ -681,7 +745,9 @@ _JAGGED_MEAN_UNSUPPORTED = (
 )
 
 
-def _reduced_dim_extent(size: sympy.Expr, padded_length: int | None) -> sympy.Expr:
+def _reduced_dim_extent(
+    size: sympy.Expr, padded_length: int | sympy.Expr | None
+) -> sympy.Expr:
     """The elements a mean over a dim of ``size`` divides by.
 
     A dim sized by the block of an ``hl.tile`` loop may hold fewer elements
@@ -704,6 +770,8 @@ def _reduced_dim_extent(size: sympy.Expr, padded_length: int | None) -> sympy.Ex
     from .compile_environment import CompileEnvironment
     from .variable_origin import TileExtentOrigin
 
+    if isinstance(padded_length, sympy.Expr):
+        return padded_length
     if padded_length is not None:
         return sympy.Integer(padded_length)
     env = CompileEnvironment.current()

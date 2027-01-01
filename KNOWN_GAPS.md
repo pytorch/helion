@@ -2214,23 +2214,17 @@ inputs with two seeds, six element layouts and three loop layouts.
   PyTorch's indexing on whole tensors pairs the two and reaches the
   diagonal). `hl.store` through such a subscript compiles as above,
   as does every access through a subscript without the repeat.
-  One more form is reached as on upstream main, because the refusal of
-  one tile's index tensors at two dims leaves alone a tile that no
-  config can split (one element, or a block size fixed at the extent
-  or more): a tile's block of eight lanes that holds one element
-  (`hl.tile(r.size(0), block_size=8)` with one element in `r` and `v`,
-  static shapes), stored over a range's dim by
-  `hl.store(out, [c, c, a], v[tile])` with `c = r[tile]` and
-  `a = hl.arange(6)`, as by `[c, a]`, `[0, a]` and `[c, 0, a]`, writes
-  the element to the row's first element and 0 to its other five where
-  the statement on whole tensors writes the element six times, and is
-  Triton's shape error with `a = hl.arange(r.size(0))`, on upstream
-  main as well (Triton's code in its CPU interpreter), while at
-  `block_size=1` and at the config's blocks it is the statement on
-  whole tensors. With two or four elements in that block the statement
-  raises on whole tensors and `[c, c, a]` writes the block's elements
-  to the first places of each row `out[r[i], r[j]]` and 0 to the
-  rest, on upstream main as well.
+  A block of eight that holds just one element now broadcasts it over
+  a range on Triton. With static shapes, take
+  `hl.tile(r.size(0), block_size=8)` with one element in `r` and `v`,
+  `c = r[tile]` and `a = hl.arange(6)`. In Triton's CPU interpreter,
+  `hl.store(out, [c, c, a], v[tile])` and the forms with `[c, a]`,
+  `[0, a]` and `[c, 0, a]` each write all six copies. With
+  `a = hl.arange(r.size(0))` they write the one element. With two or
+  four elements in that block and a range of six, the statement raises
+  on whole tensors. The interpreter still writes the block's elements to
+  the first places of each row `out[r[i], r[j]]` and 0 to the rest for
+  `[c, c, a]`, as on upstream main.
 
   Metal refuses an integer beside the slice or range. With a rank-zero
   index tensor `row`, the CPU render of `out[row, :] = y[tile]` and the
@@ -2244,6 +2238,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   generated code of the suite and ports.
 - Pinned by: `test/test_index_tensor_broadcast.py::test_an_atomic_of_a_tiles_block_over_a_sliced_dim_is_right_where_one_block_holds_it` holds the atomics through a slice ahead of 0-d index tensors where one block holds the dim; what smaller blocks give is not held. The refused set:
   `test/test_index_tensor_broadcast.py::test_an_operand_of_other_lanes_through_an_index_tensor_that_stands_twice`.
+  `test/test_padded_range_reduction.py::test_a_whole_singleton_tile_stores_to_every_column`
+  checks the corrected one-element stores.
 
 ## atomic-add-of-a-one-element-value-block-under-triton-3-8
 
@@ -2733,72 +2729,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   holds that conversions of a bool of an argument, of a size and of a
   block size bind; none for the numbers.
 
-## lower-rank-operand-placed-at-the-first-dim-of-its-size
-
-- Area: placement of a lower-rank pointwise operand
-  (`TileStrategyDispatch.broadcast_expand_dims` and four copies of its
-  rule). Measured on Triton's CPU interpreter and under pallas-interpret.
-- What is wrong: a literal dim's block is found by its size, so where two
-  result dims share a size, an operand that broadcasting aligns with the
-  last is placed at the first.
-
-  ```python
-  for tile in hl.tile(out.size(0)):
-      values = (hl.arange(4).unsqueeze(1) * 10 + hl.arange(4)).float()
-      out[tile] = values.mean(1).sum() + tile.index * 0
-  ```
-
-  Triton's code has `iota[:, None]` where `[None, :]` belongs. The kernel
-  gives 16.5 where eager PyTorch gives 66, on both backends. With 3 x 3,
-  `var` and `std` fail on Triton with `ShapeMismatch` between `[3, 3]` and
-  `[4, 1]`, an accident of padding and no placement check. A 4 x 3 x 4
-  value's variance along the last dim is 0 for 20 on Triton and 87525.4
-  under pallas-interpret. Operands written with the result's rank are
-  right.
-- Since: on `main` when this entry was added.
-- Why deferred: five places must agree and every backend reads the rule.
-  Placing the operand as typed turns a `helion.experimental.backward`
-  gradient wrong and breaks a `pallas_pre_broadcast=True` kernel, because
-  two passes drop a `None` first.
-- Pinned by: `test/test_padded_range_variance.py::test_a_value_with_two_dims_of_one_size_keeps_its_padded_buffer`
-  (the `ShapeMismatch` of the variance of 3 x 3).
-
-## padded-extra-buffer-of-a-value-with-two-dims-of-one-size
-
-- Area: `inductor_lowering.create_extra_node`, the fake value of a
-  lowering's extra buffer (`mean`, `var`, `std`, `var_mean`), on every
-  backend but Pallas, except in CuTe's computed fragments, which take the
-  sizes of Inductor's buffer. Measured on Triton's CPU interpreter.
-- What is wrong: where the buffer or a value it is computed from has a
-  literal size above one at two dims (`sizes_tell_dims_apart`), or a
-  `while` loop stands below it, the padded factories make the fake value.
-  A fully concrete shape is rounded up to powers of two, `_mask_to` finds
-  no block for a dim that is no power of two, and the padding lanes join
-  the reduction.
-
-  ```python
-  for tile in hl.tile(out.size(0)):
-      values = (
-          hl.arange(4).unsqueeze(1).unsqueeze(2) * 100
-          + hl.arange(4).unsqueeze(0).unsqueeze(2) * 10
-          + hl.arange(3)
-      ).float()
-      out[tile] = values.var(2).sum(1).sum(0) + tile.index * 0
-  ```
-
-  This gives 48 where eager PyTorch gives 16, because the fourth lane of
-  the dim of three joins the sum of squared deviations. Values whose
-  sizes all differ are right.
-- Since: on `main` when this entry was added.
-- Why deferred: sizes cannot tell this value from one hit by
-  `lower-rank-operand-placed-at-the-first-dim-of-its-size`, where the
-  padded size can be what stops a wrong result. That placement has to be
-  corrected first.
-- Pinned by: none (`test/test_padded_range_variance.py::test_sizes_tell_dims_apart`
-  holds which shapes keep the padded value;
-  `test/test_cute_fragment_reduced_rows.py::test_the_squared_deviations_of_twelve_lanes`
-  holds the computed fragment, which is right).
-
 ## cute-range-takes-the-bound-of-another-branch
 
 - Area: CuTe backend, loads and stores along a free `hl.arange`
@@ -3171,9 +3101,14 @@ inputs with two seeds, six element layouts and three loop layouts.
   and single grids on Triton or TileIR with a mean, variance or standard
   deviation can join a static width to a full slice under the conditions
   below. CuTe's join leaves `len()` unchanged. On Triton and TileIR,
-  reading the factory's size prevents the join. The atomics and indexed
-  stores through
-  such lanes are `triton-padded-factory-shapes-reach-indexed-effects`.
+  reading the factory's size prevents the join. The shared Triton
+  lowering (Triton, TileIR and Gluon) tracks the declared extent for
+  the factories and ranges in forms 1 and 2 below. This includes axes
+  surviving a reduction and lengths selected by a branch or carried
+  around a loop in a fixed power-of-two backing. A separate Python
+  helper outside the metadata arithmetic recognized by
+  `_is_metadata_arithmetic` can still read the backing width of a
+  device-selected length. Form 3 still fails on Triton.
 - What is wrong: such an extent is held in the next power of two lanes,
   and while device code is traced the value is created with that many
   elements: `_PadTensorFactoryMode` (`helion/_compiler/tensor_utils.py`)
@@ -3224,9 +3159,42 @@ inputs with two seeds, six element layouts and three loop layouts.
      tile only. `torch.sort(x[row, 1:6] - 1.0, dim=-1)` is wrong in that
      kernel as well.
 
-  Measured on origin/main (a2f18c2d0) with Triton's CPU interpreter. CuTe
-  pads the same factories. On a CPU model of its threads its code for
-  form 1 gives `x + 4`, and its code for form 2 gives 4.0 for the
+  Measured on origin/main (a2f18c2d0) with Triton's CPU interpreter.
+  With the logical lengths tracked, Triton's CPU interpreter gives
+  three for the size and sum in forms 1 and 2. This includes
+  `v.nelement()`, `getattr(v, "shape")[0]` and `torch.numel(input=v)`.
+  The size of
+  `hl.full([3, 5], 1., torch.float32).sum(1)` is three too. A loop
+  starting at five and assigning eight reports five then eight on its
+  first two trips. Both Helion and PyTorch factories can reuse that
+  length. For example, `torch.full((v.size(0),), 2., device=v.device)`
+  sums to 10 or 16 and has mean 2 on both paths. With two rows of
+  five or eight columns, a factory of twos sized by `v.numel()` sums
+  to 20 or 32. With block size four, a length of `tile.block_size + 8 - n`
+  for `n` selected between five and eight needs eight lanes. A second
+  factory of ones of length `tile.block_size + 3` using that same backing
+  width sums to seven on both paths. For a length of one or three
+  selected at run time, expanding to three gives three elements on
+  either path, even when both shapes already use four lanes. The slice
+  in form 3 still sums to 7 instead of 10 in the first row.
+
+  With a separate Python helper, on `003ebefee` and with the size fixes,
+  let `v` start as `hl.zeros([3], dtype=x.dtype)` and assign
+  `hl.zeros([4], dtype=x.dtype)` if `x[r]` is nonzero inside
+  `for r in hl.grid(x.size(0))`. For int32 `x = [0, 1]`, storing
+  `choose(v)` gives `[23, 23]` in Triton's CPU interpreter for eager's
+  `[17, 23]`.
+
+  ```python
+  def choose(v):
+      return 17 if len(v) % 2 else 23
+  ```
+
+  A helper returning `len(v) + int(v.numel())` now gives `[6, 8]`.
+  The size reads in the kernel itself also distinguish the two paths.
+
+  CuTe pads the same factories. On a CPU model of its threads, form 1
+  gives `x + 4` and form 2 gives 4.0 for
   `torch.zeros` and 3.0 for `hl.zeros` and `hl.full`, whose lanes its
   fragment masks by the shape the call was given (`declared_shape`,
   `helion/_compiler/cute/computed_fragment.py`). Bound for CuTe on the
@@ -3250,11 +3218,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   of five columns and `v = hl.zeros([5], dtype=x.dtype)` in the outer
   loop, the row loop's `out[mb, :] = x[mb, :] + v[None, :] + v.numel()`
   gives `x + 5` on the thread model, as do `v.size(0)` and `v.shape[0]`,
-  and the sum of a `torch.zeros([5]) + 1.0` gives 5.0. Triton gives
-  `x + 8` and 8.0 in this example. Its join requires a mean, variance or
-  standard deviation in the grid (see
+  and the sum of a `torch.zeros([5]) + 1.0` gives 5.0. Triton's
+  size read now gives `x + 5` here too. Its join still requires a mean,
+  variance or standard deviation in the grid (see
   `mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size`).
-  `len(v)` gives 8 on both. With a helper call in the nest, a `while`
+  `len(v)` still gives 8 on CuTe. With a helper call in the nest, a `while`
   loop for its rows, no op between
   the tensor and the slice, or one loop in place of the two, nothing is
   joined and CuTe gives `x + 8` and 8.0 as well; a tensor of three
@@ -3265,7 +3233,20 @@ inputs with two seeds, six element layouts and three loop layouts.
   repaired the examples but changed five Triton configuration specs.
   Adding or dropping a `reduction_loops` slot breaks saved configs,
   including those in `test_grid_sum_of_a_load_over_a_padded_range`.
-- Pinned by: none.
+  In a Python helper, a branch on a device-selected length runs once
+  at trace time. Passing the symbol to Python's `len` raises
+  `ShapeSpecializingCall`, and concretizing it can also specialize
+  other uses of the same length. Handling arbitrary helpers needs
+  capture of their control flow and effects inside the device graph.
+- Pinned by: none for the remaining cases. In `test/test_padded_range_reduction.py`,
+  `test_factory_size_spellings`, `test_reductions_keep_the_remaining_logical_shape`,
+  `test_factory_takes_a_selected_length`,
+  `test_factory_takes_an_expression_of_a_selected_length` and
+  `test_a_loop_carries_the_live_size_even_with_zero_trips` check the
+  corrected Triton sizes. `test_fixed_factory_on_a_shared_rounded_backing`
+  checks the second factory and `test_expand_a_selected_singleton` checks
+  the expansion. `test_flattened_live_width_reduction` checks
+  the corresponding masks when two tile axes share a physical axis.
 
 ## 16-bit-sum-of-matmuls-rounded-on-the-way
 
@@ -4375,73 +4356,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test/test_cute_fp8_vector_store.py::test_cuda_fp8_conversion_packets_match_scalar`
   checks saturation for both signs. No test pins the scan failure.
 
-## triton-explicit-range-scans-lose-the-logical-lane-domain
-
-- Area: Triton scans over a load indexed by a non-power-of-two
-  `hl.arange`, their reductions and indexed memory operations.
-- What is wrong: In `for row in hl.grid(x.size(0))` with
-  `cols = hl.arange(5)` and `v = hl.load(x, [row, cols])`,
-  `hl.associative_scan(torch.maximum, v, 0, reverse=True)` on negative
-  inputs folds trailing zero padding lanes into the live suffix. On a
-  GB300 against eager, 20 elements were wrong at 4 by 5 and 800 at 4 by
-  200. All 1,024 matched at 4 by 256. With
-  `p = hl.cumprod(v, 0, reverse=True, dtype=torch.int32)` feeding
-  `hl.atomic_add(counts, [row, p], p)`, a row of ones performs zero
-  updates where five are due, and eight on a runtime-selected
-  `hl.full([5], 1, torch.int32)` branch. A reverse BF16 sum over five
-  negative zeros returned positive zeros on the GB300.
-- Since: reproduced on main at `3bf38e354`, and on the same GB300 with
-  the BF16 and stack-padding corrections present.
-- Why deferred: The scan, its consumers and indexed effects must share
-  a logical lane domain through value and control-flow merges. One
-  fixed mask cannot cover a runtime branch between a five-lane scan and
-  an eight-lane factory, and a scan-input identity alone adds three
-  wrong updates to the correct zero row.
-- Pinned by: the strict expected failure
-  `test/test_padded_range_reduction.py::test_reverse_scans_of_the_range_match_eager`
-  covers reverse products feeding reductions.
-
-## triton-padded-factory-shapes-reach-indexed-effects
-
-- Area: Triton logical tensor shapes for indexing, atomics and their
-  consumers.
-- What is wrong: inside `for row in hl.grid(counts.size(0))`, create
-  `idx = hl.full([3], 0, torch.int32)` and add 1 with
-  `old = hl.atomic_add(counts, [row, idx], 1)`. Reference mode performs
-  three additions and `old.numel()` is three. Compiled Triton uses four for
-  both. With a loaded zero scalar `delta`, `idx + delta` also gives four
-  destinations. A subtraction can therefore hide two wrong fours on main.
-  With a zero scalar `v = x[row]`, a bare
-  `hl.atomic_add(hits, [row, torch.stack((v, v, v)) + 1], 1)` likewise
-  performs four additions at column one. An unused assignment has the
-  same live effect. On a seven-initialized target the compiled result
-  is eleven and the reference result is ten.
-  With a one-column table and `i = torch.stack((v, v, v))`, a raw
-  `hl.load(table, [row, i])` or `hl.store(table, [row, i], 7)` can
-  instead fail compilation. The singleton pointer's broadcast still
-  requests a non-power-of-two width of three. A zero-valued input
-  `v` has three valid copies of the one column in the reference.
-  Returning a row minimum from a zero-add atomic on a row initialized at
-  seven gives seven. Masking only the fourth write would leave its returned
-  word undefined. The caller's bare or unused assignment must retain the
-  same live effect.
-  The physical suffix of a five-value literal reverse product whose three
-  padded inputs are twos is `[8, 4, 2]`. A separate physically padded
-  factory address can add all three and contribute 14 beyond the live
-  eager sum. The literal scan returns the correct five live products and
-  retains those original physical words.
-- Since: the four additions, four-element reported result and derived
-  factory shapes reproduce at `cf3ff1757` and on GB300. The direct versus
-  derived and direct versus result-size differences remain zero on this
-  revision; an isolated write-only mask changed them to minus one.
-- Why deferred: A local write mask changed a correct row minimum from
-  seven to zero and a correct subtraction. The logical geometry must be
-  carried through factory padding, address arithmetic, reductions and
-  shape queries, and raw stack load and store still need a value-domain
-  proof.
-- Pinned by: none. Direct effect counts, returned values, physical suffixes
-  and their separate eager references were measured on GB300.
-
 ## triton-loop-variable-lost-beside-a-snippet
 
 - Area: the loops of a kernel with a snippet of `hl.inline_triton` that is
@@ -4486,43 +4400,44 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## triton-scalar-view-rank-in-scan-combines
 
-- Area: dtype promotion after a rank-changing view in a multidimensional
-  Triton scan combine. The varying-lane and scalar indexing failures
-  previously listed here are fixed.
-- What is wrong: scan int32 rows `[256, 1]` along dim 1 with two rows per
-  tile. Set `v = a | b` in the combine. Eager ends in 257 on both rows
-  of a full tile and 1 on a single row or tail, where `v.squeeze(0)`
-  removes the row dimension. Triton ends in 1 for every row with
-  `(v.byte() | v.squeeze(0)).int()` and 257 for every row with
-  `torch.where(v == 0, v.byte(), v.squeeze(0)).int()`.
-- Since: reproduced at `161507efc` and on `main` at `21ea95a4c` in
-  Triton's CPU interpreter, including a three-row input. At the latter
-  revision both results hold with dtype assertions on or off.
-- Why deferred: tracing on a single row fixes arithmetic dtypes too
-  early, while Triton promotes the two arms of `where` itself. A correct
-  lowering must track the live slice rank for each configuration and tail.
-- Pinned by: `test/test_padded_range_reduction.py::test_scalar_combine_inputs_preserve_eager_promotion`
-  checks the full two-row `where` case. No pin for the wrong results.
+- Area: multidimensional Triton scan callbacks that specialize Python
+  code on a slice length, with or without a squeeze. The one-element vector fallback
+  remains for callbacks outside the supported traces or the 64-trace
+  budget. For example, a direct `a.numel()` in the combine below works
+  even on a dynamic tile, but forcing the result to an integer does not.
+- What is wrong: with `static_shapes=False`, scan 257 int32 rows
+  `[256, 1]` using `hl.associative_scan(combine, x[t, :], 1)` inside
+  `for t in hl.tile(x.size(0), block_size=128)`. Use this combine function.
 
-## triton-singleton-tail-value-is-not-broadcast-to-every-write
+  ```python
+  def combine(a, b):
+      v = a | b
+      return (v.byte() | v.squeeze(0)).int() | int(a.numel())
+  ```
 
-- Area: Triton indexed writes from a partial tile to a factory with a
-  larger declared width.
-- What is wrong: For `x = [0, 0, 0, 0, 7]`, iterate
-  `hl.tile(5, block_size=4)` and run
-  `hl.atomic_add(counts, [hl.full([4], 0, torch.int32)], x[tile] + 1)`.
-  On the second iteration reference mode broadcasts 8 to four valid
-  positions, so the total is 36. Compiled Triton contributes
-  `[8, 1, 1, 1]`, so the total is 15. Reproduced on GB300 against
-  reference execution.
-- Since: reproducible on main at `cf3ff1757` and on the same GB300 with the
-  literal scan producer correction.
-- Why deferred: The source becomes a singleton on one runtime iteration
-  while the address keeps its full physical width. The write lowering
-  must tell that broadcast from an ordinary partial tile and distribute
-  the live value. Truncating the destination would drop updates.
-- Pinned by: none. The nonzero five-element example was reproduced on
-  GB300 and compared with reference execution.
+  In the Triton CPU interpreter every row ends in 1. Eager ends in
+  385 on the first 256 rows and 1 on the singleton tail. Replacing
+  `int(a.numel())` with `(8 if a.numel() % 2 else 4)` gives 9 instead of
+  261 on the full tiles. The original rank-only OR and `torch.where`
+  examples now agree with eager.
+
+  On 257 rows `[2, 3]` with the same settings, `a + b + a.numel()`
+  now ends in 133 on the full blocks and 6 on the tail. Simple
+  arithmetic using `int(a.numel())` or `len(a)` in place of
+  `a.numel()` gives the same result. Using
+  `(8 if a.numel() % 2 else 4)` instead gives 13
+  on the full blocks for eager's 9.
+- Since: the Python integer and modulo cases reproduced on
+  `origin/main` at `003ebefee` and after the slice fixes.
+- Why deferred: forcing a Python integer specializes the callback on
+  every possible tail length. General Python predicates can also partition
+  lengths into noncontiguous sets. Covering them without one trace and
+  potentially one scan per length needs a different way to capture
+  Python control flow and scalar expressions in the combine region.
+- Pinned by: `test_scan_size_reads_without_squeeze` and
+  `test_scan_squeeze_of_a_dynamic_slice` in `test/test_padded_range_reduction.py`
+  check the symbolic size, rank and constant-comparison cases. No pin for
+  the remaining wrong results.
 
 ## tensor-identity-after-runtime-rebinding
 
@@ -5630,7 +5545,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   reduction's combine function on rank-zero operands and fall back to
   shape `[1]` where that trace raises an error that is not Helion's or
   returns a result of another dtype than its operand.
-  `triton-scalar-view-rank-in-scan-combines` has Triton's scans.
 - What is wrong: the reference mode calls the combine function with two
   elements, tensors of rank zero (`helion/language/reduce_ops.py`,
   `t[tuple(full_idx)]`). A combine function that tells rank zero from

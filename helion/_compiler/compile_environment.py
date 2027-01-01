@@ -1533,6 +1533,26 @@ class CompileEnvironment:
         # of the full slices of that extent
         # (``renew_factory_pinned_extents``).
         self.factory_joined_extents: set[int] = set()
+        # During type propagation there are no FX value edges to follow yet.
+        # Keep the original sizes for source-level reads of a padded tensor.
+        self.logical_factory_shapes: dict[torch.Tensor, torch.Size] = {}
+        # A selected length can size a second factory on the same lanes.
+        self.logical_widths: dict[sympy.Basic, int | sympy.Expr] = {}
+        # A selected factory size or a broadcast of index tensors can
+        # need more lanes than its tile. Round the backing after resolving
+        # the config and keep the block supplying its mask, if any.
+        self.widened_block_ids: dict[sympy.Basic, int | None] = {}
+        # When a selected factory's bound becomes the block itself, an
+        # older config can still have a slot at the reduction's position.
+        self.factory_reduction_positions: dict[int, int] = {}
+        # A branch between literals only needs those two scan traces.
+        self.logical_choices: dict[sympy.Basic, tuple[int, int]] = {}
+        # On entering the body the tracer has not seen its updates yet.
+        # Typing identifies only the carries that can change logical size.
+        self.loop_length_axes: dict[ast.AST, dict[str, set[int]]] = {}
+        self.has_padded_factories = False
+        # A reduction can capture a scan or gather from another device graph.
+        self.has_scan_or_gather = False
         # The root device loop type propagation is typing
         # (``TypePropagation.visit_For``); for each subscript extent's dim, the
         # root loops whose subscripts typed it while its size was literal; the
@@ -5379,12 +5399,69 @@ class CompileEnvironment:
         self, tensors: typing.Sequence[torch.Tensor]
     ) -> list[int | torch.SymInt]:
         """Compute broadcast shape for tensor indexers."""
-        result: list[int | torch.SymInt] = [
-            tensors[sources[0][0]].size(sources[0][1]) if sources else 1
-            for sources in self.tensor_indexer_broadcast_sources(tensors)
-        ]
+        result: list[int | torch.SymInt] = []
+        for sources in self.tensor_indexer_broadcast_sources(tensors):
+            size = tensors[sources[0][0]].size(sources[0][1]) if sources else 1
+            if (
+                len(sources) > 1
+                and self.logical_widths
+                and (self.logical_factory_shapes or self.has_padded_factories)
+            ):
+                # Each selected length can take a turn supplying the
+                # non-singleton axis. Reserve room for the widest one,
+                # including when the narrower index comes first.
+                sizes = [tensors[i].size(dim) for i, dim in sources]
+                size = self._broadcast_index_width(sizes)
+            result.append(size)
         # Normalize the result to use canonical block size variables
         return self._normalize_shape_to_block_vars(result)
+
+    def _broadcast_index_width(
+        self, sizes: typing.Sequence[int | torch.SymInt]
+    ) -> int | torch.SymInt:
+        symbolic = [n for n in sizes if isinstance(n, torch.SymInt)]
+        if not symbolic:
+            return max(sizes)
+        if all(_to_sympy(sizes[0]) == _to_sympy(n) for n in sizes[1:]):
+            return sizes[0]
+        # A tile or a reduction dimension (e.g. arange(3)) also
+        # supplies a mask. Keep its identity in either index order.
+        for n in symbolic:
+            if n._sympy_() not in self.logical_widths.values():
+                return n
+        blocks = [n for n in symbolic if self.lane_block_id(n) is not None]
+        block = self.lane_block_id(blocks[0]) if blocks else None
+        # When the first index was literal, preserve a distinct axis
+        # for its legacy reduction slot even for a fixed block.
+        if (
+            block is not None
+            and isinstance(sizes[0], torch.SymInt)
+            and len(symbolic) == 1
+            and self.get_block_id(symbolic[0]) is not None
+        ):
+            source = self.block_sizes[block].block_size_source
+            if (
+                isinstance(source, FixedBlockSizeSource)
+                and isinstance(source.value, int)
+                and all(source.value >= n for n in sizes if isinstance(n, int))
+            ):
+                return symbolic[0]
+        width = compute_symbolic_min_max(tuple(sizes), max)
+        if isinstance(width, torch.SymInt) and self.get_block_id(width) is None:
+            self.widened_block_ids.setdefault(width._sympy_(), block)
+        return width
+
+    def rounds_factory_width(self, expr: sympy.Expr) -> bool:
+        """Whether codegen rounds this backing after resolving the config."""
+        return bool(self.logical_widths) and (
+            expr in self.logical_widths.values() or expr in self.widened_block_ids
+        )
+
+    def lane_block_id(self, size: int | torch.SymInt) -> int | None:
+        if self.widened_block_ids and isinstance(size, torch.SymInt):
+            if (block := self.widened_block_ids.get(size._sympy_())) is not None:
+                return block
+        return self.get_block_id(size)
 
     @staticmethod
     def tensor_indexers_are_cartesian(tensors: typing.Sequence[torch.Tensor]) -> bool:
@@ -5398,8 +5475,8 @@ class CompileEnvironment:
         self, tensors: typing.Sequence[torch.Tensor]
     ) -> list[list[tuple[int, int]]]:
         """For each dim of ``tensor_indexer_broadcast_shape``, the
-        ``(tensor, dim)`` positions of the indexer dims it runs along, the
-        one that sizes it first: one dim per tensor for several 1-D indexers
+        ``(tensor, dim)`` positions of the indexer dims it runs along in
+        subscript order. One dim per tensor for several 1-D indexers
         (the Cartesian case), else the dims of the tensors that align with it
         from the trailing end, leaving out those of size 1."""
         shapes = [list(t.size()) for t in tensors]
@@ -5698,12 +5775,17 @@ class CompileEnvironment:
     def record_reduction_over(self, block_id: int) -> None:
         """Note a reduction over the reduction dim ``block_id``.
 
-        Only a subscript extent's dim (``subscript_extent_block_ids``) is
-        recorded: older versions could reduce over a dim of its next power
-        of two instead, allocated here unless one of that size existed.
+        Older versions could allocate a separate dimension here for a
+        subscript extent's next power of two or a selected factory size.
         """
         if block_id in self.subscript_extent_block_ids:
             self.subscript_extent_reductions.setdefault(block_id, len(self.block_sizes))
+        elif (
+            self.logical_widths
+            and not self.block_sizes[block_id].reduction
+            and self.block_sizes[block_id].symbol() in self.logical_widths.values()
+        ):
+            self.factory_reduction_positions.setdefault(block_id, len(self.block_sizes))
 
     def to_fake(
         self,

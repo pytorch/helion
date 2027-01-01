@@ -38,6 +38,8 @@ from .aten_lowering import topk_args
 from .compile_environment import CompileEnvironment
 from .fx_side_effects import is_impure_node
 from .host_function import HostFunction
+from .indexing_strategy import LiveLength
+from .indexing_strategy import PaddingMemo
 from .indexing_strategy import _padded_iota_dims_once
 from .indexing_strategy import load_index_axes
 from .indexing_strategy import padded_index_dims
@@ -181,6 +183,7 @@ class ReductionRoller:
         allow_unbound_alias_facts: bool = False,
         subscript_extent: bool = False,
         legacy_control_flow: bool = False,
+        factory_reductions: set[torch.fx.Node] | None = None,
         followers: Collection[torch.fx.Node] = (),
     ) -> None:
         self.device_ir = device_ir
@@ -191,6 +194,9 @@ class ReductionRoller:
         # facts. Only code generation rewrites the actual captures and arms.
         self.allow_unbound_alias_facts = allow_unbound_alias_facts
         self.legacy_control_flow = legacy_control_flow
+        # While reconstructing saved slots, an old factory axis can be
+        # distinct from the block that now backs its reductions.
+        self.factory_reductions = factory_reductions
         # True rolls a subscript extent's dim as older versions rolled the
         # power of two they padded it to (``DeviceIR._padded_range_dims``): a
         # value with the dim on several axes uses it once, since those axes
@@ -360,10 +366,11 @@ class ReductionRoller:
                 (isinstance(size, int) and size == k)
                 or env.resolve_block_id(k) == self.rdim.block_id
             )
-        return (
-            isinstance(lowering := node.meta["lowering"], ReductionLowering)
-            and lowering.block_index == self.rdim.block_id
-        )
+        if not isinstance(lowering := node.meta["lowering"], ReductionLowering):
+            return False
+        if self.factory_reductions is not None:
+            return node in self.factory_reductions
+        return lowering.block_index == self.rdim.block_id
 
     def _user_reduction(self, node: torch.fx.Node) -> torch.fx.Node | None:
         """The ``hl.reduce`` this loop folds that ``node`` is, or whose tuple
@@ -1996,19 +2003,29 @@ class ReductionRoller:
         before does not reach the lanes: ``hl.arange(200).sum()`` scaling a
         row, or a 3000-column load summed beside a 4096-column row.
         """
+        env = CompileEnvironment.current()
         size = self.rdim.size
         if not isinstance(size, int):
-            return False
-        env = CompileEnvironment.current()
+            if not env.logical_widths or not isinstance(size, torch.SymInt):
+                return False
+            # A selected length times a block size has a symbolic backing
+            # (e.g. 8 * BLOCK). The roller leaves this whole vector outside
+            # the loop just as it does for a literal padded range.
+            size = self.rdim.numel
+
+        def matches(dim: int | torch.SymInt) -> bool:
+            if isinstance(size, int):
+                return env.resolve_block_id(dim) == self.rdim.block_id
+            return isinstance(dim, torch.SymInt) and dim._sympy_() == size
 
         def on_rdim(node: torch.fx.Node) -> bool:
             val = node.meta.get("val")
             return isinstance(val, torch.Tensor) and any(
-                env.resolve_block_id(dim) == self.rdim.block_id for dim in val.size()
+                matches(dim) for dim in val.size()
             )
 
         # One walk over the graph, which meets a value on several paths.
-        memo: dict[tuple[torch.fx.Node, bool], tuple[int | None, ...] | None] = {}
+        memo = PaddingMemo()
 
         def same_shape(node: torch.fx.Node, other: torch.fx.Node) -> bool:
             # ``known_equal``: comparing the symbolic sizes would add guards.
@@ -2036,7 +2053,8 @@ class ReductionRoller:
                 index = node.args[1]
                 assert isinstance(index, (list, tuple))
                 dims = padded_index_dims(
-                    node,
+                    node.meta["val"].shape,
+                    index,
                     axes,
                     lambda position: _padded_iota_dims_once(
                         index[position], False, memo
@@ -2047,12 +2065,17 @@ class ReductionRoller:
             val = node.meta.get("val")
             return any(
                 length is not None
-                and next_power_of_2(length) == size
+                and (
+                    length.width
+                    if isinstance(length, LiveLength)
+                    else next_power_of_2(length)
+                )
+                == size
                 and (
                     any_axis
                     or not isinstance(val, torch.Tensor)
                     or val.ndim != len(dims)
-                    or env.resolve_block_id(val.size(axis)) == self.rdim.block_id
+                    or matches(val.size(axis))
                 )
                 for axis, length in enumerate(dims)
             )

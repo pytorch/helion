@@ -39,6 +39,7 @@ from .compile_environment import CompileEnvironment
 from .indexing_strategy import compute_slice_size
 from .indexing_strategy import is_block_size_index
 from .inductor_lowering import size1_reduction_positions
+from .tensor_utils import broadcast_positions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -87,45 +88,7 @@ def operand_positions(
     offset = len(consumer_block_ids) - value.ndim
     if not (pointwise_placement and 0 < value.ndim < len(consumer_block_ids)):
         return [dim + offset for dim in range(value.ndim)]
-    consumer_canonical = [
-        None if block_id is None else env.canonical_block_id(block_id)
-        for block_id in consumer_block_ids
-    ]
-    matched: list[int] = []
-    used: set[int] = set()
-    for size in value.shape:
-        block_id = env.get_block_id(size)
-        canonical = None if block_id is None else env.canonical_block_id(block_id)
-        match = None
-        if canonical is not None:
-            match = next(
-                (
-                    position
-                    for position, candidate in enumerate(consumer_canonical)
-                    if position not in used and candidate == canonical
-                ),
-                None,
-            )
-        else:
-            match = next(
-                (
-                    position
-                    for position, candidate in enumerate(consumer_canonical)
-                    if position not in used
-                    and candidate is None
-                    and env.known_equal(size, consumer_sizes[position])
-                ),
-                None,
-            )
-        if match is None:
-            match = max(
-                position
-                for position in range(len(consumer_block_ids))
-                if position not in used
-            )
-        matched.append(match)
-        used.add(match)
-    return sorted(matched)
+    return broadcast_positions(env, value.shape, consumer_sizes)
 
 
 def block_extent(env: CompileEnvironment, config: Config, block_id: int) -> int | None:
@@ -188,7 +151,7 @@ def rebound_consumer_dims(
     operands are placed as a PointwiseLowering places them
     (``operand_positions``).
 
-    Only a PointwiseLowering expands a lower-rank operand by block id
+    Only a PointwiseLowering explicitly expands a lower-rank operand
     (``TileDispatch.broadcast_expand_dims``) and reads a higher-rank one, the
     input of a reduction over extent-1 dims, without the reduced dims
     (``size1_reduction_positions``).  ``tl.where``, the inline asm,
@@ -282,13 +245,8 @@ def rebound_block_dims(
     reads the element at the same *position*.  A pointwise operand of another
     rank is placed as a PointwiseLowering reads it (``pointwise_placement``).
     A lower-rank one is placed as ``TileDispatch.broadcast_expand_dims``
-    places it: every source dim is matched to a result dim, a tile dim to the
-    one with its canonical block id, a non-tile dim to an unused non-tile dim
-    of equal size or else the last unused dim, and the source dims then
-    occupy the matched positions *in order* (the expansion only inserts
-    ``None``, it never permutes), so ``b[tile1, tile0]`` meets a
-    ``[tile0, tile1, tile2]`` result positionally while ``b[tile1]`` is its
-    middle-dim broadcast.  A higher-rank one is the input of a reduction over
+    places it, aligned from the right unless the lowering has elided
+    singleton axes. A higher-rank one is the input of a reduction over
     extent-1 dims, which inductor lowers element-wise; it meets the result
     without the reduced dims (``size1_reduction_positions``).
 

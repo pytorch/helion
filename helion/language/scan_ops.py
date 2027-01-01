@@ -79,7 +79,23 @@ def associative_scan(
 
     Note:
         - combine_fn must be associative (not necessarily commutative)
+        - Reference mode passes slices with the scan dimension removed.
+          The other dimensions can include a shorter tile at the end of a
+          loop. On Triton, forcing a dynamic slice size to a Python integer
+          or branching on a complex size expression can give an incorrect
+          result. See ``triton-scalar-view-rank-in-scan-combines`` in
+          ``KNOWN_GAPS.md``.
         - Output has same shape as input (unlike reduce)
+        - On Triton, a scan of ``hl.full([tile.block_size], 1.0)`` spans the
+          declared block even on the last iteration. A scan of ``x[tile]``
+          spans the live elements of that tile. On a one-element tail,
+          that scan result broadcasts when added to a full-block scan.
+          Adding the original load instead contributes zero outside the
+          tile. The sum can address the full block as an index even if a
+          branch selected that load. A product with the load keeps the tile mask
+          when reduced. If a branch selects the full-block scan or the
+          original factory, a reduction of the selected tensor uses the
+          full block on the scan path and the live tile on the factory path.
         - For standard scans, use :func:`~helion.language.cumsum` or :func:`~helion.language.cumprod` (faster)
         - Reverse scan applies the operation from right to left
     """
@@ -149,6 +165,7 @@ def _(
     associative_scan to _associative_scan, with a pre-traced graph for the combine
     function.
     """
+    from .._compiler.compile_environment import CompileEnvironment
     from .._compiler.device_ir import DeviceIR
     from .._compiler.device_ir import HelperFunctionGraphInfo
     from .._compiler.device_ir import args_to_proxies
@@ -174,13 +191,25 @@ def _(
         combine_fn, input_tensor, target_format="unpacked"
     )
 
-    combine_graph = trace_combine_graph(combine_fn, input_tensor, reduction=False)
-    combine_graph_id = DeviceIR.current().add_graph(
-        combine_graph,
-        HelperFunctionGraphInfo,
-        node_args=[],
-        original_function_name=original_function_name,
-    )
+    env = CompileEnvironment.current()
+    env.has_scan_or_gather = True
+    first = input_tensor[0] if isinstance(input_tensor, (tuple, list)) else input_tensor
+    if first.ndim > 1 and env.codegen_name == "triton":
+        from .._compiler.triton.scan_ops import trace_slice_combines
+
+        variants = trace_slice_combines(combine_fn, input_tensor, dim, tracer)
+    else:
+        variants = {(): trace_combine_graph(combine_fn, input_tensor, reduction=False)}
+    helpers = {
+        graph: DeviceIR.current().add_graph(
+            graph,
+            HelperFunctionGraphInfo,
+            node_args=[],
+            original_function_name=original_function_name,
+        )
+        for graph in dict.fromkeys(variants.values())
+    }
+    combine_graph_id = next(iter(helpers.values()))
 
     # Create the associative_scan tracing operation
     scan_args = (combine_graph_id, input_tensor, dim, reverse, is_tuple_input)
@@ -191,6 +220,11 @@ def _(
         proxy_args,
         proxy_kwargs,
     )
+
+    if len(helpers) > 1:
+        proxy_out.node.meta["slice_combines"] = {
+            axes: helpers[graph] for axes, graph in variants.items()
+        }
 
     # Create new output tensors to avoid aliasing input with output.
     # tl.associative_scan modifies its input in-place, so we must track

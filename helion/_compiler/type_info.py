@@ -89,8 +89,11 @@ from .host_function import SymbolOrigin
 from .lift_closures import lift_closures
 from .symbolic_method_checks import checked_first
 from .symbolic_method_checks import replaced_in_this_thread
+from .tensor_utils import SHAPE_ATTRIBUTES
 from .tensor_utils import host_dispatch_mode
 from .tensor_utils import host_modes_trusted
+from .tensor_utils import shape_attribute
+from .tensor_utils import tensor_for_shape_read
 from .utils import compute_slice_size
 from .utils import host_subscript_geometry
 from .utils import is_basic_host_subscript
@@ -115,6 +118,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
+    from collections.abc import Sized
+    from typing import SupportsInt
     from typing_extensions import Self
 
     from torch._guards import Source
@@ -833,7 +838,7 @@ def _torch_global(
     return None
 
 
-def _is_stride_arithmetic(fn: types.FunctionType) -> bool:
+def _is_metadata_arithmetic(fn: types.FunctionType, *, sizes: bool = False) -> bool:
     """Allow arithmetic on known operands and direct metadata reads.
 
     Check each callee separately. Passing a stride to an unknown call can
@@ -863,15 +868,46 @@ def _is_stride_arithmetic(fn: types.FunctionType) -> bool:
                 return name in local_names
             case ast.Subscript(value=value, slice=index):
                 return arithmetic(value) and dimension(index)
+            case ast.Attribute(value=value, attr="nbytes") if sizes:
+                return arithmetic(value)
             case ast.Attribute(value=value, attr="shape" | "ndim"):
                 return arithmetic(value)
             case ast.Call(func=func, args=args, keywords=keywords):
                 callee = _torch_global(fn, local_names, func)
+                if sizes:
+                    if callee is min or callee is max:
+                        return (
+                            isinstance(func, ast.Name)
+                            and func.id == callee.__name__
+                            and len(args) >= 2
+                            and not keywords
+                            and all(map(arithmetic, args))
+                        )
+                    if isinstance(func, ast.Name) and (
+                        (func.id == "len" and callee is len)
+                        or (func.id == "int" and callee is int)
+                    ):
+                        return not keywords and len(args) == 1 and arithmetic(args[0])
+                    if callee is getattr:
+                        return (
+                            len(args) == 2
+                            and not keywords
+                            and arithmetic(args[0])
+                            and isinstance(args[1], ast.Constant)
+                            and args[1].value in SHAPE_ATTRIBUTES
+                        )
+                    if any(callee is op for op in _SHAPE_FUNCTIONS):
+                        return all(map(arithmetic, args)) and all(
+                            arithmetic(kw.value) for kw in keywords
+                        )
                 if any(callee is op for op in (min, max, abs, sum)):
                     return not keywords and all(map(arithmetic, args))
                 if args and any(callee is read for read in _STRIDE_READS):
                     receiver, *dims = args
-                elif isinstance(func, ast.Attribute) and func.attr in _HELPER_METADATA:
+                elif isinstance(func, ast.Attribute) and (
+                    func.attr in _HELPER_METADATA
+                    or (sizes and func.attr in SHAPE_ATTRIBUTES)
+                ):
                     receiver, dims = func.value, args
                 else:
                     return False
@@ -886,6 +922,8 @@ def _is_stride_arithmetic(fn: types.FunctionType) -> bool:
                 return True  # docstring
             case ast.Return(value=ast.expr() as value):
                 return arithmetic(value)
+            case ast.Compare() | ast.If() | ast.IfExp() | ast.BoolOp() if sizes:
+                return False
             case ast.Compare(ops=ops) if any(
                 isinstance(op, (ast.Is, ast.IsNot, ast.In, ast.NotIn)) for op in ops
             ):
@@ -945,6 +983,150 @@ def storage_offset_receiver(
         ):
             return kwargs["self"]
     return None
+
+
+# The concrete ATen overloads would specialize a live length to its hint,
+# including in other reads that share the same symbol.
+_SYMBOLIC_SHAPE_OPS: dict[Callable[..., Any], Callable[..., Any]] = {
+    torch.ops.aten.size: torch.ops.aten.sym_size,
+    torch.ops.aten.size.default: torch.ops.aten.sym_size.default,
+    torch.ops.aten.size.int: torch.ops.aten.sym_size.int,
+    torch.ops.aten.numel: torch.ops.aten.sym_numel,
+    torch.ops.aten.numel.default: torch.ops.aten.sym_numel.default,
+}
+_SHAPE_FUNCTIONS = frozenset(
+    {
+        torch.numel,
+        torch.Tensor.size,
+        torch.Tensor.numel,
+        torch.Tensor.nelement,
+        torch.Tensor.__len__,
+        *_SYMBOLIC_SHAPE_OPS,
+        *_SYMBOLIC_SHAPE_OPS.values(),
+    }
+)
+
+
+class LogicalShapeReads(TorchFunctionMode):
+    """Catch size queries inside a device helper or through an unbound op.
+
+    Only substitute the receiver for metadata reads. Tensor operations
+    inside the very same call must still see the physical backing.
+    """
+
+    def __init__(self, fn: Callable[..., object]) -> None:
+        super().__init__()
+        self.fn = fn
+
+    @functools.cached_property
+    def _symbolic(self) -> bool:
+        # Arbitrary Python can concretize a length (including implicitly
+        # via len), which would specialize every use of the same symbol.
+        return any(self.fn is op for op in _SHAPE_FUNCTIONS) or (
+            type(self.fn) is types.FunctionType
+            and _is_metadata_arithmetic(self.fn, sizes=True)
+        )
+
+    def shape_function(self, *, scan: bool = False) -> Callable[..., object]:
+        """Keep simple len and int arithmetic symbolic in the helper's scope."""
+        fn = self.fn
+        if (
+            type(fn) is types.FunctionType
+            and not {"len", "int", "min", "max"}.isdisjoint(fn.__code__.co_names)
+            and (scan or CompileEnvironment.current().logical_widths)
+            and self._symbolic
+        ):
+            # len and int insist on concrete Python integers. A helper
+            # consisting of metadata arithmetic can use the same symbolic
+            # reads as the kernel. Keep the helper's own globals intact.
+            scope = fn.__globals__.copy()
+            if scope.get("len", fn.__builtins__.get("len")) is len:
+                scope["len"] = functools.partial(_logical_len, scan=scan)
+            if scope.get("int", fn.__builtins__.get("int")) is int:
+                scope["int"] = functools.partial(_logical_int, scan=scan)
+            if not scan:
+                # The scan's private ShapeEnv can split cases at a
+                # comparison. A device-selected width must stay symbolic.
+                for op in (min, max):
+                    name = op.__name__
+                    if scope.get(name, fn.__builtins__.get(name)) is op:
+                        scope[name] = functools.partial(_logical_extreme, op)
+            local = types.FunctionType(
+                fn.__code__, scope, fn.__name__, fn.__defaults__, fn.__closure__
+            )
+            local.__kwdefaults__ = fn.__kwdefaults__
+            return local
+        return fn
+
+    def __call__(self, /, *args: object, **kwargs: object) -> object:
+        fn = self.shape_function()
+        with self:
+            return fn(*args, **kwargs)
+
+    def __torch_function__(
+        self,
+        func: Callable[..., Any],
+        types: tuple[type, ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> object:
+        kwargs = kwargs or {}
+        descriptor = getattr(func, "__self__", None)
+        if (
+            func in _SHAPE_FUNCTIONS
+            or descriptor is torch.Tensor.shape
+            or descriptor is torch.Tensor.nbytes
+        ):
+            key = "input" if func is torch.numel else "self"
+            value = args[0] if args else kwargs.get(key)
+            tensor = tensor_for_shape_read(value)
+            if (
+                tensor is not value
+                and isinstance(tensor, torch.Tensor)
+                and (all(isinstance(d, int) for d in tensor.shape) or self._symbolic)
+            ):
+                if descriptor is torch.Tensor.nbytes:
+                    return tensor.numel() * tensor.element_size()
+                func = _SYMBOLIC_SHAPE_OPS.get(func, func)
+                if args:
+                    args = (tensor, *args[1:])
+                else:
+                    kwargs = {**kwargs, key: tensor}
+        return func(*args, **kwargs)
+
+
+def _logical_len(value: Sized, *, scan: bool) -> int | torch.SymInt:
+    if isinstance(value, torch.Tensor) and value.ndim:
+        size = value.size(0)
+        if scan or _live_size(size):
+            return size
+    return len(value)
+
+
+def _live_size(value: object) -> bool:
+    return (
+        isinstance(value, torch.SymInt)
+        and bool(widths := CompileEnvironment.current().logical_widths)
+        and not value._sympy_().free_symbols.isdisjoint(widths)
+    )
+
+
+def _logical_int(value: SupportsInt, *, scan: bool) -> int | torch.SymInt:
+    return (
+        value
+        if isinstance(value, torch.SymInt) and (scan or _live_size(value))
+        else int(value)
+    )
+
+
+def _logical_extreme(op: Callable[..., object], *args: object) -> object:
+    if any(map(_live_size, args)) and all(
+        isinstance(arg, (int, torch.SymInt)) for arg in args
+    ):
+        return compute_symbolic_min_max(
+            cast("tuple[int | torch.SymInt, ...]", args), op
+        )
+    return op(*args)
 
 
 class _HelperTensorProperties(TorchFunctionMode):
@@ -1077,7 +1259,7 @@ class _HelperTensorProperties(TorchFunctionMode):
                 *(fn.__kwdefaults__ or {}).values(),
                 *(_read_cell(cell)[1] for cell in fn.__closure__ or ()),
             )
-        ) and _is_stride_arithmetic(fn)
+        ) and _is_metadata_arithmetic(fn)
 
     def stride_argument(self, value: object, *, index: bool = False) -> object:
         # A helper can pass its stride to another helper. The consumer
@@ -1430,6 +1612,8 @@ def _called_on_proxies(
         if origin.is_host()
         else contextlib.nullcontext(),
     ):
+        if origin.is_device() and env.logical_factory_shapes:
+            fn = LogicalShapeReads(fn)
         result = _CheckForIndexCalls.retry_call(fn, proxy_args, proxy_kwargs)
     read = set(pending[before:])
     held = read & _held_symbols(result) if read else set()
@@ -1938,6 +2122,12 @@ class TensorType(TypeInfo):
 
     def propagate_attribute(self, attr: str, origin: AttributeOrigin) -> TypeInfo:
         assert origin.key == attr
+        if (
+            attr in ("shape", "nbytes")
+            and self.origin.is_device()
+            and CompileEnvironment.current().codegen_name == "triton"
+        ):
+            return TypeInfo.from_example(shape_attribute(self.fake_value, attr), origin)
         if attr in {"dtype", "device", "ndim", "shape", "T", "mT"}:
             return TypeInfo.from_example(getattr(self.fake_value, attr), origin)
         return TensorAttributeType(origin, self)
@@ -2234,6 +2424,39 @@ class TensorType(TypeInfo):
         new_fake = env.new_index_result(
             self.fake_value, new_sizes, keep_static_extents=self.origin.is_device()
         )
+        if env.logical_factory_shapes and not self.origin.is_device():
+            from .indexing_strategy import SubscriptIndexing
+
+            keys = key.unpack() if isinstance(key, SequenceType) else [key]
+            if any(
+                isinstance(k, TensorType) and k.fake_value in env.logical_factory_shapes
+                for k in keys
+            ):
+                SubscriptIndexing.with_index_lengths(
+                    new_fake,
+                    [
+                        slice(None) if isinstance(k, TileIndexType) else k.proxy()
+                        for k in keys
+                    ],
+                )
+        elif (
+            env.logical_factory_shapes
+            and (logical := env.logical_factory_shapes.get(self.fake_value)) is not None
+        ):
+            # A device subscript that inserts unit axes is traced as
+            # hl.subscript and does not pass through ATen's view kernels.
+            keys = key.unpack() if isinstance(key, SequenceType) else [key]
+            sizes = iter(logical)
+            shape = []
+            for entry in keys:
+                if isinstance(entry, LiteralType) and entry.value is None:
+                    shape.append(1)
+                elif isinstance(entry, SliceType) and entry.proxy() == slice(None):
+                    shape.append(next(sizes))
+                else:
+                    break
+            else:
+                env.logical_factory_shapes[new_fake] = torch.Size([*shape, *sizes])
 
         return TensorType(origin, new_fake)
 
@@ -2299,6 +2522,41 @@ class TensorType(TypeInfo):
                 merged = torch.empty_like(self.fake_value)
             else:
                 merged = self.fake_value.new_empty(shape)
+            if not host and env.logical_factory_shapes and same_shape:
+                logical = env.logical_factory_shapes
+                if self.fake_value in logical or other.fake_value in logical:
+                    left = logical.get(self.fake_value, self.fake_value.shape)
+                    right = logical.get(other.fake_value, other.fake_value.shape)
+                    # Type both branches of a test on a merged size. The FX
+                    # trace will supply the actual scalar on the taken path.
+                    # Reuse the symbol across typing passes. Otherwise
+                    # v and v.size(0) can name different unknown lengths
+                    # at the same view of a branch result.
+                    sizes = [
+                        env.cached_create_unbacked_symint(
+                            (
+                                "logical_size",
+                                ExtendedAST.current()[-1],
+                                var_name,
+                                i,
+                                width,
+                            ),
+                            hint=width,
+                        )
+                        if isinstance(width, int) and not env.known_equal(a, b)
+                        else a
+                        for i, (width, a, b) in enumerate(
+                            zip(shape, left, right, strict=True)
+                        )
+                    ]
+                    for length, width, a, b in zip(
+                        sizes, shape, left, right, strict=True
+                    ):
+                        if isinstance(length, torch.SymInt) and isinstance(width, int):
+                            env.logical_widths[length._sympy_()] = width
+                            if isinstance(a, int) and isinstance(b, int):
+                                env.logical_choices[length._sympy_()] = (a, b)
+                    logical[merged] = torch.Size(cast("list[int]", sizes))
             if host:
                 env.register_tensor_storage_join(
                     merged,
@@ -2412,6 +2670,12 @@ class TensorAttributeType(TypeInfo):
         *,
         bound: Callable[..., object] | None = None,
     ) -> TypeInfo:
+        if attr in SHAPE_ATTRIBUTES and tensor_origin.is_device():
+            logical_tensor = tensor_for_shape_read(tensor)
+            if logical_tensor is not tensor:
+                assert isinstance(logical_tensor, torch.Tensor)
+                tensor = logical_tensor
+                bound = None
         if attr in {"dim", "ndimension"} and not (args or kwargs):
             return TypeInfo.from_example(tensor.ndim, origin)
         stride_dim_kwarg = attr == "stride" and not args and set(kwargs) == {"dim"}
@@ -2919,6 +3183,21 @@ class CallableType(LiteralType):
         if self.value is breakpoint:
             # special handling to prevent breakpoint() from being called during host-code type propagation
             return LiteralType(origin, None)
+        if (
+            self.value is len
+            and origin.is_device()
+            and len(args) == 1
+            and not kwargs
+            and isinstance(args[0], TensorType)
+            and (
+                shape := CompileEnvironment.current().logical_factory_shapes.get(
+                    args[0].fake_value
+                )
+            )
+            is not None
+        ):
+            # Python's len coerces the answer to a concrete index.
+            return TypeInfo.from_example(shape[0], origin)
         if self.value in (torch.nonzero, torch.Tensor.nonzero) and origin.is_device():
             raise exc.DataDependentOutputShapeNotSupported(op_desc="torch.nonzero")
         if self.value in (torch.split, torch.Tensor.split) and origin.is_device():
@@ -2947,16 +3226,25 @@ class CallableType(LiteralType):
             ).propagate_call(args[1:], kwargs, origin)
         if (
             self.value is getattr
-            and len(args) == 2
+            and len(args) in (2, 3)
             and not kwargs
             and isinstance(args[0], TensorType)
             and isinstance(args[1], LiteralType)
-            and args[1].value == "stride"
+            and isinstance(attr := args[1].value, str)
+            and (
+                (attr == "stride" and len(args) == 2)
+                or (
+                    attr in SHAPE_ATTRIBUTES
+                    and args[0].origin.is_device()
+                    and CompileEnvironment.current().codegen_name == "triton"
+                )
+            )
         ):
-            # ``getattr(x, "stride")`` is ``x.stride``.
+            # As for x.stride, keep a saved method tied to its tensor
+            # across typing passes, even with a default argument.
             tensor = args[0]
             return tensor.propagate_attribute(
-                "stride", AttributeOrigin(tensor.origin, "stride")
+                attr, AttributeOrigin(tensor.origin, attr)
             )
         if is_api_func(fn := self.value):
             if fn._is_device_only and origin.is_host():
@@ -5427,7 +5715,14 @@ def device_scalar_conversion(
     advertises an integer result even for a SymFloat. Neither rewrite
     implements Python's truncation. Do this in both typing and tracing.
     """
-    if len(args) != 1 or kwargs or not isinstance(value := args[0], torch.SymFloat):
+    if len(args) != 1 or kwargs:
+        return None
+    value = args[0]
+    if fn is int and isinstance(value, torch.SymInt) and _live_size(value):
+        # A device-selected size is already integral. Python's int would
+        # bind it to its backing width, also specializing subsequent reads.
+        return value
+    if not isinstance(value, torch.SymFloat):
         return None
     explicit_int = fn is int
     if explicit_int or fn is torch.sym_int:

@@ -3698,6 +3698,55 @@ class TypePropagation(ast.NodeVisitor):
         self.pop_scope()
         return functools.reduce(lambda x, y: x.merge(y), exit_scopes)
 
+    def _type_loop_lengths(self, node: ast.For | ast.While, body: LocalScope) -> bool:
+        """Join changing padded sizes and report any newly varying axes."""
+        env = CompileEnvironment.current()
+        shapes = env.logical_factory_shapes
+        if not shapes or self.device_loop_depth == 0:
+            return False
+        added = False
+        outer = self.scope.extract_locals()
+        for name, after in body.variables.items():
+            if not isinstance(after, TensorType):
+                continue
+            before = outer.get(name)
+            if not isinstance(before, TensorType):
+                continue
+            a, b = before.fake_value, after.fake_value
+            if (a not in shapes and b not in shapes) or a.ndim != b.ndim:
+                continue
+            left, right = shapes.get(a, a.shape), shapes.get(b, b.shape)
+            changed = {
+                i
+                for i, width in enumerate(a.shape)
+                if isinstance(width, int)
+                and width > 1
+                and env.known_equal(width, b.size(i))
+                and not env.known_equal(left[i], right[i])
+            }
+            if changed:
+                axes = env.loop_length_axes.setdefault(node, {}).setdefault(name, set())
+                if not changed.issubset(axes):
+                    added = True
+                    axes.update(changed)
+                body.variables[name] = before.merge(after, var_name=name)
+        return added
+
+    def _type_loop_body(self, node: ast.For | ast.While, *, device: bool) -> LocalScope:
+        body = self._loop_body(node.body)
+        if device:
+            self._type_loop_lengths(node, body)
+        # A chain of assignments like a = b; b = c can take more than
+        # two trips to propagate a width. Only repeat the ordinary
+        # second pass when another carried axis became variable.
+        while True:
+            with self.swap_scope(body):
+                if isinstance(node, ast.While):
+                    self.visit(node.test)
+                body.merge(self._loop_body(node.body))
+            if not device or not self._type_loop_lengths(node, body):
+                return body
+
     def _loop_without_steps(self, node: ast.For) -> TypeInfo:
         """A loop over a sequence known to have no element
         (``hl.static_range(0)``, ``()``) takes no step: its body is never
@@ -3867,10 +3916,9 @@ class TypePropagation(ast.NodeVisitor):
                 else contextlib.nullcontext
             )
             with _maybe_patch_tensor_factories():
-                body = self._loop_body(node.body)
-                with self.swap_scope(body):
-                    # second pass for fixed point
-                    body.merge(self._loop_body(node.body))
+                body = self._type_loop_body(
+                    node, device=node._loop_type == LoopType.DEVICE
+                )
                 orelse = self._body(node.orelse)
                 self.scope.merge_if_else(body, orelse)
         finally:
@@ -4032,11 +4080,7 @@ class TypePropagation(ast.NodeVisitor):
                     for stmt in self._statements(static_step(node, index).body):
                         self.visit(stmt)
                 return NoType(self.origin())
-        body = self._loop_body(node.body)
-        with self.swap_scope(body):
-            # second pass for fixed point
-            self.visit(node.test)
-            body.merge(self._loop_body(node.body))
+        body = self._type_loop_body(node, device=self.device_loop_depth > 0)
         orelse = self._body(node.orelse)
         self.scope.merge_if_else(body, orelse)
         return NoType(origin=self.origin())

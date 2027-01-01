@@ -18,6 +18,7 @@ from .compile_environment import _symint_sympy_expr
 from .compile_environment import _to_sympy
 from .device_function import DeviceFunction
 from .device_function import find_block_size_symbols
+from .device_function import substitute_configured_block_sizes
 from .device_ir import ForLoopGraphInfo
 from .device_ir import ReductionLoopGraphInfo
 from .device_ir import RootGraphInfo
@@ -31,6 +32,7 @@ from .per_thread_planning import fit_reduction_threads
 from .reduction_strategy import LoopedReductionStrategy
 from .reduction_strategy import PersistentReductionStrategy
 from .reduction_strategy import ReductionStrategy
+from .tensor_utils import broadcast_positions
 from .tile_strategy import BlockSizeTileStrategy
 from .tile_strategy import CompactedShape
 from .tile_strategy import DeviceLoopState
@@ -604,6 +606,11 @@ class TileStrategyDispatch:
         elif isinstance(shape, sympy.Expr):
             expr = shape
         else:
+            # A literal axis (e.g. a three-way stack) has no block to
+            # supply its physical width. Pointer broadcasts and materialized
+            # tensors must use the same power-of-two lane count.
+            if CompileEnvironment.current().codegen_name == "triton" and shape > 0:
+                shape = next_power_of_2(shape)
             return self.strategies[0].fn.literal_expr(shape)
 
         env = CompileEnvironment.current()
@@ -637,9 +644,18 @@ class TileStrategyDispatch:
             # This avoids emitting helper calls (e.g., triton_helpers.div_floor_integer)
             # in contexts that require compile-time constants such as tl.reshape shapes.
             df = DeviceFunction.current()
-            const_name = df.new_var("_SHAPE_DIM")
             # Define on host using the original expression so origins are known.
-            df.constexpr_arg_with_host_def(const_name, expr)
+            value: str | sympy.Expr = expr
+            if env.rounds_factory_width(expr):
+                # The upper bound for a factory such as BLOCK + 12 - n
+                # need not be a power of two, even when BLOCK is one.
+                fixed = substitute_configured_block_sizes(expr, df.config)
+                if isinstance(fixed, sympy.Integer):
+                    return str(next_power_of_2(max(1, int(fixed))))
+                host = HostFunction.current().sympy_expr(expr, df.config)
+                value = env.backend.dynamic_rdim_size_expr(host)
+            const_name = df.new_var("_SHAPE_DIM")
+            df.constexpr_arg_with_host_def(const_name, value)
             return const_name
 
         # Fallback: use literal expression if mapping failed
@@ -1886,6 +1902,39 @@ class TileStrategyDispatch:
 
         return "".join(parts)
 
+    def flattened_broadcast_shape(
+        self, source: ShapeLike, result: ShapeLike
+    ) -> str | None:
+        """Collapse explicit unit axes that broadcast across one flat tile.
+
+        For a result [m, n, k] stored as [mn, k], both [1, 1, k]
+        and [1, k] need exactly one leading unit axis.
+        """
+        if not any(isinstance(n, int) and n == 1 for n in source):
+            return None
+        groups = self.physical_dims(result)
+        if len(groups) == len(result):
+            return None
+        positions = dict(
+            zip(
+                broadcast_positions(CompileEnvironment.current(), source, result),
+                source,
+                strict=True,
+            )
+        )
+        changed = False
+        shape: list[int | torch.SymInt] = []
+        for group in groups:
+            present = [positions[i] for i in group if i in positions]
+            if not present:
+                shape.append(1)
+            elif len(group) > 1 and all(isinstance(n, int) and n == 1 for n in present):
+                shape.append(1)
+                changed = True
+            else:
+                shape.extend(present)
+        return self.shape_str(shape) if changed else None
+
     def broadcast_expand_dims(
         self,
         input_shape: ShapeLike,
@@ -1904,61 +1953,11 @@ class TileStrategyDispatch:
             return []
 
         env = CompileEnvironment.current()
-        src_compacted = self.compact_shape(input_shape)
-        dst_compacted = self.compact_shape(output_shape)
-
-        # Map each source compacted dim to a destination compacted dim.
-        src_to_dst: list[int] = []
-        used_dst: set[int] = set()
-        for src_dim in src_compacted:
-            match: int | None = None
-            src_bids = [env.canonical_block_id(bid) for bid in src_dim.block_ids]
-            if src_bids:
-                # Tile dim: match by canonical block_id
-                for dst_i, dst_dim in enumerate(dst_compacted):
-                    if dst_i in used_dst:
-                        continue
-                    dst_bids = [
-                        env.canonical_block_id(bid) for bid in dst_dim.block_ids
-                    ]
-                    if src_bids == dst_bids:
-                        match = dst_i
-                        break
-            else:
-                # Non-tile dim: match by size using known_equal on the
-                # original (non-compacted) shape elements.
-                for dst_i, dst_dim in enumerate(dst_compacted):
-                    if dst_i in used_dst:
-                        continue
-                    if dst_dim.block_ids:
-                        continue
-                    if len(src_dim.user_indices) == len(dst_dim.user_indices):
-                        if all(
-                            env.known_equal(input_shape[si], output_shape[di])
-                            for si, di in zip(
-                                src_dim.user_indices,
-                                dst_dim.user_indices,
-                                strict=True,
-                            )
-                        ):
-                            match = dst_i
-                            break
-            if match is None:
-                # Fallback: right-align unmatched non-tile dims
-                for dst_i in range(len(dst_compacted) - 1, -1, -1):
-                    if dst_i not in used_dst:
-                        match = dst_i
-                        break
-            assert match is not None, (
-                f"Cannot map input dim (block_ids={src_dim.block_ids}, "
-                f"size={src_dim.size_str}) into output shape {output_shape} "
-                f"from input shape {input_shape}"
-            )
-            src_to_dst.append(match)
-            used_dst.add(match)
-
-        keep = set(src_to_dst)
-        result = [":" if i in keep else "None" for i in range(len(dst_compacted))]
+        keep = set(broadcast_positions(env, input_shape, output_shape))
+        result = [
+            ":" if dim.user_indices[0] in keep else "None"
+            for dim in self.compact_shape(output_shape)
+        ]
         if all(r == ":" for r in result):
             return []
         return result

@@ -267,7 +267,18 @@ def _fake_reduce_tensor(
         new_shape[dim] = 1
     else:
         new_shape.pop(dim)
-    return torch.empty(new_shape, dtype=tensor.dtype, device=tensor.device)
+    result = torch.empty(new_shape, dtype=tensor.dtype, device=tensor.device)
+    env = CompileEnvironment.current()
+    if (
+        env.typing_root_id is not None
+        and (logical := env.logical_factory_shapes.get(tensor)) is not None
+    ):
+        env.logical_factory_shapes[result] = torch.Size(
+            1 if axis == dim else length
+            for axis, length in enumerate(logical)
+            if keep_dims or axis != dim
+        )
+    return result
 
 
 @_decorators.register_to_device_ir(reduce)

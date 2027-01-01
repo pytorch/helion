@@ -54,12 +54,14 @@ from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_sympy_expr
 from ..device_function import DeviceFunction
 from ..device_function import find_block_size_symbols
+from ..indexing_strategy import broadcast_width
 from ..inductor_lowering import to_symint
 from ..matmul_utils import emit_tl_dot_with_padding
 from ..node_masking import cached_masked_value
 from ..view_order import regrouped_literals
 from ..view_order import viewed_shape
 from .tracing_ops import _tile_mask_expr
+from .tracing_ops import broadcast_selected_singletons
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -542,8 +544,22 @@ def codegen_expand(ctx: LoweringContext, node: Node) -> object:
     val = node.meta["val"]
     assert isinstance(val, torch.Tensor)
     shape = [*val.size()]
-    # pyrefly: ignore [missing-attribute]
-    input_val = node.args[0].meta["val"]
+    source = node.args[0]
+    assert isinstance(source, Node)
+    input_val = source.meta["val"]
+    if CompileEnvironment.current().logical_widths:
+        # A physical no-op can still expand a logical singleton. Repeat
+        # its first value before exposing the other lanes to consumers.
+        widths = {}
+        for axis, size in enumerate(input_val.shape):
+            target = shape[axis + len(shape) - input_val.ndim]
+            if isinstance(size, int) and isinstance(target, int) and size != target:
+                width = broadcast_width(size, target, ctx.cg.device_function.config)
+                if width is not None:
+                    widths[axis] = width
+        tensor = broadcast_selected_singletons(
+            ctx.cg, source, tensor, node, widths=widths
+        )
     if input_val.ndim != len(shape):
         tile_strategy = ctx.cg.device_function.tile_strategy
         broadcasting = tile_strategy.broadcast_expand_dims(

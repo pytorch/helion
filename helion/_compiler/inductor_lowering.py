@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import contextvars
 import dataclasses
 import functools
 import math
@@ -111,7 +110,6 @@ from .node_masking import inductor_masked_value
 from .node_masking import mask_node_inputs
 from .scalar_expressions import OrderedFloat
 from .tensor_utils import exact_tensor_factories
-from .tensor_utils import sizes_tell_dims_apart
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1061,34 +1059,6 @@ def strip_unused_inputs(
     return [*seen_names], tuple(input_slots)
 
 
-# While the lowerings of a kernel's graphs are prepared: the placeholders of
-# the nested graphs with the nodes of the outer graphs that they stand for,
-# and the ``for`` loops and branches with the graphs of their bodies.
-_OUTER_NODES: contextvars.ContextVar[dict[torch.fx.Node, torch.fx.Node] | None] = (
-    contextvars.ContextVar("_OUTER_NODES", default=None)
-)
-_NESTED_GRAPHS: contextvars.ContextVar[
-    dict[torch.fx.Node, list[torch.fx.Graph]] | None
-] = contextvars.ContextVar("_NESTED_GRAPHS", default=None)
-
-
-@contextlib.contextmanager
-def outer_nodes_of_placeholders(
-    outer_nodes: dict[torch.fx.Node, torch.fx.Node],
-    nested_graphs: dict[torch.fx.Node, list[torch.fx.Graph]],
-) -> Iterator[None]:
-    """Inside the block ``create_extra_node`` knows the node of the outer
-    graph that each placeholder of a nested graph stands for, and the graphs
-    that each ``for`` loop and each branch of ``nested_graphs`` runs."""
-    outer = _OUTER_NODES.set(outer_nodes)
-    nested = _NESTED_GRAPHS.set(nested_graphs)
-    try:
-        yield
-    finally:
-        _NESTED_GRAPHS.reset(nested)
-        _OUTER_NODES.reset(outer)
-
-
 def create_extra_node(
     original_node: torch.fx.Node,
     buffer: ComputedBuffer,
@@ -1096,11 +1066,7 @@ def create_extra_node(
 ) -> torch.fx.Node:
     """When inductor lowerings produce multiple buffers,
     we add extra nodes to maintain a 1:1 mapping between fx nodes and buffers."""
-    from ..language._tracing_ops import _for_loop
-    from ..language._tracing_ops import _for_loop_step
-    from ..language._tracing_ops import _if
     from ..language._tracing_ops import _inductor_lowering_extra
-    from ..language._tracing_ops import _while_loop
 
     graph = original_node.graph
     with graph.inserting_before(original_node):
@@ -1111,66 +1077,11 @@ def create_extra_node(
             {},
             name=f"{original_node.name}_extra",
         )
-    # The buffer's own sizes.  Padded to powers of two, as the sizes of a
-    # factory that the kernel calls are, a buffer of three elements had a
-    # value of four, and a ``_mask_to`` of it found no block of that size.
-    # Not where the sizes of the buffer, or of a value it is computed from,
-    # do not tell their dims apart (``sizes_tell_dims_apart``): an operand
-    # of such a value may stand at the wrong one of two dims of one size.
-    # A variance of it is stopped today by an accident of the padding: the
-    # sum of its mean keeps the reduced dim, R x 1, and the padded value of
-    # that buffer fails the broadcast check of the squared deviations
-    # against the value (a ``ShapeMismatch``) where R is no power of two.
-    # The padded value stays there, so that the kernel stops as it did.
-    # Every value below the buffer is asked, not its inputs alone: a
-    # reduction of such a value has lost the dim of the repeated size, and
-    # what is computed from it is as wrong as the value.  The walk crosses
-    # the graphs (``outer_nodes_of_placeholders``):
-    # - a value that a ``for`` loop or a branch assigns is computed in the
-    #   body: every value of the graphs that the loop or the branch runs is
-    #   asked, whichever of them the assigned one is computed from;
-    # - a value that a nested graph is handed is followed to the node of the
-    #   outer graph that it stands for.  A loop carries a value from one
-    #   iteration to the next, and that value's update is in the loop's own
-    #   body, so every value of the placeholder's graph is asked as well.
-    # A ``while`` loop is not entered, and a placeholder may have no known
-    # outer node: what the value is computed from is then not known either,
-    # and the padded value stays.
+    # Keep the logical sizes of intermediate results, including repeated
+    # extents. Rounding even one of them to the physical lane count loses
+    # its reduction mask (e.g. for a variance's squared deviations).
     sizes = [*map(to_symint, buffer.get_size())]
-    shapes: list[Sequence[object]] = [sizes]
-    outer_nodes = _OUTER_NODES.get() or {}
-    nested_graphs = _NESTED_GRAPHS.get() or {}
-    followed = True
-    pending = [*input_nodes]
-    seen: set[torch.fx.Node] = set()
-    while pending:
-        below = pending.pop()
-        if below in seen:
-            continue
-        seen.add(below)
-        if below.target in (_for_loop, _for_loop_step, _if):
-            if below in nested_graphs:
-                for graph in nested_graphs[below]:
-                    pending.extend(graph.nodes)
-            else:
-                followed = False
-        elif below.target is _while_loop:
-            followed = False
-        if isinstance(value := below.meta.get("val"), torch.Tensor):
-            shapes.append([*value.shape])
-            if below.op == "placeholder":
-                if below in outer_nodes:
-                    pending.append(outer_nodes[below])
-                    pending.extend(below.graph.nodes)
-                else:
-                    followed = False
-        pending.extend(below.all_input_nodes)
-    exact = (
-        exact_tensor_factories()
-        if followed and all(map(sizes_tell_dims_apart, shapes))
-        else contextlib.nullcontext()
-    )
-    with proxy_tensor.disable_proxy_modes_tracing(), exact:
+    with proxy_tensor.disable_proxy_modes_tracing(), exact_tensor_factories():
         node.meta["val"] = torch.empty(
             # pyrefly: ignore [no-matching-overload]
             sizes,
@@ -1297,6 +1208,12 @@ class InductorLowering(Lowering):
         def visit(n: torch.fx.Node) -> None:
             ast_val = cast("ast.AST", ctx.env[n])
             if isinstance(fake_val := n.meta["val"], torch.Tensor):
+                if scan_inputs:
+                    ast_val = scan_inputs.get(n, ast_val)
+                if selected_inputs and fake_val.ndim:
+                    from .triton.tracing_ops import broadcast_selected_singletons
+
+                    ast_val = broadcast_selected_singletons(ctx.cg, n, ast_val, node)
                 ast_val = backend.numeric_pointwise_operand(
                     ast_val, fake_val.dtype, node.target, device_function
                 )
@@ -1321,9 +1238,23 @@ class InductorLowering(Lowering):
                 # The expands_broadcast_dims() check lets FlyDSL skip the
                 # Triton-style [None, :] expand its per-thread vectors don't need.
                 if (
+                    0 < fake_val.ndim <= ndim
+                    and isinstance(self, PointwiseLowering)
+                    and backend.flattened_tile_shares_one_index()
+                    and (
+                        compact := tile_strategy.flattened_broadcast_shape(
+                            fake_val.shape, output_shape
+                        )
+                    )
+                    is not None
+                ):
+                    ast_val = expr_from_string(
+                        backend.reshape_expr("{tensor}", compact), tensor=ast_val
+                    )
+                elif (
                     fake_val.ndim < ndim
                     and fake_val.ndim > 0
-                    and CompileEnvironment.current().backend.expands_broadcast_dims()
+                    and backend.expands_broadcast_dims()
                 ):
                     expand = tile_strategy.broadcast_expand_dims(
                         tuple(fake_val.shape), output_shape
@@ -1352,12 +1283,27 @@ class InductorLowering(Lowering):
 
         device_function: DeviceFunction = ctx.cg.device_function
         tile_strategy = device_function.tile_strategy
-        backend = CompileEnvironment.current().backend
+        env = CompileEnvironment.current()
+        backend = env.backend
         output_shape: tuple[int | torch.SymInt, ...] = tuple(
             map(to_symint, self.buffer.get_size())
         )
         ndim: int = len(output_shape)
         input_asts: list[ast.AST] = []
+        selected_inputs = bool(env.logical_widths) and env.has_padded_factories
+        broadcast = (
+            (env.has_scan_or_gather or selected_inputs)
+            and env.codegen_name == "triton"
+            and isinstance(self, PointwiseLowering)
+            and len(self.input_names) > 1
+            and torch.Tag.pointwise in getattr(node.target, "tags", ())
+        )
+        selected_inputs = selected_inputs and broadcast
+        scan_inputs = None
+        if broadcast and env.has_scan_or_gather:
+            from .triton.tracing_ops import broadcast_scan_inputs
+
+            scan_inputs = broadcast_scan_inputs(ctx, node)
         for source in self.input_nodes(node):
             visit(source)
         assert len(input_asts) == len(self.input_names)
@@ -2234,7 +2180,14 @@ class ReductionLowering(InductorLowering):
             emitter.record_reduction(state)
         from .reduction_strategy import PersistentReductionStrategy
 
-        if isinstance(strategy, PersistentReductionStrategy):
+        # The bound of BLOCK + c - n can simplify to BLOCK itself. A
+        # tile mask still doesn't cover the independently selected size.
+        if isinstance(strategy, PersistentReductionStrategy) or (
+            env.logical_widths
+            and not env.block_sizes[strategy.block_index].reduction
+            and isinstance(width := repr_input.size(dims[0]), torch.SymInt)
+            and width._sympy_() in env.logical_widths.values()
+        ):
             output_name = self._mask_padded_range_lanes(
                 ctx,
                 node,
@@ -2316,6 +2269,7 @@ class ReductionLowering(InductorLowering):
         (``Backend.mask_padded_range_lanes``).  ``codegen`` takes reductions
         of one tensor input, whose fake value ``fake_input`` is.
         """
+        from .indexing_strategy import codegen_padding
         from .inductor_lowering_extra import padded_range_lengths
 
         (value,) = [
@@ -2323,16 +2277,38 @@ class ReductionLowering(InductorLowering):
             for arg in node.all_input_nodes
             if isinstance(arg.meta["val"], torch.Tensor)
         ]
-        lengths = padded_range_lengths(value, fake_input.ndim)
-        if (length := lengths[dim]) is None or block_size == length:
+        physical_dims = None
+        if CompileEnvironment.current().codegen_name == "triton":
+            fn = ctx.cg.device_function
+            physical_dims = fn.tile_strategy.physical_dims(fake_input.shape)
+            lengths = codegen_padding(value, fn, physical_dims=physical_dims)
+        else:
+            lengths = padded_range_lengths(value, fake_input.ndim)
+        if (
+            lengths is None
+            or len(lengths) != fake_input.ndim
+            or (length := lengths[dim]) is None
+            or block_size == length
+        ):
             return input_name
         identity = Reduction.default_accumulator(
             reduction.reduction_type, reduction.src_dtype
         )
         # A scalar, as ``add_input_mask`` asserts of every reduction.
         assert isinstance(identity, (bool, int, float))
-        masked = CompileEnvironment.current().backend.mask_padded_range_lanes(
-            input_name, length, dim, fake_input.ndim, constant_repr(identity)
+        backend = CompileEnvironment.current().backend
+        # The reduction strategy works on physical axes. A mask with the
+        # logical rank would broadcast the operand back out before reducing.
+        rank = fake_input.ndim
+        if physical_dims is not None:
+            dim = next(i for i, axes in enumerate(physical_dims) if dim in axes)
+            rank = len(physical_dims)
+        masked = (
+            backend.where_expr(length, input_name, constant_repr(identity))
+            if isinstance(length, str)
+            else backend.mask_padded_range_lanes(
+                input_name, length, dim, rank, constant_repr(identity)
+            )
         )
         if masked is None:
             return input_name
