@@ -8,11 +8,13 @@ registers, a per-block scale epilogue) renders under one config and the whole mo
   alone;
 * a partial last N tile (N = 320 under 128-wide N tiles): the bound checks of the last tile's columns.
 
-An operand that is cast ahead of its transpose is zero past the end of a partial tile in any dtype.
+An operand that is cast ahead of its transpose is zero past the end of a partial tile in any dtype, and so is
+one whose last operation is the rounding to 16 bits, or an addition in FP32.
 """
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -32,6 +34,7 @@ from helion._testing.cute_sm120 import sm120_render_target
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from helion.runtime.kernel import BoundKernel
@@ -178,3 +181,125 @@ def test_nothing_past_the_end_reaches_the_product(dtype: torch.dtype) -> None:
     assert config.config["cute_mma_dag"] == "warp"
     out = bound.compile_config(config)(x, w, dtype)
     assert torch.equal(out, x.float() @ (w.float() - 3).T)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _inverse(x: torch.Tensor, f: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """(f / x) @ b"""
+    out = torch.empty([*x.shape[:2], b.size(2)], dtype=x.dtype, device=x.device)
+    for g, m, n in hl.tile(out.shape):
+        row = f[g, m].float().reshape([g, m, 1])
+        out[g, m, n] = torch.bmm((row / x[g, m, :].float()).to(x.dtype), b[g, :, n])
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _inverse_or_one(x: torch.Tensor, f: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """torch.where(f == 1, 1 / x, 1) @ b"""
+    out = torch.empty([*x.shape[:2], b.size(2)], dtype=x.dtype, device=x.device)
+    for g, m, n in hl.tile(out.shape):
+        chosen = (f[g, m].float() == 1).reshape([g, m, 1])
+        left = torch.where(chosen, (1 / x[g, m, :].float()).to(x.dtype), 1.0)
+        out[g, m, n] = torch.bmm(left, b[g, :, n])
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _inverse_product(x: torch.Tensor, k: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """(1 / (x @ k.T)) @ b"""
+    out = torch.empty([x.size(0), b.size(1)], dtype=torch.float32, device=x.device)
+    for m in hl.tile(x.size(0)):
+        acc = hl.zeros([m, b.size(1)], dtype=torch.float32)
+        for t in hl.tile(k.size(0)):
+            product = (x[m, :] @ k[t, :].T).float()
+            acc = torch.addmm(acc, (1 / product).to(x.dtype), b[t, :])
+        out[m, :] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shifted_log(x: torch.Tensor, f: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """(log(x) + f) @ b in FP32"""
+    out = torch.empty([x.size(0), b.size(1)], dtype=torch.float32, device=x.device)
+    for m, n in hl.tile(out.shape):
+        left = torch.log(x[m, :].float()) + f[m].float()[:, None]
+        out[m, n] = left @ b[:, n].float()
+    return out
+
+
+# Each kernel, the K of its product, what it computes, and the shapes of its arguments.
+_COMPUTED: dict[
+    helion.Kernel, tuple[int, Callable[..., torch.Tensor], list[tuple[int, ...]]]
+] = {
+    _inverse: (
+        17,
+        lambda x, f, b: (f[..., None] / x) @ b,
+        [(3, 129, 17), (3, 129), (3, 17, 100)],
+    ),
+    _inverse_or_one: (
+        17,
+        lambda x, f, b: torch.where(f[..., None] == 1, 1 / x, 1) @ b,
+        [(3, 129, 17), (3, 129), (3, 17, 100)],
+    ),
+    _inverse_product: (
+        17,
+        lambda x, k, b: (1 / (x @ k.T)) @ b,
+        [(70, 32), (17, 32), (17, 64)],
+    ),
+    _shifted_log: (
+        24,
+        lambda x, f, b: (torch.log(x) + f[:, None]) @ b,
+        [(128, 24), (128,), (24, 128)],
+    ),
+}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("kernel", _COMPUTED, ids=lambda kernel: kernel.name)
+def test_a_computed_operand_is_masked_past_the_end_of_k(
+    kernel: helion.Kernel, dtype: torch.dtype, tmp_path: Path
+) -> None:
+    # An MMA multiplies 16 elements of K at once, 32 for a K of 17. Past the 17th, x loads
+    # as zeros, and 1 / x is inf. The rounding to 16 bits is left to the instruction that
+    # packs two values, and the mask after it was left out as well:
+    #     md_v_5 = cutlass.Float32(md_v_4) if ... < 17 else cutlass.Float32(0.0)
+    # Every output was NaN, a sum with inf times a zero of b. The torch.where of 16-bit
+    # values is rounded there too, and the product of products in pairs of registers. An
+    # operand in FP32 lost its mask where one instruction adds two elements:
+    #     md_v_2, md_v_3 = cute.arch.add_packed_f32x2((md_v, md_v_1), (md_a, md_a))
+    k, _, shapes = _COMPUTED[kernel]
+    args = tuple(torch.empty(shape, dtype=dtype) for shape in shapes)
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(args)
+        config = bound.config_spec.default_config()
+        assert config.config["cute_mma_dag"] == "warp"
+        code = bound.to_code(config)
+    fill = r"= (?:cutlass\.Float32\(\w+\)|\w+) if (.*) else cutlass\.Float32\(0"
+    assert f"< {k}" in "".join(re.findall(fill, code))
+    compile_offline(bound, args, code, tmp_path)
+
+
+def test_an_operand_on_whole_tiles_is_not_masked() -> None:
+    x = torch.empty((3, 128, 64), dtype=torch.bfloat16)
+    args = x, x[..., 0], torch.empty((3, 64, 128), dtype=torch.bfloat16)
+    with gb300_target(), forbid_cuda_work():
+        bound = _inverse._bind_isolated(args)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "mma_bf16(" in code
+    assert " else cutlass.Float32(0" not in code
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("kernel", _COMPUTED, ids=lambda kernel: kernel.name)
+def test_no_element_past_the_end_of_k_is_multiplied(
+    kernel: helion.Kernel, dtype: torch.dtype
+) -> None:
+    _, value, shapes = _COMPUTED[kernel]
+    args = [torch.randint(1, 3, s, device=DEVICE, dtype=dtype) for s in shapes]
+    bound = kernel.bind(tuple(args))
+    config = bound.config_spec.default_config()
+    assert config.config["cute_mma_dag"] == "warp"
+    out = bound.compile_config(config)(*args)
+    expected = value(*(arg.double() for arg in args)).to(out.dtype)
+    torch.testing.assert_close(out, expected, rtol=0.01, atol=0)
