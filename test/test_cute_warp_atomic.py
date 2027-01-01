@@ -187,8 +187,9 @@ def test_every_emitted_atomic_helper_is_a_write_of_its_tensor() -> None:
 @pytest.mark.parametrize("width", [1, 2])
 @pytest.mark.parametrize("warp", [False, True], ids=["cute_arch", "warp"])
 def test_a_thread_takes_the_tickets_of_two_elements(warp: bool, width: int) -> None:
-    """A thread takes both tickets of one element before those of the other.  Between
-    the threads a barrier orders the two atomics, as something reads the tickets."""
+    """A thread takes both tickets of one element before those of the other, unless the
+    two are a packet.  Between the threads a barrier orders the two atomics, as something
+    reads the tickets."""
     args = (
         torch.empty(1027, dtype=torch.int32),
         torch.empty(1027, dtype=torch.bool),
@@ -206,6 +207,10 @@ def test_a_thread_takes_the_tickets_of_two_elements(warp: bool, width: int) -> N
     kernel = code[code.index("def _helion_") :]
     assert kernel.count("fetch_add" if warp else "arch.atomic_add") == 2, code
     assert kernel.count("sync_threads") == 1, code
+    # Behind the barrier the lanes of a packet start over.
+    assert ("for vec_lane_0 in " in kernel.split("sync_threads")[1]) == (width > 1), (
+        code
+    )
 
 
 # Nine cases: the counts end in one partial warp (8), in a partial warp
@@ -252,6 +257,9 @@ def test_warp_atomic_tickets(count: int, block: int, threads: int, width: int) -
             rtol=0,
         )
         assert bool(torch.all(first[selected] < second[selected]))
+        if width > 1 and count <= block and count_for_expert:
+            # The lanes of a packet take all of the block's first tickets first.
+            assert first[selected].max() < second[selected].min()
         zeros = (indices == expert) & ~increments
         assert bool(torch.all(first[zeros] <= second[zeros]))
         assert bool(torch.all(first[zeros] >= start))

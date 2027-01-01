@@ -197,6 +197,9 @@ KERNEL_DEF_PASS_NAMES = [
     "fixed_point_fold",
     # After every pass that knows ``cute.arch.atomic_add`` by name.
     "lower_half_atomics",
+    # A barrier among the lanes of a packet, run once for all: behind every pass that
+    # reads these lanes as one loop.
+    "split_lanes_at_barriers",
     # Last, over final names: the sine and the cosine of one value.
     "share_sincos",
 ]

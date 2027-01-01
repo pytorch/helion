@@ -1657,6 +1657,23 @@ def _try_hoist_one_vloop(
             continue
         phase = scalar_phase(i)
         phase_scalars.setdefault(phase, []).append(i)
+    for phase, barriers in enumerate(
+        barriers_inside if facts.elements_proven_apart() else ()
+    ):
+        # The loop that folds the next reduce comes behind these statements, and runs
+        # the barrier again.  So here it is only for one of them that accesses memory.
+        # (Where an element has a second name, a barrier orders more than it is for:
+        # ``split_lanes_at_barriers.py``.)
+        scalars = phase_scalars.get(phase, [])
+        last = max(
+            (
+                j
+                for j in scalars
+                if not is_barrier(body[j]) and not _is_register_work([body[j]], [])
+            ),
+            default=-1,
+        )
+        phase_scalars[phase] = [j for j in scalars if j < last or j not in barriers]
 
     # Emit phase 0 scalars (before first reduce).
     for j in sorted(phase_scalars.get(0, [])):
@@ -2012,9 +2029,10 @@ def _barriers_of_the_lanes(
     reduces: Sequence[int],
     memory: MemoryFacts,
 ) -> tuple[list[set[int]], set[int]]:
-    """Where the barriers of the lane body ``body`` run once more: those that a fold loop
-    needs at their place in it, for each of the fold loops of the statements ``loops``
-    (one for each of ``reduces``), and the fold loops that need one behind them.
+    """Where a barrier of the lane body ``body`` runs beside its place ahead of a fold
+    loop: those that a fold loop needs at their place in it, for each of the fold loops of
+    the statements ``loops`` (one for each of ``reduces``), and the fold loops that need
+    one behind them.
 
     A barrier is the same in every lane, and what is runs ahead of the fold loop of the
     next reduce.  There it does not part the lanes' accesses.  Of an update in place
@@ -2025,9 +2043,10 @@ def _barriers_of_the_lanes(
             (x.iterator + ... + cutlass.Int32(indices_0) * ...).store(cutlass.BFloat16(load))
             _helion_vfold_acc_0 = _helion_vfold_acc_0 + cutlass.Float32(load)
     a thread loaded elements that another one had stored already (128 threads: 331 of
-    262,144 elements wrong on a B200).  So a barrier runs in every lane too where it
-    stands between two accesses of the loop that may touch the same memory, one of them
-    a write (``_writes_and_accesses``).
+    262,144 elements wrong on a B200).  So a barrier runs in the loop where it stands
+    between two accesses of the loop that may touch the same memory, one of them a write
+    (``_writes_and_accesses``).  Later ``split_lanes_at_barriers`` cuts the loop there, so
+    that it runs once for all lanes.
 
     Nor does it part what the lanes access ahead of it from what follows the loop: the
     next tile's store of what they load, any access behind an acquire,
@@ -3526,9 +3545,17 @@ def hoist_warp_reduce_from_vloop(
         body, unfoldable_vec_lanes or set(), own_block_sites or {}, kept_reason
     )
     record = _LiftedRefusals(own_block_sites or {})
+    # (an argument may be called ``_helion_vfold_acc_0``)
+    names = set().union(*(names_read(stmt) | names_written(stmt) for stmt in body))
+    names |= {(rename_groups or {}).get(name, name) for name in names}
+    taken = [
+        int(number)
+        for name in names
+        for number in re.findall(r"^_helion_vfold_\w+_(\d+)$", name)
+    ]
     new_body = _hoist_in_body(
         body,
-        [0],
+        [max(taken, default=-1) + 1],
         running_sum_accumulators or set(),
         unfoldable_vec_lanes or set(),
         reduce_input_dtypes or {},

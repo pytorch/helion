@@ -349,7 +349,9 @@ def _indent(line: str) -> int:
 def _assert_barrier_between_the_scalar_store_and_the_atomic(code: str) -> None:
     """The store of ``out`` is a scalar store inside the V-loop again, and the
     barrier pass put a block-wide barrier between it and the atomic that the
-    row threads issue for the tile's first row; the flush is gone."""
+    row threads issue for the tile's first row; the flush is gone.  The barrier
+    runs once for the packet, between a V-loop of the stores and one of the
+    atomics (``split_lanes_at_barriers``)."""
     assert "_cute_store_u32_vec(out.iterator" not in code
     assert "_tile_store_vals" not in code
     body = _vloop_body(code)
@@ -360,7 +362,12 @@ def _assert_barrier_between_the_scalar_store_and_the_atomic(code: str) -> None:
     assert body.count("cute.arch.sync_threads()") == 1
     store_line = _line_of(body, store)
     assert store_line.strip().startswith("(out.iterator")
-    assert _indent(_line_of(body, barrier)) == _indent(store_line)
+    loops = [
+        match.start()
+        for match in re.finditer(r"for \w+ in cutlass.range_constexpr", body)
+    ]
+    assert len(loops) == 1 and barrier < loops[0] < atomic
+    assert _indent(_line_of(body, barrier)) == _indent(_line_of(body, loops[0]))
     # The input load precedes every effect and keeps its packet.
     assert "cute.arch.load(x.iterator" in code
 

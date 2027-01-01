@@ -2680,6 +2680,20 @@ def _hoist_reload_barriers(s: _KernelDefState) -> None:
     )
 
 
+def _split_lanes_at_barriers(s: _KernelDefState) -> None:
+    from ..lane_memory_order import device_memory_facts
+    from ..split_lanes_at_barriers import split_lanes_at_barriers
+
+    split_lanes_at_barriers(
+        s.definition.body,
+        _global_tensor_names(s),
+        stores_are_apart=lambda: device_memory_facts(
+            s.fn, s.ctx.proven_disjoint_tensor_pairs, s.definition.body
+        ).elements_proven_apart(),
+        new_var=s.ctx.new_var,
+    )
+
+
 def _owner_epilogue(s: _KernelDefState) -> None:
     from ..owner_epilogue import owner_epilogue
 
@@ -3947,6 +3961,13 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _lower_half_atomics,
         # Behind every pass that knows ``cute.arch.atomic_add`` by name: the lane
         # splits, the packets of adds and the stores that it orders.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "split_lanes_at_barriers",
+        _always,
+        _split_lanes_at_barriers,
+        # Behind every pass that reads the lanes of a packet as one loop.
         requires=(RENAMED,),
     ),
     KernelDefPass(

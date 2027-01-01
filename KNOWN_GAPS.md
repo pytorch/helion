@@ -10154,7 +10154,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   (`helion/_compiler/cute/lane_loops/`), for two accesses of one element by
   different lanes, one of them a store, where each has a mask or a test of
   the lane's own index or one address does not depend on the lane. Also
-  two atomics that take tickets from one counter.
+  two atomics that take tickets from one counter. Not where the lanes are
+  those of one packet and their loop is cut at a barrier between the two
+  (`helion/_compiler/cute/split_lanes_at_barriers.py` says which ones are).
 - What is wrong: a thread runs both accesses for one lane before the next
   lane, where the program makes the first one for the whole tile. The lane
   that stores can come ahead of a lane that has to load before it.
