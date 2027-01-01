@@ -136,8 +136,10 @@ scalar; what the syntax cannot show is assumed, and listed last.
 - The parameters.  ``constexpr_parameters`` are the ``cutlass.Constexpr``
   ones, constants when the kernel is traced; the others are runtime
   values, tensors among them, two of which may be one tensor.  No
-  parameter takes a value from ``constants`` (a host literal of the same
-  name need not be what the launch passes) or counts as an integer index
+  parameter takes a value from ``constants`` (which has one for a
+  constexpr parameter whose host variable is bound once, to a literal: the
+  pass reads the parameter as it does the others) or counts as an integer
+  index
   (it may be a coordinate that takes a view), a constexpr parameter is a
   constant of unknown value, and one the kernel assigns is unknown
   wherever it is read.
@@ -547,8 +549,8 @@ def pair_lane_math(
     )
     values = _definitions(body, integers, walked)
     for name, value in (constants or {}).items():
-        # (no parameter: ``constants`` may hold a host literal of the same
-        # name, which need not be the value the launch passes)
+        # (no parameter: a constexpr one is a constant of unknown value
+        # here, also where ``constants`` has its host literal)
         if name in occupied and name not in values and name not in known_parameters:
             values[name] = [ast.Constant(value=value)]
     # The tensors the caller passes: what the kernel stores into one under

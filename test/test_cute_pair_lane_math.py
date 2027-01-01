@@ -3523,12 +3523,72 @@ def _scaled_by_a_tunable_and_an_argument(x: torch.Tensor, n: int) -> torch.Tenso
     return out
 
 
+@helion.kernel(backend="cute", autotune_effort="none")
+def _scaled_by_a_tunable(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    factor = hl.register_tunable("factor", EnumFragment((3, 5)))
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def test_a_tunable_bound_once_has_its_choice_for_a_static_value() -> None:
+    with (
+        mock_cuda_unavailable(),
+        forbid_native_compile(),
+        patch.object(
+            pair_lane_math, "pair_lane_math", wraps=pair_lane_math.pair_lane_math
+        ) as wrapped,
+    ):
+        bound = cpu_bind(_scaled_by_a_tunable, (torch.empty(1 << 14),))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "factor: cutlass.Constexpr" in code and "factor = 3\n" in code, code
+    (call,) = wrapped.call_args_list
+    assert call.kwargs["constants"]["factor"] == 3
+
+
+@helion.kernel(backend="cute", autotune_effort="none")
+def _scaled_beside_a_literal_of_a_generated_name(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * 3.0
+    _NUM_SM = 0
+    return out
+
+
+def test_a_literal_beside_a_generated_binding_is_no_static_value() -> None:
+    # A persistent kernel takes ``_NUM_SM`` as a constexpr parameter, which
+    # the generated host code binds to the device's SM count ahead of the
+    # launch: the kernel's own literal for that name is a second binding.
+    with (
+        mock_cuda_unavailable(),
+        forbid_native_compile(),
+        patch.object(
+            pair_lane_math, "pair_lane_math", wraps=pair_lane_math.pair_lane_math
+        ) as wrapped,
+    ):
+        bound = cpu_bind(
+            _scaled_beside_a_literal_of_a_generated_name, (torch.empty(1 << 14),)
+        )
+        config = bound.config_spec.default_config().config
+        code = bound.to_code(
+            bound.config_spec.normalized_config(
+                helion.Config(**(dict(config) | {"pid_type": "persistent_interleaved"}))
+            )
+        )
+    assert "_NUM_SM: cutlass.Constexpr" in code, code
+    assert "_NUM_SM = helion.runtime.get_num_sm(" in code, code
+    (call,) = wrapped.call_args_list
+    assert "_NUM_SM" not in call.kwargs["constants"]
+
+
 def test_the_pass_is_told_which_parameters_are_constexpr() -> None:
     # The tunable reaches the kernel as a ``cutlass.Constexpr`` parameter
-    # and ``n`` as a runtime one.  ``constexpr_values`` has the host's last
-    # literal for both names (1), which is not what the launch passes, so
-    # the pass is given the kinds of the parameters and takes no value for
-    # either.
+    # and ``n`` as a runtime one.  The host's last literal for both names
+    # (1) is not what the launch passes: ``constexpr_values`` has neither
+    # (the kernel binds the tunable twice, and a runtime parameter has no
+    # static value), and the pass is given the kinds of the parameters and
+    # takes no value for either.
     args = (torch.empty(1 << 14), 2)
     with (
         mock_cuda_unavailable(),
@@ -3543,6 +3603,7 @@ def test_the_pass_is_told_which_parameters_are_constexpr() -> None:
     (call,) = wrapped.call_args_list
     assert {"factor", "n"} <= call.kwargs["parameters"]
     assert call.kwargs["constexpr_parameters"] == frozenset({"factor"})
+    assert not {"factor", "n"} & call.kwargs["constants"].keys()
 
 
 def _cute_exp_f32x2_parts(x: torch.Tensor) -> torch.Tensor:

@@ -72,6 +72,7 @@ without one a location before the next entry runs (``_locate_statements``).
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import dataclasses
 from typing import TYPE_CHECKING
 from typing import Any
@@ -86,7 +87,9 @@ from torch.utils._sympy.symbol import symbol_is_type
 
 from ...ast_extension import create_arg
 from ...ast_extension import iter_statements
+from ...ast_read_writes import binding_names
 from ...compile_environment import CompileEnvironment
+from ...device_function import ConstExprArg
 from ...device_function import NumericArgument
 from ...device_function import TensorArg
 from ...device_function import TensorDescriptorArg
@@ -147,8 +150,9 @@ class PassContext:
     # Float scalar kernel parameters (``SymFloat`` expression arguments and
     # host floats passed as numeric arguments).
     float_scalar_names: frozenset[str]
-    # Static integer value of every constexpr name: literal inlined
-    # constexpr args and host-side literal integer assignments.
+    # Static integer value of the constexpr names that have one: literal
+    # inlined constexpr args, and the constexpr parameters whose host
+    # variable is bound once, to a literal (``_collect_constexpr_values``).
     constexpr_values: dict[str, int]
     # Tensor argument -> CuTe dtype spelling, SKIPPING the tensors the backend
     # has no canonical spelling for (uint32 barrier flags): such tensors do
@@ -229,8 +233,8 @@ def _collect_constexpr_values(ctx: DeviceBodyContext) -> dict[str, int]:
     # Static integer values for constexpr names so the fusion pass can
     # resolve range(..., step=cutlass.Int32(NAME)) trip counts.  Three
     # sources: literal constexpr inlined args, host-side literal
-    # assignments to constexpr-named variables, and the inlined
-    # module-level constexpr decls.
+    # assignments to the variables constexpr parameters take, and the
+    # inlined module-level constexpr decls.
     constexpr_values = ctx.constexpr_values
     for arg in ctx.constexpr_to_inline:
         try:
@@ -238,15 +242,36 @@ def _collect_constexpr_values(ctx: DeviceBodyContext) -> dict[str, int]:
         except (TypeError, ValueError):
             continue
         constexpr_values[arg.name] = value
-    for stmt in ctx.device_function.codegen.host_statements:
-        if (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-            and isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, int)
-        ):
-            constexpr_values[stmt.targets[0].id] = stmt.value.value
+    # A ``cutlass.Constexpr`` parameter takes the host's variable of its
+    # ``host_str()`` at the launch (a tunable's choice, which the host binds
+    # as a literal), under a name of its own (``id_1`` for a variable
+    # ``id``).  That literal is the parameter's value where it is the one
+    # binding of the variable in the host's statements, generated ones
+    # included (``_NUM_SM = helion.runtime.get_num_sm(...)``), and the
+    # kernel's source binds the variable at most once (a name that only
+    # generated code binds, not at all): bound again behind the loop, the
+    # variable holds its last literal here and another value at the launch.
+    # No other name of the host has a value in the kernel (a runtime
+    # parameter takes the caller's), whatever it is spelled like.
+    host = ctx.device_function.codegen.host_statements
+    literals = {
+        stmt.targets[0].id: stmt.value.value
+        for stmt in host
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, int)
+    }
+    # (a statement counts once for a name: a literal is one of its own)
+    bound = Counter(name for stmt in host for name in binding_names(stmt))
+    source = HostFunction.current().binding_counts
+    for arg in ctx.param_args:
+        if not isinstance(arg, ConstExprArg):
+            continue
+        variable = arg.host_str()
+        if variable in literals and bound[variable] == 1 and source[variable] <= 1:
+            constexpr_values[arg.name] = literals[variable]
     return constexpr_values
 
 
@@ -2100,8 +2125,8 @@ def _pack_unrolled_lane_loads(s: _DeviceBodyState) -> None:
         PacketTensors(
             strides, alignments, dtypes, s.fn.cute_state.element_packet_policies
         ),
-        # Not the host's last literal for a parameter's name, which is not
-        # what the launch passes where the host binds the name again.
+        # The module constants alone: the pass reads no parameter's value,
+        # a constexpr one's included.
         constexpr_values={
             name: value
             for name, value in s.ctx.constexpr_values.items()

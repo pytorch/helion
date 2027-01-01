@@ -254,7 +254,8 @@ class DeviceBodyContext:
     (the CuTe ``PassContext``).  ``args`` is the kernel signature at the
     pre-rename hook; the hook returns the parameters it appends.
     ``constexpr_values`` carries the pre-rename stage's result (the static
-    integer value of every constexpr name) to the post-rename stage, and
+    integer value of each constexpr name that has one) to the post-rename
+    stage, and
     ``pass_context`` the backend's frozen facts (opaque to core).
     ``body_start`` is the index of the first statement of the traced device
     body; the statements before it are the entry markers when the backend
