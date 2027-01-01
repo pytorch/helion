@@ -5794,8 +5794,9 @@ def test_several_loads_get_a_register_transpose_of_short_packets() -> None:
 def _transposed_beside(
     x: torch.Tensor, y: torch.Tensor, axis: hl.constexpr, again: hl.constexpr
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``x + y``, ``y`` of all dims or (``axis``) one value of it for each n, each row or
-    each column, and (``again``) stored a second time in the order of ``x``."""
+    """``x + y``, ``y`` of all dims or (``axis``) one value of it for each n, each row
+    (``"2 * n, rows"``: at an index that the kernel computes) or each column, and
+    (``again``) stored a second time in the order of ``x``."""
     n, rows, columns = x.shape
     out = torch.empty([n, rows, columns], dtype=x.dtype, device=x.device)
     turned = torch.empty([n, columns, rows], dtype=x.dtype, device=x.device)
@@ -5804,6 +5805,8 @@ def _transposed_beside(
             other = y[tile_x][None, None, :]
         elif axis == "rows":
             other = y[tile_n, tile_y][:, :, None]
+        elif axis == "2 * n, rows":
+            other = y[tile_n.index * 2, tile_y][:, :, None]
         elif axis == "n":
             other = y[tile_n][:, None, None]
         else:
@@ -5818,8 +5821,9 @@ def _transposed_beside(
 def test_no_register_transpose_beside_a_tensor_that_lies_otherwise() -> None:
     """The packets of ``x`` run across the rows of a tensor in the other order, which
     then takes single values, and so do those of a vector.  Beside a load of one, two of
-    the tiles through shared memory stay of the seeds that some kernels get, and beside
-    a store into the other order, none."""
+    the tiles through shared memory stay of the seeds that some kernels get, beside one
+    of a value for each row the third as well, and beside a store into the other order,
+    none."""
     bf16, int32 = torch.bfloat16, torch.int32
     with cpu_render_target():
         for rows, columns, dtype, transposes, tile, stays in (
@@ -5828,6 +5832,7 @@ def test_no_register_transpose_beside_a_tensor_that_lies_otherwise() -> None:
             # Packets of 4 bytes along those of ``x``: half a line.
             (74, 64, bf16, 0, ([1, 32, 64], [1, 8, 8], [1, 1, 8]), True),
             # The tile of 4 KB.
+            (256, 8, bf16, 0, ([2, 128, 8], [1, 64, 1], [1, 1, 8]), False),
             (192, 8, bf16, 0, ([2, 128, 8], [1, 64, 1], [1, 1, 8]), False),
             (96, 48, int32, 5, None, False),
         ):
@@ -5839,6 +5844,7 @@ def test_no_register_transpose_beside_a_tensor_that_lies_otherwise() -> None:
                 (torch.empty(16, rows, columns, dtype=dtype), "all", False, False),
                 (torch.empty(columns, dtype=dtype), "columns", False, False),
                 (torch.empty(16, rows, dtype=dtype), "rows", False, False),
+                (torch.empty(32, rows, dtype=dtype), "2 * n, rows", False, True),
                 (twin, "all", True, False),
             ):
                 bound = cpu_bind(_transposed_beside, (x, y, axis, again))
@@ -5846,9 +5852,20 @@ def test_no_register_transpose_beside_a_tensor_that_lies_otherwise() -> None:
                     found = _register_transpose_seeds(bound)
                     assert len(found) == (transposes if alike else 0)
                 if tile:
-                    seeds = bound.config_spec.compiler_seed_configs
+                    seeds = [
+                        seed
+                        for seed in bound.config_spec.compiler_seed_configs
+                        if _is_tile_through_smem(seed)
+                    ]
                     tiles = _tiles([dict(seed.config) for seed in seeds])
-                    assert (tile in tiles) == (alike or (stays and not again))
+                    beside = axis == "rows" or (stays and not again)
+                    assert (tile in tiles) == (alike or beside)
+                    if axis == "rows" and rows != 192:
+                        # The loads of ``x`` go through the image, and none past it.  (The
+                        # last tile of 192 rows is cut: there the values for each row do.)
+                        code = bound.to_code(seeds[tiles.index(tile)])
+                        assert "_cta_image" in code
+                        assert "= (x.iterator +" not in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

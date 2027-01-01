@@ -204,9 +204,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     (``cute_staged_load``, ``_staged_tile_seeds``).  They serve rows of every
     kind, also those that take no packet and have none of the seeds above, in a
     kernel whose wrapper places none of its tensors (``addresses_are_traced``).
-    Some layout changes get one or two more, and register transposes that need the
-    same, behind the seeds of every other family (``CompilerSeeds.later_seeds``)
-    but those of plain tiles (``CuteTilePacketsHeuristic``) and of repeated rows
+    Some layout changes get one more, and register transposes that need the same,
+    behind the seeds of every other family (``CompilerSeeds.later_seeds``) but those
+    of plain tiles (``CuteTilePacketsHeuristic``) and of repeated rows
     (``CuteRepeatedRowsHeuristic``).
 
     A looped row reduction that stores its rows transposed
@@ -494,6 +494,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         device_ir: DeviceIR,
         store: BatchedLayoutStore,
         kind: str,
+        *,
+        columns: bool = False,
     ) -> bool:
         """Whether every tensor the kernel loads (``kind="load"``), or every one it
         stores (``"store"``), lies as that of ``store``'s layout change does.
@@ -501,8 +503,10 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         In ``out[z, y, x] = a[z, y, x] + b[...]`` with ``a`` contiguous along ``y`` and
         ``out`` along ``x``, the loads are alike where ``b[z, y, x]`` is contiguous along
         ``y`` as well, or ``b[z]`` is one value for the whole tile, but not with a row
-        ``b[x]`` or a column ``b[z, y]``.  Stores are alike where each is contiguous
-        along ``x``, by its strides or at a flat index (``flat_row_store``)."""
+        ``b[x]``, nor (unless ``columns``) with a column ``b[z, y]``.  Where no index is
+        ``x``, one that belongs to no tile counts as it: those of a join run along ``x``,
+        ``2 * z`` does not.  Stores are alike where each is contiguous along ``x``, by its
+        strides or at a flat index (``flat_row_store``)."""
         # The heuristics are imported while ``device_ir`` still is.
         from ....device_ir import MEMORY_OP_FACT_META
 
@@ -520,14 +524,18 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     alike = flat[1] == store.contiguous if flat else in_rows
                 else:
                     along_y = strides.get(store.other, 0)
-                    # (Rows at computed indices, those of a join, have no block.)
+                    # (With the transposes in registers that ``b[2 * z, y]`` gets from
+                    # this, a search ends level with one without them.)
                     along_x = strides.get(store.contiguous, strides.get(None, 0))
-                    alike = along_x > 1 if along_y == 1 else along_y == along_x == 0
+                    if along_y == 1:
+                        alike = along_x > 1 or (columns and along_x == 0)
+                    else:
+                        alike = along_y == along_x == 0
                 if not alike:
                     return False
         return True
 
-    # The tile of ``_staged_tile_seeds`` for rows of 16 values of 2 bytes or less.
+    # The tile of ``_staged_tile_seeds`` for rows of 8 or 16 values of 2 bytes.
     SHORT_ROW_TILE_BYTES = 4096
 
     @classmethod
@@ -548,20 +556,21 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         warps of x its sector in the second.  A shorter y or x is taken whole.  The
         values of a line follow from the item size: 64 y of bf16, 32 of fp32.
 
-        Some kernels get one or two more, returned apart, where all their stores are
-        alike (``_alike``): beside a store that lies like the loads, none was faster.
+        Some layout changes get one more, returned apart, where all stores of the kernel
+        are alike (``_alike``): beside a store that lies like the loads, a config that this
+        module adds to these was the fastest start of 3 of 21 kernels only.
 
-        Rows of ``out`` that take packets and hold 16 values of 2 bytes or fewer leave
-        such a tile 2 KB or less.  Where the loads are alike too, they get one on up to
-        two warps: two lines of y, and as many z as fill ``SHORT_ROW_TILE_BYTES``.  Rows
-        of 8 bf16: 2 z by 128 y by 8 x.  (With 4 or 8 fp32 a row, that tile is no faster
-        than the others.)  Of 3, 5, 7, ... z the last of those tiles would hold one
-        beyond the tensor, and the mask for it keeps all loads out of shared memory.
-        There it is 1 z by 256 y by 8 x, where there are 256 y and the first load along y
-        takes packets of 4 bytes.  (A single z keeps 128 y, which was up to 1.14 times as
-        fast.  Rows of 383 bf16, which load one by one, were up to 1.15 times as fast with
-        2 z by 128 y.  Loads of 4 bytes keep 4 z by 64 y: start configs without shared
-        memory were as fast as either tile.)
+        Rows of ``out`` of 8 or 16 values of 2 bytes that take packets of 16 bytes leave
+        such a tile 2 KB or less.  Where the loads are alike too, columns included, they
+        get one on up to two warps: two lines of y, and as many z as fill
+        ``SHORT_ROW_TILE_BYTES``.  Rows of 8 bf16: 2 z by 128 y by 8 x.  (With 4 or 8
+        fp32 a row, that tile is no faster than the others.)  Of 3, 5, 7, ... z the last
+        of those tiles would hold one beyond the tensor, and the mask for it keeps all
+        loads out of shared memory.  There it is 1 z by 256 y by 8 x, where there are 256
+        y and the first load along y takes packets of 4 bytes.  (A single z keeps 128 y,
+        which was up to 1.14 times as fast.  Rows of 383 bf16, which load one by one, were
+        up to 1.15 times as fast with 2 z by 128 y.  Loads of 4 bytes keep 4 z by 64 y:
+        start configs without shared memory were as fast as either tile.)
 
         Rows that take packets of 8 bytes only, such as 100 bf16, get the tiles above
         with single values, and one more with these packets: a line of y by a line of
@@ -593,7 +602,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         long.  It stays beside a store that lies otherwise (``_alike``), too.
 
         Whether a tile stages, the pass decides on the generated body.  Where it
-        refuses (a second load of ``a`` at another index), the tile loads directly.
+        refuses (a second load of ``a`` at another index), the tile loads directly.  Of a
+        tile of several z beside a column ``b[z, y]`` it may stage the column alone, as
+        it does for rows of 8 with 192 y.
 
         A thread runs its y one after another, so the kernel may not load what it
         stores (``lanes_may_reorder``): ``out[z, y, x] = a[z, y, x] + b[z, y, x]`` with
@@ -675,7 +686,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             and itemsize == 2
             and row * itemsize <= 2 * PACKET_BYTES
             and stores_alike
-            and cls._alike(env, device_ir, store, "load")
+            and cls._alike(env, device_ir, store, "load", columns=True)
         ):
             height = min(2 * line, tall)
             z = max(1, cls.SHORT_ROW_TILE_BYTES // (itemsize * row * height))
