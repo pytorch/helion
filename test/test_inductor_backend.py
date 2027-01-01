@@ -2414,6 +2414,20 @@ def check_group_variances(test: InductorBackendTestCase, backend: str) -> None:
         test.assertEqual(source.count("for tile_r"), 1)
 
 
+# One int32 holds the rank of 16 bits or 8 above an index of up to 65535, and an int64 that
+# of any other value. Each type has its own rank, each width its own loop over tile_r.
+ARG_KEYS = (
+    (torch.bfloat16, False),
+    (torch.bfloat16, True),
+    (torch.float16, False),
+    (torch.int8, False),
+    (torch.int16, False),
+    (torch.int32, False),
+    (torch.float32, False),
+    (torch.float32, True),
+)
+
+
 def check_arg_reduction_keys(test: InductorBackendTestCase, backend: str) -> None:
     """The argmax or argmin of a sum that reads a product (HelionKernel.arg_reduce()). Of
     two passes over the rdim, a max and then the first element equal to it, one fused
@@ -2436,66 +2450,35 @@ def check_arg_reduction_keys(test: InductorBackendTestCase, backend: str) -> Non
     x[5, 9] = -float("nan")
     x[6, [8, 70]] = 50.0
     x[7, [8, 70]] = -50.0
-    # A softmax has the same bits in both passes, and keeps them: the second one looks
-    # for an element that equals the max.
-    normalized = lambda x: torch.softmax(x, -1).argmax(-1)  # noqa: E731
-    one_pass, second_pass = str(2**32), r"(tmp\d+) == (?!\1\b)tmp"
+    one_pass, second_pass = str(2**32 - 1), r"(tmp\d+) == (?!\1\b)tmp"
     for looped in (False, True):
         with config.patch({"triton.persistent_reductions": not looped}):
             (source,) = test.compile(biased, x, y, tol=1e-5, backend=backend)
-            (kept,) = test.compile(normalized, x[8:], backend=backend)
-        for kernel in (source, kept):
-            test.assertEqual("for tile_r" in kernel, looped)
+        test.assertEqual("for tile_r" in source, looped)
         test.assertIn(one_pass, source)
         test.assertNotRegex(source, second_pass)
-        test.assertNotIn(one_pass, kept)
-        test.assertRegex(kept, second_pass)
     # The first NaN of a row, whatever its bits: a selection keeps those of its input.
     nans = torch.tensor([0x7FC00000, 0x7FFFFFFF], dtype=torch.int32, device=DEVICE)
     x[4, [7, 30]] = nans.view(torch.float32)
-    fn = lambda x, y: torch.where(-(x * 0.7) + y > 3, y, x).argmax(-1)  # noqa: E731
-    (source,) = test.compile(fn, x, y, backend=backend)
+    first = lambda x: (x.argmax(-1), x.argmin(-1))  # noqa: E731
+    for dtype, looped in ARG_KEYS:
+        z = x.to(dtype) if dtype.is_floating_point else (x[5:] * 40).clamp(-99, 99)
+        z = z.to(dtype)
+        with config.patch({"triton.persistent_reductions": not looped}):
+            (source,) = test.compile(first, z, tol=0, backend=backend)
+        test.assertIn(str(2**16 - 1 if dtype.itemsize <= 2 else 2**32 - 1), source)
+        test.assertNotRegex(source, second_pass)
+    # An index of more than 16 bits takes the int64.
+    z = torch.zeros(2, 65537, dtype=torch.bfloat16, device=DEVICE)
+    z[:, -1] = 1.0
+    (source,) = test.compile(first, z, tol=0, backend=backend)
     test.assertIn(one_pass, source)
-
-    # What a kernel loads, casts and selects has the same bits in both passes as well, and
-    # so have a product that no sum reads and what a search finds for a load.
-    def as_loaded(x, edges):
-        rank = torch.bucketize(x.amax(-1, True), edges)
-        scaled = (x * 0.7).clamp_min(0.1).masked_fill(x > 2, -1.0)
-        return torch.where(rank > 1, x, 0.0).argmax(-1), scaled.argmax(-1)
-
-    edges = torch.arange(4.0, device=DEVICE)
-    # (Without tuning ATen may search, in no kernel: TestBucketize.)
-    with patch.object(bucketize_lowering, "_outruns_untuned_kernel", lambda *_: False):
-        source = "".join(test.compile(as_loaded, x, edges, tol=0, backend=backend))
-    test.assertIn("binary_search(", source)
-    test.assertRegex(source, second_pass)
-    test.assertNotIn(one_pass, source)
-    # A product that it reads counts in an integer, under a mask as well, and in the
-    # index of a load: 5 * 0.7 - 2.5 is 1.0 rounded and just below 1 fused. Either makes
-    # element 7 the largest, but a max of one is no element of the other.
-    x = torch.full((64, 98), 2.0, device=DEVICE)
-    x[:, 7] = 5.0
-
-    def padded(x):
-        z = x * 0.7
-        p = F.pad(z, (1, 1))
-        i = F.pad((z - 2.5).to(torch.int32), (1, 1), value=-9)
-        return p, p - p.amax(-1, True), i.argmax(-1)
-
-    # (An integer has its own order: an argmax takes the smallest ~z.)
-    (source,) = test.compile(padded, x, tol=1e-5, backend=backend)
-    test.assertIn(" = ~tmp", source)
-
-    def gathered(x, table):
-        z = x * 0.7
-        return z, z - z.amax(-1, True), table.gather(1, (z - 2.5).long()).argmax(-1)
-
-    x[x == 2.0] = 6.5
-    table = torch.tensor([1.0, 2.0, 0.0], device=DEVICE).expand(64, 3).contiguous()
-    with config.patch(assert_indirect_indexing=False):
-        (source,) = test.compile(gathered, x, table, tol=1e-5, backend=backend)
-    test.assertIn(one_pass, source)
+    # 256 + 1 is 256 in bf16, so the first element is a max, too.
+    z = torch.full((64, 100), 256.0, dtype=torch.bfloat16, device=DEVICE)
+    one = torch.zeros_like(z)
+    one[:, 1] = 1.0
+    fn = lambda z, one: (z + one).argmax(-1)  # noqa: E731
+    test.compile(fn, z, one, expected=fn(z, one), tol=0, backend=backend)
 
 
 def check_rdims_of_one_value(test: InductorBackendTestCase, backend: str) -> None:
@@ -5158,6 +5141,63 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         )
         self.assertIn("for tile_r in hl.tile(4096):", source)
 
+    @patch.dict(os.environ, HELION_FAST_MATH="0")
+    def test_argmax_beside_a_long_softmax(self):
+        # An argmax leaves the softmax's rdim in one block, which computes x * t and its
+        # exp once: a sampling step took three loops over tile_r, and computed them in
+        # two.
+        x = torch.randn(64, 4096, device=DEVICE)
+        x[1] = float("-inf")
+        x[2, 7] = float("nan")
+        # (With an infinity, the softmax reads x * t - max and not (x - max) * t.)
+        x[3, [100, 3000]] = 9.0
+        x[3, 50] = float("-inf")
+        x[4, [100, 3000]] = -9.0
+        t = torch.tensor(0.7, device=DEVICE)
+
+        # (Nothing reads x.amin(-1) again: one reduction whose result is read is enough.)
+        def sample(x, t, scale=torch.mul):
+            p = torch.softmax(scale(x, t), -1)
+            return p, torch.argmax(p, -1), torch.argmin(x, -1), x.amin(-1)
+
+        # Each pass rounds the product: fused into t - t.amax(-1, True) in some passes and not
+        # in others, one of two equal elements got the larger probability.
+        for fn, op in (
+            (sample, "hl._mul_rn("),
+            (functools.partial(sample, scale=torch.div), "hl._div_rn("),
+        ):
+            (source,) = self.compile(fn, x, t, tol=1e-4, backend="cute")
+            self.assertNotIn("for tile_r", source)
+            self.assertEqual(source.count("torch.exp("), 1)
+            self.assertIn(op, source)
+
+        def above_least(x):
+            z = x * 0.7
+            return z - z.amin(-1, True), x.argmax(-1)
+
+        (source,) = self.compile(above_least, x, tol=1e-4, backend="cute")
+        self.assertIn("hl._mul_rn(", source)
+        # (a softmax of x itself is one reduction, online_softmax_reduce)
+        fn = lambda x: (torch.softmax(x, -1), torch.argmax(x, -1))  # noqa: E731
+        (source,) = self.compile(fn, x, tol=1e-4, backend="cute")
+        self.assertNotIn("for tile_r", source)
+        # The loop stays for a strided rdim, and beside a LayerNorm, whose loop scales
+        # what it sums: a plain sum of 4096 values of 2**117 is infinite.
+        y = torch.randn(64, 4096, device=DEVICE)
+        y[0] = 2.0**117
+
+        def normalized(y):
+            return torch.argmax(y, -1), F.layer_norm(y, [4096]), y - y.amin(-1, True)
+
+        (source,) = self.compile(normalized, y, tol=1e-4, backend="cute")
+        self.assertIn("for tile_r in hl.tile(4096):", source)
+        y = torch.randn(512, 4096, device=DEVICE)
+        fn = lambda y: (torch.softmax(y, 0), torch.argmax(y, 0))  # noqa: E731
+        # (whether Inductor splits this reduction depends on the GPU)
+        with config.patch(split_reductions=False):
+            (source,) = self.compile(fn, y, tol=1e-4, backend="cute")
+        self.assertIn("for tile_r in hl.tile(512):", source)
+
     def test_long_welford_rdim(self):
         # A LayerNorm over rdims of 1536 reads each rdim as one block, up to
         # PERSISTENT_WELFORD_RDIM: its mean, the squared deviations from it
@@ -6085,6 +6125,28 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_arg_reduction_keys(self):
         check_arg_reduction_keys(self, "cute")
 
+    def test_long_arg_reductions_beside_a_product(self):
+        """Sums of 4096 elements that an argmax ranks and a mask compares, where the kernel
+        reads x * 0.7 once more (block_products()). In one block, 510 of the 512 rdims of
+        the first program had another index, and 66 of the second one no max."""
+
+        def of_softmax(x, y):
+            z = x * 0.7
+            t = z + y
+            return z, torch.softmax(t, -1), t.argmax(-1)
+
+        def peaks(x, y):
+            z = x * 0.7
+            t = z + y
+            return t, (t == t.amax(-1, True)) & (z > -9.0), t.argmax(-1)
+
+        x, y = (torch.randn(512, 4096, device=DEVICE) for _ in range(2))
+        # z + y is 0 at a tenth of the elements and -1 at the others.
+        zeros = torch.rand_like(x) < 0.1
+        tied = -(x * 0.7) - (~zeros).float()
+        for fn, other in ((of_softmax, tied), (peaks, y)):
+            self.compile(fn, x, other, tol=1e-5, backend="cute")
+
     def test_rdims_of_one_value(self):
         check_rdims_of_one_value(self, "cute")
 
@@ -6778,10 +6840,13 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertNotIn("for tile_r", source)
         (source,) = self.compile(lambda x: torch.var_mean(x, -1), x, tol=1e-4)
         self.assertIn("for tile_r in hl.tile(4096):", source)
-        # So does argmax, whose one block reduces the rdim twice (its max, then
-        # the first index of it), where the loop folds both in one pass.
-        (source,) = self.compile(lambda x: torch.argmax(x, -1), x)
+        # So does the argmax of an fp64 x, whose one block reduces the rdim twice (its
+        # max, then the first index of it), where the loop folds both in one pass.
+        # That of an fp32 x is one reduction of integers.
+        (source,) = self.compile(lambda x: torch.argmax(x, -1), x.double())
         self.assertIn("for tile_r in hl.tile(4096):", source)
+        (source,) = self.compile(lambda x: torch.argmax(x, -1), x)
+        self.assertNotIn("for tile_r", source)
 
     def test_long_softmax_rdim(self):
         # Softmax over rdims of 4096 keeps the online-softmax loop, which reads
@@ -6993,6 +7058,21 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertRegex(source, rf"torch\.{op}\(tmp\d+, -1, dtype=torch\.int32\)")
 
     @config.patch({"fx_graph_cache": True, "force_disable_caches": False})
+    def test_cache_key_has_the_fast_math_of_the_environment(self):
+        # The decorator writes it down, and on CuTe the softmax of a product then takes
+        # loops instead of one block (rounds_products()).
+        x = torch.randn(64, 2000, device=DEVICE)
+        counters.clear()
+        with fresh_cache():
+            for fast in ("0", "0", "1"):
+                torch._dynamo.reset()
+                with patch.dict(os.environ, HELION_FAST_MATH=fast):
+                    fn = lambda x: torch.softmax(x * 0.7, -1).argmax(-1)  # noqa: E731
+                    self.torch_compile(fn)(x)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    @config.patch({"fx_graph_cache": True, "force_disable_caches": False})
     def test_cache_key_has_source(self):
         # helion.inductor registers helion_config with Inductor, whose FX graph
         # cache key includes its private _source_hash: another helion.inductor
@@ -7004,19 +7084,6 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
                 torch._dynamo.reset()
                 with helion_config.patch(_source_hash=source_hash):
                     self.torch_compile(lambda x: x.sum(-1))(x)
-        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
-        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
-
-    @config.patch({"fx_graph_cache": True, "force_disable_caches": False})
-    def test_cache_key_has_the_fast_math_of_the_environment(self):
-        # The argmax of a product takes one pass with it (HelionKernel.note_bits()).
-        x = torch.randn(64, 100, device=DEVICE)
-        counters.clear()
-        with fresh_cache():
-            for fast in ("0", "0", "1"):
-                torch._dynamo.reset()
-                with patch.dict(os.environ, HELION_FAST_MATH=fast):
-                    self.torch_compile(lambda x: (x * 0.7).argmax(-1))(x)
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 

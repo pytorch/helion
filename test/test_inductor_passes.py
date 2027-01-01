@@ -2102,9 +2102,453 @@ class TestRdimParts(TestCase):
             (source,) = helion_sources(fn, *args, count, backend="metal")
             self.assertEqual(source.count(": torch.Tensor"), buffers)
 
+    @patch.object(torch.version, "hip", None)
+    @patch.dict(os.environ, HELION_FAST_MATH="0")
+    def test_an_argmax_reads_a_long_rdim_as_one_block(self):
+        # Each program meets another clause of argmax_takes_block() or block_products(),
+        # which ask for the backend only in rounds_products().
+        fp32, bf16 = torch.float32, torch.bfloat16
+
+        def peaks(x, *, stored):
+            z = x * 0.7
+            t = z + 1.5
+            return *([z] if stored else []), t == t.amax(-1, True), t.argmax(-1)
+
+        def of_softmax(x, *, stored):
+            z = x * 0.7
+            p = torch.softmax(z + 1.5, -1)
+            return *([z] if stored else []), p, p.argmax(-1)
+
+        def two_sums(x):
+            # (Inductor writes the product into both reductions.)
+            z = x * 0.7
+            return z.sum(-1), (z + 1.5).argmax(-1)
+
+        def negated(x):
+            z = x * 0.7
+            return z, (1.5 + -z).argmax(-1), x.amax(-1)
+
+        def to_integer(x):
+            z = x * 0.7
+            return z, (z + 1.5).int(), x.argmax(-1)
+
+        def hard(x):
+            p = torch.softmax(x, -1)
+            i = p.argmax(-1)
+            return p, F.one_hot(i, 4096).to(p.dtype) - p + p
+
+        def padded(x):
+            z = x * 0.7
+            return z, F.pad(z[:, 4:] + 1.5, (4, 0)).argmax(-1), x.amax(-1)
+
+        def again(x, *, rank):
+            z = x * 0.7
+            c = z - x.mean(-1, True)
+            return z, c, (c if rank else x).argmax(-1)
+
+        def sum_again(x):
+            # A later loop loads t, and computes z for another reader.
+            t = x * 0.7 + 1.5
+            return t, (t == t.amax(-1, True)) & (x * 0.7 > -9), t.argmax(-1)
+
+        def selected(x):
+            # The loops read z in two passes, one block in its last.
+            z = x * 0.7
+            t = z + 1.5
+            m, i = t.max(-1, True)
+            return t, torch.where(t == m, z, 0.0), i
+
+        def scaled(x):
+            # The max and the min of z run first, but may share a z with the next pass.
+            z = x * 0.7
+            least = z.amin(-1, True)
+            t = (z - least) / (z.amax(-1, True) - least)
+            return t == t.amax(-1, True), t.argmax(-1)
+
+        def rms_norm(x):
+            # (One sum of a product an rdim runs between the passes, in both forms.)
+            return x / (x.pow(2).mean(-1, True) + 1e-6).sqrt(), x.argmax(-1)
+
+        def exp_beside_any(x):
+            z = x * 0.7
+            return (z > 2).any(-1), (z + 1.5).exp().argmax(-1)
+
+        def over_least_product(x):
+            z = x * 0.7
+            return (z - z.amin(-1, True)).argmax(-1)
+
+        def of_temperature(x, *, returned):
+            z = x / 0.7
+            p = torch.softmax(z, -1)
+            return returned(x, z, p), p.argmax(-1)
+
+        def of_tensor_temperature(x):
+            p = torch.softmax(x * x[0, 0], -1)
+            return p, p.argmax(-1)
+
+        def of_function(x):
+            p = torch.softmax(x.sigmoid(), -1)
+            return p, p.argmax(-1)
+
+        def over_difference(x, *, ahead):
+            # (The comparison feeds a reduction only.)
+            z = x * 0.7
+            m = z.amax(-1, True)
+            return (z == m).sum(-1), ahead(x, z - m), x.argmax(-1)
+
+        def beside_sum(x):
+            z = x * 0.7
+            return z.sum(-1), (z + 1.5).exp().argmax(-1)
+
+        def minus(x):
+            z = -(x * x[:1])
+            return z, (z - z.amax(-1, True)).int().argmin(-1)
+
+        def two_places(x):
+            z = x * 0.7
+            return z + x[1:2, :1], (z + x[1:2]).int().argmax(-1)
+
+        def peaks_of_pad(x):
+            # (Only the sum reads the product, but in the branch of the pad.)
+            t = F.pad(x[:, 4:] * 0.7 + 1.5, (4, 0))
+            return t == t.amax(-1, True), t.argmax(-1)
+
+        def over_least(x):
+            # q stays in a register, in both forms.
+            q = x.amin(-1, True) + 128.0
+            return q, (x - q).argmax(-1)
+
+        def indexed(x):
+            # The sum and the index of the gather read the product.
+            z = x * 0.7
+            t = z - 2.5
+            m, i = t.max(-1, True)
+            return t, torch.where(t == m, x.gather(1, z.long().clamp(0, 3)), 0.0), i
+
+        def index_of_sum(x):
+            z = x * 0.7
+            picked = x[0][(z - 2.5).long().clamp(0, 9)]
+            return z * x[:1], picked.argmax(-1)
+
+        def less_ranges(x):
+            z = x * 0.7
+            r = torch.arange(4097, device=x.device)
+            t = z - r[:-1]
+            return z - r[1:], t, t == t.amax(-1, True), t.argmax(-1)
+
+        def two_indices(x):
+            i, j = (x[k].long().clamp(0, 9) for k in (0, 1))
+            z = x * 0.7
+            t = z - x[2][i]
+            return z - x[2][j], t, t == t.amax(-1, True), t.argmax(-1)
+
+        def above_scaled_sum(x):
+            # (So a mean with its factor in a tensor.)
+            return (x - x.sum(-1, True) * x[:, :1]) > 0, x.argmax(-1)
+
+        def row_above_mean(x):
+            return (x[:1] - x.mean(-1, True)) > 0, x.argmax(-1)
+
+        def gathered_above_mean(x):
+            picked = x.gather(1, x.long().clamp(0, 9))
+            return (picked - x.mean(-1, True)) > 0, x.argmax(-1)
+
+        def below_mean(x):
+            m = x.mean(-1, True)
+            return x - m, x[:1] > m - 0.75, x.argmax(-1)
+
+        def expanded(x):
+            # z has one value an rdim, but the loop that stores it ends before its reader's.
+            z = x.amin(-1, True).expand_as(x) + 128.0
+            q = (x - z).amax(-1, True)
+            return z, ((z - 256.0) * (x - q)).argmax(-1)
+
+        def above_mean(x):
+            # (The mean is a product of which an rdim has one.)
+            return (x - x.mean(-1, True)) > 0, x.argmax(-1)
+
+        def between_loops(x):
+            # q has one element an rdim, so a loop over tile_r ends before it.
+            m = x.amin(-1, True)
+            z = x + m
+            q = m + 128.0
+            return z, q, (z - q).argmax(-1)
+
+        def added_again(x):
+            s = x[1:] + x[:-1]
+            c = s - s.mean(-1, True)
+            return s, c, c.argmax(-1)
+
+        partial = functools.partial
+        for name, fn, dtype, block in (
+            ("alone", lambda x: x.argmax(-1), fp32, True),
+            ("peaks", partial(peaks, stored=False), fp32, True),
+            ("softmax", partial(of_softmax, stored=False), fp32, True),
+            # (two maxes, a temperature, and p computed for a third loop)
+            ("gumbel", lambda x: F.gumbel_softmax(x, tau=0.7, hard=True), fp32, True),
+            ("gumbel", lambda x: F.gumbel_softmax(x, tau=0.7, hard=True), bf16, True),
+            ("one_hot - p + p", hard, fp32, True),
+            # A later loop loads z, and only the output reads the sum.
+            ("loaded product", partial(again, rank=False), fp32, True),
+            ("loaded sum", added_again, fp32, False),
+            # Loops round z, which has two readers.
+            ("stored, peaks", partial(peaks, stored=True), fp32, False),
+            ("stored, softmax", partial(of_softmax, stored=True), fp32, False),
+            ("two reductions", two_sums, fp32, False),
+            ("negated", negated, fp32, False),
+            ("cast", to_integer, fp32, False),
+            ("padded", padded, fp32, False),
+            ("loaded, ranked", partial(again, rank=True), fp32, False),
+            ("loaded, compared", sum_again, fp32, False),
+            ("loaded, selected", selected, fp32, False),
+            ("scaled", scaled, fp32, False),
+            ("scaled, ranked", over_least_product, fp32, False),
+            (
+                "temperature",
+                partial(of_temperature, returned=lambda x, z, p: p),
+                fp32,
+                True,
+            ),
+            (
+                "temperature, sum",
+                partial(of_temperature, returned=lambda x, z, p: z.sum(-1)),
+                fp32,
+                False,
+            ),
+            (
+                "temperature, max",
+                partial(of_temperature, returned=lambda x, z, p: p.amax(-1)),
+                fp32,
+                False,
+            ),
+            (
+                "temperature, peaks",
+                partial(of_temperature, returned=lambda x, z, p: p == p.amax(-1, True)),
+                fp32,
+                False,
+            ),
+            (
+                "temperature, stored",
+                partial(of_temperature, returned=lambda x, z, p: z),
+                fp32,
+                False,
+            ),
+            (
+                "temperature, used",
+                partial(of_temperature, returned=lambda x, z, p: z * x[:1]),
+                fp32,
+                False,
+            ),
+            (
+                "temperature, index",
+                partial(
+                    of_temperature,
+                    returned=lambda x, z, p: x.gather(1, z.long().clamp(0, 3)),
+                ),
+                fp32,
+                False,
+            ),
+            (
+                "temperature, weight",
+                partial(of_temperature, returned=lambda x, z, p: p * x[:1]),
+                fp32,
+                True,
+            ),
+            ("tensor temperature", of_tensor_temperature, fp32, True),
+            ("exp beside any", exp_beside_any, fp32, False),
+            ("rms norm", rms_norm, fp32, True),
+            ("exp beside a sum", beside_sum, fp32, False),
+            ("negated product", minus, fp32, False),
+            ("two places", two_places, fp32, False),
+            ("two ranges", less_ranges, fp32, False),
+            ("index", indexed, fp32, False),
+            ("index of a sum", index_of_sum, fp32, False),
+            ("two indices", two_indices, fp32, False),
+            ("one product an rdim", above_mean, fp32, False),
+            ("one factor an rdim", above_scaled_sum, fp32, False),
+            ("sum of one product an rdim", below_mean, fp32, False),
+            ("one row", row_above_mean, fp32, False),
+            ("gathered", gathered_above_mean, fp32, False),
+            ("product of one row", lambda x: (x + x[:1] * 0.7).argmax(-1), fp32, True),
+            (
+                "divisor behind an exp",
+                partial(over_difference, ahead=lambda x, d: x / (d.exp() - 1)),
+                fp32,
+                False,
+            ),
+            (
+                "factor behind an exp",
+                partial(over_difference, ahead=lambda x, d: (d.exp() - 1) * 1e30),
+                fp32,
+                False,
+            ),
+            (
+                "another sum as a divisor",
+                partial(
+                    over_difference, ahead=lambda x, d: x / (d + d).exp().sum(-1, True)
+                ),
+                fp32,
+                False,
+            ),
+            # A function can end in a product, which nothing rounds.
+            ("softmax of a function", of_function, fp32, False),
+            (
+                "exp as a divisor",
+                partial(over_difference, ahead=lambda x, d: x / d.exp()),
+                fp32,
+                False,
+            ),
+            (
+                "softmax's sum",
+                partial(over_difference, ahead=lambda x, d: d),
+                fp32,
+                True,
+            ),
+            (
+                "divisor",
+                partial(over_difference, ahead=operator.truediv),
+                fp32,
+                False,
+            ),
+            (
+                "factor",
+                partial(over_difference, ahead=lambda x, d: d * 1e30),
+                fp32,
+                False,
+            ),
+            (
+                "factor in an exp",
+                partial(over_difference, ahead=lambda x, d: (d * 1e30).exp()),
+                fp32,
+                False,
+            ),
+            ("expanded", expanded, bf16, False),
+            ("between loops", between_loops, bf16, False),
+            ("value between loops", over_least, bf16, True),
+            ("sum in a branch", peaks_of_pad, fp32, False),
+            # Loops load what they stored in bf16.
+            ("one_hot - p + p", hard, bf16, False),
+            ("loaded sum", added_again, bf16, False),
+            ("64 bits", lambda x: x.argmax(-1), torch.float64, False),
+            ("strided", lambda x: x.argmax(0), fp32, False),
+        ):
+            with self.subTest(name, dtype=dtype):
+                (source,) = helion_sources(
+                    fn,
+                    cuda_tensor(4096, 4096, dtype=dtype),
+                    split_reductions=False,
+                    assert_indirect_indexing=False,
+                )
+                self.assertEqual("for tile_r" not in source, block)
+        # The last axis of the mask's node holds 512 rdims: w has one value for all of them.
+        (source,) = helion_sources(
+            lambda x, w: ((x - w * 0.7) > 0, x.argmax(-1)),
+            cuda_tensor(8, 512, 4096, dtype=fp32),
+            cuda_tensor(8, 1, 1, dtype=fp32),
+            split_reductions=False,
+        )
+        self.assertIn("for tile_r", source)
+        # A factor of its argmax is where(size == 0, 0, alpha), with a Python number.
+        sources = helion_sources(
+            lambda x, samples: torch.ops.aten.fractional_max_pool2d.default(
+                x, [1, 64], [4, 8], samples
+            ),
+            cuda_tensor(2, 3, 8, 128, dtype=fp32),
+            cuda_tensor(2, 3, 2, dtype=fp32),
+            split_reductions=False,
+            assert_indirect_indexing=False,
+        )
+        self.assertTrue(sources)
+        # A block of chunks of 4096 would end at 2**31, where the counter of CuTe's loop
+        # does.
+        (source,) = helion_sources(
+            lambda x: x.argmax(-1), cuda_tensor(1, 2**31 - 2048, dtype=torch.int8)
+        )
+        self.assertIn("for tile_r", source)
+        # Past 2**32 elements an argmax takes two passes.
+        (source,) = helion_sources(
+            lambda x: x.argmax(-1),
+            cuda_tensor(1, 2**32 + 1, dtype=fp32),
+            backend="triton",
+        )
+        self.assertIn("for tile_r", source)
+        self.assertRegex(source, r"tmp\d+ == ")
+
+    @patch.object(torch.version, "hip", None)
+    @patch.dict(os.environ, HELION_FAST_MATH="0")
+    def test_one_block_rounds_the_product_of_a_softmax(self):
+        """With an infinity in the rdim, a softmax of t = x * 0.7 reads t - t.amax(-1, True),
+        whose product some passes fused and others did not: of two equal elements of x, the
+        second one could get the larger probability, and the argmax took it."""
+
+        def sample(x, *, of):
+            p = torch.softmax(of(x), -1)
+            return p, p.argmax(-1)
+
+        def above_least(x):
+            # (A newer Inductor writes the softmax of x * 0.7 as that of (x - max) * 0.7.)
+            z = x * 0.7
+            return z - z.amin(-1, True), x.argmax(-1)
+
+        of = functools.partial
+        for name, fn, rounded in (
+            ("product", above_least, "hl._mul_rn("),
+            ("quotient", of(sample, of=lambda x: x / x[0, 0]), "hl._div_rn("),
+            ("loaded", of(sample, of=lambda x: x), None),
+            # (Only the sum reads this product.)
+            ("sum", lambda x: (x * 0.7 + 1.5).argmax(-1), None),
+        ):
+            for elements in (1000, 4096):
+                with self.subTest(name, elements=elements):
+                    (source,) = helion_sources(
+                        fn,
+                        cuda_tensor(4096, elements, dtype=torch.float32),
+                        split_reductions=False,
+                    )
+                    self.assertNotIn("for tile_r", source)
+                    found = {
+                        op for op in ("hl._mul_rn(", "hl._div_rn(") if op in source
+                    }
+                    self.assertEqual(found, {rounded} - {None})
+                    if fn is above_least:  # hl._mul_rn takes no Python number
+                        factor = re.search(r"hl\._mul_rn\(tmp\d+, (tmp\d+)\)", source)[
+                            1
+                        ]
+                        self.assertIn(f"{factor} = hl.full([], ", source)
+        # An integer product rounds nothing, and Triton would compute it in fp32.
+        for backend in ("cute", "triton"):
+            (source,) = helion_sources(
+                lambda x: (x * 3 - (x * 3).amin(-1, True), x.argmax(-1)),
+                cuda_tensor(4096, 1000, dtype=torch.int32),
+                backend=backend,
+                split_reductions=False,
+            )
+            self.assertNotIn("_rn(", source)
+        # Nothing rounds the product on Metal, on ROCm or on CuTe with fast_math.
+        for backend, elements, fast, hip, looped, rounded in (
+            ("metal", 64, "0", None, False, False),
+            ("triton", 4096, "0", "6.4", True, False),
+            ("cute", 4096, "1", None, True, False),
+            ("triton", 4096, "1", None, False, True),
+        ):
+            with (
+                self.subTest(backend, fast=fast, hip=hip),
+                patch.dict(os.environ, HELION_FAST_MATH=fast),
+                patch.object(torch.version, "hip", hip),
+            ):
+                (source,) = helion_sources(
+                    of(sample, of=lambda x: x / x[0, 0]),
+                    cuda_tensor(256, elements, dtype=torch.float32),
+                    backend=backend,
+                    split_reductions=False,
+                )
+                self.assertEqual("for tile_r" in source, looped)
+                self.assertEqual("hl._div_rn(" in source, rounded)
+                self.assertEqual("fast_math=True" in source, fast == "1")
+
     def test_an_argmax_of_a_sum_on_metal(self):
-        # One pass for the max and its index (HelionKernel.arg_reduce_keys()), in 64 bits
-        # in the shader, too.
+        # One pass for the max and its index (HelionKernel.arg_reduce()), in 64 bits in
+        # the shader, too.
         def fn(x):
             scaled = x * 700 + 1.5
             return scaled.argmax(-1), scaled.to(torch.int32).argmin(-1)
@@ -6426,14 +6870,14 @@ class TestFusedReads(TestCase):
     """A node that reads a bf16 or fp16 value stored earlier in its kernel
     takes it as computed, in fp32, whatever it does with it, as in Inductor's
     own kernels (CSEProxy's store cache). Only a cast of the program
-    (TestExplicitCasts), emulate_precision_casts or a question about infinity
-    rounds it."""
+    (TestExplicitCasts), emulate_precision_casts, a question about infinity or an
+    argmax (HelionKernel.arg_rank()) rounds it."""
 
     def test_readers_take_the_computed_value(self):
         def readers(x, y):
             z = x + y
             m = z.abs().amax(-1)
-            jumps = z >= 6, torch.floor(z), torch.isnan(z), torch.argmax(z, -1)
+            jumps = z >= 6, torch.floor(z), torch.isnan(z), torch.amax(z, -1)
             return z, *jumps, m, torch.floor(m)
 
         for dtype in (torch.bfloat16, torch.float16):
@@ -6505,12 +6949,12 @@ class TestFusedReads(TestCase):
 
     def test_emulation_rounds_what_a_reduction_reads(self):
         # Inductor lowers addcmul without rounding its result.
-        def first_max(a, b, c):
+        def with_max(a, b, c):
             z = torch.addcmul(a, b, c)
-            return z, torch.argmax(z, -1)
+            return z, torch.amax(z, -1)
 
         args = [cuda_tensor(64, 128, dtype=torch.bfloat16) for _ in range(3)]
-        (code,) = helion_sources(first_max, *args, emulate_precision_casts=True)
+        (code,) = helion_sources(with_max, *args, emulate_precision_casts=True)
         cast = r"(tmp\d+) = tmp\d+\.to\(torch\.bfloat16\)\n +(tmp\d+) = \1\.to\(torch\.float32\)"
         rounded = re.search(cast, code)
         self.assertIsNotNone(rounded, code)

@@ -370,8 +370,8 @@ class HelionPostGradPass(CustomGraphModulePass):
         helion = inductor_config.cuda_backend == "helion"
         reductions = tuple(reduced_precision_reductions().values()) if helion else None
         division = ieee_division() if helion else None
-        # HELION_FAST_MATH controls the emulated half erf lowering, and which values an
-        # argmax takes in one pass (HelionKernel.note_bits()).
+        # HELION_FAST_MATH controls the emulated half erf lowering, and whether one block
+        # rounds the product of a softmax for an argmax (rounds_products()).
         half_erf = emulate_half_erf() if helion else None
         fast = uses_fast_math() if helion else None
         # Two settings decide whether CuTe runs sums over x and r in one loop.

@@ -110,6 +110,17 @@ def uses_fast_math() -> bool:
     return helion_config.fast_math or _env_get_bool("HELION_FAST_MATH", False)
 
 
+def rounds_products() -> bool:
+    """Whether the compiler keeps hl._mul_rn(x, y) and hl._div_rn(x, y) out of a sum. Helion
+    has neither on Metal, and writes the product as x * y on CuTe with fast_math and with
+    Triton on ROCm."""
+    return (
+        helion_config.backend != "metal"
+        and not (helion_config.backend == "cute" and uses_fast_math())
+        and torch.version.hip is None
+    )
+
+
 def emulate_half_erf() -> bool:
     """Whether an FP16 erf may use the single-rounding CuTe lowering.
 
