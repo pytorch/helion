@@ -2090,6 +2090,7 @@ def _cute_register_unroll_vec_hoist(
     mask_expr: str | None = None,
     eviction_suffix: str = "",
     lane_axis_pos: int | None = None,
+    reloaded: Sequence[CuteTileVecStoreSite] = (),
 ) -> tuple[str, list[str], bool] | None:
     """Register a packed vec load (an integer carrier, or the V bytes of one
     packed integer) to be hoisted above the constexpr V-loop in the active
@@ -2106,6 +2107,9 @@ def _cute_register_unroll_vec_hoist(
     Under ``cute_guarded_lanes`` a guarded packet leaves zeros where its guard fails,
     unless a chunk may straddle the extent. The guard is each lane's mask, so
     the lane is then the load's whole masked value (the third result).
+
+    None for a load that keeps to its element, as one behind a store that it has to see
+    (``reloaded``).
     """
     context = strategy.lane_context
     lane_body = context.lane_body
@@ -2131,7 +2135,9 @@ def _cute_register_unroll_vec_hoist(
         loaded=tensor_name,
         tensor=tensor,
     )
-    if proof is None:
+    for site in reloaded if proof is not None else ():
+        site.spares_a_packet = True
+    if proof is None or reloaded:
         return None
     scope, packets = proof
     width = vec_width // len(packets)
@@ -9074,6 +9080,167 @@ def _cute_rolled_lane_index_facts(
     )
 
 
+def _cute_reloaded_stores(
+    state: CodegenState, tensor: torch.Tensor, tensor_name: str, index_exprs: list[str]
+) -> list[CuteTileVecStoreSite]:
+    """The collected stores of a rolled reduction whose element a load of the same lane
+    loads again, with no barrier between the two.
+
+    The walk that places the barriers has none for a ``while`` body or a branch, and
+    marks the load instead (``INTRA_LOOP_UNFENCED_META``)::
+
+        while step < n:
+            x[i, :] = x[i, :] + y[i, :]  # vals_0.append(vec_0[lane] + ...)
+            x[i, :] = x[i, :] * 2  # vals_1.append(vec_0[lane] * 2)
+
+    ``vec_0`` is loaded ahead of the V-loop and ``vals_0`` stored behind it, so that the row
+    would end as twice what it was before the first store.  The second load has to take its
+    element where it stands, and the store to leave its packet (``check_reloaded_stores``).
+
+    At another address the element may be another lane's, which stores it later, as in a
+    view that is shifted along the row: such a load is refused.  A store that is proven to
+    reach nothing that the load does, as ``x[i, 0, :]`` for ``x[i, 1, :]``, is not among
+    them.  Nor is that of a row that an index picks or a mask guards: it leaves its packet
+    for any later access, and no load behind it has one."""
+    from ..device_function import TensorArg
+    from ..loop_dependency_checker import INTRA_LOOP_UNFENCED_META
+    from ..loop_dependency_checker import _storage_id
+    from ..reduction_strategy import LoopedReductionStrategy
+    from .scan_ops import _lie_apart
+
+    load_node = state.fx_node
+    if load_node is None or INTRA_LOOP_UNFENCED_META not in load_node.meta:
+        return []
+    contexts = {
+        id(loop.strategy): loop.strategy.lane_context
+        for loops in state.codegen.active_device_loops.values()
+        for loop in loops
+        if isinstance(loop.strategy, LoopedReductionStrategy)
+    }
+    sites = [
+        site
+        for context in contexts.values()
+        for site in context.vec_stores
+        if not site.picked
+    ]
+    if not sites:
+        return []
+    env = CompileEnvironment.current()
+    evaluator = state.device_function._config_evaluator()
+    tensors = {
+        argument.name: argument.fake_value
+        for argument in state.device_function.arguments
+        if isinstance(argument, TensorArg)
+    }
+    found = []
+    for site in sites:
+        stored = tensors[site.tensor_name]
+        if _storage_id(stored) != _storage_id(tensor) or (
+            site.node is not None
+            # ``_lie_apart`` compares the traced offsets within one storage.  A launch may
+            # have others for a view that the host code places by an offset of the
+            # storage, as in ``x.as_strided(size, stride, 64)``.  It also takes strides
+            # that it does not know for usual ones.
+            and stored.untyped_storage() is tensor.untyped_storage()
+            and env.tensor_placement_is_known(tensor)
+            and env.tensor_placement_is_known(stored)
+            and env.rows_lie_apart(tensor)
+            and env.rows_lie_apart(stored)
+            and _lie_apart(evaluator, load_node, site.node)
+        ):
+            continue
+        own = _cute_store_address(site)
+        pointer = expr_from_string(_cute_scalar_pointer_expr(tensor_name, index_exprs))
+        if own is None or ast.unparse(own) != ast.unparse(pointer):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"packets of a row that {site.tensor_name} stores and {tensor_name} may "
+                "load again, in a loop or branch where no barrier orders the two",
+            )
+        site.reloaded = True
+        found.append(site)
+    return found
+
+
+def _cute_store_address(site: CuteTileVecStoreSite) -> ast.expr | None:
+    """The address of a collected store in its lane.  A component group stores several
+    elements per lane, and an atomic's site is no store: neither has the one address."""
+    from .lane_loops.owner_guards import _memory_write_calls
+    from .packet_access import match_packet_access
+
+    calls = _memory_write_calls(site.scalar_stmt)
+    if site.group is None and len(calls) == 1:
+        access = match_packet_access(calls[0])
+        if access is not None and access.kind == "store":
+            return access.pointer
+    return None
+
+
+def check_reloaded_stores(
+    context: LaneLoopContext,
+    device_function: DeviceFunction,
+    body: Sequence[ast.AST],
+    restored: Sequence[CuteTileVecStoreSite],
+) -> None:
+    """Refuse a roll with a store that is still in its packet, behind the load that has to
+    see it (``CuteTileVecStoreSite.reloaded``).
+
+    Where that load gave up a packet of its own, no other lane may reach the stored
+    elements:
+
+    - Ahead of the store, as in ``z[i, :] = ahead[i, :]``, ``x[i, :] = y[i, :]``,
+      ``w[i, :] = x[i, :]`` with ``ahead`` the elements next to those of ``x``.  The store
+      would have to come behind the first statement of the next lane.
+    - Behind the store, through an argument or a pointer that the walk takes for other
+      memory.  If it is the same after all, such an access may miss the store.  As long as
+      the load did, too, ``x[i, :] - other[i, :]`` was right."""
+    from ..device_function import TensorArg
+    from ..loop_dependency_checker import _storage_id
+
+    sites = [site for site in (*context.vec_stores, *restored) if site.reloaded]
+    if not sites:
+        return
+    storages = {
+        argument.name: _storage_id(argument.fake_value)
+        for argument in device_function.arguments
+        if isinstance(argument, TensorArg)
+    }
+    disjoint = device_function.proven_disjoint_tensor_pairs()
+    others: set[str] = set()
+    for site in sites:
+        place = next(
+            (i for i, each in enumerate(body) if each is site.scalar_stmt), None
+        )
+        if place is None:
+            others.add(site.tensor_name)
+        elif site.spares_a_packet:
+            ahead, behind = (
+                _cute_accesses_ahead_of_site(
+                    site, part, context.vec_stores, {*storages}, disjoint
+                )
+                for part in (body[:place], body[place + 1 :])
+            )
+            packets = (
+                name
+                for name, *_ in context.vec_loads
+                if frozenset((name, site.tensor_name)) not in disjoint
+            )
+            others.update(ahead)
+            others.update(
+                name
+                for name in (*behind, *packets)
+                if storages.get(name) != storages[site.tensor_name]
+            )
+    if others:
+        names = ", ".join(sorted({site.tensor_name for site in sites}))
+        raise exc.BackendUnsupported(
+            "cute",
+            f"packets of a row of {names} that is stored and loaded again, in a loop or "
+            "branch where no barrier orders the two, beside another access of "
+            f"{', '.join(sorted(others))} that may reach the row",
+        )
+
+
 def _cute_looped_unroll_uniform_definitions(
     state: CodegenState,
     strategy: LoopedReductionStrategy,
@@ -10147,18 +10314,11 @@ def _cute_accesses_ahead_of_site(
       pointer, a pointer held in a name, whatever its offsets name):
       nothing says which elements those reach.
     """
-    from .lane_loops.owner_guards import _memory_write_calls
     from .packet_access import match_packet_access
 
     def address(stored: CuteTileVecStoreSite) -> str | None:
-        # A component group stores several elements per lane, and an
-        # atomic's site is no store: neither has the one address.
-        calls = _memory_write_calls(stored.scalar_stmt)
-        if stored.group is None and len(calls) == 1:
-            access = match_packet_access(calls[0])
-            if access is not None and access.kind == "store":
-                return ast.unparse(access.pointer)
-        return None
+        pointer = _cute_store_address(stored)
+        return None if pointer is None else ast.unparse(pointer)
 
     def shares(name: str) -> bool:
         return (
@@ -10265,7 +10425,9 @@ def demote_reordered_tile_vec_stores(
     which order such views need is not decided here.  Only the sites of a
     row that an index picks or a mask guards are (``picked``), whose stores
     the roll made one by one before they had packets; they do not count as
-    a reason to restore none either.
+    a reason to restore none either.  And those that a load gave up its packet
+    to see (``spares_a_packet``): where that is another program, the roll is
+    refused afterwards (``check_reloaded_stores``).
     """
     from ..device_function import TensorArg
 
@@ -10307,8 +10469,11 @@ def demote_reordered_tile_vec_stores(
                     site.tensor_name,
                 )
                 # But for the rows that an index picks or a mask guards: the roll
-                # stored those element by element before they had packets.
-                decided = [each for each in sites if each.picked]
+                # stored those element by element before they had packets.  And but for
+                # those that a load gave up its packet to see (``check_reloaded_stores``).
+                decided = [
+                    each for each in sites if each.picked or each.spares_a_packet
+                ]
                 break
     demoted: list[CuteTileVecStoreSite] = []
     for site in reversed(decided):
@@ -12978,6 +13143,7 @@ def _(state: CodegenState) -> object:
         return expr_from_string(f"{zero}(0)")
 
     site = _load_access_site(state, tensor, subscript, ast_subscript, extra_mask)
+    reloaded = _cute_reloaded_stores(state, tensor, site.tensor_name, site.index_exprs)
     # Autotunable per-load-site cache hint, applied to the ``cute.arch.load``
     # forms (vectorized, and scalar when a hint is set).  "first"/"last" are
     # L1 eviction priorities; "streaming" is the ``ld.global.cs`` cache
@@ -13184,6 +13350,7 @@ def _(state: CodegenState) -> object:
                 mask_expr=site.mask_expr,
                 eviction_suffix=eviction_suffix,
                 lane_axis_pos=rolled_lane_axis_pos,
+                reloaded=reloaded,
             )
             load_expr = None if hoisted is None else hoisted[0]
             # A persistent vec wrapper cannot hoist an address component

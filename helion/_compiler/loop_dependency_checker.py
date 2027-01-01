@@ -53,6 +53,10 @@ INTRA_LOOP_RAW_BARRIER_FLUSHES_META = "_debug_barrier_before_flushes"
 # The tensors whose pending reads that barrier completes, of those a write of
 # the kernel may reach (None for a read through device pointers).
 INTRA_LOOP_RAW_BARRIER_COMPLETES_META = "_debug_barrier_before_completes"
+# fx node meta key on a load that may read what an access before it in the same
+# iteration wrote, in a branch or a loop where no barrier can stand (``_meets``):
+# its own thread still has to load behind that write.
+INTRA_LOOP_UNFENCED_META = "_reads_a_write_without_a_barrier"
 # fx node meta key on a store an earlier iteration's copy of which it may
 # overwrite with no barrier between (``_meets``): through TMA it drains first,
 # and in a warp-specialized loop it stores through pointers instead.
@@ -745,9 +749,11 @@ def mark_intra_loop_raw_barriers(
     (with ``intra_loop_barriers_carry_iterations``, or where the loop reaches
     through device pointers).  A hazard inside an ``hl.if`` or while body where
     no barrier can go stays pending for the next uniform access (a CuTe branch
-    may diverge, and a barrier there deadlocks).  So does one inside one of the
-    ``divergent_loops``, if the subscripts of the two accesses tell whether they
-    meet, which the backend's own pass compares.  Any other there is refused."""
+    may diverge, and a barrier there deadlocks), and a load that so follows a
+    write of its own iteration is marked (``INTRA_LOOP_UNFENCED_META``).  So does
+    one inside one of the ``divergent_loops``, if the subscripts of the two
+    accesses tell whether they meet, which the backend's own pass compares.  Any
+    other there is refused."""
     from ..language._tracing_ops import _for_loop
     from ..language._tracing_ops import _for_loop_step
     from .device_ir import ForLoopGraphInfo
@@ -2018,6 +2024,15 @@ class _IntraLoopRawBarrierMarker:
                     if _reaches(storage, self.written)
                 )
             pending.clear()
+        elif (
+            self.mark
+            and not allowed
+            and node.target is memory_ops.load
+            and _Pending(a for a in pending.accesses if not a.stale).conflicts(
+                accesses, reads=self.reads, proofs=self.proofs
+            )
+        ):
+            node.meta[INTRA_LOOP_UNFENCED_META] = True
         elif (
             self.mark
             and self.reads

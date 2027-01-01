@@ -4057,16 +4057,20 @@ class CuteLoopedReductionEmitter(
         # A packet store of this sweep was collected while the V-loop body
         # was still being built, and flushes after it: one that a later
         # statement of the body observes returns to its scalar store, unless
-        # the body accesses what may be its elements ahead of it as well.
+        # the body accesses what may be its elements ahead of it as well. Where
+        # a load of its lane has to see such a store, the roll is refused.
         context = self.strategy.lane_context
         if context.vloop is not None:
             # ``memory_ops`` is reloaded by ``backend_registry``; bind the
             # helper at call time, not at import.
+            from .memory_ops import check_reloaded_stores
             from .memory_ops import demote_reordered_tile_vec_stores
 
-            demote_reordered_tile_vec_stores(
-                context, self.strategy.fn, context.vloop.body, elementwise=True
+            body = context.vloop.body
+            restored = demote_reordered_tile_vec_stores(
+                context, self.strategy.fn, body, elementwise=True
             )
+            check_reloaded_stores(context, self.strategy.fn, body, restored)
         statement, vloop = context.chunk_full_stmt, context.vloop
         if (
             statement is not None

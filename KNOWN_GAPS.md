@@ -10604,7 +10604,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   - A roll (`CuteLoopedReductionEmitter.finish_lane_loop_body`) restores
     none of its packet stores once the statements ahead of one of them do
     that: also a store that nothing reaches ahead keeps its packet behind
-    its later accesses.
+    its later accesses. Not so behind a load in a `while` loop or a
+    branch that, by the walk of the barriers, may read the store: if its
+    address is built on a tensor argument, the store leaves its packet, or
+    the config is refused (`check_reloaded_stores`).
   - A tile lane keeps the packet of such a store when all that observes
     it is a later access through an address built on no tensor argument
     (a stack tensor's pointer). A later statement that names the stored
@@ -10742,7 +10745,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   branch and none ahead of a store, and the thread-barrier pass compares
   subscripts alone. It takes `a[i, c]` and `ahead[i, c]` for one element, so
   the config gets neither a barrier nor a refusal, and a thread can load
-  its neighbour's element before that one stores it.
+  its neighbour's element before that one stores it. (Where `reduction_loops`
+  rolls a row that is stored in packets and without a mask, a load behind it
+  through another view or argument is refused unless it is proven to miss the
+  store: `_cute_reloaded_stores`. With `static_shapes` two arguments count as
+  two storages there, and a load through a device pointer is not refused.)
 
   ```python
   ahead = a[:, 1:]
