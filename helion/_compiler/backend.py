@@ -3850,8 +3850,9 @@ class Backend(abc.ABC):
     ) -> list[ast.stmt]:
         """``body`` (a kernel's, after ``finalize_kernel_def``, or an outlined
         helper's) with its loops software pipelined by the backend, or
-        constrained for the pipelining its compiler does (Triton's); the
-        default returns it unchanged."""
+        constrained for the pipelining its compiler does (Triton's).
+        Triton also resolves helper names against the final locals here.
+        The default returns the body unchanged."""
         return body
 
     def validate_codegen_config(

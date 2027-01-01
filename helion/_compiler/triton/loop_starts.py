@@ -740,7 +740,8 @@ def _is_math(module: ast.expr) -> bool:
 
 
 _PURE = (
-    *("to", "cast", "where", "full", "integer_full", "zeros", "zeros_like", "arange"),
+    *("to", "cast", "where", "full", "integer_full", "scalar_integer_full"),
+    *("zeros", "zeros_like", "arange"),
     *("load", "maximum", "minimum", "sum", "max", "min", "dot"),
     *("broadcast_to", "expand_dims", "reshape", "view", "permute"),
     *("abs", "exp", "exp2", "log", "log2", "sqrt", "sin", "cos", "fma"),

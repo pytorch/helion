@@ -47,6 +47,7 @@ from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_PRIVATE_GLOBALS_ATTR
+from ..ast_read_writes import binding_names
 from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
 from ..output_code_utils import inlined_module_body
@@ -55,6 +56,8 @@ from .loop_starts import InlineStatement
 from .loop_starts import is_arithmetic
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from triton.runtime.jit import JITFunction
 
     from ..device_function import DeviceFunction
@@ -181,6 +184,55 @@ def _parse_triton_source(
 
     converted_prefix.append(cast("ast.stmt", convert(last)))
     return converted_prefix, None
+
+
+def _device_helper_calls(roots: Sequence[ast.AST | None]) -> Iterator[ast.Call]:
+    for root in roots:
+        if root is None:
+            continue
+        for node in ast.walk(root):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "helion_triton_helpers"
+            ):
+                yield node
+
+
+def protect_device_helpers(body: list[ast.stmt], function: DeviceFunction) -> None:
+    """Keep generated calls qualified through scheduling, which knows
+    their effects. After formatting the snippets, reserve module aliases
+    against their actual names. A scheduler can hoist a snippet's binding
+    and pass the local to an outlined function as an argument.
+    """
+    module = "helion_triton_helpers"
+    if module not in binding_names(ast.Module(body, [])) and not any(
+        module in args for _, args, _, _ in function.triton_outlined_helpers
+    ):
+        return
+    aliases: dict[str, str] = {}
+    for call in _device_helper_calls(body):
+        if isinstance(call, ExtendedAST) and call._plan is inline_triton:
+            continue
+        assert isinstance(call.func, ast.Attribute)
+        helper = call.func.attr
+        if helper not in aliases:
+            name = f"_helion_{helper}"
+            aliases[helper] = function.reserve_module_helper_name(
+                name,
+                f"{name}_",
+                protect_device_helpers,
+                source_names=inline_module_names(function).union(
+                    function._raw_inline_names, function.codegen._extra_params
+                ),
+            )
+            function.codegen.ensure_module_statements(
+                f"{aliases[helper]} = {module}.{helper}"
+            )
+        call.func = ast.copy_location(
+            ast.Name(id=aliases[helper], ctx=ast.Load()), call.func
+        )
 
 
 def _normalize_output_ast(output_ast: object) -> list[ast.AST]:
@@ -977,10 +1029,20 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
 
     module = _parse_inline_module(formatted, "triton_source")
     function = state.device_function.codegen.device_function
-    function._raw_inline_names.update(_inline_source_names(module))
+    names = _inline_source_names(module)
+    function._raw_inline_names.update(names)
     statements, result_expr = _parse_triton_source(
         module, require_expression=output_like is not None
     )
+    if (
+        "helion_triton_helpers" in names
+        and CompileEnvironment.current().backend_name in ("triton", "tileir")
+    ):
+        # Keep the snippet's own calls intact even if another snippet binds
+        # the module name. ExtendedAST carries this mark through outlining.
+        for call in _device_helper_calls((*statements, result_expr)):
+            assert isinstance(call, ExtendedAST)
+            call._plan = inline_triton
     if statements or not is_arithmetic(cast("ast.expr", result_expr)):
         function.has_snippet_beyond_arithmetic = True
     for stmt in statements:

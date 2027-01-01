@@ -33,7 +33,7 @@ def device_error(
     )
 
 
-@triton.jit
+@triton.jit  # Keep the conversion in sync with gluon_ops._integer_full.
 def integer_full(
     shape: tl.constexpr, value: tl.tensor, dtype: tl.constexpr
 ) -> tl.tensor:

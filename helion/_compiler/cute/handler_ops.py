@@ -32,6 +32,7 @@ from ..compile_environment import CompileEnvironment
 from ..device_function import ConstExprArg
 from ..device_function import DeviceFunction
 from ..device_function import NoCurrentFunction
+from ..dtype_utils import WIDE_INTEGERS
 from ..host_function import HostFunction
 from ..inductor_lowering import GenerateASTFromInductor
 from ..inductor_lowering import PointwiseLowering
@@ -39,6 +40,7 @@ from ..inductor_lowering import _rounded_result_dtype
 from ..inductor_lowering import _unpack_opsvalue
 from ..inductor_lowering import division_dtype
 from ..inductor_lowering import functional_target
+from ..inductor_lowering import integer_rounds_before_bf16
 from ..inductor_lowering import rounds_its_quotient
 from ..inductor_lowering_extra import power_multiplies_as_eager
 from ..inductor_lowering_extra import value_before_copies
@@ -1053,24 +1055,33 @@ def promoted_stack_operands(
     has_type_witness: bool = False,
     unbind: Node | None = None,
 ) -> list[ast.AST] | None:
-    """Numerical inputs to a stack that widens an unsigned word, or its user."""
+    """Numerical inputs to a stack that promotes integers, or its user."""
     widened = any(dtype != result_dtype for dtype in dtypes)
+    # A bf16 stack can mix integers with bf16. Give both sides of the
+    # device selection its declared type, even for a bf16 operand held
+    # in a wider register.
+    promote_all = widened and result_dtype is torch.bfloat16
     member_promotion = widened and (
         unbind is not None
         or any(dtype in (torch.uint8, torch.uint32) for dtype in dtypes)
     )
-    if not has_type_witness and not member_promotion:
+    if not (has_type_witness or member_promotion or promote_all):
         return None
     env = CompileEnvironment.current()
     backend = env.backend
     member_values = cute_env_state(env).uses_unsigned_member_values
     integer_unbind = unbind is not None and unbind.meta.get(_INTEGER_STACK_UNBIND)
-    if not (has_type_witness or integer_unbind or (member_values and member_promotion)):
+    if not (
+        has_type_witness
+        or integer_unbind
+        or promote_all
+        or (member_values and member_promotion)
+    ):
         return None
     promoted: list[ast.AST] = []
     for value, dtype in zip(values, dtypes, strict=True):
         if not member_values and dtype == result_dtype:
-            promoted.append(value)
+            promoted.append(backend.cast_ast(value, dtype) if promote_all else value)
             continue
         operand = unsigned_word_numeric_expr(value, dtype, device_function)
         if dtype is torch.uint64 and result_dtype.is_floating_point:
@@ -1499,6 +1510,9 @@ def _traced_constant(
         names = {}
     if isinstance(x, ast.Name):
         if x.id not in names:
+            # A grid coordinate can be rebound in terms of its previous
+            # value. Such a cycle cannot denote a constant.
+            names[x.id] = None
             bound = _bound_once(x.id, device_function)
             names[x.id] = (
                 None
@@ -1604,7 +1618,11 @@ def _traced_constant(
 
 
 def traced_number(
-    x: ast.AST, device_function: DeviceFunction, infinities: bool = False
+    x: ast.AST,
+    device_function: DeviceFunction,
+    infinities: bool = False,
+    *,
+    names: dict[str, _Constant | None] | None = None,
 ) -> int | float | bool | None:
     """The number that ``x`` is to the DSL when it traces the kernel, where
     the kernel's text says so, else None: a literal, the DSL's conversion of
@@ -1637,9 +1655,11 @@ def traced_number(
     which the DSL holds as a Python number as well) counts.  The rounding of
     the numbers of an operation does not ask for it: an infinity is the
     same in every float dtype.  A conversion to an 8-bit float does
-    (``number_to_fp8_expr``): ``float8_e4m3fn`` has none."""
+    (``number_to_fp8_expr``): ``float8_e4m3fn`` has none. The optional
+    ``names`` starts with known constants and records the bindings visited,
+    including unresolved parameters."""
     try:
-        constant = _traced_constant(x, device_function, infinities=infinities)
+        constant = _traced_constant(x, device_function, names, infinities)
     except (ArithmeticError, TypeError, ValueError):
         return None
     return None if constant is None else constant[1]
@@ -2162,8 +2182,22 @@ def converted_scalar(
     # workaround. A rounded float has no integer conversion for MLIR to fold.
     converted = rounded_number(x, dtype, src_dtype, device_function, fill, node)
     if converted is None:
-        converted = integer_to_float_expr(x, dtype, src_dtype, device_function)
+        converted = integer_to_float_expr(x, dtype, src_dtype, device_function, node)
     return converted
+
+
+def bf16_integer_operand(
+    value: ast.AST,
+    traced: int | torch.SymInt | torch.Tensor,
+    device_function: DeviceFunction,
+) -> ast.AST:
+    """A store or atomic operand with no conversion node in the graph."""
+    dtype = scalar_value_dtype(traced)
+    value = unsigned_word_numeric_expr(value, dtype, device_function)
+    converted = converted_scalar(value, torch.bfloat16, dtype, device_function)
+    if converted is not None:
+        return converted
+    return CompileEnvironment.current().backend.cast_ast(value, torch.bfloat16)
 
 
 def rounded_number(
@@ -2494,10 +2528,11 @@ def conversion_by_source_expr(
     fragment and a scan ask ``cute_cast_text`` itself."""
     if src_dtype is None:
         return None
-    if dtype in FP8_DTYPES and not src_dtype.is_floating_point:
-        # An integer or a bool becomes an 8-bit float through fp32 with
-        # 0.0 added: the callers here write that themselves
-        # (``integer_to_float_expr``).
+    if not src_dtype.is_floating_point and (
+        dtype in FP8_DTYPES or dtype in (torch.bfloat16, torch.float32, torch.float64)
+    ):
+        # ``converted_scalar`` handles both the rounding of integer constants
+        # and the fp32 step of an integer conversion (``integer_to_float_expr``).
         return None
     type_name = CompileEnvironment.current().backend.dtype_str(dtype)
     value = cast_operand_text(x)
@@ -2594,11 +2629,40 @@ def number_to_fp8_expr(
     return expr_from_string(converted, value=value)
 
 
+def _integer_needs_ir(x: ast.AST, device_function: DeviceFunction) -> bool:
+    """Whether a cast could read a Python double instead of the integer.
+
+    A fill of a tunable (or a host expression computed from it) reads a
+    Constexpr argument. Its value is known to the DSL only when it traces
+    the kernel. Follow the fill and any arithmetic back to that parameter
+    without assuming its value or specializing the generated source.
+    """
+    names: dict[str, _Constant | None] = {}
+    parameters = set()
+    for arg in device_function.arguments:
+        if not isinstance(arg, ConstExprArg):
+            continue
+        # A literal block size is known, even through a copy or a fill.
+        literal = device_function.resolved_int_constexpr(arg.name)
+        if literal is None:
+            parameters.add(arg.name)
+        else:
+            names[arg.name] = (None, literal)
+    number = traced_number(x, device_function, names=names)
+    if type(number) is int:
+        # Even below 2**24, a subsequent widening can read the DSL's
+        # double unless the integer fits in bf16's eight significant bits.
+        shift = number.bit_length() - 8
+        return abs(number) > 2**24 or (shift > 0 and number % (1 << shift) != 0)
+    return not parameters.isdisjoint(names)
+
+
 def integer_to_float_expr(
     x: ast.AST,
     dtype: torch.dtype,
     src_dtype: torch.dtype | None,
     device_function: object,
+    node: object = None,
 ) -> ast.AST | None:
     """``x``, an integer or a bool, converted to the float ``dtype`` with 0.0
     added where it becomes a float, or None for another conversion, or where
@@ -2611,14 +2675,16 @@ def integer_to_float_expr(
     or, for an 8-bit integer, lowers as a reinterpretation of its bits.
     Adding 0.0 where the integer becomes a float stops the fold, whatever
     copies, casts or identities follow it (exact: an integer's float is never
-    -0.0).  An 8-bit float target takes the add in a Float32; another float
-    target takes it only in a kernel that holds 8-bit floats
+    -0.0).  An 8-bit float target and a wide integer on its way to bf16
+    take the add in a Float32, or in a Float64 for an explicit conversion
+    to double (``integer_rounds_before_bf16``). Another float target
+    takes it only in a kernel that holds 8-bit floats
     (``_holds_8bit_floats``), leaving every other kernel's code as it was.
     The lowerings that convert an integer to a float go through it: the
     pointwise one and the computed fragment's (``computed_fragment``: its
     ``to_dtype``, fills and iota), the re-reads of ``hl.split`` and of a
-    reshaped store's chain (``view_ops._split_leaf_expr``,
-    ``memory_ops._cute_reread_leaf``), ``hl.full`` (``creation_ops``),
+    reshaped store's chain (``view_ops.shape_chain_rereader``),
+    ``hl.full`` (``creation_ops``),
     ``torch.full`` and ``torch.scalar_tensor`` (``aten_lowering``) of an
     integer value, and a store of an integer scalar to a float tensor."""
     if (
@@ -2628,8 +2694,32 @@ def integer_to_float_expr(
         or not dtype.is_floating_point
     ):
         return None
-    if dtype.itemsize == 1:
-        via = torch.float32
+    if dtype.itemsize == 1 or integer_rounds_before_bf16(src_dtype, dtype, node):
+        # A small integer constant such as a block size is already
+        # exact in fp32. Leave the DSL's direct conversion intact.
+        if (
+            dtype is torch.bfloat16
+            and isinstance(x, ast.Name)
+            and isinstance(device_function, DeviceFunction)
+            and isinstance(
+                number := device_function.constexpr_literals().get(x.id), int
+            )
+            and abs(number) <= 2**24
+        ):
+            return None
+        via = torch.float64 if dtype is torch.float64 else torch.float32
+        if (
+            dtype.itemsize > 1
+            and src_dtype in WIDE_INTEGERS
+            and isinstance(device_function, DeviceFunction)
+            and _integer_needs_ir(x, device_function)
+        ):
+            # Even cutlass.Float32(16842753) + cutlass.Float32(0) is the
+            # Python double 16842753 to the DSL. Materialize the integer
+            # in IR before converting, so even a value past 2**53 rounds
+            # from the integer itself. Restore signedness after ir_value().
+            name = CompileEnvironment.current().backend.dtype_str(src_dtype)
+            x = expr_from_string(f"{name}({name}({{x}}).ir_value())", x=x)
     else:
         if not (
             isinstance(device_function, DeviceFunction)

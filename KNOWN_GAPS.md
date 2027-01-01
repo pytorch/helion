@@ -10705,23 +10705,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   a loop or branch that some threads skip must not hold a barrier.
 - Pinned by: none.
 
-## integer-to-bf16-above-2-24-rounds-once
-
-- Area: integer to bf16 conversions on Triton and CuTe, and so in the
-  kernels of helion.inductor.
-- What is wrong: eager converts an integer to fp32 and then to bf16, so
-  16842753 rounds to 16842752 and then, as a tie, to 16777216. Both
-  backends round once and give 16908288. This holds even when the kernel
-  spells out both steps, as in
-  `x[tile_x].to(torch.float32).to(torch.bfloat16)` on
-  `torch.full((128,), 16842753, device="cuda")`. Integers up to 2**24 are
-  exact in fp32 and round as in eager.
-- Since: reproduced on main at d357bab86.
-- Why deferred: the compilers of both backends fold the two conversions
-  into one. Keeping them apart takes a barrier in each, in every kernel
-  that converts an integer.
-- Pinned by: none.
-
 ## searches-drop-options-they-do-not-search
 
 - Area: a search that starts from a config it did not draw, on every

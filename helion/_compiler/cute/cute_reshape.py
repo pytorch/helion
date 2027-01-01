@@ -1137,6 +1137,11 @@ def _resolve_shape_chain_expr(
         )
         if promoted is None:
             return _stack_choice_expr(input_exprs, selector=selector)
+        if value.dtype is torch.bfloat16:
+            # The DSL cannot select between an integer and a BFloat16,
+            # even to obtain a type witness. Both arms now have the
+            # stack's declared type.
+            return _stack_choice_expr(promoted, selector=selector)
 
         if cute_env_state(env).uses_unsigned_member_values:
             # The pointer read now retains its unsigned type. Selecting

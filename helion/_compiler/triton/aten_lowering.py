@@ -54,12 +54,14 @@ from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_sympy_expr
 from ..device_function import DeviceFunction
 from ..device_function import find_block_size_symbols
+from ..dtype_utils import WIDE_INTEGERS
 from ..indexing_strategy import broadcast_width
 from ..inductor_lowering import to_symint
 from ..matmul_utils import emit_tl_dot_with_padding
 from ..node_masking import cached_masked_value
 from ..view_order import regrouped_literals
 from ..view_order import viewed_shape
+from .backend import integer_float_operand
 from .tracing_ops import _tile_mask_expr
 from .tracing_ops import broadcast_selected_singletons
 
@@ -382,6 +384,9 @@ def codegen_cat(ctx: LoweringContext, node: Node) -> object:
     for source in sources:
         value = cast("ast.AST", ctx.env[source])
         if source.meta["val"].dtype != output_val.dtype:
+            value = integer_float_operand(
+                value, source.meta["val"], output_val.dtype, node
+            )
             value = backend.cast_ast(value, output_val.dtype)
         values.append(value)
     if len(values) == 1:
@@ -484,9 +489,7 @@ def codegen_stack(ctx: LoweringContext, node: Node) -> object:
     # folded into one directly rounded integer-to-bf16 instruction.
     selection_dtype = output_val.dtype
     if selection_dtype is torch.bfloat16 and any(
-        isinstance(source, Node)
-        and source.meta["val"].dtype
-        in (torch.int32, torch.uint32, torch.int64, torch.uint64)
+        isinstance(source, Node) and source.meta["val"].dtype in WIDE_INTEGERS
         for source in tensors
     ):
         selection_dtype = torch.float32

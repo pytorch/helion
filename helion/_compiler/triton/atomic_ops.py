@@ -37,6 +37,7 @@ from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import mask_without_leading_ones
 from ..indexing_strategy import operand_without_leading_ones
 from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
+from .backend import integer_float_operand
 from .tracing_ops import broadcast_singleton_tail
 
 if TYPE_CHECKING:
@@ -111,7 +112,11 @@ def _float_operand(
     if dtype == torch.float64 and type(proxy) is float and math.isfinite(proxy):
         return expr_from_string("tl.full([], {x}, tl.float64)", x=value)
     text = state.device_function.float_rounding_expr(proxy, value)
-    return expr_from_string(text) if text is not None else value
+    if text is not None:
+        return expr_from_string(text)
+    if dtype is torch.bfloat16:
+        return integer_float_operand(value, proxy, dtype)
+    return value
 
 
 def _codegen_common(

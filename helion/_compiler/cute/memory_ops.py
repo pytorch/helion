@@ -7617,10 +7617,19 @@ def _(state: CodegenState) -> ast.AST:
             state, tensor, subscript, ast_subscript, extra_mask, for_store=True
         )
         backend = CompileEnvironment.current().backend
-        value = expr_from_string(
-            backend.ast_to_dtype_expr("{value}", address.target_dtype),
-            value=value,
-        )
+        # A pointer table stores into a member of the example's dtype.
+        stored = state.proxy_arg(2)
+        if tensor[0].dtype is torch.bfloat16 and isinstance(
+            stored, (int, torch.SymInt)
+        ):
+            from .handler_ops import bf16_integer_operand
+
+            value = bf16_integer_operand(value, stored, state.device_function)
+        else:
+            value = expr_from_string(
+                backend.ast_to_dtype_expr("{value}", address.target_dtype),
+                value=value,
+            )
         store_expr = expr_from_string(
             "({ptr}).store({value})", ptr=address.pointer, value=value
         )

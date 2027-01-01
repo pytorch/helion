@@ -268,7 +268,7 @@ def test_the_zero_is_added_where_an_integer_becomes_a_float() -> None:
     code = _render(_fragment_rows, (torch.empty(16, 16, dtype=torch.int8), like))
     assert "fragment_value_" in code, code
     assert code.count(" + cutlass.Float32(0.0)") == 2, code
-    # A kernel that holds no 8-bit float converts as before.
+    # An Int8 on its way to fp32 needs no extra add outside an fp8 kernel.
     code = _render(_offset_codes, (codes, torch.empty(64)))
     assert "= cutlass.Float32(load_1)\n" in code, code
     assert " + cutlass.Float32(0.0)" not in code, code
@@ -276,15 +276,19 @@ def test_the_zero_is_added_where_an_integer_becomes_a_float() -> None:
 
 @skipIfRefEager("ref-eager mode generates no code")
 def test_split_and_full_add_the_zero_too() -> None:
-    like = torch.empty(1, dtype=torch.float8_e4m3fn)
-    # hl.split's re-read of each half converts the Int8 again.
-    code = _render(_split_codes, (torch.empty(16, 8, dtype=torch.int8), like))
-    for half in ("split_lo", "split_hi"):
-        assert re.search(
-            rf"{half} = cutlass\.Float32\(.*\.load\(\)\) \+ cutlass\.Float32\(0\.0\)\n",
-            code,
-        ), code
+    # hl.split replays the cast for each half. In the bf16 case the
+    # original cast's consumer is a view, and the split's is a getitem.
+    for src, dst in ((torch.int8, torch.float8_e4m3fn), (torch.int64, torch.bfloat16)):
+        code = _render(
+            _split_codes, (torch.empty(16, 8, dtype=src), torch.empty(1, dtype=dst))
+        )
+        for half in ("split_lo", "split_hi"):
+            assert re.search(
+                rf"{half} = cutlass\.Float32\(.*\.load\(\)\) \+ cutlass\.Float32\(0\.0\)\n",
+                code,
+            ), code
     # hl.full of an Int32 element, to a Float32 and to fp8.
+    like = torch.empty(1, dtype=torch.float8_e4m3fn)
     code = _render(_full_codes, (torch.empty(16, dtype=torch.int32), like))
     assert "= cutlass.Float32(load) + cutlass.Float32(0.0)\n" in code, code
     assert (

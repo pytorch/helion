@@ -53,6 +53,7 @@ from ..aten_lowering import view_lowering
 from ..aten_lowering import where_lowering
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _to_sympy
+from ..dtype_utils import WIDE_INTEGERS
 from ..dtype_utils import cast_ast
 from .argreduce import codegen_cute_tile_argreduce
 from .cute_mma import codegen_cute_mma
@@ -230,6 +231,7 @@ def codegen_where_cute(ctx: LoweringContext, node: Node) -> object:
             "cutlass.Int64(cutlass.Int32({y}) ^ (cutlass.Int32({y}) >> 31))", y=y_ast
         )
     if isinstance(output, torch.Tensor):
+        from .handler_ops import integer_to_float_expr
         from .handler_ops import unsigned_word_numeric_type
 
         def arm(expr: ast.AST, source: object) -> ast.AST:
@@ -245,6 +247,16 @@ def codegen_where_cute(ctx: LoweringContext, node: Node) -> object:
                 return expr_from_string(
                     "({value}).bitcast(cutlass.Float8E4M3FN)", value=expr
                 )
+            if (
+                isinstance(val, torch.Tensor)
+                and val.dtype in WIDE_INTEGERS
+                and output.dtype in (torch.bfloat16, torch.float32, torch.float64)
+            ):
+                converted = integer_to_float_expr(
+                    expr, output.dtype, val.dtype, ctx.cg.device_function, node
+                )
+                if converted is not None:
+                    return converted
             return env.backend.cast_ast(expr, output.dtype)
 
         x_ast = arm(x_ast, node.args[1])

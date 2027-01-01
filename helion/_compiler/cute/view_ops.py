@@ -1295,7 +1295,7 @@ def shape_chain_rereader(
                 )
                 if inner is None:
                     return None
-                return _cast_reread(ctx, inner, source, value.dtype)
+                return _cast_reread(ctx, inner, source, node)
         assert isinstance(ctx.cg, GenerateAST)
         if node.target is not memory_ops.load or _tensor_written_anywhere(ctx.cg, node):
             return None
@@ -1308,9 +1308,9 @@ def shape_chain_rereader(
 
 
 def _cast_reread(
-    ctx: LoweringContext, inner: ast.AST, source: torch.fx.Node, dtype: torch.dtype
+    ctx: LoweringContext, inner: ast.AST, source: torch.fx.Node, node: torch.fx.Node
 ) -> ast.AST:
-    """``inner``, a re-read of ``source``, cast to ``dtype`` as the chain's
+    """``inner``, a re-read of ``source``, cast by ``node`` as the chain's
     cast does: an integer or a bool to a float through
     ``integer_to_float_expr``, and any other conversion by what the element
     is (``conversion_by_source_expr``: an int8 that holds -5 is 2**32 - 5 as
@@ -1323,9 +1323,14 @@ def _cast_reread(
     from .handler_ops import conversion_by_source_expr
     from .handler_ops import integer_to_float_expr
 
+    # Follow the users of the original cast, even when a split or store
+    # replays it while lowering another node.
+    dtype = node.meta["val"].dtype
     src = source.meta.get("val")
     src_dtype = src.dtype if isinstance(src, torch.Tensor) else None
-    converted = integer_to_float_expr(inner, dtype, src_dtype, ctx.cg.device_function)
+    converted = integer_to_float_expr(
+        inner, dtype, src_dtype, ctx.cg.device_function, node
+    )
     if converted is None:
         converted = conversion_by_source_expr(inner, dtype, src_dtype, byte=True)
     if converted is not None:
@@ -1444,6 +1449,10 @@ def _unbound_stack_operands(
     )
     if promoted is None:
         return values
+    if result.dtype is torch.bfloat16:
+        # As for the materialized stack, a later selection must use the
+        # promoted types. Its original integer and bf16 cannot be joined.
+        return promoted
     for name, source in zip(names, original, strict=True):
         state.codegen.record_type_witness(name, source)
     return promoted

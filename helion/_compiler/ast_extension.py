@@ -107,7 +107,8 @@ class ExtendedAST:
         # user-facing warnings about host tensor operations skip them.
         self._compiler_inserted: bool = _compiler_inserted
         # A backend's analysis result for the code this node emits (the gluon
-        # backend's ``dot_input`` on a load): kept through copies and clones.
+        # backend's ``dot_input`` on a load, or a snippet-owned helper call
+        # on Triton and TileIR). Kept through copies and clones.
         self._plan: object = _plan
 
     def new(self, fields: dict[str, object]) -> ExtendedAST:

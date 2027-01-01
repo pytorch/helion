@@ -33,6 +33,7 @@ def test_an_outlined_helpers_constexprs_are_declared_in_order() -> None:
     # which were declared in the order of a set of names: one that follows
     # the hash seed, almost never sorted for eight names.
     device_function = object.__new__(DeviceFunction)
+    device_function._raw_inline_names = set()
     device_function.arguments = []
     device_function.wrapper_only_params = []
     device_function.preamble = []

@@ -1378,7 +1378,7 @@ def _sum_and_cast_to_bfloat16(a0, a1, b0, b1):
 @onlyBackends(["triton"])
 @helion._testing.skipIfTileIR("exercises Triton's bf16 interpreter")
 @helion._testing.skipIfRefEager("interprets compiled Triton helpers")
-def test_integer_scan_rounds_once_to_bfloat16(tmp_path, monkeypatch) -> None:
+def test_integer_scan_rounds_through_fp32_to_bfloat16(tmp_path, monkeypatch) -> None:
     @helion.kernel(static_shapes=True, autotune_effort="none")
     def scan(x, y, sums, converted):
         for t in hl.tile(2, block_size=2):
@@ -1387,8 +1387,8 @@ def test_integer_scan_rounds_once_to_bfloat16(tmp_path, monkeypatch) -> None:
             converted[t] = b
         return sums, converted
 
-    # One above a bf16 midpoint. Eager on some PyTorch versions rounds
-    # through fp32. Native Triton performs the conversion in one rounding.
+    # One above a bf16 midpoint. Eager first rounds to the midpoint in
+    # fp32 and then resolves the tie to even. A direct cast gives 33816576.
     x = torch.tensor([0, 33685505], dtype=torch.int32)
     y = torch.zeros(2, dtype=torch.bfloat16)
     args = (x, y, torch.empty_like(x), torch.empty_like(y))
@@ -1396,7 +1396,7 @@ def test_integer_scan_rounds_once_to_bfloat16(tmp_path, monkeypatch) -> None:
         bound = cpu_bind(scan, args)
         source = bound.to_code(bound.config_spec.default_config())
     interpret_triton_selection(source, args, tmp_path / "integer_scan.py", monkeypatch)
-    assert args[-1].tolist() == [0.0, 33816576.0]
+    torch.testing.assert_close(args[-1], x.float().bfloat16(), atol=0, rtol=0)
 
 
 def _subtract_negative(a, b):

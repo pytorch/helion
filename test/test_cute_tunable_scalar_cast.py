@@ -28,6 +28,7 @@ import math
 import operator
 import re
 import struct
+from types import SimpleNamespace
 import warnings
 
 import pytest
@@ -1897,3 +1898,10 @@ def test_a_launch_axis_that_the_host_sizes_keeps_its_threads() -> None:
     body = kernel_body(code)
     assert _bound_in_the_kernel("low_fp32", torch.float32, constant="low") in body
     assert "cutlass.Float32(low_fp32)" in body
+
+
+def test_loop_carried_grid_coordinate_is_not_a_traced_number() -> None:
+    body = ast.parse("row = pid; pid = row + 1").body
+    fn = SimpleNamespace(codegen=SimpleNamespace(statements_stack=[[], body]))
+    row = ast.parse("row", mode="eval").body
+    assert handler_ops.traced_number(row, fn) is None  # type: ignore[arg-type]

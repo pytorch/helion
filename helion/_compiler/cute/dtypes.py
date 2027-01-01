@@ -41,6 +41,7 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.fx import Node
 
 from ... import exc
+from ..dtype_utils import WIDE_INTEGERS
 
 CUTLASS_DTYPE_NAME: dict[torch.dtype, str] = {
     torch.float16: "cutlass.Float16",
@@ -248,10 +249,6 @@ def _fp64_rounded_to_odd_text(value: str) -> str:
 _E5M2_INFINITY_FROM = 61440
 
 
-# The integer dtypes that hold 61440 (a uint16 tensor is declined by name).
-_INTEGERS_UP_TO_61440 = (torch.int32, torch.int64, torch.uint32, torch.uint64)
-
-
 def e5m2_with_infinity_text(value: str, converted: str, signed: bool = True) -> str:
     """``converted``, the text of ``value`` converted to ``float8_e5m2``
     through fp32, with the infinity that eager has for a value of 61440 or
@@ -284,14 +281,15 @@ def e5m2_with_infinity_text(value: str, converted: str, signed: bool = True) -> 
 
 def _integer_as_float32_text(value: str) -> str:
     """The fp32 value of the integer or bool ``value`` on its way to an
-    8-bit float.
+    8-bit float or bf16.
 
     The DSL converts an integer to a float with one ``sitofp`` / ``uitofp``,
     and MLIR folds the conversion to the 8-bit float that follows into it,
     which the NVVM backend does not compile for a bool or an Int32 and
     lowers as a reinterpretation of the bits for an 8-bit integer.  Adding
     0.0 where the integer becomes a float stops the fold; it is exact (an
-    integer's float is never -0.0).  The pointwise lowering has written the
+    integer's float is never -0.0). For bf16 the fold would skip eager's
+    rounding to fp32 above 2**24. The pointwise lowering has written the
     same text (``handler_ops.integer_to_float_expr``); a register program
     and a fragment ask ``cute_cast_text``."""
     return f"(cutlass.Float32({value}) + cutlass.Float32(0.0))"
@@ -349,17 +347,30 @@ def cute_cast_text(
     ``float8_e5m2``, ``e5m2_with_infinity_text``).  An integer or a bool
     reaches either type through fp32 with 0.0 added
     (``_integer_as_float32_text``), and ``float8_e5m2`` with the infinity
-    that eager has from 61440 on."""
+    that eager has from 61440 on.
+
+    Wide integers also reach ``cutlass.BFloat16`` through fp32. Replayed
+    conversions (e.g. a serial scan) see only one step at a time, so keep
+    the rounding on a separate conversion to fp32 or fp64 too. The
+    pointwise lowering can see the consumers and omit an unnecessary add
+    (``integer_to_float_expr``)."""
     if (
         source in FP8_DTYPES
         and type_name != CUTLASS_DTYPE_NAME[source]
         and type_name != "cutlass.Float8E8M0FNU"
     ):
         return _from_fp8_text(value, type_name, source, byte)
+    if source in WIDE_INTEGERS:
+        if type_name == "cutlass.BFloat16":
+            return f"{type_name}({_integer_as_float32_text(value)})"
+        if type_name == "cutlass.Float32":
+            return _integer_as_float32_text(value)
+        if type_name == "cutlass.Float64":
+            return f"({type_name}({value}) + {type_name}(0.0))"
     if type_name in _FP8_TYPE_NAMES:
         if source is not None and not source.is_floating_point:
             converted = f"{type_name}({_integer_as_float32_text(value)})"
-            if type_name == "cutlass.Float8E5M2" and source in _INTEGERS_UP_TO_61440:
+            if type_name == "cutlass.Float8E5M2" and source in WIDE_INTEGERS:
                 return e5m2_with_infinity_text(value, converted, source.is_signed)
             return converted
         if source is torch.float64:
