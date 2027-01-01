@@ -229,6 +229,7 @@ def _index_forms() -> dict[str, tuple[Callable[..., torch.Tensor], int, int]]:
 @pytest.mark.parametrize("form", list(_index_forms()))
 def test_a_box_has_the_rows_of_its_index(
     sm90_descriptors: None,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     form: str,
     reduction_loop: int | None,
@@ -279,9 +280,8 @@ def test_a_box_has_the_rows_of_its_index(
     assert "part_desc.load([" in code
     assert code.count("moved_desc.store([") == code.count("some_desc.store([") == stores
     skip_unless_interpreter_stores_through_descriptors()
-    path = tmp_path / "move_rows.py"
-    path.write_text(code)
-    load_generated_module(path).move_rows(*args, _launcher=interpret_triton_kernel)
+    # (Without the interpreter's check for an overflow: int32 sums wrap here.)
+    interpret_triton_selection(code, args, tmp_path / "move_rows.py", monkeypatch)
 
     here = (index >= 0) & (index < 64)
     assert here.any()
