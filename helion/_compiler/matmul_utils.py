@@ -23,12 +23,16 @@ original_matmul = torch.matmul
 
 
 def torch_matmul_replacement(
-    a: torch.Tensor, b: torch.Tensor, *extra_args: object, **extra_kwargs: object
+    input: torch.Tensor,  # noqa: A002
+    other: torch.Tensor,
+    *extra_args: object,
+    **extra_kwargs: object,
 ) -> torch.Tensor:
     if extra_kwargs and "out" in extra_kwargs:
         raise NotImplementedError(
             "torch.matmul(..., out=...) is not supported in Helion kernel"
         )
+    a, b = input, other
     if a.dim() != b.dim():
         # torch.matmul broadcasts a 2-D operand against a 3-D one; expand the
         # smaller side so the batched path below sees matching ranks.
@@ -43,6 +47,14 @@ def torch_matmul_replacement(
     if a.dim() == 2 and b.dim() == 2:
         return original_matmul(a, b)
     if a.dim() == 3 and b.dim() == 3:
+        # torch.bmm needs equal batch sizes, so repeat a batch that is known to hold one
+        # matrix, as torch.matmul does.  (A tile is not known to, whatever its block size.)
+        known_equal = CompileEnvironment.current().known_equal
+        one_a, one_b = known_equal(a.size(0), 1), known_equal(b.size(0), 1)
+        if one_b and not one_a:
+            b = b.expand(a.size(0), -1, -1)
+        elif one_a and not one_b:
+            a = a.expand(b.size(0), -1, -1)
         return torch.bmm(a, b)
     raise NotImplementedError(
         "torch.matmul with input tensor dim <2 or >3 is not supported in Helion kernel"

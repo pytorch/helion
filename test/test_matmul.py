@@ -590,6 +590,36 @@ class TestMatmul(RefEagerTestBase, TestCase):
             result, torch.matmul(a.float(), b.float()), rtol=1e-2, atol=1e-2
         )
 
+    def test_matmul_repeats_a_batch_of_one(self):
+        """torch.matmul does, and torch.bmm, to which Helion lowers it, needs equal batch
+        sizes."""
+
+        @helion.kernel(static_shapes=True)
+        def products(
+            a: torch.Tensor, b: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            bsz, m, _ = a.size()
+            n = b.size(2)
+            right = torch.empty([bsz, m, n], dtype=torch.float32, device=a.device)
+            left = torch.empty([bsz, n, m], dtype=torch.float32, device=a.device)
+            for tile_b, tile_m, tile_n in hl.tile([bsz, m, n]):
+                rows, columns = a[tile_b, tile_m, :], b[:, :, tile_n]
+                # (These are PyTorch's keywords.)
+                right[tile_b, tile_m, tile_n] = torch.matmul(
+                    input=rows, other=columns
+                ).to(torch.float32)
+                left[tile_b, tile_n, tile_m] = columns.mT.matmul(rows.mT).to(
+                    torch.float32
+                )
+            return right, left
+
+        a = torch.randn(4, 64, 32, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(1, 32, 48, device=DEVICE, dtype=torch.bfloat16)
+        right, left = output_only(products, (a, b), block_sizes=[2, 32, 16])
+        expected = torch.matmul(a.float(), b.float())
+        torch.testing.assert_close(right, expected, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(left, expected.mT, rtol=1e-2, atol=1e-2)
+
     @onlyBackends(["triton"])
     def test_a_batch_of_matrices_by_a_column(self):
         """Triton 3.9 mixes the results up where a warp holds several matrices."""
