@@ -3414,6 +3414,7 @@ def test_a_narrow_batch_takes_a_persistent_tile_that_it_fills() -> None:
     assert "cute.gemm(" in code
 
 
+@without_product_tile_default()
 def test_one_cta_persistent_k_tail_keeps_the_tma_producer() -> None:
     """A persistent one-CTA kernel over whole output tiles with a K tail runs
     the role-local TMA producer, which issues the partial last K tile as a

@@ -58,8 +58,11 @@ _PERSISTENT = {
 
 
 def _config(bound, **values: object) -> helion.Config:
-    config = dict(bound.config_spec.default_config().config) | values
-    bound.config_spec.normalize(config)
+    """The default config, or ``values`` over the fields of no product's tile."""
+    spec = bound.config_spec
+    base = spec.autotune_reference_config() if values else spec.default_config()
+    config = dict(base.config) | values
+    spec.normalize(config)
     return helion.Config(**config)
 
 

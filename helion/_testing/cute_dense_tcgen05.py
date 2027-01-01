@@ -129,10 +129,13 @@ def tcgen05_overlay_base(spec: ConfigSpec) -> dict[str, object]:
     """The config a test overlays the keys of a tcgen05 tile on: the
     autotune-off default, or the spec's own default where the promoted one
     is another family's tile (a GEMM of one row takes the register-MMA
-    family's, ``CuteTcgen05DefaultTileHeuristic._single_row_default``),
-    which a tile that names no family would be read as."""
+    family's, ``CuteTcgen05DefaultTileHeuristic._single_row_default``) or a
+    cluster that splits K (``cute_product_tile``), which a tile that names no
+    family or no split would be read as."""
     default = spec.default_config()
-    if default.config.get("cute_matmul_family", "tcgen05") != "tcgen05":
+    if default.config.get(
+        "cute_matmul_family", "tcgen05"
+    ) != "tcgen05" or default.config.get("tcgen05_split_k_cluster"):
         default = spec._base_default_config()
     return dict(default.config)
 

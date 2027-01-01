@@ -3846,10 +3846,10 @@ def _one_cta_cluster_split_k_refusal(
     ``(1, split, 1)`` cluster (``tcgen05_split_k_cluster``), judged from the
     config keys and the bind-time facts ``cute_mma``'s envelope reads, or
     ``None``: the cluster split's envelope (``_cluster_split_k_refusal``) on
-    the role-local persistent one-CTA pipeline, a K of whole
-    ``split * block_k`` slices, and either a subtile-owned TMA-store partition
-    (``tcgen05_one_cta_cluster_split_k_subtile``) or a thread-owned direct
-    store (``tcgen05_one_cta_cluster_split_k_thread_owned``)."""
+    the role-local persistent one-CTA pipeline, and either a subtile-owned
+    TMA-store partition (``tcgen05_one_cta_cluster_split_k_subtile``) of an output
+    that TMA stores to its last element, or a thread-owned direct store
+    (``tcgen05_one_cta_cluster_split_k_thread_owned``)."""
     reason = _cluster_split_k_refusal(state, config, split=split)
     if reason is not None:
         return reason
@@ -3876,6 +3876,11 @@ def _one_cta_cluster_split_k_refusal(
             f"{split} or a thread-owned direct-store tile (block_n a multiple "
             f"of 8, block_m * block_n <= 64 * 128), not {bm}x{bn}"
         )
+    if not thread_owned and not state.outputs_end_in_packets:
+        return prefix + (
+            f"{TCGEN05_C_STORE_MODE_CONFIG_KEY}={TCGEN05_C_STORE_MODE_DIRECT!r} for an "
+            "output whose rows end inside a 16-byte packet, which TMA does not store"
+        )
     if (
         config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY) is not None
         or any(config.get(key) is not None for key in TCGEN05_LAYOUT_OVERRIDES_KEYS)
@@ -3899,7 +3904,10 @@ def _cluster_split_k_refusal(
     envelope reads, or ``None``: the role-local persistent pipeline on the
     static scheduler with one A/B-load warp and one 4-warp epilogue group,
     over a plain unbatched single-accumulator (non-dual-B) GEMM of whole
-    tiles whose K splits into ``split`` whole slices of ``block_k``."""
+    tiles whose K splits into ``split`` whole slices of ``block_k``.  Where
+    TMA clips the tiles of one CTA (``facts.one_cta_clips``) the CTAs of a
+    cluster take any tiles and share out any number of K tiles: K = 4100 has
+    129 of 32 steps, of which CTA 0 of 16 takes 9 and each other one 8."""
     view = facts._matmul_config_view(state, config)
     extents = state.matmul_compile_time_static_extents
     is_one_cta = tcgen05_cluster_split_k_one_cta(config)
@@ -3991,6 +3999,11 @@ def _cluster_split_k_refusal(
         if not (
             state.matmul_inputs_tma_provable
             or (state.prologue_active and state.swap_ab)
+            or (
+                is_one_cta
+                and facts.one_cta_clips(state)
+                and config.get(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY) is True
+            )
         ):
             return reason + "TMA-loaded A and B operands"
     else:
@@ -4024,6 +4037,10 @@ def _cluster_split_k_refusal(
             bk=bk,
         )
     )
+    if is_one_cta and facts.one_cta_clips(state):
+        if not (isinstance(k, int) and type(bk) is int and -(-k // bk) >= split):
+            return reason + f"at least {split} K tiles"
+        return None
     if not (
         type(bm) is int
         and type(bn) is int

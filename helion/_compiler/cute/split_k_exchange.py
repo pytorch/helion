@@ -303,10 +303,13 @@ def render_split_k_prologue_persistent(
     k_begin: str,
     k_end: str,
 ) -> list[str]:
-    """Per-work-unit split index and K range of a persistent ``tcgen05_split_k``
-    launch: the scheduler's split axis carries the split index
-    (``split_coord``, a work tile coordinate), so every role recomputes the
-    range for each unit it walks."""
+    """The split index and K range of a CTA that takes one of ``splits`` shares of
+    ``k_tiles`` steps, as even as they come.
+
+    ``split_coord`` is the index: a work tile coordinate of a persistent
+    ``tcgen05_split_k`` launch, whose scheduler has an axis for it, so that every role
+    recomputes the range for each unit it walks; or the CTA's rank in its cluster
+    (``tcgen05_split_k_cluster``)."""
     quotient, remainder = split_k_partition(k_tiles, splits)
     return [
         f"{idx} = cutlass.Int32({split_coord})",
@@ -975,7 +978,8 @@ def render_split_k_cluster_thread_exchange(
     every epilogue thread a disjoint set of output elements, CTA ``q`` owns
     the output elements of threads ``[q * T, (q + 1) * T)`` across all
     subtiles and stores them directly to GMEM with ``CopyR2GOp`` (allocating
-    no C staging ring in SMEM).
+    no C staging ring in SMEM).  ``store_copy_lines`` store them where the
+    tile ends past the output, which has room for a part of them alone.
 
     Correctness invariant — ``tcgen05.ld`` must run unconditionally before any
     branch on ``skc_owner != split_idx``::

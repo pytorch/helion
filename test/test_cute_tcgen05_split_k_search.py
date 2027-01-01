@@ -420,8 +420,8 @@ def test_split_k_reduction_none_offers_no_split() -> None:
     with _sm100_target():
         a = torch.empty(512, 65536, dtype=torch.bfloat16)
         b = torch.empty(65536, 512, dtype=torch.bfloat16)
-        split_bound = _gemm.bind((a, b))
-        bound = _gemm_split_k_none.bind((a, b))
+        split_bound = _gemm._bind_isolated((a, b))
+        bound = _gemm_split_k_none._bind_isolated((a, b))
         split, spec = split_bound.config_spec, bound.config_spec
         tcgen05 = spec._cute_tcgen05_config
         assert tcgen05.split_k_reduction == "none"

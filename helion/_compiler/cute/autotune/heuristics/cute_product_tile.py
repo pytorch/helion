@@ -25,9 +25,16 @@ from ...tcgen05_config import seeds as tile_seeds
 from ...tcgen05_config import smem
 from ...tcgen05_config import surface
 from ...tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
+from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
+from ...tcgen05_constants import TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES
+from ...tcgen05_constants import TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_THREAD_OWNED_MAX_ELEMS
 from ...tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ...tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_SWAP_AB_CONFIG_KEY
+from ...tcgen05_constants import tcgen05_cluster_split_k_one_cta
 from .cute_tcgen05_default import _batch_slowest
 from .cute_tcgen05_default import _rendered_values
 
@@ -42,13 +49,16 @@ if TYPE_CHECKING:
 
 class _Tile(NamedTuple):
     """The part of a product that one CTA computes, or a pair of them (``ctas``).
-    ``sharing`` pairs side by side load the rows of A together (``tcgen05_cluster_n``)."""
+    ``sharing`` pairs side by side load the rows of A together (``tcgen05_cluster_n``), or
+    the ``splits`` CTAs of a cluster take a part of K each and add up what they have
+    (``tcgen05_split_k_cluster``)."""
 
     ctas: int
     rows: int
     columns: int
     depth: int
     sharing: int = 1
+    splits: int = 1
 
 
 def _tiles_of(
@@ -105,12 +115,18 @@ _LONG_TILES = (
 )
 # With fewer rows than the smallest of these tiles has, every CTA loads the same lines of
 # A. That takes the longer the more CTAs do, where TMA splits the rows or there are no more
-# than 8 of them, and ``tile_nanoseconds`` does not count it. The width that leaves at most
-# 64 CTAs is the best one or within 10% of it, for 1 to 63 rows, 1000 to 8192 columns and a
-# K of 1000 to 4096.
+# than 8 of them, and ``tile_nanoseconds`` counts it for 1 to 4 rows alone. The width that
+# leaves at most 64 CTAs is the best one or within 10% of it, for 1 to 63 rows, 1000 to 8192
+# columns and a K of 1000 to 4096.
 _LEAST_ROWS = 64
 _HOT_ROWS = 8
 _CTAS_ON_HOT_ROWS = 64
+# The CTAs of so many tiles and more wait for each other where they all load 1 to 4 rows.
+# In fp32 M x N x K = 1 x 1000 x 4096 takes 8.73 us with 4 CTAs for each of 32 tiles, and
+# 6.67 with as many for each of 16 that are twice as wide; 16 x 1000 x 4096 takes 4.65 and
+# 5.64.
+_HOTTEST_ROWS = 4
+_TILES_THAT_WAIT = 32
 # Fewer rows than that are as fast or faster as the columns of the transposed product, in
 # tiles of 64 columns of B by 8, 16 or 32 rows of A (us, against the best tile of 64 rows,
 # with K = 4096 and N = 4096: 7.78 and 13.5 for 1 row, 7.53 and 8.26 for 16, 7.79 and 8.41
@@ -118,6 +134,21 @@ _CTAS_ON_HOT_ROWS = 64
 _MOST_SWAPPED_ROWS = 32
 # Rows or columns from which on a persistent default of another rule stays.
 _LARGE = 4096
+# The tiles of which a cluster of CTAs computes each, where there are few of them: most SMs
+# have no work otherwise. In us, for M x N x K = 64 x 64 x 4096: 3.08 with a part of K for
+# each of 16 CTAs and 10.3 without in fp32 (cuBLAS: 6.15), 3.07 and 6.33 in bf16 (4.62).
+_SPLIT_TILES = {
+    4: _tiles_of(((1, 64, (32, 64), (1,)), (1, 128, (64, 128), (1,))), (32,)),
+    2: _tiles_of(((1, 64, (8, 16, 32, 64), (1,)), (1, 128, (64, 128), (1,))), (64,)),
+}
+# What it takes to add up the parts, in the nanoseconds of ``tile_nanoseconds``: so much in
+# any case, and for each element that a CTA gets from the others. For 952 products of 1 to
+# 4096 rows, 4 to 4096 columns and a K of 300 to 32768 the first choice takes 1.006 (fp32)
+# and 1.015 (16 bits) times as long as the best tile that was measured.
+_ADD_UP = {4: 300.0, 2: 0.0}
+_ADD_UP_AN_ELEMENT = 0.2
+# The part of the model's time that a tile of ``B.T @ A.T`` takes (``_swapped_seeds``).
+_SWAPPED = 0.85
 # 16-bit operands with no more columns than the 8 that a multiplication takes. Best first
 # at 4096 x 1024 x 4, 65536 x 256 x 4, 16384 x 1024 x 6 and 4096 x 4096 x 2 (M x K x N);
 # each of the first two is within 4% of the best tile there, or 9% at the last.
@@ -265,7 +296,8 @@ class _Product(NamedTuple):
         if tile.depth * self.itemsize < _LINE:
             load *= _SHALLOW_TILE
         multiply = tile.columns * _MULTIPLY_A_COLUMN[self.itemsize]
-        return cdiv(self.k, tile.depth) * tile.depth * max(load, multiply)
+        steps = cdiv(cdiv(self.k, tile.depth), tile.splits) * tile.depth
+        return steps * max(load, multiply)
 
 
 def tile_nanoseconds(
@@ -276,8 +308,12 @@ def tile_nanoseconds(
     run together."""
     m, n, k, itemsize, *_ = product
     tiles = product.tiles(tile)
-    together = max(1, at_once(tile.ctas * tile.sharing)) * tile.sharing
-    compute = product.loop_nanoseconds(tile) + _START_A_TILE[itemsize]
+    together = max(1, at_once(tile.ctas * tile.sharing * tile.splits)) * tile.sharing
+    loop = product.loop_nanoseconds(tile)
+    if m <= _HOTTEST_ROWS and k >= _LONG_K and tiles >= _TILES_THAT_WAIT:
+        # (As long as one tile alone with 32 CTAs, twice as long with 96.)
+        loop *= (1 + tiles * tile.ctas * tile.splits / _TILES_THAT_WAIT) / 2
+    compute = loop + _START_A_TILE[itemsize]
     if itemsize == 4 and tile.rows > _LEAST_ROWS and not product.persists(tile):
         compute += _LAUNCH_128_ROWS
     rows = min(tile.rows, m) / tile.ctas
@@ -292,6 +328,9 @@ def tile_nanoseconds(
         if tile.columns < n and n * itemsize % _SECTOR:
             row += _SHARED_SECTORS
         store = rows * row / _BYTES_STORED_PER_NANOSECOND[itemsize]
+    if tile.splits > 1:
+        received = tile.rows * tile.columns * (tile.splits - 1) / tile.splits
+        last += _ADD_UP[itemsize] + received * _ADD_UP_AN_ELEMENT
     loaded = tiles * tile.ctas * product.requested(tile) * k * itemsize
     return max(
         cdiv(tiles, together)
@@ -383,6 +422,8 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
       make up for rows that TMA has to split. Two pairs side by side share the rows of A
       then. And those of products that had no tile of their own, but a CTA for each 64 x
       64 of the output: 1000 x 1000 x 4096 takes 8.88 us instead of 17.94.
+    - Outputs of few tiles: the CTAs of a cluster take a part of K each and add up what
+      they have (``_SPLIT_TILES``), where that takes less time than a tile for each CTA.
     - A product with a bias or with a scale for each row or column, at sizes that no tile
       of ``cute_tcgen05_default`` divides: one CTA for each tile."""
 
@@ -406,14 +447,22 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
         if product is None or not super().should_promote(env):
             return False
         default = env.config_spec.seeds.compiler_default_config
+        nanoseconds = partial(
+            tile_nanoseconds, product, at_once=_clusters_at_once(state)
+        )
+        fastest, _ = cls._tile_seeds(env, product)[0]
         if (
             default is not None
             and default.config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA
         ):
             # One row by a matrix whose rows are contiguous: 1.37 us, and 2.05 with the tile
             # of this rule, for N x K = 256 x 128, 7.56 and 8.21 for 4096 x 4096, and 5.84
-            # and 5.17 for 1024 x 4096.
-            return False
+            # and 5.17 for 1024 x 4096.  A step of K takes them a nanosecond.
+            return fastest.splits > 1 and nanoseconds(fastest) < product.k
+        if fastest.splits > 1:
+            # (Another rule may have a tile with all of K that is faster by the model.)
+            tile = None if default is None else cls._tile_of(state, default.config)
+            return tile is None or nanoseconds(fastest) < nanoseconds(tile)
         # (Whole tiles of 256 x 256 have the pair that is launched directly.)
         unset = default is None and not tile_seeds.full_tile_direct_entry_seed_eligible(
             state
@@ -423,8 +472,6 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
             # CTA for each 64 x 64 of the output, which splits K (9.76 us instead of 4.61
             # for M x N x K = 48 x 2048 x 2048).
             return unset or product.m < _LEAST_ROWS
-        if default is not None and cls._shares_a_long_k(state, default, product):
-            return False
         if (
             product.itemsize == 4
             or product.n <= _FEW_COLUMNS
@@ -455,50 +502,10 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
         # the output, and for large products (26 of them with 4096 rows or columns and
         # more: 1.00x on average with this tile, 0.88x to 1.60x; 66 smaller ones: 1.10x,
         # 0.92x to 1.84x).
-        fastest, _ = cls._tile_seeds(env, product)[0]
         tile = cls._tile_of(state, default.config)
         return max(product.m, product.n) < _LARGE and (
             tile is None or tile._replace(depth=fastest.depth) != fastest
         )
-
-    @classmethod
-    def _shares_a_long_k(
-        cls, state: CuteTcgen05Config, default: Config, product: _Product
-    ) -> bool:
-        """Whether a default splits a K over CTAs that takes longer in one of them.  A tile
-        of this rule has a single CTA, or a pair, for all of K, which leaves most SMs
-        without work where the output has few tiles (us, with that default and with the
-        tile of this rule):
-
-        - fp32, each CTA with an SM of its own: 6.67 and 6.16 for M x N x K = 64 x 64 x
-          2048, 8.21 and 10.3 for 64 x 64 x 4096, 10.8 and 33.9 for 64 x 64 x 16000, and
-          7.19 and 8.22 for 64 x 300 x 2048, whose rows of B are no whole cache lines
-          (5.69 and 6.16 for 64 x 32 x 2048).
-        - fp32, more CTAs than SMs: 12.8 and 12.3 for 256 x 256 x 5120, 13.7 and 14.6 for
-          256 x 256 x 6144, 14.9 and 19.0 for 256 x 256 x 8192, but with four of them for
-          each tile 26.1 and 22.1 for 256 x 1024 x 8192.  Fewer than 64 columns: 7.31 and
-          6.15 for 2048 x 32 x 2048, 11.4 and 13.7 for 2048 x 32 x 4096, but with two of
-          them for each tile 22.0 and 20.1 for 4096 x 42 x 4096.
-        - 16 bits: 8.72 and 8.20 for 64 x 64 x 6144, 9.18 and 10.8 for 64 x 64 x 8192, but
-          8.72 and 11.3 for 8 x 200 x 6144, whose rows of B are no whole cache lines.  With
-          fewer columns the tile loads its rows of A more often: 4.62 and 4.10 for 256 x 8 x
-          2048, 4.61 and 6.16 for 256 x 8 x 4096, 4.62 and 5.13 for 256 x 16 x 2048."""
-        splits = cast("int", default.config.get("tcgen05_split_k", 1))
-        tile = cls._tile_of(state, default.config)
-        if splits == 1 or tile is None:
-            return False
-        if product.itemsize == 2:
-            if product.n > 2 * _FEW_COLUMNS:
-                return product.k > (6144 if product.whole_lines else 4096)
-            return product.k > 2048 or product.n > _FEW_COLUMNS
-        alone = splits * product.tiles(tile) <= state.device_sm_count
-        if alone and (
-            min(product.m, product.n) < _LEAST_ROWS or not product.whole_lines
-        ):
-            return True
-        if alone or (product.n < _LEAST_ROWS and splits >= 4):
-            return product.k > 2048
-        return product.k >= 6144 and splits >= 8
 
     @classmethod
     def get_seed_config(
@@ -592,28 +599,68 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
             # x 128: 24.21 us for 427 x 1472 x 2112 with a scale for each column.
             tiles = tuple(tile for tile in tiles if tile.ctas == 1)
         tiles = tuple(tile for tile in tiles if product.lowers(tile))
-        if product.itemsize == 2 and product.n <= _FEW_COLUMNS:
-            return list(tiles)
         few = product.m < _LEAST_ROWS
         at_once = _clusters_at_once(state)
+        nanoseconds = partial(tile_nanoseconds, product, at_once=at_once)
+        split = CuteProductTileHeuristic._split_tiles(state, product, at_once)
+        if product.itemsize == 2 and product.n <= _FEW_COLUMNS:
+            # (The others are in order as they are.)
+            ahead = (
+                tile
+                for tile in split
+                if not tiles or nanoseconds(tile) < nanoseconds(tiles[0])
+            )
+            return [*sorted(ahead, key=nanoseconds), *tiles]
         tiles = sorted(
-            tiles,
+            (*tiles, *split),
             key=lambda tile: (
-                tile_nanoseconds(product, tile, at_once),
+                nanoseconds(tile),
                 # (Of two depths, the CTAs wait less often for the rows that they all load
                 # with the larger one: 4.10 us and 4.35 for M x N x K = 48 x 2048 x 2048.
                 # And 64 rows hold as many of them as 128.)
                 (-tile.depth, tile.rows) if few else (0, 0),
             ),
         )
-        if k >= _LONG_K and (
-            product.m <= _HOT_ROWS or (few and not product.whole_lines)
+        if (
+            k >= _LONG_K
+            and (product.m <= _HOT_ROWS or (few and not product.whole_lines))
+            and tiles[0].splits == 1
         ):
             for tile in tiles:
                 ctas = product.tiles(tile) if tile.ctas == 1 else 0
                 if tile.rows == _LEAST_ROWS and ctas <= _CTAS_ON_HOT_ROWS < 2 * ctas:
                     return [tile, *(other for other in tiles if other != tile)]
         return tiles
+
+    @staticmethod
+    def _split_tiles(
+        state: CuteTcgen05Config, product: _Product, at_once: Callable[[int], int]
+    ) -> tuple[_Tile, ...]:
+        """The tiles of which the CTAs of a cluster compute a part of K each, where all
+        clusters run together."""
+        if product.reads_vectors:
+            # The epilogue that adds up the parts reads nothing else.
+            return ()
+        choices = surface.split_k_search_choices(state)
+        deepest = _largest(state, 2)
+        return tuple(
+            tile._replace(splits=splits)
+            for tile in _SPLIT_TILES[product.itemsize]
+            if (deepest is None or tile.depth <= deepest)
+            # (A tile of 128 rows computes no more of a product with 64 rows than one of 64.
+            # And with half of its columns past N it is as fast as one CTA for 64 rows at
+            # best: 14.4 us and 13.7 for M x N x K = 8192 x 32 x 4096 in bf16, 14.5 and 15.4
+            # for 48 columns.)
+            and (
+                tile.rows == _LEAST_ROWS
+                or (product.m > _LEAST_ROWS and 2 * product.n > tile.columns)
+            )
+            for splits in TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES
+            if splits in choices
+            and product.tiles(tile) <= at_once(splits)
+            # (The ring of a CTA has two stages at least.)
+            and cdiv(product.k, tile.depth) >= 2 * splits
+        )
 
     @classmethod
     def get_seed_configs(
@@ -648,7 +695,12 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
             cast("int", config.get(key, 1))
             for key in ("tcgen05_cluster_m", "tcgen05_cluster_n")
         )
-        return _Tile(ctas, rows, columns, depth, sharing)
+        splits = (
+            cast("int", config[TCGEN05_SPLIT_K_CONFIG_KEY])
+            if tcgen05_cluster_split_k_one_cta(config)
+            else 1
+        )
+        return _Tile(ctas, rows, columns, depth, sharing, splits)
 
     @classmethod
     def _tile_seeds(
@@ -658,9 +710,30 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
         spec = env.config_spec
         state = spec._cute_tcgen05_config
         fp32 = product.itemsize == 4
-        seeds: list[tuple[_Tile, Config]] = cls._swapped_seeds(spec, product)
+        at_once = _clusters_at_once(state)
+        swapped = cls._swapped_seeds(spec, product)
+        # (as ``B.T @ A.T`` has them)
+        turned = product._replace(
+            m=product.n, n=product.m, row_bytes=product.row_bytes[::-1]
+        )
+        ahead = min(
+            (
+                _SWAPPED
+                * tile_nanoseconds(
+                    turned, tile._replace(rows=tile.columns, columns=tile.rows), at_once
+                )
+                for tile, _ in swapped
+            ),
+            default=0.0,
+        )
+        seeds: list[tuple[_Tile, Config]] = []
         launched: list[tuple[_Tile, Config]] = []
         for tile in cls._tiles(state, product):
+            if swapped and (
+                tile.splits == 1 or tile_nanoseconds(product, tile, at_once) > ahead
+            ):
+                seeds += swapped
+                swapped = []
             persists = product.persists(tile)
             if not persists and "flat" not in state.allowed_pid_types:
                 # (``autotune_force_persistent``)
@@ -703,9 +776,9 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
                 # A launch for each tile costs a 16-bit product half its time again.
                 late = kept["pid_type"] == "flat" and not fp32
                 (launched if late else seeds).append((tile, Config(**values)))
-                if len(seeds) == cls.SEEDS:
+                if len(seeds) >= cls.SEEDS:
                     break
-        return [*seeds, *launched][: cls.SEEDS]
+        return [*seeds, *swapped, *launched][: cls.SEEDS]
 
     @staticmethod
     def _swapped_seeds(
@@ -747,6 +820,7 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
     ) -> dict[str, Any] | None:
         small_pair = tile.ctas == 2 and tile.rows == TCGEN05_ONE_CTA_MAX_BLOCK_M
         fp32 = state.matmul_input_dtype is torch.float32
+        sizes = cast("tuple[int, int, int]", state.matmul_compile_time_static_extents)
         blocks = facts._matmul_seed_block_sizes(
             state, bm=tile.rows, bn=tile.columns, bk=tile.depth
         )
@@ -757,9 +831,23 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
             bk=tile.depth,
             cluster_m=tile.ctas,
             cluster_n=tile.sharing,
+            split_k_cluster_splits=tile.splits,
             ctas_per_sm=ctas_per_sm,
         )
-        if not state.matmul_operands_tma_provable:
+        # (TMA stores no output that it cannot address, and no part of a packet.)
+        threads_store = not (
+            state.matmul_operands_tma_provable and state.outputs_end_in_packets
+        )
+        if tile.splits > 1:
+            # The ring of a CTA holds no more than its part of K.
+            stages = min(stages, cdiv(sizes[2], tile.depth) // tile.splits)
+            if (
+                threads_store
+                and tile.rows * tile.columns
+                > TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_THREAD_OWNED_MAX_ELEMS
+            ):
+                return None
+        elif not state.matmul_operands_tma_provable:
             # Threads store the rows of the output, from a copy of the tile (or of a part
             # of it in a pair with 256 rows) that shared memory holds beside the ring.
             # Without the copy they store element by element, which takes 25.1 us instead
@@ -774,7 +862,6 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
         if blocks is None or stages < 2 or not _registered(state, tile):
             return None
         loads = state.config_spec.indexing.length
-        sizes = cast("tuple[int, int, int]", state.matmul_compile_time_static_extents)
         together = 1
         if persists and len(state.config_spec.l2_groupings) == 1:
             at_once = _clusters_at_once(state)(tile.ctas * tile.sharing)
@@ -805,6 +892,21 @@ class CuteProductTileHeuristic(AutotunerHeuristic):
             ),
             # (256 rows are those of a pair in any case)
             **({TCGEN05_CTA_GROUP_CONFIG_KEY: "two"} if small_pair else {}),
+            **(
+                {
+                    TCGEN05_SPLIT_K_CONFIG_KEY: tile.splits,
+                    TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY: True,
+                }
+                if tile.splits > 1
+                else {}
+            ),
+            # (Threads store the elements of rows that TMA cannot, a part of the tile in
+            # each CTA of the cluster.)
+            **(
+                {TCGEN05_C_STORE_MODE_CONFIG_KEY: TCGEN05_C_STORE_MODE_DIRECT}
+                if tile.splits > 1 and threads_store
+                else {}
+            ),
             # (Without the copies, threads would load the operands.)
             **(
                 {}

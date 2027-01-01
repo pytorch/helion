@@ -198,6 +198,7 @@ from .simt_gemm_packed import step_range
 from .split_k_exchange import render_split_k_exchange
 from .split_k_exchange import render_split_k_exchange_persistent
 from .split_k_exchange import render_split_k_prologue
+from .split_k_exchange import render_split_k_prologue_persistent
 from .split_k_exchange import render_split_k_store_addend
 from .state import cute_codegen_state
 from .state import cute_env_state
@@ -3093,6 +3094,52 @@ def _tcgen05_tma_destination_is_legal(
     return True
 
 
+def _stored_run(
+    env: CompileEnvironment, store: Node
+) -> tuple[int, int | torch.SymInt] | None:
+    """The dim along which the tensor of ``store`` is contiguous, and how far its loop
+    goes there."""
+    tensor = cast("Node", store.args[0]).meta["val"]
+    subscripts = cast("Sequence[object]", store.args[1])
+    run = tcgen05_tma_store_run(tensor)
+    if run is None or len(subscripts) != tensor.ndim:
+        return None
+    extent = tensor.shape[run]
+    if (blocks := exact_tile_block_ids(env, [subscripts[run]])) is not None:
+        loop = env.block_sizes[blocks[0]].size
+        if isinstance(loop, int) and isinstance(extent, int):
+            extent = min(loop, extent)
+    return run, extent
+
+
+def _store_ends_in_packets(env: CompileEnvironment, store: Node) -> bool:
+    """Whether the rows that ``store`` writes, or the columns of a column-major
+    output, are whole packets of 16 bytes: TMA stores no part of one.
+
+    ``buf[:, :508] = x @ w`` in BF16 leaves four columns to other stores.
+    """
+    stored = _stored_run(env, store)
+    if stored is None or not isinstance(extent := stored[1], int):
+        return False
+    element = cast("Node", store.args[0]).meta["val"].element_size()
+    return tcgen05_tma_store_extent(extent, element) == extent
+
+
+def host_function_outputs_end_in_packets(
+    env: CompileEnvironment, host_function: HostFunction
+) -> bool:
+    """:func:`_store_ends_in_packets` for every store of a product."""
+    device_ir = host_function.device_ir
+    with host_function:
+        return all(
+            _store_ends_in_packets(env, store)
+            for graph_info in device_ir.graphs
+            for node in graph_info.graph.nodes
+            if analyze_cute_mma_node(node, device_ir=device_ir) is not None
+            for store in _trace_mma_to_stores(node, device_ir.graphs) or ()
+        )
+
+
 def _tcgen05_store_can_clip(
     env: CompileEnvironment, store: Node, plan: Tcgen05PipelinePlan
 ) -> bool:
@@ -3116,14 +3163,10 @@ def _tcgen05_store_can_clip(
     if proven_radix_store_layout(store) is not None:
         # _tcgen05_tma_destination_is_legal proved whole store boxes.
         return True
-    run = tcgen05_tma_store_run(tensor)
-    if run is None:
+    stored = _stored_run(env, store)
+    if stored is None:
         return False
-    extent = tensor.shape[run]
-    if (blocks := exact_tile_block_ids(env, [subscripts[run]])) is not None:
-        loop = env.block_sizes[blocks[0]].size
-        if isinstance(loop, int) and isinstance(extent, int):
-            extent = min(loop, extent)
+    run, extent = stored
     if not isinstance(extent, int):
         return any(
             env.known_equal(tensor.stride(i), extent)
@@ -25617,6 +25660,8 @@ def plan_tcgen05_pipeline(
             ab_stages=tcgen05_ab_stage_count_value,
             c_stages=tcgen05_c_stage_count_value,
         )
+        # (``repair._one_cta_cluster_split_k_smem_fits`` has counted it already.)
+        or tcgen05_cluster_split_k_one_cta
     )
     # A materialized GEMM launch (an ordered chain's, independent roots')
     # has none of the single-GEMM store facts the checks above read, which
@@ -35698,7 +35743,11 @@ def _emit_mma_pipeline(
         and not plan.rhs_rank3_segment_metadata
         and not plan.tcgen05_dual_b
         and not plan.tcgen05_nm_orientation
-        and (plan.tcgen05_static_full_tiles or tcgen05_cluster_split_k_padded_n_ok)
+        and (
+            plan.tcgen05_static_full_tiles
+            or tcgen05_cluster_split_k_padded_n_ok
+            or (plan.tcgen05_cluster_split_k_one_cta and plan.tcgen05_one_cta_clips)
+        )
         and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
         and plan.tcgen05_subtile_count == 1
         and not plan.tcgen05_cp_async_a
@@ -35710,6 +35759,11 @@ def _emit_mma_pipeline(
             (
                 plan.tcgen05_use_tma_store_epilogue
                 and plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_NORMAL
+                # (The CTAs of a cluster add up what TMA stores, and nothing else.)
+                and (
+                    plan.tcgen05_static_full_tiles
+                    or env.config_spec.tcgen05.outputs_end_in_packets
+                )
             )
             or (
                 plan.tcgen05_cluster_split_k_thread_owned
@@ -35717,7 +35771,14 @@ def _emit_mma_pipeline(
                 in (TCGEN05_C_STORE_MODE_NORMAL, TCGEN05_C_STORE_MODE_DIRECT)
             )
         )
-        and plan.k_total_size % (plan.tcgen05_cluster_split_k * plan.bk) == 0
+        and (
+            plan.k_total_size % (plan.tcgen05_cluster_split_k * plan.bk) == 0
+            or (
+                plan.tcgen05_cluster_split_k_one_cta
+                and facts.one_cta_clips(env.config_spec.tcgen05)
+                and tcgen05_split_k_tiles_total >= plan.tcgen05_cluster_split_k
+            )
+        )
     ):
         splits = plan.tcgen05_cluster_split_k
         raise exc.InvalidConfig(
@@ -35730,7 +35791,8 @@ def _emit_mma_pipeline(
                 "cluster requires the role-local persistent CtaGroup.TWO pipeline"
             )
             + " over a plain rank-2 GEMM of whole tiles whose K is a multiple "
-            f"of {splits} * block_k, on the static scheduler (no scheduler "
+            f"of {splits} * block_k (on one-CTA tiles that TMA clips, of any size "
+            f"with {splits} or more steps of K), on the static scheduler (no scheduler "
             "warp, CLC or tcgen05_l2_swizzle_size) with one 4-warp epilogue "
             "group and either the TMA-store epilogue or (on one-CTA narrow "
             "tiles) the thread-owned direct store"
@@ -38203,26 +38265,51 @@ def _emit_mma_pipeline(
                 #     tcgen05_split_k_tile_begin = tcgen05_split_k_idx * cutlass.Int32(64)
                 #     tcgen05_split_k_begin = tcgen05_split_k_tile_begin * cutlass.Int32(64)
                 #     tcgen05_split_k_end = tcgen05_split_k_begin + cutlass.Int32(4096)
-                tcgen05_cluster_split_k_tiles = (
-                    tcgen05_split_k_tiles_total // plan.tcgen05_cluster_split_k
-                )
-                split_k_lines: list[str] = [
-                    (
-                        f"{tcgen05_split_k_idx} = cute.arch.make_warp_uniform("
-                        "cute.arch.block_idx_in_cluster())"
-                    ),
-                    (
-                        f"{tcgen05_split_k_tile_begin} = {tcgen05_split_k_idx} * "
-                        f"cutlass.Int32({tcgen05_cluster_split_k_tiles})"
-                    ),
-                ]
-                if plan.tcgen05_prologue is not None:
-                    split_k_lines.append(
-                        f"{tcgen05_split_k_tile_end} = {tcgen05_split_k_tile_begin} + "
-                        f"cutlass.Int32({tcgen05_cluster_split_k_tiles})"
+                split_k_lines: list[str]
+                if plan.k_total_size % (plan.tcgen05_cluster_split_k * plan.bk):
+                    # Where K has no whole slices, the first CTAs run one tile more: 9
+                    # tiles for CTA 0 and 8 for each other one with K = 4100 on 32-wide
+                    # k-blocks in 16 splits, the last of them past K (TMA fills it with
+                    # zeros):
+                    #
+                    #     tcgen05_split_k_tile_begin = tcgen05_split_k_idx * cutlass.Int32(8) + cutlass.min(tcgen05_split_k_idx, cutlass.Int32(1))
+                    #     ...
+                    #     tcgen05_split_k_end = cutlass.min(tcgen05_split_k_tile_end * cutlass.Int32(32), cutlass.Int32(4100))
+                    split_k_lines = render_split_k_prologue_persistent(
+                        splits=plan.tcgen05_cluster_split_k,
+                        k_tiles=tcgen05_split_k_tiles_total,
+                        bk=plan.bk,
+                        k_size=plan.k_total_size,
+                        split_coord=(
+                            "cute.arch.make_warp_uniform("
+                            "cute.arch.block_idx_in_cluster())"
+                        ),
+                        idx=tcgen05_split_k_idx,
+                        tile_begin=tcgen05_split_k_tile_begin,
+                        tile_end=tcgen05_split_k_tile_end,
+                        k_begin=tcgen05_split_k_begin,
+                        k_end=tcgen05_split_k_end,
                     )
-                split_k_lines.extend(
-                    (
+                else:
+                    tcgen05_cluster_split_k_tiles = (
+                        tcgen05_split_k_tiles_total // plan.tcgen05_cluster_split_k
+                    )
+                    split_k_lines = [
+                        (
+                            f"{tcgen05_split_k_idx} = cute.arch.make_warp_uniform("
+                            "cute.arch.block_idx_in_cluster())"
+                        ),
+                        (
+                            f"{tcgen05_split_k_tile_begin} = {tcgen05_split_k_idx} * "
+                            f"cutlass.Int32({tcgen05_cluster_split_k_tiles})"
+                        ),
+                    ]
+                    if plan.tcgen05_prologue is not None:
+                        split_k_lines.append(
+                            f"{tcgen05_split_k_tile_end} = {tcgen05_split_k_tile_begin} + "
+                            f"cutlass.Int32({tcgen05_cluster_split_k_tiles})"
+                        )
+                    split_k_lines += [
                         (
                             f"{tcgen05_split_k_begin} = {tcgen05_split_k_tile_begin} * "
                             f"cutlass.Int32({plan.bk})"
@@ -38231,8 +38318,7 @@ def _emit_mma_pipeline(
                             f"{tcgen05_split_k_end} = {tcgen05_split_k_begin} + "
                             f"cutlass.Int32({tcgen05_cluster_split_k_tiles * plan.bk})"
                         ),
-                    )
-                )
+                    ]
                 prefix.extend(statement_from_string(line) for line in split_k_lines)
             if plan.tcgen05_cluster_m > 1 or plan.tcgen05_is_two_cta:
                 prefix.append(

@@ -332,7 +332,8 @@ def test_a_large_operand_is_copied_beside_six_columns() -> None:
     a = torch.empty((512, 1025), dtype=torch.bfloat16, device=CPU_DEVICE)
     b = torch.empty((1025, 6), dtype=a.dtype, device=CPU_DEVICE)
     bound = _bind(_gemm_beside_zeros, a, b)
-    config = bound.config_spec.default_config()
+    # (The default splits K over clusters, which takes both copies.)
+    config = bound.config_spec.autotune_reference_config()
     for precopy, copies in ((True, 2), (False, 1)):
         config.config["tcgen05_prologue_precopy"] = precopy
         code = bound.to_code(config)
