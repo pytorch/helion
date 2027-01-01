@@ -28,6 +28,7 @@ from helion._compiler.autotuner_heuristics.triton import (
 from helion._compiler.autotuner_heuristics.triton import _batched_static_matmul_fact
 from helion._compiler.autotuner_heuristics.triton import _generalized_static_matmul_fact
 from helion._compiler.autotuner_heuristics.triton import _packed_mxfp8_split_k
+from helion._compiler.device_ir_analysis import _live_node_steps
 from helion.autotuner.block_id_sequence import BlockIdSequence
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import IntegerFragment
@@ -540,6 +541,22 @@ def test_tmem_hard_budget_includes_all_lhs_promotion_scratch() -> None:
         _FML._tmem_columns(accumulators, lhs_scratch_tiles=lhs_scratch)
         > _FML.TMEM_COLUMN_BUDGET
     )
+
+
+def test_live_values_keep_the_order_of_the_graph() -> None:
+    """Accumulators are placed in tensor memory in the order they are recorded.
+    In a set of nodes that order, and with it the start configs of a search and
+    the key of its cache, differed between processes."""
+    graph = torch.fx.Graph()
+    values = tuple(graph.placeholder(f"x{i}") for i in range(64))
+    nodes = (*values, graph.output(values))
+    # The even ones die at the last value, the odd ones at the output behind it.
+    last_use = {value: 63 + i % 2 for i, value in enumerate(values)}
+    steps = [list(live) for live in _live_node_steps(nodes, values, last_use)]
+    assert steps == [
+        *(list(values[: i + 1]) for i in range(64)),
+        list(values[1::2]),
+    ]
 
 
 def test_optimistic_tmem_uses_peak_live_accumulators_and_transformed_lhs() -> None:

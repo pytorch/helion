@@ -459,13 +459,15 @@ class KernelMatmulFact(NamedTuple):
       chunks, so ``sequential_loop_trips * fixed_k`` recovers the logical contraction
       length even though each dot only sees one chunk.
     - ``live_dot_outputs`` — the live set at the step holding the most simultaneously
-      live dot-output tiles, including ancestor loop graphs.
+      live dot-output tiles, including ancestor loop graphs. Those of one graph are in
+      its order, in which a tensor-memory estimate places them (``tmem_columns``).
     - ``live_promoted_lhs`` — the peak transformed-LHS set after adding ancestor
       loop graphs. Direct loads are excluded; values retain their original
       ``kind`` so a dot output reused as another dot's LHS is counted in both roles.
-    - ``live_tile_steps`` — the live tile set at EVERY step of the kernel's graphs, deduped.
-      A register estimate resolves each step under the candidate block sizes and selects
-      the peak by bytes.
+    - ``live_tile_steps`` — the live tile set at EVERY step of the kernel's graphs, deduped,
+      each in the order of its graph. A register estimate resolves each step under the
+      candidate block sizes and selects the peak by bytes, and a tensor-memory estimate
+      places the dot outputs of a step in this order.
     - ``pipelined_regions`` — the loads/stores and enclosing loop axes of each LOOP
       BODY. The axes let a candidate cap useful pipeline depth by the iterations it
       actually executes. The SMEM operand ring is charged over every conservatively
