@@ -12,6 +12,8 @@ if TYPE_CHECKING:
 
 class ASTPrinter(_TupleParensRemovedUnparser):
     _indent: int
+    # Whether the annotation of a value says where it comes from
+    origins = True
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
@@ -20,7 +22,7 @@ class ASTPrinter(_TupleParensRemovedUnparser):
 
     def traverse(self, node: ast.AST | list[ast.AST]) -> None:
         if isinstance(node, ExtendedAST):
-            for annotation in node.debug_annotations():
+            for annotation in node.debug_annotations(origins=self.origins):
                 if annotation:
                     self.output.insert_annotation(
                         f"{type(node).__name__}: {annotation}"
@@ -29,8 +31,11 @@ class ASTPrinter(_TupleParensRemovedUnparser):
         super().traverse(node)
 
 
-def print_ast(node: ast.AST) -> str:
+def print_ast(node: ast.AST, *, origins: bool = True) -> str:
+    """The code of ``node`` with the type of each value, and with ``origins`` where it
+    comes from."""
     printer = ASTPrinter()
+    printer.origins = origins
     printer.traverse(node)
     result = "".join(printer.output)
     del printer.output  # break reference cycle

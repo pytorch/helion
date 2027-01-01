@@ -1364,6 +1364,48 @@ def test_small_inner_stride_copy_kernel_admitted_and_large_stride_rejected() -> 
     assert "    a = _cute_padded_rows(a, 64, (512, 1024))[:, :1024]\n" in code_big
 
 
+def _gemm_with_a_message(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([a.size(0), b.size(1)], dtype=a.dtype, device=a.device)
+    for i, j in hl.tile(out.shape):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[i, r], b[r, j])
+        out[i, j] = acc.to(a.dtype)
+    # (Python makes another printer for the values of an f-string.)
+    assert a.ndim == 2, f"{a.ndim} dimensions"
+    return out
+
+
+@pytest.mark.parametrize(
+    ("size", "captured", "lowered"),
+    [
+        # x + r: Inductor pads its rows of 2310 bytes, which need no copy then.
+        ((2400, 1155), (1155, 1), (1216, 1)),
+        # x.T + r: Dynamo sees columns, which need none, and Inductor stores rows.
+        ((400, 993), (1, 400), (993, 1)),
+    ],
+)
+def test_a_copy_is_not_part_of_the_program_that_a_graph_compares(
+    size: tuple[int, int], captured: tuple[int, int], lowered: tuple[int, int]
+) -> None:
+    def bound(fn: Callable[..., object], stride: tuple[int, int]) -> BoundKernel:
+        storage = torch.empty(max(size) * max(*size, *stride), dtype=torch.bfloat16)
+        b = torch.empty((size[1], 200), dtype=torch.bfloat16)
+        kernel = helion.kernel(fn, backend="cute", static_shapes=True)  # pyrefly: ignore[bad-argument-type]
+        return kernel._bind_isolated((storage.as_strided(size, stride), b))
+
+    def program(bound: BoundKernel) -> str:
+        return bound._get_host_semantic_fingerprint((), input_normalization=())
+
+    programs = set()
+    for fn in (_ordinary_gemm, _gemm_with_a_message, _gemm_beside_zeros):
+        first, second = (bound(fn, stride) for stride in (captured, lowered))
+        assert len(_staging_statements(first)) != len(_staging_statements(second))
+        assert program(first) == program(second)
+        programs.add(program(first))
+    assert len(programs) == 3
+
+
 def _gemm_with_mutable_arg(
     a: torch.Tensor, b: torch.Tensor, other: torch.Tensor
 ) -> torch.Tensor:

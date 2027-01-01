@@ -1651,8 +1651,8 @@ class TypeInfo:
     def __repr__(self) -> str:
         return str(self)
 
-    def debug_annotations(self) -> list[str]:
-        return [f"{self!s} {self.origin!r}"]
+    def debug_annotations(self, *, origins: bool) -> list[str]:
+        return [f"{self!s} {self.origin!r}" if origins else str(self)]
 
     def merge(self, other: TypeInfo, var_name: str | None = None) -> TypeInfo:
         """Combine two types at a join point in control flow."""
@@ -4018,7 +4018,7 @@ class NoType(TypeInfo):
     def merge(self, other: TypeInfo, var_name: str | None = None) -> TypeInfo:
         return other
 
-    def debug_annotations(self) -> list[str]:
+    def debug_annotations(self, *, origins: bool) -> list[str]:
         return []
 
 
