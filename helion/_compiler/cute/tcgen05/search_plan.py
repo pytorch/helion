@@ -3834,6 +3834,8 @@ def enable_cute_tcgen05_search(
             or allow_k_tail_persistent_pid_types
             or allow_single_k_tile_two_cta_search
             or spec._cute_tcgen05_config.one_cta_clips
+            # (also of a swapped product, whose tiles of one CTA do not clip)
+            or pairs_clip
             # (the 128-row pairs' own schedules: ``batched_pair128_matrix``)
             or batched_pair128
             or batched_one_cta_ragged

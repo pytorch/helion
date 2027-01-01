@@ -627,6 +627,19 @@ def test_a_few_rows_are_columns_of_the_transposed_product() -> None:
             assert "cute.gemm(tiled_mma" in bound.to_code(config)
 
 
+def test_pairs_of_ctas_bring_the_schedules_that_a_few_rows_lack() -> None:
+    """A few rows are columns of the transposed product, which has no persistent tile of one
+    CTA as 8440 is no multiple of 64.  The pairs clip its tiles, and it could not be bound
+    while they had no schedule either."""
+    for m, k, tile, ctas in ((8, 48, [8, 64, 32], 1), (40, 16, [64, 256, 16], 2)):
+        bound = _bound(torch.bfloat16, m, 8440, k, by_columns=True)
+        with _gb300():
+            config = bound.config_spec.default_config()
+            assert config.config["block_sizes"] == tile, m
+            assert config.config["tcgen05_cluster_m"] == ctas, m
+            assert "cute.gemm(tiled_mma" in bound.to_code(config)
+
+
 @pytest.mark.parametrize("by_columns", [False, True])
 def test_a_config_keeps_the_tiles_of_a_small_matrix(by_columns: bool) -> None:
     """The default has the tensor cores for these 32 rows, in a tile that rows of zeros
@@ -875,8 +888,8 @@ def test_untuned_products_in_whole_cache_lines_match_eager(
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=str)
 # (M x N x K, each of which has a tile, a load or a store of its own for one of the dtypes:
 # copied columns, whole and partial steps of K, pairs that clip the last tiles beside a
-# partial step, rows that threads store, and fewer rows than a tile has. The CTAs of a
-# cluster share the K of ``_FEW_TILES``.)
+# partial step, rows that threads store, and fewer rows than a tile has, also in a pair.
+# The CTAs of a cluster share the K of ``_FEW_TILES``.)
 @pytest.mark.parametrize(
     "sizes",
     [
@@ -890,6 +903,7 @@ def test_untuned_products_in_whole_cache_lines_match_eager(
         (8, 72, 64),
         (33, 48, 100),
         (48, 1000, 256),
+        (40, 8440, 16),
         *_FEW_TILES,
     ],
 )
@@ -900,7 +914,7 @@ def test_untuned_products_match_eager(
     generator = torch.Generator().manual_seed(0)
     x = torch.randint(-3, 4, (m, k), generator=generator).to(DEVICE, dtype)
     y = torch.randint(-3, 4, (k, n), generator=generator).to(DEVICE, dtype)
-    if n in (333, 42):
+    if n in (333, 42, 8440):
         # (stored column by column)
         y = y.T.contiguous().T
     out = torch.full((m, n), -99.0, device=DEVICE)
