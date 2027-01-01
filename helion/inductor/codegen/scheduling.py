@@ -61,7 +61,6 @@ from ..choices import reduced_sizes
 from ..choices import restore_unfused_reindex
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import MIX_ORDER_FINISHES
-from ..support import MIX_ORDER_LAYOUTS
 from ..support import MIX_ORDER_REDUCTION
 from ..support import ONLINE_SOFTMAX
 from ..support import UPCAST_TO_FP32
@@ -449,12 +448,14 @@ def check_supported(nodes: Iterable[BaseSchedulerNode]) -> None:
         raise Unsupported(", ".join(missing))
 
 
-def define_partials_sum(splits: int, rnumel: int) -> str:
+def define_partials_sum(
+    splits: int, rnumel: int, *results: Sequence[torch.dtype]
+) -> str:
     """The name of the wrapper's Helion kernel that sums a mix-order
     reduction's float32 [splits, rnumel] partials over the splits
-    (HelionKernel.mix_order_partial_finishes()), defined once per shape and
-    tuned on its first call alone."""
-    source = partials_sum_source(splits, rnumel)
+    (HelionKernel.mix_order_partial_finishes()), defined once per shape and types of
+    its results and tuned on its first call alone."""
+    source = partials_sum_source(splits, rnumel, *results)
     wrapper = V.graph.wrapper_code
     if source in wrapper.src_to_kernel:
         return wrapper.src_to_kernel[source]
@@ -1094,7 +1095,17 @@ class HelionScheduling(SIMDScheduling):
         # A pointwise node reindexed onto a reduction that did not take it
         # walks its own loops again (reindex_onto_reduction()).
         restore_unfused_reindex(node)
-        return super().codegen_node(node)
+        kernel = super().codegen_node(node)
+        removed = V.graph.scheduler.removed_ops
+        if all(part.get_name() in removed for part in node.get_nodes()):
+            # A pair has emitted all that is in this kernel (partial_reductions()).
+            # Inductor can have opened a context for it, a memory pool or a CUDA stream,
+            # which needs a body:
+            #     with torch.cuda.use_mem_pool(...):
+            #     return (buf1, buf3, )
+            # IndentationError: expected an indented block after 'with' statement
+            V.graph.wrapper_code.writeline("pass")
+        return kernel
 
     def codegen_mix_order_reduction(self, node: FusedMixOrderReductions) -> None:
         """One Helion kernel for a mix-order pair, reductions over r and over x
@@ -1118,9 +1129,9 @@ class HelionScheduling(SIMDScheduling):
                     part0 = part0 + torch.sum(tmp25, 1)
                 ws[0, tile_y, :] = part0
         and then (see ``HelionKernel.mix_order_partial_finishes()``)
-            buf3 = helion_partials_sum_1(
-                workspace_0[0 : 4608000].view(9000, 512)
-            ).view([512])
+            helion_partials_sum_1(
+                workspace_0[0 : 4608000].view(9000, 512), buf3.view(-1)
+            )
         or, of many splits of few columns (``splits_partials_sum()``),
             buf3 = partials_sum_100003_32_cuda0(
                 [workspace_0[0 : 3200096].view(100003, 32)]
@@ -1133,7 +1144,7 @@ class HelionScheduling(SIMDScheduling):
         assert device is not None
         split = mix_order_split(int(numel), device)
         # The kernel no longer sees where the reductions over x store.
-        if MIX_ORDER_FINISHES and not MIX_ORDER_LAYOUTS:
+        if MIX_ORDER_FINISHES:
             self.partial_orders = {
                 term.get_outputs()[0].node.get_name(): partial_order(term)
                 for term in node.node2.get_nodes()

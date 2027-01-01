@@ -74,8 +74,9 @@ def _launches(line: object, *, observe_alignment: bool = False) -> bool:
         return False
     if isinstance(line, str):
         stripped = line.strip()
+        # (A "pass" stands for a kernel whose sums another launch has ended.)
         return (
-            bool(stripped)
+            stripped not in ("", "pass")
             and not stripped.startswith(("#", "del "))
             and not (observe_alignment and _ALIGN_INPUT.fullmatch(stripped))
         )

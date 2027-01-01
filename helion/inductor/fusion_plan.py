@@ -64,6 +64,9 @@ from .choices import OrderedFusion
 from .choices import ProducerOrder
 from .choices import is_split
 from .choices import save_unfused_reindexes
+from .codegen.kernel import cast_of_sum
+from .codegen.kernel import ends_with_others
+from .codegen.kernel import result_of
 from .codegen.scheduling import GroupForeach
 from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import foreach_groups
@@ -74,7 +77,9 @@ from .mix_order import join_sums_over_x
 from .mix_order import loop_term
 from .mix_order import sums_over_x
 from .refusals import Refusals
+from .support import MIX_ORDER_FINISHES
 from .support import mix_order_split
+from .support import splits_partials_sum
 from .support import uses_fast_math
 
 if TYPE_CHECKING:
@@ -334,6 +339,38 @@ def _moved(
     return Traffic(num_bytes, 1, tuple(gathers))
 
 
+def _ends_of_sums(
+    sums: Sequence[SchedulerNode], splits: int, r: int, finished: set[str]
+) -> Traffic:
+    """What the launches behind a mixed pair load and store that add up the partials of its
+    `sums` over x, [splits, r] in float32 for each. One launch takes all sums that can end
+    together, with their casts (HelionKernel.partial_reductions()). Another sum has one of
+    its own. Many partials of few columns take two launches, as these are faster than one
+    (splits_partials_sum()). They count as one, or the plan would be turned down for it.
+    Adds the nodes that have no kernel any more to `finished`."""
+    device = cast("torch.device", sums[0].get_device())
+    alone = not MIX_ORDER_FINISHES or splits_partials_sum(splits, r, device)
+    num_bytes, launches, together = 0, 0, 0
+    # Which types a cast goes through depends on the backend of the device.
+    with V.graph.set_current_device(device):
+        for node in sums:
+            total = result_of(node)
+            if is_split(node):
+                finished.add(total.defining_op_name())
+            if alone or not ends_with_others(node, r):
+                launches += 1
+            else:
+                together = 1
+                if is_split(node) and (found := cast_of_sum(total, r)):
+                    user, _ = found
+                    finished.add(user.get_name())
+                    (total,) = user.get_outputs()
+            num_bytes += r * (
+                splits * torch.float32.itemsize + total.node.get_dtype().itemsize
+            )
+    return Traffic(num_bytes, launches + together)
+
+
 def _mixed_launches(
     pair: FusedMixOrderReductions, finished: set[str]
 ) -> Iterator[Traffic]:
@@ -346,21 +383,12 @@ def _mixed_launches(
     readers = [node for node in others if not node.is_reduction()]
     x, r = map(_hint, MixOrderReduction.get_numel_rnumel(pair.node1))
     split = mix_order_split(x, cast("torch.device", pair.get_device()))
-    row = torch.float32.itemsize * r
-    partials = row * ((x + split - 1) // split)
+    splits = (x + split - 1) // split
     # One loop runs both, and stores float32 partials of each sum over x: a row for each
     # split of x.
     loop = _moved(rows, [loop_term(node) for node in sums])
-    yield loop + Traffic(partials * len(sums))
-    for node in sums:
-        if is_split(node):
-            (total,) = node.get_outputs()
-            finished.add(cast("BaseSchedulerNode", total.users[0].node).get_name())
-        # A launch adds the partials up. Many partials of few columns take two launches,
-        # as these are faster than one (splits_partials_sum()). They count as one, or the
-        # plan would be turned down for it. (Nor counted: a short launch that converts the
-        # float32 sum to another dtype, or copies it into a cat.)
-        yield Traffic(partials + row, 1)
+    yield loop + Traffic(splits * r * torch.float32.itemsize * len(sums))
+    yield _ends_of_sums(sums, splits, r, finished)
     if readers:
         yield _moved(readers)
 

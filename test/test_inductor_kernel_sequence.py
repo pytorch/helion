@@ -642,8 +642,8 @@ def _after(wrapper: _Wrapper) -> str | None:
 
 
 def test_a_first_call_is_named_behind_the_helion_call_just_before_it() -> None:
-    """Frees, comments and ``del`` lines between two Helion kernel calls
-    launch nothing: the second kernel's first call is timed behind the
+    """Frees, comments, ``del`` and ``pass`` lines between two Helion kernel
+    calls launch nothing: the second kernel's first call is timed behind the
     first's."""
     wrapper = _Wrapper()
     assert _after(wrapper) is None
@@ -651,6 +651,7 @@ def test_a_first_call_is_named_behind_the_helion_call_just_before_it() -> None:
     wrapper.lines += [
         CommentLine("# Topologically Sorted Source Nodes: [sum_1]"),
         "del buf0",
+        "pass",
         "",
     ]
     assert _after(wrapper) == "helion_k0"

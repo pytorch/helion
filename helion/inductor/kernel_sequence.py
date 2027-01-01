@@ -190,8 +190,8 @@ class GraphKernels:
             sequence = KernelSequence()
             sequence.record(*last[1:])
             # Kernels recorded by note_call() (which can be a prelude) return
-            # None: the kernel partials_sum_source() renders
-            # (helion_partials_sum_N) returns its output, but its wrapper call
+            # None: a kernel that partials_sum_source() renders
+            # (helion_partials_sum_N) can return its output, but its wrapper call
             # is never recorded by note_call() or held as self.last. So no
             # prelude call has an output a later argument could stand for;
             # should one, a call it cannot replay leaves this kernel tuned alone.

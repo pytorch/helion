@@ -192,12 +192,13 @@ def _fuse_leftovers(
     sums: Iterable[SchedulerNode],
 ) -> None:
     """Fuse what a pair leaves of the kernels that finished its `sums` over x. For
-        return y, y.sum(0).bfloat16(), (y * x).sum(0).bfloat16()
-    each cast is in the last kernel of its sum. The pair finishes the sums by itself,
+        return y, y.sum(0) * a, (y * x).sum(0) * b
+    each product is in the last kernel of its sum. The pair finishes the sums by itself,
     and two kernels are left:
-        out0[tile_x] = in0[tile_x].to(torch.bfloat16)
+        out0[tile_x] = in0[tile_x] * in1[tile_x]
     Inductor does not fuse them, as they share no data. But both loop over the same r,
-    so one launch can run them."""
+    so one launch can run them. (A cast is not left: the launch that finishes the sums
+    takes it, HelionKernel.partial_reductions().)"""
     finishes = [
         cast("BaseSchedulerNode", node.get_outputs()[0].users[0].node) for node in sums
     ]

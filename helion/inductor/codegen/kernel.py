@@ -40,6 +40,7 @@ from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import ReductionHint
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import MixOrderReduction
+from torch._inductor.scheduler import SchedulerBuffer
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.shape_propagation import ShapePropagationOpsHandler
 from torch._inductor.utils import IndentedBuffer
@@ -1047,7 +1048,120 @@ def _kernel_header(
     return imports, ", ".join(parts)
 
 
-def partials_sum_source(splits: int, rnumel: int) -> str:
+def _holds_sum(node: IRNode, r: int) -> bool:
+    """Whether a launch can store a sum of r values one after another in the buffer of
+    `node`, which may be a slice of a cat."""
+    layout = node.get_layout()
+    return (
+        type(layout) in (FixedLayout, NonOwningLayout)
+        and layout.is_contiguous()
+        and node.get_numel() == r
+        # Helion has no complex tensors. HelionKernel passes torch.view_as_real() of them.
+        and not node.get_dtype().is_complex
+    )
+
+
+def _ends_in(result: IRNode, order: list[int], r: int) -> bool:
+    """Whether the launch that ends several sums over x can write one of r values into
+    `result`. `order` is that of its partials (partial_order())."""
+    return order == sorted(order) and _holds_sum(result, r)
+
+
+def _casts(node: object, r: int) -> list[torch.dtype] | None:
+    """The types of the values that a kernel node of r elements makes of the one that it
+    loads, if all it does is to cast it. For the node of .bfloat16().float()
+        out0[tile_x] = in0[tile_x].to(torch.bfloat16).to(torch.float32)"""
+    if not (
+        isinstance(node, SchedulerNode)
+        and isinstance(node.node, ComputedBuffer)
+        and not node.is_reduction()
+        and _holds_sum(node.node, r)
+    ):
+        return None
+    # Until Scheduler.merge_loops(), a node of [12, 32] values has two loops.
+    deps = [
+        dep.normalize()
+        for dep in (*node.read_writes.reads, *node.read_writes.writes)
+        if isinstance(dep, MemoryDep) and dep.mode is None
+    ]
+    if (
+        len(deps) != 2
+        or len(node.read_writes.reads | node.read_writes.writes) != 2
+        or any(dep.var_names != (dep.index,) or dep.size != (r,) for dep in deps)
+    ):
+        return None
+    value, casts = None, []
+    for op in node._body.root_block.graph.nodes:
+        if op.target == "load":
+            value = op
+            casts.append(upcast_compute_type(V.graph.get_dtype(op.args[1])))
+        elif op.target == "to_dtype" and op.args[1] is value:
+            value, dtype = op, op.args[2]
+            # As HelionOverrides.to_dtype() casts
+            compute = op.kwargs.get("use_compute_types", True)
+            if not compute or rounds_narrow_casts():
+                casts.append(dtype)
+            if compute:
+                casts.append(upcast_compute_type(dtype))
+        elif op.target == "store" and op.args[3] is value:
+            casts.append(node.node.get_dtype())
+        elif op.op not in ("placeholder", "output") and op.target != "get_index":
+            return None
+    return casts
+
+
+def cast_of_sum(
+    total: SchedulerBuffer, r: int
+) -> tuple[SchedulerNode, list[torch.dtype]] | None:
+    """The node that casts `total`, the result of a split sum of r values, in the last
+    kernel of that sum, and the types that it casts to in turn. None if something else
+    reads the sum, or if the node does more, as y.sum(0).bfloat16() * 2."""
+    if len(total.users) != 1:
+        return None
+    user = total.users[0].node
+    scheduler = V.graph.scheduler
+    # nan_asserts checks what a kernel loads and stores, but not this launch.
+    if (
+        inductor_config.nan_asserts
+        or not isinstance(user, SchedulerNode)
+        or scheduler.get_fused_node(user)
+        is not scheduler.get_fused_node(cast("SchedulerNode", total.defining_op))
+        or (types := _casts(user, r)) is None
+    ):
+        return None
+    return user, types
+
+
+def _take_cast(total: str, r: int, split: bool) -> tuple[str, list[torch.dtype]]:
+    """Where a launch that adds up partials stores the sum `total`, and the types that it
+    casts it to in turn. Of a split sum the pair takes the last kernel over. If all that
+    is left of that kernel casts the sum, as for y.sum(0).bfloat16(), the launch stores
+    the cast, and the kernel goes."""
+    buffer = V.graph.scheduler.name_to_buf[total]
+    casts = [V.graph.get_dtype(total)]
+    if split and (found := cast_of_sum(buffer, r)):
+        user, more = found
+        V.graph.scheduler.removed_ops.add(user.get_name())
+        V.graph.removed_buffers.add(total)
+        (result,) = user.get_outputs()
+        total, casts = result.get_name(), casts + more
+    # A widened value that is rounded to the same type again stays as it is. fp32 holds
+    # each value of a type with fewer bytes, but it rounds an int32, an int64 or an fp64.
+    needed: list[torch.dtype] = []
+    for dtype in casts:
+        if (
+            needed[-2:] == [dtype, torch.float32]
+            and dtype.itemsize < torch.float32.itemsize
+        ):
+            needed.pop()
+        elif dtype != (needed or [torch.float32])[-1]:
+            needed.append(dtype)
+    return total, needed
+
+
+def partials_sum_source(
+    splits: int, rnumel: int, *results: Sequence[torch.dtype]
+) -> str:
     """The Helion source of a kernel that sums a mix-order reduction's
     partials, a float32 [splits, rnumel] slice of its workspace, over the
     splits (HelionKernel.mix_order_partial_finishes()), with the settings of
@@ -1060,49 +1174,68 @@ def partials_sum_source(splits: int, rnumel: int) -> str:
     cute-persistent-lane-sums-chain); as with any float32 reduction order,
     extreme values near float32's overflow limit can overflow in an order
     where torch.sum does not (and vice versa). Below 16 splits, the plain
-    float64 loop runs directly."""
+    float64 loop runs directly.
+
+    With `results`, the kernel adds up the partials of one sum after another and
+    stores each in a tensor of the caller, cast to the types that `results` has for it:
+        def kernel(in0, in1, out0, out1) -> None:
+            ...
+            for tile_x in hl.tile(512, block_size=block_x):
+                ...
+                out0[tile_x] = acc0.to(torch.float32).to(torch.bfloat16)
+            for tile_x in hl.tile(512, block_size=block_x):
+                ...
+                out1[tile_x] = acc1.to(torch.float32)
+    One loop with acc0 and acc1 would give the same few blocks twice the work: for two
+    sums of a few thousand partials into 128 x it takes 4.9 us, the two loops 3.7, and
+    two launches 7.0 (GB300, CuTe)."""
     imports, settings = _kernel_header()
-    lines = [
-        *imports,
-        f"@helion.kernel({settings})",
-        "def kernel(in0: torch.Tensor) -> torch.Tensor:",
-        f"    out0 = torch.empty([{rnumel}], dtype=torch.float32, device=in0.device)",
-    ]
-    q, rem = divmod(splits, 8)
-    if splits >= 16:
-        lines.extend(
-            [
-                f"    head = in0[:{q * 8}].view({q}, 8, {rnumel})",
-                f"    for tile_x in hl.tile({rnumel}):",
-                "        acc = hl.zeros([tile_x], dtype=torch.float64)",
-                f"        for tile_r in hl.tile({q}):",
-                "            p0 = head[tile_r, 0, tile_x] + head[tile_r, 1, tile_x]",
-                "            p1 = head[tile_r, 2, tile_x] + head[tile_r, 3, tile_x]",
-                "            p2 = head[tile_r, 4, tile_x] + head[tile_r, 5, tile_x]",
-                "            p3 = head[tile_r, 6, tile_x] + head[tile_r, 7, tile_x]",
-                "            acc = acc + torch.sum(((p0 + p1) + (p2 + p3)).to(torch.float64), 0)",
-                *(
-                    f"        acc = acc + in0[{q * 8 + j}, tile_x].to(torch.float64)"
-                    for j in range(rem)
-                ),
-                "        out0[tile_x] = acc.to(torch.float32)",
-                "    return out0",
-                "",
-            ]
-        )
+    q, rem = divmod(splits, 8) if splits >= 16 else (splits, 0)
+    lines = [*imports, f"@helion.kernel({settings})"]
+    if results:
+        args = (f"{side}{i}" for side in ("in", "out") for i in range(len(results)))
+        lines += [
+            f"def kernel({', '.join(f'{arg}: torch.Tensor' for arg in args)}) -> None:",
+            f"    block_x = hl.register_block_size({rnumel})",
+            f"    block_r = hl.register_block_size({q})",
+        ]
     else:
-        lines.extend(
-            [
-                f"    for tile_x in hl.tile({rnumel}):",
-                "        acc = hl.zeros([tile_x], dtype=torch.float64)",
-                f"        for tile_r in hl.tile({splits}):",
-                "            acc = acc + torch.sum(in0[tile_r, tile_x].to(torch.float64), 0)",
-                "        out0[tile_x] = acc.to(torch.float32)",
-                "    return out0",
-                "",
-            ]
+        lines += [
+            "def kernel(in0: torch.Tensor) -> torch.Tensor:",
+            f"    out0 = torch.empty([{rnumel}], dtype=torch.float32, device=in0.device)",
+        ]
+    loops = []
+    for i, casts in enumerate(results or [()]):
+        head, acc = (f"head{i}", f"acc{i}") if results else ("head", "acc")
+        block_x, block_r = (
+            (", block_size=block_x", ", block_size=block_r") if results else ("", "")
         )
-    return "\n".join(lines)
+        loops += [
+            f"    for tile_x in hl.tile({rnumel}{block_x}):",
+            f"        {acc} = hl.zeros([tile_x], dtype=torch.float64)",
+            f"        for tile_r in hl.tile({q}{block_r}):",
+        ]
+        if splits >= 16:
+            lines.append(f"    {head} = in{i}[:{q * 8}].view({q}, 8, {rnumel})")
+            loops += [
+                f"            p{j} = {head}[tile_r, {2 * j}, tile_x] + {head}[tile_r, {2 * j + 1}, tile_x]"
+                for j in range(4)
+            ]
+            term = "((p0 + p1) + (p2 + p3))"
+        else:
+            term = f"in{i}[tile_r, tile_x]"
+        loops.append(
+            f"            {acc} = {acc} + torch.sum({term}.to(torch.float64), 0)"
+        )
+        loops += [
+            f"        {acc} = {acc} + in{i}[{q * 8 + j}, tile_x].to(torch.float64)"
+            for j in range(rem)
+        ]
+        rounded = "".join(f".to({dtype})" for dtype in (torch.float32, *casts))
+        loops.append(f"        out{i}[tile_x] = {acc}{rounded}")
+    if not results:
+        loops.append("    return out0")
+    return "\n".join([*lines, *loops, ""])
 
 
 def partial_order(term: SchedulerNode) -> list[int]:
@@ -1141,19 +1274,32 @@ def partial_order(term: SchedulerNode) -> list[int]:
     return order
 
 
-def partial_is_result(term: SchedulerNode) -> bool:
-    """Whether the partials of `term`, a reduction over x, hold the values of
-    its result in the order in which its buffer stores them."""
+def result_of(term: SchedulerNode) -> SchedulerBuffer:
+    """What `term`, a reduction over x, ends in: of a split one, the result of its last
+    step."""
     (output,) = term.get_outputs()
     if MixOrderReduction.is_split_reduction(term):
         second = output.users[0].node
         assert isinstance(second, SchedulerNode)
         (output,) = second.get_outputs()
-    layout = output.node.get_layout()
+    return output
+
+
+def partial_is_result(term: SchedulerNode) -> bool:
+    """Whether the partials of `term`, a reduction over x, hold the values of
+    its result in the order in which its buffer stores them."""
+    layout = result_of(term).node.get_layout()
     order = partial_order(term)
     return order == sorted(order) and (
         isinstance(layout, NonOwningLayout) or layout.is_contiguous()
     )
+
+
+def ends_with_others(term: SchedulerNode, r: int) -> bool:
+    """Whether one launch ends `term`, a reduction over x to r values, and others like it
+    (HelionKernel.partial_reductions())."""
+    is_sum = cast("ComputedBuffer", term.node).get_reduction_type() == "sum"
+    return is_sum and _ends_in(result_of(term).node, partial_order(term), r)
 
 
 def in_buffer_order(buffer: str, result: str, order: list[int]) -> str:
@@ -1888,20 +2034,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     ) -> list[tuple[str, str]]:
         """The reductions of a mix-order pair's partials over the splits
         (partial_reductions()), each in the order of its buffer."""
-        results = self.partial_reductions(ws_name, nsplit, rnumel, rename)
-        if MIX_ORDER_LAYOUTS:
-            return results
         orders = {
             rename.get(buffer, buffer): order
             for buffer, order in self.partial_orders.items()
         }
+        results = self.partial_reductions(ws_name, nsplit, rnumel, rename, orders)
+        if MIX_ORDER_LAYOUTS:
+            return results
         return [
             (buffer, in_buffer_order(buffer, result, orders[buffer]))
             for buffer, result in results
         ]
 
     def partial_reductions(
-        self, ws_name: str, nsplit: str, rnumel: str, rename: dict[str, str]
+        self,
+        ws_name: str,
+        nsplit: str,
+        rnumel: str,
+        rename: dict[str, str],
+        orders: dict[str, list[int]],
     ) -> list[tuple[str, str]]:
         """Inductor's reduction of each mix-order partial over the splits, the
         wrapper's torch.sum of the partial's [splits, r] slice of the
@@ -1915,6 +2066,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             buf3 = workspace_0[0 : 2304000].view(4500, 512).sum(dim=0).view([512])
         becomes
             buf3 = helion_partials_sum_1(workspace_0[0 : 2304000].view(4500, 512)).view([512])
+        One launch takes all sums whose results are tensors of their own in the order of the
+        partials (``orders``), and the cast of each (``_take_cast()``). It writes them here,
+        and they are not among what this returns. For a LayerNorm's backward:
+            helion_partials_sum_1(workspace_0[0 : 2304000].view(4500, 512),
+                workspace_0[2304000 : 4608000].view(4500, 512), buf3.view(-1), buf5.view(-1))
         Many splits of few columns are summed by a graph of its own
         (``splits_partials_sum()``, ``define_partials_graph()``):
             buf3 = partials_sum_100003_32_cuda0(
@@ -1941,24 +2097,48 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         from .scheduling import define_partials_sum
 
         splits, r = int(nsplit), int(rnumel)
-        if splits_partials_sum(splits, r, V.graph.get_current_device_or_throw()):
-            call = f"{define_partials_graph(splits, r)}([{{}}])[0]"
-        else:
-            call = f"{define_partials_sum(splits, r)}({{}})"
         stride = f"({nsplit}) * ({rnumel})"
-
-        def partials(index: int) -> str:
-            # The partial's slice of the workspace, as torch.sum's finish reads it.
-            return (
-                f"{ws_name}[{index} * {stride} : ({index} + 1) * {stride}]"
-                f".view({nsplit}, {rnumel})"
-            )
-
-        return [
-            (buffer, call.format(partials(sums[buffer])))
+        # The partials' slices of the workspace, as torch.sum's finish reads them.
+        slices = {
+            buffer: f"{ws_name}[{i} * {stride} : ({i} + 1) * {stride}]"
+            f".view({nsplit}, {rnumel})"
+            for buffer, i in sums.items()
+        }
+        if splits_partials_sum(splits, r, V.graph.get_current_device_or_throw()):
+            graph = define_partials_graph(splits, r)
+            return [
+                (
+                    buffer,
+                    f"{graph}([{slices[buffer]}])[0]" if buffer in sums else result,
+                )
+                for buffer, result in finishes
+            ]
+        # (As ends_with_others() says ahead of time.)
+        together = [
+            buffer
+            for buffer, _ in finishes
             if buffer in sums
-            else (buffer, expression)
-            for buffer, expression in finishes
+            and _ends_in(V.graph.get_buffer(buffer), orders[buffer], r)
+        ]
+        if together:
+            wrapper = V.graph.wrapper_code
+            args, stores = [slices[buffer] for buffer in together], []
+            for buffer in together:
+                name, casts = _take_cast(buffer, r, buffer in rename.values())
+                wrapper.codegen_allocation(V.graph.scheduler.name_to_buf[name].node)
+                args.append(f"{name}.view(-1)")
+                stores.append(casts)
+            kernel = define_partials_sum(splits, r, *stores)
+            wrapper.writeline(wrapper.wrap_kernel_call(kernel, args))
+        return [
+            (
+                buffer,
+                f"{define_partials_sum(splits, r)}({slices[buffer]})"
+                if buffer in sums
+                else result,
+            )
+            for buffer, result in finishes
+            if buffer not in together
         ]
 
     @property
