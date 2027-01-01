@@ -4005,8 +4005,8 @@ class CuteBackend(Backend):
         if state.unsearched_seed is None:
             config = unsearched_gather_default(env, bound.host_function.device_ir)
             if config is not None:
-                # A template, for instance, emits the chosen config directly:
-                # no call to _set_implicit_config to retry a refused lowering.
+                # Where this config is refused the spec's default runs, and not
+                # the reference that ``BoundKernel._with_fallback`` would take.
                 # Try the render once, and take any error for a refusal: the
                 # user did not ask for this config. Compilation renders again
                 # to record its own shape guards, not those of the trial.

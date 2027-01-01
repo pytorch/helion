@@ -65,6 +65,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessTritonBarriers
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import patch_target_facts
+from helion._testing.inductor_cpu import inspect_schedule
 from helion._testing.triton_codegen import use_triton_cpu_interpreter
 import helion.language as hl
 
@@ -976,7 +977,7 @@ def test_container_alias_guards_host_choice_of_count(monkeypatch) -> None:
 
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
-        counter = CompileCounterWithBackend(_inspect_schedule(lambda graph: None))
+        counter = CompileCounterWithBackend(inspect_schedule(lambda graph: None))
         run = torch.compile(step, backend=counter, fullgraph=True, dynamic=True)
         for n in (8, 11, 130, 9):
             x = torch.zeros(n)
@@ -1276,7 +1277,7 @@ def test_stack_store_preserves_computed_destination_layout(monkeypatch, backend)
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
         if backend == "inductor_schedule":
-            backend = _inspect_schedule(check)
+            backend = inspect_schedule(check)
         run = torch.compile(step, backend=backend, fullgraph=True, dynamic=False)
         x = torch.arange(1.0, 9.0)
         members = torch.zeros(2, 8)
@@ -1729,7 +1730,7 @@ def test_computed_host_subscript_reshape_write_reaches_aot(monkeypatch) -> None:
     with cpu_render_target():
         src = torch.arange(1.0, 5.0)
         run = torch.compile(
-            step, backend=_inspect_schedule(check), fullgraph=True, dynamic=False
+            step, backend=inspect_schedule(check), fullgraph=True, dynamic=False
         )
         # Flattening a padded row copies it. Cloning x first would compact
         # the input and mistakenly publish the write to the caller.
@@ -1970,7 +1971,7 @@ def test_direct_store_does_not_pin_a_sampled_alias(monkeypatch):
 
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
-        counter = CompileCounterWithBackend(_inspect_schedule(check))
+        counter = CompileCounterWithBackend(inspect_schedule(check))
         run = torch.compile(call, backend=counter, fullgraph=True, dynamic=False)
         for src in (
             torch.arange(5.0)[1:],
@@ -2172,54 +2173,6 @@ def test_result_offset_guard_accepts_generated_rank_checks():
         assert spec["leaf_specs"][0]["stride"] == [1]
 
 
-def _inspect_schedule(inspect_graph, *, execute=True, optimize=False):
-    """Run Inductor's scheduler on CPU and optionally execute the AOT graph."""
-    from torch._guards import detect_fake_mode
-    from torch._inductor.debug import DebugContext
-    from torch._inductor.graph import GraphLowering
-    from torch._inductor.virtualized import V
-    from torch.utils._python_dispatch import _disable_current_modes
-
-    def forward_compiler(gm, examples):
-        if optimize:
-            from torch._functorch.compile_utils import fx_graph_cse
-            from torch._inductor.fx_passes.joint_graph import (
-                constant_fold_uniform_value,
-            )
-            from torch._inductor.fx_passes.post_grad import remove_noop_ops
-
-            gm.graph = fx_graph_cse(gm.graph)
-            constant_fold_uniform_value(gm)
-            remove_noop_ops(gm.graph)
-            gm.graph.lint()
-            gm.recompile()
-        # Keep the symbols of the AOT graph, as compile_fx does. A new
-        # ShapeEnv renames tensor sizes but leaves scalar operands alone.
-        fake_mode = detect_fake_mode(examples)
-        assert fake_mode is not None
-        graph = GraphLowering(
-            gm, examples, shape_env=fake_mode.shape_env, is_inference=True
-        )
-        with (
-            V.set_fake_mode(fake_mode),
-            V.set_graph_handler(graph),
-            DebugContext(),
-            _disable_current_modes(),
-        ):
-            graph.run(*examples)
-            graph.init_wrapper_code()
-            graph._update_scheduler()
-            inspect_graph(graph)
-        if not execute:
-            # The example pointer table used to inspect tuning isn't live.
-            return make_boxed_func(
-                lambda *args: [torch.zeros(()) for _ in graph.graph_outputs]
-            )
-        return make_boxed_func(gm.forward)
-
-    return aot_autograd(fw_compiler=forward_compiler)
-
-
 @skipUnlessBackends(["triton"])
 @pytest.mark.skipif(
     not _a_backend_is_handed_the_call(), reason="requires native Helion HOP lowering"
@@ -2292,7 +2245,7 @@ def test_synthetic_pointer_tables_never_reach_a_tuner(monkeypatch, given) -> Non
     with cpu_render_target():
         table = torch.zeros(2, dtype=torch.uint64)
         x = torch.zeros(4)
-        backend = _inspect_schedule(check, execute=False)
+        backend = inspect_schedule(check, execute=False)
         torch.compile(step, backend=backend, fullgraph=True, dynamic=False)(
             table, x, x.clone()
         )
@@ -2404,7 +2357,7 @@ def test_inductor_orders_reads_through_other_graph_inputs(monkeypatch, form) -> 
 
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
-        _check_input_views("cpu", _inspect_schedule(check), form)
+        _check_input_views("cpu", inspect_schedule(check), form)
     assert counts == ([3, 4] if form == "chain" else [1, 2])
 
 
@@ -2483,7 +2436,7 @@ def test_inductor_orders_writes_through_read_only_result(monkeypatch, nested) ->
 
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
-        _check_read_only_result("cpu", _inspect_schedule(check), nested=nested)
+        _check_read_only_result("cpu", inspect_schedule(check), nested=nested)
     assert shared == [False, True]
 
 
@@ -2591,7 +2544,7 @@ def test_inductor_orders_reads_of_operand_and_runtime_result(monkeypatch) -> Non
 
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
-        _check_read_order("cpu", _inspect_schedule(check))
+        _check_read_order("cpu", inspect_schedule(check))
 
 
 @skipUnlessBackends(["triton"])
@@ -2633,7 +2586,7 @@ def test_inductor_scheduler_keeps_discarded_writes(monkeypatch, caplog) -> None:
 
     with cpu_render_target():
         run = torch.compile(
-            step, backend=_inspect_schedule(collect), fullgraph=True, dynamic=False
+            step, backend=inspect_schedule(collect), fullgraph=True, dynamic=False
         )
         x = torch.arange(4.0)
         out = torch.zeros_like(x)
@@ -2705,7 +2658,7 @@ def test_effectful_call_with_multiple_live_outputs(monkeypatch) -> None:
         dst = torch.zeros_like(x)
         assert infer_output_spec(write, (x, dst))[_EFFECTFUL]
         run = torch.compile(
-            step, backend=_inspect_schedule(lambda graph: None), fullgraph=True
+            step, backend=inspect_schedule(lambda graph: None), fullgraph=True
         )
         torch.testing.assert_close(run(x, dst), ((x + 2) * 2, (x + 3) * 3))
         torch.testing.assert_close(dst, x + 1)
@@ -2788,7 +2741,7 @@ def test_alignment_uses_lowering_options(monkeypatch) -> None:
     def compile_graph(gm, examples, *, options):
         # Like compile_fx, apply the per-compile options after Dynamo capture.
         with config.patch(options):
-            return _inspect_schedule(lambda graph: None)(gm, examples)
+            return inspect_schedule(lambda graph: None)(gm, examples)
 
     monkeypatch.setattr(variables, "is_gpu", lambda device: device == "cpu")
     use_triton_cpu_interpreter(monkeypatch)
@@ -3074,7 +3027,7 @@ def test_helper_write_binds_repeated_operands_for_barriers(monkeypatch) -> None:
         )
         assert spec[_EFFECTFUL]
         run = torch.compile(
-            step, backend=_inspect_schedule(check), fullgraph=True, dynamic=False
+            step, backend=inspect_schedule(check), fullgraph=True, dynamic=False
         )
         for kind in ("distinct", "same", "view", "distinct", "selected"):
             scratch = source.clone()
@@ -3157,7 +3110,7 @@ def test_selected_keyword_read_and_barrier(monkeypatch) -> None:
     monkeypatch.setenv("TRITON_INTERPRET", "0")
     with cpu_render_target():
         _check_selected_keyword_read("cpu", "aot_eager")
-        _check_selected_keyword_read("cpu", _inspect_schedule(check), nested=True)
+        _check_selected_keyword_read("cpu", inspect_schedule(check), nested=True)
     assert min(barriers) > 0
 
 
@@ -3690,7 +3643,7 @@ def test_effectful_write_to_multi_output_destination(monkeypatch, check, path):
 
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
-        check("cpu", _inspect_schedule(inspect, optimize=True))
+        check("cpu", inspect_schedule(inspect, optimize=True))
     assert len(captures) == 1
 
 
@@ -4054,7 +4007,7 @@ def test_effectful_write_uses_empty_allocation_directly(monkeypatch):
     with cpu_render_target():
         x = torch.arange(4.0)
         run = torch.compile(
-            step, backend=_inspect_schedule(check, optimize=True), fullgraph=True
+            step, backend=inspect_schedule(check, optimize=True), fullgraph=True
         )
         torch.testing.assert_close(run(x), ((x + 1) * 2).expand(2, 4))
 
@@ -4089,7 +4042,7 @@ def test_effectful_write_to_private_aliases(monkeypatch):
 
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
-        _check_private_aliases("cpu", _inspect_schedule(check, optimize=True))
+        _check_private_aliases("cpu", inspect_schedule(check, optimize=True))
 
 
 @skipUnlessBackends(["triton"])
@@ -4144,7 +4097,7 @@ def test_effectful_write_preserves_snapshots_and_selected_aliases(monkeypatch, c
 
     use_triton_cpu_interpreter(monkeypatch)
     with cpu_render_target():
-        check("cpu", _inspect_schedule(inspect, optimize=True))
+        check("cpu", inspect_schedule(inspect, optimize=True))
 
 
 @pytest.mark.cuda

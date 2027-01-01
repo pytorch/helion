@@ -290,6 +290,8 @@ class _RuntimeBoundKernel:
         # A backend that holds no unsearched config to an override: the
         # default of ``BoundKernel._unsearched_config``.
         self._unsearched_config = Mock(side_effect=lambda config, report=False: config)
+        # One that refuses none: ``BoundKernel._with_fallback`` gives the config back.
+        self._with_fallback = lambda config, generate, force: (config, generate(config))
         self.extra_cache_key = Mock(return_value="")
 
 

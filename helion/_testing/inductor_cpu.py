@@ -14,14 +14,20 @@ import unittest
 from unittest import mock
 
 import torch
+from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.source import ConstantSource
+from torch._functorch.aot_autograd import make_boxed_func
 from torch._guards import detect_fake_mode
+from torch._inductor.debug import DebugContext
+from torch._inductor.graph import GraphLowering
 from torch._inductor.runtime.hints import DeviceProperties
+from torch._inductor.virtualized import V
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.experimental.symbolic_shapes import StrictMinMaxConstraint
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._python_dispatch import _disable_current_modes
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 
@@ -291,3 +297,53 @@ def helion_output_code(
             gm = make_fx(fn)(*args)
         compile_fx(gm, list(args))
     return "\n".join(codes)
+
+
+def inspect_schedule(
+    inspect_graph: Callable[[GraphLowering], object],
+    *,
+    execute: bool = True,
+    optimize: bool = False,
+) -> Callable[..., Any]:
+    """Run Inductor's scheduler on CPU and optionally execute the AOT graph."""
+
+    def forward_compiler(
+        gm: torch.fx.GraphModule, examples: list[torch.Tensor]
+    ) -> Callable[..., Any]:
+        if optimize:
+            from torch._functorch.compile_utils import fx_graph_cse
+            from torch._inductor.fx_passes.joint_graph import (
+                constant_fold_uniform_value,
+            )
+            from torch._inductor.fx_passes.post_grad import remove_noop_ops
+
+            gm.graph = fx_graph_cse(gm.graph)
+            constant_fold_uniform_value(gm)
+            remove_noop_ops(gm.graph)
+            gm.graph.lint()
+            gm.recompile()
+        # Keep the symbols of the AOT graph, as compile_fx does. A new
+        # ShapeEnv renames tensor sizes but leaves scalar operands alone.
+        fake_mode = detect_fake_mode(examples)
+        assert fake_mode is not None
+        graph = GraphLowering(
+            gm, examples, shape_env=fake_mode.shape_env, is_inference=True
+        )
+        with (
+            V.set_fake_mode(fake_mode),
+            V.set_graph_handler(graph),
+            DebugContext(),
+            _disable_current_modes(),
+        ):
+            graph.run(*examples)
+            graph.init_wrapper_code()
+            graph._update_scheduler()
+            inspect_graph(graph)
+        if not execute:
+            # The example pointer table used to inspect tuning isn't live.
+            return make_boxed_func(
+                lambda *args: [torch.zeros(()) for _ in graph.graph_outputs]
+            )
+        return make_boxed_func(gm.forward)
+
+    return aot_autograd(fw_compiler=forward_compiler)

@@ -849,7 +849,7 @@ class Backend(abc.ABC):
     def falls_back_from_refused_default(self) -> bool:
         """Whether a kernel that does not autotune runs the autotuning
         reference config when this backend refuses to compile the default a
-        heuristic promoted (``BoundKernel._set_implicit_config``).  Only for a
+        heuristic promoted (``BoundKernel._with_fallback``).  Only for a
         backend whose reference config is a correct replacement for every
         default it refuses."""
         return False
