@@ -28,6 +28,7 @@ from helion._utils import triton_is_available
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
     from pathlib import Path
 
@@ -621,3 +622,102 @@ def test_device_descriptor_needs_guarded_extents(
     y = torch.empty((2**31, 64), device=meta)
     second = copy_box.bind((y, torch.empty_like(y)))
     assert second is not first or "make_tensor_descriptor(" not in source
+
+
+def _copy_columns(
+    x: torch.Tensor, out: torch.Tensor, start: hl.constexpr, stop: hl.constexpr
+) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, start:stop] = x[row, start:stop] * 2
+
+
+def _sum_columns(
+    x: torch.Tensor, out: torch.Tensor, start: hl.constexpr, stop: hl.constexpr
+) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, 0] = x[row, start:stop].sum(-1)
+
+
+def _largest_of_columns(
+    x: torch.Tensor, out: torch.Tensor, start: hl.constexpr, stop: hl.constexpr
+) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row, 0] = x[row, start:stop].amax(-1)
+
+
+def _add_to_columns(
+    x: torch.Tensor, out: torch.Tensor, start: hl.constexpr, stop: hl.constexpr
+) -> None:
+    for row in hl.tile(x.size(0)):
+        hl.atomic_add(out, [row, slice(start, stop)], x[row, start:stop])
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+@pytest.mark.parametrize(
+    ("columns", "boxed"),
+    [
+        # A block has 32 columns, of which 17 to 31, or 49 to 63, are not the slice's.
+        ((0, 17), []),
+        ((32, 49), []),
+        ((0, 16), [True, False]),
+        # Columns 128 to 131 lie past the dim, where TMA drops them. A later call
+        # with a dynamic dim can have them.
+        ((100, 128), [True]),
+        ((0, 128), [True, False]),
+        # The slice ends with the dim whatever its size is.
+        ((-32, None), [True, False]),
+        # The block has the 128 columns of this call. A later call with 512 has a
+        # block of 512 for 384 of them.
+        ((0, 384), [True]),
+    ],
+)
+# (These differ in what reads the load: a store, a sum without a mask of its own, a
+# maximum with one, and an atomic.)
+@pytest.mark.parametrize(
+    "kernel", [_copy_columns, _sum_columns, _largest_of_columns, _add_to_columns]
+)
+def test_a_box_of_a_slice_ends_with_it(
+    sm90_descriptors: None,
+    kernel: Callable[..., None],
+    columns: tuple[int, int | None],
+    boxed: list[bool],
+    static_shapes: bool,
+) -> None:
+    x, out = torch.zeros(64, 128), torch.zeros(64, 128)
+    bound = helion.kernel(
+        kernel, backend="triton", static_shapes=static_shapes
+    )._bind_isolated((x, out, *columns))
+    spec = bound.config_spec
+    config = helion.Config(
+        block_sizes=[8],
+        reduction_loops=[None] * len(spec.reduction_loops),
+        indexing=["tensor_descriptor"] * spec.indexing.length,
+        atomic_indexing=["tensor_descriptor"] * spec.atomic_indexing.length,
+    )
+    code = bound.to_code(config)
+    # A load whose other columns are read nowhere can take the whole box.
+    reads = "x_desc.load(" in code
+    writes = "out_desc.store([" in code or "out_desc.atomic_add(" in code
+    whole = static_shapes in boxed
+    assert reads == (whole or kernel is not _sum_columns), code
+    assert writes == (whole and kernel in (_copy_columns, _add_to_columns)), code
+
+
+@helion.kernel(
+    backend="triton",
+    config=helion.Config(
+        block_sizes=[8],
+        reduction_loops=[None],
+        indexing=["tensor_descriptor"],
+    ),
+)
+def _fill_no_batch(out: torch.Tensor) -> None:
+    for row in hl.tile(out.size(1)):
+        out[2:2, row, :] = 3.0
+
+
+def test_an_empty_slice_has_no_box(sm90_descriptors: None) -> None:
+    """Its block has one lane, which a descriptor would store."""
+    out = torch.zeros(4, 64, 128)
+    code = _fill_no_batch._bind_isolated((out,)).to_code()
+    assert "make_tensor_descriptor(" not in code
