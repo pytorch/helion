@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import functools
 import random
+import re
 import unittest
 
 import pytest
@@ -62,7 +64,52 @@ import helion.language as hl
 pytestmark = pytest.mark.cpu_only
 
 
+_bf16 = functools.partial(torch.empty, dtype=torch.bfloat16)
+
+
+def _cosines(x, x_norms, y, y_norms, out):
+    for m, n in hl.tile(out.shape):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            a = x[m, k] / x_norms[m][:, None]
+            b = y[n, k].to(torch.float32) / (y_norms[n][:, None] + 1e-6)
+            acc = torch.addmm(acc, a.to(torch.bfloat16), b.to(torch.bfloat16).T)
+        out[m, n] = acc.to(torch.bfloat16)
+
+
 class TestCuteTcgen05OperandPrologueCPU(TestCase):
+    @onlyBackends(["cute"])
+    def test_a_row_divisor_becomes_a_reciprocal(self) -> None:
+        # Taken once per row, unless div.full.f32 would scale a divisor of the
+        # rows that the thread transforms.
+        x, norms = _bf16(1024, 512), torch.empty(1024)
+        for exact in False, True:
+            kernel = helion.kernel(
+                _cosines,
+                backend="cute",
+                static_shapes=True,
+                autotune_effort="none",
+                cute_exact_division=exact,
+            )
+            with gb300_target(), forbid_cuda_work():
+                bound = cpu_bind(kernel, (x, norms, x, norms, _bf16(1024, 1024)))
+                code = bound.to_code(bound.config_spec.default_config())
+            self.assertIn("tcgen05_prologue_ready_mbar", code)
+            for side in "_ap", "_bp":
+                quotients = len(re.findall(rf"= {side}_d_\w+ / \w+\n", code))
+                product = rf"\({side}u_\w+(\.to\(cutlass\.Float32\))?, {side}_rcp_"
+                products = len(re.findall(product, code))
+                self.assertGreater(quotients, 1, code)
+                self.assertEqual(products, 0 if exact else quotients, code)
+                self.assertEqual(code.count(f"if {side}_unscaled:"), int(not exact))
+            # A row that is masked out is divided by 0. It does not keep the other rows
+            # of its thread from the products.
+            zeros = len(re.findall(r"_[ab]p_abs_s\d == cutlass\.Float32\(0\.0\)", code))
+            self.assertEqual(zeros, len(re.findall(r" _[ab]p_rcp_s\d = ", code)))
+            # The sum with 1e-6 leaves the loop over K with the reciprocal.
+            sums = len(re.findall(r" _bp_row_s\d = _bp_mv0_s\d \+ 1e-06\n", code))
+            self.assertEqual(sums, len(re.findall(r" _bp_rcp_s\d = ", code)))
+
     @onlyBackends(["cute"])
     def test_operand_prologue_peer_alignment(self) -> None:
         x = torch.empty(128, 512, dtype=torch.bfloat16)

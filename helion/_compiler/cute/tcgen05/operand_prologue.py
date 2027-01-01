@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 from itertools import starmap
 import math
 import operator
@@ -56,6 +57,8 @@ from .pointwise_epilogue import is_tensorssa_dtype
 from .pointwise_epilogue import lower_fx_dag_to_tensorssa
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from ...device_function import DeviceFunction
@@ -3538,6 +3541,112 @@ def _emit_mn_vec_preload_and_hoist(
     return hoist_slot_maps
 
 
+def _emit_row_reciprocals(
+    df: DeviceFunction,
+    match: OperandPrologueMatch,
+    *,
+    lines: list[str],
+    pfx: str,
+    scalar_locals: dict[Node, str],
+    hoist_slot_maps: Sequence[dict[Node, str]],
+) -> tuple[str, list[dict[Node, str]]]:
+    """Emit the reciprocal of each divisor that has one value per row, and whether
+    x * rcp(d) has the bits of x / d for all of them: a softmax in the loop over K,
+    ``torch.exp(s[m, k] - high[m][:, None]) / total[m][:, None]``. Return that flag,
+    with ``slot -> {quotient: product in {x}}``.
+
+    x / d is ``div.full.f32``, which scales x and d by 2**-2 where |d| > 2**126 and
+    by 2**24 where d is subnormal, then multiplies by the reciprocal. In the loop
+    the scaling is four instructions per element. (By a d of 0, the total of a row
+    that is masked out, both give an infinity, or NaN for 0 / 0.)"""
+    settings = CompileEnvironment.current().settings
+    if (
+        match.dag is None
+        or match.is_packed_int4
+        or match.paired_k is not None
+        or settings.fast_math
+        or settings.cute_exact_division
+    ):
+        return "", []
+    # The values that stay the same along K, and what the loop computes from them,
+    # such as total[m] + 1e-6.
+    fixed = {*scalar_locals, *hoist_slot_maps[0]}
+    quotients: dict[Node, tuple[Node, str]] = {}
+    for step in match.dag.steps:
+        inputs = [match.dag.aliases.get(n, n) for n in step.input_nodes]
+        if fixed.issuperset(inputs):
+            fixed.add(step.node)
+        elif (
+            step.node.target is torch.ops.aten.div.Tensor
+            # (The division of a silu is one step with one input.)
+            and len(inputs) == 2
+            and inputs[1] in fixed
+            and step.node.meta["val"].dtype is torch.float32
+        ):
+            single = inputs[0].meta["val"].dtype is torch.float32
+            dividend = "{x}" if single else "({x}).to(cutlass.Float32)"
+            quotients[step.node] = inputs[1], dividend
+    if not quotients:
+        return "", []
+    in_loop = frozenset(s.node for s in match.dag.steps if s.node not in fixed)
+    products: list[dict[Node, str]] = []
+    in_range: list[str] = []
+    for slot, values in enumerate(hoist_slot_maps):
+        row = emit_fx_dag(
+            match.dag,
+            {**scalar_locals, **values},
+            df.new_var,
+            lines,
+            prefix=f"{pfx}_row_s{slot}",
+            skip_nodes=in_loop,
+        )
+        values.update(row)
+        reciprocals: dict[Node, str] = {}
+        for divisor in dict.fromkeys(d for d, _ in quotients.values()):
+            d = df.new_var(f"{pfx}_div_s{slot}")
+            size = df.new_var(f"{pfx}_abs_s{slot}")
+            rcp = reciprocals[divisor] = df.new_var(f"{pfx}_rcp_s{slot}")
+            lines.extend(
+                (
+                    f"{d} = cutlass.Float32({row[divisor]})",
+                    f"{size} = cute.math.absf({d})",
+                    f"{rcp} = cute.math.rcp({d}, approx=True, ftz=True)",
+                )
+            )
+            in_range.append(
+                f"(({size} == cutlass.Float32(0.0))"
+                f" | (({size} >= cutlass.Float32({2.0**-126}))"
+                f" & ({size} <= cutlass.Float32({2.0**126}))))"
+            )
+        products.append(
+            {
+                q: f"_cute_rounded_mul_f32x2({x}, {reciprocals[d]})"
+                for q, (d, x) in quotients.items()
+            }
+        )
+    flag = df.new_var(f"{pfx}_unscaled")
+    lines.append(f"{flag} = {' & '.join(in_range)}")
+    return flag, products
+
+
+def _emit_with_products(
+    lines: list[str],
+    ind: str,
+    pfx: str,
+    reciprocals: tuple[str, list[dict[Node, str]]],
+    emit: Callable[..., None],
+) -> None:
+    """``emit`` the chunks of a K tile with the products of ``_emit_row_reciprocals``
+    where they have the bits of the quotients, and with the quotients elsewhere."""
+    unscaled, products = reciprocals
+    if unscaled:
+        lines.append(f"{ind}if {unscaled}:")
+        emit(ind=ind + "    ", pfx=f"{pfx}u", quotients=products)
+        lines.append(f"{ind}else:")
+        ind += "    "
+    emit(ind=ind, pfx=pfx)
+
+
 def _emit_group_vec_preloads(
     df: DeviceFunction,
     match: OperandPrologueMatch,
@@ -3670,6 +3779,7 @@ def _eval_prologue_chunk(
     grp_slot_vars: Sequence[Sequence[str]],
     leaf_vars: dict[Node, str],
     dag_out_dt: torch.dtype,
+    quotients: Mapping[Node, str] | None = None,
 ) -> str:
     """Evaluate fast-int8 peephole or general ``emit_fx_dag`` for one 8-element
     chunk and convert to ``match.mma_dtype``."""
@@ -3682,7 +3792,13 @@ def _eval_prologue_chunk(
         return f"({p0_ssa} * {grp_slot_vars[fast_idx_i8][mn_slot]})"
     assert match.dag is not None
     bound = emit_fx_dag(
-        match.dag, leaf_vars, df.new_var, lines, indent=ind, prefix=prefix
+        match.dag,
+        leaf_vars,
+        df.new_var,
+        lines,
+        indent=ind,
+        prefix=prefix,
+        quotients=quotients,
     )
     return _final_convert_to_mma(bound[match.dag_root], dag_out_dt, match.mma_dtype)
 
@@ -4592,6 +4708,7 @@ def _emit_k_major_sw128_chunks(
     mma_dt_str: str,
     raw_dt_str: str,
     side_store_arg_name: str = "",
+    quotients: Sequence[Mapping[Node, str]] = (),
 ) -> None:
     """Shared K-major SW128 chunk-transform loop for ``inplace``, ``row_gather``
     (composed), ``compact_tma`` (1-byte), and K-major ``ldg`` prologues."""
@@ -4735,6 +4852,7 @@ def _emit_k_major_sw128_chunks(
                 grp_slot_vars=grp_slot_vars,
                 leaf_vars=leaf_vars,
                 dag_out_dt=dag_out_dt,
+                quotients=quotients[mn_slot] if quotients else None,
             )
             lines.extend(
                 (
@@ -5224,12 +5342,27 @@ def build_operand_prologue_role_stmts(
         if rg is None or not rg.identity_only
         else [{} for _ in range(mn_slots)]
     )
+    # (Tiles that store the operand too have a loop of their own.)
+    splits_tiles = bool(side_store_arg_name and other_tile_origin_expr)
+    reciprocals = (
+        ("", [])
+        if splits_tiles
+        else _emit_row_reciprocals(
+            df,
+            match,
+            lines=lines,
+            pfx=pfx,
+            scalar_locals=scalar_locals,
+            hoist_slot_maps=hoist_slot_maps,
+        )
+    )
 
     # Optional simultaneous operand-B prologue tile setup (dual A+B inplace).
     s_dst_b_flat_var = ""
     mn_base_b_var = ""
     side_flat_vars_b: list[str | None] = []
     hoist_slot_maps_b: list[dict[Node, str]] = []
+    reciprocals_b: tuple[str, list[dict[Node, str]]] = "", []
     b_narrow_guard = False
     b_step = full_step
     b_iters = 0
@@ -5289,6 +5422,14 @@ def build_operand_prologue_role_stmts(
             mn_vec_arg_names=secondary.mn_vec_arg_names,
             batch_exprs=batch_exprs,
             scalar_locals=secondary.scalar_locals,
+        )
+        reciprocals_b = _emit_row_reciprocals(
+            df,
+            bm,
+            lines=lines,
+            pfx="_bp",
+            scalar_locals=secondary.scalar_locals,
+            hoist_slot_maps=hoist_slot_maps_b,
         )
 
     k_lo = k_tile_begin_expr or "cutlass.Int32(0)"
@@ -5596,54 +5737,51 @@ def build_operand_prologue_role_stmts(
             raw_dt_str=raw_dt_str,
         )
     else:
-
-        def _emit_primary_chunks(
-            chunk_ind: str, chunk_pfx: str, ss_arg: str = ""
-        ) -> None:
-            _emit_k_major_sw128_chunks(
-                df,
-                match,
-                lines=lines,
-                ind=chunk_ind,
-                pfx=chunk_pfx,
-                s_dst_flat_var=s_dst_flat_var,
-                s_raw_view_var=s_raw_view_var,
-                side_flat_vars=side_flat_vars,
-                raw_arg_name=raw_arg_name,
-                side_arg_names=side_arg_names,
-                scalar_locals=scalar_locals,
-                hoist_slot_maps=hoist_slot_maps,
-                k_vec_blk_vars=k_vec_blk_vars,
-                grp_slot_vars=grp_slot_vars,
-                batch_exprs=batch_exprs,
-                r_base_var=r_base_var,
-                pos_var=pos_var,
-                l_chunk_var=l_chunk_var,
-                s_var=s_var,
-                k_idx_var=k_idx_var,
-                mn_base_var=mn_base_var,
-                coop_j_var=coop_j_var,
-                coop_n=coop_n,
-                slice_rows=slice_rows,
-                step=step,
-                iters=iters,
-                k_chunks_per_row=k_chunks_per_row,
-                mn_size=mn_size,
-                mma_dt_str=mma_dt_str,
-                raw_dt_str=raw_dt_str,
-                side_store_arg_name=ss_arg,
-            )
-
-        if side_store_arg_name and other_tile_origin_expr:
+        emit_chunks = functools.partial(
+            _emit_k_major_sw128_chunks,
+            df,
+            match,
+            lines=lines,
+            s_dst_flat_var=s_dst_flat_var,
+            s_raw_view_var=s_raw_view_var,
+            side_flat_vars=side_flat_vars,
+            raw_arg_name=raw_arg_name,
+            side_arg_names=side_arg_names,
+            scalar_locals=scalar_locals,
+            hoist_slot_maps=hoist_slot_maps,
+            k_vec_blk_vars=k_vec_blk_vars,
+            grp_slot_vars=grp_slot_vars,
+            batch_exprs=batch_exprs,
+            r_base_var=r_base_var,
+            pos_var=pos_var,
+            l_chunk_var=l_chunk_var,
+            s_var=s_var,
+            k_idx_var=k_idx_var,
+            mn_base_var=mn_base_var,
+            coop_j_var=coop_j_var,
+            coop_n=coop_n,
+            slice_rows=slice_rows,
+            step=step,
+            iters=iters,
+            k_chunks_per_row=k_chunks_per_row,
+            mn_size=mn_size,
+            mma_dt_str=mma_dt_str,
+            raw_dt_str=raw_dt_str,
+        )
+        if splits_tiles:
             # Split the chunk loop once on ``other_tile_origin == 0`` so the
             # vast majority of tiles run the fast path without side-store
             # pointer/branch pressure inside the vectorized LDG/SMEM batches.
             lines.append(f"{a_ind}if ({other_tile_origin_expr}) == cutlass.Int32(0):")
-            _emit_primary_chunks(a_ind + "    ", f"{pfx}s", side_store_arg_name)
+            emit_chunks(
+                ind=a_ind + "    ",
+                pfx=f"{pfx}s",
+                side_store_arg_name=side_store_arg_name,
+            )
             lines.append(f"{a_ind}else:")
-            _emit_primary_chunks(a_ind + "    ", pfx)
+            emit_chunks(ind=a_ind + "    ", pfx=pfx)
         else:
-            _emit_primary_chunks(a_ind, pfx)
+            _emit_with_products(lines, a_ind, pfx, reciprocals, emit_chunks)
 
     if secondary is not None:
         b_ind = outer_ind
@@ -5652,12 +5790,11 @@ def build_operand_prologue_role_stmts(
                 f"{outer_ind}if {r_base_var} < cutlass.Int32({secondary.cta_mn}):"
             )
             b_ind = outer_ind + "    "
-        _emit_k_major_sw128_chunks(
+        emit_chunks_b = functools.partial(
+            _emit_k_major_sw128_chunks,
             df,
             secondary.match,
             lines=lines,
-            ind=b_ind,
-            pfx="_bp",
             s_dst_flat_var=s_dst_b_flat_var,
             s_raw_view_var="",
             side_flat_vars=side_flat_vars_b,
@@ -5684,6 +5821,7 @@ def build_operand_prologue_role_stmts(
             mma_dt_str=mma_dt_str,
             raw_dt_str=tma_raw_dtype_str(secondary.match.raw_dtype),
         )
+        _emit_with_products(lines, b_ind, "_bp", reciprocals_b, emit_chunks_b)
 
     if coop_n > 1:
         assert coop_rx_mbar

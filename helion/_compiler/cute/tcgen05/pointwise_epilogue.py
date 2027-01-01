@@ -2089,10 +2089,12 @@ def emit_fx_dag(
     indent: str = "",
     prefix: str = "tcgen05_pw",
     skip_nodes: frozenset[torch.fx.Node] = frozenset(),
-    rcp_div_nodes: frozenset[torch.fx.Node] = frozenset(),
+    quotients: Mapping[torch.fx.Node, str] | None = None,
 ) -> dict[torch.fx.Node, str]:
     """Emit a :class:`LoweredFxDag` in topological order with FX-node CSE and
-    return a mapping from every leaf/intermediate/root FX node to its SSA var."""
+    return a mapping from every leaf/intermediate/root FX node to its SSA var.
+    ``quotients`` maps a division to the expression, in its dividend ``{x}``, to
+    emit instead."""
     bound: dict[torch.fx.Node, str] = dict(leaf_vars)
     for step in dag.steps:
         if step.node in bound or step.node in skip_nodes:
@@ -2104,9 +2106,10 @@ def emit_fx_dag(
             bound[step.node] = v
         else:
             arg_vars = [bound[dag.aliases.get(n, n)] for n in step.input_nodes]
-            if step.node in rcp_div_nodes and len(arg_vars) == 2:
+            if quotients is not None and step.node in quotients:
                 v = new_var(prefix)
-                lines.append(f"{indent}{v} = ({arg_vars[0]}) * ({arg_vars[1]})")
+                expr = quotients[step.node].format(x=arg_vars[0])
+                lines.append(f"{indent}{v} = {expr}")
                 bound[step.node] = v
             else:
                 bound[step.node] = emit_pointwise_program(
