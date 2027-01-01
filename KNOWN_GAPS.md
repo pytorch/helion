@@ -9602,6 +9602,75 @@ inputs with two seeds, six element layouts and three loop layouts.
   compile those kernels twice.
 - Pinned by: none.
 
+## ptxas-comparison-that-only-nan-fails
+
+- Area: both GPU backends, a comparison, minimum, maximum or clamp of an
+  fp32 value whose sign ptxas knows, with a bound that each number passes:
+  of `torch.abs(v)`, `-torch.abs(v)` or `v * v`. On CuTe also comparisons
+  of the first two in bf16. fp64 values are right.
+- What is wrong: ptxas takes the comparison for true, and NaN passes it.
+
+      for i in hl.tile(y.size(0)):
+          v = y[i]
+          out[i] = torch.where(torch.abs(v) > -0.25, 1.0, 2.0)
+
+  For a NaN eager gives 2.0. CuTe gives 1.0, untuned with
+  `static_shapes=True` on an H100, and so it does for `torch.abs(v) >= 0.0`
+  and `-torch.abs(v) < 0.5`. `torch.clamp(torch.abs(v), max=-0.25)` is
+  -0.25 there and not NaN. With `v * v > -0.25` Triton is wrong as well.
+  It is right for the other kernels named here.
+
+  The PTX is right. The machine code has no comparison:
+
+      abs.f32     %r6, %r5;
+      setp.gt.f32 %p1, %r6, 0fBE800000;              // -0.25
+      selp.f32    %r7, 0f3F800000, 0f40000000, %p1;  // 1.0 or 2.0
+
+  ptxas 12.8.93, 12.9.86 and 13.0.88 drop it at -O1, -O2 and -O3 and keep
+  it at -O0, and 13.4.59, which nvidia-cutlass-dsl 4.8.1 embeds, drops it
+  at its default.
+- Since: on `main` when the entry was added.
+- Why deferred: the defect is in ptxas. -O0 is right, but it changes the
+  code and the timing of every kernel. A repair in Helion has to write
+  such a comparison as a test for NaN, and for that it has to know of a
+  value's sign what ptxas knows, which can come from any op ahead of it.
+- Pinned by: none. `test/test_inductor_backend.py::TestInductorCute::test_rounded_quotients`
+  holds that the quotients of `helion/inductor/lowering/rounded_quotients.py`,
+  which test for NaN themselves, keep it.
+
+## subnormal-constant-is-zero-where-the-host-flushes
+
+- Area: the Triton and the CuTe backend, an fp32 constant other than 0 and
+  below 2**-126 in size, in a kernel that is compiled while the host flushes
+  subnormal numbers (`torch.set_flush_denormal(True)`).
+- What is wrong: the kernel has 0 for the constant, and keeps it when the
+  mode is off again. To see it, start a new process with an empty
+  `TRITON_CACHE_DIR`:
+
+      torch.set_flush_denormal(True)
+      # the kernel, compiled here
+      for i in hl.tile(x.size(0)):
+          out[i] = torch.where(x[i] > 0, 2.0**-127, 1.0)
+      torch.set_flush_denormal(False)
+
+  For an `x` of 1.0 the kernel gives 0.0 on a GB200, on both backends.
+  Eager rounds the number on the host as well, so it gives 0.0 while the
+  mode is on, and 2**-127 behind the last line. Triton loses each such
+  constant, also those of `x[i] <= 1e-38`, `x[i] + 2.0**-127` and
+  `torch.clamp(x[i], min=2.0**-127)`, and its disk cache gives the kernel to
+  later processes, whose host need not flush. CuTe keeps the constants of
+  these three, where eager has 0 while the mode is on, and loses those of
+  `torch.where`, `torch.full_like` and `hl.full`.
+- Since: on `main` when the entry was added.
+- Why deferred: what a kernel should have on such a host is a decision. With
+  the constant in both modes it differs from eager while the mode is on.
+  With eager's 0 each cache of compiled kernels needs the mode in its key,
+  Triton's own disk cache among them. Either way the change is in the
+  compile and launch path of both backends.
+- Pinned by: none. `test/test_inductor_passes.py::TestRoundedQuotients::test_declines`
+  holds that `helion/inductor/lowering/rounded_quotients.py` writes no such
+  constant.
+
 ## kernel-timer-trace-falls-one-event-short-under-load
 
 - Area: NVIDIA CUDA activity traces in `helion/autotuner/benchmarking.py`,

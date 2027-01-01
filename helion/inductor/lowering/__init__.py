@@ -36,6 +36,7 @@ from .padded_softmax import lowering_of_padded_softmax
 from .padded_softmax import record_softmax_scores
 from .reduction_order import REDUCTIONS
 from .reduction_order import reduce_in_memory_order
+from .rounded_quotients import lowering_of_rounded_quotients
 from .softmax_division import DIV
 from .softmax_division import lowering_of_softmax_division
 from .strided_inputs import AS_STRIDED
@@ -59,7 +60,8 @@ def register_lowerings() -> None:
     [0, 1, 3, 2] of an H/W-swapped tensor). A pad tries the padded softmax
     first, then the transposed pads; online softmax records its scores for
     it; a downcast that the program asks for rounds, also in the body of a
-    foreach_map; a view of a value that reads the tensor it is copied to gets a
+    foreach_map; an fp64 quotient that the program rounds to fp32 is computed
+    in fp32; a view of a value that reads the tensor it is copied to gets a
     buffer first; a division by an online softmax's sum multiplies by its
     reciprocal. Float floor division takes out the remainder first and
     truncating tensor division rounds the quotient before truncation."""
@@ -74,7 +76,7 @@ def register_lowerings() -> None:
         (
             CONVERT,
             lambda replaced: lowering_of_explicit_cast(
-                lowering_of_complex_conversion(replaced)
+                lowering_of_complex_conversion(lowering_of_rounded_quotients(replaced))
             ),
         ),
         (FOREACH_MAP, lowering_of_foreach_map),

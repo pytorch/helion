@@ -874,6 +874,62 @@ class InductorBackendTestCase(TestCase):
             a, b = x.to(dtype), y.to(dtype)
             self.compile(fn, a, b, expected=fn(a, b), tol=0, backend=backend)
 
+    def check_rounded_quotients(self, backend):
+        """An fp64 quotient that is rounded to fp32 has the bits of eager's
+        (helion.inductor.lowering.rounded_quotients): subnormal quotients, an x next to
+        each bound, infinities and zeros of both signs. Where eager has a NaN, it is one."""
+
+        def fn(x, y):
+            wide = x.double()
+            # 147 * 2**-30 / (49 * 2**120) is the middle of two subnormal numbers.
+            small = torch.full((), 147 * 2.0**-30, dtype=torch.float64, device=DEVICE)
+            return (
+                (448.0 / torch.clamp(wide, min=1e-12)).float(),
+                (-5.0 / torch.clamp(wide, 1e-30, 1e30)).float(),
+                (1.5 / torch.clamp(wide, max=-0.25)).float(),
+                (1 / wide).float(),
+                # The bound is subnormal in fp32, and so is the quotient at 3.3e38. Both
+                # stay in fp64.
+                (1.0 / torch.clamp(wide, min=1e-38)).float(),
+                (1.5 / torch.clamp(wide, min=3.3e38)).float(),
+                (small / wide).float(),
+                # A product with the reciprocal, which rounds that middle the other way.
+                (147 * 2.0**-30 / wide).float(),
+                # One number for each x but NaN.
+                (2.0 / torch.clamp(wide.abs(), max=-0.25)).float(),
+                (448.0 / torch.clamp(-wide.abs(), min=1e-12)).float(),
+                (448.0 / torch.clamp((-x.abs()).double(), min=1e-12)).float(),
+                (y.double() / torch.clamp((-x.abs()).double(), min=0.5)).float(),
+                # A product with 1 / 98: another value than the quotient for some of the
+                # multiples of 49 * 2**-149.
+                (wide / 98.0).float(),
+                (torch.clamp(wide, max=1e-12) / y.double()).float(),
+                # Views between the steps.
+                (448.0 / torch.clamp(wide[:, None], min=1e-12))
+                .expand(-1, 3)
+                .t()
+                .float(),
+            )
+
+        bounds = [1e-12, 1e-30, 1e30, 0.25, 0.0, 2.0**-126, 49 * 2.0**120, 2.0**127]
+        bounds += [1e-38, 3.3e38]
+        near = torch.tensor(bounds, device=DEVICE).view(torch.int32)[:, None]
+        near = (near + torch.arange(-2, 3, device=DEVICE)).int().view(torch.float32)
+        generator = torch.Generator(DEVICE).manual_seed(0)
+        bits = torch.randint(
+            -(2**31), 2**31, (4096,), device=DEVICE, generator=generator
+        )
+        drawn = bits.int().view(torch.float32)
+        others = torch.tensor([math.inf, math.nan, -0.0], device=DEVICE)
+        multiples = torch.arange(1, 4096, 2, device=DEVICE) * 49 * 2.0**-149
+        x = torch.cat([near.ravel(), -near.ravel(), drawn, others, -others, multiples])
+        y = torch.tensor([3.0, -0.0, 2.0**127, 1e-40], device=DEVICE)[:, None]
+
+        self.compile(fn, x, y, expected=fn(x, y), tol=0, backend=backend)
+        for result, expected in zip(self.result, fn(x, y), strict=True):
+            same = result.view(torch.int32) == expected.view(torch.int32)
+            self.assertTrue((same | (result.isnan() & expected.isnan())).all())
+
     def check_softmax_reciprocal(self, backend):
         """A softmax divides its exps by their sum, which lies in [1, rdim]
         or is NaN, so helion.inductor.lowering.softmax_division multiplies
@@ -5016,6 +5072,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_float_floor_division(self):
         self.check_float_floor_division("cute")
 
+    def test_rounded_quotients(self):
+        self.check_rounded_quotients("cute")
+
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by
         # the CuTe backend.
@@ -7231,6 +7290,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
 
     def test_float_floor_division(self):
         self.check_float_floor_division("triton")
+
+    def test_rounded_quotients(self):
+        self.check_rounded_quotients("triton")
 
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by
