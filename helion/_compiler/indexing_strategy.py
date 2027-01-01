@@ -43,6 +43,7 @@ from .compile_environment import _to_sympy
 from .compile_environment import warning
 from .device_function import DeviceFunction
 from .dtype_utils import cast_ast
+from .dtype_utils import wrapped_integer
 from .host_function import HostFunction
 from .host_function import SymbolOrigin
 from .loop_dependency_checker import RESTORES_ITSELF_META
@@ -583,14 +584,14 @@ class _ContiguousIntegerTensorIndex(NamedTuple):
     extent: int | torch.SymInt
     # That of the iota itself: an int64 index can be an int32 iota that is widened.
     iota_dtype: torch.dtype
-    # Whether scalars are added to an int32 iota ahead of that.
-    widens_a_sum: bool
     base_terms: tuple[tuple[int, object], ...]
     # For each term, the dtype of the index vector that the term is added to
     # or subtracted from. PyTorch computes in it: a 0-d tensor does not widen
     # a vector of its category, so a wider scalar wraps, and narrower scalars
     # do not wrap among themselves.
     term_dtypes: tuple[torch.dtype, ...]
+    # The addition or subtraction of each term.
+    term_nodes: tuple[torch.fx.Node, ...]
 
 
 def subscript_tile_info(
@@ -2135,7 +2136,9 @@ def _contiguous_integer_tensor_index(
 
     index_dtype = iota_dtype = index.dtype
 
-    def visit(value: object) -> tuple[tuple[int, object, torch.dtype], ...] | None:
+    def visit(
+        value: object,
+    ) -> tuple[tuple[int, object, torch.dtype, torch.fx.Node], ...] | None:
         nonlocal iota_dtype
         value = _unwrap_subgraph_placeholder(value)
         if not isinstance(value, torch.fx.Node):
@@ -2155,7 +2158,7 @@ def _contiguous_integer_tensor_index(
                 return None
             start = value.kwargs.get("start", 0)
             iota_dtype = dtype
-            return () if start == 0 else ((1, start, dtype),)
+            return () if start == 0 else ((1, start, dtype, value),)
         if value.target in (
             torch.ops.aten.add.Tensor,
             torch.ops.aten.add.Scalar,
@@ -2165,9 +2168,9 @@ def _contiguous_integer_tensor_index(
                 return None
             left, right = value.args[:2]
             if (terms := visit(left)) is not None and is_scalar(right):
-                return (*terms, (1, right, dtype))
+                return (*terms, (1, right, dtype, value))
             if (terms := visit(right)) is not None and is_scalar(left):
-                return (*terms, (1, left, dtype))
+                return (*terms, (1, left, dtype, value))
             return None
         if value.target in (
             torch.ops.aten.sub.Tensor,
@@ -2178,7 +2181,7 @@ def _contiguous_integer_tensor_index(
                 return None
             left, right = value.args[:2]
             if (terms := visit(left)) is not None and is_scalar(right):
-                return (*terms, (-1, right, dtype))
+                return (*terms, (-1, right, dtype, value))
             return None
         if value.target is torch.ops.prims.convert_element_type.default:
             source = value.args[0]
@@ -2202,13 +2205,12 @@ def _contiguous_integer_tensor_index(
     extent = index.size(0)
     if terms is None or not isinstance(extent, (int, torch.SymInt)):
         return None
-    term_dtypes = tuple(dtype for _, _, dtype in terms)
     return _ContiguousIntegerTensorIndex(
         extent,
         iota_dtype,
-        index_dtype == torch.int64 and torch.int32 in term_dtypes,
-        tuple((sign, term) for sign, term, _ in terms),
-        term_dtypes,
+        tuple((sign, term) for sign, term, _, _ in terms),
+        tuple(dtype for _, _, dtype, _ in terms),
+        tuple(node for _, _, _, node in terms),
     )
 
 
@@ -2400,57 +2402,108 @@ def _resolve_node_ast(
 def _contiguous_integer_tensor_index_base(
     state: CodegenState, info: _ContiguousIntegerTensorIndex
 ) -> ast.AST | None:
-    """Return the scalar base of an index accepted by the proof above."""
+    """The first element of an index accepted by the proof above."""
 
-    def scalar_ast(value: object) -> ast.AST | None:
-        if isinstance(value, int):
-            return ast.Constant(value=value)
+    def scalar_ast(
+        value: object, dtype: torch.dtype, node: torch.fx.Node
+    ) -> ast.AST | None:
+        # ``rows + 8 * math.floor(e * m)`` of a float tunable ``e`` and an int ``m``
+        # gets a product in fp64 beside the fp32 one of the scalar:
+        #     mul_1 = 8 * triton_helpers.rounding_to_int(tl.cast(e * (m + 0.0), ...
+        #     config_value = tl.full([], e, tl.float64) * tl.cast(m, tl.float64)
+        # A box at ``mul_1`` has row 16 where the index has row 8 (e = 1 - 2**-30, m = 2).
+        exchanged = state.device_function.exchanged_operands.get(node, {})
+        if isinstance(value, torch.fx.Node) and value in exchanged:
+            return cast_ast(exchanged[value], dtype)
+        result: ast.AST | None = None
+        fake = None
         if isinstance(value, torch.SymInt):
-            return expr_from_string(state.device_function.literal_expr(value))
-        if isinstance(value, torch.fx.Node):
+            result = expr_from_string(state.device_function.literal_expr(value))
+        elif isinstance(value, torch.fx.Node):
             # The scalar is an arithmetic operand of the proven integer
             # index (an iota plus a Boolean also has integer dtype).
-            return _resolve_node_ast(state, value, direct_index=False)
-        return None
+            result = _resolve_node_ast(state, value, direct_index=False)
+            fake = value.meta.get("val")
+        if result is None or (isinstance(fake, torch.Tensor) and fake.dtype == dtype):
+            return result
+        # (Also an int: Triton types an int argument by its value, and has a tile's
+        # offset as int32.)
+        return cast_ast(result, dtype)
 
-    # The terms in the order the index adds them. Each joins the sum in the
-    # dtype of the vector it is added to, as it does in the index: a wider
-    # scalar wraps to it, and two int8 scalars beside an int32 range are
-    # summed in int32 (Triton would add them in int8).
+    # The scalars in the order the index adds them, each in the dtype of the vector that
+    # it is added to: a wider one wraps to it, and two int8 scalars beside an int32 range
+    # are summed in int32 (Triton would add them in int8). Python does not wrap: without
+    # that, ``rows + 2147483640 + 2147483640 + 16`` of an int32 range, which is ``rows``,
+    # has its box at row 4294967296.
     #
-    # The sum starts at the range's first element: 0, or in the rolled loop of
-    # its reduction dim the chunk that the iteration has. There each term is cast,
-    # as the index can wrap from one chunk to the next. With
+    # The sum starts at the range's first element: 0, or in the rolled loop of its
+    # reduction dim the chunk that the iteration has. With
     # ``rows = hl.arange(x[:, t].size(0))``, part[rows - 32, t] is
-    #     index_0 = tl.cast(roffset_1, tl.int32) - tl.cast(32, tl.int32)
+    #     index_0 = tl.cast(roffset_1, tl.int32) - 32
     #     part_desc.load([index_0, offset_0])
     # (``proves_multiple`` of the terms alone still answers for the sum: a chunk
     # is a box, a power of two that is 16 bytes or more in the contiguous dim.)
-    # An int32 sum that is widened keeps the box that it has outside the loop,
-    # which is still wrong: part[(rows + 16).to(torch.int64), t] loads the rows of
-    # the first chunk in every pass. But it can wrap inside a chunk, and no box
-    # holds the rows then: (rows + 2147483636).to(torch.int64) - 2147483648 is
-    # below 0 in every row. The box of its second chunk would start at -4 and end
-    # at 3, and lanes 4 to 7 would read about 2**32 rows before the tensor.
+    dtype = info.iota_dtype
     result: ast.AST = ast.Constant(value=0)
     block = state.codegen.range_reduction_block(info.extent)
-    offset = "0" if block is None else state.codegen.offset_var(block)
-    rolled = offset != "0" and not info.widens_a_sum
-    if rolled:
-        result = cast_ast(expr_from_string(offset), info.iota_dtype)
-    for (sign, value), dtype in zip(info.base_terms, info.term_dtypes, strict=True):
-        term = scalar_ast(value)
+    if block is not None and (offset := state.codegen.offset_var(block)) != "0":
+        result = cast_ast(expr_from_string(offset), dtype)
+    for (sign, value), term_dtype, node in zip(
+        info.base_terms, info.term_dtypes, info.term_nodes, strict=True
+    ):
+        if term_dtype != dtype and not isinstance(result, ast.Constant):
+            result = cast_ast(result, term_dtype)
+        dtype = term_dtype
+        if isinstance(value, int):
+            if isinstance(result, ast.Constant):
+                total = cast("int", result.value) + sign * value
+                result = ast.Constant(value=wrapped_integer(total, dtype))
+                continue
+            # (Triton refuses ``s - 2147483648`` of an int32 ``s``.)
+            term: ast.AST | None = ast.Constant(value=wrapped_integer(value, dtype))
+        else:
+            term = scalar_ast(value, dtype, node)
         if term is None:
             return None
-        fake = value.meta.get("val") if isinstance(value, torch.fx.Node) else None
-        if rolled or (isinstance(fake, torch.Tensor) and fake.dtype != dtype):
-            term = cast_ast(term, dtype)
         result = expr_from_string(
             "({result} + {term})" if sign == 1 else "({result} - {term})",
             result=result,
             term=term,
         )
     return result
+
+
+def _lanes_ahead_of_a_wrap(
+    state: CodegenState, info: _ContiguousIntegerTensorIndex, width: int
+) -> ast.AST | None:
+    """How many lanes of a box of ``width`` lie ahead of the one where the int32 part of
+    its index wraps; None if none can, or if it changes nothing.
+
+    With ``start[0]`` of 2**31 - 4, ``(rows + start[0]).to(torch.int64) - 2147483648`` has
+    the rows -4 to -1 and then -2**32 to -2**32 + 3, where the box has 0 to 3::
+
+        2147483648 - tl.cast(start, tl.int64)  # 4
+
+    Without a scalar behind the widening all of them lie outside of the tensor, as those
+    of the box do."""
+    narrow = info.term_dtypes.count(torch.int32)
+    if narrow in (0, len(info.term_dtypes)) or all(
+        proves_multiple(state, term, width) for _, term in info.base_terms[:narrow]
+    ):
+        return None
+    start = _contiguous_integer_tensor_index_base(
+        state,
+        info._replace(
+            base_terms=info.base_terms[:narrow],
+            term_dtypes=info.term_dtypes[:narrow],
+            term_nodes=info.term_nodes[:narrow],
+        ),
+    )
+    assert start is not None
+    if isinstance(start, ast.Constant):
+        ahead = (1 << 31) - cast("int", start.value)
+        return ast.Constant(value=ahead) if ahead < width else None
+    return expr_from_string("2147483648 - {start}", start=cast_ast(start, torch.int64))
 
 
 def _integer_scalar_wider_than(value: object, dtype: torch.dtype) -> bool:
@@ -3900,13 +3953,21 @@ class _RowGather(NamedTuple):
     columns: BlockedSubscriptIndexing  # the gathered dim one coordinate: [1, C]
 
 
+class _BoundedRowGather(NamedTuple):
+    """The load of a ``_RowGather`` whose column index can wrap inside of the box: by
+    pointers, under a mask of what is in the tensor (a TMA gather reads zeros outside)."""
+
+    inside: ast.AST
+
+
 def _row_gather(
     state: CodegenState, fake_tensor: torch.Tensor, subscript: list[object]
-) -> _RowGather | str | None:
+) -> _RowGather | _BoundedRowGather | str | None:
     """The TMA gather (``Backend.tma_row_gathers``) a load is: ``t[rows,
     columns]`` or ``t[rows[:, None], columns[None, :]]``, an integer ``rows``
     on the outer dim of a row-major 2-D tensor and columns a tensor descriptor
-    would read; else why not, or None if no index gathers.  The hardware
+    would read; else why not, or None if no index gathers.  A ``_BoundedRowGather``
+    is a load that the caller has to do by pointers.  The hardware
     (``cp.async.bulk.tensor.2d...tile::gather4``) moves 4 rows a message (at
     least 8: Triton's rule) of at most 32-bit elements, a column box of at
     least 32 bytes starting 16-byte aligned, zeros past the tensor's end (as a
@@ -3979,6 +4040,14 @@ def _row_gather(
     assert index is not None
     if rows.ndim == 2:
         index = expr_from_string(f"tl.reshape({{x}}, [{count}])", x=index)
+    if boxed.lanes_ahead_of_wrap:
+        size = state.device_function.tensor_size(fake_tensor, 0).name
+        inside = expr_from_string(
+            f"(({{rows}} >= 0) & ({{rows}} < {size}))[:, None] & {{columns}}[None, :]",
+            rows=state.codegen.lift(index, dce=True, prefix="rows"),
+            columns=boxed.descriptor_lane_mask(state),
+        )
+        return _BoundedRowGather(inside)
     if rows.dtype == torch.int64:
         # (``is_supported`` proved the extents fit int32.)
         index = expr_from_string("tl.cast({x}, tl.int32)", x=index)
@@ -4469,13 +4538,24 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 return self._codegen_gather(
                     state, fake_tensor, gather, extra_mask, eviction_policy
                 )
+            pointer = PointerIndexingStrategy()
+            if isinstance(gather, _BoundedRowGather):
+                pointer = PointerIndexingStrategy(wide_offsets=True)
+                extra_mask = (
+                    gather.inside
+                    if extra_mask is None
+                    else expr_from_string(
+                        "({inside}) & ({mask})", inside=gather.inside, mask=extra_mask
+                    )
+                )
+                gather = "the column index can wrap inside of its box"
             if gather is not None:
                 log.info(
                     "%s: a pointer gather, no TMA gather: %s",
                     getattr(state.fx_node, "name", "a load"),
                     gather,
                 )
-            return PointerIndexingStrategy().codegen_load(
+            return pointer.codegen_load(
                 state,
                 fake_tensor,
                 subscript,
@@ -4549,7 +4629,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             )
 
         result = indexing.reshape_load(state, load_expr)
-        if guarded and (native := indexing.native_descriptor_box()):
+        if guarded and (native := indexing.native_descriptor_box(state)):
             # A folded mask is applied by the descriptor's shape, so the
             # pointer arm applies it itself; one that is not folded is
             # applied to either arm's result below.
@@ -4846,7 +4926,10 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             if half_extrema:
                 # Native TMA has half-precision extrema, Triton's pointer
                 # atomics do not. Only a live box ineligible for TMA fails.
-                message = f"{op} on {fake_tensor.dtype} requires a 16-byte-aligned descriptor address and nonnegative coordinates"
+                message = (
+                    f"{op} on {fake_tensor.dtype} requires a 16-byte-aligned descriptor "
+                    "address and nonnegative coordinates without a gap"
+                )
                 return expr_from_string(
                     CompileEnvironment.current().backend.device_error_stmt(message)
                 )
@@ -6708,6 +6791,9 @@ class BlockedSubscriptIndexing:
     # (TileStrategy.wide_root_blocks); recorded with prove_origins.
     wide_axes: set[int] = dataclasses.field(default_factory=set)
     aligned_descriptor_axes: set[int] = dataclasses.field(default_factory=set)
+    # Per dim whose index can wrap inside of the box: the lanes ahead of that
+    # (``_lanes_ahead_of_a_wrap``).  The others are 2**32 lower than the box has them.
+    lanes_ahead_of_wrap: dict[int, str] = dataclasses.field(default_factory=dict)
     # A tile wider than 1 landed on a size-1 dim, which the block holds as 1
     broadcasts_tile: bool = False
     # Per such dim: its index in ``block_shape``, the tile's block size and id.
@@ -6847,23 +6933,30 @@ class BlockedSubscriptIndexing:
                 # A non-positive dynamic bound masks every non-negative lane;
                 # comparing ``off`` against ``desc_bound >= 1`` keeps unsigned
                 # origins safe while ``raw_bound > 0`` excludes empty bounds.
-                terms.extend(
-                    (
-                        f"(({raw_bound}) > 0)",
-                        f"(({off}) < ({desc_bound}))",
-                        f"(tl.cast(({off}), tl.int64) > -({span}))",
-                    )
-                )
+                own = [
+                    f"(({raw_bound}) > 0)",
+                    f"(({off}) < ({desc_bound}))",
+                    f"(tl.cast(({off}), tl.int64) > -({span}))",
+                ]
             else:
                 size = state.device_function.tensor_size(self.base, dim).name
                 # Compare the upper limit before casting (an index can be UInt64).
                 # A live origin then lies in (-span, size), both representable.
-                terms.extend(
-                    (
-                        f"(({off}) < ({size}))",
-                        f"(tl.cast(({off}), tl.int64) > -({span}))",
-                    )
-                )
+                own = [
+                    f"(({off}) < ({size}))",
+                    f"(tl.cast(({off}), tl.int64) > -({span}))",
+                ]
+            if (ahead := self.lanes_ahead_of_wrap.get(dim)) is not None:
+                # The lanes ahead of the wrap overlap it, or those behind it, the first of
+                # which is 2**32 lower. (With the cast: Triton refuses 2**32 beside a
+                # dynamic size, which is an int32 argument, and beside an origin that is a
+                # number.)
+                size = state.device_function.tensor_size(self.base, dim).name
+                own.append(f"(tl.cast(({off}), tl.int64) > -({ahead}))")
+                first = f"tl.cast(({off}), tl.int64) - 4294967296 + ({ahead})"
+                behind = f"({first} < ({size})) & ({first} > ({ahead}) - ({span}))"
+                own = [f"(({' & '.join(own)}) | (({ahead}) < ({span})) & {behind})"]
+            terms.extend(own)
         return " & ".join(terms) or None
 
     def descriptor_lane_mask(self, state: CodegenState) -> ast.AST:
@@ -6876,6 +6969,9 @@ class BlockedSubscriptIndexing:
             w = state.device_function.literal_expr(width)
             subs = ", ".join(":" if i == dim else "None" for i in range(self.ndim))
             lane = f"(tl.cast(({off}), tl.int64) + tl.arange(0, {w})[{subs}])"
+            if (ahead := self.lanes_ahead_of_wrap.get(dim)) is not None:
+                behind = f"tl.arange(0, {w})[{subs}] >= ({ahead})"
+                lane = f"({lane} - tl.where({behind}, 4294967296, 0))"
             masks.append(f"(({lane} >= 0) & ({lane} < {size}))")
         return self.reshape_load(state, expr_from_string(" & ".join(masks)))
 
@@ -6894,7 +6990,7 @@ class BlockedSubscriptIndexing:
             extra_mask=extra_mask,
         )
 
-    def native_descriptor_box(self) -> str | None:
+    def native_descriptor_box(self, state: CodegenState) -> str | None:
         # The descriptor layout proves every non-contiguous stride and the
         # base address are 16-byte aligned; only the contiguous offset remains.
         layout = CompileEnvironment.current().tensor_descriptor_layout_signature(
@@ -6914,6 +7010,16 @@ class BlockedSubscriptIndexing:
         ]
         if axis not in self.aligned_descriptor_axes and align != 1:
             terms.append(f"(({self.offsets[axis]}) % {align} == 0)")
+        # No box has a lane that is 2**32 below the one ahead of it.  One that starts in the
+        # tensor still serves such an index if its own lanes behind the wrap lie past the
+        # tensor's end: neither those nor the index's are in the tensor.
+        for dim, ahead in self.lanes_ahead_of_wrap.items():
+            off = self.offsets[dim]
+            width = state.device_function.literal_expr(self.block_shape[dim])
+            size = state.device_function.tensor_size(self.base, dim).name
+            end = f"tl.cast(({off}), tl.int64) + ({ahead})"
+            past_end = f"(({off}) < ({size})) & ({end} >= ({size}))"
+            terms.append(f"((({ahead}) >= ({width})) | ({past_end}))")
         return " & ".join(terms) or None
 
     def guarded_descriptor_store(
@@ -6923,7 +7029,7 @@ class BlockedSubscriptIndexing:
         fallback: Callable[[], ast.AST],
         dynamic_bound_vars: Mapping[int, tuple[str, str]] | None = None,
     ) -> ast.AST:
-        native = self.native_descriptor_box()
+        native = self.native_descriptor_box(state)
         live = self.descriptor_box_live(state, dynamic_bound_vars)
         if not native and not live:
             return op
@@ -7364,16 +7470,25 @@ class BlockedSubscriptIndexing:
                             for _, term in info.base_terms
                         ):
                             res.aligned_descriptor_axes.add(len(res.offsets))
-                    res.offsets.append(
-                        state.device_function.literal_expr(base.value)
-                        if isinstance(base, ast.Constant)
-                        else state.codegen.lift(base, dce=True, prefix="index").id
-                    )
                     block_size = _resolve_configured_extent(
                         info.extent, state.device_function.config
                     )
                     if block_size is None:
                         raise exc.InvalidIndexingType(k)
+
+                    def named(value: ast.AST) -> str:
+                        if isinstance(value, ast.Constant):
+                            number = cast("int", value.value)
+                            if number == wrapped_integer(number, torch.int32):
+                                return state.device_function.literal_expr(number)
+                            # Triton refuses such a number beside an int32 value, as a
+                            # bound or a dynamic size is.
+                            value = cast_ast(value, torch.int64)
+                        return state.codegen.lift(value, dce=True, prefix="index").id
+
+                    if ahead := _lanes_ahead_of_a_wrap(state, info, block_size):
+                        res.lanes_ahead_of_wrap[len(res.offsets)] = named(ahead)
+                    res.offsets.append(named(base))
                     res.block_shape.append(block_size)
                 else:
                     raise exc.InvalidIndexingType(k)

@@ -47,6 +47,7 @@ from helion._testing.gluon_kernels import gated_state
 from helion._testing.gluon_kernels import gated_state_total
 from helion._testing.gluon_kernels import gated_wy_beside_scaled_vx
 from helion._testing.gluon_kernels import gated_wy_then_scaled_vx
+from helion._testing.gluon_kernels import gather_wrapping_columns
 from helion._testing.gluon_kernels import gathered_attention
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
@@ -3476,6 +3477,23 @@ def _gather_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def _scores_of_wrapping_columns(
+    cache: torch.Tensor, rows: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty([*rows.shape, q.size(1)], dtype=torch.float32, device=q.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        block = tile_b.begin
+        picked = rows[block, :]
+        columns = (hl.arange(64, dtype=torch.int32) + 2147483640).to(torch.int64)
+        rope = cache[picked, columns - 2147483640]
+        scores = hl.dot(cache[picked, :128], q[block, :, :128].T, out_dtype=out.dtype)
+        out[block, :, :] = hl.dot(
+            rope, q[block, :, 128:].T, acc=scores, out_dtype=out.dtype
+        )
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def _gather_masked_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     out = torch.empty(rows.shape, dtype=torch.float32, device=cache.device)
     for tile_b in hl.tile(rows.size(0), block_size=1):
@@ -3634,8 +3652,9 @@ class TestRowGathers(TestCase):
     def test_rows_a_tma_gather_cannot_read_stay_pointer_gathers(self) -> None:
         """Fewer than 8 rows, a column start off 16 bytes, a partial tile of row
         indices (a masked row would read the row its index names, not 0),
-        gathered columns, or a partial tile of columns whose masked lanes a
-        sum reads: a pointer gather, the reason logged."""
+        gathered columns, columns whose index wraps inside of the box, or a
+        partial tile of columns whose masked lanes a sum reads: a pointer
+        gather, the reason logged."""
         cache = torch.empty([4096, 128], dtype=torch.bfloat16)
         for kernel, rows, reason in (
             (_gather_few_rows, [6, 4], "at least 8 rows"),
@@ -3643,6 +3662,7 @@ class TestRowGathers(TestCase):
             (_gather_partial_tile, [200], "a partial tile"),
             (_gather_columns, [6, 128], "no t[rows, columns]"),
             (_gather_masked_columns, [6, 128], "the column index has masked lanes"),
+            (gather_wrapping_columns, [6, 128], "can wrap inside of its box"),
         ):
             args = (cache, torch.empty(rows, dtype=torch.int32))
             with (
@@ -3653,6 +3673,67 @@ class TestRowGathers(TestCase):
                 code = self._code(kernel, args, "tensor_descriptor")
                 self.assertNotIn("gather_tensor_descriptor", code)
                 self.assertIn(reason, "\n".join(logs.output))
+                if kernel is gather_wrapping_columns:
+                    self._assert_bounded_gather(code, 4096, 128, stride=128)
+
+    def _assert_bounded_gather(
+        self, code: str, rows: int, columns: int, stride: int
+    ) -> None:
+        """One pointer load of ``cache`` that reads zero outside of it, as a TMA gather
+        does, with offsets that are int64 before a stride multiplies them."""
+        (load,) = re.findall(r"tl\.load\(cache \+ .*", code)
+        self.assertRegex(load, rf"\((\w+) >= 0\) & \(\1 < {rows}\)")
+        self.assertRegex(load, rf">= 0\) & .* < {columns}\).*other=0\)")
+        self.assertRegex(load, rf"tl\.cast\([^*]*, tl\.int64\) \* {stride} \+")
+
+    @skipIfRefEager("generates code")
+    def test_a_bounded_gather_takes_a_wide_stride_with_an_int32_index(self) -> None:
+        """A descriptor's coordinates are int32 there, where row 7's offset is not."""
+        kernel = helion.kernel(
+            gather_wrapping_columns.fn,
+            static_shapes=True,
+            backend="gluon",
+            index_dtype=torch.int32,
+        )
+        meta = torch.device("meta")
+        cache = torch.empty_strided(
+            (8, 128), (2**29, 1), dtype=torch.bfloat16, device=meta
+        )
+        args = (cache, torch.empty([6, 128], dtype=torch.int32, device=meta))
+        with gluon_cpu_codegen():
+            code = self._code(kernel, args, "tensor_descriptor")
+        self._assert_bounded_gather(code, 8, 128, stride=2**29)
+
+    @skipIfRefEager("generates code")
+    def test_a_ring_leaves_gathered_columns_that_wrap_to_the_body(self) -> None:
+        """A slot holds the whole box, whose lanes from 8 on are columns 8 to 63 of the
+        cache.  Those of the index are 2**32 lower, and read zero."""
+        args = (
+            torch.empty([4096, 192], dtype=torch.bfloat16),
+            torch.empty([300, 128], dtype=torch.int32),
+            torch.empty([300, 16, 192], dtype=torch.bfloat16),
+        )
+        with gluon_cpu_codegen():
+            code = self._ring_code(
+                _scores_of_wrapping_columns, args, 3, "tensor_descriptor"
+            )
+        self.assertEqual(code["producer0"].count("GATHER=True)"), 1)
+        self._assert_bounded_gather(code["body"], 4096, 192, stride=192)
+
+    @skipIfRefEager("generates code")
+    def test_a_tma_gather_takes_int64_rows_as_int32(self) -> None:
+        """Its coordinates are int32, in the body and in a ring's producer."""
+        args = (
+            torch.empty([4096, 192], dtype=torch.bfloat16),
+            torch.empty([300, 128], dtype=torch.int64),
+            torch.empty([300, 16, 192], dtype=torch.bfloat16),
+        )
+        with gluon_cpu_codegen():
+            body = self._code(gathered_attention, args, "tensor_descriptor")
+            ring = self._ring_code(gathered_attention, args, 3, "tensor_descriptor")
+        rows = "tl.cast(picked, tl.int32), "
+        self.assertIn(f"(cache_desc_gather, {rows}", body)
+        self.assertIn(f", cache_ring_desc_gather, ({rows}", ring["producer0"])
 
     @staticmethod
     def _ring_code(

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import math
 import re
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ import pytest
 import torch
 
 import helion
+from helion._testing import _get_backend
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
@@ -19,18 +22,24 @@ from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.cute_codegen import load_generated_module
 from helion._testing.row_iota_kernels import half_row_fill
 from helion._testing.row_iota_kernels import onehot_row_update
+from helion._testing.triton_codegen import compile_ttgir
+from helion._testing.triton_codegen import compiles_for_nvidia
 from helion._testing.triton_codegen import descriptor_coordinates
 from helion._testing.triton_codegen import interpret_triton_kernel
+from helion._testing.triton_codegen import interpret_triton_selection
 from helion._testing.triton_codegen import (
     skip_unless_interpreter_stores_through_descriptors,
 )
 from helion._utils import triton_is_available
+from helion.autotuner import EnumFragment
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
     from pathlib import Path
+
+    from helion.runtime.kernel import BoundKernel
 
 pytestmark = [
     pytest.mark.cpu_only,
@@ -118,6 +127,8 @@ def test_descriptor_block_of_a_row_beside_its_iota(
 def _first_row(code: str, op: str, descriptor: str) -> str:
     """What the one access through ``descriptor`` computes for its box's first row."""
     ((row, _),) = descriptor_coordinates(code, op, descriptor=descriptor)
+    if row.isdigit():
+        return row
     name = re.search(r"index_\d+", row)
     assert name is not None, row
     value = re.search(rf"^ *{name[0]} = (.*)$", code, re.MULTILINE)
@@ -129,9 +140,8 @@ def test_a_long_rolled_loop_starts_its_boxes_in_the_ranges_dtype(
     sm90_descriptors: None,
 ) -> None:
     # Such a loop counts in int64, where the int32 range of its rows wraps. Without the
-    # casts, row 16 reads row 2**32 of ``part`` instead of row 0, and row 2**32 + 5 reads
-    # nothing through the widened range, where it is row 0 of ``wide``. The box of a sum
-    # that is widened does not follow the loop yet, as the sum can wrap inside a chunk.
+    # cast of its offset, row 16 reads row 2**32 of ``part`` instead of row 0, and row
+    # 2**32 + 5 reads nothing through a widened range or sum, where it is row 0.
     @helion.kernel(backend="triton", static_shapes=True)
     def add_rows(row, part, wide, sums, total):
         x = row.expand((1 << 32) + 8, -1)
@@ -153,11 +163,278 @@ def test_a_long_rolled_loop_starts_its_boxes_in_the_ranges_dtype(
     config |= {"reduction_loops": [8], "indexing": ["tensor_descriptor"] * slots}
     code = bound.to_code(helion.Config(**config))
     start = "tl.cast(roffset_1, tl.int32)"
-    far = "tl.cast(2147483640, tl.int32)"
-    assert _first_row(code, "load", "part_desc") == f"{start} + {far} + {far}"
-    # The range wraps in int32 before it is widened.
-    assert _first_row(code, "load", "wide_desc") == f"{start} - tl.cast(5, tl.int64)"
-    assert _first_row(code, "load", "sums_desc") == "0 - 5"
+    first = _first_row(code, "load", "part_desc")
+    assert first == f"{start} + 2147483640 + 2147483640"
+    # The range wraps in int32 before it is widened, and the sum does.
+    first = _first_row(code, "load", "wide_desc")
+    assert first == f"tl.cast({start}, tl.int64) - 5"
+    assert _first_row(code, "load", "sums_desc") == f"{start} - 5"
+
+
+def _config_with_boxes_of(bound: BoundKernel, name: str) -> helion.Config:
+    """The default config with a descriptor for ``name`` alone.  (The interpreter of some
+    Triton builds has descriptor loads and no stores.)"""
+    spec = bound.config_spec
+    slots = [
+        "tensor_descriptor" if fact.tensor_name == name else "pointer"
+        for fact in spec.memory_op_facts
+    ]
+    return helion.Config(**spec.default_config().config | {"indexing": slots})
+
+
+def _index_forms() -> dict[str, tuple[Callable[..., torch.Tensor], int, int]]:
+    """Indexes by the int32 range ``rows``, and the int32 scalar ``s`` and the int64 one
+    ``q`` in them."""
+    wrap = 1 << 31
+    return {
+        # Numbers that are 2**32 + 16 together, which is 16 in the range's dtype.
+        "numbers": (lambda rows, s, q: rows + 2147483640 + 2147483640 + 32, 0, 0),
+        "an int64 scalar": (lambda rows, s, q: rows + q, 0, 2 * wrap + 8),
+        # A sum that is widened: its box follows the loop.
+        "widened": (lambda rows, s, q: (rows + s).to(torch.int64) - 5, 21, 0),
+        # Beside an int32 offset Triton types 2**32 as int32, and refuses it.
+        "far and back": (
+            lambda rows, s, q: rows.to(torch.int64) + 4294967296 - q,
+            0,
+            2 * wrap - 16,
+        ),
+        # The sum wraps inside of a box, whose first or last rows are in the tensor.
+        "the front": (
+            lambda rows, s, q: (rows + s).to(torch.int64) - 2147483636,
+            wrap - 12,
+            0,
+        ),
+        "the back": (
+            lambda rows, s, q: (rows + s).to(torch.int64) + 2147483648,
+            wrap - 20,
+            0,
+        ),
+        "the front of numbers": (
+            lambda rows, s, q: (rows + 2147483636).to(torch.int64) - 2147483636,
+            0,
+            0,
+        ),
+        "the back of numbers": (
+            lambda rows, s, q: (rows + 2147483628).to(torch.int64) + 2147483648,
+            0,
+            0,
+        ),
+    }
+
+
+# In a rolled loop a box starts at a run-time offset, without one at a number that the code
+# generator computes. With dynamic shapes the sizes that it meets are int32 arguments.
+@pytest.mark.parametrize("static_shapes", [True, False])
+@pytest.mark.parametrize("reduction_loop", [None, 16])
+@pytest.mark.parametrize("form", list(_index_forms()))
+def test_a_box_has_the_rows_of_its_index(
+    sm90_descriptors: None,
+    tmp_path: Path,
+    form: str,
+    reduction_loop: int | None,
+    static_shapes: bool,
+) -> None:
+    move, narrow, wide = _index_forms()[form]
+    index = move(torch.arange(32, dtype=torch.int32), narrow, wide)
+
+    @helion.kernel(backend="triton", static_shapes=static_shapes)
+    def move_rows(
+        x,
+        part,
+        s,
+        q,
+        last,
+        out,
+        moved,
+        some,
+        total,
+        move: hl.constexpr,
+        stores: hl.constexpr,
+    ):
+        for col in hl.tile(x.size(1), block_size=4):
+            rows = move(hl.arange(x[:, col].size(0), dtype=torch.int32), s[0], q[0])
+            here = rows < part.size(0)
+            here_or_above = (here & (rows >= 0))[:, None]
+            out[:, col] = hl.load(part, [rows, col], extra_mask=here_or_above)
+            if stores:
+                hl.store(moved, [rows, col], x[:, col], extra_mask=here[:, None])
+                here = rows < last[0]
+                hl.store(some, [rows, col], x[:, col], extra_mask=here[:, None])
+            total[col] = x[:, col].sum(0)
+
+    x = 1 + torch.arange(32 * 8).reshape(32, 8).to(torch.float32)
+    part = 1000.0 + torch.arange(64 * 8).reshape(64, 8)
+    scalars = (torch.tensor([narrow], dtype=torch.int32), torch.tensor([wide]))
+    out, moved, some = torch.empty(32, 8), torch.zeros(64, 8), torch.zeros(64, 8)
+    # (A mask on both sides of the tensor gives a store a pointer, and so does a range
+    # that is padded to a power of two, as one of a dynamic size can be.)
+    stores = static_shapes and "the front" not in form
+    outputs = (out, moved, some, torch.empty(8))
+    args = (x, part, *scalars, torch.tensor([30]), *outputs, move, stores)
+    bound = cpu_bind(move_rows, args)
+    config = bound.config_spec.default_config().config
+    slots = ["tensor_descriptor"] * len(config["indexing"])
+    config |= {"indexing": slots, "reduction_loops": [reduction_loop]}
+    code = bound.to_code(helion.Config(**config))
+    assert "part_desc.load([" in code
+    assert code.count("moved_desc.store([") == code.count("some_desc.store([") == stores
+    skip_unless_interpreter_stores_through_descriptors()
+    path = tmp_path / "move_rows.py"
+    path.write_text(code)
+    load_generated_module(path).move_rows(*args, _launcher=interpret_triton_kernel)
+
+    here = (index >= 0) & (index < 64)
+    assert here.any()
+    loaded = torch.where(here[:, None], part[index.clamp(0, 63)], 0.0)
+    torch.testing.assert_close(out, loaded, rtol=0, atol=0)
+    if stores:
+        for result, rows in ((moved, here), (some, here & (index < 30))):
+            expected = torch.zeros(64, 8).index_put((index[rows],), x[rows])
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        # Triton has 2**32 + 8 as int64, and an int32 range has 8.
+        lambda rows, begin, n, q: rows + begin + n,
+        # A tile's offset is int32 in Triton, which refuses 2**32 beside it.
+        lambda rows, begin, n, q: rows.to(torch.int64) + begin + 4294967296 - q,
+    ],
+)
+def test_a_box_takes_ints_in_the_dtype_of_its_index(
+    sm90_descriptors: None, tmp_path: Path, move: Callable[..., torch.Tensor]
+) -> None:
+    @helion.kernel(backend="triton", static_shapes=True)
+    def load_rows(part, n: int, q, out, move: hl.constexpr):
+        for tile, col in hl.tile(out.size(), block_size=[8, 4]):
+            rows = hl.arange(tile.block_size, dtype=torch.int32)
+            rows = move(rows, tile.begin, n, q[0])
+            here = ((rows >= 0) & (rows < part.size(0)))[:, None]
+            out[tile, col] = hl.load(part, [rows, col], extra_mask=here)
+
+    part = 1000.0 + torch.arange(64 * 8).reshape(64, 8)
+    n, wide, out = (1 << 32) + 8, torch.tensor([(1 << 32) - 8]), torch.empty(64, 8)
+    args = (part, n, wide, out, move)
+    bound = cpu_bind(load_rows, args)
+    code = bound.to_code(_config_with_boxes_of(bound, "part"))
+    assert "part_desc.load([" in code
+    path = tmp_path / "load_rows.py"
+    path.write_text(code)
+    load_generated_module(path).load_rows(*args, _launcher=interpret_triton_kernel)
+    # Both indexes are 8 rows on.
+    expected = torch.cat((part[8:], torch.zeros(8, 8)))
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_a_box_starts_at_the_tunable_that_its_index_rounds(
+    sm90_descriptors: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    dtype: torch.dtype,
+) -> None:
+    """The index rounds ``e * m`` in fp64, where it is 1.99..; in fp32 it is 2."""
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def load_rows(part, m: int, out, dtype: hl.constexpr):
+        e = hl.register_tunable("e", EnumFragment(choices=(1 - 2**-30,)))
+        for tile, col in hl.tile(out.size(), block_size=[8, 4]):
+            rows = hl.arange(tile.block_size, dtype=torch.int32).to(dtype)
+            rows = rows + tile.begin + 8 * math.floor(e * m)
+            here = (rows < part.size(0))[:, None]
+            out[tile, col] = hl.load(part, [rows, col], extra_mask=here)
+        return out
+
+    part = 1000.0 + torch.arange(64 * 8).reshape(64, 8)
+    args = (part, 2, torch.empty(64, 8), dtype)
+    bound = cpu_bind(load_rows, args)
+    code = bound.to_code(_config_with_boxes_of(bound, "part"))
+    assert "part_desc.load([" in code
+    out = interpret_triton_selection(
+        code, args, tmp_path / "load_rows.py", monkeypatch, libdevice=True
+    )
+    expected = torch.cat((part[8:], torch.zeros(8, 8)))
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("move", "start"),
+    [
+        # A dynamic size is an int32 argument in Triton, which refuses 2**32 beside it.
+        (
+            lambda rows, size, s, q: rows.to(torch.int64) + size + 4294967296 - q,
+            r"0 \+ tl\.cast\(\w+, tl\.int64\) \+ 4294967296 - \w+",
+        ),
+        # So it does with 2**31 beside an int32 scalar.
+        (lambda rows, size, s, q: rows + s - 2147483648, r"0 \+ \w+ - -2147483648"),
+        # The int32 sum wraps behind 4 lanes. Triton takes neither 2**32 below the first
+        # row nor the 4 lanes behind the last int32 beside such a size.
+        (lambda rows, size, s, q: (rows + 2147483644).long() - 2147483644, "0"),
+        (lambda rows, size, s, q: (rows + 2147483644).long() + 2, "2147483646"),
+    ],
+)
+def test_a_box_starts_at_a_sum_that_triton_takes(
+    sm90_descriptors: None,
+    tmp_path: Path,
+    move: Callable[..., torch.Tensor],
+    start: str,
+) -> None:
+    @helion.kernel(backend="triton", static_shapes=False)
+    def load_rows(part, s, q, out, move: hl.constexpr):
+        for tile, col in hl.tile(out.size(), block_size=[8, 4]):
+            rows = hl.arange(tile.block_size, dtype=torch.int32)
+            rows = move(rows, part.size(0), s[0], q[0])
+            here = ((rows >= 0) & (rows < part.size(0)))[:, None]
+            out[tile, col] = hl.load(part, [rows, col], extra_mask=here)
+
+    scalars = torch.empty(1, dtype=torch.int32), torch.empty(1, dtype=torch.int64)
+    args = (torch.empty(64, 8), *scalars, torch.empty(64, 8), move)
+    bound = cpu_bind(load_rows, args)
+    config = bound.config_spec.default_config().config
+    slots = ["tensor_descriptor"] * len(config["indexing"])
+    code = bound.to_code(helion.Config(**config | {"indexing": slots}))
+    assert re.fullmatch(start, _first_row(code, "load", "part_desc")), code
+    # The interpreter runs one arm of a guarded access. Triton's compile types both.
+    if _get_backend() != "tileir" and compiles_for_nvidia((9, 0)):
+        compile_ttgir(code, args, tmp_path / "compiled.py", capability=(9, 0))
+
+
+@pytest.mark.parametrize(
+    ("move", "asks"),
+    [
+        (lambda rows, begin, s, q: (rows + s).to(torch.int64) - q, True),
+        # A tile begins at a multiple of its lanes, and so does the wrap.
+        (lambda rows, begin, s, q: (rows + begin).to(torch.int64) - q, False),
+        # Nothing brings the rows behind the wrap, 2**32 lower, back into the tensor.
+        (lambda rows, begin, s, q: (rows + s).to(torch.int64), False),
+        # Nothing is added in int32.
+        (lambda rows, begin, s, q: rows.to(torch.int64) + s - q, False),
+        # The last of the 8 rows is 2**31 - 5.
+        (lambda rows, begin, s, q: (rows + 2147483636).to(torch.int64) - q, False),
+    ],
+)
+def test_a_box_asks_for_a_wrap_only_where_one_can_be_inside(
+    sm90_descriptors: None, move: Callable[..., torch.Tensor], asks: bool
+) -> None:
+    @helion.kernel(backend="triton", static_shapes=True)
+    def move_rows(part, s, q, out, move: hl.constexpr):
+        for tile, col in hl.tile(out.size(), block_size=[8, 4]):
+            rows = hl.arange(tile.block_size, dtype=torch.int32)
+            rows = move(rows, tile.begin, s[0], q[0])
+            here = (rows < part.size(0))[:, None]
+            out[tile, col] = hl.load(part, [rows, col], extra_mask=here)
+
+    part, out = torch.empty(64, 8), torch.empty(64, 8)
+    scalars = torch.empty(1, dtype=torch.int32), torch.empty(1, dtype=torch.int64)
+    bound = cpu_bind(move_rows, (part, *scalars, out, move))
+    config = bound.config_spec.default_config().config
+    slots = ["tensor_descriptor"] * len(config["indexing"])
+    code = bound.to_code(helion.Config(**config | {"indexing": slots}))
+    assert "part_desc.load([" in code
+    assert ("2147483648 - " in code) is asks
+    # (Where the compiler knows the number of rows ahead of it: ``12 >= _BLOCK_SIZE_0``.)
+    assert not re.search(r"(?<!\w)\d+ >= ", code), code
 
 
 @pytest.mark.parametrize("start", [0, -16])
@@ -424,6 +701,55 @@ def test_shifted_half_atomic_keeps_the_native_descriptor_branch(
         branch.orelse[0]
     )
     assert f"tl.{op}(" not in code
+
+
+def test_half_atomic_takes_a_box_only_for_the_rows_of_its_index(
+    sm90_descriptors: None,
+) -> None:
+    """Triton has no half-precision maximum by pointer.  So it is an error on the device if
+    a row of the index is in the tensor and the box has other rows there, and only then."""
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def extrema(x, out, start, shift):
+        for col in hl.tile(x.size(1)):
+            rows = (hl.arange(16, dtype=torch.int32) + start[0]).to(torch.int64)
+            hl.atomic_max(out, [rows + shift[0], col], x[:, col], sem="relaxed")
+
+    x, out = (torch.empty((rows, 32), dtype=torch.float16) for rows in (16, 24))
+    args = (x, out, torch.empty(1).int(), torch.empty(1).long())
+    code = cpu_bind(extrema, args).to_code(
+        helion.Config(
+            block_sizes=[32], indexing="pointer", atomic_indexing="tensor_descriptor"
+        )
+    )
+    (live,) = (
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.If) and isinstance(node.body[0], ast.If)
+    )
+    native = live.body[0]
+    assert ast.unparse(native.body[0]).startswith("out_desc.atomic_max(")
+    assert "nonnegative coordinates without a gap" in ast.unparse(native.orelse[0])
+    starts = "\n".join(re.findall(r"^ *(index_\d+ = .*)$", code, re.MULTILINE))
+    tl = SimpleNamespace(cast=lambda value, dtype: value, int32=None, int64=None)
+    # The row of the first lane: around the tensor, 2**32 above it, and where the row of a
+    # lane behind the wrap is close to the least int64.
+    least = -(2**63)
+    places = (0, 2**32, least + 2**32)
+    first = torch.tensor([place + row for place in places for row in range(-40, 40)])
+    lanes = torch.arange(16, dtype=torch.int32)
+    for start in (-3, 8, 2**31 - 17, 2**31 - 16, 2**31 - 15, 2**31 - 5, 2**31 - 1):
+        shift = first - start
+        index = (lanes + start).to(torch.int64) + shift[:, None]
+        box = first[:, None] + lanes
+        inside, covered = ((rows >= 0) & (rows < 24) for rows in (index, box))
+        values = {"tl": tl, "load": torch.tensor(start), "load_1": shift}
+        exec(starts, values)
+        is_live, is_native = (eval(ast.unparse(n.test), values) for n in (live, native))
+        assert torch.equal(is_live, inside.any(-1)), start
+        same = (inside == covered) & (~inside | (index == box))
+        right = (first >= 0) & same.all(-1)
+        assert torch.equal(is_native[is_live], right[is_live]), start
 
 
 def test_guarded_descriptor_takes_its_pointer_arm_in_a_warp_specialized_loop(

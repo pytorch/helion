@@ -52,6 +52,7 @@ from torch.utils._sympy.symbol import symbol_is_type
 from .. import _compat
 from .. import exc
 from .backend import FloorDivision
+from .dtype_utils import wrapped_integer
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .host_function import SymbolOrigin
@@ -2700,17 +2701,6 @@ def check_scalar_operand(node: torch.fx.Node) -> None:
     node.meta[HOST_SCALAR_CHECKS] = checks
 
 
-def _wrapped_integer(value: int, dtype: torch.dtype) -> int:
-    """``value`` as the integer ``dtype`` holds it, wrapping: a number that
-    eager converts to a tensor operand (``300 ** x`` of an int8 ``x`` is
-    ``44 ** x``), or a product of two elements."""
-    bits = torch.iinfo(dtype).bits
-    value &= (1 << bits) - 1
-    if dtype.is_signed and value >= 1 << (bits - 1):
-        value -= 1 << bits
-    return value
-
-
 def _integer_power(a: object, b: TensorBox, dtype: torch.dtype) -> TensorBox:
     """``a ** b`` in the integer ``dtype`` as eager's kernel computes it
     (``powi``, ``aten/src/ATen/native/Pow.h``), from operations that every
@@ -2759,7 +2749,7 @@ def _integer_power(a: object, b: TensorBox, dtype: torch.dtype) -> TensorBox:
         assert isinstance(a, int)
         squares.append(a)
         while len(squares) < bits:
-            squares.append(_wrapped_integer(squares[-1] ** 2, dtype))
+            squares.append(wrapped_integer(squares[-1] ** 2, dtype))
     load_exponent = loader(exponent_box, exponent_is_scalar)
     device = exponent_box.get_device()
     assert device is not None
@@ -2867,6 +2857,6 @@ def pow_tensor_exponent(a: object, b: TensorBox) -> TensorBox:
         if isinstance(a, int):
             # The base as the dtype holds it: 300 is 44 to an int8 tensor,
             # and ``True`` is 1.
-            a = _wrapped_integer(a, dtype)
+            a = wrapped_integer(a, dtype)
         return _integer_power(a, b, dtype)
     return _inductor_pow(a, b)

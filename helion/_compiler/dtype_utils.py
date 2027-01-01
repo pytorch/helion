@@ -19,6 +19,17 @@ def cast_ast(x: ast.AST, dtype: torch.dtype) -> ast.AST:
     return expr_from_string(cast_str, x=x)
 
 
+def wrapped_integer(value: int, dtype: torch.dtype) -> int:
+    """``value`` as the integer ``dtype`` holds it, wrapping: a number that
+    eager converts to a tensor operand (``300 ** x`` of an int8 ``x`` is
+    ``44 ** x``), or a product of two elements."""
+    bits = torch.iinfo(dtype).bits
+    value &= (1 << bits) - 1
+    if dtype.is_signed and value >= 1 << (bits - 1):
+        value -= 1 << bits
+    return value
+
+
 def promote_and_cast_pair(
     lhs: ast.AST,
     rhs: ast.AST,

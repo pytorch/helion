@@ -83,6 +83,7 @@ from .compile_environment import _symint_sympy_expr
 from .device_function import DeviceFunction
 from .device_function import VarInfo
 from .device_function import contains_only_block_size_symbols
+from .dtype_utils import wrapped_integer
 from .helper_function import HelperCodegen
 from .helper_function import traced_on_vectors
 from .host_function import HostFunction
@@ -94,7 +95,6 @@ from .inductor_lowering_extra import INDUCTOR_ALPHA
 from .inductor_lowering_extra import DeviceScale
 from .inductor_lowering_extra import HostScalarCheck
 from .inductor_lowering_extra import ScaleExpression
-from .inductor_lowering_extra import _wrapped_integer
 from .inductor_lowering_extra import check_scalar_operand
 from .inductor_lowering_extra import check_scale
 from .inductor_lowering_extra import compound_sixteen_bit_dtype
@@ -468,7 +468,7 @@ def _with_the_scale_eager_reads(
             args, kwargs = arguments
             assert isinstance(kwargs, dict)
             factor = int(value) if math.isfinite(value) else 0
-            return args, {**kwargs, keyword: _wrapped_integer(factor, dtype)}
+            return args, {**kwargs, keyword: wrapped_integer(factor, dtype)}
     args, kwargs = arguments
     assert isinstance(kwargs, dict)
     if dtype is torch.bool and isinstance(kwargs.get(keyword), int):
@@ -3726,6 +3726,7 @@ class GraphInterpreter(LoweringContext, Interpreter):
                         exchanged = backend.exchanged_node_operands(
                             self.cg, n, self.env
                         )
+                        self.cg.device_function.exchanged_operands[n] = exchanged
                     lowering: Lowering = n.meta["lowering"]
                     own_values = {operand: self.env[operand] for operand in exchanged}
                     # pyrefly: ignore [no-matching-overload]

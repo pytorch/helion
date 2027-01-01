@@ -44,6 +44,7 @@ from helion._testing.gluon_kernels import gated_pair_state
 from helion._testing.gluon_kernels import gated_state
 from helion._testing.gluon_kernels import gated_state_total
 from helion._testing.gluon_kernels import gather_rms_norm
+from helion._testing.gluon_kernels import gather_wrapping_columns
 from helion._testing.gluon_kernels import gathered_attention
 from helion._testing.gluon_kernels import lane_paired_scales_mm
 from helion._testing.gluon_kernels import lane_scale_bias_mm
@@ -3663,19 +3664,22 @@ class TestGluonRing(TestCase):
         past either end of the cache (TMA reads zeros) and fewer tasks than
         SMs: exactly the body's TMA gathers."""
         torch.manual_seed(0)
-        for dtype, stages, blocks in (
-            *((torch.bfloat16, s, 300) for s in (2, 3, 4)),
-            *((torch.float8_e4m3fn, s, 300) for s in (2, 3, 6)),
-            (torch.bfloat16, 3, 7),
+        for dtype, stages, blocks, index_dtype in (
+            *((torch.bfloat16, s, 300, torch.int32) for s in (2, 3, 4)),
+            *((torch.float8_e4m3fn, s, 300, torch.int32) for s in (2, 3, 6)),
+            (torch.bfloat16, 3, 7, torch.int32),
+            (torch.bfloat16, 3, 7, torch.int64),
         ):
             cache = torch.randn([4096, 192], device=DEVICE).to(dtype)
             rows = torch.randint(
-                0, 4096, [blocks, 128], device=DEVICE, dtype=torch.int32
+                0, 4096, [blocks, 128], device=DEVICE, dtype=index_dtype
             )
             rows[0, :5] = -3
             rows[1, :4] = 5000
             q = (0.1 * torch.randn([blocks, 16, 192], device=DEVICE)).to(dtype)
-            with self.subTest(dtype=dtype, num_stages=stages, blocks=blocks):
+            with self.subTest(
+                dtype=dtype, num_stages=stages, blocks=blocks, index_dtype=index_dtype
+            ):
                 code, out, body = self._ring_gathers(
                     gathered_attention,
                     (cache, rows, q),
@@ -3828,6 +3832,35 @@ class TestGluonRing(TestCase):
         prob = torch.exp2(scores - scores.amax(1, keepdim=True))
         expected = keys.transpose(1, 2) @ prob.bfloat16().float()
         torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_a_row_gather_whose_columns_wrap(self) -> None:
+        """It goes by pointers, and reads zero outside of the tensor as a TMA gather
+        does: here a view of a larger buffer."""
+        buffer = torch.full([96, 128], 7.0, dtype=torch.bfloat16, device=DEVICE)
+        cache = buffer[32:64]
+        cache.copy_(torch.arange(32 * 128, device=DEVICE).reshape(32, 128) % 97 + 8)
+        for dtype in (torch.int32, torch.int64):
+            rows = torch.randint(0, 32, [6, 128], device=DEVICE, dtype=dtype)
+            rows[0, :4] = torch.tensor([-1, 32, -20, 50])
+            spec = gather_wrapping_columns.bind((cache, rows)).config_spec
+            indexing = [
+                "tensor_descriptor" if f.tensor_name == "cache" else "pointer"
+                for f in spec.memory_op_facts
+            ]
+            with self.subTest(dtype=dtype):
+                code, out = code_and_output(
+                    gather_wrapping_columns,
+                    (cache, rows),
+                    block_sizes=[],
+                    indexing=indexing,
+                )
+                self.assertNotIn("gather_tensor_descriptor", code)
+                valid = ((rows >= 0) & (rows < 32))[..., None]
+                expected = torch.zeros_like(out)
+                expected[..., :8] = cache[rows.clamp(0, 31).long(), 120:] * valid
+                self.assertTrue(torch.equal(out, expected))
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
