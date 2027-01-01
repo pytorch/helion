@@ -121,6 +121,10 @@ class _Driver:
         return (0,)
 
 
+# The modules that hold a stand-in for a library (``_module``).
+_MODULES: weakref.WeakSet[cuda_jit_executor.CudaDialectJitModule] = weakref.WeakSet()
+
+
 @pytest.fixture
 def cudagraph_gc() -> Iterator[Callable[[bool], None]]:
     """Sets torch's ``force_cudagraph_gc`` for the test that calls it.
@@ -141,7 +145,10 @@ def cudagraph_gc() -> Iterator[Callable[[bool], None]]:
 @pytest.fixture
 def events(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     """The driver calls a test's modules issue, in order.  The collector is
-    off for the test, so a module is finalized where the test says."""
+    off for the test, so a module is finalized where the test says, and the
+    unloads' logger makes no DEBUG record: the record of a wait that failed
+    holds the error, whose traceback holds the test's modules, and pytest
+    keeps it past the test."""
     compile_cache.patch_cutlass_jit_shutdown_unload()
     # Before the stand-in takes the driver's place: garbage of earlier tests
     # (real modules, in a process that also ran GPU tests) is finalized
@@ -152,12 +159,25 @@ def events(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     )
     enabled = gc.isenabled()
     gc.disable()
+    level = compile_cache.log.level
+    compile_cache.log.setLevel(logging.INFO)
     try:
         yield []
     finally:
+        compile_cache.log.setLevel(level)
         gc.collect()
         if enabled:
             gc.enable()
+        # A module that still holds a library is finalized once the real
+        # driver is back, which reads the stand-in as a handle: with a device
+        # the process dies there, in a later test.  Take the libraries away.
+        kept = [module for module in _MODULES if module.cuda_library]
+        for module in kept:
+            module.cuda_library.clear()
+        assert not kept, (
+            f"{len(kept)} modules keep stand-in libraries past the test"
+            " (those of a test that failed do: its traceback holds them)"
+        )
 
 
 def test_two_threads_patch_the_finalizer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -218,6 +238,16 @@ class _Compiled(SimpleNamespace):
             raise self.fault
 
 
+def _module(library: _Library) -> cuda_jit_executor.CudaDialectJitModule:
+    """The DSL's module holding ``library`` as loaded; ``events`` sees to
+    it that the real driver is not given the library."""
+    module = cuda_jit_executor.CudaDialectJitModule(
+        None, SimpleNamespace(restype=None), None, [library]
+    )
+    _MODULES.add(module)
+    return module
+
+
 def _launched(
     events: list[str],
     library: str,
@@ -227,12 +257,7 @@ def _launched(
     holding a loaded library, and its executor. The executor refers to itself,
     as CuTe DSL 4.8.1 makes it (4.9.0 does not), so that only the collector
     frees the two."""
-    module = cuda_jit_executor.CudaDialectJitModule(
-        None,
-        SimpleNamespace(restype=None),
-        None,
-        [_Library(library, events, during_unload)],
-    )
+    module = _module(_Library(library, events, during_unload))
     executor = JitExecutor(module, None, False)
     executor.__dict__["_itself"] = executor
     return _Compiled(jit_module=module, _default_executor=executor)
@@ -840,7 +865,7 @@ def test_unload_libraries_logs_the_wait_that_failed(
 ) -> None:
     """A job end that leaves its libraries to the finalizer says so at
     DEBUG, with the devices it waited for and CUDA's error."""
-    fn, _modules = _candidate(events, launched_on=(2, 1))
+    fn, modules = _candidate(events, launched_on=(2, 1))
     with (
         caplog.at_level(logging.DEBUG, logger=compile_cache.log.name),
         _device(0, events, synchronizes=False),
@@ -854,6 +879,15 @@ def test_unload_libraries_logs_the_wait_that_failed(
     assert "on (1, 2) did not synchronize" in record.getMessage()
     assert record.exc_info is not None
     assert "illegal memory access" in str(record.exc_info[1])
+
+    # The record holds the error, whose traceback holds the modules, and
+    # pytest keeps the record past the test.  Without the error they are
+    # finalized here, by the stand-in.
+    record.exc_info = None
+    del fn
+    gc.collect()
+    assert all(module() is None for module in modules)
+    assert sorted(events) == ["synchronize 1", "unload reloaded", "unload twin"]
 
 
 def test_unload_libraries_raises_what_is_no_cuda_error(events: list[str]) -> None:
@@ -1511,9 +1545,7 @@ def test_finalizer_still_makes_no_driver_call_at_interpreter_shutdown(
     events: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(compile_cache, "_SKIPPED_CAPTURE_UNLOADS", 0, raising=False)
-    module = cuda_jit_executor.CudaDialectJitModule(
-        None, SimpleNamespace(restype=None), None, [_Library("library", events)]
-    )
+    module = _module(_Library("library", events))
     # Not garbage of a cycle: the finalizer runs at the ``del``, and no
     # collection runs other objects' finalizers under the patch.
     with patch.object(sys, "is_finalizing", lambda: True):
