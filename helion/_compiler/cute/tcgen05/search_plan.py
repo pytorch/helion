@@ -500,9 +500,9 @@ def tcgen05_transposes_skinny_product(
             rhs_strides=b_strides,
             # (the latency-bound regime the rule was measured against: a
             # short M the family runs on a K ring is found by a search, and
-            # this rule serves callers that run the default config; so is
-            # an M the family runs on a partial last tile)
-            admit_short_m=False,
+            # this rule serves callers that run the default config; so are
+            # few columns, and an M the family runs on a partial last tile)
+            admit_short=False,
             whole_m=True,
         )
         is not None
@@ -1790,19 +1790,23 @@ class CuteTcgen05SearchPlan:
     # The source layout's floors apply only to defaults and search.
     fragment_tile_min: tuple[int, int] | None = None
     # The register-MMA GEMM family (``cute_matmul_family="warp_mma"``) is
-    # searched only on static, latency-bound problems with the operand
-    # layouts its ldmatrix paths move (see ``warp_mma_admission_reason``).
+    # searched only on static problems that are latency-bound or have few rows
+    # or columns, with the operand layouts its ldmatrix paths move (see
+    # ``warp_mma_admission_reason``).
     warp_mma_admitted: bool = False
     # Whether it is admitted in the latency-bound regime its whole-K tiles
     # were measured in (whole 16-row atoms below ``WARP_MMA_MAX_MACS``), not
-    # for a short M on a K ring or for a partial M tile alone
-    # (``warp_mma_admission_reason``'s ``admit_short_m``, ``whole_m``).
+    # for a short M on a K ring, for few columns or for a partial M tile alone
+    # (``warp_mma_admission_reason``'s ``admit_short``, ``whole_m``).
     # helion.inductor's ``tcgen05_transposes_skinny_product`` asks this, and
     # so does the default of a few-row GEMM that a bind-time swap would run
     # transposed (``search_surface.register_search_surface``): admitted
     # beyond this regime it stays plain and takes the swapped tile as its
     # default (``CuteTcgen05Config.swap_ab_default_preferred``).
     warp_mma_latency_bound: bool = False
+    # Whether it is admitted to a kernel of whole M tiles alone, too
+    # (``warp_mma_admission_reason``'s ``whole_m``).
+    warp_mma_admitted_whole_m: bool = False
     simt_gemv_admitted: bool = False
     # False when an operand is a cast the tcgen05 pipeline cannot feed to the
     # tensor core (a bare ``load.to(bf16)`` of an int16 tile): only the
@@ -2602,7 +2606,7 @@ def _plan_cute_tcgen05_search_candidate(
         rhs if rhs_source is None else rhs_source
     )
 
-    def warp_mma_reason(*, admit_short_m: bool, whole_m: bool) -> str | None:
+    def warp_mma_reason(*, admit_short: bool, whole_m: bool) -> str | None:
         return warp_mma_admission_reason(
             static_m=static_m,
             static_n=static_n,
@@ -2615,7 +2619,7 @@ def _plan_cute_tcgen05_search_candidate(
             lhs_strides=static_strides(lhs_source),
             rhs_strides=static_strides(rhs_source),
             operands_permuted=operands_permuted,
-            admit_short_m=admit_short_m,
+            admit_short=admit_short,
             # (a cast operand is staged over the whole K: no ring, so no
             # short-M admission past what the whole K holds)
             whole_k=operand_casts,
@@ -2626,12 +2630,13 @@ def _plan_cute_tcgen05_search_candidate(
         # (A batch whose extent is not static has no register-MMA lowering,
         # ``detect_warp_mma_gemm``; ``leading_work_multiplier`` is 1 there.)
         leading_extent_static
-        and warp_mma_reason(admit_short_m=True, whole_m=not host_layouts_bound) is None
+        and warp_mma_reason(admit_short=True, whole_m=not host_layouts_bound) is None
     )
     # (``CuteTcgen05SearchPlan.warp_mma_latency_bound``)
     warp_mma_latency_bound = (
-        warp_mma_admitted and warp_mma_reason(admit_short_m=False, whole_m=True) is None
+        warp_mma_admitted and warp_mma_reason(admit_short=False, whole_m=True) is None
     )
+    warp_mma_admitted_whole_m = warp_mma_reason(admit_short=True, whole_m=True) is None
     # One static row (a vector times a matrix) runs the tcgen05 family's
     # zero-filled tile (``tcgen05_shape_rejected``; bf16 1x4096x4096 on GB300
     # ran 15.0 us on the SIMT lowering it had before that tile, against 9.5
@@ -2793,6 +2798,7 @@ def _plan_cute_tcgen05_search_candidate(
             min_search_n=min_search_n,
             warp_mma_admitted=warp_mma_admitted,
             warp_mma_latency_bound=warp_mma_latency_bound,
+            warp_mma_admitted_whole_m=warp_mma_admitted_whole_m,
             simt_gemv_admitted=simt_gemv_admitted,
             tcgen05_family_admitted=not operand_casts,
             single_row=single_row,
@@ -3582,6 +3588,7 @@ def enable_cute_tcgen05_search(
     # its M/N floor widening run in runtime_hooks once host facts are recorded.
     assert plan.tcgen05_family_admitted or warp_mma_admitted
     spec._cute_tcgen05_config.warp_mma_admitted = warp_mma_admitted
+    spec._cute_tcgen05_config.warp_mma_admitted_whole_m = plan.warp_mma_admitted_whole_m
     spec._cute_tcgen05_config.simt_gemv_admitted = (
         plan.simt_gemv_admitted
         and simt_gemv_plain_kernel

@@ -1703,6 +1703,46 @@ def test_tile_reason_counts_the_ring_not_the_k_extent() -> None:
     assert not family.warp_mma_tiles_resident(tiles=256, smem_bytes=131072, num_sms=148)
 
 
+def test_few_columns_are_admitted_beyond_the_latency_bound() -> None:
+    # Each row of x is read N / 8 times at most, and w is small: neither the SMs nor the
+    # multiply-adds bound the admission of 32 columns or fewer.
+    def reason(
+        m: int, n: int, k: int, leading: int = 1, whole_m: bool = False
+    ) -> str | None:
+        return family.warp_mma_admission_reason(
+            static_m=m,
+            static_n=n,
+            static_k=k,
+            leading=leading,
+            whole_m=whole_m,
+            dtype=torch.bfloat16,
+            lhs_major="row",
+            rhs_major="row",
+            num_sms=152,
+            lhs_strides=(k, 1),
+            rhs_strides=(n, 1),
+        )
+
+    for m, n, k in ((262144, 16, 16), (65536, 32, 64), (2816, 24, 2048)):
+        assert reason(m, n, k) is None, (m, n, k)
+    filled = "the 128x128 tiling fills the machine"
+    assert reason(65536, 40, 64) == filled
+    assert reason(65536, 16, 16, leading=4) == filled
+    # Kernels of whole M tiles keep the tiles they had, and the body counts the rows in
+    # 32 bits.
+    assert reason(65536, 16, 16, whole_m=True) == filled
+    assert reason((1 << 31) - 64, 16, 16) == filled
+    # The default stays on the tcgen05 pipeline, and a search has both.
+    x, w = (torch.empty((rows, 16), dtype=torch.bfloat16) for rows in (65536, 16))
+    bound = _bind(_ordinary_gemm, x, w)
+    with bound.env:
+        spec = bound.config_spec
+        assert spec._cute_tcgen05_config.warp_mma_admitted
+        assert spec.default_config().config[FAMILY] == family.MATMUL_FAMILY_TCGEN05
+        families = {seed.config.get(FAMILY) for seed in spec.compiler_seed_configs}
+    assert family.MATMUL_FAMILY_WARP_MMA in families and len(families) > 1
+
+
 def test_short_m_is_admitted_beyond_the_latency_bound() -> None:
     # One 16- or 32-row M tile: B is read once and the tcgen05 tile would be
     # at least half padding, so neither the multiply-add cap nor the whole-K
@@ -2378,17 +2418,17 @@ def test_a_one_row_gemm_has_family_seeds_beside_the_tcgen05_default(
 
 
 @pytest.mark.parametrize("held", ["bundle", "owner"])
-@pytest.mark.parametrize("shape", [(1, 256, 128), (8, 4096, 4096)])
+@pytest.mark.parametrize("shape", [(1, 256, 128), (8, 4096, 4096), (65536, 16, 16)])
 def test_an_unversioned_aot_bundle_keeps_the_family_to_whole_m_tiles(
     shape: tuple[int, int, int], held: str, tmp_path: Path
 ) -> None:
     # The family's module imports its runtime helpers, which the standalone
     # export of an unversioned AOT bundle does not take, and a GEMM of one
-    # row or of a ragged M ran the tcgen05 family's code before the family
-    # took a partial M tile. A binding whose code such a bundle may hold
-    # keeps the family to whole M tiles: one made for the bundle is planned
-    # so, and one that a cache takes afterwards refuses a config of a
-    # partial tile and repairs its default.
+    # row, of a ragged M or of few columns and many rows ran the tcgen05
+    # family's code before the family took those. A binding whose code such a
+    # bundle may hold keeps the family to the whole M tiles it had: one made
+    # for the bundle is planned so, and one that a cache takes afterwards
+    # refuses the family's configs and repairs its default.
     m, n, k = shape
     one_row = m == 1
     args = (_bf16(m, k), _bf16(k, n))
@@ -2423,8 +2463,7 @@ def test_an_unversioned_aot_bundle_keeps_the_family_to_whole_m_tiles(
         assert not seeds._warp_mma_seed_configs(state)
         default = spec.default_config()
     assert default.config.get(FAMILY, "tcgen05") == "tcgen05"
-    reason = "not admitted" if held == "bundle" else "must divide the"
-    with pytest.raises(InvalidConfig, match=reason):
+    with pytest.raises(InvalidConfig, match="not admitted"):
         _strict(bound, seed)
     assert _repaired(bound, seed).get(FAMILY, "tcgen05") == "tcgen05"
     if one_row:
@@ -4965,6 +5004,27 @@ def test_k_split_gemm_matches_torch(
     )
     assert f"wm_ks = wm_warp // {warps}" in source
     assert _plan(source)["threads"] == 32 * warps * k_split
+    _check(out, torch.matmul(a.float(), b.float()))
+
+
+@_sm100_gpu
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("shape", "block_sizes", "warps"),
+    [
+        ((65536, 16, 16), [64, 16, 16], 4),
+        ((20488, 32, 64), [64, 32, 64], 2),
+        ((4096, 24, 1024), [32, 8, 128], 1),
+    ],
+)
+def test_a_grid_of_few_columns_matches_torch(
+    shape: tuple[int, int, int], block_sizes: list[int], warps: int
+) -> None:
+    # (more tiles than SMs, and a last one of 8 rows)
+    m, n, k = shape
+    torch.manual_seed(0)
+    a, b = _randn(m, k, dtype=torch.bfloat16), _randn(k, n, dtype=torch.bfloat16)
+    out, _ = _run(_ordinary_gemm, (a, b), _config(block_sizes, warps))
     _check(out, torch.matmul(a.float(), b.float()))
 
 

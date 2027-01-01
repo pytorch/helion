@@ -681,6 +681,9 @@ class CuteTcgen05Config:
         # floors, which ``_normalize_warp_mma_family`` clamps back to the
         # recorded tcgen05 floors for tcgen05-family configs.
         self.warp_mma_admitted: bool = False
+        # Whether it stays admitted once an AOT cache takes the binding, which
+        # leaves it whole M tiles alone (``facts._warp_mma_problem``).
+        self.warp_mma_admitted_whole_m: bool = False
         self.simt_gemv_admitted: bool = False
         # The grouped row-union kernel (``static_shapes=False``) has no
         # compile-time extents: the family is admitted on the first binding's

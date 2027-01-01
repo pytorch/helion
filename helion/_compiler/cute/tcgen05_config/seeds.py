@@ -2999,9 +2999,9 @@ def _warp_mma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     2.24 us vs cuBLAS 2.62) and the four-warp 64x8 / 32x32 and two-warp
     32x16 tiles that won the fp16 256^3 + bias and (4, 64, 128, 128)
     probes (2.64 vs 2.88, 2.19 vs 2.66); the timer decides against the
-    tcgen05 small-grid seeds.  A K the tile cannot stage whole (the short-M
-    GEMMs of ``WARP_MMA_SHORT_M``) takes the same tiles on a K ring
-    (``_warp_mma_seed_rings``).  Over a long K
+    tcgen05 small-grid seeds.  A K the tile cannot stage whole (of a GEMM of
+    few rows or columns, ``WARP_MMA_SHORT_M`` and ``WARP_MMA_SHORT_N``) takes
+    the same tiles on a K ring (``_warp_mma_seed_rings``).  Over a long K
     (``WARP_MMA_K_SPLIT_SEED_MIN_STEPS``) each seed gets a twin whose atoms'
     K steps two warps share (``WARP_MMA_K_SPLIT_KEY``, where the tile runs
     it): a warp's ``mma.sync`` steps can bound such a tile (e4m3
