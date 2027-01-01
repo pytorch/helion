@@ -2047,6 +2047,29 @@ class TestIndexPuts(TestCase):
         Keywords(aten.index_put.default, *names)(gm.graph)
         self.assertFalse(index_puts_to_adds(gm.graph))
 
+    def test_values_of_what_it_adds(self):
+        # A user's pass, and Inductor's patterns, read these before Inductor computes
+        # them again. For a v of fewer dims the add broadcasts.
+        def put(x, i, v):
+            return x.copy_(x.index_put((i,), v, accumulate=True))
+
+        x, v = (
+            cuda_tensor(*sizes, dtype=torch.float16) for sizes in ((1, 5, 7), (5, 7))
+        )
+        gm = make_fx(put)(x, cuda_tensor(1, dtype=torch.int64), v)
+        self.assertTrue(index_puts_to_adds(gm.graph, in_place=lambda put: True))
+        gm.graph.lint()
+        for node in gm.graph.nodes:
+            if node.op == "call_function":
+                args, kwargs = pytree.tree_map_only(
+                    torch.fx.Node, lambda n: n.meta["val"], (node.args, node.kwargs)
+                )
+                with FAKE_MODE:
+                    value = node.target(*args, **kwargs)
+                found = node.meta["val"]
+                self.assertEqual(found.shape, value.shape)
+                self.assertEqual(found.dtype, value.dtype)
+
     def test_one_kernel_with_the_sum(self):
         def new(x, i, v):
             y = x.index_put((i,), v, accumulate=True)
@@ -2054,7 +2077,7 @@ class TestIndexPuts(TestCase):
 
         def in_place(x, i, v):
             y = x.index_put_((i,), v, accumulate=True)
-            return y[0].float().sum(0)
+            return y[0].float().amax(0)
 
         def in_place_and_again(x, i, v):
             x.index_put_((i,), v, accumulate=True)
@@ -2074,7 +2097,7 @@ class TestIndexPuts(TestCase):
         for fn in (in_place, in_place_and_again):
             scatter, reader = searched(fn, *args, assert_indirect_indexing=False)
             self.assertIn("hl.atomic_add(", scatter)
-            self.assertIn("torch.sum(" if fn is in_place else " - ", reader)
+            self.assertIn("torch.amax(" if fn is in_place else " - ", reader)
         # A check of the index was asked for, which Helion's kernels do not have.
         with self.assertRaisesRegex(Exception, "Unsupported: check_bounds"):
             searched(new, *args, assert_indirect_indexing=True)
@@ -4496,6 +4519,228 @@ class TestUnsplitSums(TestCase):
             )
             self.assertIn("tmp3 = tmp2.to(torch.float16)", source)
 
+    def test_update_in_place_of_what_they_read(self):
+        # x + v is computed for the sum and then stored in x:
+        #     tmp3 = torch.sum(tmp2, -2)
+        #     in0[:, tile_x] = tmp2.to(torch.bfloat16)
+        def add(x, v):
+            x.add_(v)
+            return x.view(128, -1).float().sum(0)
+
+        def scaled(x, v):
+            x.mul_(2)
+            return x.view(128, -1).float().sum(0) + 1
+
+        def of_x_before(x, v):
+            total = x.view(128, -1).float().sum(0)
+            x.add_(v)
+            return total
+
+        def read_again(x, v):
+            x.add_(v)
+            return x.view(128, -1).float().sum(0), v.flip(1)
+
+        def two_operations(x, v):
+            x.add_(v).mul_(2)
+            return x.view(128, -1).float().sum(0)
+
+        def of_x_itself(x, v):
+            total = x.view(128, -1).float().sum(0)
+            x.mul_(2)
+            return total
+
+        def without_v(x, v):
+            total = (x + 1).view(128, -1).float().sum(0)
+            x.add_(v)
+            return total
+
+        def two_updates(x, v):
+            x.add_(v)
+            v.copy_(x)
+            return x.view(128, -1).float().sum(0)
+
+        def as_integers(x, v):
+            x.add_(v)
+            return x.view(128, -1).sum(0, dtype=torch.int32)
+
+        # Another product of the same loads, tmp3 = tmp0 * 3.
+        def another_factor(x, v):
+            total = (x * 2).view(128, -1).float().sum(0)
+            x.mul_(3)
+            return total
+
+        x, v = (cuda_tensor(1, 128, 96, 128, dtype=torch.bfloat16) for _ in range(2))
+        for fn, effort, kernels in (
+            (add, "quick", 1),
+            (scaled, "quick", 1),
+            (add, "none", 2),
+            (of_x_before, "quick", 2),
+            (read_again, "quick", 3),
+            (two_operations, "quick", 1),
+            (of_x_itself, "quick", 2),
+            (without_v, "quick", 2),
+            (two_updates, "quick", 2),
+            # The sum adds up x + v before it is rounded, in a kernel of its own, too.
+            (as_integers, "quick", 1),
+            (another_factor, "quick", 1),
+        ):
+            with self.subTest(fn=fn.__name__, effort=effort):
+                sources = self.sources(fn, x, v, autotune_effort=effort)
+                self.assertEqual(len(sources), kernels)
+                if kernels == 1:
+                    self.assertIn("in0[:, tile_x] = ", sources[0])
+
+    def test_update_of_rows_that_no_packets_of_four_make_up(self):
+        def add(x, v):
+            x.add_(v)
+            return x.view(128, -1).float().sum(0)
+
+        for columns, kernels in ((9732, 1), (9730, 2)):
+            with self.subTest(columns=columns):
+                x, v = (
+                    cuda_tensor(1, 128, 2, columns // 2, dtype=torch.float16)
+                    for _ in range(2)
+                )
+                sources = self.sources(add, x, v, autotune_effort="quick")
+                self.assertEqual(len(sources), kernels)
+
+    def test_update_of_dynamic_rows_declines(self):
+        # As any dynamic size. An int() of it would fail.
+        def add(x, v):
+            x.add_(v)
+            return x.view(128, -1).float().sum(0)
+
+        mode, size = symbolic_size(96)
+        sizes = (1, 128, size, 128)
+        x, v = (cuda_tensor(*sizes, dtype=torch.float16, mode=mode) for _ in range(2))
+        with self.assertRaisesRegex(Exception, "Unsupported: dynamic_shape"):
+            self.sources(add, x, v, autotune_effort="quick")
+
+    def test_update_apart_from_a_sum_that_inductor_splits(self):
+        # Without splits it sums these 64 columns in one kernel, too, which has work for few
+        # SMs.
+        def put(x, i, v):
+            y = x.index_put_((i,), v, accumulate=True)
+            return y.view(16384, -1).float().sum(0)
+
+        def add(x, i, v):
+            x.add_(v)
+            return x.view(16384, -1).float().sum(0)
+
+        x, v = (cuda_tensor(1, 16384, 8, 8, dtype=torch.float16) for _ in range(2))
+        for fn in (put, add):
+            with self.subTest(fn=fn.__name__):
+                sources = self.sources(
+                    fn,
+                    *(x, cuda_tensor(1, dtype=torch.int64), v),
+                    autotune_effort="quick",
+                    assert_indirect_indexing=False,
+                    split_reductions=False,
+                )
+                self.assertEqual(len(sources), 2)
+                self.assertEqual("hl.atomic_add(" in "".join(sources), fn is put)
+
+    def test_index_put_into_what_they_read(self):
+        # An index_put_ that adds to the only row of an input is an add there, too.
+        def put(x, i, v):
+            y = x.index_put_((i,), v, accumulate=True)
+            return y[0].float().sum(0)
+
+        def put_a_view(x, i, v):
+            y = x.index_put_((i,), v.view_as(x), accumulate=True)
+            return y.flatten(0, 1).sum(0, dtype=torch.float32)
+
+        # The sum gets x + v rounded to fp16, as it reads x back behind a scatter.
+        def as_integers(x, i, v):
+            return x.index_put_((i,), v, accumulate=True)[0].sum(0, dtype=torch.int32)
+
+        def in_two_casts(x, i, v):
+            return x.index_put_((i,), v, accumulate=True)[0].int().float().sum(0)
+
+        # A scatter stays where the sum is no whole one over the outermost dim, or
+        # where something else reads x, v or the result.
+        def of_one_element(x, i, v):
+            return x.index_put_((i,), v, accumulate=True)[0].sum(0)
+
+        def over_x(x, i, v):
+            return x.index_put_((i,), v, accumulate=True)[0].float().sum(1)
+
+        def of_a_part(x, i, v):
+            return x.index_put_((i,), v, accumulate=True)[0, 1:].float().sum(0)
+
+        def of_a_transpose(x, i, v):
+            return x.index_put_((i,), v, accumulate=True)[0].t().float().sum(0)
+
+        def largest(x, i, v):
+            return x.index_put_((i,), v, accumulate=True)[0].float().amax(0)
+
+        def read_again(x, i, v):
+            return put(x, i, v), v.flip(1)
+
+        def read_before(x, i, v):
+            before = x.flip(1)
+            return put(x, i, v), before
+
+        def read_twice(x, i, v):
+            y = x.index_put_((i,), v, accumulate=True)
+            return y[0].float().sum(0), y.flip(1)
+
+        def of_a_product(x, i, v):
+            return put(x, i, v * 2)
+
+        def half(*sizes):
+            return cuda_tensor(*sizes, dtype=torch.float16)
+
+        single, integer, double = (
+            cuda_tensor(1, 33, 9728, dtype=dtype)
+            for dtype in (torch.float32, torch.int32, torch.float64)
+        )
+        for fn, x, v, scatter in (
+            (put, half(1, 33, 9728), half(1, 33, 9728), False),
+            (put, half(1, 32, 4864), half(1, 32, 4864), False),
+            (put_a_view, half(1, 33, 9728), half(33, 9728), False),
+            (put, half(1, 128, 4864), half(1, 128, 4864), False),
+            (as_integers, half(1, 33, 9728), half(1, 33, 9728), False),
+            (in_two_casts, half(1, 33, 9728), half(1, 33, 9728), False),
+            (put, single, torch.empty_like(single), False),
+            (put, integer, torch.empty_like(integer), False),
+            # Inductor pads the rows of x + v, which only the update reads.
+            (put, half(1, 8, 9732), half(1, 8, 9732), False),
+            (put, half(1, 32, 4800), half(1, 32, 4800), False),
+            # It writes this sum as 6 adds, and splits the next.
+            (put, half(1, 7, 9728), half(1, 7, 9728), True),
+            (put, half(1, 129, 4864), half(1, 129, 4864), True),
+            # CuTe loads no packets of these, and only pairs of the last.
+            (put, double, torch.empty_like(double), True),
+            (put, half(1, 33, 9729), half(1, 33, 9729), True),
+            (put, half(1, 33, 9730), half(1, 33, 9730), True),
+            (of_one_element, half(1), half(1), True),
+            (put, half(1, 33, 9728), half(9728), True),
+            (put, half(1, 9728, 9728), half(1, 9728, 9728).mT, True),
+            (over_x, half(1, 9728, 9728), half(1, 9728, 9728), True),
+            (of_a_part, half(1, 33, 9728), half(1, 33, 9728), True),
+            (of_a_transpose, half(1, 9728, 9728), half(1, 9728, 9728), True),
+            (largest, half(1, 33, 9728), half(1, 33, 9728), True),
+            (read_again, half(1, 33, 9728), half(1, 33, 9728), True),
+            (read_before, half(1, 33, 9728), half(1, 33, 9728), True),
+            (read_twice, half(1, 33, 9728), half(1, 33, 9728), True),
+            (of_a_product, half(1, 33, 9728), half(1, 33, 9728), True),
+        ):
+            with self.subTest(fn=fn.__name__, x=x.shape):
+                sources = self.sources(
+                    fn,
+                    *(x, cuda_tensor(1, dtype=torch.int64), v),
+                    autotune_effort="quick",
+                    assert_indirect_indexing=False,
+                )
+                self.assertEqual("hl.atomic_add(" in "".join(sources), scatter)
+                if not scatter:
+                    (source,) = sources
+                    self.assertIn("in0[:, tile_x] = ", source)
+                    # (the sum gets x + v rounded)
+                    rounded = "tmp3 = tmp2.to(torch.float16)" in source
+                    self.assertEqual(rounded, x.dtype == torch.float16)
+
     def test_types_of_the_add_that_they_take(self):
         # The sum gets c as its buffer holds it (round_stores()):
         #     tmp4 = tmp2.to(torch.bfloat16).to(torch.float32)
@@ -4593,6 +4838,15 @@ class TestUnsplitSumsOfTriton(TestCase):
                     fn, *args, backend="triton", autotune_effort=effort
                 )
                 self.assertEqual(len(sources), 2)
+
+    def test_update_what_they_read_apart(self):
+        def fn(x, v):
+            x.add_(v)
+            return x.view(128, -1).float().sum(0)
+
+        args = (cuda_tensor(1, 128, 96, 128, dtype=torch.bfloat16) for _ in range(2))
+        sources = helion_sources(fn, *args, backend="triton", autotune_effort="quick")
+        self.assertEqual(len(sources), 2)
 
 
 class TestTwoStepVariance(TestCase):

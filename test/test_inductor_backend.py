@@ -6073,6 +6073,44 @@ class TestIndexPutAdds(InductorBackendTestCase):
                 )
                 self.assertNotIn("hl.atomic_add(", source)
                 self.assertEqual(x, before)
+
+        # With CuTe, the kernel of a column sum updates an input in place.
+        def in_place(x, i, v):
+            y = x.index_put_((i,), v, accumulate=True)
+            return y, y.view(33, -1).float().sum(0)
+
+        def add_in_place(x, i, v):
+            x.add_(v)
+            return x, x.view(33, -1).float().sum(0)
+
+        def another_factor(x, i, v):
+            total = (x * 2).view(33, -1).float().sum(0)
+            return x.mul_(3), total
+
+        values = torch.arange(33 * 9728, device=DEVICE).view(1, 33, 76, 128) % 5
+        for fn in (in_place, add_in_place, another_factor):
+            v = values.half()
+            x = v + 1
+            if fn is in_place:
+                # Its sum reads x + v rounded to the type of x. In fp32 4096 + 2**-12 is
+                # 4096, but -4094 - 2**-12 is not -4094, and the sum not 2.
+                x[..., 0, 0], v[..., 0, 0] = 0, 0
+                x[0, :2, 0, 0] = torch.tensor([4096, -4094])
+                v[0, :2, 0, 0] = torch.tensor([2**-12, -(2**-12)])
+            expected = fn(x.clone(), i, v)
+            if fn is in_place:
+                self.assertEqual(expected[1][0].item(), 2)
+            with (
+                self.subTest(fn=fn.__name__),
+                config.patch(assert_indirect_indexing=False),
+                split_as_on_gb300(),
+            ):
+                sources = self.compile(
+                    fn, x, i, v, backend=_get_backend(), expected=expected, tol=0
+                )
+                self.assertEqual(x, expected[0])
+                cute = _get_backend() == "cute"
+                self.assertEqual(len(sources), 1 if cute else 2)
         # 2048 + 1 is 2048 in fp16. As behind any add, a sum in its kernel takes the
         # 2049, unless Inductor is asked to round.
         x = torch.full((1, 33, 64), 2048.0, device=DEVICE, dtype=torch.float16)

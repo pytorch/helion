@@ -36,6 +36,7 @@ from .explicit_casts import EXPLICIT
 from .explicit_casts import is_explicit
 from .explicit_casts import restore_conversions
 from .index_puts import index_puts_to_adds
+from .index_puts import only_a_whole_sum_reads
 from .online_softmax import online_softmax_patterns
 
 if TYPE_CHECKING:
@@ -63,7 +64,8 @@ class HelionPostGradPrePass(CustomGraphPass):
         tmp4 = torch.maximum(tmp1, tmp3)
 
     With a search, an index_put that adds to a copy of the only row there is becomes
-    an add (index_puts_to_adds()).
+    an add (index_puts_to_adds()), and with CuTe one that adds to the row itself, where
+    the kernel of a sum takes it (joins_its_sum()).
 
     Inductor's post-grad remove_noop_ops runs after it, but its joint-graph
     passes (use_joint_graph_passes, on by default) remove the no-ops before
@@ -85,7 +87,7 @@ class HelionPostGradPrePass(CustomGraphPass):
                 and not inductor_config.assert_indirect_indexing
                 and not inductor_config.fallback_by_default
             ):
-                changed = index_puts_to_adds(graph) or changed
+                changed = index_puts_to_adds(graph, in_place=joins_its_sum) or changed
             if changed:
                 graph.lint()
 
@@ -93,6 +95,12 @@ class HelionPostGradPrePass(CustomGraphPass):
         # Inductor's FX graph cache key holds it, with the options of Inductor and
         # of Helion that __call__ reads.
         return get_hash_for_files((__file__,))
+
+
+def joins_its_sum(put: torch.fx.Node) -> bool:
+    """Whether the kernel of a sum takes `put`, an update of an input in place, as an add
+    (whole_sum_updates() in choices.py)."""
+    return config.backend == "cute" and only_a_whole_sum_reads(put)
 
 
 def register_pre_pass() -> None:
