@@ -493,31 +493,35 @@ def _fuse_stmt_list(
     aliased_names: frozenset[str],
 ) -> list[ast.stmt]:
     result = list(stmts)
-    for idx, stmt in enumerate(result):
+    blocks = [stmt for stmt in result if isinstance(stmt, (ast.For, ast.If))]
+    # What is read behind each of them, before anything assigns it.
+    tails: list[frozenset[str]] = []
+    behind: frozenset[str] = frozenset()
+    for stmt in reversed(result if blocks else []):
         if isinstance(stmt, (ast.For, ast.If)):
-            tail_live = (
-                exposed_reads(cast("list[ast.AST]", result[idx + 1 :])) | live_after
-            )
-            body_live = (
-                tail_live
-                | exposed_reads(cast("list[ast.AST]", stmt.body))
-                | exposed_reads(cast("list[ast.AST]", stmt.orelse))
-                if isinstance(stmt, ast.For)
-                else tail_live
-            )
-            stmt.body = _fuse_stmt_list(
-                cast("list[ast.stmt]", stmt.body),
+            tails.append(behind | live_after)
+        behind = exposed_reads([stmt], after=behind)
+    for stmt, tail_live in zip(blocks, reversed(tails), strict=True):
+        body_live = (
+            tail_live
+            | exposed_reads(cast("list[ast.AST]", stmt.body))
+            | exposed_reads(cast("list[ast.AST]", stmt.orelse))
+            if isinstance(stmt, ast.For)
+            else tail_live
+        )
+        stmt.body = _fuse_stmt_list(
+            cast("list[ast.stmt]", stmt.body),
+            used_names,
+            frozenset(body_live),
+            aliased_names,
+        )
+        if stmt.orelse:
+            stmt.orelse = _fuse_stmt_list(
+                cast("list[ast.stmt]", stmt.orelse),
                 used_names,
-                frozenset(body_live),
+                frozenset(tail_live),
                 aliased_names,
             )
-            if stmt.orelse:
-                stmt.orelse = _fuse_stmt_list(
-                    cast("list[ast.stmt]", stmt.orelse),
-                    used_names,
-                    frozenset(tail_live),
-                    aliased_names,
-                )
 
     changed = True
     while changed:

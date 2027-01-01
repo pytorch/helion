@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.cute.fuse_rolled_sweeps import fuse_independent_rolled_sweeps
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
@@ -356,6 +358,20 @@ for roffset_1 in range(cutlass.Int32(0), cutlass.Int32(2), cutlass.Int32(1)):
     assert sum(isinstance(s, ast.For) for s in out_alias_blocked) == 2
     out_unaliased = fuse_independent_rolled_sweeps(ast.parse(src_phi_alias).body)
     assert sum(isinstance(s, ast.For) for s in out_unaliased) == 1
+
+
+def test_the_statements_behind_an_if_are_read_once() -> None:
+    """The code in which warps multiply a tile of 32 x 8 has 772 ``if`` statements
+    among 4,402, and the pass read all statements behind each of them again."""
+
+    def statements_read(count: int) -> int:
+        source = "if thread == {0}:\n    x_{0} = y[{0}]\n"
+        body = ast.parse("".join(map(source.format, range(count)))).body
+        with patch.object(ReadWrites, "from_ast", wraps=ReadWrites.from_ast) as reads:
+            fuse_independent_rolled_sweeps(body)
+        return reads.call_count
+
+    assert statements_read(64) < 2.5 * statements_read(32)
 
 
 @pytest.mark.cuda
