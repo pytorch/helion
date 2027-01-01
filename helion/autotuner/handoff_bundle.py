@@ -18,6 +18,7 @@ from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_map
 
 from .._hardware import get_hardware_info
+from .._process_state import outside_of_searches
 from ..language.constexpr import ConstExpr
 from .accuracy import effective_fp8_accuracy
 from .accuracy import is_fp8_dtype
@@ -102,7 +103,9 @@ class HandoffBundle:
     ) -> HandoffEvaluation:
         """Apply one agent proposal and evaluate it; round selection is separate."""
         paths = set(self.sources)
-        replacements = agent(HandoffRequest(self.prompt, self.sources, None, math.inf))
+        request = HandoffRequest(self.prompt, self.sources, None, math.inf)
+        with outside_of_searches():
+            replacements = agent(request)
         if not replacements or not replacements.keys() <= paths:
             raise ValueError(
                 "Agent must replace one or more existing native source files"
@@ -426,7 +429,8 @@ def build_handoff(
                 reference_kind = "confirmed_original"
             else:
                 reference_args = _clone_inputs(inputs)
-                output = reference(*reference_args)
+                with outside_of_searches():
+                    output = reference(*reference_args)
                 synchronize_device()
         _save_inputs((output, entry_post_args), case_dir / "reference.pt")
         accuracy = _accuracy(bound.settings, output, entry_inputs, entry_post_args)

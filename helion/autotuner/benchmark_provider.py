@@ -43,6 +43,7 @@ from torch.utils._pytree import tree_unflatten
 
 from .. import exc
 from .._compat import is_hip
+from .._process_state import outside_of_searches
 from ..runtime.config import Config
 from ..runtime.config import _config_key
 from ..runtime.config import _ConfigObjectIdentity
@@ -1035,6 +1036,8 @@ class BenchmarkProvider(abc.ABC):
     """
 
     mutated_arg_indices: Sequence[int]
+    # Those of the search. It sets them again if it runs a second time.
+    settings: Settings
     # ``staticmethod`` prevents Python from binding the class-level
     # default to ``self`` when an instance reads it before any caller
     # has installed a real hook via ``set_budget_exceeded_fn``.
@@ -2216,7 +2219,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self._signal_pad_places = signal_pad_places(self.args, process_group_name)
         # Use custom baseline function if provided
         if self.settings.autotune_baseline_fn is not None:
-            baseline_output, new_args, leaves, written = self._custom_baseline()
+            with outside_of_searches():
+                baseline_output, new_args, leaves, written = self._custom_baseline()
         else:
             baseline_output, new_args = self._kernel_baseline()
             leaves = tree_flatten(new_args)[0]
@@ -4733,7 +4737,19 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     def _validate_against_baseline(
         self, config: Config, output: object, args: Sequence[object]
     ) -> bool:
-        baseline_output, baseline_post_args = self._baseline_for_config(config)
+        baseline = self._baseline_for_config(config)
+        # ``autotune_baseline_accuracy_check_fn`` can compile kernels.
+        with outside_of_searches():
+            return self._agrees_with_baseline(config, output, args, *baseline)
+
+    def _agrees_with_baseline(
+        self,
+        config: Config,
+        output: object,
+        args: Sequence[object],
+        baseline_output: object,
+        baseline_post_args: Sequence[object] | None,
+    ) -> bool:
         try:
             custom_check = self.settings.autotune_baseline_accuracy_check_fn
             if custom_check is not None:
@@ -7600,8 +7616,15 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 and self.args.reference_latencies is None
             ):
                 reference_values = []
-                for case_index, child in enumerate(self.children):
-                    reference_values.append(self._measure_reference(child, case_index))
+                with (
+                    outside_of_searches()
+                    if self.args.relative_to == "baseline"
+                    else contextlib.nullcontext()
+                ):
+                    for case_index, child in enumerate(self.children):
+                        reference_values.append(
+                            self._measure_reference(child, case_index)
+                        )
                 references = tuple(reference_values)
                 if _aggregate_values(references, self.args.aggregation) == inf:
                     raise exc.AutotuneError(

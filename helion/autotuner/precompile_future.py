@@ -36,6 +36,7 @@ from torch.utils._pytree import tree_flatten
 
 from .. import exc
 from .._compiler.zero_fill_kernels import helper_kernel_names
+from .._process_state import with_variables_here
 from ..runtime.precompile_shim import already_compiled
 from ..runtime.precompile_shim import already_compiled_fail
 from ..runtime.precompile_shim import cached_compile_failure_error
@@ -1367,7 +1368,7 @@ class PrecompileFuture:
             )
             process = worker(
                 "spawn",
-                _run_kernel_in_subprocess_spawn,
+                with_variables_here(_run_kernel_in_subprocess_spawn),
                 (fn_spec, args_path, result_path, decorator, _stage_passes()),
             )
         else:

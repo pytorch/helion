@@ -37,6 +37,8 @@ from torch.utils._pytree import register_pytree_node
 
 import helion
 from helion._compiler.backend_registry import get_backend
+from helion._process_state import temporary_cache_directory
+from helion._process_state import variable_here
 from helion._testing import pairwise
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -1312,6 +1314,33 @@ def test_successful_mutation_frees_the_first_cyclic_clone() -> None:
     finally:
         if collecting:
             gc.enable()
+
+
+def test_the_functions_of_the_user_compile_to_the_cache_of_the_user() -> None:
+    """Not to the temporary directory of the search.  Where one calls ``torch.compile``,
+    other processes compile to the one that the environment names."""
+    spec = _Spec({"block_sizes": [8]}, {"block_sizes": [8]})
+    provider, _, _ = _provider(spec, lambda config: True)
+    variable, seen = "THE_CACHE_DIR_OF_A_BACKEND", []
+
+    def baseline(x: torch.Tensor) -> torch.Tensor:
+        seen.append(variable_here(variable))
+        return x + 1
+
+    def check(actual: object, expected: object) -> None:
+        seen.append(variable_here(variable))
+
+    provider.settings.autotune_baseline_fn = baseline
+    provider.settings.autotune_baseline_accuracy_check_fn = check
+    with temporary_cache_directory(variable, "helion_a_test_") as directory:
+        provider._baseline_output, _, provider._baseline_post_args = (
+            provider._compute_baseline()
+        )
+        provider._output_shape_block_indices = ()
+        provider.mutated_arg_indices = ()
+        assert provider._validate_against_baseline(helion.Config(), None, ())
+        assert variable_here(variable) == directory
+    assert seen == [None, None]
 
 
 @pytest.mark.parametrize("reference_runs", [False, True])

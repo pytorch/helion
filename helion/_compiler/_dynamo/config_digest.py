@@ -44,8 +44,8 @@ CONFIGS_AND_SETTINGS = "_configs_and_settings"
 _FOR_ONE_COMPILE = "for one compile: "
 # What stands in it for a value of a setting that is not known here.
 _UNKNOWN = "there is one"
-# The settings that are not in it: the seed is another one in every process, a search
-# changes the next three, and the others only log or print.
+# The settings that are not in it: the seed is another one in every process, the next
+# three say how a search compiles and measures, and the others only log or print.
 _SETTINGS_LEFT_OUT = frozenset(
     {
         "autotune_random_seed",

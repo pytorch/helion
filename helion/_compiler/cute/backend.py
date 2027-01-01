@@ -33,7 +33,6 @@ import math
 import operator
 import os
 import re
-import tempfile
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Sequence
@@ -46,6 +45,9 @@ from torch.utils._sympy.symbol import symbol_is_type
 
 from ... import _compat
 from ... import exc
+from ..._process_state import temporary_cache_directory
+from ..._process_state import variable_here
+from ..._process_state import with_own_settings
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..backend import Backend
@@ -4278,7 +4280,8 @@ class CuteBackend(Backend):
         compile_launches(bound.compile_config(config, allow_print=False), args)
 
     def setup_compile_cache_dir(self, device_index: int) -> None:
-        if "CUTE_DSL_CACHE_DIR" not in os.environ:
+        in_search = variable_here("CUTE_DSL_CACHE_DIR") is not None
+        if "CUTE_DSL_CACHE_DIR" not in os.environ and not in_search:
             from ...autotuner.local_cache import helion_cute_cache_dir
 
             cute_dir = helion_cute_cache_dir(device_index)
@@ -4300,17 +4303,11 @@ class CuteBackend(Backend):
         The winning config's artifact is re-persisted from memory into the
         real cache afterward (see :meth:`finalize_ephemeral_cache`).
         """
-        saved = os.environ.get("CUTE_DSL_CACHE_DIR")
-        with tempfile.TemporaryDirectory(prefix="helion_cute_autotune_") as ephemeral:
-            os.environ["CUTE_DSL_CACHE_DIR"] = ephemeral
+        with temporary_cache_directory(
+            "CUTE_DSL_CACHE_DIR", "helion_cute_autotune_"
+        ) as ephemeral:
             log.debug("Ephemeral CuTe cache: %s", ephemeral)
-            try:
-                yield
-            finally:
-                if saved is not None:
-                    os.environ["CUTE_DSL_CACHE_DIR"] = saved
-                else:
-                    os.environ.pop("CUTE_DSL_CACHE_DIR", None)
+            yield
 
     def finalize_ephemeral_cache(
         self, bound_kernel: BoundKernel[Any], config: Config
@@ -4336,8 +4333,8 @@ class CuteBackend(Backend):
             if bound_kernel.env.device.index is not None
             else 0
         )
-        # The ephemeral context restored CUTE_DSL_CACHE_DIR on exit; this sets
-        # the real per-device dir when the user did not provide one.
+        # The ephemeral context has ended; this sets the real per-device dir
+        # when the user did not provide one.
         self.setup_compile_cache_dir(device_index)
         for cute_kernel in kernels:
             launchers = getattr(cute_kernel, "_helion_cute_compiled_launchers", {})
@@ -4659,6 +4656,7 @@ class CuteBackend(Backend):
             return None
         return "HeuristicSearch", dataclasses.asdict(HEURISTIC_SEARCH_DEFAULTS)
 
+    @with_own_settings
     def autotune(
         self,
         bound_kernel: BoundKernel[Any],

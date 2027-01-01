@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,6 +12,7 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.flydsl.backend import FlyDSLBackend
+from helion._process_state import settings_here
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 import helion.autotuner
@@ -77,6 +79,36 @@ def test_candidates_preserve_legacy_slots_and_registered_vector_widths(
             spec.normalize(candidate)
             assert len(candidate.reduction_loops) == len(persistent)
         assert bool(rolled) == (not all(persistent))
+
+
+def test_a_search_sets_its_baseline_in_settings_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It is compiled for the arguments of that search.  Another binding of the kernel,
+    which has the same settings, can be searched meanwhile, in another thread."""
+    shared = Settings(backend="flydsl", autotune_benchmark_subprocess=True)
+    callers = copy.copy(shared)
+    args = (torch.empty(2, 8192),)
+
+    class Bound(MagicMock):
+        settings = property(lambda self: settings_here(shared))
+
+    def search(bound, args, configs):
+        assert bound.settings.autotune_baseline_fn is not None
+        assert not bound.settings.autotune_benchmark_subprocess
+        assert shared == callers
+        return SimpleNamespace(autotune=lambda: configs[0])
+
+    with cpu_render_target():
+        backend = FlyDSLBackend()
+        spec = ConfigSpec(backend=backend, target_device_capability=None)
+        spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=2))
+        spec.reduction_loops.append(ReductionLoopSpec(block_id=7, size_hint=8192))
+        env = SimpleNamespace(config_spec=spec, block_sizes=())
+        backend.register_reduction_loop_config_slots(env, 7, 8192)
+        monkeypatch.setattr(helion.autotuner, "FiniteSearch", search)
+        backend.autotune(Bound(config_spec=spec, env=env), args)
+    assert shared == callers
 
 
 @pytest.mark.parametrize("extents", [(8192, 768), (768, 8192)])

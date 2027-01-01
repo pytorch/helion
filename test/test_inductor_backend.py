@@ -8240,7 +8240,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             self.assertIn(
                 bound_kernel.kernel, [module.kernel for module in modules.values()]
             )
-            self.assertIs(bound_kernel.env.settings, bound_kernel.settings)
+            self.assertIs(bound_kernel.env.settings, bound_kernel.kernel.settings)
             # (the tuner process unloads the prelude's functions after the
             # search, which leaves the prelude no fingerprint)
             prelude = active_prelude()

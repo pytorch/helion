@@ -9,6 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from helion._process_state import temporary_cache_directory
+from helion._process_state import variable_here
 from helion.autotuner import HandoffAgentResult
 from helion.autotuner import HandoffBundle
 from helion.autotuner import HandoffCaseResult
@@ -313,6 +315,24 @@ def test_deadline_while_agent_works_has_no_extra_round(bundle, monkeypatch):
     assert calls == 2
     assert len(result.rounds) == 1 and result.rounds[0].accepted
     assert bundle.sources == {"kernel.py": "faster"}
+
+
+def test_agent_runs_outside_of_the_search(bundle, monkeypatch):
+    """What it compiles goes to the cache of the user."""
+    monkeypatch.setattr(
+        HandoffBundle, "evaluate", lambda workspace, **kwargs: evaluation(workspace, 10)
+    )
+    seen = []
+
+    def agent(request):
+        seen.append(variable_here("THE_CACHE_DIR_OF_A_BACKEND"))
+
+    with temporary_cache_directory("THE_CACHE_DIR_OF_A_BACKEND", "helion_a_test_"):
+        result = bundle.run_agent_rounds(agent, budget_seconds=30)
+        with pytest.raises(ValueError, match="must replace"):
+            bundle.run_agent(agent)
+    assert result.stop_reason == "agent_stopped"
+    assert seen == [None, None]
 
 
 def test_baseline_failure_does_not_call_agent(bundle, monkeypatch):

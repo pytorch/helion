@@ -17,6 +17,8 @@ import pytest
 import torch
 
 import helion
+from helion._process_state import temporary_cache_directory
+from helion._process_state import variable_here
 from helion._testing import DEVICE
 from helion._testing import _has_cute_dsl
 from helion._testing import onlyOn
@@ -622,13 +624,18 @@ def test_numerical_reference_preserves_original_mutation_and_aliases(
         bound, args, [helion.Config(block_sizes=[64]), helion.Config(block_sizes=[128])]
     )
     point = find_handoff(search)
-    bundle = build_handoff(
-        search,
-        point,
-        tmp_path / "bundle",
-        reference_fn=lambda x: x + 1.0,
-        repetitions=1,
-    )
+    seen = []
+
+    def reference(x: torch.Tensor) -> torch.Tensor:
+        # (What it compiles goes to the cache of the user.)
+        seen.append(variable_here("THE_CACHE_DIR_OF_A_BACKEND"))
+        return x + 1.0
+
+    with temporary_cache_directory("THE_CACHE_DIR_OF_A_BACKEND", "helion_a_test_"):
+        bundle = build_handoff(
+            search, point, tmp_path / "bundle", reference_fn=reference, repetitions=1
+        )
+    assert seen == [None]
     assert bundle.manifest["cases"][0]["reference_kind"] == "reference_fn"
     # The CLI replays the saved workload without the defining Helion kernel.
     _replay_bundle(bundle, tmp_path)

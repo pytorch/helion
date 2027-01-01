@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 import uuid
 
+from .._process_state import outside_of_searches
 from .handoff_evaluation import _artifact_path
 from .handoff_prompt import _evaluation_summary
 
@@ -228,7 +229,8 @@ def run_agent_rounds(
                 prompt, dict(incumbent_sources), feedback, deadline
             )
             try:
-                replacements = agent(request)
+                with outside_of_searches():
+                    replacements = agent(request)
             except Exception as exception:
                 stop_reason = "agent_error"
                 if log is not None:

@@ -16,6 +16,7 @@ import torch
 from torch._inductor.codegen.triton import TritonPrinter
 from torch._inductor.runtime.hints import DeviceProperties
 
+from ._process_state import variable_here
 from ._utils import triton_is_available
 
 # Whether the installed Inductor prints the floor, the ceiling and the
@@ -196,6 +197,15 @@ if triton_is_available():
             BaseBackend.get_arg_specialization = BaseBackend.get_tensor_specialization  # type: ignore[attr-defined]
 
     _ensure_backend_specialization_alias()
+
+    class _CacheDirectory(triton.knobs.env_str_callable_default):
+        """``triton.knobs.cache.dir``, but in the thread of a search that of the search."""
+
+        def __get__(self, obj: object, objclass: type[object] | None) -> str:
+            here = variable_here("TRITON_CACHE_DIR")
+            return super().__get__(obj, objclass) if here is None else here
+
+    vars(type(triton.knobs.cache))["dir"].__class__ = _CacheDirectory
 
     @functools.cache
     def get_triton_find_paths_if() -> Callable[..., object]:

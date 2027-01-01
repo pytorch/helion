@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import math
-import random
 from typing import TYPE_CHECKING
 
+from .._process_state import random_here as random
 from .base_search import PopulationBasedSearch
 from .base_search import PopulationMember
 from .base_search import performance

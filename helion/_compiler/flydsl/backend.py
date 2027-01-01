@@ -12,6 +12,7 @@ from typing import cast
 import torch
 
 from ... import exc
+from ..._process_state import with_own_settings
 from ..ast_extension import expr_from_string
 from ..backend import Backend
 from ..backend import BackendState
@@ -352,6 +353,7 @@ class FlyDSLBackend(Backend):
                     2048
                 )  # allow bn = W*256 for W in {1,2,4,8}; autotune restricts
 
+    @with_own_settings
     def autotune(
         self,
         bound_kernel: BoundKernel[Any],
@@ -482,18 +484,16 @@ class FlyDSLBackend(Backend):
 
         # Benchmark in-process: FlyDSL's JIT/HIP-stream state does not survive
         # the precompile/benchmark subprocess workers, so disable both paths.
-        # These describe a permanent flydsl capability (its JIT can NEVER use the
-        # subprocess workers), so they stay disabled for the bind -- not restored,
-        # unlike baseline_fn below. In-place mutation mirrors the base autotune().
+        # (In the settings of this search alone: ``with_own_settings``.)
         bound_kernel.settings.autotune_precompile = None
         bound_kernel.settings.autotune_benchmark_subprocess = False
 
         # The default config (used as autotune baseline) may carry a
         # reduction_loops chunk that OOBs for non-power-of-2 N; use the
         # persistent (looped-off) config as the baseline so the accuracy check
-        # compares against a safe reference. Unlike the two settings above this is
-        # a temporary per-autotune override, so restore it in the finally so it
-        # does not leak into a later explicit compile_config on the same bind.
+        # compares against a safe reference. It is compiled for these arguments,
+        # so restore it: an autotuner that searches another binding of the kernel
+        # next does so with the same copy of the settings.
         prev_baseline_fn = bound_kernel.settings.autotune_baseline_fn
         if prev_baseline_fn is None and rl_numels:
             safe_bs = (
