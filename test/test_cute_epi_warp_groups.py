@@ -588,13 +588,19 @@ def test_a_seed_of_64_rows_per_cta_keeps_the_unrolled_loop() -> None:
     assert UNROLLED_LOOP_HEADER in code and ROLLED_LOOP_HEADER not in code
     assert code == bound.to_code(helion.Config(**(dict(default.config) | UNROLLED)))
     assert REGISTER_FRAGMENT_SLICE.search(code.split(UNROLLED_LOOP_HEADER, 1)[1])
-    # The sigmoid alone on the same pair.
+    # The sigmoid alone on the same pair, which is one of its starting configs.
     plain = bind(sigmoid_single, rows=2048)
-    default = plain.config_spec.default_config()
-    assert default.config["block_sizes"] == [128, 256, 64]
-    assert repair.epi_subtile_loop_rows(state_of(plain), dict(default.config)) == 64
-    assert default.config.get(LOOP, "auto") == "auto"
-    code = plain.to_code(default)
+    spec = plain.config_spec
+    seed = next(
+        seed.config
+        for seed in spec.compiler_seed_configs
+        if seed.config["block_sizes"] == [128, 256, 64]
+        and seed.config.get("tcgen05_cluster_m") == 2
+    )
+    config = helion.Config.from_dict(spec.autotune_reference_config().config | seed)
+    assert repair.epi_subtile_loop_rows(state_of(plain), dict(config.config)) == 64
+    assert config.config.get(LOOP, "auto") == "auto"
+    code = plain.to_code(config)
     assert UNROLLED_LOOP_HEADER in code and ROLLED_LOOP_HEADER not in code
 
 

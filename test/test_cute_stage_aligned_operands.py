@@ -659,6 +659,31 @@ def test_a_small_operand_stays_if_its_copy_cannot_help() -> None:
     assert not _staging_statements(_bind(bmm_into, a, b, b[:, :50]))
 
 
+def test_a_small_operand_of_few_rows_stays_if_threads_multiply() -> None:
+    def magnitudes(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+        for tile_m, tile_n in hl.tile(out.shape):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(a.size(1)):
+                acc += (a[tile_m, tile_k] @ b[tile_k, tile_n]).abs()
+            out[tile_m, tile_n] = acc
+
+    def magnitudes_by_name(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+        for tile_m, tile_n in hl.tile(out.shape):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(a.size(1)):
+                acc += torch.mm(a[tile_m, tile_k], b[tile_k, tile_n]).abs()
+            out[tile_m, tile_n] = acc
+
+    a = torch.empty((32, 8192), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((8192, 12), dtype=a.dtype, device=CPU_DEVICE)
+    assert _staging_statements(_bind(_ordinary_gemm, a, b)) == [
+        "b = torch.constant_pad_nd(b, [0, 52])[:, :12]"
+    ]
+    out = torch.empty((32, 12), device=CPU_DEVICE)
+    for kernel in (magnitudes, magnitudes_by_name):
+        assert not _staging_statements(_bind(kernel, a, b, out))
+
+
 @pytest.mark.parametrize("impl", ["auto", "universal"])
 def test_a_small_operand_stays_without_a_tcgen05_mma(
     impl: str, monkeypatch: pytest.MonkeyPatch

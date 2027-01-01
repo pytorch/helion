@@ -399,24 +399,28 @@ def test_plain_gemm_prefetches_every_tma_descriptor_once(
     assert d_prefetch < source.index("cute.copy(tcgen05_tma_store_atom")
 
 
-def test_a_split_k_default_is_exported_with_its_exchanges_store_atom(
+def test_a_split_k_config_is_exported_with_its_exchanges_store_atom(
     tmp_path: Path,
 ) -> None:
-    """The default config of bf16 ``[8, 4096] @ [4096, 4096]`` splits K
+    """A starting config of bf16 ``[8, 4096] @ [4096, 4096]`` splits K
     across four CTAs of a flat grid, and the last CTA of their exchange
     writes the reduced total back into TMEM through
     ``_cute_tmem_store_atom``.  An exact static export keeps that import
     beside the launcher's, as it keeps the prologue runtime's
     (``CuteBackend.aot_runtime_imports``): it was refused as an unsupported
-    Helion import, so this GEMM's default could not be exported.  A dynamic
+    Helion import, so this config could not be exported.  A dynamic
     dispatcher keeps its helper restrictions and refuses the atom."""
     m, k, n = 8, 4096, 4096
     bound = _bind(torch.bfloat16, (m, n, k))
     with bound.env:
-        default = bound.config_spec.default_config()
-    assert default.config["pid_type"] == "flat"
-    assert default.config["tcgen05_split_k"] == 4
-    code = bound.to_code(default)
+        base = bound.config_spec.autotune_reference_config().config
+    seed = next(
+        seed.config
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.config.get("tcgen05_split_k") == 4
+        and seed.config.get("pid_type") == "flat"
+    )
+    code = bound.to_code(helion.Config.from_dict(base | seed))
     (atom,) = (
         line
         for line in code.splitlines()

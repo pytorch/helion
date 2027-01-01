@@ -2690,6 +2690,9 @@ def _lossy_cast_recurrence(k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
 
 
 def _bind_fn(fn: object, args: tuple[object, ...], **settings: object) -> BoundKernel:
+    """``fn`` with the axes that it is written with: a search gives a one-line product a
+    loop over K (``full_slice_matmul``), which these MMAs do not need."""
+    settings.setdefault("cute_structural_policy", None)
     return helion.kernel(fn, backend="cute", static_shapes=True, **settings).bind(args)  # type: ignore[arg-type]
 
 
@@ -9468,11 +9471,12 @@ def test_a_half_addmm_into_an_fp32_accumulator_is_a_dot() -> None:
     # here), so the binding is a producer launch plus a plain-load consumer
     # with no fused owner; at 128 rows the fused owner keeps it. The fused
     # analysis below is pinned on the same program with the rewrite off.
-    materialized = _bind_fn(_accumulating_addmm, _accumulating_addmm_inputs())
+    auto = {"cute_structural_policy": "auto"}
+    materialized = _bind_fn(_accumulating_addmm, _accumulating_addmm_inputs(), **auto)
     assert cute_env_state(materialized.env).fission_plan is not None
     assert materialized.config_spec.cute_mma_dag is None
     assert materialized.config_spec.tcgen05.search_enabled is True
-    one_tile = _bind_fn(_accumulating_addmm, _accumulating_addmm_inputs(k=128))
+    one_tile = _bind_fn(_accumulating_addmm, _accumulating_addmm_inputs(k=128), **auto)
     assert cute_env_state(one_tile.env).fission_plan is None
     assert one_tile.config_spec.cute_mma_dag is not None
     bound = _bind_fn(

@@ -1379,6 +1379,40 @@ def mma_dag_takes_row(extent: int) -> bool:
     return extent > 0 and not extent & (extent - 1) and extent % MMA_DAG_K_STEP == 0
 
 
+# The longest K of which each small matrix of a batch reads the whole at once.
+SMALL_MATRIX_WHOLE_K_MAX = 128
+
+
+def is_small_matrix(m: int, n: int, k: int) -> bool:
+    """Whether an ``m`` x ``n`` product of ``k`` steps fills no part of a tile of the
+    tensor cores well: fewer than 64 rows, and fewer than 128 columns or steps."""
+    return m < 64 and (n < 128 or k < 128)
+
+
+def small_matrix_reads_k_whole(m: int, n: int, k: int, dtype: torch.dtype) -> bool:
+    """Whether the warp MMAs compute each matrix of a batch of 16-bit products
+
+        out[b, m, n] = torch.bmm(x[b, m, :], y[b, :, n])
+
+    in less time than the tensor cores compute it in a loop over K: small ones with a
+    short K.  After a search on GB300, in microseconds, B x M x N x K:
+
+                             warp MMAs    tensor cores
+          8 x  56 x  56 x 32      2.05            2.56
+        512 x  32 x 128 x 64      4.10            8.72
+         64 x  64 x  64 x 64      2.56            2.05
+        192 x 128 x 128 x 64      5.13            3.08
+    """
+    from .tcgen05.search_plan import tcgen05_min_n
+
+    return (
+        is_small_matrix(m, n, k)
+        and n >= tcgen05_min_n(dtype)
+        and k <= SMALL_MATRIX_WHOLE_K_MAX
+        and mma_dag_takes_row(k)
+    )
+
+
 def mma_dag_padded_row(extent: int) -> int:
     """The row cute_mma_dag computes a reduction row of ``extent`` elements
     over when it does not take the row as it is (``mma_dag_takes_row``): the

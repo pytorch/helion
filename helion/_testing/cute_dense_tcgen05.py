@@ -20,6 +20,9 @@ from .cute_population_contracts import _cpu_target
 import helion
 from helion._compiler import compile_environment
 from helion._compiler.cute import target_facts
+from helion._compiler.cute.autotune.heuristics.cute_product_tile import (
+    CuteProductTileHeuristic,
+)
 from helion._hardware import HardwareInfo
 import helion.language as hl
 
@@ -132,6 +135,14 @@ def tcgen05_overlay_base(spec: ConfigSpec) -> dict[str, object]:
     if default.config.get("cute_matmul_family", "tcgen05") != "tcgen05":
         default = spec._base_default_config()
     return dict(default.config)
+
+
+@contextmanager
+def without_product_tile_default() -> Generator[None, None, None]:
+    """Keep the defaults that other rules have for products, such as the pairs of
+    ``cute_tcgen05_default``, also where ``cute_product_tile`` has a faster tile."""
+    with patch.object(CuteProductTileHeuristic, "promote_seed_to_default", False):
+        yield
 
 
 def _wrapper_plan_assignments(

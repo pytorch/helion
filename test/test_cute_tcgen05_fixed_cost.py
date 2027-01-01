@@ -507,14 +507,15 @@ def test_small_grid_default_splits_k_without_a_skinny_side() -> None:
     assert tile["tcgen05_split_k"] > 1, tile
 
 
-def test_small_grid_default_keeps_batched_gemms() -> None:
-    # A batched skinny grid (16 x 64x256x4096) is off the split-K surface and
-    # was not measured with the persistent one-CTA tile: it keeps the flat
-    # base default.
+def test_small_grid_default_of_a_batch_takes_narrow_tiles() -> None:
+    # A batched skinny grid (16 x 64x256x4096) is off the split-K surface: tiles
+    # of 32 columns give each SM one (GB300: 9.85 us, cuBLAS 9.54, and 80.6 on
+    # the flat 64x16x16 tile).
     bound = bind_bmm((16, 64, 256, 4096), torch.bfloat16)
     with bound.env:
         config = bound.config_spec.default_config().config
-    assert config["pid_type"] == "flat", config
+    assert config["pid_type"] == "persistent_interleaved", config
+    assert config["block_sizes"] == [1, 64, 32, 64], config
 
 
 # --------------------------------------------------------------------------

@@ -1052,8 +1052,8 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             2,
             shape=(32, 32),
             inputs_fn=lambda: [
-                torch.randn(32, 64, device=DEVICE, dtype=torch.float32),
-                torch.randn(64, 32, device=DEVICE, dtype=torch.float32),
+                torch.randn(32, 256, device=DEVICE, dtype=torch.float32),
+                torch.randn(256, 32, device=DEVICE, dtype=torch.float32),
             ],
             rtol=1e-2,
             atol=1e-2,

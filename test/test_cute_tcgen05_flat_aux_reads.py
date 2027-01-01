@@ -23,6 +23,7 @@ from helion._testing.cute_dense_tcgen05 import mask_mm_into
 from helion._testing.cute_dense_tcgen05 import one_plus_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import residual_mm_into
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion._testing.cute_offline import compile_offline
 from helion._testing.cute_sass import skip_unless_nvdisasm_runs
 import helion.language as hl
@@ -48,6 +49,7 @@ def _args(
     return a, b, *operands, torch.empty(rows, columns, dtype=torch.bfloat16)
 
 
+@without_product_tile_default()
 def _render(
     kernel: Kernel[Any], args: tuple[torch.Tensor, ...], **config: object
 ) -> tuple[BoundKernel[object], str]:

@@ -138,7 +138,7 @@ def check_headwide_native(
     )
 
 
-@helion.kernel(backend="cute", static_shapes=True)
+@helion.kernel(backend="cute", static_shapes=True, cute_structural_policy=None)
 def fixed_root_matmul(
     a: torch.Tensor, b: torch.Tensor, block: hl.constexpr
 ) -> torch.Tensor:

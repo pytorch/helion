@@ -4,14 +4,19 @@ CTA pairs (``search_plan``'s tall narrow-N carrier,
 ``facts.narrow_n_pair_gemm``): the pair's TMA store clips the tile at N, its
 seeds take the aligned width that covers N and the 128x128 stream pair, and
 its default takes the aligned pair where 80, 96 or 112 columns cover N (a
-wider N such as 120 keeps the flat base default)."""
+wider N such as 120 starts from the 256x128 pair of ``cute_product_tile``)."""
 
 from __future__ import annotations
+
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.cute.autotune.heuristics.cute_product_tile import (
+    CuteProductTileHeuristic,
+)
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
@@ -79,8 +84,13 @@ def test_a_tall_narrow_gemm_runs_one_pair_tile_across_n() -> None:
 def test_a_short_or_unaligned_narrow_gemm_keeps_off_the_pairs() -> None:
     # 2048 rows fill no wave of 128-row pair tiles: the power-of-two floor's
     # 64-wide tiles. 85 columns are 170-byte rows no TMA store addresses:
-    # the carrier on one CTA (the staged bulk store's), no pair.
-    with gb300_target(), forbid_cuda_work():
+    # the carrier on one CTA (the staged bulk store's), no pair. (The starting
+    # configs of ``cute_product_tile`` count waves of their own.)
+    with (
+        gb300_target(),
+        forbid_cuda_work(),
+        patch.object(CuteProductTileHeuristic, "get_seed_configs", return_value=[]),
+    ):
         for m, n, ceiling in ((2048, 88, 64), (51200, 85, 128)):
             spec = _cpu_spec(m, 256, n)
             assert _n_tile_ceiling(spec) == ceiling
@@ -106,26 +116,27 @@ def matmul_if(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def test_the_aligned_pair_default_needs_a_width_and_no_device_if() -> None:
-    # 120 columns: no aligned width under 128 covers them (80, 96, 112),
-    # and a contraction under a device ``if`` compiles on the flat tile
-    # alone: both keep the base default, a flat one-CTA tile.
+    # 120 columns: no aligned width under 128 covers them (80, 96, 112), so
+    # the pair has 128 (``cute_product_tile``). A contraction under a device
+    # ``if`` compiles on the flat tile alone and keeps the base default, a
+    # flat one-CTA tile.
     with gb300_target(), forbid_cuda_work():
-        defaults = [
-            dict(_cpu_spec(51200, 256, 120).default_config().config),
-            dict(
-                matmul_if._bind_isolated(
-                    (
-                        torch.empty(51200, 256, dtype=torch.bfloat16),
-                        torch.empty(88, 256, dtype=torch.bfloat16).t(),
-                    )
+        wide = dict(_cpu_spec(51200, 256, 120).default_config().config)
+        flat = dict(
+            matmul_if._bind_isolated(
+                (
+                    torch.empty(51200, 256, dtype=torch.bfloat16),
+                    torch.empty(88, 256, dtype=torch.bfloat16).t(),
                 )
-                .config_spec.default_config()
-                .config
-            ),
-        ]
-    for default in defaults:
-        assert default.get("tcgen05_cluster_m", 1) == 1
-        assert default.get("pid_type", "flat") == "flat"
+            )
+            .config_spec.default_config()
+            .config
+        )
+    assert wide["block_sizes"] == [256, 128, 64]
+    assert wide["tcgen05_cluster_m"] == 2
+    assert not wide.get("tcgen05_tile_n")
+    assert flat.get("tcgen05_cluster_m", 1) == 1
+    assert flat.get("pid_type", "flat") == "flat"
 
 
 @pytest.mark.cuda

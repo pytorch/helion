@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
+from typing import Literal
 
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 
@@ -265,6 +266,14 @@ class CuteTcgen05Config:
             None,
         )
         self.matmul_input_dtype: torch.dtype | None = None
+        # What the epilogue of the product reads beside its tile, which it stores once
+        # (``search_surface._cute_tcgen05_epilogue_operands``).
+        self.epilogue_operands: Literal["none", "vectors", "other"] = "other"
+        # From one row of A, and of B, to the next (``CuteTcgen05SearchPlan``).
+        self.operand_row_bytes: tuple[int | None, int | None] = (None, None)
+        # Whether one CTA's persistent program may take tiles that do not divide M, N or
+        # K of the product (``facts.one_cta_clips``).
+        self.one_cta_clips = False
         # True when RHS is K-major and codegen admits TMA B loading
         # (both operands aligned directly or by a copy, or col-major A
         # using cp.async with TMA B).
@@ -708,6 +717,9 @@ class CuteTcgen05Config:
             tuple[int, int, int, int, int, int, int, int, int | None] | None
         ) = None
         self.tcgen05_min_search_m: int = 64
+        # A small matrix (``search_plan``'s ``is_small_matrix``), of which a provided
+        # config keeps its tiles.
+        self.matmul_is_small: bool = False
         self.tcgen05_min_search_n: int = 8
         # A 16-bit output-edge GEMM (ragged M or N, K whole) admitted to the
         # persistent and CtaGroup.TWO schedules; persistent cluster_m=1 runs

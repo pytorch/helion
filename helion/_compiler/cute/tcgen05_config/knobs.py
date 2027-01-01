@@ -164,6 +164,10 @@ class Tcgen05ClusterM2SearchConstraints(NamedTuple):
     # k-block (``search_plan.enable_cute_tcgen05_search``; ``cute_mma``'s
     # ``_ragged_batched_pair_config``).
     k_tail: bool = False
+    # When True, the CTA pairs take tiles that do not divide M, N or K: their loads
+    # zero-fill the last ones and their stores clip them (fp32 GEMMs and 16-bit ones
+    # whose rows are not whole cache lines, ``search_plan._pairs_clip``).
+    clips: bool = False
 
 
 class Tcgen05AbStagesThreeSearchConstraints(NamedTuple):

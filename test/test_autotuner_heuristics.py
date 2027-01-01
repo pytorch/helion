@@ -4609,6 +4609,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_carried_fold",
     "cute_shared_load_lane_jam",
     "cute_window_span_seeds",
+    "cute_product_tile",
 )
 
 

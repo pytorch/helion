@@ -1066,8 +1066,9 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         # be seeded alongside the canonical family: bk=64 with the ab=6
         # pipeline (nvjet's 64x6 staging), once for the CLC cluster_n=1 seed,
         # once each for the static-persistent 2x2 multicast seed, its
-        # moderate-grid fallback-cluster twin, and its 2x1 twin, and once for
-        # the direct-entry (FFI) seed.
+        # moderate-grid fallback-cluster twin, and its 2x1 twin, once for
+        # the direct-entry (FFI) seed, and once for the tile that the product
+        # is computed fastest in (``cute_product_tile``).
         deep_seeds = [
             seed
             for seed in cluster_m2_seeds
@@ -1076,11 +1077,11 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         ]
         self.assertEqual(
             sorted(seed.get("tcgen05_cluster_n", 1) for seed in deep_seeds),
-            [1, 1, 1, 2, 2],
+            [1, 1, 1, 1, 2, 2],
         )
         for seed in deep_seeds:
             self.assertEqual(seed["tcgen05_ab_stages"], 6)
-            self.assertEqual(seed["tcgen05_c_stages"], 2)
+            self.assertEqual(seed.get("tcgen05_c_stages", 2), 2)
         # M-paired block_m=512 seeds keep the baseline ab=2 at bk=128: the
         # doubled A staging leaves no headroom for a deeper AB pipeline
         # there. The 64-wide deep ring of the same tile halves the per-stage
@@ -1521,11 +1522,14 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         )
         # The compact paired family's seeds (the aligned-N family, which
         # seeds its own physical tile and raster -- here the 96-wide tile
-        # behind the 128 carrier -- is left out).
+        # behind the 128 carrier -- is left out, and so is the 128-wide tile
+        # of ``cute_product_tile``, which N clips).
         seeds = [
             seed
             for seed in spec.compiler_seed_configs
-            if seed.get("tcgen05_cta_group") == "two" and not seed.get("tcgen05_tile_n")
+            if seed.get("tcgen05_cta_group") == "two"
+            and not seed.get("tcgen05_tile_n")
+            and seed["block_sizes"][1] != 128
         ]
         self.assertTrue(seeds)
         generation = spec.create_config_generation()
@@ -1618,9 +1622,9 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
             bound = fresh(cute_matmul_mma).bind(args)
         spec = bound.config_spec
         self.assertTrue(spec.tcgen05.search_enabled)
-        self.assertEqual([x.max_size for x in spec.block_sizes], [128, 256, 128])
+        # (256 rows: a pair that clips its tiles)
+        self.assertEqual([x.max_size for x in spec.block_sizes], [256, 256, 128])
         self.assertEqual(spec.tcgen05.cluster_m_search_choices, (1, 2))
-        self.assertNotIn("persistent_blocked", spec.allowed_pid_types)
         self.assertIn("persistent_interleaved", spec.allowed_pid_types)
         flat_fields = spec._flat_fields()
         self.assertIn("pid_type", flat_fields)
@@ -1634,15 +1638,19 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
                 constraints,
             )
         )
-        # The deep-AB family admits bk=64 on the edge/K-tail family; other
-        # K tiles stay out of the validated set.
         self.assertTrue(
             repair.cluster_m2_bk_is_valid(
                 TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
                 constraints,
             )
         )
-        self.assertFalse(repair.cluster_m2_bk_is_valid(32, constraints))
+        # Pairs that clip their tiles take any K tile that K fills once. Without
+        # them the family has the two above and the narrow one.
+        self.assertTrue(constraints.clips)
+        self.assertTrue(repair.cluster_m2_bk_is_valid(32, constraints))
+        self.assertFalse(repair.cluster_m2_bk_is_valid(8192, constraints))
+        family = constraints._replace(clips=False)
+        self.assertFalse(repair.cluster_m2_bk_is_valid(32, family))
 
     def test_tcgen05_edge_tile_detection_skips_unknown_dims(self) -> None:
         config_spec = SimpleNamespace(

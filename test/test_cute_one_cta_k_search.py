@@ -462,9 +462,10 @@ def test_edge_family_cluster_repair_keeps_the_kernels_k_bounds() -> None:
     # The edge family's cluster_m=2 repair and its 128-row pair projection
     # move a sampled K tile the family does not run onto its own (128 deep);
     # a kernel whose K block size is bounded at 32
-    # (hl.register_block_size(32, 32)) keeps the one-CTA tile instead: most
-    # samples became 128-deep 128x128 or 256x256 pairs before. (The
-    # registered K block size is the kernel's first block size.)
+    # (hl.register_block_size(32, 32)) keeps its own: most samples became
+    # 128-deep 128x128 or 256x256 pairs before. (The registered K block size is
+    # the kernel's first block size.) The pairs of a plain product, which clip
+    # their tiles, run 32 deep too.
     with cpu_codegen_target(), forbid_cuda_work():
         a = torch.empty((1000, 1000), dtype=torch.bfloat16)
         b = torch.empty((1000, 1000), dtype=torch.bfloat16).T
@@ -474,7 +475,7 @@ def test_edge_family_cluster_repair_keeps_the_kernels_k_bounds() -> None:
         gen = ConfigGeneration(spec)
         samples = [gen.unflatten(gen.random_flat()).config for _ in range(200)]
         assert all(sample["block_sizes"][0] == 32 for sample in samples)
-        assert all(sample.get("tcgen05_cluster_m", 1) == 1 for sample in samples)
+        assert {sample.get("tcgen05_cluster_m", 1) for sample in samples} == {1, 2}
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -539,10 +540,8 @@ def test_one_cta_m_repairs_keep_a_registered_m_range(
     # The one-CTA repairs project a 256-row sample onto the one-CTA MMA's 128
     # rows, but not below the M range a kernel registered: the repaired
     # sample keeps M=256, so strict normalization leaves it as it is. At 4096
-    # the M search fragment is the registered [256, 256]. bf16 1000^3 is
-    # ragged in M and N, so the search caps M at 128, under the registered
-    # minimum, and the fragment reads [128, 128] (a one-CTA persistent sample
-    # is flattened there, and the flat repair judges it).
+    # the M search fragment is the registered [256, 256], and at bf16 1000^3,
+    # ragged in M and N, as well: the pairs of a plain product clip their tiles.
     with cpu_codegen_target(), forbid_cuda_work():
         bound = _m_bound_mm._bind_isolated(
             tuple(torch.empty((extent, extent), dtype=torch.bfloat16) for _ in range(3))
@@ -550,7 +549,7 @@ def test_one_cta_m_repairs_keep_a_registered_m_range(
         spec = bound.config_spec
         fragments = facts._matmul_block_fragments(spec._cute_tcgen05_config)
         assert fragments is not None
-        assert fragments[0].high == (256 if extent == 4096 else 128)
+        assert fragments[0].high == 256
         config = {
             "block_sizes": [256, 128, 64],
             "pid_type": pid_type,

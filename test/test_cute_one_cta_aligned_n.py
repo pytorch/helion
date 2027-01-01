@@ -236,7 +236,7 @@ def test_explicit_config_keeps_one_cta_per_cluster() -> None:
 def test_codegen_renders_the_physical_width_with_an_n_edge() -> None:
     # 14336 = 149 x 96 + 32: 150 persistent tiles, the last one 32 columns
     # wide, whose B box the producer issues whole (TMA zero-fills the rows
-    # past N) and whose 64-row tile stores through the registers.
+    # past N) and whose TMA store leaves out the columns past N.
     bound = _bind(64, 14336, 4096)
     body = kernel_body(bound.to_code(_config(96)))
     assert "CtaGroup.ONE, (64, 96)" in body
@@ -245,7 +245,8 @@ def test_codegen_renders_the_physical_width_with_an_n_edge() -> None:
     assert "PipelineTmaUmma.create(num_stages=10" in body
     assert "(14336 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1" in body
     assert "tile_offset_1 < cutlass.Int32(14336)" in body
-    assert "cute.nvgpu.CopyR2GOp()" in body
+    assert "tcgen05_tma_store_atom" in body
+    assert "cute.nvgpu.CopyR2GOp()" not in body
 
 
 @pytest.mark.usefixtures("gb300")

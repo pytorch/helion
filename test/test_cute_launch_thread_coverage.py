@@ -10,6 +10,8 @@ import torch
 
 import helion
 from helion._compiler.cute.backend import _reject_launch_unfit_for_shared_reductions
+from helion._testing import default_cute_mma_support
+from helion._testing import patch_cute_mma_support
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_target
@@ -788,28 +790,30 @@ def test_mma_sibling_cannot_drop_a_k_split_dots_lanes() -> None:
     # kernel's 16 x 16 x 16 lanes; the second root's 4 x 4 tile runs the
     # universal MMA. 4096 threads exceed the block, and the launch fell back
     # to block=(16, 16, 1): 256 threads for a fold over 4096 lanes, with the
-    # truncation check lifted by the sibling's cute.gemm.
+    # truncation check lifted by the sibling's cute.gemm. (On the tensor cores
+    # both roots would have a program of their own.)
     kernel = helion.kernel(
         two_transposed_gemm_roots,
         backend="cute",
         static_shapes=True,
         autotune_effort="none",
     )
-    bound = kernel._bind_isolated(
-        (
-            torch.empty((64, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
-            torch.empty((64, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
-            torch.empty((16, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
-        )
-    )
     config = helion.Config(
         block_sizes=[16, 16, 16, 4, 4, 16], num_threads=[8, 0, 8, 0, 0, 16]
     )
-    with pytest.raises(
-        helion.exc.BackendUnsupported,
-        match=r"groups of 4096 lanes but the launch block \(16, 16, 1\) runs 256",
-    ):
-        bound.to_code(config)
+    with patch_cute_mma_support(default_cute_mma_support(tcgen05_f16bf16=False)):
+        bound = kernel._bind_isolated(
+            (
+                torch.empty((64, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
+                torch.empty((64, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
+                torch.empty((16, 256), device=CPU_DEVICE, dtype=torch.bfloat16),
+            )
+        )
+        with pytest.raises(
+            helion.exc.BackendUnsupported,
+            match=r"groups of 4096 lanes but the launch block \(16, 16, 1\) runs 256",
+        ):
+            bound.to_code(config)
 
 
 def _two_products(

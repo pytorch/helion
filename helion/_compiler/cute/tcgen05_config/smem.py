@@ -1601,22 +1601,24 @@ def one_cta_odd_row_bulk_shape(
 def odd_row_bulk_ab_stage_limit(
     state: CuteTcgen05Config, *, bm: int, bn: int, bk: int
 ) -> int:
-    """The deepest AB ring of ``one_cta_odd_row_bulk_shape``'s tile that
-    leaves SMEM for its staged tile, or 0: a deeper ring leaves the tile on
-    the predicated SIMT store (51200x85x256's 128x128x64 tile at four
-    stages: 8.26 us beside the staged tile, 47.8 at a ring with no room for
-    it). The tile packs ``bm`` rows of N columns for a fresh destination's
-    bulk copy, and pads each of ``bn`` columns' rows by 16 bytes for any
-    other destination's row-by-row store (``store_epilogue``'s
-    ``_staged_simt_store_lines``)."""
+    """The deepest AB ring of a one-CTA tile that leaves SMEM for its staged
+    tile, where no TMA store addresses the output's rows, or 0: a deeper ring
+    leaves the tile on the predicated SIMT store (51200x85x256's 128x128x64
+    tile at four stages: 8.26 us beside the staged tile, 47.8 at a ring with
+    no room for it). The tile packs ``bm`` rows of N columns for a fresh
+    destination's bulk copy, which takes whole tiles of rows that one N tile
+    covers, and pads each of ``bn`` columns' rows by 16 bytes for any other
+    row-by-row store (``store_epilogue``'s ``_staged_simt_store_lines``)."""
     extents = state.matmul_compile_time_static_extents
     staging = state.matmul_output_staging
-    assert extents is not None and staging is not None
+    dtype = state.matmul_input_dtype
+    assert extents is not None and staging is not None and dtype is not None
     itemsize, bulk_rows = staging
-    n = cast("int", extents[1])
-    staged_bytes = (
-        bm * n * itemsize if bulk_rows else bm * (bn + 16 // itemsize) * itemsize
-    )
+    m, n, _k = cast("tuple[int, int, int]", extents)
+    if bulk_rows and n <= bn and m % bm == 0:
+        staged_bytes = bm * n * itemsize
+    else:
+        staged_bytes = bm * (bn + 16 // itemsize) * itemsize
     return next(
         (
             depth
@@ -1627,7 +1629,7 @@ def odd_row_bulk_ab_stage_limit(
                 bm=bm,
                 bn=bn,
                 bk=bk,
-                dtype_bytes=2,
+                dtype_bytes=dtype.itemsize,
                 ab_stages=depth,
                 acc_stages=2,
                 cluster_m=1,

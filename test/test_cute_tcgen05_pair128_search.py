@@ -138,13 +138,13 @@ def test_a_grid_of_256_row_pairs_keeps_the_pair_family_as_is() -> None:
 
 def test_a_half_machine_of_256_row_pairs_keeps_the_edge_family_on_them() -> None:
     # 5000^3 is ragged (the edge family runs), but its 400 pairs of 256x256
-    # put a CTA on every SM: the 128-row pair brings nothing and is not
-    # admitted.
+    # put a CTA on every SM: the 128-row pair brings nothing and the family
+    # has none. (A sampled one stays: the pairs of a plain product clip.)
     with _sm100_target():
         bound = _bind(5000, 5000, 5000)
         tcgen05 = bound.config_spec._cute_tcgen05_config
         assert 2 in tcgen05.cluster_m_search_choices
-        assert not repair.plain_pair128_admitted(tcgen05)
+        assert repair.plain_pair128_widths(tcgen05) == ()
 
 
 def test_fp8_and_exact_shape_epilogues_keep_the_256_row_pair() -> None:
@@ -697,15 +697,18 @@ def test_edge_family_runs_the_64_wide_pair_over_a_k_tail_on_a_half_empty_grid() 
             )
             assert normalized.config["tcgen05_l2_policy_b"] == "evict_first"
             assert normalized.config["tcgen05_l2_policy_a"] == "none"
-        # A sampled 128-wide pair is projected onto the 64-wide pair, its 2x2
-        # cluster kept.
-        sample = {**copy.deepcopy(narrow[2].config), "block_sizes": [128, 128, 64]}
-        normalized = gen.unflatten(gen.flatten(helion.Config(**sample))).config
-        assert normalized["block_sizes"][:3] == [128, 64, 64]
-        assert normalized["tcgen05_cluster_n"] == 2
+        # A sampled 32-wide pair is projected onto the 64-wide pair, its 2x2
+        # cluster kept, and a 128-wide one stays: a plain product's pairs clip.
+        for width, kept in ((32, 64), (128, 128)):
+            sample = copy.deepcopy(narrow[2].config)
+            sample["block_sizes"] = [128, width, 64]
+            normalized = gen.unflatten(gen.flatten(helion.Config(**sample))).config
+            assert normalized["block_sizes"][:3] == [128, kept, 64]
+            assert normalized["tcgen05_cluster_n"] == 2
         # The gate admits the family for its 64-wide pairs alone: no 256-row
-        # pair seeds (the 256x256 edge seed and its 2x2 twin), and no sample
-        # leaves the one-CTA tiles but for the 64-wide pair.
+        # pair seeds (the 256x256 edge seed and its 2x2 twin), and a sample
+        # leaves the one-CTA tiles only for a pair of 128 rows, which clips its
+        # tiles where it is wider.
         assert constraints.edge_pair128_only
         assert not any(
             seed.config["block_sizes"][0] == 256
@@ -714,7 +717,8 @@ def test_edge_family_runs_the_64_wide_pair_over_a_k_tail_on_a_half_empty_grid() 
         )
         for config in _samples(gen, 200):
             if config.get("tcgen05_cluster_m", 1) == 2:
-                assert config["block_sizes"][:2] == [128, 64]
+                assert config["block_sizes"][0] == 128
+                assert config["tcgen05_cta_group"] == "two"
         # An auxiliary epilogue (Inductor's addmm bias row) runs no 128-row
         # pair: it stays under the gate, on one-CTA tiles.
         a, b, out = bf16_mm_args(128, 4096, 1000, rhs_k_major=False)
@@ -771,7 +775,7 @@ def test_edge_family_runs_the_64_wide_pair_over_a_k_tail_on_a_half_empty_grid() 
         tall = plain_mm_into._bind_isolated(
             bf16_mm_args(16384, 64, 1000, rhs_k_major=False)
         )
-        assert tall.config_spec._cute_tcgen05_config.cluster_m_search_choices == (1,)
+        assert repair.plain_pair128_widths(tall.config_spec._cute_tcgen05_config) == ()
         # A grid whose 64-wide pairs would take more than one wave keeps the
         # family's 128-wide pair alone (1000^2 x 1000: 8 x 16 = 128 pairs).
         wide = plain_mm_into._bind_isolated(bf16_mm_args(1000, 1024, 1000))
@@ -910,15 +914,14 @@ def test_unbatched_pair128_m_edge_admitted_and_seeded() -> None:
                         assert cfg.config["block_sizes"][:2] == [128, 64]
                         assert cfg.config["tcgen05_cluster_m"] == 2
         # Non-16B-aligned col-major output (8204 * 2 = 16408 % 16 != 0) keeps
-        # unbatched_pair128_m_edge off, preserves flat pid_types and 128-deep K
-        # tiles (K = 576 = 9 x 64), and stays valid across random samples.
+        # unbatched_pair128_m_edge off, preserves 128-deep K tiles (K = 576 =
+        # 9 x 64), and stays valid across random samples.
         a = torch.empty((64, 576), dtype=torch.bfloat16)
         w = torch.empty((8204, 576), dtype=torch.bfloat16)
         bound = _transposed_mm._bind_isolated((a, w.t()))
         state = bound.config_spec._cute_tcgen05_config
         assert not state.unbatched_pair128_m_edge
         assert not surface.paired_pipeline_search_enabled(state)
-        assert state.allowed_pid_types == ("flat",)
         k_frag = facts._matmul_block_fragments(state)
         assert k_frag is not None and k_frag[2].high == 128
         assert bound.config_spec.default_config().config["tcgen05_cluster_m"] == 1
@@ -927,7 +930,7 @@ def test_unbatched_pair128_m_edge_admitted_and_seeded() -> None:
             cfg = gen.random_config()
             assert cfg.config["tcgen05_cluster_m"] == 1
         # Misaligned base pointer (storage_offset == 0, data_ptr % 16 == 2)
-        # fails the bound TensorMap proof and preserves flat pid_types + K=128.
+        # fails the bound TensorMap proof and preserves K=128.
         a_m, b_m, _ = bf16_mm_args(8200, 64, 576)
         mis_out = torch.from_dlpack(
             torch.empty(8200 * 64 + 1, dtype=torch.bfloat16)[1:]
@@ -938,7 +941,6 @@ def test_unbatched_pair128_m_edge_admitted_and_seeded() -> None:
         ).config_spec._cute_tcgen05_config
         assert not mis_state.unbatched_pair128_m_edge
         assert not surface.paired_pipeline_search_enabled(mis_state)
-        assert mis_state.allowed_pid_types == ("flat",)
         mis_k_frag = facts._matmul_block_fragments(mis_state)
         assert mis_k_frag is not None and mis_k_frag[2].high == 128
         # Same misaligned base pointer with fixed K (block_size=64) binds cleanly,
@@ -947,12 +949,10 @@ def test_unbatched_pair128_m_edge_admitted_and_seeded() -> None:
             (a_m, b_m, mis_out)
         ).config_spec._cute_tcgen05_config
         assert not fixed_k_state.unbatched_pair128_m_edge
-        assert fixed_k_state.allowed_pid_types == ("flat",)
         bounded_k_state = _bounded_k_mm_into._bind_isolated(
             (a_m, b_m, mis_out)
         ).config_spec._cute_tcgen05_config
         assert not bounded_k_state.unbatched_pair128_m_edge
-        assert bounded_k_state.allowed_pid_types == ("flat",)
         bounded_k_frag = facts._matmul_block_fragments(bounded_k_state)
         assert bounded_k_frag is not None and bounded_k_frag[2].high == 64
         # Members loops (member_count > 1) keep unbatched_pair128_m_edge off
@@ -1044,7 +1044,8 @@ def test_a_tall_narrow_edge_runs_one_128_row_pair_across_n(m: int) -> None:
         # an N two pair tiles wide
         (39200, 512, 192),
         # a K tail on the double edge: the edge + K-tail family's shape,
-        # whose N is under its 256-column floor (flat tiles, as before)
+        # whose N is under its 256-column floor (the plain product's 256-row
+        # pairs clip it)
         (39200, 176, 200),
         # whole in the paired pipeline's tiles (M in 128, N and K in 64):
         # the paired search repairs its own samples
@@ -1057,8 +1058,6 @@ def test_the_narrow_pair_stays_off_other_shapes(m: int, n: int, k: int) -> None:
         tcgen05 = bound.config_spec._cute_tcgen05_config
         assert repair.narrow_n_stream_pair128_width(tcgen05) is None
         assert seeds._narrow_n_stream_pair128_seed_configs(tcgen05) == []
-        if k % 64:
-            assert tcgen05.allowed_pid_types == ("flat",)
 
 
 def test_an_auxiliary_epilogue_keeps_the_narrow_pair_off() -> None:
@@ -1090,7 +1089,7 @@ def test_an_odd_number_of_64_deep_k_tiles_has_pairs_of_both_depths(shape) -> Non
         seeded = [config.config for _, config in search.seed_flat_config_pairs()]
         for configs in (seeded, _samples(search, 60)):
             pairs = [c for c in configs if c.get("tcgen05_cluster_m") == 2]
-            assert {c["block_sizes"][2] for c in pairs} == {64, 128}
+            assert {c["block_sizes"][2] for c in pairs} >= {64, 128}
 
 
 def test_double_edges_whole_in_64_deep_k_default_to_the_pairs() -> None:
@@ -1098,14 +1097,14 @@ def test_double_edges_whole_in_64_deep_k_default_to_the_pairs() -> None:
     # 64-deep tiles, an extent under the edge + K-tail family's floor) take
     # the pairs' autotune-off defaults: the 256-row pair at the aligned
     # width 192 over 39200 rows, the small grid's 128x64 pair over 2000.
-    # 176 columns keep the flat default (no aligned width covers them).
+    # No aligned width covers 176 columns: the 256-row pair clips its tile.
     # GB300, CUDA graphs, the flat 128x16x16 default before -> the pair:
     # 39200x192x192 29.28 -> 6.71 us, 20000x192x192 15.87 -> 4.08,
-    # 2000x192x192 3.65 -> 2.26.
+    # 2000x192x192 3.65 -> 2.26, 39200x176x192 26.23 -> 8.16.
     expected = {
         (39200, 192): ([256, 256, 64], 192),
         (2000, 192): ([128, 64, 64], 0),
-        (39200, 176): ([128, 16, 16], 0),
+        (39200, 176): ([256, 256, 64], 0),
     }
     with _sm100_target():
         for (m, n), (block_sizes, tile_n) in expected.items():

@@ -33,6 +33,7 @@ from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import sample_search_configs as _samples
 from helion._testing.cute_dense_tcgen05 import sm100_target as _sm100_target
 from helion._testing.cute_dense_tcgen05 import split_k_gemm as _gemm
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -343,7 +344,7 @@ def test_k16_transposed_gemv_default_renders() -> None:
 # which codegen does not split: a sampled split is dropped, and the split-K
 # default keeps such a tile unsplit. The transposed GEMVs (``out.T = w @ x.T``)
 # pin 16-deep k-blocks: the 16-bit one's 64-block K loop is long enough for
-# that default to split (the TF32 one keeps the base default).
+# that default to split.
 @pytest.mark.parametrize(
     ("n", "dtype"),
     ((4, torch.bfloat16), (16, torch.float32)),
@@ -366,6 +367,12 @@ def test_a_tile_narrower_than_the_mma_cannot_split(n: int, dtype: torch.dtype) -
         assert surface.split_k_search_choices(spec._cute_tcgen05_config)
         config = spec.default_config()
         # the registered K block comes first: K, M, N
+        if dtype == torch.float32:
+            # Its default has 32 columns (``cute_product_tile``).
+            assert config.block_sizes == [16, 64, 32]
+            config.config["block_sizes"] = [16, 64, n]
+            config.config["pid_type"] = "flat"
+            config.config["tcgen05_persistence_model"] = "non_persistent"
         assert config.block_sizes == [16, 64, n]
         assert config.config["tcgen05_split_k"] == 1
         assert "cute.gemm(" not in bound.to_code(config)
@@ -404,6 +411,7 @@ def test_sampled_splits_render() -> None:
         assert rendered == 4
 
 
+@without_product_tile_default()
 def test_split_k_reduction_none_offers_no_split() -> None:
     # The grid above searches and seeds tcgen05_split_k, its default splits K
     # four ways and the split-K workspace takes its plain store; under

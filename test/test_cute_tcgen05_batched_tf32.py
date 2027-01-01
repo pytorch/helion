@@ -267,11 +267,11 @@ class TestCuteTcgen05BatchedTf32(TestCase):
         # A batched fp32 hl.dot the tcgen05 search does not take gets no
         # operand analysis once the search is planned, so the register-MMA
         # DAG keeps it on its tf32 MMAs (the default config's), whatever
-        # turned the search down: a shape it leaves to SIMT (8 x 32^3: M
-        # below 64, N and K below 128, few batches), a record without the
-        # tf32 MMA, cute_flat_edge_tma=False (the search tiles divide the
-        # extents: 96 rows give 32, below the 64-row floor) and two GEMMs in
-        # one kernel (two analyses; the DAG is searched, not the default).
+        # turned the search down: 16 columns, for which the tf32 MMA has no
+        # tile, a record without that MMA, cute_flat_edge_tma=False (the
+        # search tiles divide the extents: 96 rows give 32, below the 64-row
+        # floor) and two GEMMs in one kernel (two analyses; the DAG is
+        # searched, not the default).
         with _gb300():
             bound = _make_dot_bmm()._bind_isolated(_operands(8, 96, 96, 96, "RR"))
         # (with the flat-edge TMA, 8 x 96^3 takes the search)
@@ -279,7 +279,7 @@ class TestCuteTcgen05BatchedTf32(TestCase):
         flat_edge_off = _make_dot_bmm(flat_edge_tma=False)
         e = torch.empty
         cases = (
-            (_make_dot_bmm(), _operands(8, 32, 32, 32, "RR"), True, True),
+            (_make_dot_bmm(), _operands(8, 32, 16, 32, "RR"), True, True),
             (_make_dot_bmm(), _operands(512, 128, 128, 128, "RR"), False, True),
             (flat_edge_off, _operands(8, 96, 96, 96, "RR"), True, True),
             (flat_edge_off, _operands(8, 96, 128, 128, "RR"), True, True),

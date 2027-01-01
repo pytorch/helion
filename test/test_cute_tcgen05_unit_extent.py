@@ -61,9 +61,10 @@ def _bind(form: str) -> BoundKernel:
 @pytest.mark.parametrize(
     ("form", "axis", "tile"),
     [
-        # A single row is one zero-filled 64-row tile, as two to 63 rows are.
+        # A single row is one zero-filled 64-row tile, as two to 63 rows are; a
+        # batched one has the 128 rows that a persistent CTA takes.
         ("gemv", 0, 64),
-        ("bmm", 1, 64),
+        ("bmm", 1, 128),
         # A single column is one zero-filled 8-column tile, as two to four
         # columns of a 16-bit memory-bound GEMM are; a batched one is the
         # narrowest tile the ragged batched pipeline lowers.
@@ -80,7 +81,10 @@ def test_a_unit_extent_takes_the_zero_filled_tcgen05_tile(
     unit_block = spec.block_sizes[axis]
     assert unit_block.size_hint == 1
     assert unit_block.pads_unit_extent
-    assert unit_block.max_size >= tile
+    # (The 128 rows of a persistent CTA are a seed of the search, whose range ends at 64.)
+    assert unit_block.max_size >= tile or tile in {
+        seed["block_sizes"][axis] for seed in spec.compiler_seed_configs
+    }
     config = spec.default_config()
     if form == "gemv":
         # The register-MMA family is offered for this one row, and its tile

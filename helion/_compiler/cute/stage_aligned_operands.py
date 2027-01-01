@@ -277,6 +277,7 @@ def stages_in_pairs(
     dtype: torch.dtype,
     *,
     tf32: bool,
+    alone: bool = True,
     batch: int | None = None,
 ) -> bool:
     """Whether a small operand of a GEMM is copied beside one of ``numel`` elements.
@@ -289,12 +290,12 @@ def stages_in_pairs(
             sB_mma[...] = in1[pid_0, _gn, _gk]
 
     So a large operand, copied or aligned to begin with, takes a small one along
-    if the GEMM can run on tcgen05 then.
+    if the GEMM can run on tcgen05 then (``tcgen05_shape_rejected``, with ``alone``).
     """
     from .tcgen05.search_plan import tcgen05_shape_rejected
 
     if not stages_by_default(numel) or tcgen05_shape_rejected(
-        m, n, k, dtype, tf32=tf32, batch=batch
+        m, n, k, dtype, tf32=tf32, alone=alone, batch=batch
     ):
         return False
     if tf32:
@@ -309,7 +310,22 @@ def stages_in_pairs(
     )
 
 
-def _pair_is_staged(a: torch.Tensor, b: torch.Tensor, *, copies_a: bool) -> bool:
+def _tcgen05_multiplies(dtype: torch.dtype) -> bool:
+    """Whether the tcgen05 pipelines multiply matrices of ``dtype`` that TMA loads."""
+    if dtype == torch.float32:
+        return (
+            mma_support.cute_fp32_dot_uses_tf32()
+            and mma_support.get_cute_mma_support().tcgen05_tf32
+        )
+    return (
+        dtype in (torch.float16, torch.bfloat16)
+        and mma_support.get_cute_mma_support().tcgen05_f16bf16
+    )
+
+
+def _pair_is_staged(
+    a: torch.Tensor, b: torch.Tensor, *, copies_a: bool, alone: bool
+) -> bool:
     """``stages_in_pairs`` for the GEMM of ``a`` and ``b``."""
     tf32 = a.dtype == torch.float32 and mma_support.cute_fp32_dot_uses_tf32()
     support = mma_support.get_cute_mma_support()
@@ -328,6 +344,7 @@ def _pair_is_staged(a: torch.Tensor, b: torch.Tensor, *, copies_a: bool) -> bool
         a.size(-1),
         a.dtype,
         tf32=tf32,
+        alone=alone,
         batch=a.size(0) if a.ndim == 3 else None,
     )
 
@@ -402,8 +419,9 @@ def _needs_staging(
 
     Returns None for tensors the TensorMap proof accepts (including a 16-byte
     aligned bound base), whose strides are symbolic, that are not rank 2 or 3,
-    that are empty, or that broadcast an axis (a stride-0 axis: the copy would materialize every repeat). Axes
-    of extent one carry no addressable stride and are ignored.
+    that are empty, or that broadcast an axis (a stride-0 axis: the copy would
+    materialize every repeat). Axes of extent one carry no addressable stride and are
+    ignored, but for the only row of a matrix.
     """
     # GEMM operands: a matrix or a batch of matrices. Rank-4 attention
     # operands go through the flash matcher, which has its own layout rules.
@@ -421,7 +439,14 @@ def _needs_staging(
     ):
         return None
     if not bound_misaligned and _tma_aligned(tensor):
-        return None
+        # (A tensor map has a stride for the row of x[1, 250] as well.)
+        if (
+            tensor.ndim != 2
+            or sizes[0] != 1
+            or strides[1] != 1
+            or strides[0] * tensor.element_size() % _TMA_ALIGNMENT_BYTES == 0
+        ):
+            return None
     align_elements = STAGED_ALIGNMENT_BYTES // tensor.element_size()
     # A whole alignment block when the extent is already a multiple: the
     # operand then fails the rule through its layout (a misaligned base or a
@@ -518,6 +543,31 @@ def _matmul_operand_roots(
             continue
         matmuls.append([_root_name(operand, aliases) for operand in operands])
     return matmuls
+
+
+def _transposed_weight(
+    host: HostFunction, local_names: set[str], tensors: dict[str, torch.Tensor]
+) -> str | None:
+    """The argument ``w`` of a kernel whose only product is ``x[m, k] @ w[n, k].T``,
+    with the rows of ``w`` along K, as the weight of a ``Linear`` has them."""
+    rights = []
+    for node in ast.walk(ast.Module(body=host.body, type_ignores=[])):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.MatMult):
+            rights.append(node.right)
+        elif isinstance(node, ast.Call):
+            rights += _matmul_operands(node, host, local_names)[1:2]
+    if (
+        len(rights) == 1
+        and isinstance(right := rights[0], ast.Attribute)
+        and right.attr in ("T", "mT")
+        and isinstance(right.value, ast.Subscript)
+        and _plain_tile_subscript(right.value)
+        and (name := _root_name(right.value, {})) in tensors
+        and tensors[name].ndim == 2
+        and tensors[name].stride(1) == 1
+    ):
+        return name
+    return None
 
 
 def _matmul_operand_names(matmuls: list[list[str | None]]) -> set[str]:
@@ -731,6 +781,21 @@ def _uses_a_dot_itself(host: HostFunction, local_names: set[str]) -> bool:
         isinstance(node, ast.Call)
         and _global_value(node.func, host, local_names) is hl.dot
         and not accumulates(node)
+        for node in ast.walk(ast.Module(body=host.body, type_ignores=[]))
+    )
+
+
+def _uses_a_matmul_itself(host: HostFunction, local_names: set[str]) -> bool:
+    """Whether the kernel has an ``x @ y``, or a call that returns one, to add it or for
+    anything else. No tcgen05 program takes it, as with the dots of ``_uses_a_dot_itself``."""
+    return any(
+        isinstance(node.op, ast.MatMult)
+        if isinstance(node, ast.BinOp)
+        else isinstance(node, ast.Call)
+        and any(
+            _global_value(node.func, host, local_names) is function
+            for function in (torch.matmul, torch.mm, torch.bmm)
+        )
         for node in ast.walk(ast.Module(body=host.body, type_ignores=[]))
     )
 
@@ -1399,7 +1464,13 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         return False
     local_names = _bound_names(host)
     matmuls = _matmul_operand_roots(host, local_names)
-    for name in _device_filling_fp32_operands(env, matmuls, tensors, pads):
+    # The tensors as the products read them.
+    factors = tensors
+    weight = _transposed_weight(host, local_names, tensors)
+    if weight is not None and len(matmuls) == 1:
+        matmuls[0][1] = weight
+        factors = {**tensors, weight: tensors[weight].mT}
+    for name in _device_filling_fp32_operands(env, matmuls, factors, pads):
         del pads[name]
     if not pads:
         return False
@@ -1409,8 +1480,8 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     candidates = [name for name in pads if name in operands]
     if not candidates:
         return False
-    cp_async = _cp_async_lhs_names(env, host, matmuls, tensors, pads)
-    tma_shifted = _tma_shifted_lhs_names(env, host, matmuls, tensors, pads)
+    cp_async = _cp_async_lhs_names(env, host, matmuls, factors, pads)
+    tma_shifted = _tma_shifted_lhs_names(env, host, matmuls, factors, pads)
     benign_by_name = {
         name: _uses_are_benign(host, name, local_names) for name in tensors
     }
@@ -1477,6 +1548,10 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     env.config_spec.tcgen05.cp_async_a_unstaged = any(
         name in cp_async for name in eager
     )
+    # Threads compute a product that is still one here. For few rows the warp MMAs load the
+    # operands as they are: M x N x K = 32 x 12 x 8192 takes 33.3 us so in bf16, and 566
+    # with a copy of B.
+    multiplied_by_threads = _uses_a_matmul_itself(host, local_names)
     # The operands of GEMMs that can run on tcgen05 once both have aligned rows.
     paired = [
         names
@@ -1484,7 +1559,9 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         if len(names := [name for name in pair if name in tensors]) == 2
         and all(name in stageable or name not in pads for name in names)
         and _pair_is_staged(
-            *(tensors[name] for name in names), copies_a=names[0] in pads
+            *(factors[name] for name in names),
+            copies_a=names[0] in pads,
+            alone=not multiplied_by_threads,
         )
     ]
     # A small operand goes along with a large one (stages_in_pairs). An A whose
@@ -1528,7 +1605,7 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
             name is not None
             and name in tensors
             and tensors[name].ndim == 2
-            and tensors[name].dtype in (torch.float16, torch.bfloat16)
+            and _tcgen05_multiplies(tensors[name].dtype)
             for name in matmuls[0]
         )
     ):

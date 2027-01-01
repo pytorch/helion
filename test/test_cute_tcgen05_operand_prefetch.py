@@ -49,6 +49,7 @@ from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import transposed_bmm_args
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 import helion.language as hl
 from helion.runtime.cute.host_wrappers.context import HostWrapperContext
 from helion.runtime.cute.host_wrappers.tcgen05 import emit_d_tma
@@ -61,6 +62,7 @@ pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 
 @functools.cache
+@without_product_tile_default()
 def _default_code(m: int, n: int, k: int, **overrides: object) -> str:
     with gb300_target(), forbid_cuda_work():
         bound = plain_mm_into._bind_isolated(bf16_mm_args(m, n, k))
@@ -429,10 +431,9 @@ def test_a_swizzle_that_pads_the_schedule_takes_no_one_tile_prefetch() -> None:
     assert "swizzle_size=2" in unpadded
     assert "tcgen05_l2_pf_" in unpadded
     assert guarded_join not in unpadded
-    # The padded dim is the scheduler's dim 1, whichever PID axis sits there:
-    # 1536x400x256 on 84 one-CTA tiles of 128x64 (an N edge) whose loop order
-    # puts M's 12 tiles on dim 1 is not padded at swizzle 4 (N's 7 would be).
-    swapped = _code(
+    # A one-CTA kernel with a CTA for each tile runs no schedule that a swizzle
+    # could pad: 1536x400x256 on 84 tiles of 128x64 (an N edge).
+    one_shot = _code(
         1536,
         400,
         256,
@@ -447,11 +448,9 @@ def test_a_swizzle_that_pads_the_schedule_takes_no_one_tile_prefetch() -> None:
         cute_pdl=True,
         tcgen05_l2_swizzle_size=4,
     )
-    m_on_dim1 = (
-        "(1536 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0, 1), (1, 1, 1), swizzle_size=4"
-    )
-    assert m_on_dim1 in swapped
-    assert "tcgen05_l2_pf_" in swapped
+    assert "swizzle_size=4" not in one_shot
+    assert "is_valid_tile" not in one_shot
+    assert "tcgen05_l2_pf_" in one_shot
 
 
 def test_an_mn_major_footprint_is_prefetched_along_k() -> None:
@@ -1122,6 +1121,7 @@ def _batched_grads_into(dy: torch.Tensor, x: torch.Tensor, out: torch.Tensor) ->
         out[rows, cols] = acc.to(out.dtype)
 
 
+@without_product_tile_default()
 def _prefetches(
     kernel: Callable[..., object], *shapes: tuple[int, ...], seed: int | None = None
 ) -> str:
@@ -1350,7 +1350,9 @@ def test_the_idle_sms_are_those_the_previous_calls_last_wave_leaves() -> None:
 FLAT_64x8 = {
     "block_sizes": [64, 8, 128],
     "pid_type": "flat",
+    "tcgen05_persistence_model": "non_persistent",
     "tcgen05_cluster_m": 1,
+    "tcgen05_cluster_n": 1,
     "tcgen05_cta_group": "auto",
     "tcgen05_ab_stages": 8,
     "cute_pdl": True,

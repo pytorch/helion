@@ -334,13 +334,14 @@ def test_rank4_nested_batch_tma_and_clc_codegen() -> None:
         assert "clc_response" in clc_code
 
         # Decode M=1 with B=8, H=16: batch multiplicity is 128 (not 8 * 1),
-        # unlocking the flat 64x256x64 tcgen05 tile.
+        # unlocking a tcgen05 tile. One of 128 rows is persistent (GB300: 14.7
+        # us, and 16.0 with a launch for each of 64 rows).
         qd = torch.empty(8, 1, 16, 256, dtype=torch.bfloat16)
         kd = torch.empty(8, 1024, 16, 256, dtype=torch.bfloat16)
         bk_d = cpu_bind(_rank4_bshd_qk_fp32, (qd, kd))
         assert bk_d.config_spec.tcgen05.search_enabled
         assert bk_d.config_spec.tcgen05.matmul_leading_work_multiplier == 128
-        assert bk_d.config_spec.default_config().block_sizes == [64, 256, 64]
+        assert bk_d.config_spec.default_config().block_sizes == [128, 256, 128]
         assert "tcgen05_ab_tma" in bk_d.to_code(bk_d.config_spec.default_config())
 
         # N-major B rank-4 PV permute BMM.
@@ -353,12 +354,13 @@ def test_rank4_nested_batch_tma_and_clc_codegen() -> None:
         assert "tcgen05_ab_tma" in pv_code
         assert "tcgen05_d_tma" in pv_code
 
-        # Rank-3 tile_begin-sliced small-M stays off tcgen05 search, while
+        # A rank-3 batch sliced by ``tile_b.begin``: 32 rows fill half a tile, and
         # ragged M=136 preserves batched_pair128_matrix admission and 2-CTA seeds.
         a3 = torch.empty(256, 32, 64, dtype=torch.bfloat16)
         b3 = torch.empty(256, 64, 64, dtype=torch.bfloat16)
         bk3 = cpu_bind(_rank3_begin_sliced_bmm, (a3, b3))
-        assert not bk3.config_spec.tcgen05.search_enabled
+        assert bk3.config_spec.tcgen05.search_enabled
+        assert "tcgen05" in bk3.to_code(bk3.config_spec.default_config())
 
         a3p = torch.empty(40, 136, 128, dtype=torch.bfloat16)
         b3p = torch.empty(40, 128, 128, dtype=torch.bfloat16)

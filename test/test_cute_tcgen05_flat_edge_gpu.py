@@ -56,6 +56,7 @@ from helion._testing.cute_dense_tcgen05 import residual_mm_into
 from helion._testing.cute_dense_tcgen05 import scale_bias_mm_into
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_args
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion._testing.cute_operand_prologue_kernels import k_gather_rows_a
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
@@ -446,7 +447,7 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             )
             bound = _bmm_into.bind((a, b, out))
             self.assertTrue(bound.config_spec.tcgen05.search_enabled)
-            config = bound.config_spec.default_config()
+            config = bound.config_spec.autotune_reference_config()
             config.config.update(
                 block_sizes=block_sizes,
                 pid_type="persistent_interleaved" if pid == "persistent" else "flat",
@@ -472,7 +473,7 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
                 torch.testing.assert_close(out, expected, rtol=2e-2, atol=0.25)
         # Whole-tile configs whose fp32 tcgen05 lowering is refused (a split
         # epilogue store) run the exact scalar fallback over the K loop's
-        # lanes, on the generic thread layout and schedule: the default
+        # lanes, on the generic thread layout and schedule: the reference
         # config, flat 64x32 tiles and persistent 64x128 ones of 4 x 512^3,
         # where a K loop without lanes summed one k per K tile (relative
         # error 0.97).
@@ -495,7 +496,7 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
                 "tcgen05_persistence_model": "static_persistent",
             },
         ):
-            config = bound.config_spec.default_config()
+            config = bound.config_spec.autotune_reference_config()
             config.config.update(update, epilogue_subtile=2)
             code = bound.to_code(config)
             self.assertNotIn("cutlass.TFloat32", code, config)
@@ -1258,7 +1259,7 @@ class TestCuteTcgen05OneCtaNEdgeTmaStore(RefEagerTestDisabled, TestCase):
     def test_column_major_output_bias_stays_off_the_n_edge_tiles(self) -> None:
         # A column-major output with a bias row: the partial-output body's
         # auxiliary reads do not take the accumulator's layout there, so the
-        # default keeps the flat kernel on whole tiles instead of the
+        # default runs whole tiles (12.3 us on a GB300) instead of the
         # persistent one-CTA N-edge tiles, and matches torch.
         m, n, k = 25216, 576, 192
         a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
@@ -1267,7 +1268,9 @@ class TestCuteTcgen05OneCtaNEdgeTmaStore(RefEagerTestDisabled, TestCase):
         out = torch.empty(n, m, device=DEVICE, dtype=torch.bfloat16).T
         bound = bias_mm_into.bind((a, b, bias, out))
         config = bound.config_spec.default_config()
-        self.assertEqual(config.config["pid_type"], "flat")
+        block_m, block_n, _ = config.block_sizes
+        self.assertEqual((m % block_m, n % block_n), (0, 0))
+        self.assertFalse(config.config.get("tcgen05_tile_n"))
         bound.set_config(config)
         bound(a, b, bias, out)
         torch.testing.assert_close(
@@ -1423,7 +1426,9 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             bound = plain_mm_into.bind((a, b, out))
             twins = [
                 seed
-                for seed in bound.config_spec.compiler_seed_configs
+                for seed in seeds.autotune_seed_configs(
+                    bound.config_spec._cute_tcgen05_config
+                )
                 if seed.get("tcgen05_cta_group") == "two"
                 and seed.get("tcgen05_cluster_n") == 2
                 and seed.config["block_sizes"] == [128, 128, block_k]
@@ -1592,44 +1597,38 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
         )
 
     @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
-    def test_single_edge_k_tail_defaults_run_the_128_row_pair(self) -> None:
+    def test_single_edge_k_tail_defaults_run_the_256_row_pair(self) -> None:
         # One ragged output edge with a K tail (240 = 3 x 64 + 48, 1000 =
-        # 15 x 64 + 40): the 128-row pair's producer issues the partial last
-        # K tile as a whole box (zero-filled past K) and the TMA store clips
-        # the edge, over a ragged N (8192x240), a ragged M (240x8192) and a
-        # longer K loop (1280x1600x1000). 8192x240 defaults to one wave of
-        # 64 aligned 128x240 pairs (its K-tail one-wave seed, no N edge), so
-        # its ragged N edge runs on the 128x128 pair, its default before
-        # (GB300, autotune off, of cuBLAS: 0.896 on the 128x128 pair, 0.880
-        # on the 128x240; 8192x240x480 RC 0.729 -> 0.946).
-        for m, n, k, tile_n in (
-            (8192, 240, 240, 240),
-            (240, 8192, 240, 0),
-            (1280, 1600, 1000, 0),
+        # 15 x 64 + 40): the pair's producer issues the partial last K tile
+        # as a whole box (zero-filled past K) and the TMA store clips the
+        # edge, over a ragged N (8192x240), a ragged M (240x8192) and a
+        # longer K loop (1280x1600x1000). The default is the pair of
+        # ``cute_product_tile`` with 256 rows, or with 256 columns where N is
+        # below 256 (GB300, us: 3.59, 3.76 and 7.09): 8192x240 on one wave of
+        # 64 aligned 128x240 pairs. The pair of 128 rows and columns, which
+        # was the default of the other two, still runs (240x8192: 4.28,
+        # 1280x1600x1000: 9.13).
+        for m, n, k, tile in (
+            (8192, 240, 240, [128, 256]),
+            (240, 8192, 240, [256, 128]),
+            (1280, 1600, 1000, [256, 128]),
         ):
             a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
             b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
             out = torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16)
             bound = plain_mm_into.bind((a, b, out))
             config = bound.config_spec.default_config()
-            self.assertEqual(config.config["tcgen05_cta_group"], "two")
-            self.assertEqual(
-                config.config["block_sizes"][:2], [128, 256 if tile_n else 128]
-            )
-            self.assertEqual(config.config.get("tcgen05_tile_n") or 0, tile_n)
-            configs = [config]
-            if tile_n:
-                configs.append(
-                    helion.Config(
-                        **{
-                            **config.config,
-                            "block_sizes": [128, 128, 64],
-                            "tcgen05_tile_n": 0,
-                        }
-                    )
-                )
-            for config in configs:
-                bound.set_config(config)
+            self.assertEqual(config.config["block_sizes"][:2], tile)
+            self.assertEqual(config.config["tcgen05_cluster_m"], 2)
+            small = {
+                **config.config,
+                "block_sizes": [128, 128, 64],
+                "tcgen05_cta_group": "two",
+                "tcgen05_ab_stages": 4,
+            }
+            small.pop("tcgen05_tile_n", None)
+            for candidate in (config, helion.Config(**small)):
+                bound.set_config(candidate)
                 out.zero_()
                 bound(a, b, out)
                 torch.testing.assert_close(
@@ -3243,6 +3242,7 @@ class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
                     **bound.config_spec.default_config().config,
                     "block_sizes": [64, 8, 128],
                     "pid_type": "flat",
+                    "tcgen05_persistence_model": "non_persistent",
                     "tcgen05_ab_stages": 8,
                     "cute_pdl": True,
                 }
@@ -3382,6 +3382,7 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
                 atol=1e-1,
             )
 
+    @without_product_tile_default()
     def test_small_grid_without_a_pair_splits_k(self) -> None:
         # A 32-row M and a K tail over long K loops: the flat 64x64x64 tile
         # (zero-filled past the 32 rows) splits K (four slices, eight) and
@@ -3496,13 +3497,13 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
     def test_many_small_batched_matrices_match_torch(self) -> None:
         # Window attention's batches of matrices inside one tile: one
         # zero-filled one-CTA tile each, whatever TMA can address (98-byte
-        # rows of 49 columns, a K-major B, an M-major A, a K tail, rows past
-        # one tile).
-        for batch, m, n, k, a_m_major, b_k_major in (
-            (256, 56, 56, 32, False, False),
-            (256, 49, 49, 32, False, True),
-            (256, 32, 49, 49, True, False),
-            (256, 200, 64, 200, False, False),
+        # rows of 49 columns, a K-major B, an M-major A, a K tail). Of 200
+        # rows, a pair of CTAs computes 256 of them at once.
+        for batch, m, n, k, a_m_major, b_k_major, ctas in (
+            (256, 56, 56, 32, False, False, 1),
+            (256, 49, 49, 32, False, True, 1),
+            (256, 32, 49, 49, True, False, 1),
+            (256, 200, 64, 200, False, False, 2),
         ):
             a = (
                 torch.randn(batch, k, m, device=DEVICE, dtype=torch.bfloat16).transpose(
@@ -3520,7 +3521,7 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
             )
             bound = _bmm.bind((a, b))
             config = bound.config_spec.default_config()
-            self.assertEqual(config.config["tcgen05_cluster_m"], 1)
+            self.assertEqual(config.config["tcgen05_cluster_m"], ctas)
             bound.set_config(config)
             torch.testing.assert_close(
                 bound(a, b),
