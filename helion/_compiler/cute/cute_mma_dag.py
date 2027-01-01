@@ -81,6 +81,7 @@ from ...language._gelu_tanh_approx import _gelu_erf
 from ...language._gelu_tanh_approx import _gelu_tanh_approx
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
+from ..compile_environment import LoopSpecBlockSizeSource
 from . import target_facts
 from .cache_hint_forms import STAGED_LOAD_L2_HINTS as MMA_DAG_L2_HINTS
 from .cute_warp_mma_gemm import warp_mma_warp_layout
@@ -2813,8 +2814,11 @@ class AxisFacts:
     # the last CTA's rows past the extent are zero-filled operand rows and
     # zero side loads, their stores dropped).  See ``ragged_root_axes``.
     ragged: bool = False
-    # The block size of a fixed tile loop or complete root, or the padded
-    # row of an rdim (``Axis.size``); None for an axis the config sizes.
+    # The block size of a fixed tile loop or complete root, the padded row of
+    # an rdim (``Axis.size``), or one for a root axis of one element that the
+    # frontend tiles by one whatever the config says
+    # (``LoopSpecBlockSizeSource.tiles_by_one``); None for an axis the config
+    # sizes.
     fixed: int | None = None
     # The smallest block of a ragged contiguous dim: its CTAs must start at
     # whole moves of the accesses along it (``ragged_min_blocks``).
@@ -5386,11 +5390,12 @@ def mma_dag_ragged_ceilings(facts: CuteMmaDagFacts) -> dict[int, int]:
     8 over M = 8) must admit the atom-sized tile the warp path computes and
     the seeds walk (``mma_dag_seed_ladder``: 16 over M = 8).  An extent at or
     above its atom already admits it, and no other block widens: the ragged
-    tile is this lowering's, not the backend's."""
+    tile is this lowering's, not the backend's.  (An extent of one has the
+    frontend's tile, ``AxisFacts.fixed``, under every config.)"""
     return {
         axis.block_id: _ragged_atom(facts, index)
         for index, axis in enumerate(facts.axes)
-        if axis.ragged
+        if axis.ragged and axis.fixed is None
     }
 
 
@@ -5835,7 +5840,7 @@ def mma_dag_seed_configs(
         resolved = [facts.block_size(i, sizes) for i in range(len(facts.axes))]
         if any(size is None for size in resolved):
             continue
-        resolved_sizes = cast("list[int]", resolved)
+        resolved_sizes = mma_dag_padded_sizes(facts, cast("list[int]", resolved))
         legal = [
             w
             for w in MMA_DAG_WARP_CHOICES
@@ -6154,7 +6159,7 @@ def mma_dag_seed_variants(
         resolved = [facts.block_size(i, candidate) for i in range(len(facts.axes))]
         if any(size is None for size in resolved):
             return None
-        return cast("list[int]", resolved)
+        return mma_dag_padded_sizes(facts, cast("list[int]", resolved))
 
     def ctas_per_sm(candidate: Mapping[int, int], w: int, st: int) -> int:
         resolved = resolve(candidate)
@@ -13076,6 +13081,17 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
     aux_loads = mma_dag_aux_loads(env, program)
     attention = match_paged_attention(program)
     partial = ragged_loop_axes(program)
+
+    def fixed_size(axis: Axis) -> int | None:
+        if axis.kind == AXIS_ROOT and axis.size is None:
+            info = env.block_sizes[axis.block_id]
+            source = info.block_size_source
+            if isinstance(source, LoopSpecBlockSizeSource) and source.tiles_by_one(
+                info
+            ):
+                return 1
+        return axis.size
+
     return CuteMmaDagFacts(
         axes=tuple(
             AxisFacts(
@@ -13084,7 +13100,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                 a.extent,
                 a.loop,
                 a.index in ragged,
-                a.size,
+                fixed_size(a),
                 min_blocks.get(a.index, 1),
                 tails.get(a.index, 0),
                 a.dynamic,

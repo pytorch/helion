@@ -7555,15 +7555,17 @@ class FixedBlockSizeSource(BlockSizeSource):
 
 @dataclasses.dataclass
 class LoopSpecBlockSizeSource(BlockSizeSource):
-    def from_config(self, config: Config, block_size_info: BlockSizeInfo) -> int:
+    @staticmethod
+    def tiles_by_one(block_size_info: BlockSizeInfo) -> bool:
+        """Whether the tile is one element whatever block size a config gives it: a
+        size-1 dimension, unless its block may overshoot (a matmul output dimension)
+        and the backend's tiles may exceed it or the lowering that overshoots pads it
+        (``pads_unit_extent``)."""
         env = CompileEnvironment.current()
         size = block_size_info.size
         specs = env.config_spec.block_sizes
         block_id = block_size_info.block_id
-        # A size-1 dimension tiles by 1 unless its block may overshoot (a
-        # matmul output dimension) and the backend's tiles may exceed it or
-        # the lowering that overshoots pads it (``pads_unit_extent``).
-        if (
+        return (
             isinstance(size, (int, torch.SymInt))
             and env.known_equal(size, 1)
             and (
@@ -7571,9 +7573,13 @@ class LoopSpecBlockSizeSource(BlockSizeSource):
                 or (spec := specs.block_id_lookup(block_id)).max_size <= 1
                 or not (env.backend.tiles_exceed_extents or spec.pads_unit_extent)
             )
-        ):
+        )
+
+    def from_config(self, config: Config, block_size_info: BlockSizeInfo) -> int:
+        if self.tiles_by_one(block_size_info):
             return 1
-        return config.block_sizes[specs.block_id_to_index(block_id)]
+        specs = CompileEnvironment.current().config_spec.block_sizes
+        return config.block_sizes[specs.block_id_to_index(block_size_info.block_id)]
 
 
 @dataclasses.dataclass
