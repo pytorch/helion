@@ -554,6 +554,11 @@ class _Evaluator:
             or not _has_packable(resolved, self.emitter.packable_memo)
         ):
             return self.lane(node, lo), self.lane(node, hi)
+        if self.masks(node, lo.coords):
+            # Below is the value under the mask. ``evaluate`` finds it memoized, and
+            # fills it past the extent.
+            self.pair(cast("Node", node.args[0]), lanes)
+            return self.lane(node, lo), self.lane(node, hi)
         keys = (self._key(resolved, lo.coords), self._key(resolved, hi.coords))
         cached = (self._lookup(keys[0]), self._lookup(keys[1]))
         if cached[0] is not None and cached[1] is not None:
@@ -649,8 +654,40 @@ class _Evaluator:
         finally:
             self.skip_round, self.unrounded_scope = saved
 
+    def masks(self, node: Node, coords: Coords) -> bool:
+        """Whether ``node`` is a ``_mask_to``, and the element at ``coords`` can lie past
+        the extent of a ragged axis, where it takes the fill."""
+        from ...language import _tracing_ops
+
+        return (
+            node.target is _tracing_ops._mask_to
+            and self.emitter.value_bounds(node, coords) is not None
+        )
+
+    def unrounded_mask(self, node: Node, coords: Coords) -> bool:
+        """Whether ``node`` masks (see ``masks``) a value that ``unrounded`` leaves
+        unrounded."""
+        return self.masks(node, coords) and (
+            self.rounding_root(node) is not None
+            or _unrounded_select(self.program, self.program.resolve(node)) is not None
+        )
+
+    def filled(self, mask: Node, coords: Coords, value: str) -> str:
+        """``value``, which ``mask`` masks, as fp32, and its fill past an extent."""
+        bounds = self.emitter.value_bounds(mask, coords)
+        fill = self.emitter.constant(mask.args[1], torch.float32)
+        return self.emitter.bind(
+            "md_v", f"cutlass.Float32({value}) if {bounds} else {fill}"
+        )
+
     def unrounded_pair(self, node: Node, lanes: tuple[_Lane, ...]) -> tuple[str, str]:
         """``unrounded`` over a pair (see ``pair``)."""
+        if self.unrounded_mask(node, lanes[0].coords):
+            lo, hi = self.unrounded_pair(cast("Node", node.args[0]), lanes)
+            return (
+                self.filled(node, lanes[0].coords, lo),
+                self.filled(node, lanes[1].coords, hi),
+            )
         root = self.rounding_root(node)
         if root is not None:
             if root is self.program.resolve(node):
@@ -717,7 +754,11 @@ class _Evaluator:
         ``where(mask, rounded, c)`` over such a value and an exactly
         representable constant selects the unrounded value (the mask's
         ``where`` over 16-bit operands cost three scalar converts per
-        element), anything else its own value."""
+        element), anything else its own value.  A mask over any of them
+        fills the unrounded value."""
+        if self.unrounded_mask(node, coords):
+            value = self.unrounded(cast("Node", node.args[0]), coords)
+            return self.filled(node, coords, value)
         root = self.rounding_root(node)
         if root is not None:
             if root is self.program.resolve(node):
