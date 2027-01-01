@@ -7168,8 +7168,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   A loop whose reduces all hoist is refused where a statement that reads
   no value of a lane appends to a packet store's list or is an
   `hl.atomic_add` for each element of the lane
-  (`_try_hoist_one_vloop()`); a store at one address
-  (`row[tile_m] = torch.sum(v, dim=-1)`) hoists and compiles. A loop that
+  (`_try_hoist_one_vloop()`), and where the fold loops of two reduces would
+  run an atomic, or assembly that is not pure, twice or in another order
+  with an access that may touch the same memory
+  (`_fold_loops_reorder_a_write()`); a store at one
+  address (`row[tile_m] = torch.sum(v, dim=-1)`) hoists and compiles. A loop that
   stays is refused where an append, a store or an atomic at the lane's
   address, or a store at one address takes a value computed from a
   lane's partial (`_stores_a_partial()`), but for the carry as the lane
@@ -7248,7 +7251,48 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_an_add_of_the_maximum_for_each_element_is_refused_behind_hoisted_reductions`,
   `test_a_maximum_of_each_lanes_own_maximum_compiles`,
   `test_a_sum_over_another_block_is_added_by_each_lane_of_n`);
+  and for an atomic or assembly that two reductions read
+  test/test_cute_hoist_warp_reduce_unit.py
+  (`test_two_reductions_that_would_repeat_or_reorder_an_atomic_are_refused`,
+  `test_a_fence_orders_the_accesses_of_every_tensor`,
+  `test_assembly_that_is_not_pure_runs_once`);
   the forms above, none.
+
+## cute-second-lane-fold-loads-behind-a-store-the-call-may-alias
+
+- Area: CuTe `hoist_warp_reduce`, two or more reductions beside a store of
+  the element, at configs with a `cute_vector_widths` entry above 1 whose
+  elements are loaded one by one. Only in code that serves calls which the
+  binding does not check: a module of the ahead-of-time cache without a
+  structural policy, and a kernel that a `torch.compile` graph runs on its
+  own buffers.
+- What is wrong: each reduction gets a fold loop, and the second one loads
+  its elements again, behind the stores of the first.
+  `KernelTensors.store_keeps_loads()` allows that where the two tensors are
+  proven apart, by the storages of the tensors that the kernel was bound to.
+  A call with one tensor for both reads the stored values.
+
+  ```python
+  # reduced over the first dim of a 4096 x 64 tensor; total and top are stored
+  for tile_r in hl.tile(n):
+      v = x[tile_r, tile]
+      out[tile_r, tile] = v + 1
+      total = total + v.sum(0)
+      top = torch.maximum(top, v.amax(0))
+  ```
+
+  Bound to two tensors, generated as such a module (`without_storage_facts`)
+  and called with `x` as `out`, the maximum is 9 for 8 on a B200, in all 18
+  configs tried. The sum and the stored values are right, and so is a call
+  with two tensors.
+- Since: 2e6bb3da1, which folds reductions past stores.
+- Why deferred: with the pairs that hold for every call
+  (`MemoryFacts.disjoint`) such a loop keeps its reductions, one for each
+  lane, and configs with several packets a thread are refused. That is
+  slower in every graph and module, also where no call aliases. One fold
+  loop for all reductions would load each element once. It is a form of its
+  own, with timings of its own.
+- Pinned by: none.
 
 ## cute-bare-matmul-in-a-k-loop-sums-every-k-tile
 

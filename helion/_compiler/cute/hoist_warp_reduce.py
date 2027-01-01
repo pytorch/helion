@@ -90,6 +90,10 @@ from .fold_lane_reductions import _reduce_calls
 from .fold_lane_reductions import _reduce_helper
 from .fold_lane_reductions import _reduce_op
 from .fold_lane_reductions import fold_site_identity
+from .lane_loops.owner_guards import _has_impure_inline_asm
+from .lane_loops.owner_guards import _is_atomic_call
+from .lane_loops.statements import _is_relaxed_atomic
+from .lane_loops.statements import is_barrier
 from .lane_memory_order import _SPELLED_MODULES
 from .lane_memory_order import INDEX_CALLS
 from .lane_memory_order import MemoryFacts
@@ -112,6 +116,13 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from typing import TypeAlias
+
+    # The tensor arguments that each memory write of a statement may reach (None: any
+    # memory), and those that each of its memory accesses may.
+    _Accesses: TypeAlias = tuple[
+        Sequence[frozenset[str] | None], Sequence[frozenset[str] | None]
+    ]
 
 # The warp reductions recognised by this pass, by the name of the call
 # (``_looks_like_warp_reduce_call`` names those that CuTe has no function
@@ -1325,7 +1336,10 @@ def _try_hoist_one_vloop(
     same in every lane, in a loop that holds a reduction over its own
     block, ``_added_lane`` by ``own_block_sites``), which the hoisted form
     would run once for all lanes; a vector lane loop is refused for it as
-    well.
+    well.  So it is where a reduce reads what an atomic of the lane returns,
+    or assembly that is not pure, and the fold loops of two reduces would
+    run that twice, or in another order with an access that may touch the
+    same memory (``_fold_loops_reorder_a_write``).
 
     ``unwalked`` is set for a loop in a statement list the walk does not
     visit (``_refuse_unchecked_vloops``), which stays as it is written
@@ -1535,6 +1549,7 @@ def _try_hoist_one_vloop(
         for i in range(reduce_validate[0][0] + 1, last_reduce_idx)
     ):
         keeps_statement = True
+    facts = memory or MemoryFacts()
     if (
         not keeps_statement
         and trailing_members
@@ -1545,7 +1560,7 @@ def _try_hoist_one_vloop(
             reduce_stmt_indices,
             all_closures,
             trailing_members,
-            memory or MemoryFacts(),
+            facts,
             list_stores or {},
         )
     ):
@@ -1615,6 +1630,11 @@ def _try_hoist_one_vloop(
     # a ``b`` it had not defined yet.
     side_closure = _compute_dependency_closure(body, set(side)) if side else set()
     v_loop_members[0] |= (side_closure & v_dependent) - reduce_stmt_indices_in_body
+    barriers_inside, closed = _barriers_of_the_lanes(
+        body, v_loop_members, [idx for idx, _op, _name in reduce_validate], facts
+    )
+    for members, barriers in zip(v_loop_members, barriers_inside, strict=True):
+        members |= barriers
 
     # Compute "scalar emission position" for each scalar stmt: emit after
     # the last reduce idx < stmt_idx (or before all reduces if none).  We
@@ -1739,6 +1759,11 @@ def _try_hoist_one_vloop(
                 if j == input_def_idx:
                     input_rhs = _assignment_rhs(body_copy[j])
                     assert input_rhs is not None
+                    if _writes_and_accesses(body_copy[j], facts)[0]:
+                        # ``old = cute.arch.atomic_add(...)``, or the result of
+                        # assembly with an effect: written out once more it would
+                        # run twice.
+                        input_rhs = ast.Name(id=input_name, ctx=ast.Load())
                     promoted_rhs = _rewrite_cast_wrapper(input_rhs, acc_dtype)
                     if carrier != acc_dtype:
                         promoted_rhs = _rewrite_cast_wrapper(promoted_rhs, carrier)
@@ -1758,6 +1783,8 @@ def _try_hoist_one_vloop(
         ast.copy_location(new_vloop_template, vloop)
         ast.fix_missing_locations(new_vloop_template)
         new_stmts.append(new_vloop_template)
+        if reduce_pos in closed:
+            new_stmts.append(statement_from_string("cute.arch.sync_threads()"))
 
         # Emit the reduce stmt with input -> acc, in the reduce's dtype.
         new_reduce_stmt = _replace_reduce_input(
@@ -1813,6 +1840,26 @@ def _try_hoist_one_vloop(
                 if keeps_statement
                 else "a while, a try or a match around the loop keeps the "
                 "reductions in it, where one of them reads a lane's partial"
+            )
+        return None
+    if _fold_loops_reorder_a_write(body, v_loop_members, all_closures, facts):
+        # An atomic whose result is reduced.  With a second reduction of it, or of what
+        # was loaded ahead of it,
+        #     load = (x.iterator + ...).load()
+        #     old = cute.arch.atomic_add((x.iterator + ...).llvm_ptr, val=..., sem='relaxed')
+        #     sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(old, ...))
+        #     max_1 = cutlass.Float32(cute.arch.warp_reduction_max(load, ...))
+        # each reduction's fold loop would run what it reads: the atomic twice, or the
+        # load once more behind the atomic.  In a vector lane loop that keeps its reduces
+        # each is a lane's partial: the caller refuses the config.
+        if (
+            kept_by is not None
+            and vec_lane_var is not None
+            and vec_lane_var.startswith("vec_lane")
+        ):
+            kept_by.append(
+                "the loops that fold two reductions would run an atomic, or assembly "
+                "that is not pure, twice or in another order with a memory access"
             )
         return None
     lane = _added_lane(vloop, own_block_sites or {})
@@ -1898,6 +1945,139 @@ def _try_hoist_one_vloop(
             own_loops.append(trailing_vloop)
 
     return new_stmts
+
+
+def _writes_and_accesses(stmt: ast.stmt, memory: MemoryFacts) -> _Accesses:
+    """The tensor arguments of the memory writes of ``stmt``, and those of all its memory
+    accesses.  None stands for any memory:
+
+    - for an address that names no tensor argument, and for every access where the facts
+      do not say which tensor a name is (``MemoryFacts.written``);
+    - for an atomic that is not relaxed.  It orders the accesses of every tensor, and a
+      barrier beside it does so for all threads (``atomic_ops.py``);
+    - for assembly that is not declared pure."""
+    writes, reads = memory.stores(stmt), memory.reads(stmt)
+    if _has_impure_inline_asm(stmt) or any(
+        isinstance(call, ast.Call)
+        and _is_atomic_call(call)
+        and not _is_relaxed_atomic(call)
+        for call in ast.walk(stmt)
+    ):
+        writes = [None]
+    elif memory.written is None:
+        writes, reads = [None] * len(writes), [None] * len(reads)
+    return writes, [*writes, *reads]
+
+
+def _fold_loops_reorder_a_write(
+    body: list[ast.stmt],
+    loops: Sequence[set[int]],
+    writers: Collection[int],
+    memory: MemoryFacts,
+) -> bool:
+    """Whether the fold loops of the statements ``loops`` of ``body``, one behind the
+    other, run a memory write of ``writers`` twice, or in another order than ``body``
+    with an access that may touch the same memory (``_writes_and_accesses``).
+    (``writers`` are what the reductions read; the element stores beside them are asked
+    by ``KernelTensors.store_keeps_loads``.)"""
+    if len(loops) < 2:
+        return False
+    writes = {
+        i: written
+        for i in writers
+        if (written := _writes_and_accesses(body[i], memory)[0])
+    }
+    if not writes:
+        return False
+    accesses = {
+        i: _writes_and_accesses(body[i], memory)[1] for i in set().union(*loops)
+    }
+    return any(
+        later <= earlier
+        and any(
+            tensor_roots_may_alias(roots, others, memory.disjoint)
+            for one, other in ((earlier, later), (later, earlier))
+            for roots in writes.get(one, ())
+            for others in accesses[other]
+        )
+        for number, loop in enumerate(loops)
+        for earlier in loop
+        for later in set().union(*loops[number + 1 :])
+    )
+
+
+def _barriers_of_the_lanes(
+    body: list[ast.stmt],
+    loops: Sequence[set[int]],
+    reduces: Sequence[int],
+    memory: MemoryFacts,
+) -> tuple[list[set[int]], set[int]]:
+    """Where the barriers of the lane body ``body`` run once more: those that a fold loop
+    needs at their place in it, for each of the fold loops of the statements ``loops``
+    (one for each of ``reduces``), and the fold loops that need one behind them.
+
+    A barrier is the same in every lane, and what is runs ahead of the fold loop of the
+    next reduce.  There it does not part the lanes' accesses.  Of an update in place
+    beside its sum, ``v = x[r, y + 1]; x[r, y] = v; acc += v.sum(0)``,
+        cute.arch.sync_threads()  # stood between the load and the store
+        for vec_lane_1 in cutlass.range_constexpr(8):
+            load = (x.iterator + ... + cutlass.Int32(v_1) * ...).load()
+            (x.iterator + ... + cutlass.Int32(indices_0) * ...).store(cutlass.BFloat16(load))
+            _helion_vfold_acc_0 = _helion_vfold_acc_0 + cutlass.Float32(load)
+    a thread loaded elements that another one had stored already (128 threads: 331 of
+    262,144 elements wrong on a B200).  So a barrier runs in every lane too where it
+    stands between two accesses of the loop that may touch the same memory, one of them
+    a write (``_writes_and_accesses``).
+
+    Nor does it part what the lanes access ahead of it from what follows the loop: the
+    next tile's store of what they load, any access behind an acquire,
+        old = cute.arch.atomic_add((x.iterator + ...).llvm_ptr, val=..., sem='acquire')
+        cute.arch.sync_threads()
+    or, in the fold loop of the next reduce, a release that comes behind every access.  The
+    last barrier in the loop does so for what stands ahead of it.  Where what stands behind
+    it needs one too, or there is none in the loop, one follows the loop.
+
+    Any other one stays ahead of the loop only.  In the loop it would keep
+    ``fold_lane_reductions`` from folding several packets, and ``affine_vector_io`` from
+    making packets of the loop's loads and stores."""
+    inside: list[set[int]] = [set() for _ in loops]
+    closed: set[int] = set()
+    barriers = [index for index, stmt in enumerate(body) if is_barrier(stmt)]
+    if not barriers:
+        return inside, closed
+
+    def may_meet(ahead: Sequence[_Accesses], behind: Sequence[_Accesses]) -> bool:
+        return any(
+            tensor_roots_may_alias(roots, others, memory.disjoint)
+            for one, two in ((ahead, behind), (behind, ahead))
+            for writes, _ in one
+            for _, accesses in two
+            for roots in writes
+            for others in accesses
+        )
+
+    of = {i: _writes_and_accesses(body[i], memory) for i in set().union(*loops)}
+    for number, loop in enumerate(loops):
+        own = [barrier for barrier in barriers if barrier < reduces[number]]
+        inside[number] = {
+            barrier
+            for barrier in own
+            if may_meet(
+                [of[i] for i in loop if i < barrier],
+                [of[i] for i in loop if i > barrier],
+            )
+        }
+        # What follows the loop: a read of anything and a write of what the kernel writes,
+        # in this tile or the next, and the later fold loops.  (A release in one of them,
+        # or assembly that is not pure, meets a load of a tensor that nothing writes too.)
+        follows: list[_Accesses] = [
+            ([memory.written], [None]),
+            *(of[i] for i in set().union(*loops[number + 1 :])),
+        ]
+        last = max(inside[number], default=-1)
+        if may_meet([of[i] for i in loop if last < i < max(own, default=-1)], follows):
+            closed.add(number)
+    return inside, closed
 
 
 def _is_side_computation(stmt: ast.stmt) -> bool:

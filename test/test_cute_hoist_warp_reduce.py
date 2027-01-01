@@ -157,8 +157,110 @@ def _tiles_with_a_positive(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _shifted_columns(x: torch.Tensor, out: torch.Tensor) -> None:
+    n, columns = x.shape
+    for tile in hl.tile(columns - 1):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(n):
+            v = x[tile_r, tile.index + 1].to(torch.float32)
+            x[tile_r, tile] = v.to(x.dtype)
+            acc = acc + torch.sum(v, 0)
+        out[tile] = acc
+
+
+def _gathered_in_place(x: torch.Tensor, out: torch.Tensor) -> None:
+    m, n = x.shape
+    for tile in hl.tile(m):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(n):
+            mirrored = (m - 1 - tile.index)[:, None].expand(tile, tile_r)
+            v = torch.gather(x[tile, tile_r], 0, mirrored)
+            hl.store(x, [tile, tile_r], v, extra_mask=tile_r.index % 3 > 0)
+            acc = acc + torch.sum(v.to(torch.float32), -1)
+        out[tile] = acc
+
+
+def _counted(x: torch.Tensor, out: torch.Tensor) -> None:
+    m, n = x.shape
+    for tile in hl.tile(m):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(n):
+            acc = acc + torch.sum(hl.atomic_add(x, [tile, tile_r], 1.0), -1)
+        out[tile] = acc
+
+
+def _exchanged_columns(x: torch.Tensor, out: torch.Tensor) -> None:
+    n, columns = x.shape
+    for tile in hl.tile(columns - 1):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(n):
+            v = x[tile_r, tile.index + 1]
+            old = hl.atomic_xchg(x, [tile_r, tile], v)
+            acc = acc + torch.sum(v + old, 0)
+        out[tile] = acc
+
+
 @onlyBackends(["cute"])
 class TestCuteHoistWarpReduce(TestCase):
+    def _sums(self, fn: Callable[..., None], x: torch.Tensor) -> torch.Tensor:
+        """The sums that ``fn`` leaves in its second argument, one for each of 64 rows or
+        columns.  128 threads, and packets of 8 along the summed dim."""
+        kernel = helion.kernel(
+            fn,
+            backend="cute",
+            static_shapes=True,
+            ignore_warnings=[helion.exc.TensorOperationInWrapper],
+        )
+        out = torch.zeros(64, device=DEVICE)
+        bound = kernel.bind((x, out))
+        config = helion.Config(
+            block_sizes=[64, 16], num_threads=[64, 2], cute_vector_widths=[1, 8]
+        )
+        bound.compile_config(bound.config_spec.normalized_config(config))(x, out)
+        return out
+
+    def test_an_update_in_place_loads_an_element_before_another_thread_stores_it(
+        self,
+    ) -> None:
+        """Each column takes the next one's values.  The barrier between a packet's loads
+        and its stores ran ahead of both, and some elements got the values of a column
+        further on."""
+        x = torch.randn(4096, 65, device=DEVICE).bfloat16()
+        moved = x.clone()
+        sums = self._sums(_shifted_columns, moved)
+        torch.testing.assert_close(moved[:, :64], x[:, 1:], rtol=0, atol=0)
+        torch.testing.assert_close(sums, x[:, 1:].float().sum(0), rtol=1e-3, atol=1e-2)
+
+    def test_an_exchange_loads_an_element_before_another_thread_stores_it(self) -> None:
+        """The same update by an atomic, whose result is summed as well."""
+        x = torch.randint(-9, 9, (4096, 65), device=DEVICE).float()
+        moved = x.clone()
+        sums = self._sums(_exchanged_columns, moved)
+        torch.testing.assert_close(moved[:, :64], x[:, 1:], rtol=0, atol=0)
+        torch.testing.assert_close(sums, (x[:, 1:] + x[:, :64]).sum(0), rtol=0, atol=0)
+
+    def test_an_atomic_add_whose_result_is_summed_adds_once(self) -> None:
+        """Each element got 2, and the sum took what the second add returned."""
+        x = torch.randint(-9, 9, (64, 4096), device=DEVICE).float()
+        raised = x.clone()
+        sums = self._sums(_counted, raised)
+        torch.testing.assert_close(raised, x + 1, rtol=0, atol=0)
+        torch.testing.assert_close(sums, x.sum(-1), rtol=0, atol=0)
+
+    def test_a_gather_from_the_updated_tensor_runs_ahead_of_the_stores(self) -> None:
+        """The rows mirrored, but for each third column.  The gather loads by a subscript,
+        ``x[index, r]``, and not by a call."""
+        x = torch.randn(64, 4096, device=DEVICE).bfloat16()
+        moved = x.clone()
+        sums = self._sums(_gathered_in_place, moved)
+        kept = torch.arange(4096, device=DEVICE) % 3 == 0
+        torch.testing.assert_close(
+            moved, torch.where(kept, x, x.flip(0)), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            sums, x.flip(0).float().sum(-1), rtol=1e-3, atol=1e-2
+        )
+
     def test_tile_vector_lanes_over_another_blocks_reduction_stay_separate(
         self,
     ) -> None:

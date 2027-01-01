@@ -86,12 +86,16 @@ walk and the thread barriers put a ``cute.arch.sync_threads()`` between
 the two, and they count no reduction as a barrier
 (``lane_loops.barriers.is_barrier``), so that order does not rest on the
 reductions these passes move.  The passes leave those barriers where they
-stand among the accesses: a barrier in a V-loop keeps the loop as it is
-(it is no register work), and a barrier behind a store of a folded lane
-body, which would run ahead of the store, rejects the config.  A packet
-store stands behind the loop that collects its lanes in a trace-time list
-(``stores_by_lane_list``): the moved statements are then the appends, and
-the stores asked about are the ones that take the lists.
+stand among the accesses.  A V-loop that needs a loop of its own behind
+its reductions stays as it is around a barrier (it is no register work).
+Any other V-loop whose reductions are hoisted runs a barrier that its
+lanes' accesses need in every lane, at its place, and where only what
+follows the loop needs one, one behind the loop
+(``hoist_warp_reduce._barriers_of_the_lanes``).  A barrier behind a store
+of a folded lane body, which would run ahead of the store, rejects the
+config.  A packet store stands behind the loop that collects its lanes in
+a trace-time list (``stores_by_lane_list``): the moved statements are then
+the appends, and the stores asked about are the ones that take the lists.
 
 A read is a ``.load()`` / ``cute.arch.load(...)`` call, a realigned packet
 load (``affine_vector_io``) or a subscript, but for the subscripts proven to
@@ -172,9 +176,11 @@ def register_names(
     to.  The bindings are read off assignments and ``for`` targets, which
     is every binding of statements that hold only what the emitters write
     (``lane_statements.emitted_forms_only``), and a register's producer
-    is told by its call's path and, for ``cute.arch.load``, by its vector
-    type: the packet load has one, the scalar load with a cache hint has
-    the same path and binds a value (``packet_access.match_packet_access``).
+    is told by its call's path and, for a packet, by its vector type: the
+    load of one has it, by ``cute.arch.load`` or by a helper with a cache hint
+    or a mask, and the scalar load with a cache hint, which has the path of
+    ``cute.arch.load`` too, binds a value
+    (``packet_access.match_packet_access``).
     The path is that producer's where the statements leave the path's
     names alone (``_respelled``): other statements have no such names."""
     if not emitted_forms_only(statements) or _respelled(statements, {}):
@@ -262,13 +268,13 @@ def _register_names(
         if isinstance(value, ast.Name):
             return value.id in known
         if isinstance(value, ast.Call):
-            path = ast.unparse(value.func)
-            if path == _PACKET_LOAD:
-                # The packet.  A scalar load with a cache hint has the same
-                # path (``packet_access``: ``arch_load``) and binds a value.
-                access = match_packet_access(value)
-                return access is not None and access.kind == "packet"
-            return path == _REGISTER_CACHE
+            # The packet, loaded with a cache hint or under a mask too.  A scalar
+            # load with a cache hint has the plain packet's path (``packet_access``:
+            # ``arch_load``) and binds a value.
+            access = match_packet_access(value)
+            if access is not None:
+                return access.is_vector
+            return ast.unparse(value.func) == _REGISTER_CACHE
         return (
             isinstance(value, ast.Subscript)
             and isinstance(value.value, ast.Name)
@@ -805,10 +811,13 @@ class MemoryFacts:
         into, None for one that may point anywhere.  The address is a
         tensor argument or its ``.iterator`` plus offsets, or a choice
         between two such: a name an offset spells (the tensor a gathered
-        index is loaded from) is not where the address points."""
+        index is loaded from) is not where the address points.  An atomic
+        takes the raw pointer of one (``(x.iterator + i).llvm_ptr``)."""
         if isinstance(address, ast.IfExp):
             return [*self._bases(address.body), *self._bases(address.orelse)]
         base = address
+        if isinstance(base, ast.Attribute) and base.attr == "llvm_ptr":
+            base = base.value
         while isinstance(base, ast.BinOp) and isinstance(base.op, ast.Add):
             base = base.left
         if isinstance(base, ast.Attribute) and base.attr == "iterator":

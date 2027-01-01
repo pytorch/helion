@@ -36,6 +36,7 @@ from helion._compiler.cute.hoist_warp_reduce import _is_side_computation
 from helion._compiler.cute.hoist_warp_reduce import element_store
 from helion._compiler.cute.hoist_warp_reduce import hoist_warp_reduce_from_vloop
 from helion._compiler.cute.hoist_warp_reduce import validate_cluster_reduce_placement
+from helion._compiler.cute.lane_memory_order import MemoryFacts
 from helion._testing import TestCase
 
 # Pure-AST tests: they run on every backend row.
@@ -46,11 +47,15 @@ def _run(
     src: str,
     running_sums: set[str] | None = None,
     input_dtypes: dict[str, str | None] | None = None,
+    tensors: KernelTensors | None = None,
+    memory: MemoryFacts | None = None,
 ) -> str:
     body = hoist_warp_reduce_from_vloop(
         ast.parse(textwrap.dedent(src)).body,
         running_sum_accumulators=running_sums,
         reduce_input_dtypes=input_dtypes,
+        tensors=tensors,
+        memory=memory,
     )
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
 
@@ -312,6 +317,411 @@ class TestHoistWarpReduceRunningSum(TestCase):
         """
         out = _run(src, input_dtypes={"tmp3": "cutlass.Float32"})
         self.assertNotIn("_helion_vfold_acc", out)
+
+    # ---- the lanes' memory writes: their barriers, and once each ----
+
+    def _order(self, src: str, memory: MemoryFacts | None = None) -> list[str]:
+        """The accesses, barriers and reductions of what ``src`` becomes, those in
+        its lane loop indented."""
+        kinds = (".load(", "x[", ".store(", "atomic_add(", "sync_threads", "_smem[")
+        return [
+            "  " * line.startswith(" ") + kind.strip(".([")
+            for line in _run(src, memory=memory).splitlines()
+            for kind in (*kinds, "warp_reduction")
+            if kind in line and "_helion_vfold_acc_0 = " not in line
+        ]
+
+    def test_a_barrier_stays_between_an_elements_load_and_a_write(self) -> None:
+        # An update in place, ``v = x[r, y + 1]; x[r, y] = v``: another thread writes
+        # what this one loads.  A gather loads by a subscript.
+        load = (
+            "v = cutlass.Float32((x.iterator + vec_lane_1 * 64 + 1).load())",
+            "load",
+        )
+        gather = ("v = cutlass.Float32(x[vec_lane_1, picked])", "x")
+        store = ("(x.iterator + vec_lane_1 * 64).store(cutlass.Float32(v))", "store")
+        atomic = (
+            "old = cute.arch.atomic_add((x.iterator + vec_lane_1 * 64).llvm_ptr, val=v, sem='relaxed')",
+            "atomic_add",
+        )
+        for (first, one), (second, other) in (
+            (load, store),
+            (gather, store),
+            (store, load),
+            (load, atomic),
+            (atomic, load),
+        ):
+            src = f"""
+            v = old = cutlass.Float32(0)
+            for vec_lane_1 in cutlass.range_constexpr(4):
+                {first}
+                cute.arch.sync_threads()
+                {second}
+                w = cutlass.Float32(v + old)
+                sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(w, threads_in_group=32))
+            """
+            self.assertEqual(
+                self._order(src),
+                [
+                    "sync_threads",
+                    f"  {one}",
+                    "  sync_threads",
+                    f"  {other}",
+                    "warp_reduction",
+                ],
+            )
+
+    def test_a_barrier_stays_between_the_lanes_of_two_reductions(self) -> None:
+        # The first reduction reads the load, the second one the atomic: each fold loop
+        # runs its own, and the barrier stands ahead of both.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32((x.iterator + vec_lane_1 + 1).load())
+            cute.arch.sync_threads()
+            old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, val=one, sem='relaxed')
+            w = cutlass.Float32(old)
+            max_1 = cutlass.Float32(cute.arch.warp_reduction_max(v, threads_in_group=32))
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(w, threads_in_group=32))
+        """
+        self.assertEqual(
+            self._order(src),
+            [
+                "sync_threads",
+                "  load",
+                "sync_threads",
+                "warp_reduction",
+                "  atomic_add",
+                "warp_reduction",
+            ],
+        )
+
+    def test_a_barrier_that_no_access_of_the_lanes_needs_stays_ahead(self) -> None:
+        # The value that one thread left in shared memory, read behind the barrier that
+        # follows its write.  In the lane loop the barrier would keep
+        # ``fold_lane_reductions`` from folding several packets.
+        names = frozenset({"x", "y", "out"})
+        pairs = [names - {name} for name in names]
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32((x.iterator + vec_lane_1).load())
+            cute.arch.sync_threads()
+            a = cutlass.Float32(_smem[0])
+            w = cutlass.Float32(v + (y.iterator + vec_lane_1).load())
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(w, threads_in_group=32))
+        """
+        self.assertEqual(
+            self._order(src, MemoryFacts(names, pairs, written=frozenset({"out"}))),
+            ["sync_threads", "_smem", "  load", "  load", "warp_reduction"],
+        )
+        # The elements of a packet that is loaded ahead of the loop, and a load of
+        # another tensor than the one that is stored.
+        for ahead, value, order in (
+            (
+                "_v0 = cute.arch.load(x.iterator, ir.VectorType.get([4], cutlass.Float32.mlir_type))",
+                "_v0[vec_lane_1]",
+                ["load", "sync_threads", "  store", "warp_reduction"],
+            ),
+            (
+                "pass",
+                "(y.iterator + vec_lane_1).load()",
+                ["sync_threads", "  load", "  store", "warp_reduction"],
+            ),
+        ):
+            src = f"""
+            {ahead}
+            for vec_lane_1 in cutlass.range_constexpr(4):
+                v = cutlass.Float32({value})
+                cute.arch.sync_threads()
+                (x.iterator + vec_lane_1).store(cutlass.Float32(v))
+                sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+            """
+            memory = MemoryFacts.of(
+                ast.parse(textwrap.dedent(src)).body, names, pairs, frozenset({"x"})
+            )
+            self.assertEqual(self._order(src, memory), order)
+
+    def test_an_atomic_whose_result_is_reduced_runs_once(self) -> None:
+        # The fold adds the bound name: the atomic written out in it again would update
+        # each element twice.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, val=one, sem='relaxed')
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(old, threads_in_group=32))
+        """
+        out = _run(src, input_dtypes={"old": "cutlass.Float32"})
+        self.assertEqual(out.count("atomic_add"), 1)
+        self.assertIn("_helion_vfold_acc_0 + cutlass.Float32(old)", out)
+
+    def test_two_reductions_that_would_repeat_or_reorder_an_atomic_are_refused(
+        self,
+    ) -> None:
+        # Each fold loop runs what its reduction reads: the atomic in both, or the load
+        # behind the atomic that stood ahead of it.
+        atomic = "old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, val=one, sem='relaxed')"
+        load = "v = cutlass.Float32((x.iterator + vec_lane_1).load())"
+        for first, second, reduced in (
+            (atomic, load, ("old", "old")),
+            (load, atomic, ("old", "v")),
+            (atomic, load, ("v", "old")),
+        ):
+            src = f"""
+            for LANE in cutlass.range_constexpr(4):
+                {first.replace("vec_lane_1", "LANE")}
+                {second.replace("vec_lane_1", "LANE")}
+                sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum({reduced[0]}, threads_in_group=32))
+                max_1 = cutlass.Float32(cute.arch.warp_reduction_max({reduced[1]}, threads_in_group=32))
+            """
+            dtypes = dict.fromkeys(("old", "v"), "cutlass.Float32")
+            with self.assertRaisesRegex(exc.BackendUnsupported, "run an atomic"):
+                _run(src.replace("LANE", "vec_lane_1"), input_dtypes=dtypes)
+            # Another constexpr loop reduces once an iteration, as it is written.
+            kept = textwrap.dedent(src.replace("LANE", "token"))
+            self.assertEqual(
+                _run(kept, input_dtypes=dtypes), ast.unparse(ast.parse(kept))
+            )
+        # In their order, or on tensors that lie apart, the two fold.
+        for tensor, reduced in (("x", ("v", "old")), ("y", ("old", "v"))):
+            src = f"""
+            for vec_lane_1 in cutlass.range_constexpr(4):
+                {load.replace("x.", tensor + ".")}
+                {atomic}
+                sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum({reduced[0]}, threads_in_group=32))
+                max_1 = cutlass.Float32(cute.arch.warp_reduction_max({reduced[1]}, threads_in_group=32))
+            """
+            names = frozenset({"x", "y"})
+            tensors = KernelTensors(names, frozenset({names}))
+            memory = MemoryFacts(names, [names], written=frozenset({"x"}))
+            out = _run(
+                src,
+                input_dtypes=dict.fromkeys(("old", "v"), "cutlass.Float32"),
+                tensors=tensors,
+                memory=memory,
+            )
+            self.assertEqual(out.count("atomic_add"), 1)
+            self.assertIn("_helion_vfold_acc_1", out)
+
+    def test_a_fence_orders_the_accesses_of_every_tensor(self) -> None:
+        # ``sem="release"``: the lanes' stores of ``y`` come first, on every thread.
+        # A relaxed atomic leaves them to what follows the loop.
+        names = frozenset({"x", "y"})
+        memory = MemoryFacts(names, [names], written=names)
+        fence = "old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, val=one, sem='{}')"
+        src = f"""
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            (y.iterator + vec_lane_1).store(one)
+            cute.arch.sync_threads()
+            {fence}
+            v = cutlass.Float32(old)
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+        """
+        dtypes = dict.fromkeys(("old", "v"), "cutlass.Float32")
+        self.assertEqual(
+            self._order(src.format("release"), memory),
+            [
+                "sync_threads",
+                "  store",
+                "  sync_threads",
+                "  atomic_add",
+                "warp_reduction",
+            ],
+        )
+        self.assertEqual(
+            self._order(src.format("relaxed"), memory),
+            [
+                "sync_threads",
+                "  store",
+                "  atomic_add",
+                "sync_threads",
+                "warp_reduction",
+            ],
+        )
+        # The load of ``y`` that follows an acquire may not be folded ahead of it.
+        src = f"""
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            {fence}
+            v = cutlass.Float32((y.iterator + vec_lane_1).load())
+            max_1 = cutlass.Float32(cute.arch.warp_reduction_max(v, threads_in_group=32))
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(old, threads_in_group=32))
+        """
+        with self.assertRaisesRegex(exc.BackendUnsupported, "run an atomic"):
+            _run(src.format("acquire"), input_dtypes=dtypes, memory=memory)
+        self.assertIn(
+            "_helion_vfold_acc_1",
+            _run(src.format("relaxed"), input_dtypes=dtypes, memory=memory),
+        )
+        # So it is where the pair is not proven for each call of the code
+        # (``pairs_proven_for_the_calls``), though it is for the one that was bound.
+        with self.assertRaisesRegex(exc.BackendUnsupported, "run an atomic"):
+            _run(
+                src.format("relaxed"),
+                input_dtypes=dtypes,
+                tensors=KernelTensors(names, frozenset({names})),
+                memory=MemoryFacts(names, (), written=names),
+            )
+
+    def test_assembly_that_is_not_pure_runs_once(self) -> None:
+        asm = "old = _cute_inline_asm_elementwise((v,), asm='mov.f32 $0, $1;', constraints='=f,f', dtype=cutlass.Float32, is_pure=False)"
+        src = f"""
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32(_v0[vec_lane_1])
+            {asm}
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(old, threads_in_group=32))
+        """
+        dtypes: dict[str, str | None] = {"old": "cutlass.Float32"}
+        out = _run(src, input_dtypes=dtypes)
+        self.assertEqual(out.count("_cute_inline_asm_elementwise"), 1)
+        self.assertIn("_helion_vfold_acc_0 + cutlass.Float32(old)", out)
+        src += "    max_1 = cutlass.Float32(cute.arch.warp_reduction_max(old, threads_in_group=32))"
+        with self.assertRaisesRegex(exc.BackendUnsupported, "assembly that is not"):
+            _run(src, input_dtypes=dtypes)
+
+    def test_a_barrier_stays_where_a_tensors_name_is_bound_again(self) -> None:
+        # ``x`` is ``out`` in the loop, and nothing is proven of the two names.
+        src = """
+        x = out
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32((x.iterator + vec_lane_1 + 1).load())
+            cute.arch.sync_threads()
+            (out.iterator + vec_lane_1).store(v)
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+        """
+        names = frozenset({"x", "out"})
+        body = ast.parse(textwrap.dedent(src)).body
+        memory = MemoryFacts.of(body, names, [names], frozenset({"out"}))
+        self.assertIsNone(memory.written)
+        self.assertEqual(
+            self._order(src, memory),
+            ["sync_threads", "  load", "  sync_threads", "  store", "warp_reduction"],
+        )
+
+    def test_a_barrier_follows_the_loop_for_what_comes_next(self) -> None:
+        # The barrier follows the store of ``y``, which the lanes load, and serves the
+        # last store as well: it comes after every thread's load of ``x``.  In the next
+        # tile it would be the store that comes first.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32((x.iterator + vec_lane_1).load())
+            (y.iterator + 0).store(total)
+            cute.arch.sync_threads()
+            w = cutlass.Float32(v + (y.iterator + vec_lane_1).load())
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(w, threads_in_group=32))
+            (TENSOR.iterator + 0).store(total)
+        """
+        names = frozenset({"x", "y", "z"})
+        pairs = [names - {name} for name in names]
+        for tensor, kept in (("x", ["sync_threads"]), ("z", [])):
+            memory = MemoryFacts(names, pairs, written=frozenset({"y", tensor}))
+            self.assertEqual(
+                self._order(src.replace("TENSOR", tensor), memory),
+                [
+                    "store",
+                    "sync_threads",
+                    "  load",
+                    "  load",
+                    *kept,
+                    "warp_reduction",
+                    "store",
+                ],
+            )
+
+    def test_the_fence_of_an_acquire_follows_the_loop(self) -> None:
+        # Whatever is loaded behind it, on every thread.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, val=one, sem='{}')
+            cute.arch.sync_threads()
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(old, threads_in_group=32))
+        v = (y.iterator + 0).load()
+        """
+        names = frozenset({"x", "y"})
+        memory = MemoryFacts(names, [names], written=frozenset({"x"}))
+        out = _run(
+            src.format("acquire"),
+            input_dtypes={"old": "cutlass.Float32"},
+            memory=memory,
+        )
+        lines = out.splitlines()
+        (reduction,) = [i for i, line in enumerate(lines) if "warp_reduction" in line]
+        self.assertEqual(lines[reduction - 1], "cute.arch.sync_threads()")
+
+    def test_a_release_in_a_later_fold_loop_comes_behind_the_loads(self) -> None:
+        # Also behind those of a tensor that nothing writes, on every thread.  A relaxed
+        # atomic is not held to them.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32((y.iterator + vec_lane_1).load())
+            cute.arch.sync_threads()
+            old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, val=one, sem='{}')
+            w = cutlass.Float32(old)
+            max_1 = cutlass.Float32(cute.arch.warp_reduction_max(v, threads_in_group=32))
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(w, threads_in_group=32))
+        """
+        names = frozenset({"x", "y"})
+        memory = MemoryFacts(names, [names], written=frozenset({"x"}))
+        for sem, fence in (("release", ["sync_threads"]), ("relaxed", [])):
+            self.assertEqual(
+                self._order(src.format(sem), memory),
+                [
+                    "sync_threads",
+                    "  load",
+                    *fence,
+                    "warp_reduction",
+                    "  atomic_add",
+                    "warp_reduction",
+                ],
+            )
+
+    def test_each_of_several_barriers_is_kept_where_it_is_needed(self) -> None:
+        # The next tile stores ``s``, which the lanes load between the last two barriers:
+        # what stands ahead of the last one counts.  Nothing writes ``y``, so their load
+        # ahead of the second one needs no barrier.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            (x.iterator + 0).store(total)
+            cute.arch.sync_threads()
+            v = cutlass.Float32((y.iterator + vec_lane_1).load())
+            (s.iterator + 0).store(total)
+            cute.arch.sync_threads()
+            w = cutlass.Float32(v + (s.iterator + vec_lane_1).load())
+            cute.arch.sync_threads()
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(w, threads_in_group=32))
+        """
+        names = frozenset({"x", "y", "s"})
+        pairs = [names - {name} for name in names]
+        memory = MemoryFacts(names, pairs, written=frozenset({"x", "s"}))
+        self.assertEqual(
+            self._order(src, memory),
+            [
+                *("store", "sync_threads") * 2,
+                "sync_threads",
+                "  load",
+                "  load",
+                "sync_threads",
+                "warp_reduction",
+            ],
+        )
+        # An atomic that releases and acquires, behind a store: a barrier on each side.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            (y.iterator + vec_lane_1).store(one)
+            cute.arch.sync_threads()
+            old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, val=one, sem='acq_rel')
+            cute.arch.sync_threads()
+            v = cutlass.Float32(old)
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+        """
+        self.assertEqual(
+            self._order(src, MemoryFacts(names, pairs, written=frozenset({"x", "y"}))),
+            [
+                "sync_threads",
+                "sync_threads",
+                "  store",
+                "  sync_threads",
+                "  atomic_add",
+                "sync_threads",
+                "warp_reduction",
+            ],
+        )
 
     # ---- (c) loop-carried but unflagged -> untouched ----
 

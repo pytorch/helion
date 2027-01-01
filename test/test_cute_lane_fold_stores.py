@@ -840,9 +840,10 @@ def test_pass_keeps_the_trailing_loop_to_the_stores() -> None:
 
 def test_a_scalar_load_with_a_cache_hint_is_no_register() -> None:
     """``cute.arch.load`` is the path of a packet load and of a scalar load
-    with a cache hint.  The packet is a register; the scalar binds a
-    value, and where the final rename folds it with a carry's other
-    spellings the kernel keeps its register names."""
+    with a cache hint.  The packet is a register, and so is one that a helper
+    loads with a hint or under a mask; the scalar binds a value, and where the
+    final rename folds it with a carry's other spellings the kernel keeps its
+    register names."""
     packet = "ir.VectorType.get([8], cutlass.Uint16.mlir_type)"
     body = ast.parse(
         f"p = cute.arch.load(x.iterator + k, {packet}, cop='cs')\n"
@@ -853,6 +854,11 @@ def test_a_scalar_load_with_a_cache_hint_is_no_register() -> None:
         "s_next = cute.math.max(s, cutlass.Float32(p[0]))"
     ).body
     assert register_names(body, {"x"}) == {"p", "c"}
+    helpers = ast.parse(
+        f"h = _cute_load_l1_l2_evict_first(x.iterator + k, {packet})\n"
+        f"m = _cute_load_v16b_if(x.iterator + k, in_range, {packet})"
+    ).body
+    assert register_names(helpers, {"x"}) == {"h", "m"}
     facts = MemoryFacts.of(body, frozenset({"x"}), [], frozenset(), {"s_next": "s"})
     assert facts.registers == {"p", "c"}
     assert (
