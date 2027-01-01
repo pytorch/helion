@@ -193,6 +193,8 @@ from .thread_budget import row_thread_guard
 from .tile_ops import cute_masked_block_end
 from .tile_ops import cute_tile_begin_expr
 from .topk_store_mask import cute_topk_store_mask_lane
+from .topk_store_mask import index_of_the_column
+from .topk_store_mask import top_1s_fill_their_columns
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -4659,6 +4661,8 @@ def _codegen_cute_strided_slice_store(
     index_dtype = env.index_type()
     loop_var = state.device_function.new_var("slice_idx", dce=True)
     target_index = f"{index_dtype}({target_start} + {loop_var} * {target_step})"
+    # The position of the lane that holds the value along its row, for a top-1.
+    holding_lane: str | None = None
 
     if (
         value_node is not None
@@ -4703,6 +4707,9 @@ def _codegen_cute_strided_slice_store(
             env.known_equal(size, 1) for size in value_proxy.shape
         ):
             return None
+        if (topk := _cute_topk_output(value_node)) is not None:
+            # The others would write over it.  (None if every lane holds the element.)
+            holding_lane = topk.all_input_nodes[0].meta.get("cute_topk_lane_expr")
         value_expr = ast.unparse(value)
     elif isinstance(value, (int, float, bool)):
         value_expr = repr(value)
@@ -4713,7 +4720,7 @@ def _codegen_cute_strided_slice_store(
     target_dtype = backend.dtype_str(tensor.dtype)
     value_expr = backend.ast_to_dtype_expr(value_expr, target_dtype)
     store_expr = f"{target_name}.__setitem__(({target_index},), {value_expr})"
-    return create(
+    loop = create(
         ast.For,
         target=create(ast.Name, id=loop_var, ctx=ast.Store()),
         iter=expr_from_string(f"range({target_length})"),
@@ -4721,6 +4728,10 @@ def _codegen_cute_strided_slice_store(
         orelse=[],
         type_comment=None,
     )
+    if holding_lane is None:
+        return loop
+    guard = expr_from_string(f"{holding_lane} < 1")
+    return create(ast.If, test=guard, body=[loop], orelse=[])
 
 
 def _codegen_cute_store_loaded_index_trailing_slices(
@@ -5280,14 +5291,32 @@ def _cute_topk_cast_input(node: torch.fx.Node) -> torch.fx.Node | None:
     return source
 
 
+def _cute_topk_output(value: object) -> torch.fx.Node | None:
+    """The output of a ``torch.topk`` that ``value`` is, behind its casts."""
+    while (
+        isinstance(value, torch.fx.Node)
+        and (source := _cute_topk_cast_input(value)) is not None
+    ):
+        value = source
+    if (
+        isinstance(value, torch.fx.Node)
+        and value.target is operator.getitem
+        and isinstance(value.args[0], torch.fx.Node)
+        and value.args[0].target is torch.ops.aten.topk.default
+    ):
+        return value
+    return None
+
+
 def _cute_topk_store_index_exprs(
     state: CodegenState,
     tensor: torch.Tensor,
     index_exprs: list[str],
     value_node: torch.fx.Node,
     lane_expr: str,
-) -> tuple[list[str], str | None]:
-    """Address the stored ``torch.topk`` output at the lane that holds it.
+) -> tuple[list[str], str | None, str | None]:
+    """Address the stored ``torch.topk`` output at the lane that holds it, which is
+    returned with the address and its bound.
 
     The rank sort leaves output ``j`` on the lane at position ``j`` of the
     sorted input dim (``lane_expr``), not on the output dim's own lane.  An
@@ -5297,28 +5326,15 @@ def _cute_topk_store_index_exprs(
     the store's last index is a function of one active block index variable
     (``2 + indices_3`` for ``out[t, 2:6]``), which takes ``lane_expr`` rather
     than the whole index being replaced: a slice's start and step are kept.
+
+    The one output of a top-1 goes into the column that the store's own index names
+    (``top_1s_fill_their_columns``), as in ``out[t] = value``.  No lane is returned then.
     """
     env = CompileEnvironment.current()
     k = value_node.meta["val"].shape[-1]
     assert state.fx_node is not None
     store_index = state.fx_node.args[1]
     assert isinstance(store_index, (list, tuple))
-    if (
-        len(store_index) == len(index_exprs)
-        and isinstance(arange := store_index[-1], torch.fx.Node)
-        and (form := _cute_affine_arange(arange)) is not None
-        and env.known_equal(arange.meta["val"].shape[0], k)
-    ):
-        start, step = form
-        address = (
-            f"({lane_expr})"
-            if (start, step) == (0, 1)
-            else f"{start} + {step} * ({lane_expr})"
-        )
-        size = _cute_tensor_dim_size_expr(state, tensor, tensor.ndim - 1)
-        return [*index_exprs[:-1], address], (
-            f"({address}) >= 0 and ({address}) < {size}"
-        )
     codegen = state.codegen
     block_ids = [*codegen.active_device_loops]
     if codegen.current_grid_state is not None:
@@ -5331,17 +5347,46 @@ def _cute_topk_store_index_exprs(
     patterns = [
         pattern
         for index_var in sorted(index_vars)
-        if (pattern := re.compile(rf"\b{re.escape(index_var)}\b")).search(
+        if index_exprs
+        and (pattern := re.compile(rf"\b{re.escape(index_var)}\b")).search(
             index_exprs[-1]
         )
     ]
+    # (``perm[tile]`` is loaded into a variable of its own, and the last dim of
+    # ``out[tile, 0]`` has none.)
+    column = index_of_the_column(state.fx_node)
+    named = column.meta["val"] if isinstance(column, torch.fx.Node) else None
+    sizes = [*named.shape] if isinstance(named, torch.Tensor) else [named]
+    follows_lanes = bool(patterns) or any(
+        isinstance(size, torch.SymInt) and env.get_block_id(size) in block_ids
+        for size in sizes
+    )
+    if follows_lanes and env.known_equal(k, 1) and top_1s_fill_their_columns(codegen):
+        return index_exprs, None, None
+    if (
+        len(store_index) == len(index_exprs) > 0
+        and isinstance(arange := store_index[-1], torch.fx.Node)
+        and (form := _cute_affine_arange(arange)) is not None
+        and env.known_equal(arange.meta["val"].shape[0], k)
+    ):
+        start, step = form
+        address = (
+            f"({lane_expr})"
+            if (start, step) == (0, 1)
+            else f"{start} + {step} * ({lane_expr})"
+        )
+        size = _cute_tensor_dim_size_expr(state, tensor, tensor.ndim - 1)
+        bound = f"({address}) >= 0 and ({address}) < {size}"
+        return [*index_exprs[:-1], address], bound, lane_expr
+    if not index_exprs:
+        return index_exprs, None, lane_expr
     if len(patterns) == 1:
         index = patterns[0].sub(f"({lane_expr})", index_exprs[-1])
-        return [*index_exprs[:-1], index], None
+        return [*index_exprs[:-1], index], None, lane_expr
     if not patterns and env.known_equal(k, 1):
         # One output: the store's own index addresses it; the ``lane < k``
         # store mask leaves it to the first lane.
-        return index_exprs, None
+        return index_exprs, None, lane_expr
     raise exc.BackendUnsupported(
         "cute",
         "a store of torch.topk output whose last index is neither an affine "
@@ -6287,19 +6332,89 @@ class _TopkStoreLanes:
     """A store of a ``topk`` result: each thread's ``k`` lanes hold its
     selected values (``cute_topk_lane_expr`` counts them, along the block
     ``sorted_row``), so the store is guarded by ``lane < k`` and, past a
-    partial tile, ``bound``."""
+    partial tile, ``bound``.
 
-    lane_expr: str
+    A top-1 that every lane holds (``every_lane_holds_a_top_1``) has no
+    ``lane_expr``: each lane stores the column that the store's own index gives.
+    ``column`` is the lane whose column is stored, None where that index gives it."""
+
+    lane_expr: str | None
     k: int
     bound: str | None
     sorted_row: int
+    column: str | None
 
     @property
-    def mask(self) -> str:
+    def mask(self) -> str | None:
+        if self.lane_expr is None:
+            return self.bound
         mask = f"({self.lane_expr}) < {self.k}"
         if self.bound is not None:
             mask = f"{mask} and {self.bound}"
         return mask
+
+
+def _bounds_of_unmasked_rows(
+    state: CodegenState, tensor: torch.Tensor, subscript: Sequence[object]
+) -> str | None:
+    """The bounds of the rows that slices of ``subscript`` address and that have no
+    mask, as one of a static power of two.  Beside a root loop with a wider row the
+    launch has more threads than such a row has columns."""
+    env = CompileEnvironment.current()
+    sizes, block_ids = _subscript_slot_dims(state, tensor, subscript)
+    terms = [
+        f"({index}) < {state.device_function.literal_expr(size)}"
+        for size, block_id in zip(sizes, block_ids, strict=True)
+        if block_id is not None
+        and env.block_sizes[block_id].reduction
+        and _cute_active_mask_var(state, block_id) is None
+        and (index := _cute_active_index_var(state, block_id)) is not None
+    ]
+    return " and ".join(terms) or None
+
+
+def _bounds_of_positions(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    expressions: Sequence[object],
+    index_exprs: Sequence[str],
+) -> list[str]:
+    """Both bounds of each position of ``subscript`` that is no slice, for a store of a
+    top-1 where every lane stores its own column.
+
+    Other stores have the upper bound alone, and none beside the mask of a tile
+    (KNOWN_GAPS.md, index-tensor-out-of-bounds).  But where one lane stores the top-1
+    through ``positions[row, :]``, only its first position counts, and the others may be
+    -1, or past the end.  They are compared as they are: an address has 32 bits, and is 0
+    in a dim of one element."""
+    env = CompileEnvironment.current()
+    terms = []
+    dims = [at for at, entry in enumerate(subscript) if entry is not None]
+    for dim, (at, address) in enumerate(zip(dims, index_exprs, strict=True)):
+        entry, size = subscript[at], tensor.shape[dim]
+        if not isinstance(entry, (torch.SymInt, torch.Tensor)):
+            continue
+        tile = _get_tile_with_offset_info(entry, state.fx_node, at)
+        # (``tile.id`` is one place for all lanes.)
+        block = None if tile is None else tile.block_id
+        if isinstance(entry, torch.SymInt) and is_block_size_index(entry):
+            block = env.get_block_id(entry)
+        if isinstance(entry, torch.Tensor) and tile is None:
+            expression = expressions[at]
+            assert isinstance(expression, ast.AST)
+            position = state.codegen.lift(expression, dce=True, prefix="position").id
+        elif block is not None and (lane := _cute_active_index_var(state, block)):
+            offset = state.device_function.literal_expr(
+                0 if tile is None else tile.offset
+            )
+            position = f"({lane}) + ({offset})"
+        else:
+            position = address
+        limit = state.device_function.literal_expr(size)
+        wide = f"cutlass.Int64({position})"
+        terms.append(f"(0 <= {wide} and {wide} < cutlass.Int64({limit}))")
+    return terms
 
 
 def _compressed_split_bounds(
@@ -6759,28 +6874,27 @@ def _store_access_site(
     topk: _TopkStoreLanes | None = None
     if state.fx_node is not None and len(state.fx_node.args) > 2:
         value_node = state.fx_node.args[2]
-        while isinstance(value_node, torch.fx.Node):
-            source = _cute_topk_cast_input(value_node)
-            if source is None:
-                break
-            value_node = source
-        if (
-            isinstance(value_node, torch.fx.Node)
-            and value_node.target is operator.getitem
-            and isinstance(value_node.args[0], torch.fx.Node)
-            and value_node.args[0].target is torch.ops.aten.topk.default
-        ):
+        if (value_node := _cute_topk_output(value_node)) is not None:
+            assert isinstance(value_node.args[0], torch.fx.Node)
             topk_lane_expr = value_node.args[0].meta.get("cute_topk_lane_expr")
             topk_k = value_node.args[0].meta.get("cute_topk_k")
-            if isinstance(topk_lane_expr, str) and isinstance(topk_k, int):
-                index_exprs, topk_bound = _cute_topk_store_index_exprs(
-                    state, tensor, index_exprs, value_node, topk_lane_expr
-                )
+            if isinstance(topk_k, int):
+                sorted_row = value_node.args[0].meta["cute_sort_axis"].block_id
+                column = None
+                if topk_lane_expr is None:
+                    bound = _bounds_of_unmasked_rows(state, tensor, subscript)
+                else:
+                    index_exprs, bound, column = _cute_topk_store_index_exprs(
+                        state, tensor, index_exprs, value_node, topk_lane_expr
+                    )
+                if column is None:
+                    bounds = _bounds_of_positions(
+                        state, tensor, subscript, ast_subscript, index_exprs
+                    )
+                    bounds += [] if bound is None else [bound]
+                    bound = " and ".join(bounds) or None
                 topk = _TopkStoreLanes(
-                    topk_lane_expr,
-                    topk_k,
-                    topk_bound,
-                    value_node.args[0].meta["cute_sort_axis"].block_id,
+                    topk_lane_expr, topk_k, bound, sorted_row, column
                 )
     # A full slice the value did not re-address is masked by the axis that
     # supplies its address, as a load's is (``_cute_resolve_full_slices``).
@@ -7682,17 +7796,14 @@ def _(state: CodegenState) -> ast.AST:
     assign_expr = expr_from_string(store_expr, value=value)
     _cute_tag_access_regions(assign_expr, site.tensor_name, site.regions)
     if topk is not None:
-        topk_mask = topk.mask
         mask_lane = cute_topk_store_mask_lane(
-            state, tensor, subscript, topk.lane_expr, topk.k, topk.sorted_row
+            state, tensor, subscript, topk.column, topk.k, topk.sorted_row
         )
-        if mask_lane is not None:
-            topk_mask = f"{topk_mask} and {mask_lane}"
-        site.mask_expr = (
-            topk_mask
-            if site.mask_expr is None
-            else f"({site.mask_expr}) and {topk_mask}"
-        )
+        topk_mask = " and ".join(filter(None, (topk.mask, mask_lane)))
+        if site.mask_expr is None:
+            site.mask_expr = topk_mask or None
+        elif topk_mask:
+            site.mask_expr = f"({site.mask_expr}) and {topk_mask}"
     if site.mask_expr is None or store_uses_pointer or slice_loops:
         return _cute_guarded_store(state, assign_expr, site.mask_expr, slice_loops)
     return expr_from_string(

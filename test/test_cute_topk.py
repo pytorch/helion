@@ -63,6 +63,7 @@ import helion.language as hl
 from helion.language._tracing_ops import _get_symnode
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Sequence
 
@@ -495,6 +496,588 @@ def test_direct_topk_preserves_other_stores() -> None:
     _assert_register_selection(code)
     _check_topk(x, original, (values, indices), 3, True)
     torch.testing.assert_close(copied, original, rtol=0, atol=0)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_along_a_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    values = torch.empty((x.size(0), 8), dtype=x.dtype, device=x.device)
+    indices = torch.empty((x.size(0), 8), dtype=torch.int64, device=x.device)
+    for row in hl.tile(x.size(0)):
+        value, index = torch.topk(x[row, :], 1, dim=-1)
+        values[row, :] = value
+        indices[row, :] = index
+    return values, indices
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_along_part_of_a_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    part = torch.full((x.size(0), 8), -1.0, device=x.device)
+    one = torch.full((x.size(0), 8), -1.0, device=x.device)
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        part[row, 1:4] = value
+        one[row, 2:3] = value
+    return part, one
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_under_a_mask(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    out = torch.full((x.size(0), 8), -1.0, device=x.device)
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        hl.store(out, [row, slice(None)], value, extra_mask=flags[row, :])
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_along_a_tile(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((x.size(0), 8), dtype=x.dtype, device=x.device)
+    for row, column in hl.tile([x.size(0), 8]):
+        value, _ = torch.topk(x[row, :], 1, dim=-1, largest=False)
+        out[row, column] = value
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_beside_a_wider_row(
+    x: torch.Tensor, y: torch.Tensor, first: torch.Tensor, second: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        first[row, :] = x[row, :] * 2
+    for row in hl.tile(y.size(0)):
+        value, _ = torch.topk(y[row, :], 1, dim=-1)
+        second[row, :] = value
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_as_one_element(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros(x.size(0), device=x.device)
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        out[row, None] = value
+    return out
+
+
+@helion.kernel(
+    static_shapes=True, config=helion.Config(block_sizes=[1], num_threads=[1, 1])
+)
+def _top_1_in_its_own_row(x: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        x[row, 3:4] = value
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_along_two_parts_of_a_row(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty((x.size(0), 8), device=x.device)
+    for row in hl.tile(x.size(0)):
+        value, index = torch.topk(x[row, :], 1, dim=-1)
+        out[row, :3] = value
+        out[row, 3:] = index.to(torch.float32)
+    return out
+
+
+def _top_1_ahead_of_another_store(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, index = torch.topk(x[row, :], 1, dim=-1)
+        out[row, :] = index.to(torch.float32)
+        out[row, 2:3] = value
+        out[row, :] = y[row, :]
+
+
+def _top_1_stored_twice_behind_a_sum(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor, total: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _index = torch.topk(x[row, :], 1, dim=-1)
+        total[row] = y[row, :].sum(-1)
+        hl.store(out, [row, slice(None)], value, extra_mask=y[row, :] < 1)
+        hl.store(out, [row, slice(1, 6)], value, extra_mask=y[row, 1:6] < 2)
+
+
+def _top_1_ahead_of_another_tensor(
+    x: torch.Tensor, y: torch.Tensor, left: torch.Tensor, right: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _index = torch.topk(x[row, :], 1, dim=-1)
+        left[row, :] = value
+        right[row, :] = y[row, :]
+
+
+def _read_ahead_of_a_top_1(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    left: torch.Tensor,
+    right: torch.Tensor,
+    saved: torch.Tensor,
+) -> None:
+    for row in hl.tile(x.size(0)):
+        saved[row, :] = left[row, :]
+        value, _index = torch.topk(x[row, :], 1, dim=-1)
+        mask = y[row, :] - y[row, 0:1] >= 1
+        hl.store(right, [row, slice(None)], value, extra_mask=mask)
+    for row in hl.tile(x.size(0)):
+        right[row, :] = y[row, :]
+
+
+def _top_1_under_two_masks(
+    x: torch.Tensor, y: torch.Tensor, left: torch.Tensor, right: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, index = torch.topk(x[row, :], 1, dim=-1)
+        column = y[row, :] - y[row, 0:1]
+        hl.store(left, [row, slice(None)], value, extra_mask=column < 2)
+        hl.store(
+            right, [row, slice(None)], index.to(torch.float32), extra_mask=column < 1
+        )
+
+
+def _read_behind_a_top_1(
+    x: torch.Tensor,
+    before: torch.Tensor,
+    middle: torch.Tensor,
+    after: torch.Tensor,
+    saved: torch.Tensor,
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _index = torch.topk(x[row, :], 1, dim=-1)
+        middle[row, :] = value
+        saved[row, :] = before[row, :] - after[row, :]
+    for row in hl.tile(x.size(0)):
+        middle[row, :] = x[row, :]
+
+
+def _top_1_of_a_row_with_two_names(
+    x: torch.Tensor, y: torch.Tensor, again: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        first = y[row, :] - y[row, 0:1] < 1
+        hl.store(again, [row, slice(None)], y[row, :], extra_mask=first)
+        value, _index = torch.topk(x[row, :], 1, dim=-1)
+        hl.store(out, [row, slice(None)], value, extra_mask=first)
+
+
+def _two_top_1s_in_one_row(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _index = torch.topk(x[row, :], 1, dim=-1)
+        other, _index = torch.topk(y[row, :], 1, dim=-1)
+        first_and_third = (y[row, :] - y[row, 0:1] - 1).abs() == 1
+        hl.store(out, [row, slice(None)], value, extra_mask=first_and_third)
+        out[row, 2, None] = other
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_along_its_own_tile(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.topk(x[tile], 1, dim=0).values
+    return out
+
+
+@helion.kernel(static_shapes=False, autotune_effort="none")
+def _top_1_in_a_slice_of_a_symbolic_step(
+    x: torch.Tensor, out: torch.Tensor, steps: torch.Tensor
+) -> None:
+    for _ in hl.grid(1):
+        value, _index = torch.topk(x[:], 1)
+        out[: 1 : steps.size(0)] = value
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_through_a_stack_tensor(
+    x: torch.Tensor, like: torch.Tensor, pointers: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        out = hl.stacktensor_like(like, pointers[0])
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        out[row, :] = value
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_through_positions(
+    x: torch.Tensor, positions: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        hl.store(out, [row.index[:, None], positions[row, :]], value)
+
+
+@helion.kernel(static_shapes=False, autotune_effort="none")
+def _top_1_along_a_middle_dim(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    out = torch.full((x.size(0), flags.size(1)), -1.0, device=x.device)
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, None, :], 1, dim=-1)
+        mask = flags[row, :, None]
+        hl.store(out, [row, slice(None), None], value, extra_mask=mask)
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_under_range_masks(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    out = torch.full((2, x.size(0), 4), -1.0, device=x.device)
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        columns = hl.arange(4)
+        hl.store(out, [0, row, slice(None)], value, extra_mask=columns[None, :] < 2)
+        hl.store(out, [1, row, columns], value, extra_mask=flags[row, :])
+    return out
+
+
+@helion.kernel(static_shapes=False, autotune_effort="none")
+def _top_1_along_two_equal_dims(x: torch.Tensor) -> torch.Tensor:
+    out = torch.full((x.size(0), 4, 4), -1.0, device=x.device)
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, None, :], 1, dim=-1)
+        out[row, :, :] = value
+    return out
+
+
+@helion.kernel(static_shapes=False, autotune_effort="none")
+def _top_1_under_a_range_on_the_lanes_of_the_tile(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0), block_size=4):
+        value, _ = torch.topk(x[row, None, :], 1, dim=-1)
+        mask = hl.arange(4)[None, :, None] < 2
+        hl.store(out, [row, slice(None), None], value, extra_mask=mask)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_under_a_condition(x: torch.Tensor, flag: int) -> torch.Tensor:
+    out = torch.full((2, x.size(0), 4), -1.0, device=x.device)
+    for row in hl.tile(x.size(0), block_size=2):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        hl.store(out, [0, row, slice(1, 2)], value, extra_mask=row.begin < 2)
+        hl.store(out, [1, row, slice(None)], value, extra_mask=flag > 0)
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _top_1_of_all(x: torch.Tensor, one: torch.Tensor, scalar: torch.Tensor) -> None:
+    for _ in hl.grid(1):
+        value, _index = torch.topk(x[:], 1)
+        one[2:3] = value
+        hl.store(scalar, [], value)
+
+
+@helion.kernel(
+    static_shapes=True,
+    config=helion.Config(
+        block_sizes=[1, 1],
+        num_threads=[1, 1, 1],
+        cute_vector_widths=[1, 1, 1],
+        pid_type="flat",
+    ),
+)
+def _top_1s_in_two_launches(
+    x: torch.Tensor, y: torch.Tensor, first: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        first[row, :] = value
+    hl.barrier()
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        column = y[row, :] - 1000
+        hl.store(out, [row, slice(None)], value, extra_mask=(column - 1).abs() == 1)
+        hl.store(out, [row.index[:, None], 2], y[row, :], extra_mask=column == 0)
+    return first, out
+
+
+@helion.kernel(static_shapes=False, autotune_effort="none")
+def _top_1_along_a_vector(x: torch.Tensor, out: torch.Tensor) -> None:
+    for _ in hl.grid(1):
+        value, _index = torch.topk(x[:], 1)
+        out[4:7] = value
+
+
+def _distinct_rows() -> torch.Tensor:
+    """8 x 32 numbers, those of a row between ``100 * row + 1`` and ``+ 32``."""
+    generator = torch.Generator().manual_seed(0)
+    x = torch.stack([torch.randperm(32, generator=generator) for _ in range(8)])
+    return (x + 100 * torch.arange(8)[:, None] + 1).float().to(DEVICE)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_is_repeated_along_a_wider_row() -> None:
+    x, flags = _distinct_rows(), torch.eye(8, dtype=torch.bool, device=DEVICE)
+    largest, index = x.max(dim=-1, keepdim=True)
+    part, one = torch.full((2, 8, 8), -1.0, device=DEVICE).unbind()
+    part[:, 1:4], one[:, 2:3] = largest, largest
+    torch.testing.assert_close(
+        (*_top_1_along_a_row(x), *_top_1_along_part_of_a_row(x)),
+        (largest.expand(8, 8), index.expand(8, 8), part, one),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        (_top_1_under_a_mask(x, flags), _top_1_along_a_tile(x)),
+        (torch.where(flags, largest, -1.0), x.amin(-1, keepdim=True).expand(8, 8)),
+        rtol=0,
+        atol=0,
+    )
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_repeated_top_1_stays_in_its_row_beside_a_wider_one() -> None:
+    """The launch has the 32 threads of the first loop, and the row of the second one
+    has 4 columns: without a bound the others store behind it."""
+    x = _distinct_rows()
+    memory = torch.full((8 * 4 + 64,), -1.0, device=DEVICE)
+    second = memory[32:64].view(8, 4)
+    _top_1_beside_a_wider_row(x, x, torch.empty_like(x), second)
+    expected = torch.full_like(memory, -1.0)
+    expected[32:64] = x.amax(dim=-1).repeat_interleave(4)
+    torch.testing.assert_close(memory, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_is_stored_as_one_element_of_each_row() -> None:
+    x = _distinct_rows()
+    largest, in_place = x.amax(dim=-1), x.clone()
+    torch.testing.assert_close(_top_1_as_one_element(x), largest, rtol=0, atol=0)
+    # Lanes that all select the element would leave no load per lane behind the store.
+    _top_1_in_its_own_row(in_place)
+    x[:, 3] = largest
+    torch.testing.assert_close(in_place, x, rtol=0, atol=0)
+    one, scalar = torch.zeros(8, device=DEVICE), torch.zeros((), device=DEVICE)
+    _top_1_of_all(x[5], one, scalar)
+    torch.testing.assert_close((one[2], scalar, one.sum()), (largest[5],) * 3)
+    _top_1_along_a_vector(x[5], one)
+    torch.testing.assert_close(
+        (one[4:7], one.sum()), (largest[5].expand(3), 4 * one[2])
+    )
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_fills_two_parts_of_a_row() -> None:
+    """The two stores touch no element in common."""
+    x = _distinct_rows()
+    largest, index = x.max(dim=-1, keepdim=True)
+    expected = torch.cat([largest.expand(8, 3), index.float().expand(8, 5)], dim=1)
+    result = _top_1_along_two_parts_of_a_row(x)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+@pytest.mark.parametrize(
+    "config", [None, helion.Config(block_sizes=[1], num_threads=[1, 0, 1])]
+)
+def test_the_last_store_of_a_row_wins_beside_a_top_1(
+    config: helion.Config | None,
+) -> None:
+    """If each lane of the row stored the one column as well, a later lane would write it
+    over the last store of an earlier one."""
+    x = _distinct_rows()[:, :16]
+    y = x[:, :8] + 1000.0
+    out = torch.zeros_like(y)
+    kernel = helion.kernel(
+        _top_1_ahead_of_another_store,
+        static_shapes=True,
+        autotune_effort="none",
+        config=config,
+    )
+    kernel(x, y, out)
+    torch.testing.assert_close(out, y, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_two_stores_of_a_top_1_with_columns_in_common_compile_behind_a_sum() -> None:
+    """In every lane they would need a barrier between them, which has no place in the
+    loop that the sum is split from.  The masks are true in one column of each store, the
+    first of its columns, so one lane can make them."""
+    y = torch.arange(600, device=DEVICE) + torch.zeros(4, 1, device=DEVICE)
+    x = (y * 7 + torch.arange(4, device=DEVICE)[:, None]) % 601
+    out, total = torch.zeros_like(x), torch.zeros(4, device=DEVICE)
+    helion.kernel(
+        _top_1_stored_twice_behind_a_sum,
+        static_shapes=True,
+        config=helion.Config(block_sizes=[4]),
+    )(x, y, out, total)
+    want = torch.zeros_like(x)
+    want[:, :2] = x.amax(-1, keepdim=True)
+    torch.testing.assert_close(out, want, rtol=0, atol=0)
+    torch.testing.assert_close(total, y.sum(-1), rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_the_last_store_through_another_name_wins_beside_a_top_1() -> None:
+    """Two views of one buffer, a column apart: each lane would store the top-1 over what
+    the lane before it has stored by the other name."""
+
+    def run(fn: Callable[..., None], *args: torch.Tensor) -> None:
+        config = helion.Config(block_sizes=[1], num_threads=[1, 1])
+        helion.kernel(fn, static_shapes=True, config=config)(*args)
+
+    x = _distinct_rows()[:, :8]
+    y = torch.arange(8, device=DEVICE) + 1000.0 * torch.ones(8, 1, device=DEVICE)
+    largest, index = x.max(dim=-1, keepdim=True)
+    buffer = torch.full((8, 9), -1.0, device=DEVICE)
+    run(_top_1_ahead_of_another_tensor, x, y, buffer[:, :8], buffer[:, 1:])
+    torch.testing.assert_close(buffer, torch.cat([largest, y], 1), rtol=0, atol=0)
+    buffer.fill_(-1.0)
+    run(_top_1_under_two_masks, x, y, buffer[:, :8], buffer[:, 1:])
+    expected = torch.full_like(buffer, -1.0)
+    expected[:, :2] = torch.cat([largest, index.float()], 1)
+    torch.testing.assert_close(buffer, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_read_by_another_name_is_ahead_of_a_top_1() -> None:
+    """``right`` is ``left`` a column on.  If every lane stored the top-1, a lane would
+    read what the lane before it has stored."""
+    x = _distinct_rows()[:, :8]
+    y = torch.arange(8, device=DEVICE) + 1000.0 * torch.ones(8, 1, device=DEVICE)
+    buffer = torch.arange(72.0, device=DEVICE).view(8, 9)
+    expected = buffer[:, :8].clone(), torch.cat([buffer[:, :1], y], dim=1)
+    saved = torch.zeros_like(y)
+    kernel = helion.kernel(
+        _read_ahead_of_a_top_1,
+        static_shapes=True,
+        config=helion.Config(block_sizes=[2, 2], num_threads=[2, 1, 1]),
+    )
+    kernel(x, y, buffer[:, :8], buffer[:, 1:], saved)
+    torch.testing.assert_close((saved, buffer), expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_other_accesses_keep_their_order_beside_a_top_1(threads: int) -> None:
+    """If every lane stored the top-1, a lane would read what the lane before it has
+    stored and the one behind it has not, the sort would run ahead of the store to its
+    row by another name, and the last lane would store over the top-1 of another row."""
+
+    def run(fn: Callable[..., None], is_static: bool, *args: torch.Tensor) -> None:
+        config = helion.Config(block_sizes=[1], num_threads=[1, threads])
+        helion.kernel(fn, static_shapes=is_static, config=config)(*args)
+
+    x = _distinct_rows()[:, :8]
+    y = torch.arange(8, device=DEVICE) + 1000.0 * torch.ones(8, 1, device=DEVICE)
+    buffer, saved = torch.zeros(8, 10, device=DEVICE), torch.zeros_like(x)
+    config = helion.Config(block_sizes=[1, 1], num_threads=[1, 1, threads])
+    helion.kernel(_read_behind_a_top_1, static_shapes=True, config=config)(
+        x, buffer[:, :8], buffer[:, 1:9], buffer[:, 2:], saved
+    )
+    # Eager mode subtracts two maxima there, and one stored column would be two zeros.
+    assert not saved[:, 2:7].any()
+    out, ranked = torch.zeros_like(x), x.clone()
+    run(_top_1_of_a_row_with_two_names, True, ranked, y, ranked, out)
+    expected = torch.zeros_like(x)
+    expected[:, 0] = 1000
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    out.zero_()
+    run(_two_top_1s_in_one_row, False, x, y, out)
+    expected[:, 0], expected[:, 2] = x.amax(-1), 1007
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_fills_its_columns_in_each_launch_or_in_none() -> None:
+    """The two launches are generated one by one.  In the second one all lanes share a
+    store into column 2, so its top-1 goes into one column (column 0).  The first launch is
+    generated ahead of it and could fill its columns, but there is one answer for the
+    kernel (KNOWN_GAPS.md, cute-top-1-into-memory-that-another-access-may-touch)."""
+    x = torch.arange(1.0, 9.0, device=DEVICE).repeat(4, 1)
+    y = 1000 + torch.arange(8.0, device=DEVICE).repeat(4, 1)
+    _, out = _top_1s_in_two_launches(x, y, torch.zeros_like(x), torch.zeros_like(x))
+    assert out.tolist() == [[8.0, 0.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]] * 4
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_of_a_vector_is_stored_along_its_tile_and_into_one_element() -> None:
+    x = _distinct_rows()[3, :8]
+    result = _top_1_along_its_own_tile(x)
+    torch.testing.assert_close(result, x.max().expand(8), rtol=0, atol=0)
+    out, expected = torch.zeros(2, 8, device=DEVICE)
+    _top_1_in_a_slice_of_a_symbolic_step(x, out, torch.zeros(3, device=DEVICE))
+    expected[0] = x.max()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_is_repeated_under_a_range_mask() -> None:
+    """With static shapes the range is known to be the row that is stored over."""
+    x, flags = _distinct_rows(), torch.eye(8, 4, dtype=torch.bool, device=DEVICE)
+    first_two = torch.arange(4, device=DEVICE).expand(8, 4) < 2
+    masks = torch.stack([first_two, flags])
+    expected = torch.where(masks, x.amax(dim=-1, keepdim=True), -1.0)
+    result = _top_1_under_range_masks(x, flags)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_is_repeated_without_a_guard_for_its_lane() -> None:
+    """A store through a stack tensor has none, and a mask along another dim than the last
+    has its flags on the lanes of the row that it is stored over."""
+    x, flags = _distinct_rows(), torch.eye(8, 4, dtype=torch.bool, device=DEVICE)
+    out, largest = torch.zeros(8, 4, device=DEVICE), x.amax(dim=-1, keepdim=True)
+    pointers = torch.tensor([out.data_ptr()], dtype=torch.uint64, device=DEVICE)
+    _top_1_through_a_stack_tensor(x, out, pointers)
+    torch.testing.assert_close(out, largest.expand(8, 4), rtol=0, atol=0)
+    expected = torch.where(flags, largest, -1.0)
+    result = _top_1_along_a_middle_dim(x, flags)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_leaves_out_a_position_that_does_not_fit_32_bits() -> None:
+    """An address has 32 bits, and ``2 - 2**32`` is 2 in them."""
+    x = _distinct_rows()
+    out, expected = torch.zeros_like(x), x.amax(dim=-1, keepdim=True).repeat(1, 32)
+    positions = torch.arange(32, device=DEVICE).repeat(8, 1)
+    positions[:, 2] = 2 - 2**32
+    expected[:, 2] = 0
+    _top_1_through_positions(x, positions, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_is_repeated_under_a_condition_of_all_lanes() -> None:
+    x = _distinct_rows()
+    largest = x.amax(dim=-1, keepdim=True)
+    expected = torch.full((2, 8, 4), -1.0, device=DEVICE)
+    expected[0, :2, 1:2], expected[1] = largest[:2], largest
+    result = _top_1_under_a_condition(x, 1)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_along_two_slices_of_one_length_fills_the_plane() -> None:
+    """They share their lanes: each lane stores its own column, in a loop over the other
+    slice."""
+    x = _distinct_rows()
+    result = _top_1_along_two_equal_dims(x)
+    expected = x.amax(dim=-1)[:, None, None].expand(8, 4, 4)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@onlyBackends(["cute"])
+def test_a_top_1_stays_out_of_columns_that_a_range_mask_excludes() -> None:
+    """The range takes the lanes of the tile, which has its length. If every lane
+    stored, rows 0 and 1 of a tile would be filled in all four columns."""
+    x, out = _distinct_rows(), torch.full((8, 4), -1.0, device=DEVICE)
+    _top_1_under_a_range_on_the_lanes_of_the_tile(x, out)
+    torch.testing.assert_close(out[:, 2:], torch.full((8, 2), -1.0, device=DEVICE))
+    torch.testing.assert_close(out[:2, 0], x[:2].amax(dim=-1), rtol=0, atol=0)
 
 
 # Cached launcher alignment transitions.

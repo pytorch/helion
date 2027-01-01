@@ -11,10 +11,16 @@ under its own, and one set flag stores the whole row.
 ``cute_topk_store_mask_lane`` leaves the store to the thread that holds the
 column's flag.  Where it cannot name that thread, it refuses a store whose
 flags are known to vary along the row and leaves any other store as it was.
+
+The one output of a top-1 goes into every column that its store names
+(``top_1s_fill_their_columns``).  Where the store repeats it along the row
+(``out[tile, :] = value``), every lane holds it (``every_lane_holds_a_top_1``)
+and stores its own column, under that column's flag.
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 import operator
 from typing import TYPE_CHECKING
@@ -28,19 +34,42 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from ... import exc
 from ...language._tracing_ops import _constant_tensor
 from ...language.creation_ops import full as full_op
+from ...language.memory_ops import is_tile_index_load
 from ...language.memory_ops import load as load_op
 from ...language.view_ops import subscript as subscript_op
 from ..compile_environment import CompileEnvironment
 from ..indexing_strategy import LANE_PRESERVING_OPS
+from ..indexing_strategy import REPLACED_TILE_INDEX_META
+from ..indexing_strategy import SubscriptIndexing
+from ..indexing_strategy import is_block_size_index
+from ..loop_dependency_checker import accesses_apart
+from ..loop_dependency_checker import graph_accesses
+from ..loop_dependency_checker import graphs_within
+from ..loop_dependency_checker import target_tensor
+from ..runtime_tensor_guards import storage_query
+from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from .cute_fx_walk import _resolve_for_loop_getitem
 from .cute_fx_walk import build_inner_outputs_index
 from .cute_reshape import _resolve_dim_block_id
 from .cute_reshape import _subscript_slot_dims
 from .emitters.memory_access import _cute_active_index_var
+from .scan_ops import counts_from_the_end
 from .scan_ops import cute_serial_axis
+from .scan_ops import stores_of_the_result
+from .state import cute_codegen_state
+from .state import cute_env_state
+from .view_ops import calls_are_checked
+from .view_ops import no_call_is_asked
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+    from collections.abc import Mapping
+    from collections.abc import Sequence
+
+    from ..device_ir import GraphInfo
+    from ..generate_ast import GenerateAST
     from ..inductor_lowering import CodegenState
+    from ..loop_dependency_checker import _Access
 
 _STORE_WHOLE = (
     "store the output whole and select from the stored row in a following statement"
@@ -818,16 +847,362 @@ def _flags_meet_outputs(
     )
 
 
+def _dims(value: torch.Tensor, rank: int) -> list[int | torch.SymInt]:
+    """The sizes of the last ``rank`` dims of ``value``, 1 for those that it has not."""
+    sizes: list[int | torch.SymInt] = [*[1] * rank, *value.shape]
+    return sizes[len(sizes) - rank :]
+
+
+def _is_tile(size: int | torch.SymInt) -> bool:
+    """Whether a dim of this size is that of a tile, and not one of the row's lanes."""
+    env = CompileEnvironment.current()
+    block_id = env.get_block_id(size)
+    return block_id is not None and not env.block_sizes[block_id].reduction
+
+
+def _repeats_along_the_lanes(store: torch.fx.Node) -> bool:
+    """Whether ``store`` writes the one element of a top-1 into more than one column.
+    The rows of a tile may share one, as in ``out[tile, :1] = value`` for the ``value``
+    of ``z[:, :]`` with one row: one lane stores it for all of them.  Not so the tile
+    that is sorted itself, ``out[tile] = torch.topk(x[tile], 1).values``."""
+    # (``held_by_lanes`` imports the device IR.)
+    from .held_by_lanes import repeated_sizes
+
+    env = CompileEnvironment.current()
+    topk = cast("torch.fx.Node", store.args[2])
+    while topk.target is not torch.ops.aten.topk.default:
+        topk = cast("torch.fx.Node", topk.args[0])
+    row = cast("torch.fx.Node", topk.args[0]).meta["val"].shape[-1]
+    sizes = cast("list[int | torch.SymInt]", repeated_sizes(store))
+    return any(
+        not _is_tile(size) or env.get_block_id(size) == env.get_block_id(row)
+        for size in sizes
+    )
+
+
+def _names_its_column(store: torch.fx.Node) -> bool:
+    """Whether the column of ``store`` may be another for each lane of a tile, as in
+    ``out[tile] = value`` for the ``value`` of ``x[:]``."""
+    return bool(_nodes_in(index_of_the_column(store)))
+
+
+def index_of_the_column(store: torch.fx.Node) -> object:
+    """The last index of ``store`` that names more than one place: ``tile`` in
+    ``out[row, tile, 0]``, or None if none does."""
+    env = CompileEnvironment.current()
+    index = store.args[1]
+    assert isinstance(index, (list, tuple))
+    for entry in reversed(index):
+        value = entry.meta["val"] if isinstance(entry, torch.fx.Node) else entry
+        if (
+            isinstance(value, slice)
+            or is_block_size_index(value)
+            or isinstance(value, torch.Tensor)
+            # (One on no lanes, as ``hl.full([8], 0)``, is the same place for all.)
+            and any(env.get_block_id(size) is not None for size in value.shape)
+        ):
+            return entry
+    return None
+
+
+def _has_an_index_on_other_lanes(store: torch.fx.Node) -> bool:
+    """Whether two index tensors of ``store`` broadcast that have their elements on
+    different lanes: on those of a tile and of a row, as in
+    ``out[rows, order[tile], hl.arange(8)] = value``, of two tiles, or of two rows,
+    as those of ``a[:]`` and ``b[:n]``, whose lengths are not known to be equal.  Eager
+    mode pairs their elements, and no lane has both of a pair.
+
+    The store may have a tile in the place of its index by now: ``out[rows, order[tile],
+    other.index] = value`` (``REPLACED_TILE_INDEX_META``).  So this asks about the
+    subscript that the lowering sees and about the one of the program."""
+    # (``memory_ops`` imports this module.)
+    from .memory_ops import _cute_constant_along
+
+    env = CompileEnvironment.current()
+    index = store.args[1]
+    assert isinstance(index, (list, tuple))
+    lowered = [
+        entry.meta["val"] if isinstance(entry, torch.fx.Node) else entry
+        for entry in index
+    ]
+    replaced = store.meta.get(REPLACED_TILE_INDEX_META, {})
+    written = list(itertools.starmap(replaced.get, enumerate(lowered)))
+    for entries in (lowered, written) if replaced else (lowered,):
+        group = env.tensor_indexer_broadcast_group(entries)
+        if group is None:
+            continue
+        first, values = group
+        for sources in env.tensor_indexer_broadcast_sources(values):
+            sizes = [
+                values[number].size(dim)
+                for number, dim in sources
+                if not _cute_constant_along(index[first + number], dim)
+            ]
+            # (A range takes the lanes of the row that its length resolves to, else its own.)
+            if len(set(map(env.resolve_block_id, sizes))) > 1:
+                return True
+    return False
+
+
+def _lanes_have_their_own_columns(store: torch.fx.Node) -> bool:
+    """Whether ``store`` leaves each lane of the row that it is stored over a column of
+    its own, with that column's flag of the mask.
+
+    Under a mask it does not with flags along another dim than the last that are not
+    known to be on its lanes (``_flag_sources`` places those of the last dim only).  Those
+    of an ``hl.arange`` are not: it takes the lanes of a dim that has its length in the
+    config, which may be the tile."""
+    target, _, _, mask = store.args
+    if isinstance(target, tuple):
+        return True
+    env = CompileEnvironment.current()
+    stored = SubscriptIndexing.node_shape(store)
+    # A scalar condition (``tile.begin < 2``) is one flag for all lanes.
+    if not isinstance(mask, torch.fx.Node) or not isinstance(
+        flags := mask.meta["val"], torch.Tensor
+    ):
+        return True
+    has_range = bool(_range_lengths(mask))
+    return all(
+        env.known_equal(size, 1)
+        or _is_tile(size)
+        or (not has_range and env.known_equal(size, to))
+        for size, to in zip(_dims(flags, len(stored))[:-1], stored, strict=False)
+    )
+
+
+def _launch_accesses(
+    graphs: Sequence[GraphInfo], root_id: int, tensors: dict[int, torch.Tensor]
+) -> list[_Access]:
+    """The accesses of all root loops that share the launch of ``root_id``, and in
+    ``tensors`` a tensor of each storage.  (``tile.index[:, None]`` is a load of a tensor,
+    too, but it reads no memory.  Under a mask it stays an access: it is 0 where the mask
+    is not set, and ``accesses_apart`` takes a store at that place for one at the tile's
+    own.)"""
+    from ..device_ir import RootGraphInfo
+
+    root = graphs[root_id]
+    assert isinstance(root, RootGraphInfo)
+    return [
+        access
+        for graph in graphs
+        if isinstance(graph, RootGraphInfo) and graph.phase_index == root.phase_index
+        for access in graph_accesses(graphs, graph.graph_id, tensors=tensors).accesses
+        if not (
+            access.node.target is load_op
+            and is_tile_index_load(access.node)
+            and access.node.args[2] is None
+        )
+    ]
+
+
+def _share_no_memory(one: torch.Tensor, other: torch.Tensor) -> bool:
+    """Whether two tensors have no memory in common at any call of the generated code."""
+    env = CompileEnvironment.current()
+    proof = None if calls_are_checked(env) else no_call_is_asked
+    return tensors_have_proven_disjoint_storage(
+        env, one, other, runtime_proof=proof
+    ) and (
+        not env.inputs_are_graph_buffers
+        or env.graph_gives_own_memory(one)
+        or env.graph_gives_own_memory(other)
+    )
+
+
+def _has_one_name_for_its_memory(
+    launch: Sequence[_Access],
+    tensors: Mapping[int, torch.Tensor],
+    stores: Collection[torch.fx.Node],
+) -> bool:
+    """Whether a launch with these accesses, to the storages of ``tensors``, reaches all
+    memory that it writes by one name only: any two tensors share none, or it writes
+    neither.
+
+    The passes over the lanes relate two accesses by the name of their tensor.  A top-1
+    in every lane changes the order of others unseen, as its sort leaves the loop over
+    the lanes.  With ``again`` for ``x``::
+
+        again[tile, :1] = y[tile, :1]
+        value, index = torch.topk(x[tile, :], 1)
+
+    the sort reads the row ahead of the store.
+
+    A pointer may lead to the memory of any tensor, so its accesses count too.  Those of
+    ``stores``, the stores of these top-1s, do not: they have no guard for the lane that
+    holds the element, so every lane has to hold it."""
+    names: dict[object, torch.Tensor | None] = {}
+    written: set[object] = set()
+    for access in launch:
+        target = None
+        if access.reach == "indexed":
+            target = target_tensor(access.node.args[0])
+            if target is None and access.node in stores:
+                continue
+        name = (access.reach, access.storage) if target is None else id(target)
+        names[name] = tensors.get(access.storage) if target is None else target
+        if access.kind != "read":
+            written.add(name)
+    with storage_query(CompileEnvironment.current(), allow_unbound=False):
+        return all(
+            written.isdisjoint((one, other))
+            or (
+                (first := names[one]) is not None
+                and (second := names[other]) is not None
+                and _share_no_memory(first, second)
+            )
+            for one, other in itertools.combinations(names, 2)
+        )
+
+
+def _is_alone(
+    store: torch.fx.Node,
+    launch: Sequence[_Access],
+    root: torch.fx.Graph,
+    graphs: Sequence[GraphInfo],
+) -> bool:
+    """Whether no other access of the ``launch`` may touch what ``store``, a store of a
+    top-1 in the root loop ``root``, writes.
+
+    The lanes of a thread run one after the other.  If each of them stores the top-1, one
+    may store over what the lane ahead of it has stored behind the top-1::
+
+        out[tile, :8] = value  # lane 1 stores column 1
+        out[tile, 1:] = y[tile, :]  # lane 0 has stored it
+
+    The passes over the lanes order most of such accesses, or refuse the kernel.  They do
+    not see one at a place that all lanes share under a mask of each lane, and in a
+    register tile they do not refuse.  So nothing else may touch these elements."""
+    own = target_tensor(store.args[0])
+    return own is None or all(
+        node.graph is store.graph is root
+        and accesses_apart(store, node, graphs)
+        # The proof takes ``tile.begin - 6`` for no column at all in the first tile.
+        and not any(
+            counts_from_the_end(entry)
+            for access in (store, node)
+            for entry in cast("Sequence[object]", access.args[1])
+        )
+        for node, *_ in launch
+        if node is not store and target_tensor(node.args[0]) is own
+    )
+
+
+def _top_1s(
+    graphs: Sequence[GraphInfo],
+) -> dict[torch.fx.Node, tuple[int, list[torch.fx.Node]]]:
+    """The top-1s of the kernel that the lanes of their rows hold, each with its root loop
+    and its stores."""
+    from ..device_ir import RootGraphInfo
+    from .selection.ordered_selection import topk_outputs_keep_sort_lanes
+
+    found: dict[torch.fx.Node, tuple[int, list[torch.fx.Node]]] = {}
+    for root in graphs:
+        if not isinstance(root, RootGraphInfo):
+            continue
+        for graph_id in sorted(graphs_within(graphs, root.graph_id)):
+            graph = graphs[graph_id].graph
+            for topk in graph.find_nodes(
+                op="call_function", target=torch.ops.aten.topk.default
+            ):
+                if topk.args[1] == 1 and topk_outputs_keep_sort_lanes(topk):
+                    stores = stores_of_the_result(topk)
+                    found[topk] = (
+                        root.graph_id,
+                        [node for node in graph.nodes if node in stores],
+                    )
+    return found
+
+
+def _is_repeated(stores: Sequence[torch.fx.Node]) -> bool:
+    """Whether a store repeats the element of the top-1 with these ``stores``, each lane
+    in its own column, or writes it through a stack tensor, which has no guard for the
+    lane that holds an output."""
+    return any(
+        isinstance(store.args[0], tuple) or _repeats_along_the_lanes(store)
+        for store in stores
+    )
+
+
+def _may_fill_their_columns(graphs: Sequence[GraphInfo]) -> bool:
+    """Whether each lane may store the top-1s of ``graphs`` into its own column."""
+    tensors: dict[int, torch.Tensor] = {}
+    filled: dict[int, list[torch.fx.Node]] = {}
+    for root_id, stores in _top_1s(graphs).values():
+        if _is_repeated(stores):
+            if not all(map(_lanes_have_their_own_columns, stores)):
+                return False
+        else:
+            stores = [store for store in stores if _names_its_column(store)]
+        if any(map(_has_an_index_on_other_lanes, stores)):
+            return False
+        if stores:
+            filled.setdefault(root_id, []).extend(stores)
+    for root_id, stores in filled.items():
+        launch = _launch_accesses(graphs, root_id, tensors)
+        root = graphs[root_id].graph
+        if not _has_one_name_for_its_memory(launch, tensors, stores) or not all(
+            _is_alone(store, launch, root, graphs) for store in stores
+        ):
+            return False
+    return True
+
+
+def top_1s_fill_their_columns(codegen: GenerateAST) -> bool:
+    """Whether the top-1s of the kernel are stored into every column that their stores
+    name.  Else each is stored into one, by the first lane of the sorted row
+    (KNOWN_GAPS.md, cute-top-1-into-memory-that-another-access-may-touch).
+
+    No other access of the launch may touch these columns (``_is_alone``), no memory that
+    it writes may have a second name (``_has_one_name_for_its_memory``), and a lane that
+    stores has to have a column of its own (``_lanes_have_their_own_columns``).  A kernel
+    that is refused with the columns filled is generated again without
+    (``CuteRegeneration.run``).
+
+    There is one answer for the kernel.  With one for each top-1, a kernel that is
+    refused for its second one would compile, with the first one still in one column.
+    The launches of a kernel with an ``hl.barrier()`` are generated one by one, each from
+    its own graphs: one that may not fill the columns refuses what those ahead of it
+    have."""
+    kernel = cute_env_state(CompileEnvironment.current())
+    launch = cute_codegen_state(codegen)
+    if (
+        kernel.top_1s_fill_their_columns is not False
+        and launch.top_1s_may_fill_their_columns is None
+    ):
+        allowed = _may_fill_their_columns(codegen.codegen_graphs)
+        if kernel.top_1s_fill_their_columns and not allowed:
+            raise exc.BackendUnsupported(
+                "cute",
+                "torch.topk with k = 1, stored into every column in one launch of the "
+                "kernel and not in another",
+            )
+        launch.top_1s_may_fill_their_columns = allowed
+        kernel.top_1s_fill_their_columns = allowed
+    return bool(kernel.top_1s_fill_their_columns)
+
+
+def every_lane_holds_a_top_1(topk: torch.fx.Node, codegen: GenerateAST) -> bool:
+    """Whether every lane of the sorted row selects the one element of the top-1
+    ``topk``, and stores it: where a store repeats it (``_is_repeated``).  Else the first
+    lane alone holds it."""
+    _, stores = _top_1s(codegen.codegen_graphs).get(topk, (0, ()))
+    return _is_repeated(stores) and top_1s_fill_their_columns(codegen)
+
+
 def cute_topk_store_mask_lane(
     state: CodegenState,
     tensor: torch.Tensor,
     subscript: list[object] | tuple[object, ...],
-    lane_expr: str,
+    lane_expr: str | None,
     k: int,
     sorted_row: int,
 ) -> str | None:
     """The guard that leaves a stored ``torch.topk`` column to the thread
     holding that column's flag of the store's ``extra_mask``.
+
+    None for a top-1 in the column that the store's own index names
+    (``top_1s_fill_their_columns``, no ``lane_expr``): a lane has the flag of that
+    column.  Where the flags are not known to be there, the store is refused as below.
 
     Of the threads that hold output ``j`` (``lane_expr``: the lane's position
     along ``sorted_row``), the one whose own lane of the row the store is
@@ -897,7 +1272,7 @@ def cute_topk_store_mask_lane(
         # Loaded flags alone name the lanes of the mask's own last dim.  A
         # range finds lanes of its length itself, and a dim of that size may
         # be another's (a tile of as many rows as the mask has columns).
-        if sources.loaded and not range_lengths:
+        if sources.loaded and not range_lengths and lane_expr is not None:
             row = _resolve_dim_block_id(state.codegen, flags, last_dim)
         unknown = (
             "whose last dim is the dim of no one row or tile, through an index "
@@ -927,6 +1302,8 @@ def cute_topk_store_mask_lane(
             f"test the flags of its last trip. Leave that row unrolled, or "
             f"{_STORE_WHOLE}"
         )
+    if lane_expr is None:
+        return None
     if not _flags_meet_outputs(
         state,
         row,

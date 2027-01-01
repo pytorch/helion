@@ -542,7 +542,7 @@ def pairs_proven_for_the_calls(
     There a pair counts only if it is proven without the key: one of the
     two is an allocation of the kernel's, which no call can hand it under
     another name (``tensors_have_proven_disjoint_storage`` with
-    ``view_ops._no_call_is_asked``, as the storage proofs of ``cute_mma``
+    ``view_ops.no_call_is_asked``, as the storage proofs of ``cute_mma``
     and ``view_ops`` ask it).
 
     ``env`` is the current environment.  The three are asked of it and of
@@ -551,7 +551,7 @@ def pairs_proven_for_the_calls(
     is its owner's: the bind's proof counts in a stage only where that
     key holds the same storage facts (``_keys_the_storage_facts_of``)."""
     from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
-    from .view_ops import _no_call_is_asked
+    from .view_ops import no_call_is_asked
 
     environments = environments_of_the_code(env)
     if all(
@@ -570,7 +570,7 @@ def pairs_proven_for_the_calls(
         and tensors_have_proven_disjoint_storage(
             env,
             *(tensors[name] for name in sorted(pair)),
-            runtime_proof=_no_call_is_asked,
+            runtime_proof=no_call_is_asked,
         )
     ]
 

@@ -1750,6 +1750,7 @@ def _emit_cute_rank_sort(
     from ..inductor_lowering import CodegenState
     from .scan_ops import cute_rank_sort_lines
     from .scan_ops import cute_serial_axis
+    from .topk_store_mask import every_lane_holds_a_top_1
 
     if not isinstance(ctx.cg, GenerateAST):
         raise exc.NotAllowedInHelperFunction
@@ -1757,13 +1758,17 @@ def _emit_cute_rank_sort(
     state = CodegenState(ctx.cg, fx_node=node, env=ctx.env)
     axis = cute_serial_axis(state, input_tensor, input_tensor.ndim - 1, "sort")
     # The lane's position along the sorted dim: the rank it selects, and for
-    # topk the output column it writes (``cute_topk_lane_expr``).
+    # topk the output column it writes (``cute_topk_lane_expr``; None if every
+    # lane selects the one element of a top-1).
     node.meta["cute_sort_axis"] = axis
+    in_every_lane = k == 1 and every_lane_holds_a_top_1(node, ctx.cg)
+    if k is not None:
+        node.meta["cute_topk_lane_expr"] = None if in_every_lane else axis.position
+        node.meta["cute_topk_k"] = k
     out_pos = ctx.cg.device_function.new_var("sort_out_pos")
     index_dtype = env.index_type()
-    ctx.cg.add_statement(
-        statement_from_string(f"{out_pos} = {index_dtype}({axis.position})")
-    )
+    rank = "0" if in_every_lane else axis.position
+    ctx.cg.add_statement(statement_from_string(f"{out_pos} = {index_dtype}({rank})"))
     statements, sorted_vals, sorted_indices = cute_rank_sort_lines(
         state,
         load,
@@ -2113,12 +2118,7 @@ def codegen_topk_cute(ctx: LoweringContext, node: Node) -> object:
         # zero. Its size-one axis has no block owner or sorting coordinates to
         # publish.
         return loaded, expr_from_string("cutlass.Int64(0)")
-    result = _emit_cute_rank_sort(
-        ctx, node, load, input_tensor, descending=largest, k=k
-    )
-    node.meta["cute_topk_lane_expr"] = node.meta["cute_sort_axis"].position
-    node.meta["cute_topk_k"] = k
-    return result
+    return _emit_cute_rank_sort(ctx, node, load, input_tensor, descending=largest, k=k)
 
 
 class NumericExtremumLowering(Lowering):

@@ -459,6 +459,14 @@ class FragmentLayoutDeclined(exc.InvalidConfig):
     """The scalar lowering refused a root after the fragment owner declined."""
 
 
+def _is_refusal(error: Exception) -> bool:
+    """Whether ``error`` refuses the kernel, rather than an option that it does not take.
+    (``CuteBackend.explain_root_failure`` makes an ``InvalidConfig`` of some.)"""
+    return any(
+        isinstance(cause, exc.BackendUnsupported) for cause in (error, error.__cause__)
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class CuteRegeneration(RetryPolicy):
     """Generate the kernel again when a before-the-body decision is revisited.
@@ -554,8 +562,8 @@ class CuteRegeneration(RetryPolicy):
     after each of the others, and ``LaterBarriersRefused`` once per root.
 
     ``run`` starts all of this over, from the first config, where it ends in a refusal
-    and an access got a packet that plain arithmetic does not prove, and may generate
-    a kernel twice.
+    and an access got a packet that plain arithmetic does not prove, or a top-1 is stored
+    into every column that its store names, and may generate a kernel twice.
     """
 
     explicit_signals = (
@@ -610,12 +618,7 @@ class CuteRegeneration(RetryPolicy):
         try:
             return generate()
         except (exc.BackendUnsupported, exc.InvalidConfig) as refusal:
-            # (``CuteBackend.explain_root_failure`` makes an ``InvalidConfig`` of
-            # some.)
-            if env_state.proven_packets_noted == noted or not any(
-                isinstance(error, exc.BackendUnsupported)
-                for error in (refusal, refusal.__cause__)
-            ):
+            if env_state.proven_packets_noted == noted or not _is_refusal(refusal):
                 raise
             log.debug("generating without the packets of chunk_lanes: %s", refusal)
             # A caller that generates this kernel as a part of its own has no such
@@ -629,6 +632,31 @@ class CuteRegeneration(RetryPolicy):
                 env_state.proven_packets_disabled = disabled
 
     def run(self, generate: Callable[[], ast.Module], func: HostFunction) -> ast.Module:
+        """``_run_judged(generate, func)``, and where that is refused with top-1s in every
+        column that their stores name (``top_1s_fill_their_columns``), once more with each
+        in one column, as a kernel may compile then::
+
+            value, index = torch.topk(x[tile, :], 1)
+            hl.store(out, [tile, hl.arange(4)], value, extra_mask=flags[tile, :])
+
+        With symbolic shapes the range is not known to have the lanes of the flags."""
+        env_state = cute_env_state(CompileEnvironment.current())
+        outer = env_state.top_1s_fill_their_columns
+        env_state.top_1s_fill_their_columns = None
+        try:
+            return self._run_judged(generate, func)
+        except (exc.BackendUnsupported, exc.InvalidConfig) as refusal:
+            if not env_state.top_1s_fill_their_columns or not _is_refusal(refusal):
+                raise
+            log.debug("generating with each top-1 in one column: %s", refusal)
+            env_state.top_1s_fill_their_columns = False
+            return self._run_judged(generate, func)
+        finally:
+            env_state.top_1s_fill_their_columns = outer
+
+    def _run_judged(
+        self, generate: Callable[[], ast.Module], func: HostFunction
+    ) -> ast.Module:
         """``generate()``, but refused where only the purity of torch.fmax, torch.fmin
         or the exact GELU (``DOUBTED_HELPERS``) gets a kernel through that indexes by a
         static size.

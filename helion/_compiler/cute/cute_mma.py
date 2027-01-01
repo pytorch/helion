@@ -29618,7 +29618,7 @@ def _grouped_worklist_alias_plan(
     (``_worklist_stores_into_a_loaded_tensor``).
     """
     from .cute_mma_dag_codegen import ALIAS_KIND
-    from .view_ops import _no_call_is_asked
+    from .view_ops import no_call_is_asked
 
     proof = plan.rhs_rank3_grouped_proof
     if proof is None or not proof.is_worklist:
@@ -29634,7 +29634,7 @@ def _grouped_worklist_alias_plan(
     stored = [tensor for _node, tensor in stores]
     # What the bind proved of two arguments holds for the calls that are asked
     # which of their tensors share memory.
-    runtime_proof = None if env.storage_facts_enforced else _no_call_is_asked
+    runtime_proof = None if env.storage_facts_enforced else no_call_is_asked
     if all(
         output is tensor
         or tensors_have_proven_disjoint_storage(
@@ -29696,7 +29696,7 @@ def _fused_epilogue_alias_plan(
     from ...language import _tracing_ops
     from ...language import memory_ops
     from .cute_mma_dag_codegen import ALIAS_KIND
-    from .view_ops import _no_call_is_asked
+    from .view_ops import no_call_is_asked
 
     def host_tensor(node: object) -> torch.Tensor | None:
         if not (
@@ -29727,7 +29727,7 @@ def _fused_epilogue_alias_plan(
                 loaded.append(tensor)
     if not loaded:
         return None
-    runtime_proof = None if env.storage_facts_enforced else _no_call_is_asked
+    runtime_proof = None if env.storage_facts_enforced else no_call_is_asked
     if all(
         output is tensor
         or tensors_have_proven_disjoint_storage(

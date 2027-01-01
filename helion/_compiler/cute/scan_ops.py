@@ -108,8 +108,8 @@ from .register_tile_admission import RegisterTileUnsupported
 from .state import cute_codegen_state
 from .state import cute_env_state
 from .view_ops import _may_write_loaded_tensor
-from .view_ops import _no_call_is_asked
 from .view_ops import calls_are_checked
+from .view_ops import no_call_is_asked
 from .view_ops import refuse_unlisted_forms
 
 if TYPE_CHECKING:
@@ -530,6 +530,19 @@ def _run_by(state: CodegenState, nodes: Iterable[Node]) -> Iterator[Node]:
             yield from _run_by(state, state.get_graph(graph_id).graph.nodes)
 
 
+def counts_from_the_end(entry: object) -> bool:
+    """Whether ``entry`` of a subscript is a scalar that may be negative when the kernel
+    runs: ``x[row.begin - 4]`` is the fourth row from the end in the first tile."""
+    from ..indexing_strategy import scalar_index_may_be_negative
+
+    value = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else entry
+    return (
+        isinstance(value, torch.SymInt)
+        and CompileEnvironment.current().get_block_id(value) is None
+        and scalar_index_may_be_negative(value)
+    )
+
+
 def _lie_apart(evaluator: _Evaluator, load: Node, store: Node) -> bool:
     """Whether ``store`` writes no element that ``load`` read, in one iteration of the
     loops around the two, which access one storage.
@@ -540,13 +553,10 @@ def _lie_apart(evaluator: _Evaluator, load: Node, store: Node) -> bool:
     ``a, b = x[:, :16], x[:, 16:]``, ``b[row, 0]`` is column 16 of ``a``.  An element
     has one such index only if both views stay in the pitch of a row.  As everywhere
     that Helion stores, a tensor of unknown strides has an address for each index."""
-    from ..indexing_strategy import scalar_index_may_be_negative
     from ..tile_dependency import _holds
     from ..tile_dependency import _width
     from ..tile_dependency import memory_op_ranges
     from .lane_cluster_split import _overlaps_itself
-
-    env = CompileEnvironment.current()
 
     def exprs(values: Iterable[int | torch.SymInt]) -> list[Any]:
         return [sympy.sympify(_to_sympy(v)).xreplace(evaluator.renames) for v in values]
@@ -590,16 +600,8 @@ def _lie_apart(evaluator: _Evaluator, load: Node, store: Node) -> bool:
                     (start, end, size, entry.step) if known else (0, size, size, 1)
                 )
                 continue
-            value = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else entry
-            anywhere = (
-                item is None
-                # One element is taken at any index.
-                or size == 1
-                # ``x[row.begin - 4]`` counts from the end in the first tile.
-                or isinstance(value, torch.SymInt)
-                and env.get_block_id(value) is None
-                and scalar_index_may_be_negative(value)
-            )
+            # (One element is taken at any index.)
+            anywhere = item is None or size == 1 or counts_from_the_end(entry)
             result.append(
                 (0, size, size, 1)
                 if anywhere
@@ -783,7 +785,7 @@ def _stores_before_reread(
     reader, root = state.fx_node, state.codegen.current_root_graph_info
     assert reader is not None and root is not None
     env = CompileEnvironment.current()
-    proof = None if calls_are_checked(env) else _no_call_is_asked
+    proof = None if calls_are_checked(env) else no_call_is_asked
     run = _run_by(state, root.graph.nodes)
     writes = {
         node
@@ -903,7 +905,7 @@ def _lanes_find_the_loaded_row(
         threads, packets = strategy._reduction_thread_count(), True
         if threads < 1:
             return False
-    results = set() if k is None else _stores_of_the_result(reader)
+    results = set() if k is None else stores_of_the_result(reader)
     # A top-1 that a store repeats belongs to every lane.  So does what is stored through
     # a stack tensor, which has no guard for the lane.
     top = (
@@ -967,7 +969,7 @@ def _lanes_find_the_loaded_row(
     return found(False)
 
 
-def _stores_of_the_result(top_k: Node) -> set[Node]:
+def stores_of_the_result(top_k: Node) -> set[Node]:
     """The stores of what the top-k ``top_k`` picks.  Nothing but these and casts reads
     it (``topk_outputs_keep_sort_lanes``)."""
     users: set[Node] = set()

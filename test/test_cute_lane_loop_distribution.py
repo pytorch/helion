@@ -17177,6 +17177,24 @@ def test_a_register_tile_loads_all_rows_before_it_stores_one(
     _run_register_tile(kernel, (x, x * 3 + 1), [1, threads], [1, 4])
 
 
+def _top_1_ahead_of_a_shifted_row(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    for row in hl.tile(x.size(0)):
+        value, _ = torch.topk(x[row, :], 1, dim=-1)
+        out[row, :8] = value
+        out[row, 1:] = y[row, :]
+
+
+def test_a_register_tile_keeps_a_top_1_behind_a_shifted_row_in_one_column() -> None:
+    """If each lane stored the top-1, one lane would store it over what the lane ahead of
+    it has stored from ``y``.  The passes over the lanes refuse that order, but the nest of
+    a register tile stays as it was then."""
+    x = torch.randperm(64, generator=torch.Generator().manual_seed(0)).view(4, 16)
+    args = (x.float(), x[:, :8] + 100.0, torch.zeros(4, 9))
+    _run_register_tile(_top_1_ahead_of_a_shifted_row, args, [1, 16, 1], [1, 1, 4])
+
+
 def _run_register_tile(
     kernel: Callable[..., None],
     args: tuple[torch.Tensor, ...],
