@@ -22,6 +22,8 @@ from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_leaves
 from torch.utils._pytree import tree_map_only
 
+from .._storage import has_storage_bytes
+from .._storage import overlapping_storages
 from .kernel_args import PortableFunction
 from .kernel_args import _input_tree_leaves
 from .kernel_args import _map_tensor_leaves
@@ -669,29 +671,55 @@ class _Fp32Names(TorchFunctionMode):
 def widened(args: Sequence[object]) -> Sequence[object]:
     """``args`` with a copy in float64 of each fp32 tensor.  Those that share memory
     share that of their copies."""
-    dtypes: dict[int, set[torch.dtype]] = {}
+    dtypes: dict[torch.UntypedStorage, set[torch.dtype]] = {}
+    physical = set()
     for tensor in _input_tree_leaves(args):
         if isinstance(tensor, torch.Tensor):
-            address = tensor.untyped_storage().data_ptr()
-            dtypes.setdefault(address, set()).add(tensor.dtype)
+            storage = tensor.untyped_storage()
+            dtypes.setdefault(storage, set()).add(tensor.dtype)
+            if has_storage_bytes(tensor):
+                physical.add(storage)
+    regions = list(overlapping_storages(physical))
+    for group in regions:
+        shared = set().union(*(dtypes[storage] for _, storage in group))
+        for _, storage in group:
+            dtypes[storage] = shared
     for found in dtypes.values():
         if not found.isdisjoint(_NARROWER):
             raise NotImplementedError("the arguments have float64 themselves")
         if len(found) > 1 and not found.isdisjoint(_WIDER):
             raise NotImplementedError("two arguments share memory in two types")
-    copies: dict[int, torch.Tensor] = {}
+    copies: dict[torch.UntypedStorage, tuple[torch.Tensor, int]] = {}
+    for group in regions:
+        _, first = group[0]
+        dtype = next(iter(dtypes[first]))
+        if dtype not in _WIDER:
+            continue
+        width = dtype.itemsize
+        total = max(offset + storage.nbytes() for offset, storage in group)
+        data = torch.empty(total // width, dtype=_WIDER[dtype], device=first.device)
+        for offset, storage in group:
+            if offset % width:
+                raise NotImplementedError(
+                    "overlapping arguments have different byte alignment"
+                )
+            start = offset // width
+            count = storage.nbytes() // width
+            source = torch.empty(0, dtype=dtype, device=first.device)
+            data[start : start + count].copy_(source.set_(storage, 0, (count,), (1,)))
+            copies[storage] = data, start
 
     def widen(tensor: torch.Tensor) -> torch.Tensor:
         if tensor.dtype not in _WIDER:
             return tensor
         storage = tensor.untyped_storage()
-        address = storage.data_ptr()
-        if address not in copies:
+        if storage not in copies:
             whole = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
             whole.set_(storage, 0, (storage.nbytes() // tensor.dtype.itemsize,), (1,))
-            copies[address] = whole.to(_WIDER[tensor.dtype])
-        view = copies[address].as_strided(
-            tensor.size(), tensor.stride(), tensor.storage_offset()
+            copies[storage] = whole.to(_WIDER[tensor.dtype]), 0
+        data, start = copies[storage]
+        view = data.as_strided(
+            tensor.size(), tensor.stride(), tensor.storage_offset() + start
         )
         view = view.conj() if tensor.is_conj() else view
         return torch._neg_view(view) if tensor.is_neg() else view

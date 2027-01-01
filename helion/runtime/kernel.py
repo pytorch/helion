@@ -119,6 +119,9 @@ from .._dist_utils import kernel_declares_process_group
 from .._dist_utils import kernel_uses_symm_mem
 from .._logging import LazyString
 from .._process_state import settings_here
+from .._storage import has_storage_bytes
+from .._storage import is_fake
+from .._storage import overlapping_storages
 from .._utils import _read_cell
 from .._utils import counters
 from .._utils import eval_guard_source
@@ -1285,6 +1288,7 @@ def _input_tensor_metadata(
 _tensor_dim = torch._C.TensorBase.__dict__["dim"]
 _tensor_size = torch._C.TensorBase.__dict__["size"]
 _tensor_stride = torch._C.TensorBase.__dict__["stride"]
+_tensor_itemsize = torch._C.TensorBase.__dict__["element_size"]
 _tensor_storage_offset = torch._C.TensorBase.__dict__["storage_offset"]
 _tensor_layout = torch._C.TensorBase.__dict__["layout"].__get__
 _tensor_dtype = torch._C.TensorBase.__dict__["dtype"].__get__
@@ -1628,30 +1632,50 @@ def _bytes_meet(offset: int, first: _ByteLayout, second: _ByteLayout) -> bool:
 
 def _byte_layout(tensor: torch.Tensor) -> _ByteLayout:
     # The bytes a view covers do not depend on the order of its dimensions.
-    item = tensor.element_size()
+    item = _tensor_itemsize(tensor)
     dims = sorted(
-        zip(tensor.size(), tensor.stride(), strict=True), key=lambda dim: -dim[1]
+        zip(_tensor_size(tensor), _tensor_stride(tensor), strict=True),
+        key=lambda dim: -dim[1],
     )
     return tuple((size, stride * item) for size, stride in dims), item
 
 
-def _overlap_classes(tensors: Sequence[torch.Tensor]) -> list[int]:
+def _identity_only(tensor: torch.Tensor) -> bool:
+    # Reading storage_offset can dispatch to a wrapper with no underlying
+    # data. Real meta tensors do have a storage-relative layout.
+    return is_fake(tensor) or (
+        not exact_tensor(tensor)
+        and not has_storage_bytes(tensor)
+        and _dispatch_keys(tensor).has(_PYTHON_DISPATCH_KEY)
+    )
+
+
+def _byte_width(tensor: torch.Tensor) -> int:
+    """From the first byte of a view through the last, including gaps."""
+    if torch._C.TensorBase.__dict__["is_contiguous"](tensor):
+        return _TENSOR_NUMEL(tensor) * _tensor_itemsize(tensor)
+    dims, item = _byte_layout(tensor)
+    return (_TENSOR_NUMEL(tensor) != 0) * (item + sum((n - 1) * s for n, s in dims))
+
+
+def _overlap_classes(
+    tensors: Sequence[torch.Tensor],
+    layout: tuple[tuple[int, int], ...],
+    identity: tuple[int, ...] | None,
+) -> list[int]:
     """The overlap class of each eager tensor: tensors that may share a byte
-    of one storage (``_bytes_meet``), directly or through others, share
-    one."""
-    spans: list[tuple[object, int, int]] = []
-    for tensor in tensors:
-        if tensor.is_contiguous():
-            width = tensor.nbytes
-        else:
-            dims, item = _byte_layout(tensor)
-            width = (tensor.numel() != 0) * (item + sum((n - 1) * s for n, s in dims))
-        spans.append((_untyped_storage(tensor), tensor.data_ptr(), width))
-    classes = list(range(len(tensors)))
+    (``_bytes_meet``), directly or through others, share one."""
+    spans = [
+        (group, start, 0 if _identity_only(tensor) else _byte_width(tensor))
+        for (group, start), tensor in zip(layout, tensors, strict=True)
+    ]
+    classes = list(identity or range(len(tensors)))
     for i, (storage, start, width) in enumerate(spans):
         for j, (other_storage, other_start, other_width) in enumerate(spans[:i]):
             if (
-                other_storage is storage
+                other_storage == storage
+                and width > 0
+                and other_width > 0
                 and start < other_start + other_width
                 and other_start < start + width
                 and _bytes_meet(
@@ -1666,7 +1690,7 @@ def _overlap_classes(tensors: Sequence[torch.Tensor]) -> list[int]:
 
 
 # Overlap partitions by everything they depend on: the identity partition,
-# which tensors share a storage at which offsets, and the sizes, strides and
+# which tensors share an allocation at which byte offsets, and the sizes, strides and
 # element sizes.  Cleared when full.
 _OVERLAP_PARTITIONS: dict[Hashable, tuple[Hashable, ...] | None] = {}
 _OVERLAP_PARTITIONS_LIMIT = 1024
@@ -1684,24 +1708,37 @@ def _overlap_aliases(tensors: Sequence[torch.Tensor]) -> tuple[Hashable, ...] | 
     """
     if len(tensors) < 2:
         return None
-    # Storages hash by identity; ``id()`` would fire an audit event per call
-    # once any audit hook is installed (importing inductor installs one).
-    storages = len(set(map(_untyped_storage, tensors)))
-    if storages == len(tensors):
+    # The common case: disjoint live allocations, including disjoint
+    # external buffers. Compare spans before building a canonical key.
+    spans = []
+    for tensor in tensors:
+        if not has_storage_bytes(tensor):
+            # The other inputs can still alias. Use the ordinary
+            # partition with independent identities for the fakes.
+            break
+        storage = _untyped_storage(tensor)
+        spans.append((storage.data_ptr(), storage.nbytes()))
+    else:
+        if _disjoint(spans):
+            return None
+    locations = _storage_layout(tensors)
+    regions = 1 + max(group for group, _ in locations)
+    if regions == len(tensors):
         return None
     identity = cast("tuple[int, ...] | None", _tensor_aliases(tensors))
-    if identity is not None and max(identity) + 1 == storages:
-        # Each shared storage is one tensor passed more than once.
-        return identity
-    if any(isinstance(tensor, FakeTensor) for tensor in tensors):
-        # Fake tensors have no addresses; their bindings merge the storages
-        # of one tensor passed twice alone (``_input_storage_aliases``).
+    if identity is not None and max(identity) + 1 == regions:
         return identity
     layout = (
         identity,
-        _storage_layout(tensors),
+        locations,
         tuple(
-            (tensor.size(), tensor.stride(), tensor.element_size())
+            None
+            if _identity_only(tensor)
+            else (
+                _tensor_size(tensor),
+                _tensor_stride(tensor),
+                _tensor_itemsize(tensor),
+            )
             for tensor in tensors
         ),
     )
@@ -1713,7 +1750,9 @@ def _overlap_aliases(tensors: Sequence[torch.Tensor]) -> tuple[Hashable, ...] | 
     aliases = tuple(
         (first.setdefault(overlap, len(first)), index)
         for overlap, index in zip(
-            _overlap_classes(tensors), identity or range(len(tensors)), strict=True
+            _overlap_classes(tensors, locations, identity),
+            identity or range(len(tensors)),
+            strict=True,
         )
     )
     distinct = all(overlap == index for overlap, index in aliases)
@@ -2491,18 +2530,82 @@ def _is_input_path(prefix: str) -> bool:
     return ".__closure__" not in prefix
 
 
-def _storage_layout(tensors: Sequence[torch.Tensor]) -> tuple[Hashable, ...]:
-    """Which of ``tensors`` share a storage, and each one's offset in it: with
-    the dtypes, sizes and strides the guard pins, all their overlap depends
-    on.  Storages hash by identity (see ``_overlap_aliases``)."""
-    storages: dict[object, int] = {}
-    return tuple(
-        (
-            storages.setdefault(_untyped_storage(tensor), len(storages)),
-            tensor.storage_offset(),
+def _storage_layout(tensors: Sequence[torch.Tensor]) -> tuple[tuple[int, int], ...]:
+    """Allocation classes and byte offsets, independent of absolute addresses."""
+    storages = list(map(_untyped_storage, tensors))
+    bases = {
+        storage: (group[0][1], offset)
+        for group in overlapping_storages(
+            s for t, s in zip(tensors, storages, strict=True) if has_storage_bytes(t)
         )
-        for tensor in tensors
+        for offset, storage in group
+    }
+    regions: dict[object, int] = {}
+    result = []
+    for tensor, storage in zip(tensors, storages, strict=True):
+        if _identity_only(tensor):
+            # A fake view binds like an independent tensor. Meta tensors
+            # still have the ordinary storage-relative layout.
+            result.append((regions.setdefault(id(tensor), len(regions)), 0))
+            continue
+        first, shift = bases.get(storage, (storage, 0))
+        result.append(
+            (
+                regions.setdefault(first, len(regions)),
+                shift + int(_tensor_storage_offset(tensor)) * _tensor_itemsize(tensor),
+            )
+        )
+    return tuple(result)
+
+
+def _disjoint_spans_guard(
+    distinct: list[tuple[str, torch.Tensor]],
+    namespace: dict[str, object],
+) -> str:
+    """Check adjacent spans in the order observed at preparation. The
+    guard pins each tensor's shape and stride, hence its span width. No
+    address becomes part of the generated code or specialization key.
+    """
+    namespace["_data_ptr"] = torch._C.TensorBase.__dict__["data_ptr"]
+    ptrs = []
+    for i, (path, tensor) in enumerate(distinct):
+        namespace[f"width_{i}"] = _byte_width(tensor)
+        ptrs.append(f"_data_ptr({path})")
+    if len(ptrs) == 2:
+        return f"(not (-width_0 < {ptrs[0]} - {ptrs[1]} < width_1))"
+    if len(ptrs) == 3:
+        return (
+            f"(not (-width_0 < (p0 := {ptrs[0]}) - (p1 := {ptrs[1]}) < width_1)"
+            f" and not (-width_0 < p0 - (p2 := {ptrs[2]}) < width_2)"
+            " and not (-width_1 < p1 - p2 < width_2))"
+        )
+    # Keep even the order of the pointers out of the guard's source.
+    # A shape rotation shares that text across different allocations.
+    order = sorted(range(len(distinct)), key=lambda i: distinct[i][1].data_ptr())
+    for i, index in enumerate(order):
+        namespace[f"order_{i}"] = index
+        namespace[f"span_{i}"] = namespace[f"width_{index}"]
+    namespace["_disjoint"] = _disjoint
+    spans = ", ".join(f"(ptrs[{i}], width_{i})" for i in range(len(ptrs)))
+    checks = [
+        f"ptrs[order_{i}] + span_{i} <= ptrs[order_{i + 1}]"
+        for i in range(len(ptrs) - 1)
+    ]
+    return (
+        f"((ptrs := ({', '.join(ptrs)})) and ("
+        + " and ".join(checks)
+        + f" or _disjoint([{spans}])))"
     )
+
+
+def _disjoint(spans: list[tuple[int, int]]) -> bool:
+    spans.sort()
+    end = 0
+    for start, width in spans:
+        if start < end or not width:
+            return False
+        end = start + width
+    return True
 
 
 def _append_tensor_alias_checks(
@@ -2538,20 +2641,19 @@ def _append_tensor_alias_checks(
         return
     namespace["_overlap_aliases"] = _overlap_aliases
     namespace["_storage_layout"] = _storage_layout
-    namespace["_untyped_storage"] = _untyped_storage
     namespace["tensor_aliases"] = tensor_aliases
     namespace["storage_layout"] = _storage_layout([t for _p, t in distinct])
     paths = ", ".join(prefix for prefix, _ref in inputs)
     distinct_paths = ", ".join(prefix for prefix, _tensor in distinct)
-    # Distinct storages, the common case, need no spans, nor does the
-    # prepared call's own layout.
+    # Different storage objects may still refer to the same bytes.
     alternatives = [
         f"_storage_layout(({distinct_paths},)) == storage_layout",
         f"_overlap_aliases(({paths},)) == tensor_aliases",
     ]
-    if tensor_aliases is None or isinstance(tensor_aliases[0], int):
-        storages = ", ".join(f"_untyped_storage({p})" for p, _tensor in distinct)
-        alternatives.insert(0, f"len({{{storages}}}) == {len(distinct)}")
+    if (tensor_aliases is None or isinstance(tensor_aliases[0], int)) and all(
+        has_storage_bytes(tensor) for _, tensor in distinct
+    ):
+        alternatives.insert(0, _disjoint_spans_guard(distinct, namespace))
     checks.append(f"({' or '.join(alternatives)})")
 
 

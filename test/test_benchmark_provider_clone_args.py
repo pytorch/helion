@@ -38,6 +38,7 @@ from helion.autotuner import kernel_args
 from helion.autotuner.accuracy import AccuracyCheck
 from helion.autotuner.accuracy import assert_close
 from helion.autotuner.accuracy import relative_l2_disagreement
+from helion.autotuner.accuracy import widened
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmark_provider import _clone_args
@@ -49,6 +50,7 @@ from helion.autotuner.kernel_args import ArgsSnapshot
 from helion.autotuner.kernel_args import _clone_tensor_leaves
 from helion.autotuner.kernel_args import _input_tree_leaves
 from helion.autotuner.precompile_future import PrecompileFuture
+from helion.autotuner.tensor_serialization import save_tensor_tree
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -1832,6 +1834,96 @@ def test_clone_args_preserves_shared_storage_views_and_duplicate_refs() -> None:
     original_bytes = storage.clone()
     cloned_views[0].fill_(0)
     assert torch.equal(storage, original_bytes)
+
+
+@pytest.mark.parametrize("selection", [(0,), (1,), (0, 1)])
+def test_private_clones_of_separately_wrapped_storage(selection) -> None:
+    x = torch.arange(32, dtype=torch.float32)
+    y = torch.from_dlpack(x)
+    a, b = _clone_args((x, y), None, idx_to_clone=selection)
+    assert isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor)
+    assert a.data_ptr() == b.data_ptr() != x.data_ptr()
+    b[3] = -11
+    assert a[3] == -11 and x[3] == 3
+
+
+@pytest.mark.parametrize("private_bank", [False, True])
+def test_clone_transitive_storage_overlaps_and_restore(private_bank: bool) -> None:
+    # No storage covers the union. The middle one connects both ends.
+    buf = torch.arange(64, dtype=torch.uint8)
+    a = torch.from_dlpack(buf[1:19])
+    b = torch.from_dlpack(buf[16:48].view(torch.int32))
+    c = torch.from_dlpack(buf[40:56])
+    other = torch.from_dlpack(buf[56:])
+    args = (c, a[1::2], b, other, a, b)
+    clones = cast(
+        "tuple[torch.Tensor, ...]",
+        _clone_tensor_leaves(args)
+        if private_bank
+        else _clone_args(args, None, idx_to_clone=(0,)),
+    )
+    assert (clones[3] is other) is not private_bank
+    assert clones[2] is clones[5]
+    assert clones[4].untyped_storage() is clones[1].untyped_storage()
+    for original, copy_ in zip(args, clones, strict=True):
+        assert torch.equal(original, copy_)
+        assert copy_.stride() == original.stride()
+        assert copy_.storage_offset() == original.storage_offset()
+        assert copy_.untyped_storage().nbytes() == original.untyped_storage().nbytes()
+        assert copy_.data_ptr() % copy_.element_size() == 0
+    clones[2].zero_()
+    assert not clones[0][:8].any() and not clones[4][-3:].any()
+    assert torch.equal(buf, torch.arange(64, dtype=torch.uint8))
+    for target, source in kernel_args._clone_restore_pairs(clones, args):
+        target.copy_(source)
+    for original, copy_ in zip(args, clones, strict=True):
+        assert torch.equal(original, copy_)
+
+
+def test_worker_preserves_overlapping_storage_regions(tmp_path) -> None:
+    x = torch.arange(64, dtype=torch.uint8)
+    left = torch.from_dlpack(x[1:19])
+    mid = torch.from_dlpack(x[16:48].view(torch.int32))
+    right = torch.from_dlpack(x[40:56])
+    path = tmp_path / "args.pt"
+    save_tensor_tree((right, left[1::2], mid, left, mid), path)
+    actual = kernel_args.load_trusted_kernel_args(str(path))
+    a, view, b, c, repeat = actual
+    assert b is repeat and view.untyped_storage() is c.untyped_storage()
+    assert view.storage_offset() == 1 and view.stride() == (2,)
+    assert b.data_ptr() % 4 == 0
+    assert torch.equal(b, mid)
+    b.zero_()
+    assert not a[:8].any() and not c[-3:].any()
+    assert torch.equal(x, torch.arange(64, dtype=x.dtype))
+
+
+def test_smaller_wrapper_first_during_widening() -> None:
+    x = torch.arange(16.0)
+    args = (torch.from_dlpack(x[:4]), x, torch.from_dlpack(x[2:]))
+    small, full, tail = widened(_clone_args(args, None))
+    torch.testing.assert_close(full, x.double())
+    small[2] = -4
+    assert full[2] == tail[0] == -4
+
+
+def test_storage_wrappers_beside_a_tensor_subclass() -> None:
+    class Derived(torch.Tensor):
+        pass
+
+    x = torch.arange(8.0)
+    args = (x, torch.from_dlpack(x), x.as_subclass(Derived))
+    a, b, c = _clone_args(args, None, idx_to_clone=(1,))
+    assert isinstance(c, Derived)
+    b[0] = -3
+    assert a[0] == c[0] == -3 and x[0] == 0
+
+
+def test_lazy_zero_does_not_require_an_address() -> None:
+    zero = torch._efficientzerotensor((4,))
+    x = torch.ones(4)
+    a, b = _clone_args((x, zero), None, idx_to_clone=(0,))
+    assert a is not x and b is zero
 
 
 def test_clone_args_creates_candidate_private_alias_groups() -> None:

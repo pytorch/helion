@@ -8,11 +8,17 @@ import sys
 import types
 from typing import TYPE_CHECKING
 from typing import BinaryIO
+from typing import ClassVar
 
 import torch
 from torch._tensor import _rebuild_from_type_v2
 from torch._utils import _rebuild_tensor_v2
 from torch._utils import _rebuild_tensor_v3
+
+from .._storage import has_storage_bytes
+from .._storage import overlapping_storages
+from .kernel_args import _input_tree_leaves
+from .kernel_args import _storage_union
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -89,6 +95,17 @@ def _loadable_reduction(reduction: tuple, *, untyped: bool) -> tuple:
     return reduction
 
 
+def _rebuild_storage_slice(
+    packed: torch.storage.TypedStorage, offset: int, size: int
+) -> torch.storage.TypedStorage:
+    """Recreate one storage wrapper on the worker's shared byte buffer."""
+    # Saved handoffs name this module and function. Keep them loadable.
+    storage = packed._untyped_storage[offset : offset + size]
+    return torch.storage.TypedStorage(
+        wrap_storage=storage, dtype=torch.uint8, _internal=True
+    )
+
+
 class Pickler(pickle.Pickler):
     """Use PyTorch's dtype-explicit tensor format for shared untyped storage.
 
@@ -103,6 +120,7 @@ class Pickler(pickle.Pickler):
 
     # Tensors and bare typed storages leave as untyped storage plus dtype.
     _untyped = True
+    _slices: ClassVar[dict[int, tuple[torch.UntypedStorage, int, int]]] = {}
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -113,7 +131,9 @@ class Pickler(pickle.Pickler):
         # The pickler asks ``persistent_id`` before ``reducer_override``, and
         # the subclass of ``torch.save`` answers it for every storage.
         def untyped_storage_id(self: Pickler, obj: object) -> object:
-            if isinstance(obj, torch.storage.TypedStorage):
+            if isinstance(obj, torch.storage.TypedStorage) or (
+                isinstance(obj, torch.UntypedStorage) and obj._cdata in self._slices
+            ):
                 return None
             return persistent_id(self, obj)
 
@@ -126,6 +146,11 @@ class Pickler(pickle.Pickler):
     def reducer_override(
         self, obj: object, /
     ) -> tuple | str | types.NotImplementedType:
+        if (
+            isinstance(obj, torch.UntypedStorage)
+            and (view := self._slices.get(obj._cdata)) is not None
+        ):
+            return (_rebuild_storage_slice, view)
         if self._untyped and isinstance(obj, torch.storage.TypedStorage):
             return (_rebuild_typed_storage, (obj._untyped_storage, obj.dtype))
         if isinstance(obj, torch.Tensor):
@@ -164,7 +189,8 @@ _NATIVE_PICKLE = types.SimpleNamespace(
 def save_tensor_tree(value: object, path: str | Path) -> None:
     """Save trusted worker data, retaining mixed-dtype dense tensor aliases.
 
-    PyTorch's own format goes first, with a v3 tensor that requires grad
+    For overlapping storage wrappers, use shared byte buffers and
+    per-wrapper slices. Otherwise PyTorch's format goes first, with a v3 tensor that requires grad
     rebuilt outside autograd so that the file loads: it is compatible with
     other Python objects and tensor layouts (including bare TypedStorage
     objects sharing a tensor's data). Its typed-storage format refuses, for
@@ -173,6 +199,39 @@ def save_tensor_tree(value: object, path: str | Path) -> None:
     dtype, without cloning or moving tensors. Either way the file loads
     through ordinary trusted ``torch.load``.
     """
+    # torch.save assigns storage IDs by object, so separately wrapped
+    # ranges would arrive in the worker on independent allocations. Save
+    # one private byte buffer per overlapping group and reconstruct each
+    # wrapper's range over it. Keep PyTorch's format for ordinary inputs.
+    slices = {}
+    for group in overlapping_storages(
+        leaf.untyped_storage()
+        for leaf in _input_tree_leaves(value)
+        if isinstance(leaf, torch.Tensor)
+        and leaf.layout is torch.strided
+        and has_storage_bytes(leaf)
+    ):
+        backing, pad = _storage_union(group)
+        size = max(offset + storage.nbytes() for offset, storage in group)
+        # Never serialize uninitialized alignment padding.
+        if pad:
+            backing[:pad].fill_(0)
+        if pad + size < backing.nbytes():
+            backing[pad + size :].fill_(0)
+        for offset, storage in group:
+            slices[storage._cdata] = (backing, pad + offset, storage.nbytes())
+    if slices:
+
+        class SlicePickler(Pickler):
+            _slices = slices
+
+        module = types.SimpleNamespace(__name__=__name__, Pickler=SlicePickler)
+        try:
+            torch.save(value, path, pickle_module=module)
+        finally:
+            # The Pickler subclass can outlive the save until collection.
+            slices.clear()
+        return
     try:
         torch.save(value, path, pickle_module=_NATIVE_PICKLE)
     except RuntimeError as error:
