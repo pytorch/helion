@@ -127,6 +127,7 @@ if TYPE_CHECKING:
     from .cute_epilogue import _LeafBindings
     from .cute_mma import _CuteMmaNode
     from .cute_mma import _MmaOperandAnalysis
+    from .grouped_row_union import ArangeRows
 
 WARP_MMA_FAMILY_KEY = "cute_matmul_family"
 MATMUL_FAMILY_TCGEN05 = "tcgen05"
@@ -648,6 +649,8 @@ class WarpMmaGroupedMatch:
     # a tensor that the kernel reads
     # (``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
     sink_guarded_at_launch: bool = False
+    # The strided source compares hl.arange rows with an end of this type.
+    arange_rows: ArangeRows | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1187,6 +1190,7 @@ def detect_warp_mma_grouped_gemm(
             "Int32 offsets and an identity store into a fresh output"
         )
     assert proof.worklist_store is not None
+    assert proof.packed_split is not None
     bm = env.block_sizes[m_block_id].from_config(config)  # pyrefly: ignore[bad-argument-type]
     bn = env.block_sizes[n_block_id].from_config(config)  # pyrefly: ignore[bad-argument-type]
     bk = env.block_sizes[block_ids[0]].from_config(config)  # pyrefly: ignore[bad-argument-type]
@@ -1307,6 +1311,7 @@ def detect_warp_mma_grouped_gemm(
             offsets_fake=offsets,
             offsets_stride=offsets_stride,
             sink_guarded_at_launch=proof.sink_guarded_at_launch,
+            arange_rows=proof.packed_split.arange_rows,
         ),
         stages=stages,
         l2_policy_a=l2_policy_a,
@@ -2168,11 +2173,20 @@ def emit_warp_mma_gemm_device_body(
             )
         for g in range(grouped.groups):
             emit(f"wm_ext_{g} = max(wm_off_{g + 1} - wm_off_{g}, cutlass.Int32(0))")
+            start = f"wm_off_{g}"
+            if grouped.arange_rows is not None:
+                # Keep the count at the offsets' width. Only the exclusive
+                # end is compared with the narrower arange index.
+                start = f"wm_raw_start_{g}"
+                for line in grouped.arange_rows.interval(
+                    start, f"wm_off_{g + 1}", f"wm_ext_{g}"
+                ):
+                    emit(line)
             emit(
-                f"wm_start_{g} = min(max(wm_off_{g}, cutlass.Int32(0)), cutlass.Int32({m}))"
+                f"wm_start_{g} = min(max({start}, cutlass.Int32(0)), cutlass.Int32({m}))"
             )
             emit(
-                f"wm_end_{g} = wm_start_{g} + min(max(wm_ext_{g} + min(wm_off_{g}, "
+                f"wm_end_{g} = wm_start_{g} + min(max(wm_ext_{g} + min({start}, "
                 f"cutlass.Int32(0)), cutlass.Int32(0)), cutlass.Int32({m}) - wm_start_{g})"
             )
         for am in range(atoms_m):

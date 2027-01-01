@@ -599,7 +599,11 @@ def _cute_leading_passthrough_view_2d(
 
 
 def _tile_coordinates(
-    grid: tuple[str, str], tile: tuple[int | str, int | str], index: tuple[str, str]
+    grid: tuple[str, str],
+    tile: tuple[int | str, int | str],
+    index: tuple[str, str],
+    *,
+    origin: tuple[str, str] | None = None,
 ) -> str:
     """The coordinates in an output of the elements of one tile.
 
@@ -614,6 +618,11 @@ def _tile_coordinates(
     treats ``cutlass.Int32(253)``, and a ``cutlass.select_`` of constants, the
     same way unless the number of the tile is a Python integer.
     """
+    if origin is not None:
+        return (
+            f"cute.domain_offset(({origin[0]}, {origin[1]}), "
+            f"cute.make_identity_tensor(({tile[0]}, {tile[1]})))"
+        )
     return (
         f"cute.local_tile(cute.make_identity_tensor(({grid[0]}, {grid[1]})), "
         f"({tile[0]}, {tile[1]}), ({index[0]}, {index[1]}))"
@@ -1961,6 +1970,28 @@ def _codegen_cute_store_tcgen05_tile(
         raise exc.BackendUnsupported(
             "cute", f"tcgen05 output fanout does not support paired {axis} subtiles"
         )
+    # A paired tile can be the only root tile on either axis. Resolve
+    # each identity coordinate over the whole tile before advancing it
+    # and the store pointer by the same subtile offset.
+    identity_m, identity_n = m_index, n_index
+    if tcgen05_value.shifted_root:
+        from ..cute_mma import _identity_tile_origin
+
+        m_axis, n_axis = tcgen05_value.output_block_ids[-2:]
+        identity_m = _identity_tile_origin(
+            m_axis, tcgen05_source_bm * tcgen05_m_subtile_count, m_index
+        )
+        identity_n = _identity_tile_origin(
+            n_axis, tcgen05_source_bn * tcgen05_n_subtile_count, n_index
+        )
+    if tcgen05_m_subtile_count > 1:
+        delta_m = f"cutlass.Int32(_tcgen05_msub) * cutlass.Int32({tcgen05_source_bm})"
+        m_index = f"({m_index} + {delta_m})"
+        identity_m = f"({identity_m} + {delta_m})"
+    elif tcgen05_n_subtile_count > 1:
+        delta_n = f"cutlass.Int32(_tcgen05_msub) * cutlass.Int32({tcgen05_source_bn})"
+        n_index = f"({n_index} + {delta_n})"
+        identity_n = f"({identity_n} + {delta_n})"
     if (
         tcgen05_m_subtile_count > 1
         and matmul_plan is not None
@@ -1972,10 +2003,6 @@ def _codegen_cute_store_tcgen05_tile(
         # the edge coordinates all read the drained subtile's rows, e.g.
         # ``tcgen05_full_tile = (tile_offset_0 + cutlass.Int32(_tcgen05_msub)
         # * cutlass.Int32(128)) + cutlass.Int32(128) <= 30522``.
-        m_index = (
-            f"({m_index} + cutlass.Int32(_tcgen05_msub) * "
-            f"cutlass.Int32({tcgen05_source_bm}))"
-        )
         tile_coord_m = f"({m_index}) // cutlass.Int32({tcgen05_source_bm})"
         static_tile_coord_m = tile_coord_m
         if grid_m_size.isdecimal() and int(grid_m_size) <= tcgen05_source_bm:
@@ -1990,22 +2017,17 @@ def _codegen_cute_store_tcgen05_tile(
             #     cute.elem_less(cC[0, 0], (100, 256))  # false, for row 128
             grid_m_size = str(tcgen05_m_subtile_count * tcgen05_source_bm)
     elif tcgen05_m_subtile_count > 1:
-        # Advance ``m_index`` and ``tile_coord_m`` per subtile so both the TMA
-        # store and any SIMT / direct-store bounds check address subtile 1's
-        # rows (``tile_offset_0 + 256``) rather than subtile 0's.
-        m_index = (
-            f"({m_index} + cutlass.Int32(_tcgen05_msub) * "
-            f"cutlass.Int32({tcgen05_source_bm}))"
-        )
         tile_coord_m = f"({tile_coord_m} + cutlass.Int32(_tcgen05_msub))"
         static_tile_coord_m = tile_coord_m
     elif tcgen05_n_subtile_count > 1:
-        n_index = (
-            f"({n_index} + cutlass.Int32(_tcgen05_msub) * "
-            f"cutlass.Int32({tcgen05_source_bn}))"
-        )
         tile_coord_n = f"({tile_coord_n} + cutlass.Int32(_tcgen05_msub))"
         static_tile_coord_n = tile_coord_n
+    origin = (m_index, n_index) if tcgen05_value.shifted_root else None
+    coord_origin = (identity_m, identity_n) if origin is not None else None
+    # The auxiliary TMA ring partitions a CTA's part of the same tile as
+    # the destination. For a shifted root carry element coordinates through
+    # the lookahead translation as well as the current tile's partition.
+    aux_n = n_index if origin is not None else tile_coord_n
     full_tile = df.new_var("tcgen05_full_tile")
 
     gmem_tile = df.new_var("tcgen05_gC")
@@ -3227,7 +3249,7 @@ def _codegen_cute_store_tcgen05_tile(
                     gmem_part=gmem_part,
                     bm_per_cta=bm_per_cta,
                     aux_tile_m=aux_tile_m,
-                    aux_tile_n=tile_coord_n,
+                    aux_tile_n=aux_n,
                     ring_has_leading=ring_has_leading,
                 )
             )
@@ -3259,11 +3281,14 @@ def _codegen_cute_store_tcgen05_tile(
                 "(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) "
                 f"% cutlass.Int32({cluster_m}))"
             )
+            if origin is not None:
+                rows = tcgen05_aux_bm // cluster_m
+                return rows, f"({m_index}) + {peer_m} * cutlass.Int32({rows})"
             return (
                 tcgen05_aux_bm // cluster_m,
                 f"({tile_coord_m}) * cutlass.Int32({cluster_m}) + {peer_m}",
             )
-        return tcgen05_aux_bm, tile_coord_m
+        return tcgen05_aux_bm, m_index if origin is not None else tile_coord_m
 
     def _epi_tma_aux_partition_lines(
         *,
@@ -3286,6 +3311,13 @@ def _codegen_cute_store_tcgen05_tile(
         assert aux_pipeline_plan_obj is not None
         epi_tile_var = aux_pipeline_plan_obj.epi_tile_var
         gsub = f"{gtile}_subtiles"
+        if origin is not None:
+            assert not ring_has_leading
+            tma_tensor = (
+                f"cute.domain_offset((cutlass.Int32({aux_tile_m}), "
+                f"cutlass.Int32({aux_tile_n})), {tma_tensor})"
+            )
+            aux_tile_m = aux_tile_n = "0"
         if ring_has_leading:
             lead = leading_index if aux_leading_index is None else aux_leading_index
             assert lead is not None
@@ -3360,14 +3392,14 @@ def _codegen_cute_store_tcgen05_tile(
                         gmem_part=epi_tma_next_gmem_parts[ring_idx],
                         bm_per_cta=bm_per_cta,
                         aux_tile_m=translate(aux_tile_m),
-                        aux_tile_n=translate(tile_coord_n),
+                        aux_tile_n=translate(aux_n),
                         ring_has_leading=ring_has_leading,
                         aux_leading_index=next_lead,
                     )
                 )
             return "\n".join(lines)
 
-        coords: list[str] = [aux_tile_m, tile_coord_n]
+        coords: list[str] = [aux_tile_m, aux_n]
         if any(ring[6] for ring in epi_tma_rings):
             assert leading_index is not None
             coords.append(leading_index)
@@ -3433,8 +3465,12 @@ def _codegen_cute_store_tcgen05_tile(
             f"{next_issue}"
         )
 
+    shifted_rowvec = origin is not None and (
+        tcgen05_value.output_column_major or tcgen05_value.contiguous_output_begin != 0
+    )
     can_hoist_rowvec_subexprs = (
         epilogue_chain is not None
+        and not shifted_rowvec
         and tcgen05_value.use_tma_store_epilogue
         and not tcgen05_value.output_column_major
         and not tcgen05_nm_store
@@ -3472,7 +3508,11 @@ def _codegen_cute_store_tcgen05_tile(
     rowvec_aux_stage_records: list[_RowvecAuxStageRecord | None] = []
     for aux_idx, rec in enumerate(aux_step_records):
         if (
-            tcgen05_value.transposed_output
+            # A row stage or its cp.async lookahead assumes an aligned
+            # whole packet at the tile boundary. A shifted bias uses the
+            # broadcast view below, with the same bounds as the output.
+            shifted_rowvec
+            or tcgen05_value.transposed_output
             or swapped_colvec_bias_rec is not None
             or aux_idx in suppressed_aux_indices
             or (
@@ -4055,7 +4095,7 @@ def _codegen_cute_store_tcgen05_tile(
             )
         return (
             f"{indent}{coord_tile} = "
-            f"{_tile_coordinates(coord_grid, coord_box, (coord_m, coord_n))}\n"
+            f"{_tile_coordinates(coord_grid, coord_box, (coord_m, coord_n), origin=coord_origin)}\n"
             f"{indent}{tccc_base} = {tcgen05_aux_thr_mma}.partition_C("
             f"{coord_tile})\n"
             f"{indent}{tccc} = "
@@ -4095,7 +4135,7 @@ def _codegen_cute_store_tcgen05_tile(
             )
         return (
             f"{indent}{coord_tile} = "
-            f"{_tile_coordinates(coord_grid, coord_box, (coord_m, coord_n))}\n"
+            f"{_tile_coordinates(coord_grid, coord_box, (coord_m, coord_n), origin=coord_origin)}\n"
             f"{indent}{tccc_base} = {tcgen05_aux_thr_mma}.partition_C("
             f"{coord_tile})\n"
             f"{indent}{tccc} = "
@@ -4130,6 +4170,11 @@ def _codegen_cute_store_tcgen05_tile(
         and segment_store
         and not grouped_bounded_output_shift
         else ""
+    )
+    # A record's fourth field reserves whole tiles. Only kernels with a
+    # separate store mask write zeros into the reserved padding.
+    predicated_record_store = bool(
+        worklist_nm_segment_valid_m_bound and tcgen05_value.segment_store_uses_load_mask
     )
 
     def _worklist_nm_segment_valid_m_prelude_and_expr(
@@ -4670,10 +4715,14 @@ def _codegen_cute_store_tcgen05_tile(
             if aux_tile_is_local:
                 lines.append(f"{rec.aux_tile} = {source_for_local_tile}")
             else:
+                aux_coord = tile_coord_m, tile_coord_n
+                if origin is not None:
+                    source_for_local_tile = f"cute.domain_offset(({m_index}, {n_index}), {source_for_local_tile})"
+                    aux_coord = "0", "0"
                 lines.append(
                     f"{rec.aux_tile} = cute.local_tile("
                     f"{source_for_local_tile}, ({tcgen05_aux_bm}, {tcgen05_aux_bn}), "
-                    f"({tile_coord_m}, {tile_coord_n}))"
+                    f"({aux_coord[0]}, {aux_coord[1]}))"
                 )
             lines.extend(
                 [
@@ -5081,10 +5130,7 @@ def _codegen_cute_store_tcgen05_tile(
                         f"{first_rec.ttr_aux_subtile}.shape)):\n"
                     ),
                     f"{prelude_indent}    _coord = {ttr_cc_subtile}[_edge_i]\n",
-                    (
-                        f"{prelude_indent}    if cute.elem_less("
-                        f"_coord, ({m_size}, {n_size})):\n"
-                    ),
+                    f"{prelude_indent}    if {_edge_predicate_expr('_coord')}:\n",
                 ]
             )
             for rec in aux_step_records:
@@ -5447,7 +5493,7 @@ def _codegen_cute_store_tcgen05_tile(
                 return "", fanout_chain.source, _cast_to_target(loaded)
             rhs = load_expr
             late_prelude = ""
-            if worklist_nm_segment_valid_m_bound:
+            if worklist_nm_segment_valid_m_bound and not predicated_record_store:
                 coord_prelude, coord_subtile = _coord_subtile_source(
                     prelude_indent,
                     coord_layout,
@@ -5940,6 +5986,8 @@ def _codegen_cute_store_tcgen05_tile(
         if segment_store
         else f"({m_index}) + cutlass.Int32({tcgen05_source_bm}) <= {m_size} "
     ) + f"and ({n_index}) + cutlass.Int32({tcgen05_source_bn}) <= {n_size}"
+    if origin is not None:
+        full_tile_expr += f" and ({m_index}) >= 0 and ({n_index}) >= 0"
     if row_union is not None and row_union.schedule is not None:
         full_tile_expr = (
             row_union.all_rows
@@ -6100,6 +6148,8 @@ def _codegen_cute_store_tcgen05_tile(
                 f"and {global_n} < {n_size}"
             )
         global_pred = f"cute.elem_less({coord}, ({m_size}, {n_size}))"
+        if origin is not None:
+            global_pred += f" and {coord}[0] >= 0 and {coord}[1] >= 0"
         if not grouped_tail_store:
             return global_pred
         return (
@@ -6410,6 +6460,18 @@ def _codegen_cute_store_tcgen05_tile(
             tile_coord = f"({tile_n}, {tile_m})"
         else:
             tile_coord = f"({tile_m}, {tile_n})"
+        if origin is not None:
+            # The operand tiles and the lane predicates use this same
+            # element origin. TMA takes 32-bit coordinates, while a SIMT
+            # store may need wide pointer arithmetic.
+            m, n = origin
+            if tma_store:
+                m, n = f"cutlass.Int32({m})", f"cutlass.Int32({n})"
+            trailing = ", 0" if tma_store and rank3_mnl_tensor else ""
+            local_gmem_tensor = (
+                f"cute.domain_offset(({m}, {n}{trailing}), {local_gmem_tensor})"
+            )
+            tile_coord = f"(0, 0{trailing})"
         if segment_store and gmem_tensor == tensor_name:
             index_dtype = CompileEnvironment.current().index_type()
             tile_setup.extend(
@@ -6453,10 +6515,14 @@ def _codegen_cute_store_tcgen05_tile(
     static_m_size, static_n_size = matrix_shape
     if tcgen05_value.transposed_output:
         static_m_size, static_n_size = static_n_size, static_m_size
-    simt_edge_only = simt_edge_only or (
-        isinstance(static_m_size, int)
-        and isinstance(static_n_size, int)
-        and (static_m_size < tcgen05_value.bm or static_n_size < tcgen05_value.bn)
+    simt_edge_only = (
+        simt_edge_only
+        or (origin is not None and not tcgen05_value.use_tma_store_epilogue)
+        or (
+            isinstance(static_m_size, int)
+            and isinstance(static_n_size, int)
+            and (static_m_size < tcgen05_value.bm or static_n_size < tcgen05_value.bn)
+        )
     )
     simt_edge_aux_atoms: dict[int, str] = {}
     simt_edge_aux_atom_setup: list[str] = []
@@ -6639,7 +6705,8 @@ def _codegen_cute_store_tcgen05_tile(
         * tensor.element_size()
     )
     staged_store = (
-        (simt_mixed_store or simt_edge_only)
+        origin is None
+        and (simt_mixed_store or simt_edge_only)
         # (its threads store what they own of the tile)
         and not split_k_cluster_thread_store
         and not tcgen05_value.use_tma_store_epilogue
@@ -7110,6 +7177,77 @@ def _codegen_cute_store_tcgen05_tile(
             ttr_gc_subtile,
             include_coord_setup=not simt_store_edge_coord_preloaded,
         )
+        begin = tcgen05_value.contiguous_output_begin
+        if (
+            origin is not None
+            and begin is not None
+            and begin % 8 != 0
+            and tcgen05_value.epi_elem_dtype == tensor.dtype
+            and tensor.ndim == 2
+            and tensor.dtype in (torch.float16, torch.bfloat16)
+            and not tcgen05_value.output_column_major
+            and not tcgen05_value.transposed_output
+            and env.traced_strides_hold(tensor)
+            and isinstance(stride := tensor.stride(0), int)
+            and stride % 8 == 0
+            and isinstance(tensor.stride(1), int)
+            and tensor.stride(1) == 1
+            and device_tensor_name == tensor_name
+        ):
+            # A column shift can leave a contiguous row of registers
+            # starting between packets. Split off its ends, then store
+            # the aligned interior eight halves at a time. Check the
+            # first coordinate of the actual partition before using it.
+            residue = begin % 8
+            lead = 8 - residue
+            width = f"cute.size({ttr_rd})"
+            coord = df.new_var("store_coords")
+            base = df.new_var("store_base")
+
+            def store_packet(size: int, offset: str) -> str:
+                packet = df.new_var("store_packet")
+                dst = df.new_var("store_chunk")
+                atom = df.new_var("store_atom")
+                return (
+                    f"{atom} = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), {target_dtype}, num_bits_per_copy={16 * size})\n"
+                    f"{packet} = cute.make_rmem_tensor(({size},), {target_dtype})\n"
+                    f"for _j in cutlass.range_constexpr({size}):\n"
+                    f"    {packet}[_j] = {ttr_rd}[{offset} + _j]\n"
+                    f"{dst} = cute.make_tensor({tensor_name}.iterator + cute.assume({base} + {offset}, divby={size}), cute.make_layout({size}))\n"
+                    f"cute.copy({atom}, {packet}, {dst})\n"
+                )
+
+            packets = ""
+            pos = 0
+            for size in (1, 2, 4):
+                if lead & size:
+                    packets += store_packet(size, str(pos))
+                    pos += size
+            packets += f"for _chunk in cutlass.range_constexpr({width} // 8 - 1):\n"
+            packets += textwrap.indent(store_packet(8, f"{lead} + _chunk * 8"), "    ")
+            remaining = residue
+            for size in (4, 2, 1):
+                if remaining & size:
+                    packets += store_packet(size, f"{width} - {remaining}")
+                    remaining -= size
+            edge = _simt_edge_logical_divide_copy_source(
+                "                ", ttr_rd, ttr_gc_subtile, include_coord_setup=False
+            )
+            simt_store_copy_source = (
+                _simt_edge_coord_subtile_source("        ")
+                if not simt_store_edge_coord_preloaded
+                else ""
+            ) + (
+                f"        if cutlass.const_expr(cute.size({mcld}) == {width} and {width} >= 16 and {width} % 8 == 0 and {tensor_name}.iterator.alignment >= 16):\n"
+                f"            {coord} = {ttr_cc_subtile}[0]\n"
+                f"            {base} = cutlass.Int64({coord}[0]) * cutlass.Int64({stride}) + cutlass.Int64({coord}[1])\n"
+                f"            if {coord}[0] >= 0 and {coord}[0] < {m_size} and {coord}[1] >= 0 and {coord}[1] <= {n_size} - {width} and ({coord}[1] & 7) == {residue}:\n"
+                + textwrap.indent(packets, "                ")
+                + "            else:\n"
+                + edge
+                + "        else:\n"
+                + textwrap.indent(simt_store_copy_source, "    ")
+            )
     elif direct_full_tile_store:
         simt_store_copy_source = (
             f"        cute.copy({simt_atom}, {ttr_rd}, {ttr_gc_subtile})\n"
@@ -8451,6 +8589,7 @@ def _codegen_cute_store_tcgen05_tile(
         worklist_nm_identity_store = bool(
             grouped_worklist_epilogue is None
             and worklist_nm_segment_valid_m_bound
+            and not predicated_record_store
             and (epilogue_chain is None or not epilogue_chain.steps)
         )
         early_aux_prelude, late_prelude, rhs = _splice_acc_vec(
@@ -8675,9 +8814,7 @@ def _codegen_cute_store_tcgen05_tile(
             if one_store_loop
             else ""
         )
-        return (
-            f"{store_step}"
-            f"{late_later_subtile_acquire}"
+        bulk_store = (
             f"        {epilog_sync_barrier}.arrive_and_wait()\n"
             f"        {c_buffer} = {c_buffer_group_offset}({tma_c_buffer_expr}) % cutlass.Int32({tcgen05_c_stage_count})\n"
             f"        cute.copy({tiled_copy_r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buffer})])\n"
@@ -8687,8 +8824,35 @@ def _codegen_cute_store_tcgen05_tile(
             f"        if {epi_leader_predicate}:\n"
             "            cute.arch.fence_view_async_shared()\n"
             f"{tma_copy_line}"
-            f"            {c_pipeline}.producer_commit()\n"
         )
+        commit = f"            {c_pipeline}.producer_commit()\n"
+        if predicated_record_store:
+            # Both a fixed map and a per-record map cover the padding.
+            # On partial tiles the epilogue lanes own their stores directly.
+            # partition_C accounts for the CTA in a pair and retile puts
+            # the (column, row) coordinates in the order of the registers.
+            # Commit even an empty group so the C ring keeps its phase.
+            assert grouped_tail_store and tcgen05_nm_store
+            row = df.new_var("tcgen05_record_row")
+            col = df.new_var("tcgen05_record_col")
+            coord = df.new_var("tcgen05_record_coord")
+            return (
+                f"{late_later_subtile_acquire}"
+                f"        if {worklist_nm_segment_valid_m_bound} == cutlass.Int32({tcgen05_source_bm}):\n"
+                f"{textwrap.indent(bulk_store, '    ')}"
+                f"        else:\n"
+                f"{_tma_r2s_coord_subtile_source('            ')}"
+                f"            for _record_i in cutlass.range_constexpr(cute.size({trs_rd})):\n"
+                f"                {coord} = {trs_cc_subtile}[_record_i]\n"
+                f"                {row} = cutlass.Int64({grouped_tail_global_m_start}) + "
+                f"cutlass.Int64({grouped_tail_cta_tile_idx_m}) * {tcgen05_source_bm} + {coord}[1]\n"
+                f"                {col} = cutlass.Int64({grouped_tail_cta_tile_idx_n}) * {tcgen05_source_bn} + {coord}[0]\n"
+                f"                if {coord}[1] < {worklist_nm_segment_valid_m_bound} and {col} < {grouped_tail_problem_n}:\n"
+                f"                    {tensor_name}[{row}, {col}] = {trs_rd}[_record_i]\n"
+                f"        if {epi_leader_predicate}:\n"
+                f"{commit}"
+            )
+        return store_step + late_later_subtile_acquire + bulk_store + commit
 
     def tma_store_store_warp_tail_region(
         *, tma_desc_arg: str | None = None, tma_store_atom: str | None = None
@@ -9287,7 +9451,12 @@ def _codegen_cute_store_tcgen05_tile(
             f"    _tcgen05_subtile = _tcgen05_split_subtile + 1\n"
             f"{tma_store_split_tail_subtile_body}"
         )
-    elif diagnose_split_acc_t2r_store_tail:
+    elif diagnose_split_acc_t2r_store_tail or (
+        diagnose_module_helper_store_tail and predicated_record_store
+    ):
+        # The module helper only takes a full-tile TensorMap. Keep the
+        # boundary inline when the tail needs the record's live rows,
+        # output pointer and per-lane coordinates as well.
         tma_store_helper_boundary_body = tma_store_helper_boundary_subtile_body(
             first_subtile_acquire=tma_store_loop_first_subtile_acquire,
             later_subtile_acquire=tma_store_loop_later_subtile_acquire,

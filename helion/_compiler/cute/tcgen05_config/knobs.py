@@ -231,9 +231,7 @@ TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH = (
 TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH = (
     f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
     "stages an N,M worklist takes over a table of records whose store has "
-    "the mask of its loads (the worklist stores a record's tiles whole, "
-    "zero into the rows between the rows it loads and its extent, which "
-    "the source does not store)"
+    "the mask of its loads"
 )
 TCGEN05_GROUPED_DYNAMIC_AB4_STAGE = 4
 TCGEN05_GROUPED_DYNAMIC_STAGE_TUPLES = ((4, 2), (8, 4))

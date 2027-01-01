@@ -10,10 +10,12 @@ indices and, under four conditions, of int32 under int64 row indices. It
 takes no other cast, and none for a host worklist
 (``cute_mma.worklist_schedule_reads_layout`` is the rule). A kernel has
 64-bit row indices by its ``index_dtype`` or when its input sizes or strides
-require them. A kernel whose layout the schedule does not
-read is planned as a worklist all the same, unless it writes the storage of
-its worklist's records (``cute_mma._kernel_writes_tensor``: no worklist is
-planned for such a kernel): its seeds are worklists, its
+require them. The hand-written kernels here are planned as worklists
+even where the schedule cannot read the layout, unless they write the
+storage of their records (``cute_mma._kernel_writes_tensor``). Normalized
+int64 offsets under uint32 indices fail an earlier proof and get no
+worklist (``test_normalized_uint32_worklist_admission``). For a kernel
+planned as a worklist its seeds are worklists, its
 default config is the worklist's where a worklist is the default, and each
 is refused when it is compiled (KNOWN_GAPS.md,
 ``grouped-worklist-refused-by-its-layout-type``).
@@ -85,6 +87,7 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.cute_mma import _index_reach_limit
 from helion._compiler.cute.cute_mma import _index_reach_proven
 from helion._compiler.cute.cute_mma import worklist_schedule_reads_layout
+from helion._compiler.cute.cutedsl_compat import tcgen05_runtime_n_ptx_compatible
 from helion._compiler.cute.ir_passes import index_reach_is_asked
 from helion._compiler.cute.state import cute_env_state
 from helion._compiler.cute.target_facts import B200
@@ -371,9 +374,7 @@ def _host_one_mask(
 def _host_one_mask_into(
     a: torch.Tensor, weights: torch.Tensor, worklist: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
-    """``_host_one_mask`` storing into a tensor of its caller's: the kernel of
-    the gap ``cute-segment-worklist-zero-fills-unloaded-rows`` in
-    KNOWN_GAPS.md."""
+    """``_host_one_mask`` storing into a tensor of its caller's."""
     bm = hl.register_block_size(256)
     bn = hl.register_block_size(128)
     bk = hl.register_block_size(64)
@@ -395,7 +396,7 @@ def _host_one_mask_into(
 
 
 _HOST_ROWS = [[group, 64 * group, 64, 64] for group in range(_GROUPS)]
-# The table of that gap's reproducer: its second and its third record load
+# The second and third records load
 # fewer rows (48 and 32) than their extent of 64.
 _PARTIAL_ROWS = [[2, 0, 64, 64], [0, 64, 48, 64], [3, 128, 32, 64], [1, 192, 64, 64]]
 _FORMS = {
@@ -431,21 +432,13 @@ def _bind_form(
         return kernel.bind(_operands(form, layout))
 
 
-@functools.cache
-def _bind_partial(columns: int) -> BoundKernel[torch.Tensor]:
-    """The gap's kernel bound over its table of partial records, over weights
-    of ``columns`` columns and an output of the caller's."""
-    kernel = helion.kernel(
-        _host_one_mask_into, backend="cute", static_shapes=True, index_dtype=_I32
-    )
-    operands = (
-        torch.empty((_ROWS, _K), dtype=torch.bfloat16),
-        torch.empty((_GROUPS, columns, _K), dtype=torch.bfloat16),
-        torch.tensor(_PARTIAL_ROWS, dtype=_I32),
-        torch.empty((_ROWS, columns), dtype=torch.bfloat16),
-    )
-    with _target(GB300):
-        return kernel.bind(operands)
+def _partial_config(bound: BoundKernel, columns: int) -> helion.Config:
+    if columns == 256 and tcgen05_runtime_n_ptx_compatible():
+        return bound.config_spec.default_config()
+    # A per-record map. Choose a tile that divides all reserved lengths.
+    config = _worklist_config()
+    config.config["tcgen05_grouped_worklist_source_m_tile"] = 32
+    return bound.config_spec.normalized_config(config)
 
 
 @functools.cache
@@ -1349,71 +1342,162 @@ def test_the_rule_reads_a_narrower_index_type_as_int32_row_indices() -> None:
         assert plan is not None and plan["orientation"] == "nm"
 
 
-# The select of a tile's loaded rows against zero, ahead of the tile's store.
-_ZERO_SELECT = re.compile(
-    r"cute\.where\(tcgen05_selected_valid_row_mask_\d+\.load\(\), "
-    r"\w+\.load\(\), 0\.0\)"
-)
-
-
-@skipUnlessTcgen05RuntimeNPtx
-def test_a_one_mask_host_worklist_stores_zero_beyond_the_loaded_rows() -> None:
-    """Pins the gap ``cute-segment-worklist-zero-fills-unloaded-rows`` of
-    KNOWN_GAPS.md, as far as generated code shows it, over the gap's own
-    kernel and table: a store into the caller's output under the load's mask,
-    and two records that load fewer rows than their extent. Over 256 columns
-    the bind's default is the worklist, here with one destination map of the
-    whole output, and its code selects zero for the rows of a tile at or
-    beyond the tile's loaded rows and stores the tile whole, in one TMA
-    store. The source stores the loaded rows alone."""
+def test_record_store_helper_preserves_unloaded_rows() -> None:
+    """A 256-row source tile reaches the two-CTA diagnostic helper layout."""
     require_cute_codegen()
-    bound = _bind_partial(256)
+    kernel = helion.kernel(
+        _host_one_mask_into, backend="cute", static_shapes=True, index_dtype=_I32
+    )
+    records = [[g, 256 * g, 128, 256] for g in range(_GROUPS)]
+    operands = (
+        torch.empty((_GROUPS * 256, _K), dtype=torch.bfloat16),
+        torch.empty((_GROUPS, 256, _K), dtype=torch.bfloat16),
+        torch.tensor(records, dtype=_I32),
+        torch.empty((_GROUPS * 256, 256), dtype=torch.bfloat16),
+    )
+    config = _worklist_config()
+    config.config.update(
+        tcgen05_ab_stages=3,
+        tcgen05_grouped_worklist_source_m_tile=256,
+        tcgen05_epilogue_layout="module_helper_store_tail",
+    )
     with _target(GB300):
-        default = bound.config_spec.default_config()
-        assert default.config["tcgen05_grouped_mode"] == "worklist_nm"
-        code = bound.to_code(default)
-    plan = _worklist_plan(code)
-    assert plan is not None and plan.get("fixed_tensormaps") is True
-    assert len(_ZERO_SELECT.findall(code)) == 1
+        code = kernel.bind(operands).to_code(config)
+    (branch,) = [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "tcgen05_grouped_valid_m == cutlass.Int32(256)"
+    ]
     assert code.count("cute.copy(tcgen05_tma_store_atom, ") == 1
+    assert "cute.copy(tcgen05_tma_store_atom, " in ast.unparse(
+        ast.Module(body=branch.body, type_ignores=[])
+    )
+    tail = ast.unparse(branch.orelse[-1])
+    assert "tcgen05_record_coord[1] < tcgen05_grouped_valid_m" in tail
+    assert "out[tcgen05_record_row, tcgen05_record_col] =" in tail
 
 
-def test_a_one_mask_host_worklist_stores_zero_through_a_records_own_map() -> None:
-    """The same gap, kernel and table where the worklist keeps a destination
-    map for each record (KNOWN_GAPS.md,
-    ``cute-segment-worklist-zero-fills-unloaded-rows``). Over weights of 96
-    columns, no multiple of the MMA tile, the bind plans no worklist: its
-    default and its seeds name none. A worklist config a caller names renders
-    one whose launch plan has a destination map for each record and not the
-    one map of the whole output. The record's map has
-    ``tcgen05_grouped_problem_m`` rows, which the launch takes from the
-    table's fourth column (KNOWN_GAPS.md names where; this test does not read
-    the launcher), and the code selects zero for a tile's rows at or beyond
-    its loaded rows ahead of the one TMA store of the tile, which goes through
-    that map."""
+@pytest.mark.parametrize(
+    "columns,index",
+    [
+        (256, _I32),
+        (256, _I64),
+        (96, _I64),
+        (192, _I32),
+    ],
+)
+def test_record_stores_only_loaded_rows(columns: int, index: torch.dtype) -> None:
+    """Execute the generated tail stores with the lanes' (N, M) coordinates.
+    The table includes a partial tile and a completely unloaded tile."""
     require_cute_codegen()
-    bound = _bind_partial(96)
+    kernel = helion.kernel(
+        _host_one_mask_into, backend="cute", static_shapes=True, index_dtype=index
+    )
+    operands = (
+        torch.empty((_ROWS, _K), dtype=torch.bfloat16),
+        torch.empty((_GROUPS, columns, _K), dtype=torch.bfloat16),
+        torch.tensor(_PARTIAL_ROWS, dtype=index),
+        torch.empty((_ROWS, columns), dtype=torch.bfloat16),
+    )
     with _target(GB300):
-        spec = bound.config_spec
-        assert not _names_worklist(spec.default_config())
-        assert not any(map(_names_worklist, spec.compiler_seed_configs))
-        code = bound.to_code(spec.normalized_config(_worklist_config()))
+        bound = kernel.bind(operands)
+        if columns == 96:
+            spec = bound.config_spec
+            assert not _names_worklist(spec.default_config())
+            assert not any(map(_names_worklist, spec.compiler_seed_configs))
+        code = bound.to_code(_partial_config(bound, columns))
     plan = _worklist_plan(code)
     assert plan is not None and plan["orientation"] == "nm"
-    assert plan.get("dynamic_d_tensormap") is True
-    assert not plan.get("fixed_tensormaps")
-    assert len(_ZERO_SELECT.findall(code)) == 1
-    stores = [
-        line
-        for line in code.splitlines()
-        if "cute.copy(tcgen05_tma_store_atom, " in line
+    assert plan["source_m_tile"] == 32
+    if columns == 256:
+        assert plan.get("fixed_tensormaps") is True
+        if tcgen05_runtime_n_ptx_compatible():
+            assert plan["scheduler_mode"] == "runtime_direct"
+    else:
+        assert plan.get("dynamic_d_tensormap") is True
+        assert "tma_desc_ptr=tcgen05_grouped_d_tensormap_desc_ptr" in code
+    assert "tcgen05_selected_valid_row_mask" not in code
+    assert code.count("cute.copy(tcgen05_tma_store_atom, ") == 1
+    (branch,) = [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "tcgen05_grouped_valid_m == cutlass.Int32(32)"
     ]
-    assert len(stores) == 1
-    assert "tma_desc_ptr=tcgen05_grouped_d_tensormap_desc_ptr" in stores[0]
-    assert (
-        "cute.make_layout((tcgen05_grouped_problem_n, tcgen05_grouped_problem_m, "
-        "cutlass.Int32(1))"
-    ) in code
+    assert "cute.copy(tcgen05_tma_store_atom, " in ast.unparse(
+        ast.Module(body=branch.body, type_ignores=[])
+    )
+    loop = branch.orelse[-1]
+    assert isinstance(loop, ast.For)
+    tail = compile(ast.Module(body=[loop], type_ignores=[]), "<tail>", "exec")
+    width = plan["bm"]
+    assert isinstance(width, int)
+    coords = list(itertools.product(range(width), range(32)))
+    stores: dict[tuple[int, int], int] = {}
+    for _, start, loaded, reserved in _PARTIAL_ROWS:
+        for m in range(reserved // 32):
+            valid = max(0, min(loaded - 32 * m, 32))
+            if valid == 32:
+                continue
+            for n in range(helion.cdiv(columns, width)):
+                exec(
+                    tail,
+                    {
+                        "cutlass": types.SimpleNamespace(
+                            Int64=int, range_constexpr=range
+                        ),
+                        "cute": types.SimpleNamespace(size=len),
+                        "tcgen05_tRS_cC_subtile": coords,
+                        "tcgen05_tRS_rD": list(range(len(coords))),
+                        "tcgen05_grouped_global_m_start": start,
+                        "tcgen05_grouped_cta_tile_idx_m": m,
+                        "tcgen05_grouped_cta_tile_idx_n": n,
+                        "tcgen05_grouped_valid_m": valid,
+                        "tcgen05_grouped_problem_n": columns,
+                        "out": stores,
+                    },
+                )
+    assert stores == {
+        (96 + row, col): (col % width) * 32 + row
+        for row in range(16)
+        for col in range(columns)
+    }
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    "columns,index", [(256, _I32), (256, _I64), (96, _I64), (192, _I32)]
+)
+def test_record_preserves_unloaded_rows_on_device(
+    columns: int, index: torch.dtype
+) -> None:
+    _require_tcgen05_device()
+    rows = torch.arange(_ROWS, device=DEVICE)
+    a = torch.zeros((_ROWS, _K), device=DEVICE, dtype=torch.bfloat16)
+    a[rows, (7 * rows + 3) % _K] = 1
+    weights = torch.randint(1, 40, (_GROUPS, columns, _K), device=DEVICE).bfloat16()
+    records = torch.tensor(_PARTIAL_ROWS, device=DEVICE, dtype=index)
+    out = torch.full((_ROWS, columns), -3.0, dtype=a.dtype, device=DEVICE)
+    expected = out.clone()
+    for group, start, load, _reserved in _PARTIAL_ROWS:
+        live = slice(start, start + load)
+        expected[live] = a[live] @ weights[group].T
+    args = (a, weights, records, out)
+    bound = helion.kernel(
+        _host_one_mask_into, backend="cute", static_shapes=True, index_dtype=index
+    ).bind(args)
+    config = _partial_config(bound, columns)
+    assert _worklist_plan(bound.to_code(config)) is not None
+    launch = bound.compile_config(config)
+    launch(*args)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch(*args)
+    out.fill_(-3.0)
+    graph.replay()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 _COLLECTIVE_REFUSAL = (

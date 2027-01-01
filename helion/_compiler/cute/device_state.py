@@ -429,10 +429,13 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     explicit_epi_tile_m: int | None = None
     explicit_epi_tile_n: int | None = None
     explicit_d_store_box_n: int | None = None
+    shifted_root: bool = False
+    contiguous_output_begin: int | None = None
     segment_store_m_offset: str = ""
     segment_store_start: str = ""
     segment_store_actual_m: str = ""
     segment_store_valid_m_bound: str = ""
+    segment_store_uses_load_mask: bool = False
     segment_store_node: Node | None = None
     segment_store_row_index: Node | None = None
     segment_store_valid_m: Node | None = None

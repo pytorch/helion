@@ -2331,7 +2331,7 @@ def _grouped_worklist_nm_ab_config_mismatch(
     or that is not held (``cute_mma._held_bind_proven``)
     (``grouped_worklist_index_reach_proven``), or over a table of records
     whose store has the mask of its loads
-    (``grouped_worklist_stores_unloaded_rows``), stops at
+    (``grouped_worklist_store_uses_load_mask``), stops at
     ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``, the depth it had.
     The shape, those four and the footprint are reported apart, so a
     rejected explicit config learns which one it missed.
@@ -2399,7 +2399,7 @@ def _grouped_worklist_nm_ab_config_mismatch(
             return TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
         if not state.grouped_worklist_index_reach_proven:
             return TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
-        if state.grouped_worklist_stores_unloaded_rows:
+        if state.grouped_worklist_store_uses_load_mask:
             return TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
     constraints = state.ab_stages_three_search_constraints
     if constraints is None:

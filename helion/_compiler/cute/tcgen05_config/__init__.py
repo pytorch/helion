@@ -98,18 +98,20 @@ class CuteTcgen05Config:
     def __init__(self, config_spec: ConfigSpec) -> None:
         self.config_spec = config_spec
         self.search_enabled: bool = False
+        # Which previously compiled configs need the generic lowering
+        # for a normalized GEMM with unsigned rows.
+        self.unsigned_segment_fallback: Literal["generic", "grouped"] | None = None
         # The one product that an MMA can run is FP32, and tcgen05 cannot store
         # what the kernel computes from it. It has no tcgen05 fields, but still
         # runs as a universal MMA in the launch of a tcgen05 tile
         # (``cute_mma._tcgen05_launch_available``).
         self.fp32_product_without_tcgen05_store: bool = False
         # Whether every device loop starts at 0 in steps of one, and none has an ``if``.
-        # The TMA pipeline drops the start of a loop inside a tile, and has no persistent
-        # schedule under an ``if`` (KNOWN_GAPS.md, cute-tcgen05-gemm-misaddresses-offset-roots
-        # and cute-persistent-tcgen05-contraction-under-an-if).  Products in other loops
-        # that had another lowering keep it: those with an fp32 A by columns, as in
-        # x[k, m].T @ w[k, n] (``search_plan.tcgen05_tf32_layout_supported``), and those
-        # of a host view beside a padded copy
+        # This includes the K loop. A contraction under an ``if`` has no persistent
+        # schedule (KNOWN_GAPS.md, cute-persistent-tcgen05-contraction-under-an-if).
+        # Outside these loops keep the existing lowering for an fp32 A by columns, as in
+        # x[k, m].T @ w[k, n] (``search_plan.tcgen05_tf32_layout_supported``), and
+        # for a host view beside a padded copy
         # (``input_view_layout.pointer_preserving_views``).
         self.plain_loops: bool = False
         # Set by the scaled-contraction rewrite: the root stores a rounded
@@ -501,14 +503,9 @@ class CuteTcgen05Config:
         # and is offered nothing that is added to it, as with the four facts
         # above.
         self.grouped_worklist_index_reach_proven: bool = True
-        # True for a worklist over a table of records whose store has the
-        # mask of its loads
-        # (``Tcgen05GroupedWorklistAnalysis.stores_unloaded_rows``): it
-        # stores zero into the rows between the rows that a record loads and
-        # its extent, which the source does not store. Such a bind keeps the
-        # N,M rings it had, as with the facts above. False until an analysis
-        # says otherwise, as theirs are True.
-        self.grouped_worklist_stores_unloaded_rows: bool = False
+        # Records whose store shares the load mask keep the ring depths
+        # validated for their predicated tail.
+        self.grouped_worklist_store_uses_load_mask: bool = False
         # False when the worklist heuristic's families hold candidates for
         # the bind and rank none of them: each is past its per-CTA footprint
         # (the device group tables of some thousands of groups leave the

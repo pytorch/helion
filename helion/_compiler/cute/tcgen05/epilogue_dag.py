@@ -342,7 +342,11 @@ class StagedStoreExtents(NamedTuple):
 
 
 def staged_store_extents(
-    env: CompileEnvironment, plan: Tcgen05StagedEpilogue, bn: int
+    env: CompileEnvironment,
+    plan: Tcgen05StagedEpilogue,
+    bn: int,
+    *,
+    column_begin: int | None = 0,
 ) -> StagedStoreExtents:
     """What TMA stores of tiles of ``bn`` columns, and what threads store.
 
@@ -377,9 +381,14 @@ def staged_store_extents(
     # A tile of 16 columns of 4 bits has only half a packet in each row.
     box = bn // 2 if plan.stores_packed_pairs else bn
     itemsize = output.element_size()
+    # Even a divisible output can start a tile inside a 16-byte packet.
+    # An output byte holding two columns needs 32 columns per packet.
+    packet = 32 if plan.stores_packed_pairs else 16
     tma_columns = (
         tcgen05_tma_store_extent(columns, itemsize)
-        if tcgen05_tma_store_extent(box, itemsize) == box
+        if column_begin is not None
+        and column_begin * itemsize % packet == 0
+        and tcgen05_tma_store_extent(box, itemsize) == box
         and _tcgen05_tma_matrix_major(output) == "row"
         and not tcgen05_tma_store_destination_problems(env, output)
         else 0

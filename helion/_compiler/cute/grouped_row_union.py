@@ -426,6 +426,30 @@ def schedule_supported(
 
 
 @dataclass(frozen=True)
+class ArangeRows:
+    """The source arange's row type and, for a block that visits every
+    representable row, the width of that range."""
+
+    dtype: str
+    full_span: int | None = None
+
+    def interval(
+        self, start: str, end: str, extent: str, layout: str = "cutlass.Int32"
+    ) -> list[str]:
+        """Convert a nonnegative count into the interval ending at the
+        narrowed stop, before clipping it to the operand."""
+        lines = []
+        if self.full_span is not None:
+            lines.append(
+                f"{extent} = min({extent}, {layout}(1)) * {layout}({self.full_span})"
+            )
+        lines.append(
+            f"{start} = max({layout}({self.dtype}({end})), {layout}(0)) - {extent}"
+        )
+        return lines
+
+
+@dataclass(frozen=True)
 class GroupedRowUnionPlan:
     """Guarded allocation/axis facts and invocation-local interval storage."""
 
@@ -443,6 +467,16 @@ class GroupedRowUnionPlan:
     # The output is not proved fresh and the launch guards it
     # (``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
     guarded_output: bool = False
+    arange_rows: ArangeRows | None = None
+
+    def _arange_origin(self, prefix: str) -> str:
+        """The strided grid compares the row with a narrowed exclusive end."""
+        if self.arange_rows is None:
+            return ""
+        lines = self.arange_rows.interval(
+            f"{prefix}_raw_start", f"{prefix}_raw_end", f"{prefix}_extent"
+        )
+        return "".join(f"    {line}\n" for line in lines)
 
     @property
     def paired_protocol(self) -> PairedRowUnionProtocol | None:
@@ -504,7 +538,7 @@ if {warp} == cutlass.Int32({self.paired_protocol.coverage_warp}):
     {p}_coop_next_lane = min({lane} + cutlass.Int32(1), cutlass.Int32({self.groups}))
     {p}_coop_raw_end = cute.arch.shuffle_sync({p}_coop_raw_start, {p}_coop_next_lane)
     {p}_coop_extent = max({p}_coop_raw_end - {p}_coop_raw_start, cutlass.Int32(0))
-    {p}_coop_start = min(max({p}_coop_raw_start, cutlass.Int32(0)), cutlass.Int32({self.m}))
+{self._arange_origin(p + "_coop")}    {p}_coop_start = min(max({p}_coop_raw_start, cutlass.Int32(0)), cutlass.Int32({self.m}))
     {p}_coop_length = min(max({p}_coop_extent + min({p}_coop_raw_start, cutlass.Int32(0)), cutlass.Int32(0)), cutlass.Int32({self.m}) - {p}_coop_start)
     {p}_coop_end = {p}_coop_start + {p}_coop_length
     {p}_coop_next_start = cute.arch.shuffle_sync({p}_coop_start, {p}_coop_next_lane)
@@ -526,7 +560,7 @@ for {p}_group in cutlass.range({self.groups}, unroll_full=True):
     {p}_raw_start = cutlass.Int32(({self.offsets}.iterator + cutlass.Int64({p}_group) * cutlass.Int64({self.offsets}.layout.stride[0])).load())
     {p}_raw_end = cutlass.Int32(({self.offsets}.iterator + cutlass.Int64({p}_group + 1) * cutlass.Int64({self.offsets}.layout.stride[0])).load())
     {p}_extent = max({p}_raw_end - {p}_raw_start, cutlass.Int32(0))
-    {p}_start = min(max({p}_raw_start, cutlass.Int32(0)), cutlass.Int32({self.m}))
+{self._arange_origin(p)}    {p}_start = min(max({p}_raw_start, cutlass.Int32(0)), cutlass.Int32({self.m}))
     {p}_length = min(max({p}_extent + min({p}_raw_start, cutlass.Int32(0)), cutlass.Int32(0)), cutlass.Int32({self.m}) - {p}_start)
     {self.starts}[{p}_group] = {p}_start
     {self.ends}[{p}_group] = {p}_start + {p}_length

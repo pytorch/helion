@@ -5,7 +5,7 @@ split sizes) fills a table of each group's first row and row count before
 its scheduler starts (``cute_mma._emit_tcgen05_device_segments_setup``).
 :func:`device_layout_table` executes the statements of a rendered kernel
 that fill the table, with torch scalars standing for the DSL's integers:
-they wrap at 32 and 64 bits as ``cutlass.Int32`` and ``cutlass.Int64`` do,
+they wrap at each conversion as the corresponding CuTe integers do,
 so the table is what the device computes from a layout's values.
 """
 
@@ -115,6 +115,10 @@ def device_layout_table(
     starts = torch.zeros(groups, dtype=torch.int32)
     sizes = torch.zeros((groups, 4), dtype=torch.int32)
     cutlass = SimpleNamespace(
+        Int8=_scalar(torch.int8),
+        Uint8=_scalar(torch.uint8),
+        Int16=_scalar(torch.int16),
+        Uint16=_scalar(torch.uint16),
         Int32=_scalar(torch.int32),
         Int64=_scalar(torch.int64),
         Boolean=bool,
