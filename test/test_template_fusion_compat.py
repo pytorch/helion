@@ -29,6 +29,7 @@ from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.triton_codegen import interpret_triton_selection
 from helion._testing.triton_codegen import use_triton_cpu_interpreter
 import helion.language as hl
+from helion.runtime.kernel import BoundKernel
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1096,6 +1097,10 @@ def test_a_cached_fusion_winner_that_the_render_refuses_is_tuned_again(
             env = SimpleNamespace(
                 backend=SimpleNamespace(autotune=autotune), process_group_name=None
             )
+
+            # (a kernel that searches: its refusals are no default's)
+            kernel = SimpleNamespace(_fixed_config_kind=lambda force: None)
+            _with_fallback = BoundKernel._with_fallback
 
             def _user_provided_config(self) -> None:
                 return None

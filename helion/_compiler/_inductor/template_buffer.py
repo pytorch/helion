@@ -4,6 +4,7 @@ import ast
 from contextlib import contextmanager
 from contextlib import nullcontext
 import dataclasses
+import functools
 import hashlib
 import itertools
 import logging
@@ -886,8 +887,13 @@ class HelionTemplateBuffer(TemplateBuffer):
             "No config available: autotune_args was not provided and "
             "no prior compilation has set a config on BoundKernel"
         )
+        render = functools.partial(
+            self._build_and_unparse, rename_with_placeholders=True
+        )
         try:
-            root, source = self._build_and_unparse(cfg, rename_with_placeholders=True)
+            # A graph knows less of its inputs than a call (``inductor_call_facts``), so
+            # the kernel's calls may still run a default that is refused here.
+            _, (root, source) = bk._with_fallback(cfg, render, remember=False)
         except exc.BackendUnsupported:
             # A stored winner that the fusion search's cache answered with
             # and that the render refuses is a miss, by the rule and the

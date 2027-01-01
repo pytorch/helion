@@ -211,6 +211,7 @@ def _td_guard_active_for_config(
 
 
 _R = TypeVar("_R")
+_T = TypeVar("_T")
 CompiledConfig = Callable[..., _R]
 
 
@@ -7131,8 +7132,15 @@ class Kernel(Generic[_R]):
                     )
 
             try:
-                for bound_kernel, compiled in selected:
-                    bound_kernel.compile_config(compiled)
+                selected = [
+                    (
+                        bound_kernel,
+                        bound_kernel._with_fallback(
+                            compiled, bound_kernel.compile_config, force=force
+                        )[0],
+                    )
+                    for bound_kernel, compiled in selected
+                ]
             except exc.BackendUnsupported:
                 # A stored winner that the cache answered with and that a
                 # binding's code generation refuses is a miss, by the rule
@@ -7152,6 +7160,7 @@ class Kernel(Generic[_R]):
                 retune = True
             else:
                 retune = False
+                returned = selected[0][1]
                 set_aside = force and self._selects_given_config()
                 for bound_kernel, compiled in selected:
                     bound_kernel._install_config(compiled, was_set=set_aside)
@@ -7747,6 +7756,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # (``render_rolled_fallback``), including a row whose thread budget
         # shrinks when the retry counts the fixed tile beside it.
         self._rolled_fallbacks: ConfigCache[Config] = ConfigCache()
+        # What runs in place of a default that the backend refused (``_with_fallback``).
+        self._default_fallbacks: ConfigCache[Config] = ConfigCache()
         # Shape guards recorded past this index come from code generation.
         self._bind_guard_count = 0
         # The shape facts the first code generation started from, which every
@@ -8382,7 +8393,16 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             # ``__init__`` builds no host function in reference mode.
             raise exc.RefEagerModeCodePrintError
         if config is None:
-            config = self._require_implicit_config()
+            _, code = self._with_fallback(
+                self._require_implicit_config(),
+                functools.partial(
+                    self.to_code,
+                    options=options,
+                    emit_repro_caller=emit_repro_caller,
+                    output_origin_lines=output_origin_lines,
+                ),
+            )
+            return code
         renders_start_alike = self.env.backend.renders_start_alike()
         # The guard facts of a render whose backend starts renders alike,
         # published once the compile lock is released (below).
@@ -8606,7 +8626,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 defaults, including their object identities.
         """
         if config is None:
-            config = self._require_implicit_config()
+            _, compiled = self._with_fallback(
+                self._require_implicit_config(),
+                functools.partial(self.compile_config, allow_print=allow_print),
+            )
+            return compiled
         requested_config = self._normalize_config(config)
         config = self._normalized_config_copy(requested_config)
         dist_check_config_consistancy(
@@ -9226,7 +9250,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     self.env.backend.finalize_ephemeral_cache(self, config)
                 try:
                     set_aside = force and self.kernel._selects_given_config()
-                    self._install_config(config, was_set=set_aside)
+                    install = functools.partial(self._install_config, was_set=set_aside)
+                    config, _ = self._with_fallback(config, install, force=force)
                 except exc.BackendUnsupported:
                     # Code generation refuses a config that the autotune
                     # cache held, as a search's candidate that does not
@@ -10271,9 +10296,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
     def _unsearched_default_config(self, *, report: bool = False) -> Config:
         """The backend's execution default, with the overrides a search would
-        apply. ``report`` says on stderr where they change the default."""
+        apply, or what this kernel runs where that was refused. ``report`` says
+        on stderr where the overrides change the default."""
         config = self.env.backend.unsearched_default_config(self)
-        return self._unsearched_config(config, report=report)
+        config = self._unsearched_config(config, report=report)
+        return self._default_fallbacks.get(config, config)
 
     def _user_provided_config(self) -> Config | None:
         """Return a config if the user explicitly provided one, else None.
@@ -10332,16 +10359,33 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 self.autotune(args, force=False)
 
     def _set_implicit_config(self, config: Config) -> None:
-        """If the backend declines its execution-only choice, keep the spec's
+        self._with_fallback(config, self._install_config)
+
+    def _with_fallback(
+        self,
+        config: SelectedConfig,
+        generate: Callable[[SelectedConfig | Config], _T],
+        *,
+        force: bool = False,
+        remember: bool = True,
+    ) -> tuple[SelectedConfig | Config, _T]:
+        """A config and ``generate`` of it: ``config``, which this kernel has or
+        selects, or the one that runs where ``config`` is a refused default.
+
+        If the backend declines its execution-only choice, keep the spec's
         default. A backend that allows falling back even from that default
-        uses the autotuning reference instead. Never retry an explicit config."""
+        uses the autotuning reference instead. Never retry an explicit config.
+
+        ``force`` is that of a search, which sets the given configs aside. Without
+        ``remember`` this kernel's own calls try the default again."""
         try:
-            self._install_config(config)
+            return config, generate(config)
         except (exc.InvalidConfig, exc.BackendUnsupported) as error:
-            if not (
-                self.kernel._fixed_config_kind() == "default"
+            if (
+                self.kernel._fixed_config_kind(force=force) != "default"
+                or self._config_in_place == (config, True)
                 # Ranks would have to agree on the fallback.
-                and self.env.process_group_name is None
+                or self.env.process_group_name is not None
             ):
                 raise
             reference = self._unsearched_config(
@@ -10355,7 +10399,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             log.warning(
                 f"The default config failed to compile ({error}); using:\n\t{decorator}"
             )
-            self._install_config(reference)
+            generated = generate(reference)
+            if remember:
+                self._default_fallbacks[self._normalize_config(config)] = reference
+            return reference, generated
 
     def run_ref_beside_config(self, args: Sequence[object], config: Config) -> object:
         """``run_ref`` for a binding that compiles: what the kernel's own Python gives
