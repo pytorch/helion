@@ -4,6 +4,7 @@ from collections import Counter
 import copy
 import dataclasses
 import enum
+import itertools
 import math
 import operator
 from typing import TYPE_CHECKING
@@ -560,8 +561,8 @@ def transposes_onto(node: SchedulerNode, name: str, inner_loop: int) -> bool:
     return False
 
 
-class PointwiseLoops:
-    """The pointwise loops and group before or after trying a split."""
+class SavedLoops:
+    """The loops and the group of a node, before or after a trial of others."""
 
     def __init__(self, node: BaseSchedulerNode) -> None:
         self.node = node
@@ -615,11 +616,12 @@ class ProducerOrder(enum.Enum):
 
 
 @dataclasses.dataclass
-class TriedReindex:
-    """What a trial of reindex_onto_reduction() found for one pair."""
+class TriedLoops:
+    """What a trial of other loops for one of two nodes found (reindex_onto_reduction(),
+    match_loop_order())."""
 
     score: FusionScore
-    loops: PointwiseLoops
+    loops: SavedLoops
 
 
 @dataclasses.dataclass
@@ -629,8 +631,8 @@ class OrderedFusion:
     # None for that of the scores.
     order: ProducerOrder | None
     # By the pair of a producer and a split, or a sum that whole_sum_takes() gives it to,
-    # until the two fuse.
-    reindexes: dict[tuple[BaseSchedulerNode, BaseSchedulerNode], TriedReindex] = (
+    # or of two kernels of reductions, until the two fuse.
+    reindexes: dict[tuple[BaseSchedulerNode, BaseSchedulerNode], TriedLoops] = (
         dataclasses.field(default_factory=dict)
     )
     # The sums over x, by name, that only mix_order.join_sums_over_x() puts into a loop:
@@ -640,6 +642,10 @@ class OrderedFusion:
     sums: frozenset[str] = frozenset()
     # Whether they still wait, and fuse with nothing.
     waiting: bool = False
+    # Whether kernels of reductions in two loop orders can fuse (match_loop_order()), and
+    # whether two did.
+    reorders: bool = False
+    reordered: bool = False
     # Whether join_sums_over_x() is asking.
     joining: bool = False
 
@@ -1133,7 +1139,7 @@ def reindex_onto_reduction(
         # (Without config.loop_ordering_after_fusion it does not, and it has merged the
         # loops of c by then: these two become one here.)
         return 0
-    original = PointwiseLoops(pointwise)
+    original = SavedLoops(pointwise)
 
     def restore() -> int:
         original.install()
@@ -1183,9 +1189,7 @@ def reindex_onto_reduction(
         return restore()
     if run is not None:
         ranking = InductorChoices.score_fusion(scheduler, node1, node2)
-        run.reindexes[node1, node2] = TriedReindex(
-            cast("FusionScore", ranking), original
-        )
+        run.reindexes[node1, node2] = TriedLoops(cast("FusionScore", ranking), original)
         return score
     names = frozenset(pointwise.get_operation_names())
     for sn, state in original.states:
@@ -1202,6 +1206,189 @@ def reindex_onto_reduction(
 _UNFUSED_REINDEX: weakref.WeakKeyDictionary[
     SchedulerNode, tuple[frozenset[str], tuple[Any, ...]]
 ] = weakref.WeakKeyDictionary()
+
+
+def match_loop_order(
+    scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> int:
+    """Permute the loops over x of one of two kernels of reductions over r, the second one
+    of what the first one computes, to the order of the other's, on trial; the bytes that
+    the two share then (Scheduler.score_fusion_memory()), or 0 when it declines. For an a
+    of [4096, 64, 512],
+
+        y = a - a.mean(-1, keepdim=True)
+        return y, y.permute(1, 0, 2).sum(-1)
+
+    the second sum passes over x in the order of its result:
+
+        for tile_x in hl.tile(262144):
+            tmp0 = in0[tile_x, :]
+            tmp5 = tmp0 - (torch.sum(tmp0, -1) / 512.0).reshape([tile_x, 1])
+            out0[tile_x, :] = tmp5
+        for tile_y, tile_x in hl.tile([64, 4096]):
+            out0[tile_y, tile_x] = torch.sum(in0[tile_y, tile_x, :], -1)
+
+    Inductor permutes the loops of pointwise nodes only
+    (Scheduler.shared_data_after_reordering_loop()), and so the two share nothing by its
+    count. In one order they are one kernel, which does not load y:
+
+        for tile_y, tile_x in hl.tile([4096, 64]):
+            tmp0 = in0[tile_y, tile_x, :]
+            tmp5 = tmp0 - (torch.sum(tmp0, -1) / 512.0).reshape([tile_y, tile_x, 1])
+            out0[tile_y, tile_x, :] = tmp5
+            out1[tile_y, tile_x] = torch.sum(tmp5, -1)
+
+    Of the two orders it takes the one that pointwise kernels around the two share more
+    with, as those can join them next, and then the one in which more bytes are passed over
+    as they lie in memory. All pairs that can fuse with the loops that they have go first.
+
+    Only in a run of fusion_plan.LeastTraffic, which takes the whole plan or leaves it: the
+    loops that suit this pair can keep other nodes from both kernels."""
+    run = fusion_run(scheduler, node1, node2)
+    if not (
+        run is not None
+        and run.reorders
+        and node1.is_reduction()
+        and node2.is_reduction()
+        and node1.group == node2.group
+        and any(
+            dep.name in node1.get_buffer_names() for dep in node2.unmet_dependencies
+        )
+        and not scheduler.can_fuse_vertical(node1, node2)
+    ):
+        return 0
+    for node in (node1, node2):
+        # A mixed pair has loops of its own, and can_fuse() is asked for its two sides,
+        # too.
+        if scheduler.get_fused_node(node) is not node or any(
+            not isinstance(sn, SchedulerNode)
+            or sn._body is None
+            or sn.is_template()
+            or sn.is_native_matmul()
+            or is_split(sn)
+            for sn in node.get_nodes()
+        ):
+            return 0
+    tried = []
+    for moved, order in [*other_loop_orders(node1, node2)]:
+        before = SavedLoops(moved)
+        reorder_loops(moved, order)
+        score = scheduler.score_fusion_memory(node1, node2)
+        if score > 0 and scheduler.can_fuse_vertical(node1, node2):
+            ranking = cast(
+                "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
+            )
+            last = dataclasses.replace(ranking, template_score=0)
+            accesses = {*element_accesses(node1), *element_accesses(node2)}
+            trial = TriedLoops(last, before)
+            tried.append((accesses, SavedLoops(moved), trial, score))
+        before.install()
+    if not tried:
+        return 0
+    dims = len(reduction_sizes(node1)[0])
+    _, loops, trial, score = (
+        max(tried, key=lambda found: bytes_in_order(scheduler, found[0], dims))
+        if tried[1:]
+        else tried[0]
+    )
+    loops.install()
+    run.reindexes[node1, node2] = trial
+    return score
+
+
+def other_loop_orders(
+    node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> Iterator[tuple[BaseSchedulerNode, tuple[int, ...]]]:
+    """Each of two kernels of reductions with the orders for its loops in which it passes
+    over an array as the other one does, without the one that it has."""
+    for moved, kept in ((node1, node2), (node2, node1)):
+        (x, r), (kept_x, kept_r) = map(reduction_sizes, (moved, kept))
+        loops = [*x, *r]
+        if (
+            Counter(x) != Counter(kept_x)
+            or r != kept_r
+            or any(
+                [*sn._sizes[0], *sn._sizes[1]] not in (loops, x)
+                for sn in cast("list[SchedulerNode]", moved.get_nodes())
+            )
+        ):
+            continue
+        orders = OrderedSet(
+            tuple(order)
+            for dep, other in itertools.product(
+                element_accesses(moved), element_accesses(kept)
+            )
+            if dep.name == other.name
+            and (order := dep.decide_loop_order_to_match(other)) is not None
+        )
+        for order in orders:
+            if (
+                [loops[i] for i in order] == [*kept_x, *kept_r]
+                # (A dim of x can be as long as r.)
+                and [*order[len(x) :]] == [*range(len(x), len(loops))]
+                and [*order] != sorted(order)
+            ):
+                yield moved, order
+
+
+def reduction_sizes(
+    node: BaseSchedulerNode,
+) -> tuple[list[sympy.Expr], list[sympy.Expr]]:
+    """The loops over x and over r of a kernel of reductions, as its first one has
+    them."""
+    x, r = next(
+        sn._sizes
+        for sn in cast("list[SchedulerNode]", node.get_nodes())
+        if sn.is_reduction()
+    )
+    return [*x], [*r]
+
+
+def reorder_loops(node: BaseSchedulerNode, order: Sequence[int]) -> None:
+    """Permute the loops over x of the nodes of `node`; `order` may also name loops over r
+    behind them, which stay."""
+    for sn in cast("list[SchedulerNode]", node.get_nodes()):
+        sn.apply_new_loop_order(order[: len(sn._sizes[0])])
+    if isinstance(node, FusedSchedulerNode):
+        refresh_group_node_dependencies(node)
+
+
+def element_accesses(node: BaseSchedulerNode) -> list[MemoryDep]:
+    """What a kernel of reductions loads and stores with an index for each of their
+    loops. (A pointwise node in it can have more.)"""
+    loops = sum(map(len, reduction_sizes(node)))
+    return [
+        dep
+        for dep in node.read_writes.reads_and_writes()
+        if isinstance(dep, MemoryDep) and dep.num_vars == loops
+    ]
+
+
+def bytes_in_order(
+    scheduler: Scheduler, accesses: Iterable[MemoryDep], dims: int
+) -> tuple[int, int]:
+    """Of what a kernel of reductions loads and stores, `accesses`, the bytes that a
+    pointwise kernel loads or stores in the same order, and those of the arrays that its
+    loops over the `dims` dims of x pass over as they lie in memory."""
+    names = {dep.name for dep in accesses}
+    # (Normalized, as Inductor fuses a flat loop with one over its dims, if only in its
+    # last round.)
+    around = {
+        dep.normalize()
+        for kernel in OrderedSet(scheduler.name_to_fused_node.values())
+        if not kernel.is_reduction() and not kernel.is_template()
+        for dep in kernel.read_writes.reads_and_writes()
+        if isinstance(dep, MemoryDep) and dep.name in names
+    }
+    joins = in_memory = 0
+    for dep in accesses:
+        size = scheduler.dep_size_hint(dep)
+        joins += size * (dep.normalize() in around)
+        # (0 along a dim that the array lacks)
+        strides = V.graph.sizevars.stride_hints(dep.index, dep.var_names[:dims])
+        strides = [stride for stride in strides if stride]
+        in_memory += size * (strides == sorted(strides, reverse=True))
+    return joins, in_memory
 
 
 def save_unfused_reindexes(nodes: Iterable[object]) -> Callable[[object], None]:
@@ -3883,6 +4070,8 @@ class HelionChoices(InductorChoices):
         result directly, a fold uses just its partials. A node that waits
         (OrderedFusion) fuses with nothing."""
         run = fusion_run(scheduler, node1, node2)
+        if run is not None:
+            run.reindexes.pop((node1, node2), None)
         if run is not None and run.waiting and run.only_joins(node1, node2):
             return False
         if config.backend == "cute" and any(
@@ -3946,6 +4135,9 @@ class HelionChoices(InductorChoices):
                 or shared_data_score
                 or HelionChoices.align_matmul_reduction(node1, node2)
             )
+        shared_data_score = (
+            match_loop_order(scheduler, node1, node2) or shared_data_score
+        )
         return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
 
     @staticmethod
@@ -3986,6 +4178,10 @@ class HelionChoices(InductorChoices):
         that Inductor does not split (whole_sum_takes()) would share nothing
         with it by the loops that it has outside of the trial, and the mean of
         c.view(8, -1).mean(0) would join its sum before c does."""
+        run = fusion_run(scheduler, node1, node2)
+        if run is not None and node1.is_reduction():
+            if (trial := run.reindexes.get((node1, node2))) is not None:
+                return trial.score
         run = ordered_fusion(scheduler, node1, node2)
         if run is not None and node1.get_operation_names() & node2.ancestors:
             trial = run.reindexes.get((node1, node2))

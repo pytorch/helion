@@ -485,8 +485,17 @@ class HelionCSEProxy(CSEProxy):
         kernel = cast("HelionKernel", self.kernel)
         node = V.interpreter.current_node
         stored = V.graph.get_dtype(name)
+        reader = kernel.current_node
         if (
-            inductor_config.emulate_precision_casts
+            (
+                inductor_config.emulate_precision_casts
+                # In Inductor's plan this node loads it from memory
+                # (fusion_plan.LeastTraffic).
+                or (
+                    reader is not None
+                    and (reader.get_name(), name) in kernel.rounded_loads
+                )
+            )
             and value.dtype == upcast_compute_type(stored) != stored
             and kernel.upcast_loads.get(value.name) != stored
             and kernel.rounded_values.get(value.name) != stored
@@ -1412,6 +1421,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # The order of the values in each partial of a mix-order pair, by the
         # buffer of its reduction over x (partial_order()).
         self.partial_orders: dict[str, list[int]] = {}
+        # HelionScheduling.rounded_loads
+        self.rounded_loads: frozenset[tuple[str, str]] = frozenset()
         # Values stored outside the current reduction loop; see disable_reduction().
         self.outer_stores: dict[str, CSEVariable] = {}
         # Whether an indirect index needs a bounds check; see check_bounds().

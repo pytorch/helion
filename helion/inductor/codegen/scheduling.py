@@ -52,7 +52,7 @@ from ..._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import OrderedFusion
-from ..choices import PointwiseLoops
+from ..choices import SavedLoops
 from ..choices import cute_keeps_apart
 from ..choices import fused_reindex
 from ..choices import holds_reduction_prologue
@@ -569,6 +569,9 @@ class HelionScheduling(SIMDScheduling):
         # fusion_plan.LeastTraffic, and the run that it is in.
         self.unfused: tuple[SchedulerState, Refusals] | None = None
         self.ordered_fusion: OrderedFusion | None = None
+        # The nodes that get a 16-bit float of their kernel as its buffer holds it, each
+        # with the buffer (HelionCSEProxy.load()).
+        self.rounded_loads: frozenset[tuple[str, str]] = frozenset()
 
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
@@ -977,7 +980,7 @@ class HelionScheduling(SIMDScheduling):
             fuses = self.can_fuse(node1, node2)
             if fuses:
                 run.reindexes[node1, node2] = dataclasses.replace(
-                    trial, loops=PointwiseLoops(node1)
+                    trial, loops=SavedLoops(trial.loops.node)
                 )
             return fuses
         finally:
@@ -1080,6 +1083,7 @@ class HelionScheduling(SIMDScheduling):
         run = self.ordered_fusion
         if run is not None and (trial := run.reindexes.pop((node1, node2), None)):
             trial.loops.install()
+            run.reordered |= node1.is_reduction()
         fused = super().fuse(node1, node2)
         fused_reindex(fused)
         return fused
@@ -1233,6 +1237,7 @@ class HelionScheduling(SIMDScheduling):
     ) -> None:
         helion_kernel = cast("HelionKernel", kernel)
         helion_kernel.partial_orders = self.partial_orders
+        helion_kernel.rounded_loads = self.rounded_loads
         super().codegen_node_schedule_with_kernel(node_schedule, kernel)
         # What only emitting the kernel shows: an indirect index that needs a
         # bounds check (HelionKernel.check_bounds()), an op the kernel cannot

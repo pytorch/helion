@@ -628,6 +628,16 @@ class InductorBackendTestCase(TestCase):
         )
         self.assertGreater(len(sources), 1)
 
+    def skip_searches(self):
+        """Compile graphs as for a search, and run their kernels at the default configs."""
+        header = kernel_codegen._kernel_header
+
+        def unsearched(*args, **kwargs):
+            return header(*args, **{**kwargs, "searches": False})
+
+        self.enterContext(helion_config.patch(autotune_effort="quick"))
+        self.enterContext(patch.object(kernel_codegen, "_kernel_header", unsearched))
+
     def check_split_partials(self, backend):
         """A mix-order kernel of so many splits of few columns that a graph of its
         own sums them (define_partials_graph()), called on two slices of the
@@ -640,13 +650,7 @@ class InductorBackendTestCase(TestCase):
 
         options = {"triton.mix_order_reduction": True, "alignment_asserts_inputs": True}
         self.enterContext(config.patch(options))
-        self.enterContext(helion_config.patch(autotune_effort="quick"))
-        header = kernel_codegen._kernel_header
-
-        def unsearched(*args, **kwargs):
-            return header(*args, **{**kwargs, "searches": False})
-
-        self.enterContext(patch.object(kernel_codegen, "_kernel_header", unsearched))
+        self.skip_searches()
         x = torch.rand(2**21 + 128, 17, device=DEVICE)
         w = torch.rand(17, device=DEVICE)
         exact = fn(x.double(), w.double())
@@ -3038,6 +3042,119 @@ class TestInPlaceCopies(InductorBackendTestCase):
                 fn(expected)
                 self.torch_compile(fn, fullgraph=True)(result)
                 self.assertEqual(result, expected, atol=0, rtol=0)
+
+
+@skipIfNotCUDA()
+@onlyBackends(["triton", "cute"])
+class TestLoopOrders(InductorBackendTestCase):
+    """Two kernels of reductions over r that pass over x in two orders. In a searched
+    graph one of them takes the order of the other (match_loop_order()), and they fuse."""
+
+    def setUp(self):
+        super().setUp()
+        self.skip_searches()
+
+    def test_reductions_of_what_the_first_one_computes(self):
+        a = torch.randn(300, 7, 129, device=DEVICE)
+        w = torch.randn(7, 300, 129, device=DEVICE)
+
+        def centered(a, w):
+            y = a - a.mean(-1, keepdim=True)
+            turned = y.permute(1, 0, 2)
+            return y, turned.sum(-1), (turned * w).amax(-1)
+
+        sources = self.compile(centered, a, w, tol=1e-3, backend=_get_backend())
+        self.assertEqual(len(sources), 1)
+
+    def test_an_update_in_place(self):
+        a = torch.randn(300, 7, 129, device=DEVICE)
+
+        def updated(a):
+            old = a.permute(1, 0, 2).sum(-1)
+            y = 3 * a - a.mean(-1, keepdim=True)
+            a.copy_(y)
+            return old, y.permute(1, 0, 2).sum(-1)
+
+        expected = updated(after := a.clone())
+        sources = self.compile(
+            updated, a, expected=expected, tol=1e-3, backend=_get_backend()
+        )
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(a, after, atol=1e-5, rtol=1e-5)
+
+    def test_values_rounded_to_their_buffer(self):
+        # y is 1 - 2**-12 in float32, which bf16 and fp16 round to 1. An integer sum of
+        # the float32 values adds up zeros.
+        def fn(a):
+            y = a - a.mean(-1, keepdim=True) * 2**-12
+            return y, y.permute(1, 0, 2).sum(-1, dtype=torch.int32)
+
+        for dtype in (torch.bfloat16, torch.float16):
+            a = torch.ones(300, 7, 129, device=DEVICE, dtype=dtype)
+            with self.subTest(dtype=dtype):
+                sources = self.compile(
+                    fn, a, expected=fn(a), tol=0, backend=_get_backend()
+                )
+                self.assertEqual(len(sources), 1)
+
+    def test_a_later_reader_of_rounded_values(self):
+        # The last result can join once the two reductions are one kernel, and reads y
+        # from there.
+        def fn(a, w):
+            y = a - a.mean(-1, keepdim=True) * 2**-12
+            s = (y.transpose(0, 1) * w).sum(-1)
+            return y, s, (y + s.t()[..., None]).int()
+
+        a = torch.ones(300, 7, 129, device=DEVICE, dtype=torch.bfloat16)
+        w = torch.zeros(7, 300, 129, device=DEVICE, dtype=torch.bfloat16)
+        sources = self.compile(
+            fn, a, w, expected=fn(a, w), tol=0, backend=_get_backend()
+        )
+        self.assertEqual(len(sources), 1)
+        self.assertTrue((self.result[2] == 1).all())
+
+    def test_sums_over_x_read_what_the_buffer_holds(self):
+        # Inductor's plan loads y for these sums. Here they are in the kernel that
+        # computes y.
+        def fn(a):
+            y = a - a.mean(-1, keepdim=True) * 2**-12
+            sums = y.int().float().sum(0), (y * a).int().float().sum(0)
+            return y, *sums, y.int().sum(-1)
+
+        a = torch.ones(65536, 384, device=DEVICE, dtype=torch.bfloat16)
+        options = {"split_reductions": True, "triton.mix_order_reduction": True}
+        # Triton can need minutes for such a loop over larger blocks of rows.
+        with config.patch(options), pin_blocks(1):
+            self.compile(fn, a, expected=fn(a), tol=0, backend=_get_backend())
+        self.assertTrue((self.result[1] == 65536).all())
+
+    def test_only_what_was_loaded_is_rounded(self):
+        # Both sums read the float32 value of z in Inductor's kernels, too, and the second
+        # one joins for y.
+        def fn(a, b):
+            y = a - a.mean(-1, keepdim=True)
+            z = b - 2**-10
+            p = z.sum(-1, dtype=torch.int32)
+            return y, z, (z + y.transpose(0, 1)).sum(-1, dtype=torch.int32) - p
+
+        a = torch.ones(300, 7, 128, device=DEVICE)
+        b = torch.ones(7, 300, 128, device=DEVICE, dtype=torch.bfloat16)
+        sources = self.compile(
+            fn, a, b, expected=fn(a, b), tol=0, backend=_get_backend()
+        )
+        self.assertEqual(len(sources), 1)
+        self.assertTrue((self.result[2] == 0).all())
+
+    def test_the_mean_of_large_values(self):
+        # A kernel that loops over r adds up a / 2048, and one that reads r as one block
+        # adds up a, whose sum is infinite.
+        def fn(a, w):
+            v, m = torch.var_mean(a, -1, correction=0, keepdim=True)
+            return v, m, ((a - m).permute(1, 0, 2) * w).sum(-1)
+
+        a = torch.full((64, 16, 2048), 2.0**120, device=DEVICE)
+        w = torch.ones(16, 64, 2048, device=DEVICE)
+        self.compile(fn, a, w, expected=fn(a, w), tol=0, backend=_get_backend())
 
 
 @skipIfNotCUDA()
@@ -6522,6 +6639,21 @@ class TestInductorBackend(InductorBackendTestCase):
             fn, x, a, longer, x[0], expected=fn(x, a, longer, x[0])
         )
         self.assertEqual(own, chosen)
+
+        # Beside two reductions in two loop orders, whose plan asks what each node
+        # computes (fusion_plan._can_miss_own_max()).
+        def reordered(x, a, b, w, r):
+            m = w + a.sum(0)
+            y = add_kernel(x, x) + a + b - m
+            z = r - r.sum(-1, keepdim=True)
+            return m, y, (y * a * b).sum(0), z, z.transpose(0, 1).sum(-1)
+
+        r = torch.randint(-1, 2, (300, 7, 128), device=DEVICE, dtype=torch.float32)
+        args = x, a, longer[:16384].clone(), x[0], r
+        own, chosen = self.compile_as_searched(
+            reordered, *args, expected=reordered(*args)
+        )
+        self.assertLess(len(chosen), len(own))
 
         # The assertion reads the kernel's own buffer, which has no dtype.
         def checked(ids, x):
