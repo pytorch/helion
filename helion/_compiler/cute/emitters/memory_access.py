@@ -1813,15 +1813,34 @@ def _cute_combined_mask(
             # tensor (lanes 5..7 read columns 6..8 into a reduction).
             fx_node = state.fx_node
             fx_index = fx_node.args[1] if fx_node is not None else None
-            iota = (
-                cute_arange_index_source(fx_index[pos])
+            entry = (
+                fx_index[pos]
                 if isinstance(fx_index, (list, tuple))
                 and len(fx_index) == len(subscript)
                 else None
             )
+            # The static dims of a tensor index name no block. Use the
+            # coordinate that actually produced each dim, also for a range
+            # behind a view, arithmetic or another load. Outside a rolled
+            # sweep there is no active mask to name, so bound its position.
+            coordinates = cute_codegen_state(state.codegen).range_coordinates
+            range_blocks: dict[int, int | None] = {}
+            if isinstance(entry, torch.fx.Node) and coordinates:
+                for dim in range(idx.ndim):
+                    placement = coordinates.get((entry, dim))
+                    if placement is None:
+                        continue
+                    owner_block, guard = placement
+                    range_blocks[dim] = owner_block
+                    if guard is None and owner_block is not None:
+                        guard = mask_var_for_block_id(owner_block)
+                    if guard is not None and guard not in terms:
+                        terms.append(guard)
+            iota = cute_arange_index_source(entry)
             length = iota.meta["val"].size(0) if iota is not None else None
             if (
                 iota is not None
+                and not range_blocks
                 and (block_id := env.resolve_block_id(length)) is not None
                 and env.block_sizes[block_id].reduction
                 and (mask_var := mask_var_for_block_id(block_id)) is not None
@@ -1852,14 +1871,16 @@ def _cute_combined_mask(
                 term = f"{env.index_type()}({index_var}) < {length}"
                 if term not in terms:
                     terms.append(term)
-            # A free ``hl.arange`` mapped onto a synthetic thread axis carries no
-            # block id, so the loops below add no bound for it. Emit its lane
-            # bound explicitly to mask the out-of-bounds lanes a wider sibling
-            # branch can introduce on a shared axis.
-            arange_bound = _cute_synthetic_arange_lane_bound(
-                state, pos, tensor, tensor_dim
-            )
-            if arange_bound is not None and arange_bound not in terms:
+            if (
+                not range_blocks
+                and (
+                    arange_bound := _cute_synthetic_arange_lane_bound(
+                        state, pos, tensor, tensor_dim
+                    )
+                )
+                is not None
+                and arange_bound not in terms
+            ):
                 terms.append(arange_bound)
             # A 32-wide index in a sibling's 64-thread launch still needs
             # `thread_idx()[0] < 32`. Only bound lanes of the index itself:
@@ -1930,8 +1951,16 @@ def _cute_combined_mask(
                         terms.append(bound)
                 tensor_dim += 1
                 continue
-            for dim_size in idx.shape:
-                for bid in _matching_block_ids(env, dim_size):
+            for dim, dim_size in enumerate(idx.shape):
+                # A different block of the same extent can be a partial
+                # tile of another dim, with a mask unrelated to this one.
+                if dim in range_blocks:
+                    if (owner_block := range_blocks[dim]) is None:
+                        continue
+                    candidates = [owner_block]
+                else:
+                    candidates = _matching_block_ids(env, dim_size)
+                for bid in candidates:
                     if bid in seen:
                         continue
                     mask_var = mask_var_for_block_id(bid)

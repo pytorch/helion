@@ -436,7 +436,7 @@ class CuteCodegenState:
     matmul_declaration_count: int = 0
     # Synthetic per-thread axes allocated for free/unbound ``hl.arange``
     # index dims that are not bound to any tile/reduction/grid axis. Maps a
-    # stable per-arange key (length, start-repr, step-repr) to the launch
+    # stable key for each range position to the launch
     # thread axis it occupies. ``synthetic_arange_axis_sizes`` records the
     # extent of each allocated synthetic axis so the launch-dim recovery can
     # grow the thread block to cover those lanes.
@@ -454,7 +454,7 @@ class CuteCodegenState:
     # (``DeviceGridState.wrap_body``).
     barrier_roots: set[int] = dataclasses.field(default_factory=set)
     # Positional lane classes of the free ``hl.arange`` dims, the synthetic
-    # axis keys when they cover the kernel (``cute/iota_utils.py``).
+    # axis keys for the positions they describe (``cute/iota_utils.py``).
     free_arange_lanes: FreeArangeLanes | None = None
     # ``(load/store node, synthetic axis key) -> index position``: one
     # synthetic lane may address only one index dim of a given access.
@@ -465,6 +465,11 @@ class CuteCodegenState:
     # reduction dim of its padded size (``cute_padded_range_reduction_block``);
     # a load or store over it masks the lanes past its length.
     padded_range_blocks: dict[Node, int] = dataclasses.field(default_factory=dict)
+    # Tensor index dim -> (block, explicit bound). A synthetic range
+    # and a range outside a rolled loop have no active block mask.
+    range_coordinates: dict[tuple[Node, int], tuple[int | None, str | None]] = (
+        dataclasses.field(default_factory=dict)
+    )
     # Stack of ``(if_node_id, branch_side)`` entries describing the
     # mutually-exclusive control-flow branch the current codegen is inside.
     # ``branch_side`` is 0 for the ``if`` body and 1 for the ``else`` body of

@@ -1,12 +1,11 @@
 """Free ``hl.arange`` (iota) analysis: which arange dims are lanes, indices or free.
 
-Role: analysis.  A free ``hl.arange`` that only indexes loads / stores
-(``cute_iota_is_free_memory_index``) or feeds atomic tensor indices needs no
-thread axis of its own; ``cute_free_arange_lanes`` builds the kernel's
+A free ``hl.arange`` that indexes loads / stores may need a synthetic
+thread axis of its own. ``cute_free_arange_lanes`` builds the kernel's
 ``FreeArangeLanes`` (the positional lane classes of the arange dims of every
 value) once per device function, and the memory emitters
 (``memory_ops``, ``emitters/memory_access``) and ``aten_lowering`` read it.
-Pure graph reading; nothing is rewritten.
+The graph is read only. Chosen coordinates are recorded in the codegen state.
 """
 
 from __future__ import annotations
@@ -32,20 +31,19 @@ from ...language.reduce_ops import _reduce
 from ...language.scan_ops import _associative_scan
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_expr
-from ..host_function import HostFunction
 from ..indexing_strategy import LANE_PRESERVING_OPS
 from ..indexing_strategy import SubscriptIndexing
+from ..indexing_strategy import index_axes
 from ..indexing_strategy import load_index_axes
+from ..indexing_strategy import subscript_value_dims
 from ..rebound_dims import VIEW_TARGETS
-from ..variable_origin import BlockSizeOrigin
+from ..utils import compute_slice_size
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
 
-    from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
 
     _Slot = tuple[Node, int]
@@ -95,6 +93,18 @@ def _view_axes(
         pairs = [
             (source_dim, source_dim + offset) for source_dim in range(source_value.ndim)
         ]
+    elif target in (torch.ops.aten.slice.Tensor, torch.ops.aten.select.int):
+        from .static_indexing import shape_only_indices
+        from .static_indexing import static_tensor_index
+
+        # The scalar lowering passes full slices and singleton selects
+        # through unchanged. Keep the same coordinates on both sides.
+        index = static_tensor_index(node)
+        if index is None or not shape_only_indices(*index):
+            return None
+        for dim, entry in enumerate(index[1]):
+            if isinstance(entry, slice):
+                pairs.append((dim, len(pairs)))
     else:
         return None
     return pairs
@@ -655,71 +665,6 @@ def _is_memory_op_index_user(source_node: Node, user: Node) -> bool:
     return any(entry is source_node for entry in index_arg)
 
 
-def cute_iota_is_free_memory_index(
-    source_node: Node,
-    cg: GenerateAST,
-    *,
-    _visited: set[Node] | None = None,
-) -> bool:
-    """True when a free ``hl.arange`` iota ultimately indexes a load/store.
-
-    Recognizes the unbound-arange-index pattern: an iota whose value flows
-    (possibly through per-lane pointwise/reshape ops, mask comparisons, or a
-    for-loop placeholder) into a ``memory_ops.load``/``memory_ops.store`` index
-    list. This is the gate for mapping the arange onto a synthetic thread axis.
-    """
-
-    visited = set() if _visited is None else _visited
-    if source_node in visited:
-        return False
-    visited.add(source_node)
-
-    for user in source_node.users:
-        if _is_memory_op_index_user(source_node, user):
-            return True
-        if user.op != "call_function":
-            continue
-        if _is_for_loop_placeholder_index_user(source_node, user, cg, visited):
-            return True
-        if _iota_index_passthrough_target(
-            user.target
-        ) and cute_iota_is_free_memory_index(user, cg, _visited=visited):
-            return True
-    return False
-
-
-def _is_for_loop_placeholder_index_user(
-    source_node: Node,
-    user: Node,
-    cg: GenerateAST,
-    visited: set[Node],
-) -> bool:
-    from ..device_ir import ForLoopGraphInfo
-
-    if (
-        not _tracing_ops.is_for_loop_target(user.target)
-        or not user.args
-        or not isinstance(user.args[0], int)
-    ):
-        return False
-    graph_info = cg.get_graph(user.args[0])
-    if not isinstance(graph_info, ForLoopGraphInfo):
-        return False
-    matched_placeholders = [
-        placeholder
-        for placeholder, outer_node in zip(
-            graph_info.graph.find_nodes(op="placeholder"),
-            graph_info.node_args,
-            strict=True,
-        )
-        if outer_node is source_node
-    ]
-    return any(
-        cute_iota_is_free_memory_index(placeholder, cg, _visited=visited)
-        for placeholder in matched_placeholders
-    )
-
-
 def cute_free_arange_indexed_dim_key(
     source_node: Node,
     cg: GenerateAST,
@@ -874,7 +819,10 @@ def cute_free_arange_compacted_tile_begin_factor(
     """
     import torch
 
-    factor = _arange_block_split_factor(source_node)
+    fake_val = source_node.meta.get("val")
+    if not isinstance(fake_val, torch.Tensor) or fake_val.ndim != 1:
+        return None
+    factor = _block_split_factor(fake_val.shape[0])
     if factor is None:
         return None
     block_id, _ = factor
@@ -897,18 +845,10 @@ def cute_free_arange_compacted_tile_begin_factor(
     return factor
 
 
-def _arange_block_split_factor(source_node: Node) -> tuple[int, int] | None:
-    """Return ``(block_id, factor)`` when the arange length is ``block // F``."""
-    import sympy
-    import torch
+def _block_split_factor(length: int | torch.SymInt) -> tuple[int, int] | None:
+    """Return ``(block_id, factor)`` when the extent is ``block // F``."""
     from torch.utils._sympy.functions import FloorDiv
 
-    from ..compile_environment import CompileEnvironment
-
-    fake_val = source_node.meta.get("val")
-    if not isinstance(fake_val, torch.Tensor) or fake_val.ndim != 1:
-        return None
-    length = fake_val.shape[0]
     if not isinstance(length, torch.SymInt):
         return None
     expr = length._sympy_()
@@ -924,6 +864,28 @@ def _arange_block_split_factor(source_node: Node) -> tuple[int, int] | None:
     if block_id is None:
         return None
     return block_id, factor
+
+
+def _unpacked_tile(src: torch.Tensor, dim: int, out: torch.Tensor) -> int | None:
+    """The tile B of a reshape from [..., B // F, F, ...] to [..., B, ...].
+
+    The packed index uses B's local coordinate divided by F
+    (``_get_dim_local_coord``). Keep that owner without equating the two
+    positions or propagating a mask across the merge.
+    """
+    split = _block_split_factor(src.size(dim))
+    if split is None:
+        return None
+    block, factor = split
+    env = CompileEnvironment.current()
+    if not env.block_sizes[block].is_tile:
+        return None
+    for i, size in enumerate(out.shape):
+        if env.get_block_id(size) == block and env.known_equal(
+            math.prod(src.shape[dim + 1 :]), factor * math.prod(out.shape[i + 1 :])
+        ):
+            return block
+    return None
 
 
 def _add_sibling(add_node: Node, source_node: Node) -> Node | None:
@@ -1001,11 +963,6 @@ def _add_feeds_memory_index(add_node: Node) -> bool:
     return False
 
 
-# Index-shape dims that are not an arange lane: a size-one dim, or any other
-# axis (a tile, a slice, a gather).
-_ONE = "one"
-_AXIS = "axis"
-
 _LANE_PASSTHROUGH_TARGETS = frozenset(
     {
         _tracing_ops._new_var,
@@ -1048,99 +1005,514 @@ def _is_elementwise(target: object) -> bool:
     )
 
 
-def _is_made_of_fills_off_every_tile(operand: Node, dim: int) -> bool:
-    """Whether ``operand`` is made of fills off every tile along its dim
-    ``dim`` (counted from the right): such a fill itself, or a pointwise op
-    whose tensor operands with elements of their own along the dim are all
-    made of them (``hl.zeros([3]) + hl.full([3], 2.0)``).
-
-    Such a value holds one element along the dim on every thread and brings
-    no coordinate of its own, so an arange dim that meets it in a pointwise
-    op keeps its lane.  A variable is not followed to the value it was made
-    of: a loop may have assigned it another.  The walk looks at each node
-    once.
-    """
-    env = CompileEnvironment.current()
-    pending = [operand]
-    seen: set[Node] = set()
-    while pending:
-        node = pending.pop()
-        if node in seen or _is_fill_off_every_tile(node, dim):
-            continue
-        seen.add(node)
-        if not _is_elementwise(node.target):
-            return False
-        pending.extend(
-            arg
-            for arg in node.all_input_nodes
-            if isinstance(arg.meta.get("val"), torch.Tensor)
-            and arg.meta["val"].ndim >= -dim
-            and not env.known_equal(arg.meta["val"].shape[dim], 1)
-        )
-    return True
-
-
 class FreeArangeLanes:
-    """Positional lane classes of the ``hl.arange`` dims of a kernel's values.
+    """The positional coordinates of ranges and stacked values in a device function.
 
-    Helion values are positional: a store writes element ``j`` of its value at
-    the ``j``-th coordinate of its index, a load's value dims follow its index
-    dims, and pointwise operands meet at equal positions counted from the
-    right.  A free arange (bound to no tile axis) gets a synthetic thread
-    axis, so every arange dim that meets another (a load's index dim carried
-    to a store's index, two loaded values added, a permute in between) must
-    take the same axis whatever its start and step, and two dims of one value
-    distinct axes.  This unions the dims that meet through the ops it models
-    (pointwise ops, ``[:, None]``-style subscripts, permute, unsqueeze, expand,
-    loads and stores with one-dimensional arange indexes).  A fill that an
-    arange dim meets in a pointwise op (``hl.zeros([3]) + src[hl.arange(3)]``),
-    or a value computed from fills, is no dim of its own unless a tile sizes
-    it.  An arange-derived value
-    reaching any other op, or meeting any other value's dim, leaves the kernel
-    unmodeled: ``root`` is then ``None`` and callers keep their size-based
-    keys.
+    The slots of an access are the dims of its *value*. A tensor index contributes
+    the dims given by index_axes (possibly shared with other broadcast indices).
+    A slice binds its slot to a reduction block. A tile binds its own slot, even
+    when a range on a different slot is just as long. A broadcast operand
+    contributes no coordinate along the dim it broadcasts over.
+
+    Union these positions before emitting any range. A carried variable
+    joins its initial value, loop input, update and result. An operation
+    with no rule ends that path, but cannot erase a position established
+    by another use. Rewriting an access needs a stronger proof than placing
+    its index (can_realign).
     """
 
-    def __init__(self, graphs: Iterable[GraphInfo]) -> None:
-        self._parent: dict[_Slot, _Slot] = {}
-        self._derived: set[Node] = set()
-        self._store_lanes: list[list[_Slot]] = []
-        self.complete = all(self._visit_graph(info.graph) for info in graphs)
-        # Two dims of one value or one access in a single class need two lane
-        # coordinates of one axis: ``r1``/``r2`` merged by ``a[r1] + a[r2]``
-        # and then indexing as a cartesian pair (``x[p[r1], q[r2]]``), or one
-        # arange gathering two dims (``x[p[r], q[r]]``).  The classes cannot
-        # lower it, and the size-based keys get the merged statement wrong.
-        self.shares_lane = self.complete and any(
-            len({self._find(slot) for slot in slots}) != len(slots)
-            for slots in self._lane_groups()
-        )
+    def __init__(self, cg: GenerateAST) -> None:
+        from ..device_ir import IfGraphInfo
+        from ..device_ir import RootGraphInfo
+        from ..device_ir import codegen_node_order
+        from ..matmul_utils import matmul_operand_indices
+        from .cute_fx_walk import _resolve_for_loop_getitem
+        from .cute_fx_walk import build_inner_outputs_index_from_graphs
 
-    def root(self, node: Node) -> _Slot | None:
-        """The class of the last dim of ``node`` (an iota or a value of one)."""
-        slot = (node, -1)
-        if not self.complete or slot not in self._parent:
+        graphs = cg.codegen_graphs
+        self._parent: dict[_Slot, _Slot] = {}
+        self._users: dict[_Slot, list[_Slot]] = {}
+        self._uniform: set[_Slot] = set()
+        self._stack_dims: set[_Slot] = set()
+        self._wide_indices: set[Node] = set()
+        self._indexed: set[_Slot] = set()
+        self._reductions: dict[_Slot, set[int]] = {}
+        self._padded: dict[_Slot, int] = {}
+        self._readback: dict[_Slot, int] = {}
+        self._check_padding: set[_Slot] = set()
+        self._contraction: set[_Slot] = set()
+        self._matrix_axes: set[_Slot] = set()
+        self._matrix_operands = matmul_operand_indices()
+        self._branch_results: dict[object, set[int]] = {}
+        self._anchors: dict[_Slot, int | None] = {}
+        self._unknown: set[_Slot] = set()
+        self._ranges: dict[_Slot, list[Node]] = {}
+        self._blocks: dict[_Slot, set[int | None]] = {}
+        self._separate: dict[_Slot, set[int]] = {}
+        self._aliases: dict[_Slot, _Slot] = {}
+        self._shared: set[_Slot] = set()
+        self.can_realign = True
+        outputs = build_inner_outputs_index_from_graphs(graphs)
+        captures: dict[tuple[Node, Node], list[Node]] = {}
+        returned: set[Node] = set()
+        by_id = {info.graph_id: info for info in graphs}
+        ranges: list[Node] = []
+
+        def capture(call: Node, graph_id: object, args: object) -> None:
+            if not isinstance(graph_id, int) or not isinstance(args, (list, tuple)):
+                return
+            params = by_id[graph_id].graph.find_nodes(op="placeholder")
+            for arg, param in zip(args, params, strict=False):
+                if isinstance(arg, Node):
+                    self._align(param, arg)
+                    if call.target is _tracing_ops._if:
+                        self._mark_uniform(param)
+                    else:
+                        captures.setdefault((call, arg), []).append(param)
+
+        def result(use: Node) -> Node | None:
+            call, index = use.args[:2]
+            if not isinstance(call, Node) or not isinstance(index, int):
+                return None
+            if call.target is _tracing_ops._if:
+                info = by_id[cast("int", call.args[1])]
+                assert isinstance(info, IfGraphInfo)
+                source = info.result_source(call, index)
+                if isinstance(source, tuple):
+                    graph_id, slot = source
+                    return outputs[graph_id][slot]
+                return source
+            if call.target is _tracing_ops._while_loop:
+                return outputs[cast("int", call.args[1])][index]
+            return _resolve_for_loop_getitem(use, outputs)
+
+        # Visit inputs before their captures and branch outputs before
+        # the corresponding getitems, so copies of a fill stay uniform.
+        roots = [i.graph_id for i in graphs if isinstance(i, RootGraphInfo)]
+        for _, node in codegen_node_order(graphs, roots, repeat_conditions=False):
+            if node.op != "call_function":
+                continue
+            if node.target is torch.ops.prims.iota.default:
+                ranges.append(node)
+            elif _tracing_ops.is_for_loop_target(node.target):
+                capture(node, node.args[0], node.args[3])
+            elif node.target is _tracing_ops._if:
+                capture(node, node.args[1], node.args[3])
+                capture(node, node.args[2], node.args[4])
+            elif node.target is _tracing_ops._while_loop:
+                capture(node, node.args[0], node.args[2])
+                capture(node, node.args[1], node.args[2])
+            elif (
+                node.target is operator.getitem and (source := result(node)) is not None
+            ):
+                returned.add(source)
+                self._align(node, source)
+                self._mark_uniform(node)
+                # Even if the initial value is constant, the next
+                # iteration's placeholders read the previous update.
+                call = node.args[0]
+                assert isinstance(call, Node)
+                for phi in node.users:
+                    if phi.target is _tracing_ops._phi and phi.args[1] is node:
+                        initial = phi.args[0]
+                        if isinstance(initial, Node):
+                            for param in captures.get((call, initial), ()):
+                                self._align(param, source)
+            else:
+                self._visit(node)
+        for items in outputs.values():
+            for item in items:
+                if (
+                    item is not None
+                    and item not in returned
+                    and isinstance(value := item.meta.get("val"), torch.Tensor)
+                ):
+                    self._unknown.update((item, dim) for dim in range(value.ndim))
+        for node in ranges:
+            self._ranges.setdefault(self._find((node, 0)), []).append(node)
+        for slot, block in self._anchors.items():
+            self._blocks.setdefault(self._find(slot), set()).add(block)
+        self._indexed = {self._find(slot) for slot in self._indexed}
+        self._unmodeled = {self._find(slot) for slot in self._unknown}
+        self._stack_dims = {self._find(slot) for slot in self._stack_dims}
+        self._contraction = {self._find(slot) for slot in self._contraction}
+        self._matrix_axes = {self._find(slot) for slot in self._matrix_axes}
+        if self._ranges:
+            self._plan(cg)
+
+    def _plan(self, cg: GenerateAST) -> None:
+        # A reduction needs all of its lanes. An exact-width range also
+        # takes them ahead of a shorter range whose padding happens to fit.
+        env = CompileEnvironment.current()
+        reserved: dict[_Slot, set[int]] = {}
+        for slot, blocks in self._reductions.items():
+            reserved.setdefault(self._find(slot), set()).update(blocks)
+        self._check_padding = self._unmodeled.union(reserved)
+        for root, sources in self._ranges.items():
+            for source in sources:
+                if (
+                    block := env.resolve_block_id(source.meta["val"].size(0))
+                ) is not None:
+                    reserved.setdefault(root, set()).add(block)
+        # Dims of one value or access may never take each other's coordinates.
+        groups: dict[Node, list[_Slot]] = {}
+        for slot in self._parent:
+            groups.setdefault(slot[0], []).append(self._find(slot))
+        peers: dict[_Slot, set[_Slot]] = {}
+        together: set[_Slot] = set()
+        for node, group in groups.items():
+            lanes = [root for root in group if root in self._ranges]
+            if not lanes:
+                continue
+            if len(lanes) > 1:
+                together.update(lanes)
+            if (
+                node.target is operator.getitem
+                and isinstance(call := node.args[0], Node)
+                and call.target is _tracing_ops._if
+            ):
+                for root in lanes:
+                    self._branch_results.setdefault(root, set()).add(id(call))
+            for root in lanes:
+                if group.count(root) > 1:
+                    self._shared.add(root)
+                for other in group:
+                    if other != root:
+                        peers.setdefault(root, set()).add(other)
+                        separate = self._separate.setdefault(root, set())
+                        separate.update(reserved.get(other, ()))
+                        separate.update(
+                            b for b in self._blocks.get(other, ()) if b is not None
+                        )
+            # The broadcast-store rewrite also compares the last dim of
+            # whole index entries. It needs its stronger, one-dimensional
+            # proof for reindexing a load through a different expression.
+            if (
+                node in self._wide_indices
+                or node.target in VIEW_TARGETS
+                or node.target is _tracing_ops._phi
+                or node.target in self._matrix_operands
+                or node.target in ATOMIC_OPS
+            ):
+                self.can_realign = False
+        self._plan_padding(cg, peers)
+        # A single free position can reuse the tile it reads back if
+        # every position beside it is known and uses a different block.
+        free = self._ranges.keys() - self._blocks.keys()
+        if len(free) == 1:
+            (root,) = free
+            if (
+                root not in self._stack_dims
+                and root not in self._check_padding
+                and root not in self._matrix_axes
+                and all(self.block(*peer) is not None for peer in peers.get(root, ()))
+                and (block := self._readback_block(root)) is not None
+            ):
+                self._readback[root] = block
+
+        # Disjoint uses of one width in a graph (two independent copies,
+        # for instance) can reuse one axis. Giving each its own would run
+        # both stores on their product, with duplicate writers.
+        reuse: dict[tuple[torch.fx.Graph, int], _Slot] = {}
+        for root, sources in self._ranges.items():
+            if root in self._unmodeled or root in self._blocks:
+                self.can_realign = False
+                continue
+            source = sources[0]
+            length = source.meta["val"].size(0)
+            if (
+                root not in together
+                and isinstance(length, int)
+                and all(n.graph is source.graph for n in sources)
+            ):
+                self._aliases[root] = reuse.setdefault((source.graph, length), root)
+
+    def _plan_padding(self, cg: GenerateAST, peers: dict[_Slot, set[_Slot]]) -> None:
+        from ..reduction_strategy import PersistentReductionStrategy
+
+        env = CompileEnvironment.current()
+        strategies = cg.device_function.tile_strategy.block_id_to_strategy
+        # Plan optional uses together, giving later ranges (usually the
+        # contiguous axis) first choice. The stack selector can be emitted
+        # before any of these ranges, and must see the same decision.
+        persistent = {
+            block
+            for ids, strategy in strategies.items()
+            if len(ids) == 1 and isinstance(strategy, PersistentReductionStrategy)
+            for block in ids
+        }
+        # A full slice can take the thread axis of a reduction whose
+        # block has another ID. Treat every borrower as using that axis,
+        # even when the range is planned after the reductions.
+        owner = {
+            ids[0]: strategy._cute_axis_partner.block_index
+            for ids, strategy in strategies.items()
+            if len(ids) == 1
+            and isinstance(strategy, PersistentReductionStrategy)
+            and strategy._cute_axis_partner is not None
+        }
+        for root, sources in reversed(self._ranges.items()):
+            length = sources[0].args[0]
+            if (
+                root in self._blocks
+                or root in self._contraction
+                or root not in self._indexed
+                or not isinstance(length, int)
+                or length <= 1
+                or any(
+                    not isinstance(n.args[0], int) or n.args[0] != length
+                    for n in sources
+                )
+                or env.resolve_block_id(length) is not None
+            ):
+                continue
+            block = env.resolve_block_id(next_power_of_2(length))
+            if (
+                block is None
+                and root in self._stack_dims
+                and root not in self._check_padding
+                and len(persistent) == 1
+            ):
+                # The stack selects a member after the reduction. Even
+                # a shorter stack can use these lanes, each member once.
+                (candidate,) = persistent
+                extent = env.block_sizes[candidate].size
+                if isinstance(extent, int) and extent > length:
+                    block = candidate
+            if (
+                block is None
+                or (block not in persistent and root not in self._check_padding)
+                or any(
+                    owner.get(block, block) == owner.get(peer, peer)
+                    for peer in self._separate.get(root, ())
+                )
+            ):
+                continue
+            self._padded[root] = block
+            for other in peers.get(root, ()):
+                self._separate.setdefault(other, set()).add(block)
+
+    def branch_path(
+        self, root: object, path: list[tuple[int, int]]
+    ) -> list[tuple[int, int]]:
+        """The branch scope of the position, including uses after a join.
+
+        Values returned from opposite arms can be different dimensions
+        of one store. Their axes are live together outside the branch.
+        """
+        escapes = self._branch_results.get(root, ())
+        for i, (call, _) in enumerate(path):
+            if call in escapes:
+                return path[:i]
+        return list(path)
+
+    def root(self, node: Node, dim: int = -1) -> _Slot | None:
+        """The synthetic lane of this dim, if it has one."""
+        value = node.meta.get("val")
+        if not isinstance(value, torch.Tensor) or not value.ndim:
             return None
-        if self.shares_lane:
+        slot = node, dim % value.ndim
+        if slot not in self._parent:
+            return None
+        root = self._find(slot)
+        if (
+            root not in self._ranges
+            or root in self._blocks
+            or root not in self._indexed
+            or root in self._contraction
+        ):
+            return None
+        if root in self._shared:
             raise exc.BackendUnsupported(
                 "cute",
                 "two dims of one value or load/store share a free hl.arange "
                 "lane; the SIMT lowering addresses one lane coordinate per "
                 "thread axis",
             )
-        return self._find(slot)
+        return self._aliases.get(root, root)
 
-    def _lane_groups(self) -> Iterator[list[_Slot]]:
-        """The arange lanes of each derived value and of each store's index."""
-        for node in self._derived:
-            value = node.meta.get("val")
-            if isinstance(value, torch.Tensor):
-                yield [
-                    (node, -i)
-                    for i in range(1, value.ndim + 1)
-                    if self._is_lane((node, -i))
-                ]
-        yield from self._store_lanes
+    def shares_range(self, node: Node) -> bool:
+        """Whether another range provides the same free memory position."""
+        return (
+            self.root(node) is not None and len(self._ranges[self._find((node, 0))]) > 1
+        )
+
+    def indexes_matrix_operand(self, node: Node) -> bool:
+        """Whether the scalar dot fallback also needs its operand collision check."""
+        return self._find((node, 0)) in self._matrix_axes
+
+    def block(self, node: Node, dim: int) -> int | None:
+        """The unique block that a value dim meets positionally."""
+        blocks = self._blocks.get(self._find((node, dim)))
+        if blocks is not None and len(blocks) == 1:
+            return next(iter(blocks))
+        return None
+
+    def is_stack_dim(self, node: Node, dim: int) -> bool:
+        return self._find((node, dim)) in self._stack_dims
+
+    def padded_block(
+        self, cg: GenerateAST, node: Node, dim: int, size: int
+    ) -> int | None:
+        """The persistent block the whole position can reuse, if any.
+
+        A reduction *of* this range needs the separate proof that the
+        reduction itself will mask its padding. An independent index only
+        needs its positional bound, which follows it across graph edges.
+        """
+        root = self._find((node, dim))
+        block = self._padded.get(root)
+        if block is None:
+            return None
+        # A persistent block can be active during generation of every
+        # phase of a barrier kernel, but belong to another grid's layout.
+        grid = cg.current_grid_state
+        dispatch = cg.device_function.tile_strategy
+        strategy = dispatch.block_id_to_strategy.get((block,))
+        if strategy is None or (
+            grid is not None
+            and not dispatch.strategies_can_coexecute(grid.strategy, strategy)
+        ):
+            return None
+        if root in self._check_padding:
+            if not all(
+                cute_padded_range_reduction_block(cg, source, size) == block
+                for source in self._ranges[root]
+            ):
+                del self._padded[root]
+                return None
+            self._check_padding.remove(root)
+        return block
+
+    def record_coordinate(
+        self, cg: GenerateAST, node: Node, block: int | None, bound: str | None
+    ) -> None:
+        """Record the bound on dims that read this range, even through a gather.
+        Unlike the lane relation this follows the edges only downstream.
+        Sharing a position with a range doesn't make a fill vary along it.
+        """
+        coordinates = cute_codegen_state(cg).range_coordinates
+        pending = [(node, 0)]
+        while pending:
+            slot = pending.pop()
+            if coordinates.get(slot) != (block, bound):
+                coordinates[slot] = block, bound
+                pending.extend(self._users.get(slot, ()))
+
+    def _readback_block(self, root: _Slot) -> int | None:
+        """A gather of a tile just stored, with a range in place of one tile index."""
+        for (store, dim), block in self._anchors.items():
+            if (
+                store.target is not memory_ops.store
+                or block is None
+                or block in self._separate.get(root, ())
+            ):
+                continue
+            tensor, indices = store.args[:2]
+            if not isinstance(tensor, Node) or not isinstance(indices, (list, tuple)):
+                continue
+            # A scalar consumes a subscript position but no value dim.
+            # None inserts a unit axis with no tile to check.
+            positions = subscript_value_dims(indices)
+            if any(
+                self._anchors.get((store, axis)) is None
+                for entry, dims in zip(indices, positions, strict=True)
+                if entry is not None
+                for axis in dims
+            ):
+                continue
+            pos = positions.index((dim,))
+            for load in tensor.users:
+                if (
+                    load.target is memory_ops.load
+                    and load > store
+                    and load.args[0] is tensor
+                    and isinstance(at := load.args[1], (list, tuple))
+                    and len(at) == len(indices)
+                    and at[:pos] == indices[:pos]
+                    and at[pos + 1 :] == indices[pos + 1 :]
+                    and isinstance(entry := at[pos], Node)
+                    and isinstance(value := entry.meta.get("val"), torch.Tensor)
+                    and value.ndim == 1
+                    and self._find((entry, 0)) == root
+                ):
+                    return block
+        return None
+
+    def stored_grid_axis(self, cg: GenerateAST, node: Node, length: int) -> int | None:
+        """Reuse the threads of a complete tile with one thread per element.
+
+        A serial range loop over pairs after a tile store would interleave
+        the writes with reads of other lanes of the same tile. Give each
+        pair one of the tile's threads and mask off the surplus threads.
+        """
+        root = self._find((node, 0))
+        block = self._readback.get(root)
+        grid = cg.current_grid_state
+        if block is None or grid is None:
+            return None
+        width = cg.device_function.resolved_block_size(block)
+        extent = CompileEnvironment.current().block_sizes[block].size
+        if (
+            not isinstance(width, int)
+            or width < length
+            or not isinstance(extent, int)
+            or extent != width
+            or (axis := grid.block_thread_axes.get(block)) is None
+            or grid.thread_axis_sizes.get(axis) != width
+            or any(
+                not isinstance(n.args[0], int) or n.args[0] != length
+                for n in self._ranges[root]
+            )
+        ):
+            return None
+        return block
+
+    def unused_grid_axis(self, cg: GenerateAST, node: Node, length: int) -> int | None:
+        """Keep a grid axis that solely distributes this range.
+
+        A one-tile grid can leave its tile completely unused and index
+        everything with ranges. Its one free position can already run on
+        that grid axis, including several broadcast indices at the same
+        position. A new synthetic axis would refuse such a pair.
+        """
+        from ..tile_strategy import _stepped_grid_block
+
+        grid = cg.current_grid_state
+        if grid is None or len(grid.block_ids) != 1:
+            return None
+        (block,) = grid.block_ids
+        if (
+            not isinstance(size := cg.device_function.resolved_block_size(block), int)
+            or size != length
+            or _stepped_grid_block(block, length)
+            or block in self._anchors.values()
+        ):
+            return None
+        root = self._find((node, 0))
+        if (
+            root in self._stack_dims
+            or self._ranges.keys() - self._blocks.keys() != {root}
+            or any(source.graph is not node.graph for source in self._ranges[root])
+        ):
+            return None
+        env = CompileEnvironment.current()
+        extent = env.block_sizes[block].size
+        if not isinstance(extent, (int, torch.SymInt)) or not env.known_equal(
+            extent, length
+        ):
+            return None
+        if any(
+            isinstance(size := other.meta.get("val"), torch.SymInt)
+            and env.get_block_id(size) == block
+            for other in node.graph.nodes
+        ):
+            return None
+        return block
+
+    def beside(self, node: Node, block: int, dim: int = 0) -> bool:
+        """Whether another dim of a value or access uses this block."""
+        return block in self._separate.get(self._find((node, dim)), ())
 
     def _find(self, slot: _Slot) -> _Slot:
         parent = self._parent.setdefault(slot, slot)
@@ -1150,188 +1522,234 @@ class FreeArangeLanes:
             slot, parent = parent, grandparent
         return slot
 
-    def _union(self, a: _Slot, b: _Slot) -> None:
-        self._parent[self._find(a)] = self._find(b)
+    def _union(self, result: _Slot, source: _Slot) -> None:
+        # A fill reused in independent computations cannot join their
+        # positions. Its dims that run on a tile still bind that tile.
+        if source in self._uniform:
+            return
+        self._users.setdefault(source, []).append(result)
+        self._parent[self._find(result)] = self._find(source)
 
-    def _is_lane(self, slot: _Slot) -> bool:
-        return slot in self._parent
-
-    def _visit_graph(self, graph: torch.fx.Graph) -> bool:
-        for node in graph.nodes:
-            if node.op == "output":
-                if any(arg in self._derived for arg in node.all_input_nodes):
-                    return False
-                continue
-            if node.op != "call_function":
-                continue
-            if node.target is torch.ops.prims.iota.default:
-                self._find((node, -1))
-                self._derived.add(node)
-                continue
-            if not any(arg in self._derived for arg in node.all_input_nodes):
-                continue
-            if not self._visit(node):
-                return False
-        return True
-
-    def _visit(self, node: Node) -> bool:
-        target = node.target
-        if target is memory_ops.load:
-            return self._visit_load(node)
-        if target is memory_ops.store:
-            return self._visit_store(node)
-        value = node.meta.get("val")
-        if not isinstance(value, torch.Tensor):
-            return False
-        self._derived.add(node)
-        if target in _LANE_PASSTHROUGH_TARGETS or (
-            isinstance(target, torch._ops.OpOverload)
-            and torch.Tag.pointwise in target.tags
+    def _align(
+        self,
+        node: Node,
+        arg: object,
+        rank: int | None = None,
+        *,
+        contract: int | None = None,
+    ) -> None:
+        """Meet non-broadcast positions from the right, skipping a contraction."""
+        if not isinstance(arg, Node) or not isinstance(
+            value := arg.meta.get("val"), torch.Tensor
         ):
-            return self._visit_pointwise(node, value)
-        source = node.args[0]
-        if not isinstance(source, Node):
-            return False
-        source_value = source.meta.get("val")
-        if not isinstance(source_value, torch.Tensor):
-            return False
-        pairs = _view_axes(node, source_value, value)
-        if pairs is None:
-            return False
-        for source_dim, output_dim in pairs:
-            source_slot = (source, source_dim - source_value.ndim)
-            if self._is_lane(source_slot):
-                self._union((node, output_dim - value.ndim), source_slot)
-        return True
-
-    def _visit_pointwise(self, node: Node, value: torch.Tensor) -> bool:
+            return
+        if rank is None:
+            out = node.meta.get("val")
+            if not isinstance(out, torch.Tensor):
+                return
+            rank = out.ndim
         env = CompileEnvironment.current()
-        operands = [
-            arg
-            for arg in node.all_input_nodes
-            if isinstance(arg.meta.get("val"), torch.Tensor)
-        ]
-        for i in range(1, value.ndim + 1):
-            # The operands with elements of their own along the dim: not one
-            # of size one, and not one made of fills off every tile, which a
-            # lane meets as it meets a number.
-            slots = [
-                (operand, -i)
-                for operand in operands
-                if operand.meta["val"].ndim >= i
-                and not env.known_equal(operand.meta["val"].shape[-i], 1)
-                and not _is_made_of_fills_off_every_tile(operand, -i)
-            ]
-            lanes = [slot for slot in slots if self._is_lane(slot)]
-            if not lanes:
+        for i in range(1, min(rank, value.ndim) + 1):
+            if i == contract:
+                self._contraction.add((arg, value.ndim - i))
                 continue
-            if len(lanes) != len(slots):
-                # An arange dim meeting a tile axis: not a synthetic lane.
-                return False
-            for slot in lanes:
-                self._union((node, -i), slot)
-        return True
+            if not env.known_equal(value.shape[-i], 1) and not env.known_equal(
+                value.stride(-i), 0
+            ):
+                self._union((node, rank - i), (arg, value.ndim - i))
 
-    def _index_dims(self, index: object) -> list[_Slot | str] | None:
-        """The dims of the shape a load at ``index`` produces, as ``compute_shape``.
-
-        An arange-derived index entry contributes its lane; ``None`` when an
-        arange-derived entry is not one-dimensional, or when tensor indexers of
-        more dims broadcast together (one-dimensional ones form a cartesian
-        product, one dim each in order, as without broadcasting).
-        """
-        if not isinstance(index, (list, tuple)):
-            return None
-        env = CompileEnvironment.current()
-        values = [
-            entry.meta.get("val") if isinstance(entry, Node) else entry
-            for entry in index
-        ]
-        if (
-            any(isinstance(entry, Node) and entry in self._derived for entry in index)
-            and env.should_broadcast_tensor_indexers(values)
-            and any(
-                isinstance(value, torch.Tensor) and value.ndim != 1 for value in values
+    def _mark_uniform(self, node: Node) -> None:
+        # No operand has elements of its own along this dim.
+        if isinstance(value := node.meta.get("val"), torch.Tensor):
+            self._uniform.update(
+                (node, dim)
+                for dim in range(value.ndim)
+                if (node, dim) not in self._parent
             )
-        ):
-            return None
-        dims: list[_Slot | str] = []
-        for entry, value in zip(index, values, strict=True):
-            if value is None:
-                dims.append(_ONE)
-            elif isinstance(value, torch.SymInt):
-                symbol = _symint_expr(value)
-                origin = (
-                    HostFunction.current().expr_to_origin.get(symbol)
-                    if isinstance(symbol, sympy.Symbol)
-                    else None
-                )
-                if origin is not None and isinstance(origin.origin, BlockSizeOrigin):
-                    dims.append(_AXIS)
-            elif isinstance(value, slice):
-                dims.append(_AXIS)
-            elif isinstance(value, torch.Tensor):
-                if not (isinstance(entry, Node) and entry in self._derived):
-                    dims.extend([_AXIS] * len(env.tensor_indexer_dims(value)))
-                elif value.ndim == 1 and self._is_lane((entry, -1)):
-                    dims.append((entry, -1))
-                else:
-                    return None
-            elif not isinstance(value, int):
-                return None
-        return dims
 
-    def _align(self, operand: object, dims: list[_Slot | str]) -> bool:
-        """Union the dims of ``operand`` with ``dims``, aligned from the right."""
-        if not isinstance(operand, Node):
-            return True
-        value = operand.meta.get("val")
-        if not isinstance(value, torch.Tensor):
-            return True
-        if value.ndim > len(dims):
+    def _visit(self, node: Node) -> None:
+        from ..inductor_lowering import ReductionLowering
+
+        target = node.target
+        if target in (torch.ops.aten.sym_size.int, torch.ops.aten.sym_stride.int):
+            return
+        if (
+            target in (memory_ops.load, memory_ops.store) or target in ATOMIC_OPS
+        ) and self._access(node):
+            return
+        value = node.meta.get("val")
+        if isinstance(lowering := node.meta.get("lowering"), ReductionLowering):
+            for arg in node.all_input_nodes:
+                if not isinstance(src := arg.meta.get("val"), torch.Tensor):
+                    continue
+                reduced = lowering._get_reduction_dims(node.meta["orig_node"], src)
+                kept = isinstance(value, torch.Tensor) and value.ndim == src.ndim
+                axis = 0
+                for dim in range(src.ndim):
+                    if dim in reduced:
+                        self._reductions.setdefault((arg, dim), set()).add(
+                            lowering.block_index
+                        )
+                        axis += kept
+                    else:
+                        self._union((node, axis), (arg, dim))
+                        axis += 1
+            return
+        if isinstance(value, torch.Tensor):
+            if target in _FILL_TARGETS:
+                for dim, size in enumerate(value.shape):
+                    if _is_fill_off_every_tile(node, dim):
+                        self._uniform.add((node, dim))
+                    else:
+                        self._anchors[node, dim] = (
+                            CompileEnvironment.current().get_block_id(size)
+                        )
+                return
+            if (operands := self._matrix_operands.get(target)) is not None:
+                from ...language import matmul_ops
+
+                # M and N (and any batch axes) keep their positions. The
+                # contraction lowering owns K and any scale layout.
+                lhs, rhs = operands
+                self._align(node, node.args[lhs], contract=1)
+                self._align(node, node.args[rhs], contract=2)
+                for pos, arg in enumerate(node.args):
+                    if pos in operands or not isinstance(arg, Node):
+                        continue
+                    if target is matmul_ops.dot_scaled and pos in (1, 4):
+                        if isinstance(scale := arg.meta.get("val"), torch.Tensor):
+                            self._contraction.update(
+                                (arg, i) for i in range(scale.ndim)
+                            )
+                    else:
+                        self._align(node, arg)
+                self._matrix_axes.update((node, i) for i in range(value.ndim))
+                return
+            pointwise = _is_elementwise(target) or any(
+                _is_pointwise_part(arg, node) for arg in node.all_input_nodes
+            )
+            if (
+                target in _LANE_PASSTHROUGH_TARGETS
+                or target in (_tracing_ops._phi, _tracing_ops._mask_to)
+                or pointwise
+            ):
+                for arg in node.all_input_nodes:
+                    self._align(node, arg)
+                if target is not _tracing_ops._mask_to:
+                    self._mark_uniform(node)
+                return
+            if target is torch.ops.aten.stack.default:
+                dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
+                assert isinstance(dim, int)
+                dim %= value.ndim
+                self._stack_dims.add((node, dim))
+                for arg in node.all_input_nodes:
+                    for i in range(value.ndim - 1):
+                        self._union((node, i + (i >= dim)), (arg, i))
+                return
+            source = node.args[0] if node.args else None
+            if isinstance(source, Node) and isinstance(
+                src := source.meta.get("val"), torch.Tensor
+            ):
+                pairs = _view_axes(node, src, value)
+                if target in VIEW_TARGETS or target in (
+                    torch.ops.aten.squeeze.default,
+                    torch.ops.aten.squeeze.dim,
+                ):
+                    # A merge or split can change the coordinates. Keep
+                    # only individually preserved dims of a reshape.
+                    pairs = []
+                    for old in range(src.ndim):
+                        axes = list(_range_axes(source, old, node))
+                        if len(axes) == 1:
+                            pairs.append((old, axes[0]))
+                        else:
+                            self._unknown.add((source, old))
+                            if (owner := _unpacked_tile(src, old, value)) is not None:
+                                self._anchors.setdefault((source, old), owner)
+                    kept = {new for _, new in pairs}
+                    self._unknown.update(
+                        (node, i) for i in range(value.ndim) if i not in kept
+                    )
+                if pairs is not None:
+                    env = CompileEnvironment.current()
+                    for old, new in pairs:
+                        if (source, old) in self._uniform or env.known_equal(
+                            src.size(old), 1
+                        ):
+                            self._uniform.add((node, new))
+                        else:
+                            self._union((node, new), (source, old))
+                    return
+        for arg in (node, *node.all_input_nodes):
+            if isinstance(val := arg.meta.get("val"), torch.Tensor):
+                self._unknown.update((arg, dim) for dim in range(val.ndim))
+
+    def _access(self, node: Node) -> bool:
+        tensor, index = node.args[:2]
+        if not (
+            isinstance(tensor, Node)
+            and isinstance(tensor_value := tensor.meta.get("val"), torch.Tensor)
+            and isinstance(index, (tuple, list))
+        ):
+            return False
+        rank, axes = index_axes(index)
+        if node.target is memory_ops.load and node.meta["val"].ndim != rank:
             return False
         env = CompileEnvironment.current()
-        for i in range(1, value.ndim + 1):
-            if env.known_equal(value.shape[-i], 1):
+        tensor_dim = 0
+        for pos, (entry, dims) in enumerate(
+            zip(index, subscript_value_dims(index), strict=True)
+        ):
+            if entry is None:
                 continue
-            slot = (operand, -i)
-            dim = dims[-i]
-            if isinstance(dim, tuple) and self._is_lane(slot):
-                self._union(slot, dim)
-            elif isinstance(dim, tuple) or self._is_lane(slot):
-                return False
+            if pos in axes and isinstance(entry, Node):
+                if len(axes[pos]) != 1:
+                    self._wide_indices.add(entry)
+                for dim, axis in enumerate(axes[pos]):
+                    if env.known_equal(entry.meta["val"].size(dim), 1):
+                        continue
+                    if axis is None:
+                        self._unknown.add((entry, dim))
+                    else:
+                        self._union((node, axis), (entry, dim))
+                        if node.target not in ATOMIC_OPS:
+                            self._indexed.add((node, axis))
+            elif dims:
+                slot = (node, dims[0])
+                if isinstance(entry, slice):
+                    # Bounds may still be FX nodes in the subscript.
+                    raw = torch.fx.map_arg(entry, lambda n: n.meta["val"])
+                    size = compute_slice_size(raw, tensor_value.shape[tensor_dim])
+                    block = env.get_block_id(size)
+                    if block is None:
+                        candidates = [
+                            b.block_id
+                            for b in env.block_sizes
+                            if b.reduction
+                            and isinstance(b.size, (int, torch.SymInt))
+                            and env.known_equal(b.size, size)
+                        ]
+                        block = candidates[0] if len(candidates) == 1 else None
+                    self._anchors[slot] = block
+                elif isinstance(entry, Node):
+                    self._anchors[slot] = env.get_block_id(entry.meta["val"])
+            tensor_dim += 1
+        operands = (
+            (*node.args[2:-2], atomic_extra_mask(node.args))
+            if node.target in ATOMIC_OPS
+            else node.args[2:4]
+        )
+        for operand in operands:
+            self._align(node, operand, rank)
         return True
-
-    def _visit_load(self, node: Node) -> bool:
-        if not isinstance(node.args[0], Node):
-            return False
-        dims = self._index_dims(node.args[1])
-        value = node.meta.get("val")
-        if dims is None or not isinstance(value, torch.Tensor):
-            return False
-        if len(dims) != value.ndim:
-            return False
-        for output_dim, dim in enumerate(dims):
-            if isinstance(dim, tuple):
-                self._union((node, output_dim - value.ndim), dim)
-        self._derived.add(node)
-        return len(node.args) < 3 or self._align(node.args[2], dims)
-
-    def _visit_store(self, node: Node) -> bool:
-        if not isinstance(node.args[0], Node):
-            return False
-        dims = self._index_dims(node.args[1])
-        if dims is None:
-            return False
-        self._store_lanes.append([dim for dim in dims if isinstance(dim, tuple)])
-        return all(self._align(operand, dims) for operand in node.args[2:4])
 
 
 def cute_free_arange_lanes(cg: GenerateAST) -> FreeArangeLanes:
     """The kernel's :class:`FreeArangeLanes`, built on first use."""
     state = cute_codegen_state(cg)
     if state.free_arange_lanes is None:
-        state.free_arange_lanes = FreeArangeLanes(cg.codegen_graphs)
+        state.free_arange_lanes = FreeArangeLanes(cg)
     return state.free_arange_lanes
 
 

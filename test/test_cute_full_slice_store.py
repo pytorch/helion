@@ -642,6 +642,288 @@ def test_slice_fill_covers_each_element_once_across_threads(columns: int) -> Non
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_at_sliced_columns(
+    cols: torch.Tensor, x: torch.Tensor, out: torch.Tensor, form: hl.constexpr
+) -> None:
+    for row in hl.tile(out.size(1)):
+        if form == "fill":
+            hl.store(out, [slice(None), row.index[:, None], cols[:]], 1.0)
+        elif form == "range":
+            hl.store(
+                out, [slice(None), row.index[:, None], hl.arange(cols.size(0))], 1.0
+            )
+        elif form == "gather":
+            j = hl.arange(cols.size(0))
+            hl.store(out, [slice(None), row, cols[j]], x[row, j])
+        elif form == "columns":
+            hl.store(
+                out,
+                [slice(None), row.index[:, None], cols[:]],
+                x[row, :],
+                extra_mask=x[row, :] > 3,
+            )
+        elif form == "mask":
+            hl.store(
+                out,
+                [slice(None), row, cols[:]],
+                x[row, :],
+                extra_mask=x[row, :].T[:, :, None] > 3,
+            )
+        elif form == "trailing":
+            out[cols[:], row, :] = 1.0
+        elif form == "shared":
+            values = x[row, :]
+            hl.store(
+                out,
+                [slice(None), row, cols[:4]],
+                values.T[:, :, None],
+                extra_mask=values > 3,
+            )
+        elif form == "product":
+            values = x[row, :]
+            out[:, row, cols[:]] = values.T[:, :, None] * values.view(1, -1, 4)
+        elif form == "comparison":
+            values = x[row, :]
+            planes = values.T[:, :, None]
+            hl.store(
+                out,
+                [slice(None), row, cols[:]],
+                planes,
+                extra_mask=values.view(1, -1, 4) > planes,
+            )
+        elif form == "expanded":
+            values = x[row, :]
+            columns = values[None, :, :].expand(1, -1, 4)
+            out[:, row, 3 - cols[:4]] = columns * values.T[:, :, None]
+        elif form == "per_row":
+            values = x[7 - row.index, :].T[:, :, None]
+            hl.store(
+                out,
+                [slice(None), row.index[:, None], cols[row, :]],
+                values + 1,
+                extra_mask=values > 3,
+            )
+        elif form == "masked_load":
+            values = hl.load(x, [row, slice(None)], extra_mask=x[row, :] > 3)
+            out[:, row, cols[:]] = values.T[:, :, None]
+        else:
+            out[:, row, cols[:]] = x[row, :].T[:, :, None]
+
+
+@pytest.mark.parametrize(
+    ("form", "width", "static"),
+    [
+        # Range controls require a literal extent. For a loaded index,
+        # check both a fixed size and a masked dynamic bucket for each
+        # independent address, value and predicate path.
+        ("range", 4, True),
+        ("gather", 3, True),
+        ("shared", 4, True),
+        # Keep the plane symbolic and fix the column width in the view.
+        # Two symbolic axes would use the shared-memory fragment emitter.
+        ("product", 4, False),
+        ("comparison", 4, False),
+        ("expanded", 4, False),
+        ("per_row", 3, False),
+        ("masked_load", 3, False),
+        *(
+            (form, width, static)
+            for form, width in (
+                ("fill", 4),
+                ("columns", 3),
+                ("planes", 3),
+                ("mask", 3),
+                ("trailing", 5),
+            )
+            for static in (True, False)
+        ),
+    ],
+)
+def test_sliced_column_index_and_plane_have_independent_positions(
+    form: str, width: int, static: bool
+) -> None:
+    # Every plane needs every column. A range already has its own coordinate,
+    # even through a gather and with a padded width.
+    cols = torch.arange(width, dtype=torch.int32).roll(1)
+    x = torch.arange(1.0, 8 * width + 1).view(8, width)
+    out = torch.zeros(width, 8, width)
+    expected = out.clone()
+    if form == "columns":
+        expected[:, :, cols] = torch.where(x > 3, x, 0.0)
+    elif form == "planes":
+        expected[:, :, cols] = x.T[:, :, None]
+    elif form == "mask":
+        expected[:, :, cols] = torch.where(x.T[:, :, None] > 3, x, 0.0)
+    elif form == "trailing":
+        # The lane mask for the five table elements does not bound their
+        # contents. Neither invalid index should reach the store.
+        cols = torch.tensor([4, -1, 1, 5, 0], dtype=torch.int32)
+        expected[[4, 1, 0]] = 1.0
+    elif form == "gather":
+        expected[:, :, cols] = x
+    elif form == "shared":
+        # One load is indexed by plane for the value and by column for
+        # the mask. The extra table element is outside the index slice.
+        expected[:, :, cols] = torch.where(x > 3, x.T[:, :, None], 0.0)
+        cols = torch.cat((cols, cols[:1]))
+    elif form == "product":
+        expected[:, :, cols] = x.T[:, :, None] * x
+    elif form == "expanded":
+        # The expand fixes the symbolic block to four. The position of
+        # the loaded index survives the partial slice and subtraction.
+        expected[:, :, 3 - cols] = x.T[:, :, None] * x
+    elif form == "comparison":
+        planes = x.T[:, :, None]
+        expected[:, :, cols] = torch.where(x > planes, planes, 0.0)
+    elif form == "per_row":
+        # Each row skips a different column of the destination.
+        rows = torch.arange(x.size(0), dtype=torch.int32)[:, None]
+        cols = (cols + rows) % (width + 1)
+        out = torch.zeros(width, 8, width + 1)
+        expected = out.clone()
+        values = x.flip(0).T[:, :, None]
+        expected[:, rows, cols] = torch.where(values > 3, values + 1, 0.0)
+    elif form == "masked_load":
+        expected[:] = torch.where(x > 3, x, 0.0).T[:, :, None]
+    else:
+        expected.fill_(1.0)
+    args = (cols, x, out, form)
+    kernel = (
+        _store_at_sliced_columns
+        if static
+        else helion.kernel(
+            _store_at_sliced_columns.fn,
+            backend="cute",
+            static_shapes=False,
+            autotune_effort="none",
+        )
+    )
+    bound = cpu_bind(kernel, args)
+    run = execute_thread_program(
+        bound.to_code(bound.config_spec.default_config()), args
+    )
+    torch.testing.assert_close(out, expected)
+    expected_writes = (
+        expected.numel() if form == "masked_load" else int(expected.count_nonzero())
+    )
+    assert len(run.stored) == expected_writes
+    assert all(len(writes) == 1 for writes in run.stored.values())
+
+
+@pytest.mark.parametrize("static", [True, False])
+def test_plane_store_does_not_repeat_a_lane_reduction(static: bool) -> None:
+    @helion.kernel(backend="cute", static_shapes=static, autotune_effort="none")
+    def scatter(
+        x: torch.Tensor,
+        y: torch.Tensor,
+        cols: torch.Tensor,
+        out: torch.Tensor,
+        totals: torch.Tensor,
+    ) -> None:
+        for row in hl.tile(x.size(0)):
+            totals[row] = y[row, :].sum(-1)
+            out[:, row, cols[:]] = x[row, :].T[:, :, None]
+
+    x = torch.arange(1.0, 16.0).view(3, 5)
+    y = x + 1
+    cols = torch.arange(5, dtype=torch.int32).roll(1)
+    out = x.new_zeros(5, 3, 5)
+    totals = x.new_zeros(3)
+    args = (x, y, cols, out, totals)
+    bound = cpu_bind(scatter, args)
+    # Give each reduction thread multiple lanes to fold.
+    config = helion.Config(block_sizes=[1], num_threads=[1, 2])
+    run = execute_thread_program(bound.to_code(config), args)
+    torch.testing.assert_close(totals, y.sum(-1))
+    torch.testing.assert_close(out, x.T[:, :, None].expand_as(out))
+    assert len(run.stored) == out.numel() + totals.numel()
+    assert all(len(writes) == 1 for writes in run.stored.values())
+
+
+def test_plane_store_follows_a_host_computed_width_across_buckets() -> None:
+    @helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+    def scatter(x: torch.Tensor) -> torch.Tensor:
+        width = max(x.shape, (1, 2))[1]
+        cols = torch.arange(width, dtype=torch.int32, device=x.device)
+        values = x.new_ones((2, width))
+        out = x.new_zeros((width, 2, width))
+        for row in hl.tile(2, block_size=1):
+            out[:, row, cols[:]] = values[row, :].T[:, :, None]
+        return out
+
+    bound = cpu_bind(scatter, (torch.empty(2, 3),))
+    source = bound.to_code(bound.config_spec.default_config())
+    # A computed extent may grow past the four lanes of the binding.
+    for width in (6, 2):
+        run = execute_thread_program(source, (torch.empty(2, width),))
+        expected = torch.ones(width, 2, width)
+        torch.testing.assert_close(run.result, expected)
+        assert len(run.stored) == expected.numel()
+        assert all(len(writes) == 1 for writes in run.stored.values())
+
+
+def test_loaded_index_is_bounded_beside_unequal_slices() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def scatter(cols: torch.Tensor, out: torch.Tensor) -> None:
+        for row in hl.tile(out.size(1)):
+            out[:, row, :, cols[:]] = 1.0
+
+    cols = torch.tensor([-1, 3, 2**32 + 2, 0])
+    out = torch.zeros(4, 3, 5, 4)
+    args = (cols, out)
+    bound = cpu_bind(scatter, args)
+    expected = out.clone()
+    expected[:, :, :, [3, 0]] = 1.0
+    run = execute_thread_program(
+        bound.to_code(bound.config_spec.default_config()), args
+    )
+    torch.testing.assert_close(out, expected)
+    assert len(run.stored) == int(expected.count_nonzero())
+    assert all(len(writes) == 1 for writes in run.stored.values())
+
+
+@pytest.mark.parametrize("when", ["before", "between", "after"])
+def test_plane_store_keeps_the_loaded_value_across_a_write(when: str) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def scatter(
+        x: torch.Tensor, cols: torch.Tensor, out: torch.Tensor, change: hl.constexpr
+    ) -> None:
+        for row in hl.tile(x.size(0)):
+            if change == "before":
+                x[row, :] = x[row, :] + 1
+            values = x[row, :]
+            if change == "between":
+                x[row, :] = 0.0
+            out[:, row, cols[:]] = values.T[:, :, None]
+            if change == "after":
+                x[row, :] = 0.0
+
+    # Each lane loads one plane. Reading all planes from x for every
+    # column would mix the rows observed by different serial lanes.
+    x = torch.arange(1.0, 16.0).view(3, 5)
+    out = x.new_zeros(5, 3, 5)
+    args = (x, torch.arange(5).roll(1), out, when)
+    expected = x + 1 if when == "before" else x.clone()
+    bound = cpu_bind(scatter, args)
+    config = helion.Config(block_sizes=[1], num_threads=[1, 2])
+    run = execute_thread_program(bound.to_code(config), args)
+    torch.testing.assert_close(out, expected.T[:, :, None].expand_as(out))
+    torch.testing.assert_close(x, expected if when == "before" else torch.zeros_like(x))
+    assert len(run.stored) == out.numel() + x.numel()
+    assert all(len(writes) == 1 for writes in run.stored.values())
+
+
+def test_plane_store_cannot_reread_an_alias_of_its_destination() -> None:
+    out = torch.ones(4, 3, 4)
+    args = (torch.arange(4), out[0], out, "planes")
+    bound = cpu_bind(_store_at_sliced_columns, args)
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="needs independent coordinates"
+    ):
+        bound.to_code(bound.config_spec.default_config())
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _square_with_mask(x: torch.Tensor, out: torch.Tensor) -> None:
     for a in hl.tile(x.size(0)):
         hl.store(
@@ -1234,3 +1516,55 @@ def test_repeated_slices_before_a_gathered_trailing_slice() -> None:
     assert "for slice_lane" in code and "for slice_idx" in code
     bound.compile_config(config)(table, rows, out)
     torch.testing.assert_close(out, table[rows[:, :, None]].expand_as(out))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _stack_columns(x: torch.Tensor, dim: hl.constexpr) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for r in hl.tile(x.size(0)):
+        columns = [x[r, x.size(1) - j - 1] for j in hl.static_range(x.size(1))]
+        if dim == 0:
+            out[r, :] = torch.stack(columns, dim=0).permute(1, 0)
+        else:
+            out[r, :] = torch.stack(columns, dim=dim)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("rows", "cols", "dim"),
+    [(4, 4, 1), (8, 8, -1), (16, 16, 1), (4, 4, 0), (3, 4, 1), (32, 4, 1)],
+)
+def test_stack_selects_by_the_stored_column(rows: int, cols: int, dim: int) -> None:
+    # Non-unit column stride keeps the loads scalar for the thread model.
+    x = torch.arange(float(rows * cols)).view(cols, rows).T
+    args = (x, dim)
+    code = cpu_bind(_stack_columns, args).to_code()
+    result, stored, _ = execute_thread_program(code, args)
+    torch.testing.assert_close(result, x.flip(1))
+    assert len(stored) == x.numel() and all(len(v) == 1 for v in stored.values())
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_stack_selects_by_the_stored_column_cuda() -> None:
+    x = torch.arange(64.0, device=DEVICE).view(8, 8)
+    torch.testing.assert_close(_stack_columns(x, 1), x.flip(1))
+
+
+def test_stack_selects_by_the_position_of_an_index_range() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def reverse_columns(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for r in hl.tile(x.size(0)):
+            # The range is emitted after the stack. Select the member by
+            # its position before subtracting it from the last column.
+            out[r, 3 - hl.arange(4)] = torch.stack(
+                [x[r, 0], x[r, 1], x[r, 2], x[r, 3]], dim=1
+            )
+        return out
+
+    x = torch.arange(16.0).view(4, 4).T
+    code = cpu_bind(reverse_columns, (x,)).to_code()
+    result, stored, _ = execute_thread_program(code, (x,))
+    torch.testing.assert_close(result, x.flip(1))
+    assert len(stored) == x.numel() and all(len(v) == 1 for v in stored.values())

@@ -30,6 +30,7 @@ from contextlib import contextmanager
 import functools
 import inspect
 from itertools import combinations
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -430,7 +431,7 @@ def test_dependent_sums_require_a_proven_hand_back(
 ) -> None:
     # These statements belong to no kernel, so the guard, which looks at a kernel's
     # accesses, is set aside.
-    monkeypatch.setattr(split, "_indexes_by_a_static_size", lambda: False)
+    monkeypatch.setattr(split, "_has_unproven_static_index", lambda: False)
     body = _interchange(
         _mutated(
             "result = scale * (product - reduced)",
@@ -2648,18 +2649,48 @@ def test_dependent_sums_match_eager() -> None:
         ("_sums_of_rows_at_a_range", (5, 3, 64), 2, 1),
     ],
 )
-def test_dependent_sums_decline_an_index_of_static_size(
+def test_dependent_sums_mask_an_index_of_static_size(
     name: str, shape: tuple[int, int, int], vec: int, grid: int | None
 ) -> None:
     args = torch.empty(shape), torch.empty(128 * 5 * 3 + 34**3)
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
         bound = _KERNELS[name]._bind_isolated(args)
         if grid is None:
+            # A fully static factory lost its extent during typing. Its 128
+            # lanes cannot be masked to 96 at an access.
             config = helion.Config(num_threads=[32], cute_vector_widths=[vec, 1, 1])
-        else:
-            config = _vector_row(bound, 32, vec, grid=grid)
-        with pytest.raises(exc.BackendUnsupported, match="standalone call has side"):
-            bound.to_code(config)
+            with pytest.raises(
+                exc.BackendUnsupported, match="standalone call has side"
+            ):
+                bound.to_code(config)
+            return
+        code = bound.to_code(_vector_row(bound, 32, vec, grid=grid))
+    assert "sum_2_lane_acc" in code and "acc_lane_next.append(acc)" in code
+    if name == "_sums_of_rows_stored_at_a_range":
+        assert re.search(r"if mask_1 and mask_0:\s+\(flat\.iterator", code), code
+    elif name == "_sums_of_rows_of_one_element":
+        assert "cutlass.Float32(v) if mask_1 else" in code
+    elif name == "_sums_of_rows_added_at_a_range":
+        assert "if reduction_lane_base_1" in code and "< 96:" in code
+    elif shape[-1] == 96:
+        assert any(
+            "_cute_load_v32b_if(flat.iterator" in line and "< 96" in line
+            for line in code.splitlines()
+        ), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_dependent_sums_at_a_static_range_match_eager() -> None:
+    flat = torch.randint(-2, 3, (5, 3, 128), device=DEVICE).float()
+    v = flat[:, :, :96]
+    x = torch.empty_like(v)
+    args = (x, flat.flatten())
+    bound = _KERNELS["_sums_of_rows_at_a_range"].bind(args)
+    partial = bound.compile_config(_vector_row(bound, 32, 8))(*args)
+    z = v - v.sum(-1, keepdim=True)
+    torch.testing.assert_close(x, z - z.sum(-1, keepdim=True), rtol=0, atol=0)
+    torch.testing.assert_close(partial, z.sum(1), rtol=0, atol=0)
 
 
 def _seeds(bound: BoundKernel) -> list[helion.Config]:

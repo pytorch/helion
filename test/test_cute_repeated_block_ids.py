@@ -15,6 +15,7 @@ from helion._compiler.cute import memory_ops
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -702,8 +703,8 @@ def _loaded_row_beside_a_view(data: torch.Tensor, rows: torch.Tensor) -> torch.T
     out = torch.zeros([m, 2 * m, 4], device=data.device, dtype=data.dtype)
     copy = torch.zeros_like(data)
     for tile_m in hl.tile(m):
-        # A range read through a ``view``: the lane model of free ranges
-        # does not cover this kernel.
+        # A range read through a view prevents the broadcast-store
+        # rewrite from reindexing another load.
         seen = hl.load(data, [tile_m, hl.arange(4)])
         hl.store(copy, [tile_m, hl.arange(4)], seen.view(seen.size(0), 4))
         index = rows[tile_m]
@@ -849,6 +850,19 @@ def test_the_proof_of_one_element_looks_at_a_shared_value_once(
 
 
 @skipIfRefEager("generates code")
+def test_loaded_row_beside_a_view_at_one_row_per_block() -> None:
+    x = torch.arange(40.0).view(10, 4)
+    rows = torch.arange(10).flip(0)
+    args = x, rows
+    code = _broadcast_row_code(_loaded_row_beside_a_view, 1, args)
+    # One write per element of the copy and one per scattered column.
+    actual, _ = execute_pointwise_thread_program(code, args, expected_writes=80)
+    expected = torch.zeros_like(actual)
+    expected[torch.arange(10), rows] = x[0]
+    torch.testing.assert_close(actual, expected)
+
+
+@skipIfRefEager("generates code")
 def test_a_broadcast_store_of_loaded_columns_compares_the_ranges() -> None:
     # The value has no dim on the tile's entry, and its dim along the range
     # stands against the store's range.  Read by position, the store's index
@@ -867,19 +881,11 @@ def test_a_broadcast_store_of_loaded_columns_compares_the_ranges() -> None:
 
 
 @skipIfRefEager("generates code")
-def test_a_broadcast_store_of_loaded_columns_outside_the_lane_model_is_refused() -> (
-    None
-):
-    # The store takes the coordinate of the columns' load.  In a kernel that
-    # the lane model of free ranges does not cover, that range gets its
-    # thread axis by its size, which at a block of 4, 8 and 16 is the row
-    # tile's: the columns then walk the tile (123, 219 and 363 of 968
-    # elements wrong with 11 rows).  The store is refused in such a kernel,
-    # whatever index tensor it has on the columns' dim: another range like
-    # the load's, the load's own range (one coordinate for both does not
-    # move it off the tile's axis), or one index tensor of two dims; and
-    # also where the columns are as long as the tiled dim (four rows), which
-    # makes them no dim of the tile.
+def test_realigning_loaded_columns_without_a_whole_index_proof_is_refused() -> None:
+    # Rewriting a store over a reused tile requires the stronger proof
+    # that the load's whole index can stand for the store's. Placing the
+    # column range does not establish that. Keep the refusal for each
+    # index form and where the columns are as long as the row tile.
     square = (torch.empty(4, 4), torch.zeros(4, dtype=torch.int32))
     with_line = (*_ROW_STORE_ARGS, torch.empty(4))
     for kernel, block, args in (
@@ -1035,10 +1041,8 @@ def test_a_broadcast_store_through_one_of_two_index_tensors_of_a_dim_is_refused(
     # The store is refused through the second of the two and through the
     # first.  As one loop the store through the first, two plain ranges,
     # differs from reference mode in 864 of 6,400 elements at a block of 4
-    # and in 1,632 at 8.  (At these blocks, multiples of the ranges' length,
-    # each range takes the tile's thread axis by its size and the store's
-    # walk is asked; at a block of 1 or 2 the two would get a thread axis
-    # each, and the ranges' own lowering refuses the pair.)
+    # and in 1,632 at 8. The ranges now keep their own coordinate
+    # even at those blocks, so the paired-index check runs first.
     args = (torch.empty(10, 8, 4, 4), _ROW_STORE_ARGS[1])
     for kernel in (
         _store_through_one_of_two_ranges_of_a_dim,
@@ -1048,7 +1052,7 @@ def test_a_broadcast_store_through_one_of_two_index_tensors_of_a_dim_is_refused(
         for block in (4, 8):
             with pytest.raises(
                 helion.exc.BackendUnsupported,
-                match="whose index tensor differs from the loaded value's",
+                match="run along one dim of the shape they broadcast to",
             ):
                 _broadcast_row_code(kernel, block, args)
 

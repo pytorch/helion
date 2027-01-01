@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 
+from ..compile_environment import CompileEnvironment
 from .state import cute_codegen_state
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .thread_budget import check_thread_limit
@@ -111,7 +112,7 @@ def _arange_needs_lane_loop(
     if cg.current_grid_state is None:
         return False
     # A mutually-exclusive branch reuse never grows the budget, so prefer it.
-    if _mutually_exclusive_axis(cg, size) is not None:
+    if _mutually_exclusive_axis(cg, key, size) is not None:
         return False
     used_axes = _strategy_thread_axes(cg)
     used_axes.update(cute_codegen_state(cg).synthetic_arange_axes.values())
@@ -158,13 +159,28 @@ def _allocate_arange_lane_loop(
     )
     grid_state = cg.current_grid_state
     if grid_state is not None:
-        grid_state.add_lane_loop(-1, lane_var, lane_extent)
+        # A free position may need a serial loop beside a reduction
+        # that already uses several lanes per thread. The reduction's
+        # loop must stay inside it so the lane split can fold that row.
+        env = CompileEnvironment.current()
+        position = next(
+            (
+                i
+                for i, (lane, _) in enumerate(grid_state.lane_loops)
+                if any(
+                    block >= 0 and env.block_sizes[block].reduction
+                    for block in grid_state.lane_loop_block_ids.get(lane, ())
+                )
+            ),
+            None,
+        )
+        grid_state.add_lane_loop(-1, lane_var, lane_extent, position=position)
     if nt > 1 and axis < 3:
         state.synthetic_arange_axes[key] = axis
         state.synthetic_arange_axis_sizes[axis] = max(
             state.synthetic_arange_axis_sizes.get(axis, 1), nt
         )
-        _record_arange_axis_branch_path(cg, axis)
+        _record_arange_axis_branch_path(cg, key, axis)
         cg._record_active_thread_axis_sizes()
         coord = (
             f"(cutlass.Int32(cute.arch.thread_idx()[{axis}])"
@@ -181,11 +197,8 @@ def allocate_arange_axis(cg: GenerateAST, key: tuple[object, ...], size: int) ->
 
     A free ``hl.arange(n)`` used directly as a load/store index is not
     bound to any tile/reduction/grid block id, so it has no strategy
-    thread axis. We map each distinct arange onto its own CUDA thread
-    axis: thread ``thread_idx()[axis]`` holds element ``axis``. Arange dims
-    that share the same ``key`` (same length/start/step) describe the same
-    logical lane and reuse the same axis so a value loaded on a lane is
-    stored back on that lane.
+    thread axis. Ranges with the same positional key reuse one axis
+    so a value loaded on a lane is stored back on that lane.
 
     The chosen axis follows any thread axes already claimed by real tile
     strategies (so an ``hl.arange`` mixed with an ``hl.tile`` index does
@@ -198,7 +211,7 @@ def allocate_arange_axis(cg: GenerateAST, key: tuple[object, ...], size: int) ->
         state.synthetic_arange_axis_sizes[existing] = max(
             state.synthetic_arange_axis_sizes.get(existing, 1), size
         )
-        _record_arange_axis_branch_path(cg, existing)
+        _record_arange_axis_branch_path(cg, key, existing)
         cg._record_active_thread_axis_sizes()
         return existing
     # Reuse a synthetic axis from a mutually-exclusive control-flow branch:
@@ -207,13 +220,13 @@ def allocate_arange_axis(cg: GenerateAST, key: tuple[object, ...], size: int) ->
     # at the same time, so they may share one thread axis (size = max). This
     # keeps the joint thread budget bounded for branch-by-grid kernels whose
     # branches each use a distinct free ``hl.arange``.
-    shared = _mutually_exclusive_axis(cg, size)
+    shared = _mutually_exclusive_axis(cg, key, size)
     if shared is not None:
         state.synthetic_arange_axes[key] = shared
         state.synthetic_arange_axis_sizes[shared] = max(
             state.synthetic_arange_axis_sizes.get(shared, 1), size
         )
-        _record_arange_axis_branch_path(cg, shared)
+        _record_arange_axis_branch_path(cg, key, shared)
         cg._record_active_thread_axis_sizes()
         return shared
     used_axes = _strategy_thread_axes(cg)
@@ -228,16 +241,28 @@ def allocate_arange_axis(cg: GenerateAST, key: tuple[object, ...], size: int) ->
     )
     state.synthetic_arange_axes[key] = axis
     state.synthetic_arange_axis_sizes[axis] = size
-    _record_arange_axis_branch_path(cg, axis)
+    _record_arange_axis_branch_path(cg, key, axis)
     cg._record_active_thread_axis_sizes()
     return axis
 
 
-def _record_arange_axis_branch_path(cg: GenerateAST, axis: int) -> None:
+def _arange_branch_path(
+    cg: GenerateAST, key: tuple[object, ...]
+) -> list[tuple[int, int]]:
+    state = cute_codegen_state(cg)
+    lanes = state.free_arange_lanes
+    if lanes is not None and len(key) == 2:
+        return lanes.branch_path(key[0], state.branch_path)
+    return list(state.branch_path)
+
+
+def _record_arange_axis_branch_path(
+    cg: GenerateAST, key: tuple[object, ...], axis: int
+) -> None:
     """Remember the current branch path for an arange mapped onto ``axis``."""
     state = cute_codegen_state(cg)
     paths = state.synthetic_arange_axis_branch_paths.setdefault(axis, [])
-    current = list(state.branch_path)
+    current = _arange_branch_path(cg, key)
     if current not in paths:
         paths.append(current)
 
@@ -260,7 +285,9 @@ def record_strategy_axis_branch_path(cg: GenerateAST, axis: int) -> None:
         paths.append(current)
 
 
-def _mutually_exclusive_axis(cg: GenerateAST, size: int) -> int | None:
+def _mutually_exclusive_axis(
+    cg: GenerateAST, key: tuple[object, ...], size: int
+) -> int | None:
     """Find a thread axis whose every recorded use is in a branch that can
     never co-execute with the current branch path, so it can be safely reused.
 
@@ -275,7 +302,9 @@ def _mutually_exclusive_axis(cg: GenerateAST, size: int) -> int | None:
     state = cute_codegen_state(cg)
     if not state.branch_path:
         return None
-    current = list(state.branch_path)
+    current = _arange_branch_path(cg, key)
+    if not current:
+        return None
     candidate_axes = (
         state.synthetic_arange_axis_branch_paths.keys()
         | state.strategy_axis_branch_paths.keys()

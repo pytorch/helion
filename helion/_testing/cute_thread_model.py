@@ -44,6 +44,7 @@ import inspect
 import itertools
 import math
 import operator
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -51,7 +52,8 @@ from typing import NamedTuple
 
 import torch
 
-from helion._compiler.cute.thread_budget import checked_thread_block_dims
+from .._compiler.cute.thread_budget import checked_thread_block_dims
+from .cute_cta_emulator import _numeric_extremum
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -356,6 +358,7 @@ def execute_thread_program(
         block: tuple[int, ...],
     ) -> None:
         launches.append((tuple(grid), tuple(block)))
+        current["block_dim"] = (*block, *((1,) * (3 - len(block))))
         args = [
             TensorArgument(arg) if isinstance(arg, torch.Tensor) else arg
             for arg in arguments
@@ -397,6 +400,7 @@ def execute_thread_program(
                 running = waiting
 
     body: list[ast.stmt] = []
+    source_module = None
     for node in _Barriers().visit(ast.parse(source)).body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             # The wrapper qualifies shadowed builtins (including errors
@@ -405,6 +409,12 @@ def execute_thread_program(
                 alias.name == "builtins" for alias in node.names
             ):
                 body.append(node)
+            elif isinstance(node, ast.Import):
+                # The wrapper reads kernel globals from the defining module.
+                # Only use the already loaded module, as for torch itself.
+                for alias in node.names:
+                    if alias.asname == "_source_module":
+                        source_module = sys.modules.get(alias.name)
             continue
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
@@ -412,6 +422,8 @@ def execute_thread_program(
     namespace: dict[str, Any] = {
         "torch": torch,
         "operator": operator,
+        "_source_module": source_module,
+        "_cute_numeric_extremum": _numeric_extremum,
         "_cute_python_mod": operator.mod,
         "_cute_checked_block_dims": checked_thread_block_dims,
         "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
@@ -426,6 +438,7 @@ def execute_thread_program(
         "cute": SimpleNamespace(
             arch=SimpleNamespace(
                 block_idx=lambda: current["block"],
+                block_dim=lambda: current["block_dim"],
                 thread_idx=lambda: current["thread"],
                 atomic_add=atomic_add,
             ),

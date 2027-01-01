@@ -52,21 +52,22 @@ class CuteSortableLoad:
 class CuteScalarLoadSite:
     """Address pieces of a lowered scalar load.
 
-    Recorded on the load's fx node so ``hl.split`` can re-read the same tile
-    at other block-local coordinates instead of staging it in shared memory.
+    Recorded on the load's FX node so a split or store can re-read
+    the same tile at other coordinates.
     """
 
     tensor_name: str
     index_exprs: tuple[str, ...]
     mask_expr: str | None
     # ``mask_expr`` folds in ``hl.load(..., extra_mask=...)`` evaluated at this
-    # thread's own coordinates; it cannot be re-evaluated at another element.
+    # thread's own coordinates. Another element needs its own mask.
     has_extra_mask: bool
     eviction_suffix: str
     # Per load-output dim: ``(tensor_dim, block_id)``; ``None`` for a new unit
     # axis from a ``None`` subscript. ``block_id`` is ``None`` when the dim's
     # address is not a block index (partial slice, size-1 tensor dim, ...).
-    output_dims: tuple[tuple[int, int | None] | None, ...]
+    # A gather with slices has no mapping for the whole tile.
+    output_dims: tuple[tuple[int, int | None] | None, ...] | None
 
 
 CUTE_SCALAR_LOAD_SITE_META = "cute_scalar_load_site"

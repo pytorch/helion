@@ -1393,12 +1393,10 @@ class HelionScheduling(SIMDScheduling):
             #     rdim = hl.zeros([tile_x, 512]).size(1)
             #     tmp4 = tmp2 + tmp3  # tmp0 * 512.0 + 0.0
             #     out1[hl.arange(rdim) + 512*tmp5.reshape([tile_x, 1])] = ...
-            # Without a reduction, the CuTe backend has no threads for hl.arange(512) in
-            # a store. For a tile_x of 1024 rows it takes the range for
-            # tile_x.index // 2, and each row stores one element (KNOWN_GAPS.md,
-            # cute-free-range-matched-to-a-tile-by-size). It refuses an hl.atomic_add()
-            # at such an index. So the sum stays a reduction, and comparisons keep the r
-            # that gives it threads.
+            # Keep the reduction's threads for this scatter. CuTe can assign
+            # an independent coordinate to a free range in a store, but an
+            # hl.atomic_add at such an index still requires the reduction
+            # axis. Comparisons keep the r that gives it threads as well.
             kernel_kwargs = {
                 **kernel_kwargs,
                 "keeps_reductions": True,

@@ -11,6 +11,7 @@ from helion._compiler.cute.static_indexing import shape_only_indices
 from helion._compiler.cute.static_indexing import static_tensor_index
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_static_indexing import shape_only_view
 from helion._testing.cute_static_indexing import static_index_full_axis
 from helion._testing.cute_static_indexing import static_index_full_axis_first
 from helion._testing.cute_static_indexing import static_index_full_axis_identity
@@ -20,6 +21,7 @@ from helion._testing.cute_static_indexing import static_index_register
 from helion._testing.cute_static_indexing import static_index_select
 from helion._testing.cute_static_indexing import static_index_shape_only
 from helion._testing.cute_static_indexing import static_index_tree
+from helion._testing.cute_thread_model import execute_thread_program
 
 pytestmark = pytest.mark.cpu_only
 
@@ -137,10 +139,10 @@ def test_static_views_do_not_fall_back_to_unproved_scalar_coordinates(kernel):
 
 @pytest.mark.parametrize("select_singleton,width", [(False, 8), (True, 1)])
 def test_shape_only_static_views_render_without_complete_owner(select_singleton, width):
+    values = torch.arange(3 * width, dtype=torch.float32).view(3, width) - 7
+    args = (values, select_singleton)
     with cpu_render_target(fake_device_sm_count=148):
-        bound = cpu_bind(
-            static_index_shape_only, (torch.empty(3, width), select_singleton)
-        )
+        bound = cpu_bind(static_index_shape_only, args)
         with (
             patch(
                 "helion._compiler.cute.computed_fragment.computed_fragment_supported",
@@ -153,6 +155,10 @@ def test_shape_only_static_views_render_without_complete_owner(select_singleton,
         ):
             source = bound.to_code(bound.config_spec.default_config())
     assert "fragment_smem" not in source
+    run = execute_thread_program(source, args)
+    torch.testing.assert_close(run.result, shape_only_view(*args), rtol=0, atol=0)
+    assert len(run.stored) == values.numel()
+    assert all(len(writes) == 1 for writes in run.stored.values())
 
 
 def test_static_indexing_preserves_register_coordinate_owner():
