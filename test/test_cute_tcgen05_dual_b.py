@@ -13,6 +13,8 @@ pre-activations, and 1-CTA decode + split-K.
 from __future__ import annotations
 
 import ast
+import re
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -26,8 +28,15 @@ from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import require_blackwell_tcgen05_runtime
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion._testing.cute_offline import compile_offline
+from helion._testing.cute_sass import skip_unless_nvdisasm_runs
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from helion.runtime.kernel import BoundKernel
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -2563,3 +2572,93 @@ def test_dual_b_swapped_fp32_smem_cap_strict_c4_and_chunk_scalar_readonly() -> N
             )
         )
         assert b_mut.config_spec._cute_tcgen05_config.dual_b_count == 1
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none", fast_math=True)
+def _glu_silu_beside_a_matrix(
+    x: torch.Tensor,
+    wg: torch.Tensor,
+    wu: torch.Tensor,
+    bias: torch.Tensor,
+    residual: torch.Tensor,
+) -> torch.Tensor:
+    m, k = x.size()
+    n = wg.size(0)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        gate = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        up = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            rows = x[tile_m, tile_k]
+            gate = torch.addmm(gate, rows, wg[tile_n, tile_k].T)
+            up = torch.addmm(up, rows, wu[tile_n, tile_k].T)
+        gate = gate + bias[tile_n].to(torch.float32)
+        res = residual[tile_m, tile_n].to(torch.float32)
+        out[tile_m, tile_n] = (F.silu(gate) * up + res).to(x.dtype)
+    return out
+
+
+# Outputs whose rows or columns end inside a tile, the tile and the CTAs of a seed, and
+# how a thread loads what it has of a row: eight columns, or two of a tile of 64 rows.
+TILES_BESIDE_A_MATRIX = {
+    "one CTA": (1000, 1000, [128, 64, 64], 1, "LDG.E.128"),
+    "a pair": (512, 1000, [256, 128, 64], 2, "LDG.E.128"),
+    "a pair of 128 rows": (100, 1000, [128, 64, 64], 2, "LDG.E.128"),
+    "one CTA of 64 rows": (100, 1000, [64, 64, 64], 1, "LDG.E"),
+}
+
+
+def _seed_beside_a_matrix(bound: BoundKernel, name: str) -> helion.Config:
+    _, _, tile, ctas, _ = TILES_BESIDE_A_MATRIX[name]
+    seeds = [
+        seed
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.block_sizes == tile and seed.config["tcgen05_cluster_m"] == ctas
+    ]
+    assert seeds, f"no seed of {tile} on {ctas} CTAs"
+    return seeds[0]
+
+
+@pytest.mark.parametrize("name", TILES_BESIDE_A_MATRIX)
+def test_a_tile_that_an_edge_cuts_loads_a_matrix_in_packets(
+    name: str, tmp_path: Path
+) -> None:
+    """An edge cuts the last tiles of the output. So every tile loaded bias[tile_n] and
+    residual[tile_m, tile_n] two bytes at a time."""
+    m, n, (rows, *_), _, load = TILES_BESIDE_A_MATRIX[name]
+    x, w, residual = (
+        torch.empty(size, dtype=torch.bfloat16) for size in ((m, 512), (n, 512), (m, n))
+    )
+    args = x, w, torch.empty_like(w), residual[0].clone(), residual
+    with gb300_target(), forbid_cuda_work():
+        bound = _glu_silu_beside_a_matrix._bind_isolated(args)
+        code = bound.to_code(_seed_beside_a_matrix(bound, name))
+    # Each of the two has packets, and single elements for a subtile that is cut. The
+    # rows are asked for only if they cut a tile.
+    whole = rf"if (.* < cutlass\.Int32\({n}\)):\n *cute\.autovec_copy\("
+    tests = re.findall(whole, code)
+    assert len(tests) == 2
+    assert sum(" and " in test for test in tests) == (m % rows != 0)
+    assert code.count("for _aux_k in cutlass.range_constexpr(") == 2
+    skip_unless_nvdisasm_runs()
+    sass = compile_offline(bound, args, code, tmp_path).sass
+    assert sass is not None
+    assert re.findall(r"\bLDG\.\S+", sass).count(load) >= 4
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("name", TILES_BESIDE_A_MATRIX)
+def test_a_matrix_beside_tiles_that_an_edge_cuts_sm100(name: str) -> None:
+    require_blackwell_tcgen05_runtime()
+    (m, n, *_), k = TILES_BESIDE_A_MATRIX[name], 512
+    x = torch.randn(m, k, device=DEVICE).bfloat16()
+    wg, wu = (torch.randn(n, k, device=DEVICE).bfloat16() / 16 for _ in range(2))
+    # (its rows are 1088 elements apart)
+    residual = torch.randn(m, 1088, device=DEVICE).bfloat16()[:, :n]
+    bias = torch.randn(n, device=DEVICE).bfloat16()
+    args = x, wg, wu, bias, residual
+    gate, up = (x.float() @ w.float().T for w in (wg, wu))
+    want = (F.silu(gate + bias.float()) * up + residual.float()).bfloat16()
+    bound = _glu_silu_beside_a_matrix._bind_isolated(args)
+    kernel = bound.compile_config(_seed_beside_a_matrix(bound, name))
+    torch.testing.assert_close(kernel(*args), want, rtol=0.02, atol=0.02)
