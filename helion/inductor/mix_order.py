@@ -39,6 +39,7 @@ from .support import MIX_ORDER_PLAN
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from torch._inductor.dependencies import Dep
     from torch._inductor.ir import ComputedBuffer
     from torch._inductor.scheduler import BaseSchedulerNode
     from torch._inductor.scheduler import Scheduler
@@ -92,22 +93,19 @@ def loop_term(node: SchedulerNode) -> SchedulerNode:
     return term
 
 
-def _bytes_in_loop(rows: BaseSchedulerNode, term: SchedulerNode) -> int:
-    """Of the arrays of [x, r] that `term` reads, those that the loop of `rows` loads
-    or computes at the same index."""
-    found = {
-        dep.normalize()
-        for dep in rows.read_writes.reads_and_writes()
-        if isinstance(dep, MemoryDep)
-    }
+def _accesses(deps: Iterable[Dep]) -> set[Dep]:
+    """`deps` in a form that is equal for the same elements of an array in one order."""
+    return {dep.normalize() for dep in deps if isinstance(dep, MemoryDep)}
+
+
+def _arrays(term: SchedulerNode) -> list[tuple[Dep, int]]:
+    """The arrays of [x, r] that `term` reads, as _accesses(), and their bytes."""
     size = sympy_product(term.get_ranges()[0])
-    return sum(
-        rows.scheduler.dep_size_hint(dep)
+    return [
+        (dep.normalize(), term.scheduler.dep_size_hint(dep))
         for dep in term.read_writes.reads
-        if isinstance(dep, MemoryDep)
-        and dep.get_numel() == size
-        and dep.normalize() in found
-    )
+        if isinstance(dep, MemoryDep) and dep.get_numel() == size
+    ]
 
 
 def _in_one_kernel(
@@ -263,14 +261,20 @@ def join_sums_over_x(
         # sizes, PyTorch 2.16 raises an error for the question below.
         and not MixOrderReduction.is_split_reduction(node)
     }
+    # What each loop over rows loads or computes, once for all sums.
+    accesses = {rows: _accesses(rows.read_writes.reads_and_writes()) for rows in joined}
     for node in sums:
         term = loop_term(node)
+        arrays = _arrays(term)
         most, best = 0, None
-        for rows in joined:
-            if not MixOrderReduction.has_mix_reduction_orders(rows, node):
-                continue
-            shared = _bytes_in_loop(rows, term)
-            if shared > most and _can_join(rows, node, term):
+        for rows, found in accesses.items():
+            # What the loop loads or computes at the index where `term` reads it.
+            shared = sum(size for dep, size in arrays if dep in found)
+            if (
+                shared > most
+                and MixOrderReduction.has_mix_reduction_orders(rows, node)
+                and _can_join(rows, node, term)
+            ):
                 most, best = shared, rows
         if best is None:
             continue

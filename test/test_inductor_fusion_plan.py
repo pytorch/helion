@@ -24,9 +24,11 @@ if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
 
 from torch._inductor.custom_graph_pass import CustomSchedulerPass
+from torch._inductor.scheduler import Scheduler
 
 from helion.inductor import config as helion_config
 from helion.inductor import fusion_plan
+from helion.inductor import refusals
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -784,6 +786,95 @@ def test_a_run_leaves_nothing_behind() -> None:
     own, *ordered, again = runs
     assert again == own
     assert kept[0] in ordered and kept[0] != own
+
+
+def _sums_of_slices(x, w):
+    # Far from the last sum, and one kernel can still run the two.
+    first = x.sum(-1)
+    # Each two of these load one array, and no two can fuse.
+    slices = [part.sum(-1) for part in x.split(24, 1)]
+    y = x.relu()
+    # In one kernel once the loops of x.t() are turned.
+    turned = x.t() + 1, x * w
+    return first, *slices, *turned, y, (y * x).sum(0), x.sum(0)
+
+
+@pytest.mark.parametrize("backend", ["cute", "triton"])
+def test_the_runs_share_what_cannot_fuse(backend: str) -> None:
+    # Of each question, whether Inductor was asked.
+    asked: list[bool] = []
+    can_fuse = refusals.Refusals.can_fuse
+    fuse = fusion_plan.LeastTraffic.fuse
+
+    def checked(self, *nodes, **options):
+        ask, calls = self.ask, []
+
+        def asking(*args, **kwargs):
+            calls.append(args)
+            # A mixed pair asks about each of its sides.
+            with mock.patch.object(self, "ask", ask):
+                return ask(*args, **kwargs)
+
+        with mock.patch.object(self, "ask", asking):
+            answer = can_fuse(self, *nodes, **options)
+        asked.append(bool(calls))
+        if not calls:
+            assert answer is ask(*nodes, **options) is False
+        return answer
+
+    first: list[int] = []
+
+    def after_inductors_run(self, *args):
+        first.append(len(asked))
+        return fuse(self, *args)
+
+    def far(_self, node1, node2):
+        return abs(node1.min_order - node2.min_order) > 8
+
+    with (
+        mock.patch.object(refusals.Refusals, "can_fuse", checked),
+        mock.patch.object(fusion_plan.LeastTraffic, "fuse", after_inductors_run),
+        mock.patch.object(Scheduler, "are_long_distant_nodes", far),
+    ):
+        args = cuda_tensor(65536, 384), cuda_tensor(384)
+        _searched(_sums_of_slices, *args, backend=backend)
+    # The runs after Inductor's own have most answers from it.
+    later = asked[first[0] :]
+    assert later
+    assert sum(later) < 0.3 * len(later)
+
+
+def test_a_refusal_is_for_the_loops_that_were_asked_about() -> None:
+    # A pointwise node that can fuse keeps the loops that it takes for that, and the
+    # conditionals of a graph can move it (_with_conditionals_as_in()).
+    def fn(x, w):
+        y = x * w
+        return y, y.sum(-1), (y * x).sum(0)
+
+    numbers = []
+
+    def changed(_self, scheduler, unfused, nodes):
+        node, *_ = unfused.restore()
+        loops, place = node.snapshot_loop_state(), node.min_order
+
+        def number():
+            numbers.append(scheduler.can_fuse.__self__._loops(node))
+
+        number()
+        node.apply_new_loop_order([1, 0])
+        number()
+        node.restore_loop_state(loops)
+        node.min_order += 1
+        number()
+        node.min_order = place
+        number()
+        return scheduler.fuse_nodes(unfused.restore())
+
+    with mock.patch.object(fusion_plan.LeastTraffic, "fuse", changed):
+        _searched(fn, cuda_tensor(65536, 384), cuda_tensor(384))
+    first, turned, moved, again = numbers
+    assert first == again
+    assert len({first, turned, moved}) == 3
 
 
 def test_conditionals_keep_the_order_of_inductors_plan(plans) -> None:

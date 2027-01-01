@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from torch._inductor.tiling_utils import CoalesceVarAnalysis
 
     from ..fusion_plan import SchedulerState
+    from ..refusals import Refusals
 
 
 # On PyTorch 2.16 builds predating the row epilogue hook,
@@ -545,9 +546,9 @@ class HelionScheduling(SIMDScheduling):
         self._template_scheduling = TritonScheduling(scheduler)
         # For HelionKernel.partial_orders, by codegen_mix_order_reduction().
         self.partial_orders: dict[str, list[int]] = {}
-        # The nodes before the fusion, for fusion_plan.LeastTraffic, and the
-        # run that it is in.
-        self.unfused: SchedulerState | None = None
+        # The nodes before the fusion and what its runs share, for
+        # fusion_plan.LeastTraffic, and the run that it is in.
+        self.unfused: tuple[SchedulerState, Refusals] | None = None
         self.ordered_fusion: OrderedFusion | None = None
 
     @classmethod

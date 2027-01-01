@@ -44,9 +44,10 @@ Inductor, fx_passes/ marks the program's downcasts as they are traced
 HelionPostGradPass), lowering/ holds the lowerings it adds to user_lowerings,
 choices.py holds the heuristics Inductor asks while lowering, fusing and
 generating code (HelionChoices), fusion_plan.py runs the fusion in several orders
-and keeps the one that loads and stores the least, mix_order.py puts sums over x
-into the loop of a sum over r, and codegen/ turns the fused nodes into Helion
-kernels (HelionScheduling, HelionKernel, HelionOverrides)."""
+and keeps the one that loads and stores the least, refusals.py holds what these
+runs have in common, mix_order.py puts sums over x into the loop of a sum over r,
+and codegen/ turns the fused nodes into Helion kernels (HelionScheduling,
+HelionKernel, HelionOverrides)."""
 
 from __future__ import annotations
 

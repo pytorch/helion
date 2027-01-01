@@ -3613,6 +3613,16 @@ class HelionChoices(InductorChoices):
             return False
         if not HelionChoices.mix_order_candidates(node1, node2):
             return False
+        # Many pairs fail this in Inductor's check, which takes longer. A split has at
+        # least the x * r of its reduction. A dynamic size is left to that check, which
+        # adds a guard.
+        elements = math.prod(node1.group[1])
+        if (
+            isinstance(elements, sympy.Integer)
+            and elements < 5 * 2**20
+            and not inductor_config.triton.mix_order_reduction_non_strict_mode
+        ):
+            return False
         # Inductor's check before that, whose gate on the Triton backend
         # (_is_gpu_triton_backend()) is all that keeps it from Helion's
         # kernels.

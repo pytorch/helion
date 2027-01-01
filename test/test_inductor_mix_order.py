@@ -75,6 +75,17 @@ def _mixed(fn: Callable[..., object], *args: torch.Tensor, **options) -> list[st
     return [s for s in helion_sources(fn, *args, **options) if "ws[0, tile_y" in s]
 
 
+@pytest.mark.parametrize("backend", ["cute", "triton"])
+@pytest.mark.parametrize("small_too", [False, True])
+def test_inductors_pairs_need_a_large_array_by_default(backend, small_too) -> None:
+    def fn(x):
+        return x.sum(-1), x.sum(0)
+
+    options = {"triton.mix_order_reduction_non_strict_mode": small_too}
+    x = cuda_tensor(8192, 384)
+    assert bool(_mixed(fn, x, backend=backend, **options)) == small_too
+
+
 def _all_loops_pay():
     """For what a loop leaves, whatever it saves. With several results it can take a launch
     more."""

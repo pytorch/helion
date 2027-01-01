@@ -13,6 +13,9 @@ Sums over x can also run in the loop of a sum over r (mix_order). One more run s
 loops can form. Then each is tried by itself in the plan as it is by then: only the
 kernels that have some of its nodes fuse again. It stays if it pays (_Cost.pays()).
 
+Each run asks which nodes can fuse, which takes most of its time. The runs share the
+pairs that cannot (refusals).
+
 Only for kernels that are searched. Without a search the time of a kernel depends on
 the backend's default at least as much as on its loads and stores."""
 
@@ -65,6 +68,7 @@ from .mix_order import in_order
 from .mix_order import join_sums_over_x
 from .mix_order import loop_term
 from .mix_order import sums_over_x
+from .refusals import Refusals
 from .support import mix_order_split
 
 if TYPE_CHECKING:
@@ -719,9 +723,11 @@ class RecordNodes(_FusionPass):
         after = inductor_config._post_fusion_custom_pass
         if isinstance(after, LeastTraffic) and _has_orders(nodes):
             scheduler = nodes[0].scheduler
-            unfused = SchedulerState(scheduler, nodes)
-            for backend in _backends(scheduler):
-                backend.unfused = unfused
+            # None for the MPS device.
+            if backends := _backends(scheduler):
+                unfused = SchedulerState(scheduler, nodes), Refusals(scheduler)
+                for backend in backends:
+                    backend.unfused = unfused
         return nodes
 
 
@@ -735,12 +741,14 @@ class LeastTraffic(_FusionPass):
         return f"__import__({__name__!r}, fromlist=['_']).{type(self).__name__}()"
 
     def __call__(self, nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
-        unfused = None
+        recorded = None
         if nodes:
             for backend in _backends(nodes[0].scheduler):
-                unfused, backend.unfused = backend.unfused, None
-        if unfused is not None:
+                recorded, backend.unfused = backend.unfused, None
+        if recorded is not None:
+            unfused, refusals = recorded
             nodes = self.fuse(nodes[0].scheduler, unfused, nodes)
+            refusals.remove()
         return GroupForeach()(nodes)
 
     def fuse(
