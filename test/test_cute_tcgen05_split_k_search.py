@@ -376,8 +376,13 @@ def test_a_tile_narrower_than_the_mma_cannot_split(n: int, dtype: torch.dtype) -
         assert config.block_sizes == [16, 64, n]
         assert config.config["tcgen05_split_k"] == 1
         assert "cute.gemm(" not in bound.to_code(config)
-        seeds = ConfigGeneration(spec).seed_flat_config_pairs()
-        assert all(seed.config.get("tcgen05_split_k", 1) == 1 for _, seed in seeds)
+        seeds = [seed for _, seed in ConfigGeneration(spec).seed_flat_config_pairs()]
+        narrowest = 32 if dtype == torch.float32 else 8
+        assert all(
+            seed.config.get("tcgen05_split_k", 1) == 1
+            for seed in seeds
+            if seed.block_sizes[2] < narrowest
+        )
         sample = {**config.config, "tcgen05_split_k": 4}
         spec.normalize(sample, _fix_invalid=True)
     assert sample["tcgen05_split_k"] == 1

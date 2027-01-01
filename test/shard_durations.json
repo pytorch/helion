@@ -329,6 +329,7 @@
  "test/test_cute_mxfp8_sm120.py": 0.1,
  "test/test_cute_narrow_int64_casts_cuda.py": 3.7,
  "test/test_cute_narrow_load_hints.py": 10.7,
+ "test/test_cute_narrow_products.py": 43.0,
  "test/test_cute_native_schedule_cuda.py": 34.4,
  "test/test_cute_native_warp_reductions.py": 5.5,
  "test/test_cute_nchw_flat_vectors.py": 26.2,

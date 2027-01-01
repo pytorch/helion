@@ -122,17 +122,20 @@ def tcgen05_min_n(dtype: torch.dtype, *, tf32: bool = False) -> int:
 
 
 def tcgen05_small_n_zero_fills(m: int, n: int, k: int, dtype: torch.dtype) -> bool:
-    """Whether an ``m x n x k`` GEMM whose static ``n`` is below the
-    narrowest tcgen05 N tile runs one zero-filled tile of that width
-    (``_plan_cute_tcgen05_search_candidate``): 16-bit operands of a
+    """Whether any ``m x n x k`` GEMM whose static ``n`` is below the
+    narrowest tcgen05 N tile runs one zero-filled tile of that width, whatever
+    else its kernel computes with the product: 16-bit operands of a
     memory-bound GEMM, ``m`` and ``k`` each at least 128, as a short M runs
     one zero-filled 64-row tile (``tcgen05_shape_rejected``). The planner
-    asks it for an N of 1 to 4 whose N block may be 8 wide
-    (``_n_block_admits``) and whose scalar-fallback block is narrower
-    than 8 columns (an N of 5 to 7 rounds up to the 8-column tile anyway),
-    and searches that tile where TMA loads B and the kernel's K block can be
-    ``TCGEN05_SMALL_N_MIN_K_BYTES`` deep; helion.inductor asks it before it
-    transposes an M under 8 (``tcgen05_transposes_skinny_product``)."""
+    (``_plan_cute_tcgen05_search_candidate``) asks it for an N of 1 to 4 whose
+    N block may be 8 wide (``_n_block_admits``) and whose scalar-fallback block
+    is narrower than 8 columns (an N of 5 to 7 rounds up to the 8-column tile
+    anyway), and searches that tile where TMA loads B and the kernel's K block
+    can be ``TCGEN05_SMALL_N_MIN_K_BYTES`` deep. A product that is stored as it
+    is takes the tile at other sizes as well (``passes_the_ends`` there).
+    helion.inductor asks this rule before it transposes an M under 8
+    (``tcgen05_transposes_skinny_product``) and before it writes a loop over K:
+    it has no kernel then whose stores the planner could look at."""
     return (
         n < tcgen05_min_n(dtype)
         and dtype in (torch.bfloat16, torch.float16)
@@ -188,6 +191,19 @@ def _n_block_admits(env: CompileEnvironment, n: int | torch.SymInt, width: int) 
     return bounds is None or bounds[0] <= width <= bounds[1]
 
 
+def _search_sizes_the_block(env: CompileEnvironment, size: int | torch.SymInt) -> bool:
+    """Whether ``size`` is that of a block whose size the kernel leaves to the search: it
+    neither fixes it nor registers a range for it."""
+    block_id = env.get_block_id(size)
+    if block_id is None:
+        return False
+    try:
+        spec = env.config_spec.block_sizes.block_id_lookup(block_id)
+    except KeyError:
+        return False
+    return spec.registered_bounds is None
+
+
 def _m_has_narrow_registered_bounds(
     env: CompileEnvironment, m: int | torch.SymInt
 ) -> bool:
@@ -218,17 +234,19 @@ def _tensor_tma_aligned(tensor: torch.Tensor | None) -> bool:
         for value in (*raw_strides, raw_offset)
     ):
         return False
-    strides = tuple(int(value) for value in raw_strides)
-    offset = int(raw_offset)
-    itemsize = tensor.element_size()
-    return (
-        offset * itemsize % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
-        and sum(1 for stride in strides if stride == 1) == 1
-        and all(
-            stride == 1
-            or (stride != 0 and stride * itemsize % TCGEN05_TMA_ROW_ALIGN_BYTES == 0)
-            for stride in strides
-        )
+    offset = int(raw_offset) * tensor.element_size()
+    return offset % TCGEN05_TMA_ROW_ALIGN_BYTES == 0 and strides_fit_tensor_map(
+        [int(value) for value in raw_strides], tensor.element_size()
+    )
+
+
+def strides_fit_tensor_map(strides: Sequence[int], itemsize: int) -> bool:
+    """Whether a TensorMap can have ``strides``: one is 1, and each other one is whole
+    16-byte packets."""
+    return sum(stride == 1 for stride in strides) == 1 and all(
+        stride == 1
+        or (stride != 0 and stride * itemsize % TCGEN05_TMA_ROW_ALIGN_BYTES == 0)
+        for stride in strides
     )
 
 
@@ -1831,9 +1849,10 @@ class CuteTcgen05SearchPlan:
     # ``_pairs_clip``, and the most rows of a tile where the kernel's pairs do not.
     pairs_clip: bool = False
     unclipped_max_m: int = TCGEN05_TWO_CTA_BLOCK_M
-    # True when the search takes a small N's zero-filled tcgen05 tile
-    # (``tcgen05_small_n_zero_fills``) over ``min_search_n``, the scalar
-    # fallback's block, which stays the floor a provided config keeps.
+    # True when the search takes a small N's zero-filled tcgen05 tile (of a
+    # product that is stored as it is, or by ``tcgen05_small_n_zero_fills``)
+    # over ``min_search_n``, the scalar fallback's block, which stays the
+    # floor a provided config keeps.
     small_n_zero_fills: bool = False
     # A small matrix (``cute_mma_dag.is_small_matrix``) has the zero-filled tile from the
     # search and the default alone, too, and a provided config keeps its tiles.
@@ -1936,6 +1955,9 @@ def _plan_cute_tcgen05_search_candidate(
     single_row_family: bool = False,
     host_layouts_bound: bool = False,
     alone: bool = True,
+    operands_copied: bool = False,
+    tma_loads: bool = False,
+    stored_as_it_is: bool = False,
     allow_small_m_sibling: bool = False,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
@@ -1964,6 +1986,11 @@ def _plan_cute_tcgen05_search_candidate(
     (to which the plan adds that a tile has the block sizes of M and N that the
     kernel gives or registers), and ``allow_small_m_sibling`` that all of its
     products are swapped (``tcgen05_shape_rejected``).
+    ``operands_copied`` says the launch copies every operand that TMA cannot load
+    as it is, ``stored_as_it_is`` that the kernel does no more than compute this one
+    product and store it once, each element in a place of its own, and ``tma_loads``
+    that TMA is proven to load both operands of such a product or their copies, at
+    the addresses of this bind.
     """
     m, n, k = _dot_dimensions(lhs, rhs)
     env = CompileEnvironment.current()
@@ -2150,6 +2177,19 @@ def _plan_cute_tcgen05_search_candidate(
     small_n_requires_role_local_tma = (
         is_small_n and not supports_small_n_scalar_fallback
     )
+    from ..stage_aligned_operands import _bound_base_misaligned
+    from ..stage_aligned_operands import _tma_aligned
+
+    if (
+        small_n_requires_role_local_tma
+        and not operands_copied
+        and any(
+            source is not None and _bound_base_misaligned(env, source)
+            for source in (lhs_source, rhs_source)
+        )
+    ):
+        # Nothing but TMA loads the operands of this tile, and it loads whole packets.
+        return reject()
 
     from ..cute_mma_dag import is_small_matrix
     from ..mma_support import get_cute_mma_support
@@ -2360,8 +2400,17 @@ def _plan_cute_tcgen05_search_candidate(
         min_search_n = batched_unit_n_bn
     else:
         min_search_n = min_tcgen05_n
-    # A 16-bit N of 1 to 4 columns, whose scalar-fallback block above is
-    # narrower than the narrowest tcgen05 N tile (5 to 7 round up to 8
+    # A product that is stored as it is takes one zero-filled tile of the narrowest
+    # width, 32 columns in FP32 and 8 in 16 bits, for 2 columns or more and any M and K
+    # (``passes_the_ends``): each element of the output is one of the product, so that
+    # the store can skip what lies past the last row and column.  (One row or one column
+    # is a sum over K, which threads can share out.)  TMA has to load both operands, or
+    # copies of them, and zeros past their ends: no other producer has such tiles.  The
+    # steps along K are those of the search, 32 deep for a weight with its rows along K:
+    # a kernel that fixes them, or registers a range for them, keeps its program.
+    #
+    # Beside other operands a 16-bit N of 1 to 4 columns, whose scalar-fallback block
+    # above is narrower than the narrowest tcgen05 N tile (5 to 7 round up to 8
     # columns anyway), runs one zero-filled 8-column tile on the flat
     # pipeline, whose edge TMA fills the B rows past N with zeros and whose
     # store skips the output columns past it, as a short M runs one
@@ -2377,7 +2426,7 @@ def _plan_cute_tcgen05_search_candidate(
     # The search and the default take that tile (``enable_cute_tcgen05_search``
     # raises the N search floor to it and the K one to
     # ``TCGEN05_SMALL_N_MIN_K_BYTES``) where the kernel's K block reaches
-    # that depth; one that cannot (``hl.register_block_size(16, 16)``) keeps
+    # that depth (``zero_fills_fit``); one that cannot (``hl.register_block_size(16, 16)``) keeps
     # the scalar fallback's search, its only working tiles. So does a kernel
     # whose N block cannot be 8 wide (``_n_block_admits``): a registered
     # range that leaves 8 out (``hl.register_block_size(4, 4)``, a bound on
@@ -2386,28 +2435,47 @@ def _plan_cute_tcgen05_search_candidate(
     # fallback's, so a provided config keeps its tiles: a block_n of 2 or 4
     # runs the SIMT dot it ran before, where raising it to 8 would turn
     # [64, 4, 16] into the 32-byte K-major B stage CuTe refuses.
-    # Only a B that TMA loads takes the tile (the TensorMap rule on its
+    # Beside them only a B that TMA loads takes the tile (the TensorMap rule on its
     # static layout, ``stage_aligned_operands._tma_aligned``): an N-major B
     # of 8-byte rows (x @ w, w (K, 4) row-major) would run it on the scalar
     # shared-memory producer, which was not measured, and keeps the scalar
     # fallback. (The fake operands sit at storage offset 0: a base the bound
-    # input misaligns is not visible here and runs the tile on that
+    # input misaligns is not visible in this rule and runs the tile on that
     # producer.)
-    from ..stage_aligned_operands import _tma_aligned
+    narrow_min_k = TCGEN05_SMALL_N_MIN_K_BYTES // lhs.dtype.itemsize
 
+    def zero_fills_fit() -> bool:
+        return (
+            env.settings.cute_flat_edge_tma
+            and _k_block_reaches(env, k, narrow_min_k)
+            and _n_block_admits(env, n, min_tcgen05_n)
+        )
+
+    passes_the_ends = (
+        stored_as_it_is
+        and tma_loads
+        # (``facts.one_cta_clips``)
+        and not is_fp8
+        and 1 not in (static_m, static_n)
+        and _search_sizes_the_block(env, k)
+        and zero_fills_fit()
+    )
     small_n_zero_fills = (
         min_search_n < min_tcgen05_n
         and static_m is not None
         and static_n is not None
         and static_k is not None
-        and tcgen05_small_n_zero_fills(static_m, static_n, static_k, lhs.dtype)
         and not has_leading_passthrough
-        and env.settings.cute_flat_edge_tma
-        and rhs_source is not None
-        and _tma_aligned(rhs_source)
-        and (static_n != 1 or _single_column_tma_source(rhs_source))
-        and _k_block_reaches(env, k, TCGEN05_SMALL_N_MIN_K_BYTES // lhs.dtype.itemsize)
-        and _n_block_admits(env, n, min_tcgen05_n)
+        and (
+            passes_the_ends
+            or (
+                tcgen05_small_n_zero_fills(static_m, static_n, static_k, lhs.dtype)
+                and rhs_source is not None
+                and _tma_aligned(rhs_source)
+                and (static_n != 1 or _single_column_tma_source(rhs_source))
+                and zero_fills_fit()
+            )
+        )
     )
     if static_n == 1 and not (
         small_n_zero_fills or batched_unit_n or swapped_prologue_narrow_n
@@ -2518,6 +2586,19 @@ def _plan_cute_tcgen05_search_candidate(
             return None
         return max(strides[-2:]) * tensor.element_size()
 
+    if (
+        is_tf32
+        and not has_prologue
+        and not operands_copied
+        and any(
+            (strides := static_strides(source)) is not None
+            and not strides_fit_tensor_map(strides, lhs.element_size())
+            for source in (lhs_source, rhs_source)
+        )
+    ):
+        # Nothing else loads the operands of a TF32 program.  (A plain sum over K gets no
+        # copy where threads take less time, ``plain_products``.)
+        return reject()
     operand_row_bytes = (row_bytes(lhs_source), row_bytes(rhs_source))
     pairs_clip = (
         static_m is not None
@@ -2590,8 +2671,12 @@ def _plan_cute_tcgen05_search_candidate(
     if small_n_requires_role_local_tma and (
         static_m is None
         or static_k is None
-        or static_m % max_search_m != 0
-        or static_k % max_search_k != 0
+        or (
+            (static_m % max_search_m != 0 or static_k % max_search_k != 0)
+            # (The persistent pipeline of this tile issues no load for a K shorter than
+            # its step.)
+            and not (passes_the_ends and static_k >= narrow_min_k)
+        )
     ):
         return reject()
 
@@ -2807,7 +2892,8 @@ def _plan_cute_tcgen05_search_candidate(
                 and (shape_batch_extent or 0) < TCGEN05_MANY_SMALL_BATCHES
             ),
             narrow_k_major_b=(
-                min_search_n == max_search_n == 8
+                max_search_n == 8
+                and (min_search_n == 8 or small_n_zero_fills)
                 and static_k is not None
                 and rhs_source is not None
                 and _tma_aligned(rhs_source)
@@ -3957,12 +4043,16 @@ def enable_cute_tcgen05_search(
     if plan.small_n_zero_fills:
         # A small N's zero-filled tile (``_plan_cute_tcgen05_search_candidate``)
         # raises the search floors only, so the default and the search take
-        # it and a provided config keeps its tiles: the 8-column N tile, past
-        # the N extent's power of two, and the K tiles that feed it a K-major
-        # B (``TCGEN05_SMALL_N_MIN_K_BYTES``; the planner proved the K block
-        # reaches them and the N block's range holds the 8-column tile).
+        # it and a provided config keeps its tiles: the N tile of 8 columns (32
+        # in FP32), past the N extent's power of two, and the K tiles that feed
+        # it a K-major B (``TCGEN05_SMALL_N_MIN_K_BYTES``; the planner proved the
+        # K block reaches them and the N block's range holds the N tile).
         for overshoots, shape, search_floor in (
-            (True, plan.n, tcgen05_min_n(lhs.dtype)),
+            (
+                True,
+                plan.n,
+                tcgen05_min_n(lhs.dtype, tf32=lhs.dtype == torch.float32),
+            ),
             (False, plan.k, TCGEN05_SMALL_N_MIN_K_BYTES // lhs.dtype.itemsize),
         ):
             block_idx = env.get_block_id(shape)

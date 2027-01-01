@@ -16,6 +16,7 @@ from . import cpu_render_target
 from . import default_cute_mma_support
 from . import patch_cute_mma_support
 from . import patch_target_facts
+from .cute_codegen import forbid_cuda_work
 from .cute_population_contracts import _cpu_target
 import helion
 from helion._compiler import compile_environment
@@ -138,6 +139,19 @@ def tcgen05_overlay_base(spec: ConfigSpec) -> dict[str, object]:
     ) != "tcgen05" or default.config.get("tcgen05_split_k_cluster"):
         default = spec._base_default_config()
     return dict(default.config)
+
+
+@contextmanager
+def gb300_with_tensor_cores() -> Generator[None, None, None]:
+    """A whole GB300 whose tensor cores run every program that CuTe has for them, to bind
+    and to render for without one."""
+    with (
+        gb300_target(),
+        patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=True)),
+        patch_target_facts(num_sm=152),
+        forbid_cuda_work(),
+    ):
+        yield
 
 
 @contextmanager
