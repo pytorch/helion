@@ -180,28 +180,68 @@ def _around_another_pair_in_a_tile_that_ends_ahead_of_its_threads(a, ids, x, out
                 a[i] = 9
 
 
+@helion.kernel(**_KERNEL)
+def _in_a_loop_in_a_tile_that_ends_ahead_of_its_threads(a, ids, x, out):
+    # The next round of ``c`` needs the barrier, too, and for it the loop is one statement
+    # with both stores: no element decides on the 6, which has no mask.
+    for i in hl.grid(a.size(0)):
+        for c, _d in hl.tile([38, 4], block_size=[16, 4]):
+            for _ in hl.grid(2):
+                a[i] = 6
+                if ids[c] < 1:
+                    a[i] = 9
+
+
 @pytest.mark.parametrize(
     "kernel",
     [
         _in_a_tile_that_ends_ahead_of_its_threads,
         _beside_another_pair_in_a_tile_that_ends_ahead_of_its_threads,
         _around_another_pair_in_a_tile_that_ends_ahead_of_its_threads,
+        _in_a_loop_in_a_tile_that_ends_ahead_of_its_threads,
     ],
 )
-def test_a_store_that_a_thread_without_an_element_can_make_takes_no_barrier(
+def test_a_store_in_a_tile_that_ends_ahead_of_its_threads_takes_a_barrier(
     kernel,
 ) -> None:
-    """It would make that store the last one in each launch (KNOWN_GAPS.md,
-    cute-races-on-an-outer-dim-where-no-barrier-can-stand)."""
+    """And the mask of the tile, or the 9 of such a thread would be the last one."""
     code = _code(kernel)
-    first, second = code.index(".store(cutlass.Int32(6))"), code.rindex("Int32(9))")
+    first, second = (
+        match.start()
+        for value in (6, 9)
+        for match in re.finditer(rf"\(a\.iterator.*Int32\({value}\)\)", code)
+    )
+    assert _BARRIER in code[first:second], code
+    assert re.search(r"if mask_\d:\n *$", code[first:second]), code
+
+
+@helion.kernel(**_KERNEL)
+def _in_a_kernel_that_is_refused_with_the_masks(a, ids, x, out):
+    # No barrier can stand in the loop, which has another length on each thread of ``e``.
+    # With its mask in the condition of ``while`` the stores there would need one.
+    for i in hl.grid(x.size(0)):
+        for c, e in hl.tile([13, 13], block_size=[16, 16]):
+            a[i] = 6
+            if ids[c] < 1:
+                a[i] = 9
+            for _ in hl.grid(ids[e]):
+                n = ids[3]
+                while n < 2:
+                    out[i, 1], n = out[i, 0] + 4, n + 1
+
+
+def test_a_store_that_a_thread_without_an_element_makes_takes_no_barrier() -> None:
+    """The barrier would make that store the last one in each launch (KNOWN_GAPS.md,
+    cute-races-on-an-outer-dim-where-no-barrier-can-stand)."""
+    code = _code(_in_a_kernel_that_is_refused_with_the_masks)
+    first, second = code.index(".store(cutlass.Int32(6))"), code.index("Int32(9))")
     assert _BARRIER not in code[first:second], code
 
 
 @helion.kernel(**_KERNEL)
 def _behind_a_barrier_that_a_later_pass_moves(ids: torch.Tensor) -> torch.Tensor:
     # The load of ``ids[i, c]`` has a barrier behind the store of ``ids[i, 0]``, between the
-    # two of ``a[i]``.  ``hoist_reload_barriers`` takes it out of the loops.
+    # two of ``a[i]``.  ``hoist_reload_barriers`` would take it out of the loops.
     a = torch.empty([ids.size(0)], dtype=torch.int32, device=ids.device)
     for i in hl.grid(ids.size(0)):
         ids[i, 0] = 1
@@ -237,15 +277,17 @@ def _two_pairs_behind_a_barrier_that_a_later_pass_moves(
         _two_pairs_behind_a_barrier_that_a_later_pass_moves,
     ],
 )
-def test_a_barrier_of_a_load_still_leaves_such_a_nest(kernel) -> None:
-    """The last round of the barrier pass leaves a nest as it is where a store of a thread
-    without an element is the second one.  So it does not count on the barrier of the load,
-    which would stay in the loops for it."""
+def test_a_barrier_of_a_load_stays_between_the_two_stores(kernel) -> None:
+    """The last round of the barrier pass counts on it, and ``hoist_reload_barriers``
+    leaves it where it is.  A thread without an element stores no 9, which has the mask of
+    the tile."""
     with mock_cuda_unavailable():
         bound = cpu_bind(kernel, (torch.ones(8, 64, dtype=torch.int32),))
         code = bound.to_code(bound.config_spec.default_config())
+    first, second = code.index(".store(cutlass.Int32(6))"), code.index("Int32(9))")
     assert code.count(_BARRIER) == 1
-    assert code.index(_BARRIER) < code.index(".store(cutlass.Int32(6))"), code
+    assert _BARRIER in code[first:second], code
+    assert re.search(r"elif mask_\d:\n", code[first:second]), code
 
 
 @helion.kernel(**_KERNEL)

@@ -287,7 +287,11 @@ def _grouped_results(
 
 
 def execute_thread_program(
-    source: str, inputs: tuple[object, ...], *, reverse_ctas: bool = False
+    source: str,
+    inputs: tuple[object, ...],
+    *,
+    reverse_ctas: bool = False,
+    reverse_threads: bool = False,
 ) -> ThreadProgramRun:
     """Call the wrapper of ``source`` with ``inputs``, running the kernel
     for every launched CTA and thread in turn."""
@@ -335,6 +339,11 @@ def execute_thread_program(
         def __getitem__(self, index: tuple[int, ...]) -> object:
             return self.tensor[index].item()
 
+        def __setitem__(self, index: tuple[int, ...], value: float) -> None:
+            strides = self.layout.stride
+            offset = sum(int(i) * s for i, s in zip(index, strides, strict=True))
+            (self.iterator + offset).store(value)
+
     def atomic_add(pointer: Pointer, *, val: float, sem: str) -> float:
         old = pointer.load()
         pointer.store(old + val)
@@ -355,6 +364,8 @@ def execute_thread_program(
         if reverse_ctas:
             ctas.reverse()
         threads = list(itertools.product(*(range(size) for size in block)))
+        if reverse_threads:
+            threads.reverse()
         for cta in ctas:
             current["block"] = (*cta, *((0,) * (3 - len(cta))))
             if not inspect.isgeneratorfunction(function):

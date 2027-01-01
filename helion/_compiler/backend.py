@@ -3853,6 +3853,13 @@ class Backend(abc.ABC):
         ``finish_device_loop_body``.  No-op by default."""
         return None
 
+    def while_loop_condition(
+        self, state: CodegenState, condition: ast.expr
+    ) -> ast.expr:
+        """What the code tests for the ``condition`` of the ``while`` loop at hand; that
+        by default."""
+        return condition
+
     def split_persistent_post_loop(
         self, fn: DeviceFunction, body: list[ast.AST]
     ) -> tuple[list[ast.AST], list[ast.stmt]]:

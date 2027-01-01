@@ -41,6 +41,7 @@ from .fragment_registers import register_layout_off_config
 from .fragment_reshape import PhysicalViewRequired
 from .idle_threads import LaterThreadAxes
 from .lane_loops.barriers import LaterBarriersRefused
+from .lane_loops.barriers import MasksBesideDimsRefused
 from .lane_loops.row_copies import LanesTurned
 from .lane_loops.row_copies import ScanViewsUnplaced
 from .lane_loops.split import _indexes_by_a_static_size
@@ -561,6 +562,14 @@ class CuteRegeneration(RetryPolicy):
       with these barriers (``LaterBarriersRefused``) goes without them, and
       all loops do if one gives up ordering a scan with them
       (``ScanViewsUnplaced``).
+    - A thread without an element of a tile gets the mask of the tile at a store that has no
+      dim for it (``loop_lengths.elements_beside_dims``).  In a loop in a branch the barrier
+      pass can take that for a race and refuse the kernel, which compiles without these
+      masks.  Then the root loop that is refused goes without
+      (``CuteEnvState.masks_beside_dims_refused``), and each that has some if none is
+      known.  So does one in which such a mask needs a barrier that cannot be placed
+      (``MasksBesideDimsRefused``).  The barriers for later axes go first, and get another
+      chance without the masks.
     - A computed full slice may need a different number of lanes on each
       call. When the lane split cannot prove a multi-pass schedule (e.g.
       possibly aliasing writes), keep a previously legal fixed layout and
@@ -589,7 +598,8 @@ class CuteRegeneration(RetryPolicy):
     it), that of the whole tiles once per root, that of the turned lanes once per loop
     of a layout and that of a view once per site.  A root can give up ordering through
     other arguments only once.  ``LaterThreadAxes`` fires at most once per root and axis
-    after each of the others, and ``LaterBarriersRefused`` once per root.
+    after each of the others, and ``LaterBarriersRefused`` once per root.  A root loses its
+    masks beside dims once.
 
     ``run`` starts all of this over, from the first config, where it ends in a refusal
     and an access got a packet that plain arithmetic does not prove, or a top-1 is stored
@@ -611,6 +621,7 @@ class CuteRegeneration(RetryPolicy):
         ScanViewsUnplaced,
         LaterThreadAxes,
         LaterBarriersRefused,
+        MasksBesideDimsRefused,
     )
     # A computed row may still admit a fixed-layout scalar lowering
     # after the fragment owner declined. Preserve the configuration
@@ -748,6 +759,10 @@ class CuteRegeneration(RetryPolicy):
         env_state.later_thread_axes = {}
         later_barriers_refused = env_state.later_barriers_refused
         env_state.later_barriers_refused = frozenset()
+        masks_beside_dims = env_state.masks_beside_dims
+        env_state.masks_beside_dims = {}
+        masks_beside_dims_refused = env_state.masks_beside_dims_refused
+        env_state.masks_beside_dims_refused = frozenset()
         try:
             with collect_lane_reduces() as functions:
                 yield
@@ -766,6 +781,8 @@ class CuteRegeneration(RetryPolicy):
             env_state.physical_view_sites = physical_views
             env_state.later_thread_axes = later_thread_axes
             env_state.later_barriers_refused = later_barriers_refused
+            env_state.masks_beside_dims = masks_beside_dims
+            env_state.masks_beside_dims_refused = masks_beside_dims_refused
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -774,6 +791,8 @@ class CuteRegeneration(RetryPolicy):
         env_state.vloop_sink_reduction_layout_planned = False
         # (the pass that raised is no part of the kernel)
         lane_reduce_lists()[-1].clear()
+        masked = env_state.masks_beside_dims
+        env_state.masks_beside_dims = {}
         later = env_state.later_thread_axes
         if isinstance(signal, LaterThreadAxes):
             env_state.later_thread_axes = {
@@ -790,10 +809,19 @@ class CuteRegeneration(RetryPolicy):
             return self._drop_later_barriers(signal, frozenset(later), config)
         repaired = self._repair_config(signal, config, caller_graphs=caller_graphs)
         if repaired is None:
-            if not later:
+            # The signal may come from these barriers, or from the masks.
+            if later and not isinstance(signal, MasksBesideDimsRefused):
+                return self._drop_later_barriers(signal, frozenset(later), config)
+            # (Any other signal has a repair of its own, or is final.)
+            if not masked or type(signal) not in (
+                exc.BackendUnsupported,
+                FragmentLayoutDeclined,
+                MasksBesideDimsRefused,
+            ):
                 return None
-            # The signal may come from these barriers.
-            return self._drop_later_barriers(signal, frozenset(later), config)
+            log.debug("regenerating without masks of tiles beside dims: %s", signal)
+            env_state.masks_beside_dims_refused |= masked.keys()
+            repaired = config
         if not isinstance(signal, (LanesTurned, ScanViewsUnplaced)):
             # Another layout may have other lanes.
             env_state.turned_lane_loops = frozenset()

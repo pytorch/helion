@@ -332,6 +332,29 @@ def _cute_active_mask_var(state: CodegenState, block_id: int) -> str | None:
     return None
 
 
+def cute_masks_beside_dims(state: CodegenState) -> list[str]:
+    """The masks of the tiles in ``elements_beside_dims`` of the node at hand."""
+    from ..idle_threads import note_mask_beside_dims
+    from ..loop_lengths import elements_beside_dims
+
+    if state.fx_node is None:
+        return []
+    blocks = elements_beside_dims(state.codegen, state.fx_node)
+    env = CompileEnvironment.current()
+    masks = [
+        _cute_active_mask_var(state, block_id)
+        for block_id in state.codegen.active_device_loops
+        if blocks and env.canonical_block_id(block_id) in blocks
+    ]
+    found = [mask for mask in dict.fromkeys(masks) if mask is not None]
+    return found if found and note_mask_beside_dims(state.codegen, found) else []
+
+
+def cute_mask_beside_dims(state: CodegenState) -> str | None:
+    """Those masks as one test, None if there is none."""
+    return " and ".join(f"({mask})" for mask in cute_masks_beside_dims(state)) or None
+
+
 def _cute_active_local_coord(
     state: CodegenState, block_id: int, *, honor_override: bool = False
 ) -> str | None:
@@ -1941,6 +1964,7 @@ def _cute_combined_mask(
                 terms.append(mask_var)
         tensor_dim += 1
 
+    terms += [mask for mask in cute_masks_beside_dims(state) if mask not in terms]
     if not terms:
         return None
     return " and ".join(f"({term})" for term in terms)

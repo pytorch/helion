@@ -2154,12 +2154,12 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
                     RuntimeError("While loop condition must produce a single value")
                 )
             cond_output = cond_outputs[0]
-            if isinstance(cond_output, ast.expr):
-                return cond_output
-            if isinstance(cond_output, ast.AST):
-                return cast("ast.expr", cond_output)
             if isinstance(cond_output, (bool, int, float)):
-                return cast("ast.expr", expr_from_string(repr(cond_output)))
+                cond_output = expr_from_string(repr(cond_output))
+            if isinstance(cond_output, ast.AST):
+                return CompileEnvironment.current().backend.while_loop_condition(
+                    state, cast("ast.expr", cond_output)
+                )
             raise exc.InternalError(
                 RuntimeError(
                     f"While loop condition produced unsupported value: {cond_output!r}"
