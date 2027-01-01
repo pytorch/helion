@@ -44,30 +44,33 @@ A compiled function keeps the config of its first compile: Dynamo caches what it
 compiled in the process, and Inductor on disk, for later processes as well. A process
 whose kernel has another config or other settings compiles the function anew. Settings
 that only log or print do not count, nor do `autotune_random_seed`, `autotune_precompile`,
-`autotune_compile_timeout` and `autotune_benchmark_subprocess`. Two things make every
-process compile it:
+`autotune_compile_timeout` and `autotune_benchmark_subprocess`. Each capture needs its
+own compilation if any of the following holds.
 
-- the kernel has a config from `set_config()`, or from an `autotune()` that sets its
-  given configs aside;
-- an option of one of its configs is an object that Helion does not know, such as one of
-  a class of yours. (For a kernel without a device check, the compile times several given
-  configs again, too.)
+- The kernel has a config from `set_config()` or from an `autotune()` that sets its
+  given configs aside.
+- A config option has a type Helion cannot describe, such as a custom class.
+- Helion cannot fingerprint a filter or timer used by the search, or the AOT
+  selection, including its user key. In environments that disallow autotuning
+  (including `HELION_DISALLOW_AUTOTUNING=1`), a graph miss can then raise
+  `AutotuningDisallowedInEnvironment`. Use a single fixed config or a callback
+  with reproducible state to allow prewarming.
 
-Of a function among the settings, such as `autotune_config_filter`, only its presence
-counts, as Helion cannot tell whether the function has changed. (An `AccuracyCheck` counts
-with its fields. With one given config, or with `autotune_effort="none"` and none, nothing
-calls these functions, and only an `autotuner_fn` counts, by whether it is the default
-one. `force_autotune` sets given configs aside.)
-After an edit of such a function:
+The graph key includes the Python filter and benchmark function as described in
+{doc}`settings`. A graph with either callback makes its own selection even if an
+eager call has already chosen a config. A fixed config skips these callbacks.
+An `AccuracyCheck` counts by its fields. Other functions among the settings generally
+count only by presence, and Helion distinguishes the default autotuner from a custom
+one. `force_autotune` sets given configs aside.
 
-1. Clear Inductor's cache.
-2. If the kernel has no given configs, tune it again with `kernel.autotune(args)`: Helion's
-   cache of search results does not notice the edit either. (That cache is within
-   Inductor's, unless `HELION_CACHE_DIR` names another place, so not before step 1.)
-3. Compile the function.
+After editing an untracked function or external dependency, clear Inductor's cache,
+then retune searched kernels with `kernel.autotune(args)` and compile the function
+again in a fresh process. Helion's search cache normally lives inside Inductor's
+cache unless `HELION_CACHE_DIR` names another directory.
 
-Nor does the function notice an edit of the heuristic file of a `helion.aot_kernel`: clear
-Inductor's cache after one, and start a new process.
+When the AOT cache selects a heuristic, graph capture pins the model bytes and
+includes their digest in the graph key. A new process sees a changed model without
+having to clear Inductor's cache. An existing graph keeps its original selection.
 
 A config that an eager call selects afterwards reaches the function only when you clear
 Inductor's cache (`TORCHINDUCTOR_CACHE_DIR`), and start a new process or call

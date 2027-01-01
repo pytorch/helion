@@ -3150,7 +3150,7 @@ def _infer_output_spec(
         _HOST_SEMANTIC_FINGERPRINT: host_semantic_fingerprint,
         _HOST_SEMANTIC_INPUT_NORMALIZATION: host_semantic_input_normalization,
         _REQUIRES_ISOLATED_LOWERING: requires_isolated_lowering,
-        CONFIGS_AND_SETTINGS: configs_and_settings(kernel),
+        CONFIGS_AND_SETTINGS: configs_and_settings(kernel, args),
     }
     if effects.stack_store and effects.views:
         # Cloning a padded input contiguously can make a reshape a

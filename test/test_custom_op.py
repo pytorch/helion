@@ -10,6 +10,7 @@ from unittest.mock import NonCallableMagicMock
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import DimDynamic
@@ -319,6 +320,7 @@ class TestInferFakeImpl(TestCase):
         assert specs[0] == specs[1]
         assert all(one not in specs[0][:i] for i, one in enumerate(specs[0]))
 
+    @pytest.mark.cpu_only
     def test_an_unknown_setting_counts_by_whether_there_is_one(self):
         def digest(**options):
             defaults = {"autotune_effort": "quick", "force_autotune": False}
@@ -330,8 +332,6 @@ class TestInferFakeImpl(TestCase):
         for name, one, other in (
             ("autotune_baseline_fn", torch.add, torch.sub),
             ("autotune_baseline_accuracy_check_fn", check.__call__, lambda a, b: None),
-            ("autotune_benchmark_fn", lambda *args: [], lambda *args: [1.0]),
-            ("autotune_config_filter", lambda config: config, lambda config: None),
             ("autotune_seed_configs", UserList([a]), UserList([b])),
         ):
             one, other = {name: one}, {name: other}
@@ -346,6 +346,61 @@ class TestInferFakeImpl(TestCase):
         assert digest(autotune_baseline_accuracy_check_fn=check, config=a) == digest(
             config=a
         )
+
+    @pytest.mark.cpu_only
+    def test_prewarmed_graph_with_callback_state(self):
+        def digest(allowed):
+            device = torch.device("cpu")
+            scale = functools.partial(max, float("-inf"))
+
+            def keep(config):
+                return config if config["num_warps"] in allowed else None
+
+            def time(fns, **kwargs):
+                return [scale(_Warps.TWO) for fn in fns if device.type == "cpu"]
+
+            kernel = helion.kernel(
+                _k_add,
+                autotune_effort="quick",
+                force_autotune=False,
+                autotune_config_filter=keep,
+                autotune_benchmark_fn=time,
+            )
+            return config_digest.configs_and_settings(kernel)
+
+        for kind in (set, frozenset):
+            warm = digest(kind([_Warps.TWO]))
+            with patch.dict(os.environ, {"HELION_DISALLOW_AUTOTUNING": "1"}):
+                assert digest(kind([_Warps.TWO])) == warm
+                assert digest(kind([_Warps.FOUR])) != warm
+
+    @pytest.mark.cpu_only
+    def test_search_callbacks_partition_compiled_functions(self):
+        a, b = helion.Config(num_warps=2), helion.Config(num_warps=4)
+
+        def digest(warps, scale, **options):
+            kernel = helion.kernel(
+                _k_add,
+                autotune_effort="quick",
+                force_autotune=False,
+                autotune_config_filter=lambda c: c if c["num_warps"] == warps else None,
+                autotune_benchmark_fn=lambda *args: [scale],
+                **options,
+            )
+            return config_digest.configs_and_settings(kernel)
+
+        for configs in (None, [a, b]):
+            first = digest(2, 1, configs=configs)
+            assert first == digest(2, 1, configs=configs)
+            assert first != digest(4, 1, configs=configs)
+            assert first != digest(2, 2, configs=configs)
+        opaque = object()
+        assert digest(opaque, 1) != digest(opaque, 1)
+        # Fixed configs run without either callback.
+        fixed = helion.kernel(
+            _k_add, config=a, autotune_effort="quick", force_autotune=False
+        )
+        assert digest(2, 1, config=a) == config_digest.configs_and_settings(fixed)
 
     def test_what_only_logs_is_not_in_the_digest(self):
         def digest(**settings):

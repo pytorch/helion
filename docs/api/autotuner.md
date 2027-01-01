@@ -474,10 +474,14 @@ configs that read 0.990 of the `quick` search's choice at the geometric mean (be
 attention backward kernel has another one, without such rows: neither had rows to
 lose. `HELION_AUTOTUNER=LFBOTreeSearch` keeps the rows.
 
-An ordinary kernel's entry in the default cache, `LocalAutotuneCache` (and in
-`RemoteAutotuneCache`, which has its key), is keyed by whether the kernel has an
-`autotune_config_filter` or an `autotune_benchmark_fn`. It is not keyed by what they do:
-after an edit of one, tune the kernel again with `kernel.autotune(args)`.
+An ordinary kernel's entry in the default cache, `LocalAutotuneCache`, and the
+corresponding `RemoteAutotuneCache` entry include a fingerprint of
+`autotune_config_filter` and `autotune_benchmark_fn`. Two wrappers around the same
+kernel can choose different candidates or use different timing objectives. Editing
+either callback's source file can cause another search. Unsupported callback state
+disables automatic reuse. For external dependencies such as files opened by the
+callback, retune with `kernel.autotune(args)` after a change. See {doc}`settings`
+for which inputs the fingerprint covers.
 
 For ordinary kernels, default and unchecked searches used to share a key.
 Both now miss the old key because it could name an unchecked winner.

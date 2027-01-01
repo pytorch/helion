@@ -41,6 +41,8 @@ from .base_search import PopulationBasedSearch
 from .benchmark_provider import LocalBenchmarkProvider
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import final_selection_l2_flush_mode
+from .callbacks import callback_policy
+from .callbacks import search_callbacks
 from .config_fragment import IntegerFragment
 from .config_fragment import _same_search_value
 
@@ -189,9 +191,9 @@ def _accuracy_partition(settings: Settings) -> str:
 
 
 def _explicit_aot_policy(autotuner: BaseSearch) -> dict[str, object]:
-    # Explicit AOT artifacts belong to the user's kernel/data namespace. Unlike
-    # automatic winner caches, their shape identifiers must survive a new search
-    # instance. Unkeyable provider/callback changes require artifact regeneration.
+    # Explicit AOT artifacts belong to the user's kernel/data namespace.
+    # Provider changes require regeneration. _callback_partition adds the
+    # identities of filters and timers to this policy as to any other.
     autotuner._search_policy_cacheable = False
     accuracy = keyable_accuracy_check(autotuner.settings)
     partition = _accuracy_partition(autotuner.settings)
@@ -208,13 +210,21 @@ def _explicit_aot_policy(autotuner: BaseSearch) -> dict[str, object]:
     }
 
 
-def _callback_partition(settings: Settings) -> str:
-    """Which of the callbacks that decide what a search returns ``settings`` has. Empty
-    for none, whose keys stay as they were. (Only that there is one, not which:
-    KNOWN_GAPS.md, two-filters-share-a-search-result.)"""
-    names = ("autotune_config_filter", "autotune_benchmark_fn")
-    given = [name for name in names if getattr(settings, name) is not None]
-    return f"helion.callbacks.v1:{given!r}" if given else ""
+def _callback_partition(autotuner: BaseSearch) -> str | None:
+    """Keep the filter and timer together, including their shared state."""
+    callbacks = search_callbacks(autotuner.settings)
+    if callbacks[0] is None and callbacks[1] is None:
+        return ""
+    digest, _callbacks = callback_policy(callbacks)
+    return f"helion.callbacks.v2:{digest}" if digest is not None else None
+
+
+@dataclasses.dataclass(frozen=True)
+class _SearchPolicy:
+    winner: str
+    measurement: str
+    replay_filter: bool
+    has_callbacks: bool
 
 
 def _search_policy_hash(
@@ -233,20 +243,69 @@ def _search_policy_hash(
     identifiers of their own as well: another search's winner can be a config
     that the filter drops.
     """
-    digest = _search_and_timing_policy_hash(
+    return _search_policy(
         autotuner,
         cute_flash_search_enabled=cute_flash_search_enabled,
         explicit_aot=explicit_aot,
-    )
+    ).winner
+
+
+def _search_policy(
+    autotuner: BaseSearch,
+    *,
+    cute_flash_search_enabled: bool,
+    explicit_aot: bool,
+    freeze_measurement_callbacks: Callable[[str], str] | None = None,
+) -> _SearchPolicy:
+    """Fingerprint the callbacks once, before search or specialization can
+    change their state. AOT can time a proposal without reusing its winner.
+    """
     partition = _accuracy_partition(autotuner.settings)
-    # The policy of a flash search names its accuracy check.
-    if partition and not cute_flash_search_enabled:
-        digest = _hash_search_policy(f"{partition}\0".encode() + digest.encode())
-    if callbacks := _callback_partition(autotuner.settings):
-        digest = _hash_search_policy(f"{callbacks}\0".encode() + digest.encode())
-    if explicit_aot or not autotuner.settings.autotune_l2_flush_sweep:
+    callbacks = _callback_partition(autotuner)
+    proposals = callbacks
+    replay_filter = (
+        explicit_aot and autotuner.settings.autotune_config_filter is not None
+    )
+    if callbacks is None:
+        callbacks = _uncacheable_search_policy(autotuner)["uncacheable_nonce"]
+        if explicit_aot:
+            # Preserve every identifiable part, e.g. a known filter with
+            # an opaque timer.
+            known = tuple(
+                callback_policy(fn, warn=False)[0] if fn is not None else "absent"
+                for fn in search_callbacks(autotuner.settings)
+            )
+            proposals = f"helion.proposals.v1:{known!r}"
+            callbacks = f"{proposals}:{callbacks}"
+    if freeze_measurement_callbacks is not None:
+        # Only the callback part of the proposal policy spans the sweep.
+        # A winner still belongs to the exact state before this search.
+        assert explicit_aot and proposals is not None
+        proposals = freeze_measurement_callbacks(proposals)
+
+    def policy(flash: bool, functions: str) -> str:
+        digest = _search_and_timing_policy_hash(
+            autotuner, cute_flash_search_enabled=flash, explicit_aot=explicit_aot
+        )
+        # The full flash policy already names its accuracy check.
+        if partition and not flash:
+            digest = _hash_search_policy(f"{partition}\0{digest}".encode())
+        if functions:
+            digest = _hash_search_policy(f"{functions}\0{digest}".encode())
+        if not explicit_aot and autotuner.settings.autotune_l2_flush_sweep:
+            digest = _hash_search_policy(
+                b"helion.l2_flush_sweep.v1\0" + digest.encode()
+            )
         return digest
-    return _hash_search_policy(b"helion.l2_flush_sweep.v1\0" + digest.encode())
+
+    winner = policy(cute_flash_search_enabled, callbacks)
+    measurement = winner
+    if explicit_aot and (cute_flash_search_enabled or callbacks != proposals):
+        # Flash seeds can differ by shape. Compare proposals across shapes
+        # by the ordinary accuracy, bank, filter and timing policies.
+        assert proposals is not None
+        measurement = policy(False, proposals)
+    return _SearchPolicy(winner, measurement, replay_filter, bool(callbacks))
 
 
 def _search_and_timing_policy_hash(
@@ -264,9 +323,8 @@ def _search_and_timing_policy_hash(
     semantics version ordinary one-bank keys across every backend and AOT mode.
     Every key of a search with rotating input banks also carries the bank
     timing version (``_BANK_TIMING_VERSION``).
-    Explicit AOT artifacts use stable identifiers even when custom provider or
-    callback state cannot be fingerprinted; their owner must regenerate them
-    after changes to that state. This does not enable automatic winner reuse.
+    Explicit AOT artifacts use stable identifiers even for custom providers.
+    Filters and timers partition those identifiers in ``_search_policy_hash``.
     """
     prelude = autotuner._benchmark_prelude if behind_prelude else None
     if prelude is not None and not explicit_aot:
@@ -750,7 +808,7 @@ class LocalAutotuneCache(AutotuneCacheBase):
             search.log(f"Found {len(winners)} earlier winner(s) of this kernel")
         return list(winners)
 
-    def _put_unlaunched(self, config: Config) -> None:
+    def _put_unlaunched(self, config: Config, *, original: Config) -> None:
         # (So a ``put`` of a subclass must not launch, either.)
         self.put(config)
 

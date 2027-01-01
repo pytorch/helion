@@ -123,6 +123,9 @@ class AutotuneCacheMeta(abc.ABCMeta):
 
             return cls(autotuner_factory(), autotuner_factory=autotuner_factory)  # type: ignore[misc]
 
+        # Graph capture must recognize an AOT cache selected this way even
+        # when Settings.autotune_cache names a different cache.
+        vars(factory)["_helion_cache_cls"] = cls
         return factory
 
 
@@ -238,8 +241,8 @@ class LooseAutotuneCacheKey(BoundKernelInMemoryCacheKey):
     search_policy_hash: Hash of the input-cloning, accuracy, search and timing
         policy. Current searches include the clone version on every backend,
         including ordinary one-bank searches, explicit accuracy tolerances,
-        whether accuracy is checked, enabled AccuracyCheck policy and the
-        presence of unkeyed callbacks.
+        whether accuracy is checked, enabled AccuracyCheck policy, and the
+        identities of candidate filters and benchmark functions.
         The empty default remains readable for historical keys, but those keys
         do not match newly constructed searches.
     """
@@ -601,13 +604,13 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             return
         # (The other binding can have a search space of its own.)
         with contextlib.suppress(exc.InvalidConfig), _installing_shared_winner():
-            self._put_unlaunched(
-                _materialize_multi_shape_config(self.autotuner.config_spec, config)
-            )
+            here = _materialize_multi_shape_config(self.autotuner.config_spec, config)
+            self._put_unlaunched(here, original=config)
 
-    def _put_unlaunched(self, config: Config) -> None:
+    def _put_unlaunched(self, config: Config, *, original: Config) -> None:
         """``put`` without a launch: the code of this binding does not serve the
-        arguments.  Nothing here, as the ``put`` of another cache can run the config."""
+        arguments. ``original`` is the winner before normalization here. Nothing
+        here, as the ``put`` of another cache can run the config."""
 
     def _release_trial_state(self) -> None:
         """Reclaim CUDA allocator state between best-of-K trials.

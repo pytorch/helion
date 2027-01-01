@@ -83,6 +83,7 @@ class TestFinalPolicyCache(TestCase):
         for banks in (1, 3):
             search = self._search(banks)
             cache = object.__new__(AOTAutotuneCache)
+            cache.mode = "disabled"
             cache.autotuner = search
             cache.args = ()
             cache.hardware_id = "hw"

@@ -7910,16 +7910,23 @@ class TestCuteFlashSearchPolicyCacheKey(unittest.TestCase):
         def baseline(value):
             return value * _CACHE_POLICY_BASELINE_SCALE
 
+        def nested(value):
+            def scale():
+                return _CACHE_POLICY_BASELINE_SCALE
+
+            return value * scale()
+
         original = _CACHE_POLICY_BASELINE_SCALE
         try:
-            _CACHE_POLICY_BASELINE_SCALE = 1
-            first = self._hash(self._search(baseline_fn=baseline))
-            _CACHE_POLICY_BASELINE_SCALE = 2
-            second = self._hash(self._search(baseline_fn=baseline))
+            for fn in (baseline, nested):
+                _CACHE_POLICY_BASELINE_SCALE = 1
+                first = self._hash(self._search(baseline_fn=fn))
+                self.assertEqual(first, self._hash(self._search(baseline_fn=fn)))
+                _CACHE_POLICY_BASELINE_SCALE = 2
+                second = self._hash(self._search(baseline_fn=fn))
+                self.assertNotEqual(first, second)
         finally:
             _CACHE_POLICY_BASELINE_SCALE = original
-
-        self.assertNotEqual(first, second)
 
     def test_unfingerprintable_baseline_helper_disables_cache(self) -> None:
         global _CACHE_POLICY_DYNAMIC_HELPER

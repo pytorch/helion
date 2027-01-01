@@ -187,6 +187,8 @@ if TYPE_CHECKING:
     from .._compiler.device_ir import DeviceIR
     from .._compiler.host_function import HostFunction
     from ..autotuner import ConfigSpec
+    from ..autotuner.aot_cache import _CapturedHeuristic
+    from ..autotuner.aot_cache import _MeasurementCallbacks
     from ..autotuner.base_cache import AutotuneCacheBase
     from ..autotuner.base_cache import BoundKernelInMemoryCacheKey
     from .cute.structural_config import CuteStructuralPolicyRequest
@@ -3640,6 +3642,12 @@ class OutputCodeOptions:
 
 
 class Kernel(Generic[_R]):
+    # A later graph capture without callbacks must not take an eager
+    # choice made before the application removed the filter or timer.
+    _has_callback_selection: bool = False
+    # Initial callback fingerprint shared by the shapes of one AOT sweep.
+    _aot_measurement_callbacks: _MeasurementCallbacks | None = None
+
     def __init__(
         self,
         fn: Callable[..., _R],
@@ -8052,6 +8060,8 @@ class Kernel(Generic[_R]):
         """
         with self._bind_lock:
             self._bound_kernels.clear()
+            self._has_callback_selection = False
+            self._aot_measurement_callbacks = None
             self._opaque_bindings.clear()
             self._dispatch_cache.clear()
             self._prepared_call = None
@@ -8128,6 +8138,9 @@ def _without_constexpr(args: Iterable[object]) -> list[object]:
 
 
 class BoundKernel(_AutotunableKernel, Generic[_R]):
+    # Only an isolated binding for Inductor can carry a captured AOT model.
+    _captured_heuristic: _CapturedHeuristic | None = None
+
     def __init__(
         self,
         kernel: Kernel[_R],
@@ -10004,6 +10017,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         config = self._normalize_config(config)
         run = self.env.backend.guard_launches(self, self.compile_config(config))
         replaced, in_place = (self._run, self._config_in_place), (config, was_set)
+        if (
+            self.settings.autotune_config_filter is not None
+            or self.settings.autotune_benchmark_fn is not None
+        ):
+            self.kernel._has_callback_selection = True
         self._run, self._config_in_place = run, in_place
         repro_config = (
             requested_config

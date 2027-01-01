@@ -65,6 +65,7 @@ from ...autotuner.base_cache import without_a_search
 from ...language import _MEMORY_OPS
 from ...language import memory_ops
 from ...language.loops import static_range
+from .._dynamo.config_digest import captured_selection
 from .._dynamo.config_digest import is_for_one_compile
 from .._dynamo.higher_order_ops import _rebuild_container_args
 from .._dynamo.higher_order_ops import get_helion_kernel
@@ -129,6 +130,7 @@ if TYPE_CHECKING:
     from torch._inductor.codegen.wrapper import PythonWrapperCodegen
     from torch._inductor.scheduler import BaseSchedulerNode
 
+    from .._dynamo.config_digest import _CapturedSelection
     from ..inductor_lowering import CodegenState
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
@@ -428,6 +430,7 @@ class _FusionAutotuneAdapter:
 class HelionTemplateBuffer(TemplateBuffer):
     """Inductor template buffer for Helion kernel."""
 
+    _callback_selection: _CapturedSelection | None = None
     _fusion_config_cache: ExactWeakKeyDictionary = ExactWeakKeyDictionary()
     # Configs tuned on a binding of its own (``_tuning_kernel``) for a cached
     # binding, by the render's facts, so its later lowerings tune once.
@@ -470,6 +473,8 @@ class HelionTemplateBuffer(TemplateBuffer):
         # of the graph's, which may share memory with another.
         self._cloned_inputs = frozenset(cloned_inputs)
         self._output_spec = output_spec or {}
+        if output_spec is not None and bound_kernel.kernel is not kernel:
+            self._callback_selection = captured_selection(kernel, output_spec)
         self._tuning_bound_kernel: BoundKernel | None = None
         self._fusion_metadata: _FusionMetadata | None = None
         # What the generated code reads, beyond the device loads a fused
@@ -774,6 +779,8 @@ class HelionTemplateBuffer(TemplateBuffer):
         source code and call metadata.
         """
         bk = self._bound_kernel
+        if self._callback_selection is not None:
+            self._callback_selection.refresh_callbacks(bk.kernel)
         use_fusion_autotune = (
             self._autotune_args is not None
             and hook_outputs
@@ -1781,8 +1788,26 @@ def _flatten_return_ast(
     return result
 
 
-def _bind_kernel_for_lowering(kernel: Kernel, args: tuple[object, ...]) -> BoundKernel:
+def _bind_kernel_for_lowering(
+    kernel: Kernel,
+    args: tuple[object, ...],
+    *,
+    output_spec: dict[str, object] | None = None,
+    isolate: bool = False,
+) -> BoundKernel:
     """Reuse eager state without waiting for a concurrent eager bind."""
+    if (
+        output_spec is not None
+        and (captured := captured_selection(kernel, output_spec)) is not None
+    ):
+        # Eager and retained selections can predate a change of filter,
+        # timer or heuristic. Keep the graph's choice private as well.
+        bound = captured.for_lowering(kernel)._bind_isolated(args)
+        bound._fresh_selection_key = None
+        bound._captured_heuristic = captured.heuristic
+        return bound
+    if isolate:
+        return kernel._bind_isolated(args)
     # Inductor owns Dynamo's compile lock here. Eager binding can hold
     # _bind_lock while waiting for that lock, so blocking would form an ABBA
     # deadlock. Contention is rare; keep the fallback private and diagnosable.
@@ -2571,7 +2596,7 @@ def lower_helion_kernel(
     # unaligned lowering examples skip runtime-only bound-base staging so they
     # stay consistent with Dynamo capture without polluting eager cache entries.
     with CompileEnvironment.inductor_lowering_context():
-        if (
+        isolate = bool(
             output_spec.get(_REQUIRES_ISOLATED_LOWERING)
             or shared_views
             or has_static_dims
@@ -2581,10 +2606,10 @@ def lower_helion_kernel(
                     kernel.settings.backend
                 ).isolates_unaligned_lowering_binds
             )
-        ):
-            bound = kernel._bind_isolated(bind_args)
-        else:
-            bound = _bind_kernel_for_lowering(kernel, bind_args)
+        )
+        bound = _bind_kernel_for_lowering(
+            kernel, bind_args, output_spec=output_spec, isolate=isolate
+        )
         expected_semantic_fingerprint = output_spec.get(_HOST_SEMANTIC_FINGERPRINT)
         input_normalization = output_spec.get(_HOST_SEMANTIC_INPUT_NORMALIZATION)
         if not isinstance(input_normalization, tuple):

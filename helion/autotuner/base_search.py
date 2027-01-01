@@ -5,6 +5,7 @@ import collections
 import contextlib
 import copy
 import dataclasses
+import dis
 import functools
 import hashlib
 import inspect
@@ -588,6 +589,21 @@ class _UncacheablePythonFunctionPolicy(TypeError):
     pass
 
 
+def _global_reads(code: types.CodeType) -> Iterable[str]:
+    # inspect.getclosurevars misses globals used only by a nested function
+    # or generator. co_names alone also includes attribute names.
+    for instruction in dis.get_instructions(code):
+        if instruction.opname in (
+            "LOAD_GLOBAL",
+            "LOAD_NAME",
+            "LOAD_FROM_DICT_OR_GLOBALS",
+        ):
+            yield instruction.argval
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            yield from _global_reads(const)
+
+
 def _python_global_cache_policy(value: object, seen: set[int]) -> object:
     if inspect.isfunction(value):
         policy = _python_function_cache_policy_impl(value, seen)
@@ -597,13 +613,19 @@ def _python_global_cache_policy(value: object, seen: set[int]) -> object:
             )
         return policy
     if inspect.ismodule(value):
+        # torch.__version__ can be a TorchVersion, a subclass of str.
+        version = getattr(value, "__version__", None)
         return {
             "kind": "module",
             "name": value.__name__,
-            "version": getattr(value, "__version__", None),
+            "version": str.__str__(version) if isinstance(version, str) else version,
             "file_sha256": _file_sha256(getattr(value, "__file__", None)),
         }
     if inspect.isbuiltin(value):
+        if value.__self__ is not None and not inspect.ismodule(value.__self__):
+            # A bound builtin (e.g. a set's __contains__) also reads the
+            # object it belongs to. Its qualified name omits that object.
+            raise _UncacheablePythonFunctionPolicy
         return {
             "kind": "builtin",
             "module": value.__module__,
@@ -631,7 +653,11 @@ def _python_function_cache_policy_impl(
         module_sha256 = _file_sha256(source_file)
         code_sha256 = _code_digest(callback.__code__)
         closure = tuple(cell.cell_contents for cell in (callback.__closure__ or ()))
-        closure_vars = inspect.getclosurevars(callback)
+        names = set(_global_reads(callback.__code__))
+        globals_read = {name for name in names if name in callback.__globals__}
+        builtins_read = {
+            name for name in names - globals_read if name in callback.__builtins__
+        }
     except (OSError, TypeError, ValueError):
         return None
     return {
@@ -642,14 +668,14 @@ def _python_function_cache_policy_impl(
         "kwdefaults": callback.__kwdefaults__,
         "closure": closure,
         "globals": {
-            name: _python_global_cache_policy(value, seen)
-            for name, value in sorted(closure_vars.globals.items())
+            name: _python_global_cache_policy(callback.__globals__[name], seen)
+            for name in sorted(globals_read)
         },
         "builtins": {
-            name: _python_global_cache_policy(value, seen)
-            for name, value in sorted(closure_vars.builtins.items())
+            name: _python_global_cache_policy(callback.__builtins__[name], seen)
+            for name in sorted(builtins_read)
         },
-        "unbound": tuple(sorted(closure_vars.unbound)),
+        "unbound": tuple(sorted(names - globals_read - builtins_read)),
     }
 
 
@@ -741,6 +767,9 @@ class BaseSearch(BaseAutotuner):
     # simpler config would be spent on a config the next stage times again.
     _simplifies_selected_config: bool = True
     _faulted: _FaultedKernels | None = None
+    # Only AOT collection with a filter needs the proposal
+    # that produced each winner, for revalidation during measurement.
+    _aot_filter_inputs: ConfigCache[ConfigSet] | None = None
 
     @classmethod
     def takes(cls, bound_kernel: BoundKernel, args: Sequence[object]) -> bool:
@@ -1369,7 +1398,11 @@ class BaseSearch(BaseAutotuner):
         )
 
     def _apply_config_filter(
-        self, configs: list[Config], *, record_trace: bool = True
+        self,
+        configs: list[Config],
+        *,
+        record_trace: bool = True,
+        apply_user_filter: bool = True,
     ) -> tuple[list[Config], list[int]]:
         """Apply backend and user filters, returning configs and source indices.
 
@@ -1377,7 +1410,25 @@ class BaseSearch(BaseAutotuner):
         the filters drop is a search candidate that was not tried,
         and the trace gets a ``"filtered"`` trial row for it (not without
         ``record_trace``)."""
-        config_filter = self.settings.autotune_config_filter
+        config_filter = (
+            self.settings.autotune_config_filter if apply_user_filter else None
+        )
+        inputs = self._aot_filter_inputs
+        if config_filter is not None and inputs is not None:
+            # Capture before a possible in-place edit. Ordinary searches
+            # need no per-candidate bookkeeping.
+            admit = config_filter
+
+            def record_proposal(config: Config) -> Config | None:
+                original = _stored_config(config.config)
+                result = admit(config)
+                if result is not None:
+                    # Several distinct proposals can produce the same
+                    # winner. A later filter may accept only the first.
+                    inputs.setdefault(result, ConfigSet()).add(original)
+                return result
+
+            config_filter = record_proposal
         filtered: list[Config | None] = []
         for config in configs:
             candidate: Config | None = config
@@ -1460,7 +1511,26 @@ class BaseSearch(BaseAutotuner):
         Returns:
             A list of BenchmarkResult entries, one per input config.
         """
-        passing_configs, passing_indices = self._apply_config_filter(configs)
+        return self._benchmark_batch(
+            configs,
+            desc=desc,
+            raise_if_no_viable_config=raise_if_no_viable_config,
+            apply_user_filter=True,
+        )
+
+    def _benchmark_batch(
+        self,
+        configs: list[Config],
+        *,
+        desc: str,
+        raise_if_no_viable_config: bool,
+        apply_user_filter: bool,
+    ) -> list[BenchmarkResult]:
+        # AOT measurement already has the result of the user filter.
+        # Still run the backend checks on the config it compiles.
+        passing_configs, passing_indices = self._apply_config_filter(
+            configs, apply_user_filter=apply_user_filter
+        )
         filtered_at = time.perf_counter()
         # Record configs for exploration tracking. Diagnostic only; must never
         # interfere with benchmarking.
