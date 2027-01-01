@@ -13753,18 +13753,15 @@ def _device_loop_begin_expr(device_loop: DeviceLoopState) -> str:
     return ast.unparse(loop_iter.args[0])
 
 
-def _has_non_root_lane_loops(
-    cg: GenerateAST, *, allowed_loop_states: tuple[DeviceLoopState, ...] = ()
-) -> bool:
+def _has_non_root_lane_loops(cg: GenerateAST) -> bool:
     seen: set[int] = set()
-    allowed_ids = {id(loop_state) for loop_state in allowed_loop_states}
     for loops in cg.active_device_loops.values():
         for loop_state in loops:
             key = id(loop_state)
             if key in seen:
                 continue
             seen.add(key)
-            if loop_state is cg.current_grid_state or key in allowed_ids:
+            if loop_state is cg.current_grid_state:
                 continue
             strategy = getattr(loop_state, "strategy", None)
             lane_vars = getattr(strategy, "_lane_var_by_block", None)
@@ -14663,8 +14660,7 @@ def prepare_cute_collective_lane_loop_suppression(
         # drop the synthetic-lane index/mask definitions for the grid axis and
         # produce a ``NameError`` at runtime. Only register the loads / request
         # suppression when the collective path will truly be taken.
-        allowed_loop_states = () if device_loop is None else (device_loop,)
-        if _has_non_root_lane_loops(cg, allowed_loop_states=allowed_loop_states):
+        if _has_non_root_lane_loops(cg):
             continue
 
         cute_state = cg.device_function.cute_state
@@ -23472,10 +23468,6 @@ def plan_tcgen05_pipeline(
     logical_bk = bk
     if analysis is not None and k_block_id != analysis.k_block_id:
         return Declined("the K loop is not the analyzed MMA's K loop")
-    if analysis is None and _has_non_root_lane_loops(
-        cg, allowed_loop_states=(device_loop,)
-    ):
-        return _unsupported_schedule("unexpected nested lane loops")
     k_loop_begin_expr = _device_loop_begin_expr(device_loop)
 
     # Get M, N offsets and block sizes from grid state
@@ -24291,18 +24283,10 @@ def plan_tcgen05_pipeline(
             "ragged batched tiles need the flat one-CTA pipeline or a "
             "role-local persistent TMA producer"
         )
-    # A leading-passthrough collective absorbs its serialized K loop, unless it
-    # is the tcgen05 pipeline, whose launch then lacks warps
-    # (``prepare_cute_collective_lane_loop_suppression``). Other non-root lane
-    # loops must already have been suppressed by MMA planning; reusing one
-    # fragment across their logical iterations is wrong.
-    allowed_k_lane_loops: tuple[DeviceLoopState, ...] = (
-        (device_loop,)
-        if analysis is None
-        or (analysis.has_leading_passthrough and mma_impl != "tcgen05")
-        else ()
-    )
-    if _has_non_root_lane_loops(cg, allowed_loop_states=allowed_k_lane_loops):
+    # A lane loop left over K would run the MMA of the whole K tile once per lane:
+    #     for lane_3 in range(8):
+    #         cute.gemm(tiled_mma, acc_frag, rA, rB, acc_frag)
+    if _has_non_root_lane_loops(cg):
         return Declined("non-root lane loops were not suppressed")
     zero_acc_expr = acc_expr is not None and _is_zero_acc_expr(acc_expr)
     if (
@@ -24371,8 +24355,6 @@ def plan_tcgen05_pipeline(
         return _unsupported_schedule("int8 operands lower on the warp INT8 MMA only")
     if mma_impl != "universal" and zero_acc_expr:
         acc_expr = None
-    if analysis is None and mma_impl != "tcgen05" and _has_non_root_lane_loops(cg):
-        return _unsupported_schedule("non-tcgen05 MMA does not own nested lane loops")
     k_subrange_parent = _loop_subrange_parent_block_id(env, k_block_id)
     k_loop_is_subrange = k_subrange_parent is not None
     simt_gemm_admitted = (
