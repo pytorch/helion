@@ -28,6 +28,7 @@ from ..support import emulate_half_erf
 from ..support import native_matmul_enabled
 from ..support import reduced_precision_reductions
 from ..support import staged_row_seeds
+from ..support import uses_fast_math
 from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
 from .explicit_casts import CONVERT
@@ -361,9 +362,11 @@ class HelionPostGradPass(CustomGraphModulePass):
         helion = inductor_config.cuda_backend == "helion"
         reductions = tuple(reduced_precision_reductions().values()) if helion else None
         division = ieee_division() if helion else None
-        # HELION_FAST_MATH also controls the emulated half erf lowering.
+        # HELION_FAST_MATH controls the emulated half erf lowering, and which values an
+        # argmax takes in one pass (HelionKernel.note_bits()).
         half_erf = emulate_half_erf() if helion else None
+        fast = uses_fast_math() if helion else None
         # Two settings decide whether CuTe runs sums over x and r in one loop.
         rows = staged_row_seeds() if helion else None
         own = get_hash_for_files((__file__,))
-        return (own, inner, reductions, division, half_erf, rows)
+        return (own, inner, reductions, division, half_erf, fast, rows)

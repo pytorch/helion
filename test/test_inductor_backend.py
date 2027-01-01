@@ -2358,6 +2358,90 @@ def check_group_variances(test: InductorBackendTestCase, backend: str) -> None:
         test.assertEqual(source.count("for tile_r"), 1)
 
 
+def check_arg_reduction_keys(test: InductorBackendTestCase, backend: str) -> None:
+    """The argmax or argmin of a sum that reads a product (HelionKernel.arg_reduce()). Of
+    two passes over the rdim, a max and then the first element equal to it, one fused
+    x * 0.7 into the sum and the other did not, and a fifth of the rdims got int64's max
+    for their index (CuTe, default config)."""
+
+    def biased(x, y):
+        z = x * 0.7
+        return z, z - z.amax(-1, True), torch.argmax(z + y, -1), torch.argmin(z + y, -1)
+
+    x, y = (torch.randn(256, 100, device=DEVICE) for _ in range(2))
+    y[:8] = 0.0
+    y[3] = -0.0  # which keeps the zeros of x[3] as they are
+    x[0] = float("-inf")
+    x[1] = float("inf")
+    x[2] = 0.0
+    x[3] = -0.0
+    x[3, 50:] = 0.0
+    x[4, [7, 30]] = float("nan")
+    x[5, 9] = -float("nan")
+    x[6, [8, 70]] = 50.0
+    x[7, [8, 70]] = -50.0
+    # A softmax has the same bits in both passes, and keeps them: the second one looks
+    # for an element that equals the max.
+    normalized = lambda x: torch.softmax(x, -1).argmax(-1)  # noqa: E731
+    one_pass, second_pass = str(2**32), r"(tmp\d+) == (?!\1\b)tmp"
+    for looped in (False, True):
+        with config.patch({"triton.persistent_reductions": not looped}):
+            (source,) = test.compile(biased, x, y, tol=1e-5, backend=backend)
+            (kept,) = test.compile(normalized, x[8:], backend=backend)
+        for kernel in (source, kept):
+            test.assertEqual("for tile_r" in kernel, looped)
+        test.assertIn(one_pass, source)
+        test.assertNotRegex(source, second_pass)
+        test.assertNotIn(one_pass, kept)
+        test.assertRegex(kept, second_pass)
+    # The first NaN of a row, whatever its bits: a selection keeps those of its input.
+    nans = torch.tensor([0x7FC00000, 0x7FFFFFFF], dtype=torch.int32, device=DEVICE)
+    x[4, [7, 30]] = nans.view(torch.float32)
+    fn = lambda x, y: torch.where(-(x * 0.7) + y > 3, y, x).argmax(-1)  # noqa: E731
+    (source,) = test.compile(fn, x, y, backend=backend)
+    test.assertIn(one_pass, source)
+
+    # What a kernel loads, casts and selects has the same bits in both passes as well, and
+    # so have a product that no sum reads and what a search finds for a load.
+    def as_loaded(x, edges):
+        rank = torch.bucketize(x.amax(-1, True), edges)
+        scaled = (x * 0.7).clamp_min(0.1).masked_fill(x > 2, -1.0)
+        return torch.where(rank > 1, x, 0.0).argmax(-1), scaled.argmax(-1)
+
+    edges = torch.arange(4.0, device=DEVICE)
+    # (Without tuning ATen may search, in no kernel: TestBucketize.)
+    with patch.object(bucketize_lowering, "_outruns_untuned_kernel", lambda *_: False):
+        source = "".join(test.compile(as_loaded, x, edges, tol=0, backend=backend))
+    test.assertIn("binary_search(", source)
+    test.assertRegex(source, second_pass)
+    test.assertNotIn(one_pass, source)
+    # A product that it reads counts in an integer, under a mask as well, and in the
+    # index of a load: 5 * 0.7 - 2.5 is 1.0 rounded and just below 1 fused. Either makes
+    # element 7 the largest, but a max of one is no element of the other.
+    x = torch.full((64, 98), 2.0, device=DEVICE)
+    x[:, 7] = 5.0
+
+    def padded(x):
+        z = x * 0.7
+        p = F.pad(z, (1, 1))
+        i = F.pad((z - 2.5).to(torch.int32), (1, 1), value=-9)
+        return p, p - p.amax(-1, True), i.argmax(-1)
+
+    # (An integer has its own order: an argmax takes the smallest ~z.)
+    (source,) = test.compile(padded, x, tol=1e-5, backend=backend)
+    test.assertIn(" = ~tmp", source)
+
+    def gathered(x, table):
+        z = x * 0.7
+        return z, z - z.amax(-1, True), table.gather(1, (z - 2.5).long()).argmax(-1)
+
+    x[x == 2.0] = 6.5
+    table = torch.tensor([1.0, 2.0, 0.0], device=DEVICE).expand(64, 3).contiguous()
+    with config.patch(assert_indirect_indexing=False):
+        (source,) = test.compile(gathered, x, table, tol=1e-5, backend=backend)
+    test.assertIn(one_pass, source)
+
+
 def check_rdims_of_one_value(test: InductorBackendTestCase, backend: str) -> None:
     """Reductions of an rdim that holds one value n times
     (HelionKernel.reduce_one_value()). As reductions of the rdim, they took the
@@ -5845,6 +5929,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_group_variances(self):
         check_group_variances(self, "cute")
 
+    def test_arg_reduction_keys(self):
+        check_arg_reduction_keys(self, "cute")
+
     def test_rdims_of_one_value(self):
         check_rdims_of_one_value(self, "cute")
 
@@ -6726,6 +6813,19 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
                 torch._dynamo.reset()
                 with helion_config.patch(_source_hash=source_hash):
                     self.torch_compile(lambda x: x.sum(-1))(x)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    @config.patch({"fx_graph_cache": True, "force_disable_caches": False})
+    def test_cache_key_has_the_fast_math_of_the_environment(self):
+        # The argmax of a product takes one pass with it (HelionKernel.note_bits()).
+        x = torch.randn(64, 100, device=DEVICE)
+        counters.clear()
+        with fresh_cache():
+            for fast in ("0", "0", "1"):
+                torch._dynamo.reset()
+                with patch.dict(os.environ, HELION_FAST_MATH=fast):
+                    self.torch_compile(lambda x: (x * 0.7).argmax(-1))(x)
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
@@ -8801,6 +8901,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
     )
     def test_group_variances(self):
         check_group_variances(self, "triton")
+
+    def test_arg_reduction_keys(self):
+        check_arg_reduction_keys(self, "triton")
 
     def test_rdims_of_one_value(self):
         check_rdims_of_one_value(self, "triton")

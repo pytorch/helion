@@ -70,6 +70,7 @@ from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import restored_triton_libdevice
 from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion._testing.inductor_cpu import symbolic_size
+from helion._testing.metal import render_msl
 
 if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
@@ -1917,6 +1918,26 @@ class TestRdimParts(TestCase):
         for count, buffers in ((14, 31), (15, 18)):
             (source,) = helion_sources(fn, *args, count, backend="metal")
             self.assertEqual(source.count(": torch.Tensor"), buffers)
+
+    def test_an_argmax_of_a_sum_on_metal(self):
+        # One pass for the max and its index (HelionKernel.arg_reduce_keys()), in 64 bits
+        # in the shader, too.
+        def fn(x):
+            scaled = x * 700 + 1.5
+            return scaled.argmax(-1), scaled.to(torch.int32).argmin(-1)
+
+        (source,) = helion_sources(fn, cuda_tensor(256, 100), backend="metal")
+        self.assertEqual(source.count("torch.amin("), 2)
+        self.assertNotIn("torch.amax(", source)
+        out = torch.empty(256, dtype=torch.int64)
+        args = torch.empty(256, 100), out, out
+        kernel = PyCodeCache.load(source).kernel
+        # Under HELION_INTERPRET=1 no code is generated, and Metal refuses
+        # HELION_DEBUG_DTYPE_ASSERTS=1.
+        kernel.settings.ref_mode = RefMode.OFF
+        kernel.settings.debug_dtype_asserts = False
+        shader = render_msl(kernel, args, helion.Config(block_sizes=[4]))
+        self.assertEqual(shader.count("static_cast<long>(helion_red::group_min("), 2)
 
 
 class TestIndexPuts(TestCase):

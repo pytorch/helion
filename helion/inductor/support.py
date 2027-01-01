@@ -103,23 +103,25 @@ def native_matmul_enabled() -> bool:
     )
 
 
+def uses_fast_math() -> bool:
+    """Whether the kernels compile with Helion's fast_math: helion_config.fast_math
+    puts it into their decorator, whose default comes from HELION_FAST_MATH. The graph
+    cache and the emitter must agree on it."""
+    return helion_config.fast_math or _env_get_bool("HELION_FAST_MATH", False)
+
+
 def emulate_half_erf() -> bool:
     """Whether an FP16 erf may use the single-rounding CuTe lowering.
 
     CUDA 13.0 eager rounds two half inputs differently from CuTe's
     FP32 erf. With CUDA 13.2 the FP32 lowering passes the ULP check
     against eager and stock. Limit widening to the affected build.
-
-    When the decorator does not request fast math, its default still
-    comes from HELION_FAST_MATH. The graph cache and the emitter must
-    agree on this choice.
     """
     return (
         config.emulate_precision_casts
         and torch.version.cuda == "13.0"
         and helion_config.backend == "cute"
-        and not helion_config.fast_math
-        and not _env_get_bool("HELION_FAST_MATH", False)
+        and not uses_fast_math()
     )
 
 
