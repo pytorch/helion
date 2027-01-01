@@ -43,6 +43,7 @@ from helion._testing.cute_dense_tcgen05 import plain_mm_into
 if TYPE_CHECKING:
     from collections.abc import Callable
 from helion._testing import skipUnlessCuteAvailable
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_mm
@@ -866,3 +867,77 @@ def test_sixteen_bit_aligned_n_pair_scales_columns_over_an_n_tail() -> None:
         out, (x.float() @ y.float() * scale).to(out.dtype), rtol=2e-2, atol=1e-1
     )
     assert storage[:, n:].isnan().all()
+
+
+def test_a_function_of_row_vectors_takes_the_place_of_their_rows() -> None:
+    """acc + b + relu(b + c) stages b and, in FP32, relu(b + c), and nothing for c."""
+    b, c = (Tcgen05RowvecAuxRow(itemsize=size, promoted=size == 2) for size in (2, 4))
+    hoisted = Tcgen05RowvecAuxFacts(
+        output_itemsize=2,
+        rows=(b, c),
+        hoisted_rowvec_expr_count=1,
+        hoisted_rowvec_remaining_rows=(b,),
+    )
+
+    def fits(facts: Tcgen05RowvecAuxFacts, tile: dict[str, int], **config: int) -> bool:
+        return smem.partial_output_row_stage_fits(
+            _config(2, facts), config, **tile, bk=64, ab_stages=6, c_stages=2
+        )
+
+    # Beside six stages of A and B there is room for the two, and none for a third.
+    pair = {"bm": 256, "bn": 256, "cluster_m": 2}
+    assert fits(hoisted, pair)
+    assert not fits(hoisted._replace(hoisted_rowvec_remaining_rows=(b, c)), pair)
+
+    # An epilogue tile of 64 rows, set by hand, computes relu(b + c0 + ... + c47) for
+    # every row, and stages all 49 vectors.
+    many = hoisted._replace(rows=(b, *(c,) * 48))
+    single = {"bm": 128, "bn": 128, "cluster_m": 1}
+    assert fits(many, single)
+    assert not fits(many, single, tcgen05_layout_overrides_epi_tile_m=64)
+
+
+def _bias_and_its_sum(
+    x: torch.Tensor, w: torch.Tensor, b: torch.Tensor, c: torch.Tensor, o: torch.Tensor
+) -> None:
+    for y, n in hl.tile(o.size()):
+        acc = hl.zeros([y, n], dtype=torch.float32)
+        for r in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[y, r], w[n, r].T)
+        p = b[n].to(torch.float32)
+        o[y, n] = (acc + p + torch.relu(p + c[n])).to(torch.bfloat16)
+
+
+@skipUnlessCuteAvailable("requires CuTe")
+def test_clipped_tiles_with_a_function_of_row_vectors_take_the_tma_store() -> None:
+    """With a stage for c as well the default loaded the vectors ahead of the wait for
+    the accumulator ('pre_acc_wait'), which no TMA store of a clipped tile allows. The
+    threads stored it one element after the other: 15.6 us for 4095 x 1024 x 512, and
+    6.7 with the store (GB300)."""
+    half, m, n, k = torch.bfloat16, 4095, 1024, 512
+    args = [
+        torch.empty(m, k, dtype=half),
+        torch.empty(n, k, dtype=half),
+        torch.empty(n, dtype=half),
+        torch.empty(n),
+        torch.empty(m, n, dtype=half),
+    ]
+    kernel = helion.kernel(
+        _bias_and_its_sum, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    with gb300_target(), forbid_cuda_work():
+        bound = cpu_bind(kernel, args, capability=(10, 3), num_sm=152)
+        facts = bound.config_spec.tcgen05.rowvec_aux_facts
+        config = bound.config_spec.default_config()
+        code = bound.to_code(config)
+    assert facts is not None
+    assert facts.hoisted_rowvec_expr_count == 1
+    assert [row.itemsize for row in facts.rows] == [2, 4]
+    assert [row.itemsize for row in facts.hoisted_rowvec_remaining_rows] == [2]
+    assert config["block_sizes"] == [256, 256, 64]
+    assert config["tcgen05_ab_stages"] == 6
+    assert config["tcgen05_aux_load_placement"] == "post_acc_wait"
+    assert "tcgen05_tma_store_atom" in code
+    assert code.count("_rowvec_smem_ptr_0 = cute.arch.alloc_smem(") == 1
+    assert code.count("_hoisted_rv_smem_ptr_0 = cute.arch.alloc_smem(") == 1
+    assert "_rowvec_smem_ptr_1" not in code
