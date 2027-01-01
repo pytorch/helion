@@ -31,11 +31,12 @@ import torch
 from torch.fx import map_arg
 
 from ..autotuner.config_fragment import integer_power_of_two
+from ..language._tracing_ops import _phi
 from ..language.view_ops import split as hl_split
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import LoopSpecBlockSizeSource
-from .fx_side_effects import is_impure_node
+from .host_function import HostFunction
 from .indexing_strategy import is_block_size_index
 from .indexing_strategy import is_scalar_subscript
 from .indexing_strategy import subscript_tile_info
@@ -112,7 +113,10 @@ def apply_epilogue_subtiling(
         changed = True
 
     if changed:
-        graph.eliminate_dead_code(is_impure_node=is_impure_node)
+        # Keep writes through aliases until DeviceIR separates the bindings.
+        from .device_ir import eliminate_dead_code
+
+        eliminate_dead_code(graph)
     return changed
 
 
@@ -231,6 +235,8 @@ def _iter_eligible_epilogue_chains(
             continue
 
         boundary, pointwise_nodes = chain
+        if _split_crosses_write(boundary, pointwise_nodes, output_node):
+            continue
         boundary_val = boundary.meta.get("val")
         if not isinstance(boundary_val, torch.Tensor):
             continue
@@ -595,11 +601,16 @@ def _reshape_and_split(
     reshape_shape[split_dim] = split_factor
     reshape_shape.insert(split_dim + 1, piece_size)
     reshaped_val = val.reshape(reshape_shape)
+    # The split only reads its operand. Replaying the operand's in-place
+    # update on a reshape would write that shape back to the original aliases.
+    base_meta = node.meta.copy()
+    base_meta.pop("augmented_assignment", None)
+    base_meta.pop("lowered_from_inplace", None)
     reshape_node = _new_node(
         graph,
         torch.ops.aten.view.default,
         (node, reshape_shape),
-        node.meta,
+        base_meta,
         reshaped_val,
     )
     if block_id is not None:
@@ -619,7 +630,7 @@ def _reshape_and_split(
         reshaped_val,
         split_dim,
         split_factor,
-        node.meta,
+        base_meta,
     )
 
 
@@ -797,6 +808,66 @@ def _reshape_split_factor_dim_coord_meta(
         },
         *meta[dim + 1 :],
     ]
+
+
+def _split_crosses_write(
+    boundary: torch.fx.Node, chain: list[torch.fx.Node], output: torch.fx.Node
+) -> bool:
+    """Check the whole interval in which splitting can move a read.
+
+    The boundary is split before the first operation. All remaining
+    operands are read at the store. Both sets of pieces are reused, so
+    two reads of an alias on opposite sides of a write could collapse
+    to either the old or the new value.
+    """
+    state = HostFunction.current().compiler_state
+    if not state.updates_in_place:
+        return False
+    from .device_ir import _in_place_update
+
+    # Follow the receivers of previous updates and both sides of merges.
+    writes: dict[torch.UntypedStorage, list[torch.fx.Node]] = {}
+    other = chain[0]
+    while other is not output:
+        if (other.target is _phi or _in_place_update(other)) and isinstance(
+            result := other.meta.get("val"), torch.Tensor
+        ):
+            for storage in state.ssa_storages(result, through_updates=True):
+                writes.setdefault(storage, []).append(other)
+        other = other.next
+    if not writes:
+        return False
+
+    # A view takes its value when it is consumed. Even an in-place
+    # result with a single consumer can have another writer through a
+    # saved view. Exclude the producer and consumer themselves: a private
+    # update moves with the chain in the same order in every piece.
+    internal = set(chain)
+    read = output
+    for node in reversed(chain):
+        if _in_place_update(node) and isinstance(
+            value := node.meta.get("val"), torch.Tensor
+        ):
+            if any(
+                node < write < read
+                for storage in state.ssa_storages(value, through_updates=True)
+                for write in writes.get(storage, ())
+            ):
+                return True
+        if not (isinstance(node.target, torch._ops.OpOverload) and node.target.is_view):
+            read = node
+        for arg in _tensor_input_nodes(node):
+            if arg in internal:
+                continue
+            for storage in state.ssa_storages(arg.meta["val"], through_updates=True):
+                if not (changes := writes.get(storage)):
+                    continue
+                if arg is boundary:
+                    if changes[0] < read:
+                        return True
+                elif read < changes[-1]:
+                    return True
+    return False
 
 
 def trace_pointwise_chain(

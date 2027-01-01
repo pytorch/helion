@@ -918,7 +918,9 @@ class Graphs:
     """Follows values across the control-flow graphs of one kernel."""
 
     def __init__(self, graphs: list[GraphInfo]) -> None:
-        self.graph_id = {g.graph: g.graph_id for g in graphs}
+        # A rolled body can be listed again under a bookkeeping ID.
+        # Only its first ID has the original enclosing control flow.
+        self.graph_id = {g.graph: g.graph_id for g in reversed(graphs)}
         self.infos = {g.graph_id: g for g in graphs}
         #: Each while loop's condition and body graphs, to the loop.
         self.whiles: dict[object, Node] = {}
@@ -927,10 +929,13 @@ class Graphs:
         for g in graphs:
             for n in g.graph.nodes:
                 if _tracing_ops.is_for_loop_target(n.target):
-                    self.owners[n.args[0]] = (n, _seq(n.args[3]))
+                    # Rolling can append an analysis copy of the body
+                    # after the reachable owner. Keep the first call as
+                    # control_flow_parent_entries does.
+                    self.owners.setdefault(n.args[0], (n, _seq(n.args[3])))
                 elif n.target is _tracing_ops._if:
-                    self.owners[n.args[1]] = (n, _seq(n.args[3]))
-                    self.owners[n.args[2]] = (n, _seq(n.args[4]))
+                    self.owners.setdefault(n.args[1], (n, _seq(n.args[3])))
+                    self.owners.setdefault(n.args[2], (n, _seq(n.args[4])))
                 elif n.target is _tracing_ops._while_loop:
                     self.whiles[n.args[0]] = self.whiles[n.args[1]] = n
 

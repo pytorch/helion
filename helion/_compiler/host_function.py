@@ -484,6 +484,11 @@ class CompilerState:
     ssa_inputs: dict[torch.UntypedStorage, tuple[torch.Tensor, ...]] = (
         dataclasses.field(default_factory=dict)
     )
+    # The tracer implements += with a fresh add. Its result has the
+    # receiver's aliases, though it no longer holds the receiver's value.
+    augmented_receivers: dict[torch.UntypedStorage, torch.Tensor] = dataclasses.field(
+        default_factory=dict
+    )
     # Copies of float scalars (_new_var) -> the scalars they copy.
     float_copies: dict[sympy.Basic, torch.SymFloat] = dataclasses.field(
         default_factory=dict
@@ -644,14 +649,19 @@ class CompilerState:
             expr = expr.xreplace(copies)
         return expr
 
-    def ssa_storages(self, tensor: torch.Tensor) -> set[torch.UntypedStorage]:
-        """A fake's storage and those of the tensors it transitively copies."""
+    def ssa_storages(
+        self, tensor: torch.Tensor, *, through_updates: bool = False
+    ) -> set[torch.UntypedStorage]:
+        """A fake's storage and those of the tensors it transitively copies.
+        Only alias analysis can also follow the receiver of an update."""
         storages: set[torch.UntypedStorage] = set()
         pending = [tensor]
         while pending:
             if (storage := pending.pop().untyped_storage()) not in storages:
                 storages.add(storage)
                 pending.extend(self.ssa_inputs.get(storage, ()))
+                if through_updates and storage in self.augmented_receivers:
+                    pending.append(self.augmented_receivers[storage])
         return storages
 
     def record_ssa_copy(

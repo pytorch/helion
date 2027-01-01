@@ -108,8 +108,12 @@ from .host_function import HostFunction
 from .host_function import SymbolOrigin
 from .host_function import named_symbol
 from .indexing_strategy import SubscriptIndexing
+from .inductor_lowering import CONDITIONAL_ALIAS
+from .inductor_lowering import AliasHolder
+from .inductor_lowering import AliasName
 from .inductor_lowering import APIFuncLowering
 from .inductor_lowering import CodegenState
+from .inductor_lowering import ConditionalAlias
 from .inductor_lowering import ReductionLowering
 from .inductor_lowering import codegen_call_with_graph
 from .inductor_lowering import float_operand_dtype
@@ -1226,11 +1230,13 @@ def statements_that_part(
                 yield statement
 
 
-def copy_ahead_of(node: torch.fx.Node, value: torch.fx.Node) -> torch.fx.Node:
+def copy_ahead_of(
+    node: torch.fx.Node, value: torch.fx.Node, *, fresh: bool = False
+) -> torch.fx.Node:
     """A variable with what ``value`` is ahead of ``node``."""
     copy: Callable[..., object] = _new_var
     lowering: Lowering = APIFuncLowering(_new_var)
-    if isinstance(value.meta["val"], torch.Tensor):
+    if not fresh and isinstance(value.meta["val"], torch.Tensor):
         # The code generator gives a clone a variable where a loop or a branch assigns
         # that of ``value`` and the clone is read there or later, except for the
         # variable of a tile's index (``GraphInterpreter._shares_a_rebound_variable``).
@@ -1241,6 +1247,7 @@ def copy_ahead_of(node: torch.fx.Node, value: torch.fx.Node) -> torch.fx.Node:
         if key in value.meta:
             kept.meta[key] = value.meta[key]
     kept.meta["lowering"] = lowering
+    kept.meta["value_snapshot"] = True
     return kept
 
 
@@ -1349,11 +1356,16 @@ def _results_apart(
     joined: dict[str, str] = {}
     for index, other in sorted(merged_with.items(), key=lambda item: item[0] in apart):
         result = results[index]
-        if (
-            isinstance(result, ast.Name)
-            and joined.setdefault(result.id, other) != other
-            and index in apart
-        ):
+        if not isinstance(result, ast.Name):
+            continue
+        shared = joined.setdefault(result.id, other) != other and index in apart
+        # A reduction may end in a removable temporary. Make the transfer
+        # into the carried variable explicit: its reads use the other name
+        # until after dead code elimination.
+        temporary = result.id in state.device_function.dce_vars and _reduction_result(
+            state.get_graph, nodes[index]
+        )
+        if shared or temporary:
             copy_name = state.device_function.new_var(f"{result.id}_copy")
             state.codegen.add_statement(
                 statement_from_string(f"{copy_name} = {result.id}")
@@ -1361,10 +1373,398 @@ def _results_apart(
             results[index] = expr_from_string(copy_name)
 
 
+def _reduction_result(get_graph: Callable[[int], GraphInfo], node: object) -> bool:
+    if not isinstance(node, torch.fx.Node):
+        return False
+    if isinstance(node.meta.get("lowering"), ReductionLowering):
+        return True
+    if node.target is operator.getitem:
+        call = node.args[0]
+        return (
+            isinstance(call, torch.fx.Node)
+            and _tracing_ops.is_for_loop_target(call.target)
+            and isinstance(get_graph(cast("int", call.args[0])), ReductionLoopGraphInfo)
+        )
+    return False
+
+
 def _output_nodes(graph: torch.fx.Graph) -> Sequence[object]:
     (outputs,) = graph.output_node().args
     assert isinstance(outputs, (list, tuple))
     return outputs
+
+
+def control_flow_merges(
+    statement: torch.fx.Node,
+    graphs: Sequence[GraphInfo],
+    *,
+    include_updates: bool = False,
+) -> list[tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node]]:
+    """The results of ``statement``, a loop or a branch, that replace a value from
+    ahead of it, each with the merge of the two and that value."""
+    merges = []
+    for result in statement.users:
+        if result.target is not operator.getitem:
+            continue
+        for merge in result.users:
+            if merge.target is not _tracing_ops._phi or merge.args[1] is not result:
+                continue
+            ahead: object = merge.args[0]
+            if isinstance(ahead, torch.fx.Node) and ahead in statement.users:
+                # A branch returns the value for the arm that leaves it as it is.
+                graph_id, index = statement.args[1], ahead.args[1]
+                assert isinstance(graph_id, int) and isinstance(index, int)
+                info = graphs[graph_id]
+                assert isinstance(info, IfGraphInfo)
+                ahead = info.result_source(statement, index)
+                if include_updates and isinstance(ahead, tuple):
+                    # Neither arm passes the value through, but an in-place
+                    # update can still leave the variable aliasing its input.
+                    assert info.output_variables is not None
+                    ahead = info.outer_input(statement, info.output_variables[index])
+                    value = merge.meta.get("val")
+                    if not (
+                        isinstance(ahead, torch.fx.Node)
+                        and isinstance(value, torch.Tensor)
+                        and isinstance(before := ahead.meta.get("val"), torch.Tensor)
+                        and before.untyped_storage()
+                        in HostFunction.current().compiler_state.ssa_storages(
+                            value, through_updates=True
+                        )
+                    ):
+                        continue
+            if isinstance(ahead, torch.fx.Node):
+                merges.append((result, merge, ahead))
+    return merges
+
+
+def _merge_output(
+    graphs: list[GraphInfo], call: torch.fx.Node, result: torch.fx.Node
+) -> torch.fx.Node | None:
+    index = cast("int", result.args[1])
+    if call.target is _tracing_ops._if:
+        info = graphs[cast("int", call.args[1])]
+        assert isinstance(info, IfGraphInfo)
+        source = info.result_source(call, index)
+        if not isinstance(source, tuple):
+            return source
+        graph_id, index = source
+    else:
+        body = 1 if call.target is _tracing_ops._while_loop else 0
+        graph_id = cast("int", call.args[body])
+    output = _output_nodes(graphs[graph_id].graph)[index]
+    return output if isinstance(output, torch.fx.Node) else None
+
+
+def _in_place_update(node: torch.fx.Node) -> bool:
+    return bool(
+        node.meta.get("augmented_assignment") or node.meta.get("lowered_from_inplace")
+    )
+
+
+def _writes_through_merge(node: torch.fx.Node) -> bool:
+    """An otherwise unused += behind a merge may still update a live view.
+    Keep it through FX dead code elimination, before the reductions have
+    lowerings and _separate_reduction_bindings can see the alias.
+    """
+    if node.users or not _in_place_update(node):
+        return False
+    receiver = node
+    while _in_place_update(receiver) and receiver.all_input_nodes:
+        receiver = receiver.all_input_nodes[0]
+    if not isinstance(tensor := receiver.meta.get("val"), torch.Tensor):
+        return False
+    state = HostFunction.current().compiler_state
+    sources = state.ssa_storages(tensor, through_updates=True)
+    # A later read can refer to the result of a previous +=, or to
+    # another view of it. Follow both sides to the merge, even when
+    # neither FX operand is the phi itself.
+
+    def merged(storages: set[torch.UntypedStorage]) -> bool:
+        return any(len(state.ssa_inputs.get(key, ())) > 1 for key in storages)
+
+    writes_merged = receiver.target is _tracing_ops._phi or merged(sources)
+    for user in node.graph.nodes:
+        if user <= node:
+            continue
+        for arg in user.all_input_nodes:
+            if arg < node and isinstance(value := arg.meta.get("val"), torch.Tensor):
+                reads = state.ssa_storages(value, through_updates=True)
+                if not sources.isdisjoint(reads) and (
+                    writes_merged or arg.target is _tracing_ops._phi or merged(reads)
+                ):
+                    return True
+    return False
+
+
+def eliminate_dead_code(graph: torch.fx.Graph) -> None:
+    """Keep writes visible through an alias until bindings are separated."""
+    graph.eliminate_dead_code(
+        is_impure_node=lambda node: is_impure_node(node) or _writes_through_merge(node)
+    )
+
+
+def _separate_reduction_bindings(graphs: list[GraphInfo]) -> None:
+    """A direct reduction always binds a fresh tensor. Preserve the
+    previous holder and mirror subsequent writes while they still alias.
+    Work after rolling so the binding is the completed reduction, including
+    when its chunk loop has no trips.
+    """
+    state = HostFunction.current().compiler_state
+
+    def storage(node: torch.fx.Node) -> torch.UntypedStorage | None:
+        if not isinstance(value := node.meta.get("val"), torch.Tensor):
+            return None
+        if node.meta.get("value_snapshot"):
+            # copy_ahead_of saves a value, e.g. a row's operands before sinking.
+            return None
+        # _new_var and _start_apart copy one value. A join can
+        # have several, and a kernel's own clone has new storage.
+        while True:
+            key = value.untyped_storage()
+            if len(sources := state.ssa_inputs.get(key, ())) == 1:
+                (value,) = sources
+            elif key in state.augmented_receivers:
+                value = state.augmented_receivers[key]
+            else:
+                return key
+
+    def separate(
+        call: torch.fx.Node, phi: torch.fx.Node, initial: torch.fx.Node
+    ) -> torch.fx.Node:
+        start = copy_ahead_of(call, initial, fresh=True)
+        call.replace_input_with(initial, start)
+        phi.replace_input_with(initial, start)
+        return start
+
+    def saved_holders(
+        initial: torch.fx.Node, start: torch.fx.Node, phi: torch.fx.Node
+    ) -> dict[torch.fx.Node, AliasHolder]:
+        # Find live names of the old tensor, then walk back to the common
+        # base. A view can have its own name even though it shares storage.
+        old = storage(initial)
+        assert old is not None
+        pending = [
+            value
+            for value in phi.graph.nodes
+            if value < start
+            and storage(value) == old
+            and any(user > phi for user in value.users)
+        ]
+        if not pending:
+            return {}
+        pending.append(initial)
+        aliases = set(pending)
+        while pending:
+            for arg in pending.pop().all_input_nodes:
+                if arg not in aliases and storage(arg) == old:
+                    aliases.add(arg)
+                    pending.append(arg)
+        base = AliasHolder(phi.graph)
+        result: dict[torch.fx.Node, AliasHolder] = {}
+        for alias in sorted(aliases):
+            source = next(
+                (result[arg] for arg in alias.all_input_nodes if arg in result), None
+            )
+            if source is None:
+                result[alias] = base
+                if state.is_kernels_clone(alias):
+                    # A mirrored write can reach the clone via a view.
+                    # Keep its name independent of the source.
+                    alias.meta.setdefault(CONDITIONAL_ALIAS, []).append(base)
+            elif alias.target is _new_var or _in_place_update(alias):
+                # An assignment can give a second live name to
+                # the same tensor before the conditional binding.
+                result[alias] = source.copied(alias, update=_in_place_update(alias))
+            else:
+                result[alias] = source.view(alias)
+        return result
+
+    def merged_values(phi: torch.fx.Node) -> Iterator[torch.fx.Node]:
+        """The values a merge takes, including the actual outputs of
+        both arms when neither passes through its input."""
+        result = cast("torch.fx.Node", phi.args[1])
+        call = cast("torch.fx.Node", result.args[0])
+        for arg in phi.all_input_nodes:
+            if arg not in call.users:
+                yield arg
+            elif (after := _merge_output(graphs, call, arg)) is not None:
+                yield after
+
+    def rebindings(
+        initial: torch.fx.Node, output: torch.fx.Node
+    ) -> Iterator[torch.fx.Node]:
+        # A later assignment of a fresh tensor breaks the link as well.
+        # Find the assignments themselves, not a merge or an in-place
+        # update that can also run on paths that skipped the assignment.
+        pending = [output]
+        seen = set()
+        while pending:
+            value = pending.pop()
+            if value is initial or value in seen or value.op != "call_function":
+                continue
+            seen.add(value)
+            if value.target is _tracing_ops._phi:
+                # Either arm can update the original in place, even
+                # when both assign.
+                pending.extend(merged_values(value))
+                continue
+            if value.all_input_nodes:
+                receiver = value.all_input_nodes[0]
+                if (
+                    value.target is _new_var
+                    or _in_place_update(value)
+                    or storage(value) == storage(receiver)
+                ):
+                    # A source assignment to a different tensor breaks
+                    # the link here. Its RHS may already have been copied
+                    # at entry, before a write through the old binding.
+                    # Follow a copy of a possible alias to its merge.
+                    if not state.ssa_storages(
+                        initial.meta["val"], through_updates=True
+                    ).isdisjoint(
+                        state.ssa_storages(receiver.meta["val"], through_updates=True)
+                    ):
+                        pending.append(receiver)
+                        continue
+            # An arm can return another input as-is. Its entry
+            # copy predates every update in the arm. Only break
+            # the link when that arm returns the new binding.
+            if (
+                value.target is _new_var
+                and value.all_input_nodes[0].op == "placeholder"
+            ):
+                # Return through a private name as well. Otherwise
+                # loop codegen can give the input copy the carried
+                # variable that a write through a saved view updates.
+                exit_node = value.graph.output_node()
+                copied = copy_ahead_of(exit_node, value, fresh=True)
+                exit_node.replace_input_with(value, copied)
+                yield copied
+            else:
+                yield value
+
+    def link(
+        left: AliasHolder, start: torch.fx.Node, outputs: tuple[torch.fx.Node, ...]
+    ) -> AliasHolder:
+        right = AliasHolder(start.graph)
+        binding = ConditionalAlias(start, outputs, left, right)
+        left.links[right] = right.links[left] = binding
+        return right
+
+    def follow(
+        graph: torch.fx.Graph,
+        holders: dict[torch.fx.Node, AliasHolder],
+        bindings: dict[torch.fx.Node, tuple[torch.fx.Node, torch.fx.Node]],
+        captures: dict[AliasHolder, tuple[AliasName, ...]],
+    ) -> None:
+        # Follow the kernel's bindings, not just storage. A saved view and
+        # its base can have distinct names and different layouts.
+        def capture(holder: AliasHolder, node: torch.fx.Node) -> None:
+            local = AliasName()
+            node.meta.setdefault(CONDITIONAL_ALIAS, []).append(local)
+            captures[holder] = (*captures.get(holder, ()), local)
+
+        # record_write can insert layout conversions after the update.
+        for node in list(graph.nodes):
+            if node in bindings:
+                initial, phi = bindings[node]
+                if initial not in holders:
+                    holders.update(saved_holders(initial, node, phi))
+                if initial in holders:
+                    # The other arm can already write through the alias.
+                    holders[node] = holders[phi] = link(
+                        holders[initial], node, tuple(rebindings(initial, phi))
+                    )
+            elif not holders:
+                continue
+            elif node.target is _tracing_ops._phi and node in holders:
+                # A two-arm merge has its own result name. A later write
+                # through the saved alias needs to reach that name too.
+                holder = holders[node]
+                if holder.graph is graph:
+                    node.meta.setdefault(CONDITIONAL_ALIAS, []).append(holder)
+                else:
+                    capture(holder, node)
+            elif node.op == "placeholder":
+                # codegen_call_with_graph copies named inputs. The body of a
+                # while reads these directly, a for usually reads _new_var.
+                if node in holders and any(
+                    user.target is not _new_var for user in node.users
+                ):
+                    capture(holders[node], node)
+            elif node.target in _CONTROL_FLOW_TARGETS:
+                for _, phi, initial in control_flow_merges(
+                    node, graphs, include_updates=True
+                ):
+                    if phi in holders or initial not in holders:
+                        continue
+                    holder = holders[initial]
+                    if bindings and (writes := tuple(rebindings(initial, phi))):
+                        # Set up the flag outside a loop. An update that
+                        # precedes the rebind can still reach the old
+                        # holder on the first trip, but not later ones.
+                        start = separate(node, phi, initial)
+                        holder = holders[start] = link(holder, start, writes)
+                    holders[phi] = holder
+                for child, slot in _control_flow_graph_entries(node):
+                    inputs = cast(
+                        "Sequence[object]", node.args[2 if slot is None else slot]
+                    )
+                    body = graphs[child].graph
+                    args = {
+                        arg: holders[outer]
+                        for outer, arg in zip(
+                            inputs, body.find_nodes(op="placeholder"), strict=True
+                        )
+                        if isinstance(outer, torch.fx.Node) and outer in holders
+                    }
+                    if args:
+                        # Local captures in every enclosing body see a write,
+                        # even when it is inside another loop or branch.
+                        outer = set(args.values())
+                        follow(body, args, {}, captures.copy())
+                        # A view defined inside the body has no name on
+                        # paths that skip it. Do not write it in the caller.
+                        for holder in outer:
+                            for target in list(holder.links):
+                                if target.graph is body:
+                                    del holder.links[target]
+            elif node.all_input_nodes and storage(node) is not None:
+                receiver = node.all_input_nodes[0]
+                if receiver not in holders:
+                    continue
+                current = holders[receiver]
+                if node.target is _new_var and receiver.op == "placeholder":
+                    holders[node] = current
+                    capture(current, node)
+                elif _in_place_update(node):
+                    holders[node] = current
+                    current.record_write(node, captures)
+                    if current.graph is not graph:
+                        capture(current, node)
+                elif storage(node) == storage(receiver):
+                    holders[node] = current.view(node)
+
+    seen: set[torch.fx.Graph] = set()
+    for info in reachable_graphs(graphs):
+        graph = info.graph
+        if graph in seen:
+            continue
+        seen.add(graph)
+        bindings = {}
+        for call in control_flow_calls(graph):
+            for _, phi, initial in control_flow_merges(
+                call, graphs, include_updates=True
+            ):
+                for output in merged_values(phi):
+                    if output is not initial and _reduction_result(
+                        graphs.__getitem__, output
+                    ):
+                        bindings[separate(call, phi, initial)] = (initial, phi)
+                        break
+        if bindings:
+            follow(graph, {}, bindings, {})
 
 
 def _control_flow_graph_entries(
@@ -1571,9 +1971,21 @@ def memory_op_slots(
     others, which code generation never reads, so the ``indexing`` list
     keeps one slot for each load and store.  The pieces of a subtiled
     epilogue store or atomic share their primary's slot, so only the
-    primary is listed."""
+    primary is listed. Copies of one captured load in separate arms also
+    take just one set of slots, at the first copy lowered."""
     from ..language import memory_ops
     from ..language.atomic_ops import ATOMIC_OPS
+
+    captured: set[torch.fx.Node] = set()
+
+    def first_copy(node: torch.fx.Node) -> bool:
+        original = node.meta.get(memory_ops.CAPTURED_LOAD_META)
+        if original is None:
+            return True
+        if original in captured:
+            return False
+        captured.add(original)
+        return True
 
     ops = [
         (graph_id, node)
@@ -1593,6 +2005,7 @@ def memory_op_slots(
             "epilogue_subtile_group_id" not in node.meta
             or node.meta.get("epilogue_subtile_primary_output", False)
         )
+        and first_copy(node)
     ]
     indexed = [
         node.target not in ATOMIC_OPS and takes_indexing_slot(node)
@@ -1654,13 +2067,15 @@ def control_flow_parent_entries(
     graphs: Sequence[GraphInfo],
 ) -> dict[int, tuple[torch.fx.Node, int]]:
     """Map child graph IDs to their parent call and captured-argument slot."""
-    return {
-        child_id: (node, slot)
-        for info in graphs
-        for node in control_flow_calls(info.graph)
-        for child_id, slot in _control_flow_graph_entries(node)
-        if slot is not None
-    }
+    result: dict[int, tuple[torch.fx.Node, int]] = {}
+    for info in graphs:
+        for node in control_flow_calls(info.graph):
+            for child_id, slot in _control_flow_graph_entries(node):
+                if slot is not None:
+                    # As in control_flow_parent_ids, an analysis copy appended
+                    # by the roller must not hide the original call or its phis.
+                    result.setdefault(child_id, (node, slot))
+    return result
 
 
 def control_flow_parent_ids(graphs: Sequence[GraphInfo]) -> dict[int, int]:
@@ -1820,8 +2235,10 @@ class IfGraphInfo(NodeArgsGraphInfo):
             graph_id = if_node.args[1 + side]
             assert isinstance(graph_id, int)
             return graph_id, slot
-        # ``_if`` returns every joined variable for each side, including
-        # those the side did not assign: an input of one of the branches.
+        return self.outer_input(if_node, slot)
+
+    def outer_input(self, if_node: torch.fx.Node, name: str) -> torch.fx.Node | None:
+        """The input a branch receives for a variable, if it has one."""
         assert self.if_arg_names is not None and self.else_arg_names is not None
         if_args, else_args = if_node.args[3:5]
         assert isinstance(if_args, (list, tuple))
@@ -1829,7 +2246,7 @@ class IfGraphInfo(NodeArgsGraphInfo):
         inputs = dict(zip(self.if_arg_names, if_args, strict=True)) | dict(
             zip(self.else_arg_names, else_args, strict=True)
         )
-        value = inputs[slot]
+        value = inputs.get(name)
         return value if isinstance(value, torch.fx.Node) else None
 
     def result_nodes(
@@ -2247,6 +2664,8 @@ class RolledReductionInfo(NamedTuple):
     original_graph_id: int
     used_rdim: bool
     can_be_rolled_by_caller: bool
+    returns_reduction: bool = False
+    child_owns_sweep: bool = False
 
 
 # Tensor methods that read the layout of the object they are called on, and
@@ -2269,6 +2688,8 @@ def _rolled_reduction_info(
         used_rdim=len(roller.graphs_added) > 0,
         can_be_rolled_by_caller=roller.outer_count == 0
         and len(roller.graphs_added) == 1,
+        returns_reduction=roller.returns_reduction,
+        child_owns_sweep=roller.child_owns_sweep,
     )
 
 
@@ -2518,7 +2939,7 @@ class DeviceIR:
                 and env.backend._scalar_integer_range[1] < 2**63
             ):
                 _lift_rounded_integer_operands(graph)
-        graph.eliminate_dead_code(is_impure_node=is_impure_node)
+        eliminate_dead_code(graph)
         _note_extrema_with_index(graph)
         graph_id = len(self.graphs)
         self.graphs.append(graph_info_cls(graph_id=graph_id, graph=graph, **kwargs))
@@ -2655,6 +3076,7 @@ class DeviceIR:
         # First pass: run roller analysis for all reduction dims and
         # record which original graphs use each rdim.
         rdim_results: list[_RdimRollAnalysis] = []
+        newly_rolled: set[int] = set()
         # The dims older versions rolled that the roller now refuses for a
         # free range, a tie or the elements of a tile (``_legacy_loop_graphs``),
         # with the original graphs of their loops.
@@ -2709,6 +3131,7 @@ class DeviceIR:
             pinned = next((reason for reason in reasons if reason is not None), None)
 
             used_graphs: set[int] = set()
+            nested_sweep = False
             all_graphs_processed = True
             persistent_reason = None
             fusible = False
@@ -2724,30 +3147,26 @@ class DeviceIR:
                     roller.process(graph_info.graph)
                 except NotImplementedError as error:
                     all_graphs_processed = False
-                    if isinstance(error, EffectfulReductionReplay):
-                        reason = str(error)
-                        persistent_reason = (
-                            reason
-                            if persistent_reason is None
-                            else min(persistent_reason, reason)
-                        )
-                        # Keep this child persistent while analyzing later
-                        # graphs, including its callers. The axis cannot roll,
-                        # but a plain refusal elsewhere must still veto its
-                        # compatibility slot regardless of graph order.
-                        reduction_info = _rolled_reduction_info(roller, graph_id)
-                        graph_to_info[graph_id] = reduction_info
-                        self.rolled_reductions.append(reduction_info)
-                        # The failed replay follows an already emitted sweep.
-                        # Retiring it must not give a later overlapping axis
-                        # the slot this graph occupied in saved configs.
-                        if reduction_info.used_rdim:
-                            used_graphs.add(graph_id)
-                        continue
-                    persistent_reason = None
-                    break
+                    if not isinstance(error, EffectfulReductionReplay):
+                        persistent_reason = None
+                        break
+                    # Analysis finished even though replay is unsafe.
+                    # Keep the child's placement for its caller and for
+                    # the config layout, including a split scalar arm.
+                    reason = str(error)
+                    persistent_reason = (
+                        reason
+                        if persistent_reason is None
+                        else min(persistent_reason, reason)
+                    )
                 reduction_info = _rolled_reduction_info(roller, graph_id)
                 allow_loop = allow_loop or reduction_info.used_rdim
+                # A sweep moved into a loop or branch still claims the caller
+                # for config layout. Otherwise a second axis can take a slot
+                # ahead of the next one in a saved reduction_loops list.
+                if roller.child_owns_sweep or roller.split_arm:
+                    used_graphs.add(graph_id)
+                    nested_sweep |= graph_id not in self.root_ids
                 if reduction_info.used_rdim:
                     used_graphs.add(graph_id)
                     reduction_count = sum(
@@ -2776,6 +3195,20 @@ class DeviceIR:
                     del self.rolled_reductions[num_rolled:]
             elif pinned is not None and allow_loop:
                 persistent_reason = pinned
+            if nested_sweep and (len(rdims) > 1 or not all_graphs_processed):
+                # A sweep moved into a nested branch may let its enclosing
+                # loop roll for the first time. Don't let the new slot
+                # displace a later axis in an existing config.
+                previous = self._old_loop_graphs(rdim.block_id, num_original_graphs)
+                if previous and not allow_loop and persistent_reason is None:
+                    # Splitting off a scalar arm or moving a sweep into
+                    # a child can also make a formerly all-row body mixed.
+                    # Retain its old slot and the graphs it used to claim.
+                    retired[rdim.block_id] = previous
+                elif previous:
+                    used_graphs.update(previous)
+                else:
+                    newly_rolled.add(rdim.block_id)
             rdim_results.append(
                 _RdimRollAnalysis(
                     rdim, allow_loop, used_graphs, fusible, persistent_reason
@@ -2788,6 +3221,8 @@ class DeviceIR:
 
         # Second pass: register reduction loop specs, ensuring that each
         # original graph is only rolled for one reduction dim at a time.
+        if newly_rolled:
+            rdim_results.sort(key=lambda result: result.rdim.block_id in newly_rolled)
         graphs_with_rolled_rdim: set[int] = set()
         for rdim, allow_loop, used_graphs, fusible, persistent_reason in rdim_results:
             if not allow_loop and persistent_reason is None:
@@ -2817,14 +3252,15 @@ class DeviceIR:
             rolled = {
                 rdim.block_id: used_graphs
                 for rdim, allow_loop, used_graphs, _, reason in rdim_results
-                if allow_loop or reason is not None
+                if (allow_loop or reason is not None)
+                and rdim.block_id not in newly_rolled
             }
             self._record_legacy_reduction_loops(rolled, retired, num_original_graphs)
             if (
                 env.backend.gives_rolled_stores_loops()
                 or env.backend.runs_rolled_stores_by_lane()
             ):
-                self._pin_unplaced_followers(rdims)
+                self._pin_unplaced_followers(rdim_results)
                 self.fusible_reduction_block_ids = {
                     rdim.block_id for rdim, _, _, fusible, _ in rdim_results if fusible
                 }
@@ -2873,7 +3309,7 @@ class DeviceIR:
         }
         return {graph_id: nodes for graph_id, nodes in found.items() if nodes}
 
-    def _pin_unplaced_followers(self, rdims: list[BlockSizeInfo]) -> None:
+    def _pin_unplaced_followers(self, analyses: list[_RdimRollAnalysis]) -> None:
         """Pin the reduction_loops slot of each dim with a store or an atomic that needs
         a loop over it and that no loop can run (``ReductionRoller.follower_refusal``),
         and of each dim whose loop takes places of a sort from outside it
@@ -2885,23 +3321,20 @@ class DeviceIR:
         kernel's rows rolls whose loop surely computes the same
         (``ReductionRoller.computes_the_same_rolled``)."""
         env = CompileEnvironment.current()
-        rdims_by_block = {rdim.block_id: rdim for rdim in rdims}
+        rdims_by_block = {result.rdim.block_id: result.rdim for result in analyses}
         slots = [spec for spec in env.config_spec.reduction_loops if not spec.pinned]
-        # The graphs that change when the dim rolls.
+        # Include the callers claimed by a sweep that moved into a branch.
+        # Looking only at used_rdim would let a previously whole row roll
+        # beside a store in its caller without checking for overlapping chunks.
         rolled = {
-            spec.block_id: {
-                graph_id
-                for graph_id, info in self._rolled_infos(spec.block_id).items()
-                if info.used_rdim
-            }
-            for spec in slots
+            result.rdim.block_id: result.used_graphs.copy() for result in analyses
         }
         for spec in slots:
             if spec.pinned:
                 continue
             rdim = rdims_by_block[spec.block_id]
             infos = self._rolled_infos(spec.block_id)
-            roller = ReductionRoller(self, rdim, infos)
+            roller = ReductionRoller(self, rdim, infos, allow_unbound_alias_facts=True)
             followers = self._followers(roller)
             changed = set(followers)
             for graph_id in sorted(infos):
@@ -3156,7 +3589,11 @@ class DeviceIR:
         try:
             for graph_id in range(num_original_graphs):
                 roller = ReductionRoller(
-                    self, rdim, graph_to_info, subscript_extent=subscript_extent
+                    self,
+                    rdim,
+                    graph_to_info,
+                    subscript_extent=subscript_extent,
+                    legacy_control_flow=True,
                 )
                 # The roller finishes the graph before refusing a replay,
                 # which older versions rolled.
@@ -3634,6 +4071,15 @@ class DeviceIR:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
         temp._hoist_inband_polls(config)
+        # Pallas uses functional regions (lax.cond, pipeline bodies)
+        # whose assignments cannot update a variable of the caller.
+        # Keep its existing explicit carries (second-holder-reads-the-rebound-value).
+        if (
+            self.host_function is not None
+            and self.host_function.compiler_state.updates_in_place
+            and CompileEnvironment.current().backend_name != "pallas"
+        ):
+            _separate_reduction_bindings(temp.graphs)
         temp.rebind_control_flow_captures()
         return temp.graphs
 
@@ -3887,18 +4333,33 @@ class DeviceIR:
                 continue
 
             graph_to_info = self._rolled_infos(block_id)
-            followers: dict[int, list[torch.fx.Node]] = {}
-            if env.backend.gives_rolled_stores_loops():
+            loops_for_stores = env.backend.gives_rolled_stores_loops()
+            if loops_for_stores:
+                # A previous dim can have added callees above their callers' ids.
+                order = self._callees_first()
                 num_graphs = len(self.graphs)
-                for graph_id in self._callees_first():
+                for graph_id in order:
                     if graph_id not in graph_to_info:
-                        roller = ReductionRoller(self, rdim, graph_to_info)
+                        roller = ReductionRoller(
+                            self, rdim, graph_to_info, allow_unbound_alias_facts=True
+                        )
                         roller.process(self.graphs[graph_id].graph)
                         graph_to_info[graph_id] = _rolled_reduction_info(
                             roller, graph_id
                         )
                 del self.graphs[num_graphs:]
-                followers = self._followers(ReductionRoller(self, rdim, graph_to_info))
+            else:
+                order = sorted(graph_to_info)
+
+            # Move captures from callers to callees before deciding which stores
+            # need their own loop. A branch that now reduces its input locally
+            # no longer runs in the caller's sweep.
+            preparer = ReductionRoller(self, rdim, graph_to_info)
+            for graph_id in reversed(order):
+                if graph_to_info[graph_id].used_rdim:
+                    for call in control_flow_calls(self.graphs[graph_id].graph):
+                        preparer.sink_row_inputs(call)
+            followers = self._followers(preparer) if loops_for_stores else {}
 
             # A child that fits entirely in one sweep can run in its caller's
             # sweep. Keep its original body for that context: the standalone
@@ -3961,19 +4422,12 @@ class DeviceIR:
         """Bind nested calls to bodies owned by this reduction sweep."""
         caller_entries: dict[int, int] = {}
 
-        def caller_entry(graph_id: int, *, copy_branch_descriptor: bool = False) -> int:
+        def caller_entry(graph_id: int) -> int:
             if graph_id in caller_entries:
                 return caller_entries[graph_id]
-            if graph_id in caller_bodies:
-                body = caller_bodies[graph_id]
-            elif copy_branch_descriptor:
-                # Even an unchanged then body owns the paired else edge in
-                # IfGraphInfo. Give this caller its own descriptor when only
-                # the else body changes; standalone users keep the old pair.
-                assert isinstance(self.graphs[graph_id], IfGraphInfo)
-                body = self.graphs[graph_id].copy()
-            else:
+            if graph_id not in caller_bodies:
                 return graph_id
+            body = caller_bodies[graph_id]
             new_id = self.add_graph(body.graph, type(body), **body.kwargs())
             caller_entries[graph_id] = new_id
             rebind_calls(body.graph)
@@ -4000,9 +4454,15 @@ class DeviceIR:
                     branch = self.graphs[args[1]]
                     assert isinstance(branch, IfGraphInfo)
                     if branch.else_branch != args[2]:
-                        original_if = node.args[1]
-                        assert isinstance(original_if, int)
-                        args[1] = caller_entry(original_if, copy_branch_descriptor=True)
+                        # This particular call has its own else edge (an
+                        # else-only sweep, or an arm moved out of a sweep).
+                        # Codegen also follows it through the then descriptor.
+                        paired = branch.copy()
+                        assert isinstance(paired, IfGraphInfo)
+                        paired.else_branch = cast("int", args[2])
+                        args[1] = self.add_graph(
+                            paired.graph, IfGraphInfo, **paired.kwargs()
+                        )
                 node.args = tuple(args)
 
         # Only calls already inside a sweep use these entries. Calls from
@@ -6043,13 +6503,21 @@ class WalkDeviceAST(NodeVisitor):
             and isinstance(node.target.value, ExtendedAST)
             and isinstance(node.target.value._type_info, (TensorType, StackTensorType))
         )
-        if isinstance(receiver, torch.Tensor) and not is_store:
+        update = isinstance(receiver, torch.Tensor) and not is_store
+        if update:
             HostFunction.current().compiler_state.updates_in_place = True
-        self._assign(
-            node.target,
-            _eval_binary(node.op, receiver, self.visit(node.value)),
-            DeviceOrigin(current_location()),
-        )
+        value = _eval_binary(node.op, receiver, self.visit(node.value))
+        if update and isinstance(value, torch.Tensor):
+            # The FX add of a += b is indistinguishable from a = a + b.
+            mode = proxy_tensor.get_proxy_mode()
+            assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
+            slot = proxy_tensor.get_proxy_slot(value, mode.tracer, default=None)
+            if isinstance(slot, proxy_tensor._ProxyTensor):
+                slot.proxy.node.meta["augmented_assignment"] = True
+                state = HostFunction.current().compiler_state
+                if value.untyped_storage() != receiver.untyped_storage():
+                    state.augmented_receivers[value.untyped_storage()] = receiver
+        self._assign(node.target, value, DeviceOrigin(current_location()))
 
     def visit_Subscript(self, node: ast.Subscript) -> object:
         value = node.value

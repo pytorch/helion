@@ -779,6 +779,7 @@ class DeviceFunction:
         self.device_store_cache_modifier_index = 0
         # Single counter for both loads and stores for indexing assignment
         self.device_memory_op_index = 0
+        self.captured_load_slots: dict[torch.fx.Node, tuple[int, int, int]] = {}
         self.epilogue_subtile_store_indices: dict[str, int] = {}
         self.epilogue_subtile_atomic_indices: dict[str, int] = {}
         self.rng_seed_buffer_param_name = None

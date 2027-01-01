@@ -885,6 +885,10 @@ def _(
 # (``device_ir._number_prefetches``).
 PREFETCH_SLOT_META = "prefetch_slot"
 
+# The source load whose copies in separate reduction bodies share config
+# slots (``ReductionRoller.sink_row_inputs``).
+CAPTURED_LOAD_META = "captured_load"
+
 
 def prefetch_is_bulk(
     tensor: torch.Tensor, index: Sequence[object], has_extra_mask: bool

@@ -34,9 +34,13 @@ import functools
 from typing import TYPE_CHECKING
 from typing import NamedTuple
 
+import torch
+
+from ..ast_extension import ExtendedAST
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import Liveness
 from ..ast_read_writes import ReadWrites
+from ..ast_read_writes import binding_names
 from ..ast_read_writes import binding_targets
 from ..ast_read_writes import target_names
 
@@ -48,6 +52,15 @@ if TYPE_CHECKING:
 
 # Among the sources of a value: it may be any.  As a constant's value: unknown.
 _ANY = object()
+
+
+class InlineStatement:
+    """Mark snippet statements in ExtendedAST._plan, which survives
+    copying the body into an outlined helper."""
+
+
+class _WhileResult:
+    """A distinct SSA value produced by a while loop."""
 
 
 class _Value(NamedTuple):
@@ -80,7 +93,7 @@ class Surroundings(NamedTuple):
     ``constants``: what the frontend computes with (``tl.constexpr``), ``None`` for
     one whose value is not known and for a number passed to the kernel, as Triton
     makes a constant of one that is 1.
-    ``keeps_its_code``: the code gets no starts, for one of two reasons.  A loop or
+    ``keeps_its_code``: skip the frontend's SSA analysis for one of two reasons. A loop or
     a branch gives a tile's index another value.  The loads and stores of the tile
     read it as well (KNOWN_GAPS.md, tile-index-written-by-a-loop-or-branch), and
     some are right only because Triton misses the change.  Or a snippet of
@@ -91,6 +104,8 @@ class Surroundings(NamedTuple):
 
     constants: Mapping[str, object] = {}
     keeps_its_code: bool = False
+    # The names known to hold a tensor at a merge, including loop carries.
+    tensors: frozenset[str] = frozenset()
 
 
 def name_loop_starts_apart(
@@ -102,8 +117,12 @@ def name_loop_starts_apart(
         return statements
     known = around()
     if known.keeps_its_code:
+        if known.tensors and any(
+            isinstance(n, ast.While) for s in statements for n in ast.walk(s)
+        ):
+            _LoopStarts(statements, known).zeros_only(statements, set(), set(), set())
         return statements
-    return _LoopStarts(statements, known.constants).apart(statements, {})
+    return _LoopStarts(statements, known).apart(statements, {})
 
 
 def surroundings(device_function: DeviceFunction) -> Surroundings:
@@ -118,6 +137,11 @@ def surroundings(device_function: DeviceFunction) -> Surroundings:
         device_function.codegen.device_function.has_snippet_beyond_arithmetic
         # The merge behind a loop or a branch makes one variable of two.
         or not indices.isdisjoint(device_function.variable_renames()),
+        frozenset(
+            name
+            for name, value in device_function.merged_values.items()
+            if isinstance(value, torch.Tensor)
+        ),
     )
 
 
@@ -137,9 +161,11 @@ _ARITHMETIC = (
 
 
 class _LoopStarts:
-    def __init__(self, statements: list[ast.stmt], known: Mapping[str, object]) -> None:
+    def __init__(self, statements: list[ast.stmt], known: Surroundings) -> None:
         self.statements = statements
-        self.known = known  # ``Surroundings.constants``
+        self.known = known.constants
+        self.tensors = known.tensors
+        self.snippet_bindings: set[str] = set()
         # The names in the code that Triton reads as constants, like
         # ``Surroundings.constants``: the counter of a loop that it unrolls.
         self.constants: dict[str, object] = {}
@@ -203,6 +229,21 @@ class _LoopStarts:
         """New starts for those of the ``needed`` names that Triton may miss."""
         result: list[ast.stmt] = []
         given = self.given.setdefault(loop, set())
+        if isinstance(loop, ast.For):
+            candidates = {
+                name
+                for name in self.tensors & values.keys() - given
+                if any(isinstance(s, _WhileResult) for s in values[name].sources)
+            }
+            if candidates:
+                overwritten = self._zero_starts(
+                    loop,
+                    candidates & self.needed.behind.get(loop, set()),
+                    set(self.constants),
+                )
+                given.update(overwritten)
+                self._visit([*overwritten.values()], values, triton=True)
+                result.extend(overwritten.values())
         needed = needed - given
         while missed := needed - self._seen_to_change(loop, values):
             name = min(missed)
@@ -212,6 +253,135 @@ class _LoopStarts:
             start = f"{name} = tl.where(True, {name}, {name})"
             result.append(statement_from_string(start))
         return result
+
+    def zeros_only(
+        self,
+        body: list[ast.stmt],
+        results: set[str],
+        counters: set[str],
+        defined: set[str],
+    ) -> None:
+        """Even beside an opaque snippet, a definite overwrite needs no SSA
+        analysis. Follow possible dependencies on a while result through
+        assignments, but zero only tensor carries already defined by
+        Helion. A snippet's own locals may exist only on some paths.
+        Never rewrite the snippet's statements."""
+        rewritten = []
+        for stmt in body:
+            if isinstance(stmt, ExtendedAST) and isinstance(
+                stmt._plan, InlineStatement
+            ):
+                # A snippet can restore the same SSA value, copy it to
+                # another name or replace it with a tuple. Bindings can
+                # add dependencies but cannot prove that one has ended.
+                assigned = binding_names(stmt)
+                self.snippet_bindings.update(assigned)
+                if not results.isdisjoint(ReadWrites.from_ast(stmt).reads) or any(
+                    isinstance(n, ast.While) for n in ast.walk(stmt)
+                ):
+                    results.update(assigned)
+            elif isinstance(stmt, ast.For):
+                unrolled = _is_unrolled(stmt)
+                if not unrolled and results:
+                    rewritten.extend(
+                        self._zero_starts(
+                            stmt, results & self.tensors & defined, counters
+                        ).values()
+                    )
+                inner = counters | _loop_target(stmt) if unrolled else counters
+                after = results - _loop_target(stmt)
+                self.zeros_only(stmt.body, after, inner, defined.copy())
+                results.update(after)  # The loop may have no trips.
+            elif isinstance(stmt, ast.While):
+                self.zeros_only(stmt.body, results.copy(), counters, defined.copy())
+                results.update(_assigned(*stmt.body))
+            elif isinstance(stmt, ast.If):
+                other = results.copy()
+                right = defined.copy()
+                self.zeros_only(stmt.body, results, counters, defined)
+                self.zeros_only(stmt.orelse, other, counters, right)
+                defined.intersection_update(right)
+                results.update(other)
+            elif isinstance(stmt, ast.Assign):
+                reads = ReadWrites.from_ast(stmt.value).reads
+                depends = not results.isdisjoint(reads)
+                for target in stmt.targets:
+                    names = target_names(target)
+                    defined.update(names)
+                    if not self.snippet_bindings.isdisjoint(reads):
+                        self.snippet_bindings.update(names)
+                    if depends:
+                        results.update(names)
+                    else:
+                        results.difference_update(names)
+            rewritten.append(stmt)
+        body[:] = rewritten
+
+    def _zero_starts(
+        self, loop: ast.For, candidates: set[str], counters: set[str]
+    ) -> dict[str, ast.stmt]:
+        """Sever a dead edge from a while loop into a nonempty for loop.
+
+        Triton 3.9's remove-layout-conversions pass can drop the *result* of
+        the for loop along with its unused initial value. A select folds away
+        before that pass. A zero of the same type has no such dependency.
+        Keep the while itself, including its condition and any effects.
+        """
+        call = loop.iter
+        if (
+            not candidates
+            or not isinstance(call, ast.Call)
+            or ast.unparse(call.func) not in ("range", "tl.range")
+        ):
+            return {}
+        args = call.args[:3]
+        if (
+            not args
+            or not all(map(_pure_bound, args))
+            or any(k.arg in (None, "arg1", "arg2", "step") for k in call.keywords)
+        ):
+            return {}
+        bounds = ReadWrites.from_ast(call).reads.keys()
+        guard = ""
+        # The same statement runs for each unrolled counter value. Test
+        # the trip count on *each* visit, including one that must leave
+        # the incoming value unchanged. Helion also writes the counter
+        # expression to a temporary and casts it to the loop index type.
+        # Compare the actual bounds so an integer cast is respected.
+        names = {n.id for arg in args for n in ast.walk(arg) if isinstance(n, ast.Name)}
+        if counters and names and (names & counters or not self.passes_of(loop)):
+            lo, hi = "0", ast.unparse(args[0])
+            if len(args) > 1:
+                lo, hi = map(ast.unparse, args[:2])
+            if len(args) < 3:
+                condition = f"({lo}) < ({hi})"
+            else:
+                step = ast.unparse(args[2])
+                condition = (
+                    f"((({step}) > 0) & (({lo}) < ({hi}))) | "
+                    f"((({step}) < 0) & (({lo}) > ({hi})))"
+                )
+            guard = f"if {condition}:\n    "
+        elif not self.passes_of(loop):
+            return {}
+        # Require an assignment on every path before even the first read.
+        if any(
+            isinstance(n, (ast.Break, ast.Continue, ast.Return)) for n in ast.walk(loop)
+        ):
+            return {}
+        starts = {}
+        for name in sorted(
+            candidates - bounds - Liveness().ahead(loop.body, candidates)
+        ):
+            start = statement_from_string(f"{guard}{name} = tl.zeros_like({name})")
+            if name in self.snippet_bindings:
+                # The snippet can bind even the builtin name isinstance.
+                # Triton resolves this test at compile time.
+                start = statement_from_string(
+                    f"if {name}.__class__ is tl.tensor:\n    {{start}}", start=start
+                )
+            starts[name] = start
+        return starts
 
     def _changed(
         self, loop: ast.For | ast.While, values: _Values
@@ -333,10 +503,14 @@ class _LoopStarts:
         self._visit(loop.body, behind, triton=True)
         for name, value in behind.items():
             before = _held(name, values)
-            if not value.may_be(before):
-                values[name] = _new()
-            elif not value.is_surely(before):
-                values[name] = before.or_other(_new())
+            if value.is_surely(before):
+                continue
+            result = (
+                _Value(frozenset({_WhileResult()}))
+                if isinstance(loop, ast.While)
+                else _new()
+            )
+            values[name] = before.or_other(result) if value.may_be(before) else result
 
     def _run(self, loop: ast.For | ast.While, values: _Values) -> None:
         """What the names may hold behind any number of passes of ``loop``."""
@@ -610,6 +784,18 @@ def _is_unrolled(loop: ast.For | ast.While) -> bool:
         isinstance(call, ast.Call)
         and isinstance(call.func, ast.Attribute)
         and call.func.attr == "static_range"
+    )
+
+
+def _pure_bound(arg: ast.expr) -> bool:
+    """Bounds that may be repeated in a trip-count test."""
+    return is_arithmetic(arg) or (
+        isinstance(arg, ast.Call)
+        and ast.unparse(arg.func) == "tl.cast"
+        and not arg.keywords
+        and len(arg.args) == 2
+        and is_arithmetic(arg.args[0])
+        and ast.unparse(arg.args[1]) in ("tl.int32", "tl.int64")
     )
 
 

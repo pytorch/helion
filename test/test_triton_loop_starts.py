@@ -1,24 +1,35 @@
 """Loop variables that Triton's frontend would take for unchanged
 (``helion/_compiler/triton/loop_starts.py``).
 
-The kernels that run are in ``test_control_flow.py``."""
+The native execution tests are in ``test_control_flow.py``."""
 
 from __future__ import annotations
 
 import ast
 import re
 import textwrap
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.ast_extension import statement_from_string
+from helion._compiler.triton.backend import TritonBackend
 from helion._compiler.triton.loop_starts import Surroundings
 from helion._compiler.triton.loop_starts import name_loop_starts_apart
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.triton_codegen import compile_ttgir
+from helion._testing.triton_codegen import compiles_for_nvidia
+from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from helion._compiler.device_function import DeviceFunction
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["triton"])]
 
@@ -423,6 +434,208 @@ for u in tl.range(3, 3):
 tl.store(y, b)
 """
     assert _starts_apart(source) == []
+
+
+# The snippet and tile-index bypass must apply the same safety proof
+# to every overwritten, read-before-write and possibly empty body.
+@pytest.mark.parametrize(
+    ("bounds", "body", "sever"),
+    [
+        ("3", "a = b", True),
+        ("3", "a, b = b, b * 2", True),
+        ("0", "a = b", False),
+        ("n", "a = b", False),
+        ("3", "a, b = b, a + b", False),
+        ("3", "if flag: a = b", False),
+        ("3", "tl.store(z, a)\n    a = b", False),
+        ("3", "if a > 0: a = b\n    else: a = c", False),
+    ],
+)
+@pytest.mark.parametrize("keeps", [False, True])
+def test_only_a_definitely_overwritten_while_result_gets_a_zero(
+    bounds: str, body: str, sever: bool, keeps: bool
+) -> None:
+    source = f"""
+a = tl.load(x)
+b = a + 1
+while tl.atomic_add(p, 1) < 2:
+    a = b
+for i in tl.range({bounds}):
+    {body}
+    b = b * 2
+tl.store(y, a)
+"""
+    around = Surroundings(keeps_its_code=keeps, tensors=frozenset({"a", "b"}))
+    statements = name_loop_starts_apart(ast.parse(source).body, lambda: around)
+    code = ast.unparse(ast.Module(statements, []))
+    assert code.count("tl.atomic_add") == 1
+    assert ("a = tl.zeros_like(a)" in code) == sever
+    assert "tl.zeros_like(b)" not in code
+
+
+@skipIfRefEager("checks compiled Triton IR")
+@pytest.mark.parametrize(
+    "variant", ["plain", "zero", "snippet", "copy", "restore", "transfer"]
+)
+def test_a_for_loop_replacing_a_while_result_keeps_its_last_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def kernel(x: torch.Tensor, mode: hl.constexpr) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            a = x[tile]
+            if mode == "zero":
+                a = hl.zeros([tile], dtype=x.dtype)
+                b = x[tile] + 1
+            elif mode == "snippet" or mode == "copy":
+                b = hl.inline_triton("tmp = {0} + 1\ntmp", args=(a,), output_like=a)
+            else:
+                b = a + 1
+            steps = hl.full([], 0, dtype=torch.int32)
+            while steps < 2:
+                a = b
+                steps = steps + 1
+            if mode == "restore":
+                # This reassigns the name but leaves its SSA value intact.
+                hl.inline_triton("tmp = {0}\n{0} = tmp", args=(a,), output_like=None)
+            if mode == "copy" or mode == "transfer":
+                if mode == "transfer":
+                    # A snippet can also change a different carry, and
+                    # use a builtin name as its temporary.
+                    last = b + 1
+                    hl.inline_triton(
+                        "isinstance = {0}\n{1} = isinstance",
+                        args=(a, last),
+                        output_like=None,
+                    )
+                else:
+                    last = a
+                for _ in range(3):
+                    last = b
+                    b = b * 2
+                out[tile] = last
+            else:
+                for _ in range(3):
+                    a = b
+                    b = b * 2
+                out[tile] = a
+        return out
+
+    x = torch.arange(64, dtype=torch.float32)
+    args = (x, variant)
+    bound = cpu_bind(kernel, args)
+    for size in (1, 8, 32) if variant == "plain" else (8,):
+        code = bound.to_code(helion.Config(block_sizes=[size]))
+        assert "tl.zeros_like(" in code
+        actual = interpret_triton_selection(
+            code, args, tmp_path / f"kernel{size}.py", monkeypatch
+        )
+        torch.testing.assert_close(actual, 4 * (x + 1))
+        # The interpreter alone passed before the fix. In optimized TTGIR
+        # all the multiplies had disappeared and the store wrote x + 1.
+        if compiles_for_nvidia():
+            ir, _ = compile_ttgir(code, args, tmp_path / f"compiled{size}.py")
+            assert "arith.mulf" in ir, ir
+
+
+@skipIfRefEager("checks compiled Triton IR")
+@pytest.mark.parametrize("outlined", [False, True])
+def test_inline_loop_can_reuse_a_while_result_as_a_tuple(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outlined: bool
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def kernel(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            a = x[tile]
+            b = a + 1
+            steps = hl.full([], 0, dtype=torch.int32)
+            while steps < 2:
+                a = b
+                steps = steps + 1
+            out[tile] = hl.inline_triton(
+                "{0} = ({0}, {0})\n"
+                "for j in tl.range(2):\n"
+                "    {0} = ({1} + 1, {1} + 2)\n"
+                "{0}[0]",
+                args=(a, b),
+                output_like=b,
+            )
+        return out
+
+    if outlined:
+        # Run the same body through both copies made by the outliner.
+        # The loop pass runs on the helper when it is emitted.
+        pipeline = TritonBackend.pipeline_loops
+
+        def outline(
+            backend: TritonBackend, body: list[ast.stmt], function: DeviceFunction
+        ) -> list[ast.stmt]:
+            if function.triton_outlined_helpers:
+                return pipeline(backend, body, function)
+            name, args = function.register_triton_outlined_helper("outlined", body)
+            return [statement_from_string(f"{name}({', '.join(args)})")]
+
+        monkeypatch.setattr(TritonBackend, "pipeline_loops", outline)
+
+    x = torch.arange(64, dtype=torch.float32)
+    code = cpu_bind(kernel, (x,)).to_code(helion.Config(block_sizes=[8]))
+    assert ("def outlined(" in code) == outlined
+    assert "tl.zeros_like(" not in code
+    actual = interpret_triton_selection(code, (x,), tmp_path / "inline.py", monkeypatch)
+    torch.testing.assert_close(actual, x + 2)
+    if compiles_for_nvidia():
+        compile_ttgir(code, (x,), tmp_path / "compiled.py")
+
+
+def test_an_overwrite_ends_the_dependency_on_a_while_result() -> None:
+    source = """
+while cond:
+    a = b
+a = c
+for i in tl.range(3):
+    a = b
+tl.store(y, a)
+"""
+    around = Surroundings(keeps_its_code=True, tensors=frozenset({"a"}))
+    statements = name_loop_starts_apart(ast.parse(source).body, lambda: around)
+    assert "tl.zeros_like(" not in ast.unparse(ast.Module(statements, []))
+
+
+@skipIfRefEager("checks compiled Triton IR")
+def test_a_static_counter_can_leave_a_while_result_live_on_only_one_visit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def kernel(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([2, x.size(0)], device=x.device, dtype=x.dtype)
+        for tile in hl.tile(x.size(0)):
+            for k in range(2):
+                a = x[tile]
+                b = a + 1
+                steps = hl.full([], 0, dtype=torch.int32)
+                while steps < 2:
+                    a = b
+                    steps = steps + 1
+                for _ in range(3 * k):
+                    a = b
+                    b = b * 2
+                out[k, tile] = a
+        return out
+
+    x = torch.arange(8, dtype=torch.float32)
+    code = cpu_bind(kernel, (x,)).to_code(
+        helion.Config(block_sizes=[8], static_ranges=[True])
+    )
+    assert "tl.static_range(" in code and "tl.zeros_like(" in code
+    actual = interpret_triton_selection(
+        code, (x,), tmp_path / "counted.py", monkeypatch
+    )
+    torch.testing.assert_close(actual, torch.stack((x + 1, 4 * (x + 1))))
+    if compiles_for_nvidia():
+        ir, _ = compile_ttgir(code, (x,), tmp_path / "compiled.py")
+        assert "arith.mulf" in ir, ir
 
 
 @skipIfRefEager("ref eager mode generates no code")

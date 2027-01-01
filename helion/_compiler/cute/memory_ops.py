@@ -46,6 +46,7 @@ from ...language.atomic_ops import ATOMIC_OPS
 from ...language.creation_ops import full
 from ...language.matmul_ops import dot as hl_dot
 from ...language.matmul_ops import dot_scaled as hl_dot_scaled
+from ...language.memory_ops import CAPTURED_LOAD_META
 from ...language.memory_ops import is_tile_index_load
 from ...language.memory_ops import load
 from ...language.memory_ops import prefetch
@@ -13040,6 +13041,8 @@ def _cute_load_eviction_slot(state: CodegenState) -> int:
     device_fn = state.device_function
     slots = device_fn.cute_state.load_eviction_slots
     node = state.fx_node
+    if node is not None:
+        node = node.meta.get(CAPTURED_LOAD_META, node)
     if node is not None and node in slots:
         return slots[node]
     slot = device_fn.device_load_index

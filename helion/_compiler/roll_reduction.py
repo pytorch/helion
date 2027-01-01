@@ -22,6 +22,7 @@ from ..language._tracing_ops import is_for_loop_target
 from ..language.creation_ops import full
 from ..language.matmul_ops import dot as hl_dot
 from ..language.matmul_ops import dot_scaled as hl_dot_scaled
+from ..language.memory_ops import CAPTURED_LOAD_META
 from ..language.memory_ops import load
 from ..language.memory_ops import prefetch
 from ..language.memory_ops import prefetch_is_bulk
@@ -123,7 +124,7 @@ def _is_the_same_view(node: torch.fx.Node) -> bool:
 
 
 class EffectfulReductionReplay(NotImplementedError):
-    """Rolling needs to replay a volatile value or cross an opaque effect."""
+    """Rolling would replay an effect or carry a partial result across a call."""
 
 
 def rebuilt_per_chunk(node: torch.fx.Node, size: int) -> set[torch.fx.Node] | None:
@@ -179,13 +180,17 @@ class ReductionRoller:
         *,
         allow_unbound_alias_facts: bool = False,
         subscript_extent: bool = False,
+        legacy_control_flow: bool = False,
         followers: Collection[torch.fx.Node] = (),
     ) -> None:
         self.device_ir = device_ir
         self.rdim = rdim
         self.graph_id_to_info = graph_id_to_info
         self.enable_fusion = enable_fusion
+        # The binding pass checks placement against provisional storage
+        # facts. Only code generation rewrites the actual captures and arms.
         self.allow_unbound_alias_facts = allow_unbound_alias_facts
+        self.legacy_control_flow = legacy_control_flow
         # True rolls a subscript extent's dim as older versions rolled the
         # power of two they padded it to (``DeviceIR._padded_range_dims``): a
         # value with the dim on several axes uses it once, since those axes
@@ -206,6 +211,9 @@ class ReductionRoller:
         self.seen: set[torch.fx.Node] = set()
         self.available: set[torch.fx.Node] = set()
         self.graphs_added: list[int] = []
+        self.child_owns_sweep = False
+        self.split_arm = False
+        self.returns_reduction = False
         self._size_node: torch.fx.Node | None = None
         self._node_positions: dict[torch.fx.Node, int] = {}
         self._effects_seen: list[torch.fx.Node] = []
@@ -260,6 +268,15 @@ class ReductionRoller:
                 self._reads_memory(child) for child in self._nested_nodes(node)
             )
         return self._memory_read_cache[node]
+
+    def _has_effect_outside_row(self, node: torch.fx.Node) -> bool:
+        """A store or atomic of one value broadcast along the row still
+        needs the chunk loop. Other effects in a non-row arm run once."""
+        if not self._has_effect(node):
+            return False
+        if children := self._nested_nodes(node):
+            return any(self._has_effect_outside_row(child) for child in children)
+        return not self.is_follower(node)
 
     def _effect_may_change_read(
         self, effect: torch.fx.Node, read: torch.fx.Node
@@ -406,6 +423,310 @@ class ReductionRoller:
             == self.rdim.block_id
         )
 
+    def _caller_owns_sweep(self, call: torch.fx.Node) -> bool:
+        """A row carried through the call needs the caller's sweep. When
+        the row is local to the body, finish its reduction there. Otherwise
+        the last maximum combines all iterations of a loop, and a branch
+        repeats even its scalar arm once per chunk.
+        """
+        from .device_ir import control_flow_child_graph_ids
+
+        children = control_flow_child_graph_ids(call)
+        used = [i for i in children if self.graph_id_to_info[i].used_rdim]
+        if not used:
+            return False
+        mixed = [
+            i for i in used if not self.graph_id_to_info[i].can_be_rolled_by_caller
+        ]
+        if mixed and (
+            self.legacy_control_flow
+            or not all(self.graph_id_to_info[i].child_owns_sweep for i in mixed)
+            or self._count_rdim_axes_in_val(call.meta.get("val"))
+            or self._row_inputs(call)
+        ):
+            raise NotImplementedError("for loop with mixed reduction dim usage")
+        if self.legacy_control_flow:
+            return True
+
+        # A nested branch can now have its own sweep alongside other row
+        # work. Run the containing body once per visit, with both sweeps,
+        # when no row crosses its boundary.
+        if mixed:
+            self.child_owns_sweep = True
+            return False
+
+        graphs = self.device_ir.graphs
+        reduces = bool(call.users) and any(
+            self.graph_id_to_info[i].returns_reduction for i in used
+        )
+        returns_row = self._count_rdim_axes_in_val(call.meta.get("val"))
+        rows = self._row_inputs(call)
+        if returns_row or rows:
+            # At bind time, check whether a captured row can move into
+            # the body (sink_row_inputs). If it cannot, a complete reduction
+            # can never leave the body on each visit. Keep the config slot.
+            if self.allow_unbound_alias_facts and reduces:
+                if returns_row:
+                    self._record_replay_error(
+                        "a reduction and a row carried through the same call need different sweeps"
+                    )
+                elif not self._row_producers(call, rows):
+                    self._record_replay_error(
+                        "a captured row cannot move into the body that reduces it"
+                    )
+                elif (
+                    self._has_effect(call)
+                    and CompileEnvironment.current().backend.gives_rolled_stores_loops()
+                    and not self._has_effect_outside_row(call)
+                ):
+                    # sink_row_inputs will move the row before codegen. Reading
+                    # the result won't replay the branch and each broadcast
+                    # write gets its own loop. Keep the replay check for other
+                    # effects (a store in the sweep may change a later chunk)
+                    # and where a lane loop could repeat the reduction.
+                    self.child_owns_sweep = True
+                    return False
+            return True
+
+        # An unrelated scalar result needs no change to the sweep.
+        if not reduces and not any(
+            self._has_effect_outside_row(node)
+            for i in children
+            if i not in used
+            for node in graphs[i].graph.nodes
+        ):
+            return True
+        self.child_owns_sweep = True
+        return False
+
+    def _row_inputs(self, call: torch.fx.Node) -> set[torch.fx.Node]:
+        return {
+            arg
+            for arg in call.all_input_nodes
+            if self._count_rdim_axes_in_val(arg.meta.get("val"))
+        }
+
+    def _row_producers(
+        self, call: torch.fx.Node, rows: set[torch.fx.Node]
+    ) -> list[torch.fx.Node]:
+        """What to recompute per chunk in a body that reduces a captured
+        row. Stop at scalar operands and completed reductions. Never move a
+        load across an effect or repeat it in a loop that may change memory.
+        """
+        if not rows or (call.target is not _if and self._has_effect(call)):
+            return []
+        moved: set[torch.fx.Node] = set()
+        pending = list(rows)
+        while pending:
+            node = pending.pop()
+            if node in moved:
+                continue
+            if node.op != "call_function" or not (
+                node.target
+                in (
+                    _host_tensor,
+                    _get_symnode,
+                    load,
+                    _tracing_ops._mask_to,
+                    _tracing_ops._new_var,
+                )
+                or self._is_pointwise(node)
+            ):
+                return []
+            moved.add(node)
+            pending.extend(
+                arg
+                for arg in node.all_input_nodes
+                if arg.target in (_host_tensor, _get_symnode)
+                or self._count_rdim_axes_in_val(arg.meta.get("val"))
+            )
+        if self._has_effect(call) and any(
+            user not in moved and user is not call
+            for node in moved
+            if node.target not in _duplicate_ops
+            for user in node.users
+        ):
+            return []
+        first = min((node for node in moved if node.target is load), default=min(rows))
+        cursor = first.next
+        while cursor is not call:
+            if self._has_effect(cursor):
+                return []
+            cursor = cursor.next
+        return sorted(moved)
+
+    def sink_row_inputs(self, call: torch.fx.Node) -> None:
+        """Run the sweep in the body even when the row was named ahead
+        of the call. Replace each row argument by the inputs of its slice.
+        Work on the config's graph copies only, before rolling the bodies.
+        """
+        from .device_ir import IfGraphInfo
+        from .device_ir import _control_flow_graph_entries
+        from .device_ir import copy_ahead_of
+        from .device_ir import eliminate_dead_code
+
+        if not call.users or call.target is _while_loop:
+            return
+        entries = _control_flow_graph_entries(call)
+        if self._count_rdim_axes_in_val(call.meta.get("val")) or not any(
+            self.graph_id_to_info[child_id].returns_reduction for child_id, _ in entries
+        ):
+            return
+        rows = self._row_inputs(call)
+        moved = self._row_producers(call, rows)
+        if not moved:
+            return
+        external = sorted(
+            {arg for node in moved for arg in node.all_input_nodes} - set(moved)
+        )
+        # An operand of the original expression can also start a loop
+        # carry (even through a view). Capture its value where the row was
+        # formed, before the first assignment to the carried variable.
+        captures = [
+            copy_ahead_of(
+                min(user for user in arg.users if user in moved), arg, fresh=True
+            )
+            if isinstance(arg.meta.get("val"), torch.Tensor)
+            else arg
+            for arg in external
+        ]
+        args = list(call.args)
+        for graph_id, slot in entries:
+            assert slot is not None
+            inputs = args[slot]
+            assert isinstance(inputs, (list, tuple))
+            if not any(arg in rows for arg in inputs):
+                continue
+            graph = self.device_ir.graphs[graph_id].graph
+            placeholders = graph.find_nodes(op="placeholder")
+            copied: dict[torch.fx.Node, torch.fx.Node] = {}
+            with graph.inserting_before(placeholders[-1].next):
+                for arg in external:
+                    copied[arg] = graph.placeholder(f"row_input_{arg.name}")
+                    copied[arg].meta.update(arg.meta)
+                for node in moved:
+                    copied[node] = graph.node_copy(node, copied.__getitem__)
+                    if node.target is load:
+                        copied[node].meta.setdefault(CAPTURED_LOAD_META, node)
+            for arg, placeholder in zip(inputs, placeholders, strict=True):
+                if isinstance(arg, torch.fx.Node) and arg in rows:
+                    placeholder.replace_all_uses_with(copied[arg])
+                    graph.erase_node(placeholder)
+            eliminate_dead_code(graph)
+            args[slot] = [*(arg for arg in inputs if arg not in rows), *captures]
+            if call.target is _if:
+                branch = self.device_ir.graphs[entries[0][0]]
+                assert isinstance(branch, IfGraphInfo)
+                names = branch.if_arg_names if slot == 3 else branch.else_arg_names
+                assert names is not None
+                kept = [
+                    name
+                    for arg, name in zip(inputs, names, strict=True)
+                    if arg not in rows
+                ]
+                # Only authored names can identify a pass-through result.
+                kept.extend(f"row.{arg.name}" for arg in external)
+                if slot == 3:
+                    branch.if_arg_names = kept
+                else:
+                    branch.else_arg_names = kept
+        call.args = tuple(args)
+        eliminate_dead_code(call.graph)
+
+    def _split_scalar_arm(self, call: torch.fx.Node, inner: torch.fx.Node) -> None:
+        """A row that the branch *returns* must stay in the caller's
+        sweep. Run an effect-only alternative once ahead of that sweep,
+        using the same predicate, and leave an empty arm in the sweep.
+        """
+        from .device_ir import ElseGraphInfo
+        from .device_ir import IfGraphInfo
+        from .device_ir import _output_nodes
+
+        test, yes, no, then_args, else_args = call.args
+        assert isinstance(yes, int) and isinstance(no, int)
+        in_row = [self.graph_id_to_info[i].used_rdim for i in (yes, no)]
+        if all(in_row):
+            return
+        side = in_row.index(False)
+        graphs = self.device_ir.graphs
+        branch = graphs[yes]
+        assert isinstance(branch, IfGraphInfo)
+        scalar = graphs[(yes, no)[side]]
+        assert isinstance(scalar, (IfGraphInfo, ElseGraphInfo))
+        effects = [n for n in scalar.graph.nodes if self._has_effect(n)]
+        scalar_effects = [n for n in effects if self._has_effect_outside_row(n)]
+        if not scalar_effects:
+            return
+        captures = (then_args, else_args)[side]
+        assert isinstance(captures, (tuple, list))
+        if (
+            len(scalar_effects) != len(effects)
+            or _output_nodes(scalar.graph)
+            or not isinstance(test, torch.fx.Node)
+            or test not in self.outer_nodes
+            or not all(arg in self.outer_nodes for arg in captures)
+            or self._inner_has_effect
+            or any(
+                self._effect_may_change_read(effect, read)
+                for read, copied in self.inner_nodes.items()
+                if copied.op != "placeholder" and self._reads_memory(read)
+                for effect in effects
+            )
+        ):
+            self._record_replay_error(
+                "a scalar branch effect cannot precede a row it may change"
+            )
+            return
+        self.outer_count += 1
+        self.split_arm = True
+        if self.allow_unbound_alias_facts:
+            # Analysis preserves the original call and config slots.
+            return
+
+        def empty() -> torch.fx.Graph:
+            graph = torch.fx.Graph()
+            graph.output([])
+            return graph
+
+        args = map_arg(captures, self.outer_nodes.__getitem__)
+        outer_else = self.device_ir.add_graph(
+            scalar.graph if side else empty(),
+            ElseGraphInfo,
+            node_args=args if side else [],
+        )
+        outer_if = self.device_ir.add_graph(
+            empty() if side else scalar.graph,
+            IfGraphInfo,
+            node_args=[] if side else args,
+            else_branch=outer_else,
+            predicate_is_tensor=branch.predicate_is_tensor,
+            if_arg_names=[] if side else branch.if_arg_names,
+            else_arg_names=branch.else_arg_names if side else [],
+            output_variables=[],
+            branches_outputs=[],
+        )
+        once = self.outer_graph.call_function(
+            _if,
+            (
+                self.outer_nodes[test],
+                outer_if,
+                outer_else,
+                [] if side else args,
+                args if side else [],
+            ),
+        )
+        once.meta.update(call.meta)
+        once.meta["val"] = []
+        # Keep the original captures in the inner call: the arm that
+        # leaves a row unchanged returns its incoming value by name.
+        body = torch.fx.Graph()
+        for arg in scalar.graph.find_nodes(op="placeholder"):
+            body.node_copy(arg)
+        body.output([])
+        inner.update_arg(
+            1 + side, self.device_ir.add_graph(body, type(scalar), **scalar.kwargs())
+        )
+
     def should_go_in_inner_graph(self, node: torch.fx.Node) -> bool:
         """Nodes go in the inner graph if they use the reduction dimension"""
         if node.op in {"placeholder", "output"}:
@@ -460,24 +781,7 @@ class ReductionRoller:
             )
 
         if is_for_loop_target(node.target) or node.target is _if:
-            if is_for_loop_target(node.target):
-                graph_id, *_ = node.args
-                assert isinstance(graph_id, int)
-                infos = [self.graph_id_to_info[graph_id]]
-            else:
-                _, if_graph_id, else_graph_id, *_ = node.args
-                assert isinstance(if_graph_id, int)
-                assert isinstance(else_graph_id, int)
-                infos = [
-                    self.graph_id_to_info[if_graph_id],
-                    self.graph_id_to_info[else_graph_id],
-                ]
-            used_infos = [info for info in infos if info.used_rdim]
-            if used_infos:
-                if not all(info.can_be_rolled_by_caller for info in used_infos):
-                    raise NotImplementedError("for loop with mixed reduction dim usage")
-                return True
-            return False
+            return self._caller_owns_sweep(node)
 
         if node.target in _duplicate_ops:
             if node.target is torch.ops.aten.sym_size.int:
@@ -650,11 +954,9 @@ class ReductionRoller:
         Not if names of the kernel share variables (KNOWN_GAPS.md,
         loop-beside-an-update-in-place), or if the loop has
 
-        - a branch or a loop with a statement that does not go along the dim: it runs once
-          per chunk (rolled-branch-runs-once-per-chunk);
-        - a branch or a loop that binds a variable to a reduction
-          (rolled-reduction-bound-by-a-for-loop-or-a-branch,
-          while-loop-reduction-binding-dropped-when-rolled);
+        - a branch or loop in the sweep that also runs statements outside
+          it, or a loop that returns a reduction. A branch outside the
+          sweep can return a reduction completed in its arm.
         - a value with a second dim of that length, as ``v[:, :, None].expand(-1, -1, 64)``
           of a row of 64: its tile has one chunk for both;
         - a value from outside it with a dim of that length, which only the kernel's text
@@ -694,6 +996,9 @@ class ReductionRoller:
                     child = self.device_ir.graphs[child_id].graph
                     if graph in repeated or call.target is not _if:
                         repeated.add(child)
+                    if call.target is _if and call not in in_loop:
+                        # Each arm completes its own sweeps before the merge.
+                        continue
                     used = in_loop.intersection(child.nodes)
                     if any(
                         map(self.is_reduction, child.output_node().all_input_nodes)
@@ -983,6 +1288,8 @@ class ReductionRoller:
         if self.inner_count == 0:
             return
 
+        from .device_ir import eliminate_dead_code
+
         # The sweep is complete now: a merge from behind a loop can join it later than
         # the loop.
         if not HostFunction.current().compiler_state.names_share_variables:
@@ -1018,7 +1325,7 @@ class ReductionRoller:
         # Pass only the arguments the live nodes read: this loop's argument
         # list leaves out the values only its dead nodes read (the later loop
         # that re-adds those nodes reads them itself).
-        graph.eliminate_dead_code(is_impure_node=is_impure_node)
+        eliminate_dead_code(graph)
         node_args = []
         for placeholder, arg in zip(
             graph.find_nodes(op="placeholder"), self.inner_args, strict=True
@@ -1116,8 +1423,12 @@ class ReductionRoller:
             before = b * 4                      a_0 = a_0 + 1.0
             later = b + before              before = b * 4
                                             later = b_0 + before"""
+        from .device_ir import control_flow_merges
+
         copied = self.inner_nodes[statement]
-        for result, merge, ahead in self._merges_of(statement):
+        for result, merge, ahead in control_flow_merges(
+            statement, self.device_ir.graphs
+        ):
             read = self.inner_nodes.get(merge)
             if read is None and (
                 statement.target is _if
@@ -1140,30 +1451,6 @@ class ReductionRoller:
             last.meta.update(result.meta)
             handed_on = self.inner_graph.call_function(_tracing_ops._phi, (start, last))
             handed_on.meta.update(merge.meta)
-
-    def _merges_of(
-        self, statement: torch.fx.Node
-    ) -> list[tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node]]:
-        """The results of ``statement``, a loop or a branch, that replace a value from
-        ahead of it, each with the merge of the two and that value."""
-        from .device_ir import IfGraphInfo
-
-        merges = []
-        for result in statement.users:
-            for merge in result.users:
-                if merge.target is not _tracing_ops._phi or merge.args[1] is not result:
-                    continue
-                ahead: object = merge.args[0]
-                if isinstance(ahead, torch.fx.Node) and ahead in statement.users:
-                    # A branch returns the value for the arm that leaves it as it is.
-                    graph_id, index = statement.args[1], ahead.args[1]
-                    assert isinstance(graph_id, int) and isinstance(index, int)
-                    info = self.device_ir.graphs[graph_id]
-                    assert isinstance(info, IfGraphInfo)
-                    ahead = info.result_source(statement, index)
-                if isinstance(ahead, torch.fx.Node):
-                    merges.append((result, merge, ahead))
-        return merges
 
     def _emit_loop(
         self,
@@ -1890,6 +2177,10 @@ class ReductionRoller:
         )
         self._node_positions = {node: i for i, node in enumerate(nodes)}
         for node in nodes:
+            if node.op == "output" and self.allow_unbound_alias_facts:
+                self.returns_reduction = any(
+                    self.is_reduction(arg) for arg in node.all_input_nodes
+                )
             has_effect = self._has_effect(node)
             if has_effect:
                 # Include the current outer effect: flushing a producer before
@@ -1916,6 +2207,8 @@ class ReductionRoller:
                     name=node.name,
                 )
                 new_node.meta.update(node.meta)
+                if node.target is _if and has_effect and not self.legacy_control_flow:
+                    self._split_scalar_arm(node, new_node)
                 self.inner_nodes[node] = new_node
                 self.inner_count += self.is_nontrivial(node)
                 self._inner_has_effect |= has_effect

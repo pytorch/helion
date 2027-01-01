@@ -15,7 +15,8 @@ A grouped reduce of the backend (``_cute_grouped_reduce_warp``,
 thread of the CTA reaches it, then each receives the combine of the values
 of its group, the lanes that share ``lane // group_span`` and ``lane %
 pre``, in lane order.  So is a ``cute.arch.warp_reduction_sum`` or
-``warp_reduction_max`` (a group of ``threads_in_group`` consecutive lanes).
+``warp_reduction_max``, or the minimum index of an argmax (a group of
+``threads_in_group`` consecutive lanes).
 That is the set the helpers combine, not their order of operations: values
 whose combines round alike in every order (integers held exactly) give the
 device's results.  The device's shuffles pair hardware lanes whatever lane
@@ -212,12 +213,21 @@ class _Barriers(ast.NodeTransformer):
             return ast.copy_location(ast.Yield(value=request), node)
         if (
             isinstance(node.func, ast.Attribute)
-            and node.func.attr in _WARP_REDUCTIONS
+            and node.func.attr.startswith("warp_reduction")
             and ast.unparse(node.func.value) == "cute.arch"
         ):
+            reduction = _WARP_REDUCTIONS.get(node.func.attr)
+            if (
+                node.func.attr == "warp_reduction"
+                and len(node.args) == 2
+                and ast.unparse(node.args[1]) == "_cute_nan_min"
+            ):
+                reduction = "min"
+            if reduction is None:
+                return node
             request = ast.Call(
                 func=ast.Name(id="_warp_reduction", ctx=ast.Load()),
-                args=[node.args[0], ast.Constant(_WARP_REDUCTIONS[node.func.attr])],
+                args=[node.args[0], ast.Constant(reduction)],
                 keywords=[
                     keyword
                     for keyword in node.keywords
@@ -351,6 +361,10 @@ def execute_thread_program(
         pointer.store(old + val)
         return old
 
+    def fmax(left: float, right: float, *, nan: bool) -> float:
+        assert not math.isnan(left) and not math.isnan(right)
+        return max(left, right)
+
     def launcher(
         function: Callable[..., Any],
         grid: tuple[int, ...],
@@ -441,6 +455,7 @@ def execute_thread_program(
                 block_dim=lambda: current["block_dim"],
                 thread_idx=lambda: current["thread"],
                 atomic_add=atomic_add,
+                fmax=fmax,
             ),
             crd2idx=lambda place, layout: sum(map(operator.mul, place, layout.stride)),
             # A thread's own array of one dimension, which starts with zeros here.

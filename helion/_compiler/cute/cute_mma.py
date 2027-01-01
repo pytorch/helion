@@ -48,6 +48,7 @@ from torch.utils._sympy.functions import FloorDiv
 from ... import exc
 from ...language import _tracing_ops
 from ...language._decorators import is_api_func
+from ...language.memory_ops import CAPTURED_LOAD_META
 from ...runtime.cute.arg_signature import tensor_map_describes
 from ...runtime.cute.host_wrappers.grouped_static import RESIDENT_GRID_PLAN_KEY
 from ..ast_extension import expr_from_string
@@ -14978,7 +14979,10 @@ def _tma_cache_keywords(
     def keyword(operand: _MmaOperandInfo) -> str:
         if operand.grouped_a_prologue_root is not None:
             return ""
-        slot = df.cute_state.load_eviction_slots.get(operand.load)
+        load = operand.load
+        slot = df.cute_state.load_eviction_slots.get(
+            load.meta.get(CAPTURED_LOAD_META, load)
+        )
         if batched and slot is None:
             return ""
         if isinstance(policies, str):

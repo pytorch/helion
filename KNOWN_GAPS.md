@@ -4613,46 +4613,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: none. Direct effect counts, returned values, physical suffixes
   and their separate eager references were measured on GB300.
 
-## triton-for-loop-variable-lost-behind-a-while-loop
-
-- Area: a pass of Triton's own (`tritongpu-remove-layout-conversions` of
-  Triton 3.9.0), behind the code that Helion generates; the Triton backend.
-- What is wrong: a `for` loop loses a variable that it computes, behind a
-  `while` loop whose results nothing needs, if it refers to one of them as
-  the value that its first pass replaces. With `x` fp32 of 64 elements:
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      a = x[tile]
-      b = a + 1
-      steps = hl.full([], 0, dtype=torch.int32)
-      while steps < 2:
-          a = b
-          steps = steps + 1
-      for _ in range(3):
-          a = b
-          b = b * 2
-      out[tile] = a
-  ```
-
-  `out` is `x + 1`, what the `while` loop leaves in `a`, in 64 of 64 rows,
-  where reference mode has `4 * (x + 1)` (a B200, block sizes 1, 8 and 32).
-  The generated code says what the kernel says, and Triton's frontend
-  carries both variables through the `for` loop. The same loops in plain
-  Triton are wrong as well: the pass takes the variables of the `while` loop
-  for unused, `steps` in its condition too, which is `true` behind the pass.
-  Later passes drop that loop, and `a` from the `for` loop. With a `for` loop
-  in the place of the `while` loop the kernel is right, and so it is if the
-  second loop reads `a`, or may have no pass (`range(n)`). CuTe is right.
-- Since: on `main` when this entry was added.
-- Why deferred: the defect is in Triton. A new SSA value for `a`, as
-  `name_loop_starts_apart` gives one to other loop variables, does not help:
-  the select folds ahead of the pass. `a = tl.zeros_like(a)` ahead of the
-  `for` loop does, in most of the programs tried in plain Triton. It would
-  change the code of other loops than those, and takes a rule of its own for
-  which of them need it.
-- Pinned by: none.
-
 ## triton-loop-variable-lost-beside-a-snippet
 
 - Area: the loops of a kernel with a snippet of `hl.inline_triton` that is
@@ -4685,9 +4645,14 @@ inputs with two seeds, six element layouts and three loop layouts.
   which names it changes, which hold a tuple, what it does not compile. It
   knows that for the forms of the code that Helion generates. A snippet can
   use all of Triton's language, so it takes a model of all of the frontend.
-  A start in a wrong place does not compile (`tl.where` of a tuple), or it
-  brings triton-for-loop-variable-lost-behind-a-while-loop to a kernel that
-  is right.
+  A misplaced start can fail to compile (`tl.where` of a tuple). The
+  separate workaround for Triton's layout pass can zero a tensor
+  result of a `while` before a Helion `for` that overwrites it before
+  any read. It handles a snippet that restores that result or copies
+  it to another carry. Triton checks the type at compile time. The
+  workaround leaves loops inside snippets alone, also in outlined helpers.
+  Here `last = value` does overwrite `last`, but there is no preceding
+  `while` result. The frontend misses the change on its first visit.
 - Pinned by: `test/test_triton_loop_starts.py::test_a_snippet_beyond_arithmetic_keeps_the_code_of_its_kernel`.
 
 ## triton-scalar-view-rank-in-scan-combines
@@ -4747,6 +4712,15 @@ inputs with two seeds, six element layouts and three loop layouts.
   one of another item of the container, and an assignment in an arm, whose
   other arm hands the old value on. So it does with `reduction_loops` set, as
   a row that a `while` loop uses stays persistent.
+  Outside Pallas, a direct reduction binding now gets its own variable.
+  In `test/test_rolled_control_flow.py::TestReductionBindings::test_saved_view`,
+  a skipped reduction leaves the old holder and its detached view linked.
+  An in-place update through either reaches the other until a new assignment
+  runs. The same module checks a read during the updating `while` iteration,
+  a second conditional assignment, updates in both arms of a branch
+  and writes through squeezed, unsqueezed and transposed views. An
+  update between saving the view and binding the reduction can also
+  leave two live names for the same storage.
 - What is wrong: the merge behind a loop or branch makes the old and the
   new value of a name that the statement rebinds one variable, which the
   statement writes. A second holder of the old value that is read later
@@ -4769,6 +4743,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   branch on both backends (a B200, on a random 8 x 6 input). With
   `other = other + 1` in the place of the update it is right, and so are
   `c = e.clone()` and `c = e` in either kernel.
+
+  On Pallas this also affects a direct reduction binding. In `_saved_view`
+  in the test above, pass `(x, 3, "if", "last")` with the module's
+  `_input()` and `block_sizes=[4]`. The CPU interpreter gives 18343 for
+  6371 in row zero. The view reads the sum plus two in place of 128.
+  With the branch skipped, the view correctly sees both increments.
 
   A `while` loop that reads one tensor by two names does the same in every
   kernel, if it rebinds one of them. With `x` fp32 of 64 elements:
@@ -4896,9 +4876,13 @@ inputs with two seeds, six element layouts and three loop layouts.
   place reaches every name and view of the tensor. The compiler has to know
   which names hold one tensor for that, through copies, views, the merges
   of loops and branches and every call, for a function outside the kernel
-  also from its source. That is a change of its own. Until then the
-  statement is left as it is wherever an update in place may reach the
-  value. The `while` loop takes another way to trace its body: one that
+  also from its source. That is a change of its own. A direct reduction
+  produces fresh storage whenever its statement runs. In general a
+  rebound value can itself be a view of another holder, and the alias
+  can change on each iteration. On Pallas a branch or pipeline body runs
+  in a separate function. Its caller would need explicit extra results
+  for the alias condition and updates to earlier holders. The `while`
+  loop takes another way to trace its body: one that
   records which name each statement reads, where the tracer goes by the
   tensor, and that answers `b is a` as eager mode does.
 - Pinned by: `test/test_control_flow.py::TestControlFlowJoins::test_an_update_in_place_leaves_shared_variables_alone`
@@ -5045,37 +5029,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   taken.
 - Pinned by: none.
 
-## while-loop-reduction-binding-dropped-when-rolled
-
-- Area: `DeviceFunction.dead_code_elimination`, Triton and CuTe with
-  `reduction_loops` set, and CuTe argmax at its default config.
-- What is wrong: A `while` loop that binds its carried variable directly
-  to a reduction of a row that it loads loses that binding. The elimination
-  runs ahead of the final rename, finds no read of the result's own name and
-  deletes its statement. With `x` fp32 of 8 x 3 x 64 and `out` of 8 rows, run
-  this.
-
-  ```python
-  for rows in hl.tile(x.shape[0]):
-      last = hl.zeros([rows], dtype=x.dtype)
-      steps = hl.full([], 0, dtype=torch.int32)
-      while steps < 3:
-          last = x[rows, 1, :].amax(-1)
-          steps = steps + 1
-      out[rows] = last
-  ```
-
-  At `block_sizes=[4]`, `reduction_loops=[16]`, `out` differs from
-  reference mode in 8 of 8 rows, also with `.sum(-1)` and `torch.argmax`,
-  on Triton's CPU interpreter and on CuTe on a B200. With
-  `reduction_loops` unset all are right except CuTe's argmax.
-- Since: on `main` when this entry was added.
-- Why deferred: Counting reads per rename group was built and withdrawn
-  after three review rounds. It turns kernels of
-  `second-holder-reads-the-rebound-value` wrong that are right today, and
-  each guard for them proved incomplete.
-- Pinned by: none.
-
 ## loop-beside-an-update-in-place
 
 - Area: kernels whose names share variables (`CompilerState.names_share_variables`):
@@ -5147,39 +5100,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: none. `test_a_repeated_loop_in_a_kernel_with_an_update_in_place` and
   `test_a_while_loop_that_reads_a_tensor_by_two_names_stays_as_it_is` hold kernels of
   both kinds that are right.
-
-## rolled-reduction-bound-by-a-for-loop-or-a-branch
-
-- Area: `ReductionRoller` and `control_flow_parent_entries`, Triton and
-  CuTe with `reduction_loops` set, and CuTe at every config for the `for`
-  loop.
-- What is wrong: A reduction that a `for` loop or branch binds directly
-  to its carried variable is rolled with the sweep around the statement.
-  With `x` fp32 of 8 x 3 x 64 and `out` of 8 rows, run this.
-
-  ```python
-  for rows in hl.tile(x.shape[0]):
-      last = hl.zeros([rows], dtype=x.dtype)
-      for step in hl.grid(x.shape[1]):
-          last = x[rows, step, :].amax(-1)
-      out[rows] = last
-  ```
-
-  On Triton at `block_sizes=[4]`, `reduction_loops=[16]`, `last` combines
-  over all steps and `out` differs from reference mode in 8 of 8 rows
-  (CPU interpreter). CuTe refuses the kernel at either config with
-  `BackendUnsupported` from `_loop_carry_slots`. The branch form, a `.sum(-1)`
-  bound under `if take > 0` with integer argument `take = 1`, reads an unbound
-  name when
-  rolled, giving `UnboundLocalError` in Triton's interpreter and
-  `NameError` in the CuTe DSL.
-- Since: on `main` when this entry was added.
-- Why deferred: Refusing the roll was built and withdrawn with the fix of
-  `while-loop-reduction-binding-dropped-when-rolled`. Its second-holder
-  guard was incomplete, and it also refused branches with a config-known
-  test that compile and are right today.
-- Pinned by: `test/test_rolled_control_flow.py::test_a_for_loop_that_binds_a_reduction_is_refused_by_name`
-  (CuTe's refusal).
 
 ## shared-holders-keyed-per-path
 
@@ -12080,33 +12000,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   loops have to know which results a loop around the lanes adds up.
 - Pinned by: none.
 
-## rolled-branch-runs-once-per-chunk
-
-- Area: `ReductionRoller`, every backend, a branch that uses a row in one of its
-  arms, with `reduction_loops` set (the default for long rows).
-- What is wrong: the loop over the row's chunks runs the whole `if`, so the other
-  arm runs once a chunk as well. What it does not do along the row it does again:
-
-  ```
-  for r in hl.tile(y.size(0), block_size=1):
-      if x[0, 0] < 0:
-          y[r, :] = y[r, :] * 2
-      else:
-          hl.atomic_add(p, [0, 1], 1.0)
-  ```
-
-  With 5 rows of 24 columns and `reduction_loops=[8]`, `p[0, 1]` is 15 for 5
-  (GB300, Triton and CuTe, `main` at c7a9c07a9). An arm that stores a number it
-  loaded is wrong as well where the loop changes that number between two trips:
-  `p[r, 0] = y[r, 3]`, with `y[r, :] = y[r, :] + 1` behind the `if`, is off by
-  one on Triton. CuTe refuses that one. The default config of these rows is right.
-- Since: on `main` when the entry was added.
-- Why deferred: many such arms are right, because doing them again changes nothing
-  (a store of a number, a maximum). Which ones takes the loads and stores of each
-  path through the branch, and those of the whole loop. A row that stays
-  persistent instead does not compile on Triton above 2**20 columns.
-- Pinned by: none.
-
 ## number-as-long-as-a-rolled-row-takes-its-chunk
 
 - Area: `CompileEnvironment.resolve_block_id` in kernels with `reduction_loops` set (the
@@ -12142,20 +12035,19 @@ inputs with two seeds, six element layouts and three loop layouts.
 
   ```python
   for r in hl.tile(x.size(0)):       # x: [8, 512, 4096]
-      if x[0, 0, 0] < 99:
-          out[r, :] = x[r, :, :].sum(-1)
-      else:
-          hl.atomic_add(z, [r], x[r, 0, 0])
+      first = y[r, 1] + 0.0
+      first += 1
+      z[r] = first
+      out[r, :] = x[r, :, :].sum(-1)
       p[r, :] = y[r, 0][:, None].expand(-1, y.size(1))
   for r in hl.tile(y.size(0)):       # y: [8, 1024]
       s[r, :] = y[r, :] * 2
   ```
 
-  A loop over the 512 would run the `else` once per chunk. Such rows stay whole
-  (`ReductionRoller.computes_the_same_rolled`), also where nothing takes the `else`. The
-  same with `first = y[r, 1] + 0.0; first += 1; z[r] = first` and the sum without a branch
-  in place of the `if` and its `else`. With static shapes, at `block_sizes=[1, 1]`,
-  `reduction_loops=[8, None]`, both were right before #5988 (H100).
+  The check that allows a narrower row to roll beside a wider one
+  (`ReductionRoller.computes_the_same_rolled`) keeps this row whole because of
+  the in-place update. With static shapes, at `block_sizes=[1, 1]`,
+  `reduction_loops=[8, None]`, it was right before #5988 (H100).
 
   The row stays whole as well
   - with `static_shapes=False`, as the binding also serves calls whose rows fit in a tile;
@@ -12172,12 +12064,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   And an export refuses a config that rolls such a row, as it asks no call whether two
   tensors overlap.
 - Since: #5988 (2d7be890c).
-- Why deferred: a loop over such a row is wrong in other kernels
-  (`rolled-branch-runs-once-per-chunk`, `loop-beside-an-update-in-place`), and telling
-  the two apart takes the fixes of those entries. With dynamic shapes each call would
+- Why deferred: the check for rolling a narrower row also has to rule out
+  overlapping accesses between chunks and shared variables
+  (`loop-beside-an-update-in-place`). With dynamic shapes each call would
   have to ask for the size of its rows, and two bindings of a kernel that do not read the
   same facts of a call trace it again each time.
-- Pinned by: `test/test_rolled_reduction_stores.py::test_a_row_that_stays_whole_ignores_its_chunk`,
+- Pinned by: `test/test_rolled_reduction_stores.py::test_a_large_row_beside_a_branch_or_an_update`,
   `::test_two_rows_stay_as_they_were_with_dynamic_shapes`,
   `::test_a_wider_row_stays_whole_if_its_loop_may_compute_something_else`.
 

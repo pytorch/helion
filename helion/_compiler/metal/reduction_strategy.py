@@ -622,10 +622,10 @@ class MetalLoopedReductionStrategy(OperandCollective, LoopedReductionStrategy):
     and where threads would diverge at the collective that combines its
     chunks' partials across threads.
 
-    The reduction loop wraps the if, and the result is combined after the
-    loop, so the if's body would read it inside the loop, before it is
-    declared: invalid MSL, on any predicate.  The persistent form
-    (``reduction_loops=None``) lowers it."""
+    A caller-owned loop finishes the collective after the branch
+    reads its result. A branch-owned loop may instead skip part of the
+    reduction's lanes or run the collective on divergent threads. Keep
+    the persistent form where the predicate permits it."""
 
     def codegen_reduction(
         self,
@@ -637,13 +637,24 @@ class MetalLoopedReductionStrategy(OperandCollective, LoopedReductionStrategy):
         fake_output: torch.Tensor,
     ) -> ast.AST:
         assert state.fx_node is not None
-        owner = Graphs(state.codegen.codegen_graphs).owner(state.fx_node)
+        from ..device_ir import ReductionLoopGraphInfo
+
+        graphs = Graphs(state.codegen.codegen_graphs)
+        owner = graphs.owner(state.fx_node)
+        # A complete reduction can now be inside the branch, with
+        # its own sweep between the reduction and the original if.
+        while (
+            owner is not None
+            and _tracing_ops.is_for_loop_target(owner.target)
+            and isinstance(graphs.info(owner.args[0]), ReductionLoopGraphInfo)
+        ):
+            owner = graphs.owner(owner)
         if owner is not None and owner.target is _tracing_ops._if:
             raise exc.BackendUnsupported(
                 "metal",
                 "a rolled reduction (reduction_loops) under an if: the "
-                "result, combined after the reduction loop, would be read "
-                "inside it; leave the dimension persistent "
+                "branch cannot safely accumulate all chunks and reach the "
+                "collective; leave the dimension persistent "
                 "(reduction_loops=None)",
             )
         check_collective_reached(state, self.block_index)

@@ -59,6 +59,19 @@ def _add_the_row_sum(x: torch.Tensor, s: torch.Tensor, p: torch.Tensor) -> None:
         hl.atomic_add(p, [r, slice(None)], value)
 
 
+def _store_beside_a_captured_sum(
+    x: torch.Tensor, s: torch.Tensor, p: torch.Tensor
+) -> None:
+    for r in hl.tile(x.size(0)):
+        row = x[r, :]
+        if x[0, 0] > 0:
+            total = row.sum(-1)
+        else:
+            total = x[r, 0]
+            p[r, :] = total[:, None].expand(-1, x.size(1))
+        s[r, 0] = total
+
+
 def _store_a_stack(x: torch.Tensor, s: torch.Tensor, p: torch.Tensor) -> None:
     for r in hl.tile(x.size(0)):
         s[r, :] = x[r, :] * 2
@@ -89,6 +102,8 @@ def _sum_a_stack(x: torch.Tensor, s: torch.Tensor, p: torch.Tensor) -> None:
         (_add_behind_another_store, True),
         (_add_the_row_sum, True),
         (_add_a_remainder, True),
+        # The store's lane loop would also repeat the other arm's sweep.
+        (_store_beside_a_captured_sum, True),
         # Every column got the first member.
         (_store_a_stack, True),
         # Each trip added the same members.

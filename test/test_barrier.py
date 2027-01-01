@@ -180,6 +180,9 @@ class TestBarrier(RefEagerTestBase, TestCase):
                 self.rdim = rdim
                 self.graphs_added: list[int] = []
                 self.outer_count = 0
+                self.returns_reduction = False
+                self.child_owns_sweep = False
+                self.split_arm = False
 
             def cannot_roll_graph(self, graph: torch.fx.Graph) -> bool:
                 return False

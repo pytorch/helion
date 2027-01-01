@@ -477,11 +477,11 @@ def row_sum_if(x: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
 
 
 def test_rolled_reduction_under_an_if_rejected() -> None:
-    """A rolled reduction's loop wraps the if and its result is combined
-    after the loop, where the if's body can't read it: refused at every
-    config, on a per-row predicate (with M on threads, on one thread's
-    lanes, at one row) and on a scalar one, which the persistent form
-    lowers."""
+    """Metal refuses a rolled reduction under an if, including when
+    the branch owns the sweep. The lanes or threads participating in
+    the collective may diverge. Cover per-row predicates (M on threads,
+    on one thread's lanes, or one row) and a scalar predicate, which
+    the persistent form lowers."""
     match = re.escape("a rolled reduction (reduction_loops) under an if")
     x = torch.randn(16, 256)
     per_row = cpu_bind(row_sum_where, (x, torch.randn(16)))
