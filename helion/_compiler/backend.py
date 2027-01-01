@@ -842,6 +842,9 @@ class Backend(abc.ABC):
         thread instead of an element. Promoting that packet to the spec's
         default instead would also change the search's accuracy baseline,
         seed order and cache key. Leave those to ``ConfigSpec.default_config``.
+
+        The key of a binding holds the layout guards that the default config needs and
+        does not ask for this one. So this one must not read tensor descriptors.
         """
         return bound.config_spec.default_config()
 

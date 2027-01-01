@@ -4177,6 +4177,29 @@ class TestInductorCute(InductorBackendTestCase):
         with pin_blocks(1, **staged):
             self.check_sums_in_loop("cute", (24576, 384), (42875, 384), (24593, 384))
 
+    def test_sums_in_loop_without_a_search(self):
+        # CuTe refuses the default blocks of this loop, which also stores what needs no
+        # row's sum. The config that it runs in their place is a seed for rows of 96
+        # values. Those of 97 have none beside an add. Whole numbers, whose sums are exact.
+        def fn(x, t, i):
+            s = x.sum(-1, keepdim=True)
+            return x * 2, s, x.sum(0), t.index_put((i,), x - s, accumulate=True)
+
+        # Some builds of PyTorch make no such loop by default.
+        options = {
+            "triton.mix_order_reduction": True,
+            "assert_indirect_indexing": False,
+        }
+        self.enterContext(config.patch(options))
+        for r in (96, 97):
+            with self.subTest(r=r):
+                x = torch.randint(-1, 2, (64000, r), device=DEVICE).float()
+                t = torch.randint(-2, 3, (32000, r), device=DEVICE).float()
+                i = torch.randint(0, 32000, (64000,), device=DEVICE)
+                sources = self.compile(fn, x, t, i, tol=0, backend="cute")
+                (loop,) = (s for s in sources if "ws[0, tile_y, :] = part0" in s)
+                self.assertIn("hl.atomic_add(", loop)
+
     def test_mix_order_result_order(self):
         self.check_mix_order_result_order("cute")
 

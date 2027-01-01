@@ -10246,7 +10246,14 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
     def _fixed_config_for_td_layout_guards(self) -> Config | None:
         """Return the fixed config if TD layout guards can be filtered safely."""
-        config = self._config if self._config is not None else self._fixed_config()
+        if self._config is not None:
+            config = self._config
+        elif self.kernel._fixed_config_kind() == "default":
+            # Not the config that the backend runs in its place. That one can rest on facts
+            # about the arguments, which the binding records with the key that asks here.
+            config = self._unsearched_config(self.config_spec.default_config())
+        else:
+            config = self._fixed_config()
         if config is None:
             return None
 

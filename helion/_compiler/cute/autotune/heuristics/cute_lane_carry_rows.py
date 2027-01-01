@@ -18,6 +18,8 @@ from .....language.memory_ops import load as language_load
 from .....language.memory_ops import store as language_store
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from ....utils import dim_subscripts
+from ... import target_facts
 from ...cache_policy_loads import CachePolicy
 from ...cutedsl_compat import readonly_packet_load_supported
 from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
@@ -27,11 +29,14 @@ from ...persistent_branch_vec import _DTYPE_INFO
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fits_row_packets
 from ...reduction_lanes import unrolled_masked_row_lanes
+from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import cute_lane_carry_row
 from .cute import _cute_static_block_extent
 from .cute import _device_l2_bytes
 from .cute import _seq_config_list
+from .cute_launch_bounds import keeps_default
 from .cute_nest_storage import accessed_place
+from .cute_nest_storage import block_dims
 from .cute_nest_storage import host_calls
 from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import inputs
@@ -41,11 +46,13 @@ from .cute_nest_storage import row_dims
 from .cute_nest_storage import stores_where_loaded
 from .cute_nest_storage import tensors_lie_as_traced
 from .cute_resident_reductions import _with_host_sums
+from .cute_row_folds import same_rows_in_any_tile
 from .cute_row_stream_retention import _stream_bytes
 from .cute_row_stream_retention import row_streams
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+    from collections.abc import Sequence
 
     import sympy
 
@@ -253,6 +260,161 @@ def _trip_threads(
         threads
         for threads, _vec in layouts
         if all(takes(node, threads) for node in writes)
+    )
+
+
+def unsearched_row_defaults(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> list[Config]:
+    """What a kernel runs without a search if it reduces rows inside a device loop: the
+    first of these configs that renders. They are its first seed that asks for more than one
+    thread for a row, and a block of one row. An example is the backward of a LayerNorm::
+
+        for tile_y in hl.tile(1024):
+            part0 = hl.zeros([tile_y, 768])
+            for tile_x in hl.tile(128):
+                row = in0[tile_y, tile_x, :].to(torch.float32)
+                out0[tile_y, tile_x, :] = row - torch.sum(row, -1, keepdim=True)
+                part0 = part0 + torch.sum(row, 1)
+            ws[tile_y, :] = part0
+
+    A block of the default config has 32 splits with 32 rows each, [32, 32] above, and a
+    thread for each row, which walks its columns one by one. With the first such seed the
+    131072 rows above took 148 us instead of 9154 (bf16, GB300). Other seeds have one thread
+    for a row, too: beside an atomic add one of them has 64 splits with 32 rows.
+
+    Some of these kernels have no such seed, as with an atomic add and rows of an odd number
+    of columns, or no code with it. They get the block of one row: for 288000 rows of 97
+    columns and an add in fp32 that took 173 us instead of 1931.
+
+    The default config stays for
+
+    - a kernel whose values depend on the tile (``same_rows_in_any_tile``),
+    - a loop that writes or carries nothing for each column, as one with ``norm[tile_y,
+      tile_x] = torch.sum(row, -1)`` alone. A thread of the default only adds up its row
+      there, and more threads for a row ran at down to 0.37x,
+    - few splits, or few rows in each. A block of the default has up to 1024 threads and 32
+      rows of 32 splits. With 8 splits each row has 4 threads, and the block works on all
+      rows at once: 8 splits of 128 rows with 40 columns took 18 us, and 69 us with the
+      first seed, which has a block of 32 to 64 threads for a row of each split. The limit
+      is 512 rows, counting up to 32 splits with up to 32 rows each,
+    - exactly 512 such rows of 33 to 48 or 65 to 72 columns. With a thread for each column
+      a quarter or more of two or three warps is idle, and the default has two threads for a
+      row there, not one as with more rows. Loops over 8192 to 30000 splits of 16 rows with
+      33 columns took up to 1.18 times as long,
+    - rows of fewer than 32 columns, which do not fill a warp: 16 splits of 65536 rows with
+      4 columns took 2.6 times as long with the first seed,
+    - few splits of short rows, with fewer than 1024 columns in one row of each split. The
+      first seed has no more threads at work than that, and a block of the default has 1024:
+      16 splits of 128 rows with 33 columns took 57 us, and 70 us with the first seed,
+    - values in fp64 on a device that has few units for it. To add up a row across a warp
+      takes five more operations of each thread, and a warp computes 32 columns at once even
+      where a row has one left. Beside a carried sum the maxima of 4096 splits of 16 rows
+      with 33 columns took 116 us and not 18,
+    - rows accessed by an index tensor along the columns, or by a slice whose columns are not
+      next to each other in memory. A block of one row loads lines of which it needs
+      only a part. In a transposed table each of its columns lies in another line, and a
+      warp of the default config reads 32 neighboring rows from one. From 4096 splits on
+      some of these loops took up to 1.4 times as long. In a histogram the adds of the
+      columns wait for each other: 1024 splits of 33 rows with 48 columns took 0.94 ms and
+      not 0.62,
+    - rows without such a seed that are added in 16 bits. Each element takes a loop of
+      compare-and-swap on the 32 bits that it shares with its neighbor, and a block of one
+      row adds all columns at once: the rows of 97 columns above took 118 ms instead of 79
+      where their indices repeat as in a Zipf distribution."""
+    spec = env.config_spec
+    blocks = cute_lane_carry_row(spec)
+    host = device_ir.host_function
+    if blocks is None or host is None or keeps_default(env):
+        return []
+    tiles, row = blocks
+    splits, *_, rows = (_cute_static_block_extent(env, tile) or 0 for tile in tiles)
+    columns = spec.cute_static_reduction_extents.get(row, 0)
+    block_rows = min(splits, 32) * min(rows, 32)
+    # One for each column, in whole warps.
+    row_threads = -(-columns // WARP_THREADS) * WARP_THREADS
+    if (
+        block_rows < 512
+        or (block_rows == 512 and 4 * (row_threads - columns) >= row_threads)
+        or columns < WARP_THREADS
+        or splits * columns < MAX_THREADS_PER_BLOCK
+        # (Ahead of what reads the places of the accesses: it refuses stacked tensors.)
+        or not same_rows_in_any_tile(env, device_ir, host)
+        or not _keeps_a_row(env, device_ir, row)
+        or _rows_lie_apart(env, device_ir, row)
+        or (_computes_in_fp64(device_ir) and target_facts.fp64_is_slow(env.device))
+    ):
+        return []
+    seeds = (
+        seed
+        for seed in map(spec.promoted_config, spec.compiler_seed_configs)
+        if spec.num_threads.config_get(seed.num_threads, row, 0) > 1
+    )
+    configs = [*itertools.islice(seeds, 1)]
+    if not _adds_halves_of_words(device_ir):
+        one_row = Config(block_sizes=[1] * len(spec.block_sizes))
+        configs.append(spec.promoted_config(one_row))
+    return configs
+
+
+def _keeps_a_row(env: CompileEnvironment, device_ir: DeviceIR, row: int) -> bool:
+    """Whether the device loop writes something along the row, or carries it."""
+    from ....device_ir import ForLoopGraphInfo
+
+    symbol = env.block_sizes[row].symbol()
+    size = _cute_static_block_extent(env, row)
+    assert size is not None
+    carried = (
+        value
+        for info in device_ir.graphs
+        if isinstance(info, ForLoopGraphInfo)
+        for output in info.graph.find_nodes(op="output")
+        for value in cast("Sequence[object]", output.args[0] or ())
+        if isinstance(value, torch.fx.Node)
+    )
+    return any(
+        row_dims(write, symbol, size) for write in _loop_writes(device_ir)
+    ) or any(block_dims(value.meta["val"], symbol, size) for value in carried)
+
+
+def _computes_in_fp64(device_ir: DeviceIR) -> bool:
+    """Whether the kernel has any value in fp64."""
+    return any(
+        getattr(node.meta.get("val"), "dtype", None) == torch.float64
+        for info in device_ir.graphs
+        for node in info.graph.nodes
+    )
+
+
+def _rows_lie_apart(env: CompileEnvironment, device_ir: DeviceIR, row: int) -> bool:
+    """Whether the kernel accesses a row by an index tensor along its columns, or by a slice
+    whose columns are not next to each other in memory, like ``x[tile_y, tile_x, ::2]`` or a
+    row of a transposed table."""
+    symbol = env.block_sizes[row].symbol()
+    size = _cute_static_block_extent(env, row)
+    assert size is not None
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            if node.target not in (language_load, language_store, language_atomic_add):
+                continue
+            tensor, index = accessed_place(node)
+            along = row_dims(node, symbol, size)
+            if any(
+                not isinstance(at, slice) or tensor.stride(dim) * (at.step or 1) != 1
+                for dim, at in dim_subscripts(tensor.ndim, index)
+                if dim in along
+            ):
+                return True
+    return False
+
+
+def _adds_halves_of_words(device_ir: DeviceIR) -> bool:
+    """Whether the kernel has an atomic add to a tensor of fewer than 32 bits."""
+    return any(
+        node.target is language_atomic_add
+        and accessed_place(node)[0].dtype.itemsize < torch.float32.itemsize
+        for info in device_ir.graphs
+        for node in info.graph.nodes
     )
 
 

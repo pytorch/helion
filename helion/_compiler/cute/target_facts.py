@@ -29,6 +29,7 @@ consolidated.
 from __future__ import annotations
 
 import dataclasses
+import importlib
 from typing import TYPE_CHECKING
 
 import torch
@@ -60,6 +61,20 @@ def l2_bytes(device: torch.device | None) -> int:
         return FALLBACK_L2_BYTES
     props = torch.cuda.get_device_properties(device)
     return int(getattr(props, "L2_cache_size", 0)) or FALLBACK_L2_BYTES
+
+
+def fp64_is_slow(device: torch.device | None) -> bool:
+    """Whether ``device`` has few units for fp64: CUDA gives the ratio between its speeds in
+    fp32 and fp64, which is 2 on an H100 and a B200, and 64 on a GB300. True where it cannot
+    be asked."""
+    if device is None or device.type != "cuda" or not torch.cuda.is_available():
+        return True
+    driver = importlib.import_module("cuda.bindings.driver")
+    name = "CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO"
+    status, ratio = driver.cuDeviceGetAttribute(
+        getattr(driver.CUdevice_attribute, name), device.index or 0
+    )
+    return status != driver.CUresult.CUDA_SUCCESS or ratio > 4
 
 
 def per_cta_smem_capacity_bytes(device: torch.device) -> int:

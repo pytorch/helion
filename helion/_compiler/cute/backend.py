@@ -3996,34 +3996,41 @@ class CuteBackend(Backend):
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
 
     def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        from .autotune.heuristics.cute_lane_carry_rows import unsearched_row_defaults
         from .autotune.heuristics.cute_launch_bounds import unsearched_gather_default
 
+        default = super().unsearched_default_config(bound)
         if bound.host_function is None:
-            return super().unsearched_default_config(bound)
+            return default
         env = bound.env
         state = cute_env_state(env)
         if state.unsearched_seed is None:
-            config = unsearched_gather_default(env, bound.host_function.device_ir)
-            if config is not None:
-                # Where this config is refused the spec's default runs, and not
-                # the reference that ``BoundKernel._with_fallback`` would take.
-                # Try the render once, and take any error for a refusal: the
-                # user did not ask for this config. Compilation renders again
-                # to record its own shape guards, not those of the trial.
-                facts = env.codegen_facts()
-                try:
-                    bound.to_code(config)
-                except exc.Base as error:
-                    log.warning("Refused gather config (%s); using the default", error)
-                    log.debug("Where the render failed", exc_info=True)
-                    config = None
-                finally:
-                    env.restore_codegen_facts(facts)
-            state.unsearched_seed = (config,)
+            device_ir = bound.host_function.device_ir
+            config = unsearched_gather_default(env, device_ir)
+            configs = [config] if config else unsearched_row_defaults(env, device_ir)
+            state.unsearched_seed = (
+                next((seed for seed in configs if self._renders(bound, seed)), None),
+            )
         (seed,) = state.unsearched_seed
-        if seed is not None:
-            return deepcopy(seed)
-        return super().unsearched_default_config(bound)
+        return default if seed is None else deepcopy(seed)
+
+    def _renders(self, bound: BoundKernel[Any], config: Config) -> bool:
+        """Whether ``bound`` has code with ``config``, one of several to choose from.
+
+        Where all are refused the spec's default runs, and not the reference that
+        ``BoundKernel._with_fallback`` would take. Try the render once, and take any error
+        for a refusal: the user did not ask for this config. Compilation renders again to
+        record its own shape guards, not those of the trial."""
+        facts = bound.env.codegen_facts()
+        try:
+            bound.to_code(config)
+        except exc.Base as error:
+            log.info("Refused a config to run without a search (%s)", error)
+            log.debug("Where the render failed", exc_info=True)
+            return False
+        finally:
+            bound.env.restore_codegen_facts(facts)
+        return True
 
     def refuses_a_row_inside_lanes(self, refusal: Exception) -> bool:
         from .nested_lane_reductions import RowInsideLanes
