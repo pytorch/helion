@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
+import torch.nn.functional as F
 
 from ... import exc
 from ... import language as hl
@@ -110,6 +111,32 @@ class _Scope:
         return value if isinstance(value, torch.Tensor) else None
 
 
+# What these return for an element depends on that element of their arguments alone.
+_ELEMENTWISE = (
+    torch.abs,
+    torch.clamp,
+    torch.cos,
+    torch.exp,
+    torch.log,
+    torch.maximum,
+    torch.minimum,
+    torch.neg,
+    torch.relu,
+    torch.rsqrt,
+    torch.sigmoid,
+    torch.sin,
+    torch.sqrt,
+    torch.tanh,
+    torch.where,
+    F.gelu,
+    F.relu,
+    F.sigmoid,
+    F.silu,
+    F.softplus,
+    F.tanh,
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class _Factor:
     """An operand of the product: a tile ``x[i, k]`` of an argument, or ``x[k, i].T``."""
@@ -125,6 +152,10 @@ class _Factor:
     # Whether the tile has the axis of the batch: ``x[b, i, k]``, not ``x[b.begin, i, k]``.
     batched: bool
 
+    @property
+    def rank(self) -> int:
+        return 2 + self.batched
+
     def is_fp32(self) -> bool:
         return self.converted or self.tensor.dtype == torch.float32
 
@@ -139,6 +170,8 @@ class _Product:
     in_fp32: bool
     # It has the sum for an operand, so that the MMA adds it.
     accumulates: bool
+    # The rank that the function takes (``None``: any).
+    rank: int | None = None
 
 
 def _arguments(
@@ -161,6 +194,10 @@ def _arguments(
         for name, value in bound.arguments.items()
         if not (isinstance(value, ast.Constant) and value.value is None)
     }
+
+
+def _is_elementwise(function: object) -> bool:
+    return any(function is item for item in _ELEMENTWISE)
 
 
 def _is_name(node: ast.AST | None, name: str) -> bool:
@@ -186,6 +223,18 @@ def _tile_loop(scope: _Scope, statement: ast.stmt) -> tuple[ast.Call, list[str]]
     targets = target.elts if isinstance(target, ast.Tuple) else [target]
     names = [name.id for name in targets if isinstance(name, ast.Name)]
     return (call, names) if len(set(names)) == len(targets) else None
+
+
+def _fixes_the_tiles(call: ast.Call) -> bool:
+    """Whether the program supplies a block size of a call of ``hl.tile``: a number, or one
+    that it registers."""
+    return any(
+        keyword.arg == "block_size"
+        and not (
+            isinstance(keyword.value, ast.Constant) and keyword.value.value is None
+        )
+        for keyword in call.keywords
+    )
 
 
 def _size(scope: _Scope, extent: tuple[str, int] | int | None) -> object:
@@ -290,7 +339,10 @@ def _added_product(
                 if len(value.args) == 3 and not value.keywords:
                     summed, left, right = value.args
                     if _is_name(summed, total):
-                        return _Product(left, right, in_fp32=True, accumulates=True)
+                        rank = 2 if function is torch.addmm else 3
+                        return _Product(
+                            left, right, in_fp32=True, accumulates=True, rank=rank
+                        )
                 return None
             product = _dot(scope, value, total) if function is hl.dot else None
             return product if product is not None and product.accumulates else None
@@ -312,7 +364,8 @@ def _added_product(
     function = scope.value(value.func)
     if function in (torch.matmul, torch.mm, torch.bmm):
         if len(value.args) == 2 and not value.keywords:
-            return _Product(*value.args, in_fp32=False, accumulates=False)
+            rank = 2 if function is torch.mm else 3 if function is torch.bmm else None
+            return _Product(*value.args, in_fp32=False, accumulates=False, rank=rank)
         return None
     product = _dot(scope, value, total) if function is hl.dot else None
     return product if product is not None and not product.accumulates else None
@@ -333,23 +386,76 @@ def _dot(scope: _Scope, call: ast.Call, total: str) -> _Product | None:
     )
 
 
-def _stores(statement: ast.stmt, total: str) -> bool:
-    """``out[i, j] = acc``, also as ``acc.to(...)``."""
-    if not (
+def _by_elements(
+    scope: _Scope, node: ast.AST, axes: list[str], batch: str | None
+) -> bool:
+    """Whether each element of the value of ``node`` is computed from the elements at its
+    place in tiles of ``axes``, one of which may be a ``batch``."""
+
+    def every(*nodes: ast.AST) -> bool:
+        return all(_by_elements(scope, part, axes, batch) for part in nodes)
+
+    if isinstance(node, (ast.Constant, ast.Name)):
+        return True
+    if isinstance(node, ast.UnaryOp):
+        return every(node.operand)
+    if isinstance(node, ast.BinOp):
+        return not isinstance(node.op, ast.MatMult) and every(node.left, node.right)
+    if isinstance(node, ast.Subscript):
+        index = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        tiles = [item for item in index if isinstance(item, ast.Name)]
+        return (
+            isinstance(node.value, ast.Name)
+            and node.value.id in scope.prelude.tensors
+            # (One entry for a whole tile, ``scale[b.begin]``, has no place in the
+            # epilogues of the tensor cores.)
+            and bool(tiles)
+            and all(item.id in axes for item in tiles)
+            and all(
+                item in tiles
+                or (isinstance(item, ast.Constant) and item.value is None)
+                # (``b.begin``, the place in the axis of a batch, which they take ahead of
+                # the tiles alone: ``scale[b.begin, j]``)
+                or (
+                    place == 0
+                    and isinstance(item, ast.Attribute)
+                    and item.attr == "begin"
+                    and isinstance(item.value, ast.Name)
+                    and item.value.id == batch
+                )
+                for place, item in enumerate(index)
+            )
+        )
+    if isinstance(node, ast.Attribute):
+        return (
+            node.attr == "dtype"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in scope.prelude.tensors
+        ) or isinstance(scope.value(node), torch.dtype)
+    if not isinstance(node, ast.Call):
+        return False
+    arguments = [*node.args, *(keyword.value for keyword in node.keywords)]
+    if _is_elementwise(scope.value(node.func)):
+        return every(*arguments)
+    # (``to`` keeps the elements where they are, whatever its arguments.)
+    return (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr == "to"
+        and every(node.func.value)
+    )
+
+
+def _is_epilogue(
+    scope: _Scope, statement: ast.stmt, axes: list[str], batch: str | None
+) -> bool:
+    """A statement around the product, which names or stores a value of each element."""
+    return (
         isinstance(statement, ast.Assign)
         and len(statement.targets) == 1
-        and isinstance(statement.targets[0], ast.Subscript)
-        and _uses(statement, total) == 1
-    ):
-        return False
-    value = statement.value
-    if (
-        isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Attribute)
-        and value.func.attr == "to"
-    ):
-        value = value.func.value
-    return _is_name(value, total)
+        and isinstance(target := statement.targets[0], (ast.Name, ast.Subscript))
+        and _by_elements(scope, target, axes, batch)
+        and _by_elements(scope, statement.value, axes, batch)
+    )
 
 
 def _wants_tensor_cores(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -404,8 +510,13 @@ def _named_values(
 
 
 def write_product_for_the_mma(host: HostFunction) -> bool:
-    """Rewrite a kernel that is one plain product (the module docstring): it starts an
-    FP32 sum at zero, adds the product of each tile along K, and stores the sum."""
+    """Rewrite a kernel with one plain product (the module docstring): it starts an FP32
+    sum at zero, adds the product of each tile along K, and computes each element that it
+    stores from that element of the sum.
+
+    ``acc + x[i, k] @ w[k, j]`` of 16-bit tensors rounds the product of every tile to 16
+    bits, and how often that is depends on the size of the tile.  The MMA adds in FP32.
+    (A loop whose tile the kernel fixes says itself how often it rounds, and stays.)"""
     if not CompileEnvironment.current().settings.static_shapes:
         return False
     local_names = _bound_names(host)
@@ -416,28 +527,43 @@ def write_product_for_the_mma(host: HostFunction) -> bool:
         allow_tunable_registration=True,
     )
     roots = [statement for statement in host.body if isinstance(statement, ast.For)]
-    if prelude is None or len(roots) != 1 or len(roots[0].body) != 3:
+    if prelude is None or len(roots) != 1:
         return False
     scope = _Scope(host, prelude, local_names)
     (root,) = roots
-    start, loop, store = root.body
+    loops = [statement for statement in root.body if isinstance(statement, ast.For)]
     if (
-        (outer := _tile_loop(scope, root)) is None
-        or (inner := _tile_loop(scope, loop)) is None
-        or (binding := name_assignment(start)) is None
+        len(loops) != 1
+        or (outer := _tile_loop(scope, root)) is None
+        or (inner := _tile_loop(scope, loop := loops[0])) is None
+    ):
+        return False
+    *named, update = loop.body
+    summed = update.target if isinstance(update, ast.AugAssign) else None
+    if (binding := name_assignment(update)) is not None:
+        total = binding[0]
+    elif isinstance(summed, ast.Name):
+        total = summed.id
+    else:
+        return False
+    position = root.body.index(loop)
+    before, after = root.body[:position], root.body[position + 1 :]
+    starts = [statement for statement in before if _uses(statement, total)]
+    if (
+        len(starts) != 1
+        or (binding := name_assignment(starts[0])) is None
         or not isinstance(zeros := binding[1], ast.Call)
         or scope.value(zeros.func) is not hl.zeros
         or (sum_of := _arguments(hl.zeros, zeros)) is None
         or not scope.is_fp32(sum_of.get("dtype"))
-        or not _stores(store, total := binding[0])
     ):
         return False
-    assert isinstance(loop, ast.For)
-    *named, update = loop.body
+    around = [*(item for item in before if item is not starts[0]), *after]
     taken = {total, *outer[1], *inner[1], *host.params.arguments}
     tiles = _named_values(named, taken | prelude.tensors | prelude.metadata)
     if tiles is None or any(
-        _uses(store, name) or _uses(value, total) for name, value in tiles.items()
+        _uses(value, total) or any(_uses(statement, name) for statement in around)
+        for name, value in tiles.items()
     ):
         return False
     used: set[str] = set()
@@ -448,9 +574,13 @@ def write_product_for_the_mma(host: HostFunction) -> bool:
     if (
         a is None
         or b is None
-        or not (product.in_fp32 or a.is_fp32() and b.is_fp32())
+        or not (product.in_fp32 or a.is_fp32() == b.is_fp32())
+        or not (product.rank is None or a.rank == b.rank == product.rank)
+        # (The program itself says how often it rounds such a sum.)
+        or (_fixes_the_tiles(inner[0]) and not (product.in_fp32 or a.is_fp32()))
         # (A statement that the product does not use may do anything.)
         or used != set(tiles)
+        or not all(_is_epilogue(scope, item, outer[1], a.batch) for item in around)
     ):
         return False
 

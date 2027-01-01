@@ -2339,13 +2339,13 @@ def test_a_dot_without_an_accumulator_keeps_the_rows_that_a_partial_tile_needs(
         assert _staging_statements(_bind(_ordinary_gemm, a, b, dot_precision="tf32"))
 
 
-def test_matmul_operator_keeps_staging_an_m_major_a() -> None:
-    # ``@`` takes no tcgen05 MMA the producer's proof decodes, so the host
-    # stages A as before.
+def test_matmul_operator_copies_an_m_major_a_with_cp_async() -> None:
+    # ``acc += a @ b`` is written for the MMA (``plain_products``), as
+    # ``torch.addmm`` is, so the producer's proof decodes it.
     a, b, _ = _x_transposed_args(1018, 128)
     bound = _bind(_matmul_operator_gemm, a, b)
-    assert not bound.config_spec.tcgen05.cp_async_a_unstaged
-    assert _staging_statements(bound) != []
+    assert bound.config_spec.tcgen05.cp_async_a_unstaged
+    assert _staging_statements(bound) == []
 
 
 def test_small_unaligned_b_keeps_staging_an_m_major_a() -> None:
