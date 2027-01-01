@@ -446,6 +446,30 @@ def _broadcast_store(value: torch.Tensor, shape: tuple[int, ...]) -> torch.Tenso
     return value.expand(shape).clone()
 
 
+def _dot_product(
+    lhs: torch.Tensor, rhs: torch.Tensor, acc: torch.Tensor | None = None
+) -> torch.Tensor:
+    # Decide during AOT tracing, when the rebuilt operands span whole
+    # batches. A tile index gives a singleton the same block symbol as
+    # a non-singleton, even though the full tensors need broadcasting.
+    if lhs.ndim == rhs.ndim == 2:
+        multiply, multiply_and_add = torch.mm, torch.addmm
+    elif lhs.ndim == rhs.ndim == 3 and lhs.size(0) == rhs.size(0):
+        multiply, multiply_and_add = torch.bmm, torch.baddbmm
+    else:
+        multiply, multiply_and_add = torch.matmul, None
+    # (These expand the addend to the shape of the product, not the reverse: the row of
+    # ``x[i, k]`` that every row of ``acc`` adds is one row here.)
+    if (
+        acc is not None
+        and multiply_and_add is not None
+        and acc.shape == (*lhs.shape[:-1], rhs.size(-1))
+    ):
+        return multiply_and_add(acc, lhs, rhs)
+    product = multiply(lhs, rhs)
+    return product if acc is None else acc + product
+
+
 def _tile_mean(
     value: torch.Tensor,
     count: torch.Tensor,
@@ -1183,50 +1207,7 @@ class GraphAnalyzer:
                 node_map[node] = node_map[node.args[0]]
 
             elif target_name == "dot":
-                # Lower hl.dot -> a rank-appropriate aten matmul, mirroring the
-                # scan-path lowering. Consume only the two operands; hl.dot's
-                # optional out_dtype/acc arguments are not aten matmul inputs.
-                a0, a1 = node.args[0], node.args[1]
-                assert isinstance(a0, Node) and isinstance(a1, Node)
-                lhs = node_map[a0]
-                rhs = node_map[a1]
-
-                def _node_dtype(operand: Node) -> torch.dtype | None:
-                    v = operand.meta.get("val") if operand.meta else None
-                    return v.dtype if isinstance(v, torch.Tensor) else None
-
-                ldt, rdt = _node_dtype(a0), _node_dtype(a1)
-                if ldt is not None and rdt is not None and ldt != rdt:
-                    # aten matmul rejects mixed-dtype operands (unlike tl.dot).
-                    target_dt = torch.promote_types(ldt, rdt)
-                    if ldt != target_dt:
-                        lhs = compute_graph.call_function(
-                            torch.ops.aten._to_copy.default,
-                            (lhs,),
-                            {"dtype": target_dt},
-                        )
-                    if rdt != target_dt:
-                        rhs = compute_graph.call_function(
-                            torch.ops.aten._to_copy.default,
-                            (rhs,),
-                            {"dtype": target_dt},
-                        )
-                mm_op = self._matmul_op_for_ranks(a0, a1)
-                dot_node = compute_graph.call_function(
-                    mm_op,  # pyrefly: ignore [bad-argument-type]
-                    (lhs, rhs),
-                )
-                acc = node.args[2] if len(node.args) > 2 else node.kwargs.get("acc")
-                if isinstance(acc, Node):
-                    # hl.dot(a, b, acc=c) == c + a @ b
-                    new_node = compute_graph.call_function(
-                        torch.ops.aten.add.Tensor, (node_map[acc], dot_node)
-                    )
-                else:
-                    new_node = dot_node
-                if node.meta:
-                    new_node.meta = node.meta.copy()
-                node_map[node] = new_node
+                self._lower_dot(node, compute_graph, node_map)
 
             elif target_name != "_host_tensor":
                 # Preserve the legacy multi-buffer convention: _extra_args
@@ -1786,21 +1767,27 @@ class GraphAnalyzer:
         block_size = self.config_block_sizes[block_id]
         bs_name = f"block_size_{block_id}"
 
-        # Detect carries: an outer_arg is a carry iff it has a _phi user.
-        # Walk outer_args directly (not getitem indices) because non-carry
-        # args (e.g., attention's pre-loop `q`) can appear at any position.
-        carry_indices: list[int] = []
+        # A value read by this loop can be carried by a different loop.
+        # Match both inputs of _phi(init, getitem(this_loop, result_index)).
+        carry_phis: dict[int, Node] = {}
         for arg_i, oa in enumerate(outer_args):
             if not isinstance(oa, Node):
                 continue
-            if any(
-                getattr(u.target, "__name__", "") == "_phi" and u.args[0] is oa
-                for u in oa.users
-            ):
-                carry_indices.append(arg_i)
-        additional_indices = [
-            i for i in range(len(outer_args)) if i not in carry_indices
-        ]
+            for phi in oa.users:
+                if (
+                    getattr(phi.target, "__name__", "") != "_phi"
+                    or phi.args[0] is not oa
+                ):
+                    continue
+                result = phi.args[1]
+                if (
+                    isinstance(result, Node)
+                    and result.target is operator.getitem
+                    and result.args[0] is for_loop_node
+                ):
+                    carry_phis[arg_i] = phi
+                    break
+        additional_indices = [i for i in range(len(outer_args)) if i not in carry_phis]
 
         sub_phs = list(sub_graph.find_nodes(op="placeholder"))
         tiled_loads: list = []
@@ -1876,7 +1863,7 @@ class GraphAnalyzer:
                 stores.append((write, tname, td))
 
         init_nodes: list[Node] = []
-        for ci in carry_indices:
+        for ci in carry_phis:
             outer_arg = outer_args[ci]
             assert isinstance(outer_arg, Node)
             if outer_arg not in node_map:
@@ -1890,7 +1877,7 @@ class GraphAnalyzer:
         # full tensor dimension (e.g. V=64) instead of the per-step block
         # size (e.g. 32).  Patch the InitSpec so differentiate_graph creates
         # the init tensor with the correct per-step shape.
-        for ci in carry_indices:
+        for ci in carry_phis:
             outer_arg = outer_args[ci]
             if not isinstance(outer_arg, Node):
                 continue
@@ -2046,8 +2033,7 @@ class GraphAnalyzer:
 
         combine_gm = self._build_combine_fn(
             sub_info,
-            outer_args,
-            carry_indices,
+            carry_phis,
             additional_indices,
             tiled_loads,
             bcast_loads,
@@ -2080,21 +2066,10 @@ class GraphAnalyzer:
             ),
         )
 
-        for i, ci in enumerate(carry_indices):
-            oa = outer_args[ci]
-            assert isinstance(oa, Node)
-            phi = next(
-                (
-                    u
-                    for u in oa.users
-                    if getattr(u.target, "__name__", "") == "_phi" and u.args[0] is oa
-                ),
-                None,
+        for i, phi in enumerate(carry_phis.values()):
+            node_map[phi] = compute_graph.call_function(
+                operator.getitem, (scan_node, i)
             )
-            if phi is None:
-                continue
-            getitem_node = compute_graph.call_function(operator.getitem, (scan_node, i))
-            node_map[phi] = getitem_node
 
         n_carry = len(init_nodes)
         # Output layout: [*carry, dummy_ys, *ys] with one ys per tensor store.
@@ -2298,21 +2273,24 @@ class GraphAnalyzer:
         if tn == "_host_tensor" or tn == "load":
             return
         if tn in ("_mask_to", "_mask_select") and mask_ph is not None:
-            # Re-apply the forward's OOB masking inside the scan so padded
-            # (non-block-divisible) positions don't pollute reductions like the
-            # softmax max/sum. mask_ph is [block_size]; it broadcasts against
-            # the value's trailing (key) dim.  A loop carry's update
-            # (``mask_loop_carries``) selects an operand's identity there, or
-            # the carry itself in place of the whole update, along each of
-            # the value's dims on the scanned block, wherever it is.
+            # Mask padded lanes along the scanned block. For a product over
+            # K this is the last dim of the left operand and the penultimate
+            # dim of the right operand, even when both dims have the same size.
             src = n.args[0]
             fill = n.args[1]
             if isinstance(src, Node) and src in sub_node_map:
-                mask = mask_ph
-                if tn == "_mask_select":
-                    mask = self._scan_mask_along_block(
-                        cg, mask_ph, scan_block, src.meta.get("val")
-                    )
+                mask = self._scan_mask_along_block(
+                    cg, mask_ph, scan_block, src.meta.get("val")
+                )
+                if mask is None:
+                    if tn == "_mask_select":
+                        raise exc.AutodiffNotSupported(
+                            "a loop carry's padded-lane select has no dim on the scanned block"
+                        )
+                    # A prior reduction can already have removed the scanned
+                    # axis. All other axes are whole in the rebuilt graph.
+                    sub_node_map[n] = sub_node_map[src]
+                    return
                 if isinstance(fill, Node):
                     w = cg.call_function(
                         torch.ops.aten.where.self,
@@ -2403,28 +2381,8 @@ class GraphAnalyzer:
         if tn == "subscript":
             self._lower_subscript(n, cg, sub_node_map)
             return
-        # Lower hl.dot → a rank-appropriate matmul (Helion matmul needs a
-        # compile env). Promote operands to a shared dtype (aten matmul rejects
-        # mixed-dtype inputs, unlike Triton).
         if tn == "dot":
-            a0, a1 = n.args[0], n.args[1]
-            assert isinstance(a0, Node) and isinstance(a1, Node)
-            lhs = sub_node_map[a0]
-            rhs = sub_node_map[a1]
-            lhs_dt = get_node_dtype(lhs)
-            rhs_dt = get_node_dtype(rhs)
-            if lhs_dt is not None and rhs_dt is not None and lhs_dt != rhs_dt:
-                target_dt = torch.promote_types(lhs_dt, rhs_dt)
-                lhs = maybe_cast(lhs, target_dt)
-                rhs = maybe_cast(rhs, target_dt)
-            mm_op = self._matmul_op_for_ranks(a0, a1)
-            new_node = cg.call_function(mm_op, (lhs, rhs))  # pyrefly: ignore [bad-argument-type]
-            if n.meta:
-                new_node.meta = n.meta.copy()
-                fake = n.meta.get("val")
-                if isinstance(fake, torch.Tensor):
-                    node_dtype_map[new_node] = fake.dtype
-            sub_node_map[n] = new_node
+            self._lower_dot(n, cg, sub_node_map, get_node_dtype)
             return
         # Statically resolve comparisons (e.g. `eq(beta, 0.0)`).
         if tn == "eq" and len(n.args) == 2:
@@ -2546,29 +2504,81 @@ class GraphAnalyzer:
         sub_node_map[n] = new_node
 
     @staticmethod
-    def _matmul_op_for_ranks(lhs_node: object, rhs_node: object) -> object:
-        """Pick the aten matmul overload for ``hl.dot`` by operand rank:
-        2-D→``mm``, 3-D→``bmm``, else ``matmul`` (handles broadcasting).
-        ``hl.dot`` was previously hard-wired to ``bmm`` (3-D only), which
-        rejected 2-D matmul accumulation loops.
-        """
+    def _lower_dot(
+        node: Node,
+        graph: torch.fx.Graph,
+        node_map: dict[Node, Node],
+        get_node_dtype: Callable[[Node], torch.dtype | None] | None = None,
+    ) -> None:
+        """Rebuild hl.dot for AOT Autograd, in the root graph or a scan step."""
 
-        def rank(x: object) -> int | None:
-            f = x.meta.get("val") if isinstance(x, Node) else None
-            return f.ndim if isinstance(f, torch.Tensor) else None
+        def operand_dtype(source: Node) -> torch.dtype:
+            # In a scan a reload can map to the value of a previous store.
+            # Use the dtype of the value that will actually reach ATen.
+            if get_node_dtype is not None:
+                dtype = get_node_dtype(node_map[source])
+                if dtype is not None:
+                    return dtype
+            return source.meta["val"].dtype
 
-        lr, rr = rank(lhs_node), rank(rhs_node)
-        if lr == 2 and rr == 2:
-            return torch.ops.aten.mm.default
-        if lr == 3 and rr == 3:
-            return torch.ops.aten.bmm.default
-        return torch.ops.aten.matmul.default
+        def convert(value: Node, dtype: torch.dtype) -> Node:
+            return graph.call_function(
+                torch.ops.aten._to_copy.default, (value,), {"dtype": dtype}
+            )
+
+        a, b = node.args[:2]
+        assert isinstance(a, Node) and isinstance(b, Node)
+        lhs, rhs = node_map[a], node_map[b]
+        acc = node.args[2] if len(node.args) > 2 else node.kwargs.get("acc")
+        out_dtype = node.args[3] if len(node.args) > 3 else node.kwargs.get("out_dtype")
+        result_dtype = node.meta["val"].dtype
+        left_dtype, right_dtype = operand_dtype(a), operand_dtype(b)
+        # ATen matmuls take like operands. Widen before multiplying so the
+        # product cannot overflow FP16 on its way to an FP32 accumulator.
+        product_dtype = (
+            out_dtype if isinstance(out_dtype, torch.dtype) else result_dtype
+        )
+        if product_dtype == torch.float32:
+            dtype = torch.float32
+        else:
+            dtype = torch.promote_types(left_dtype, right_dtype)
+            if dtype != product_dtype and dtype.is_floating_point:
+                dtype = torch.float32
+        if left_dtype != dtype:
+            lhs = convert(lhs, dtype)
+        if right_dtype != dtype:
+            rhs = convert(rhs, dtype)
+        addend = None
+        if isinstance(acc, Node):
+            addend = node_map[acc]
+            if operand_dtype(acc) != result_dtype:
+                addend = convert(addend, result_dtype)
+        if (
+            addend is not None
+            and dtype == product_dtype == result_dtype == torch.float32
+        ):
+            # Keep the accumulator on the product when the backward
+            # needs to recompute an FP32 dot.
+            product = graph.call_function(_dot_product, (lhs, rhs, addend))
+        else:
+            product = graph.call_function(_dot_product, (lhs, rhs))
+            if dtype != product_dtype:
+                product = convert(product, product_dtype)
+            if addend is not None:
+                # Triton casts the product to the accumulator dtype before
+                # adding. The sum replaces acc in the next step.
+                if product_dtype != result_dtype:
+                    product = convert(product, result_dtype)
+                product = graph.call_function(
+                    torch.ops.aten.add.Tensor, (addend, product)
+                )
+        product.meta = node.meta.copy()
+        node_map[node] = product
 
     def _build_combine_fn(
         self,
         sub_info: ForLoopGraphInfo,
-        outer_args: list,
-        carry_indices: list[int],
+        carry_phis: dict[int, Node],
         additional_indices: list[int],
         tiled_loads: list,
         bcast_loads: list,
@@ -2600,7 +2610,7 @@ class GraphAnalyzer:
             return None
 
         carry_phs_in_cg: list[Node] = []
-        for i, ci in enumerate(carry_indices):
+        for i, ci in enumerate(carry_phis):
             ph = cg.placeholder(f"carry_{i}")
             sub_node_map[sub_phs[ci]] = ph
             carry_phs_in_cg.append(ph)
@@ -2701,33 +2711,13 @@ class GraphAnalyzer:
         if not isinstance(sub_returns, (list, tuple)):
             sub_returns = (sub_returns,) if sub_returns is not None else ()
         new_carry: list[Node] = []
-        for i, ci in enumerate(carry_indices):
-            # Use the _phi node's getitem index to find the correct sub_returns
-            # position.  sub_returns is ordered by write-order (the order
-            # variables were last assigned inside the scan loop body), while
-            # carry_indices is in declaration order.  The _phi node in the
-            # outer graph encodes the mapping: _phi.args[0] is the initial
-            # outer_arg and _phi.args[1] is getitem(_for_loop, k) where k is
-            # the write-order index into sub_returns.
-            oa = outer_args[ci]
-            sub_idx = i  # default: positional fallback
-            if isinstance(oa, Node):
-                phi = next(
-                    (
-                        u
-                        for u in oa.users
-                        if getattr(u.target, "__name__", "") == "_phi"
-                        and u.args[0] is oa
-                    ),
-                    None,
-                )
-                if (
-                    phi is not None
-                    and isinstance(phi.args[1], Node)
-                    and getattr(phi.args[1].target, "__name__", "") == "getitem"
-                    and isinstance(phi.args[1].args[1], int)
-                ):
-                    sub_idx = phi.args[1].args[1]
+        for i, phi in enumerate(carry_phis.values()):
+            # The loop returns values in write order. The scan carries them
+            # in input order, with each _phi giving the corresponding result.
+            result = phi.args[1]
+            assert isinstance(result, Node)
+            sub_idx = result.args[1]
+            assert isinstance(sub_idx, int)
             v = sub_node_map[sub_returns[sub_idx]]
             # scan_op rejects combine_fns that return a placeholder
             # unchanged; clone identity carries to dodge the alias check.
@@ -2800,7 +2790,7 @@ class GraphAnalyzer:
         mask_ph: Node,
         scan_block: torch.SymInt | None,
         value: object,
-    ) -> Node:
+    ) -> Node | None:
         """``mask_ph``, the scan step's mask over the elements of the scanned
         block, laid along every dim of ``value``, a fake tensor, of size
         ``scan_block``: viewed as ``[block_size, 1, ...]`` before trailing
@@ -2817,9 +2807,7 @@ class GraphAnalyzer:
             else []
         )
         if not dims:
-            raise exc.AutodiffNotSupported(
-                "a loop carry's padded-lane select has no dim on the scanned block"
-            )
+            return None
         assert isinstance(value, torch.Tensor)
         mask: Node | None = None
         for dim in dims:
@@ -2880,6 +2868,169 @@ def _strip_unsupported_kwargs(op: str, kwargs: dict) -> dict:
         out.pop("layout", None)
         out.pop("pin_memory", None)
     return out
+
+
+def _preserve_tangent_casts(
+    graph: torch.fx.Graph,
+    module: torch.fx.GraphModule | None,
+    affected: set[Node],
+) -> None:
+    """AOT traces tangents in the output dtype. When a caller supplies a
+    different dtype, keep conversions downstream of that tangent, even
+    through views and inside a scan step."""
+    if not affected:
+        return
+    for node in graph.nodes:
+        if not any(arg in affected for arg in node.all_input_nodes):
+            continue
+        affected.add(node)
+        if node.target is _scan_op:
+            combine, init, xs, additional = node.args
+            assert module is not None
+            assert isinstance(combine, Node) and isinstance(combine.target, str)
+            assert isinstance(init, (tuple, list))
+            assert isinstance(xs, (tuple, list)) and isinstance(
+                additional, (tuple, list)
+            )
+            step = getattr(module, combine.target)
+            phs = list(step.graph.find_nodes(op="placeholder"))
+            # Any carry can depend on an affected input after the first step.
+            step_inputs = set(phs[: len(init)])
+            for ph, arg in zip(phs[len(init) :], (*xs, *additional), strict=True):
+                if isinstance(arg, Node) and arg in affected:
+                    step_inputs.add(ph)
+            _preserve_tangent_casts(step.graph, step, step_inputs)
+        elif node.target in (
+            torch.ops.prims.convert_element_type.default,
+            torch.ops.aten._to_copy.default,
+        ):
+            node.meta["helion_keep_tangent_cast"] = True
+
+
+def _widened_matrix(node: Node) -> Node | None:
+    """The 16-bit input of an exact conversion to FP32."""
+    if node.target in (
+        torch.ops.prims.convert_element_type.default,
+        torch.ops.aten._to_copy.default,
+    ):
+        src = node.args[0]
+        assert isinstance(src, Node)
+        value = src.meta.get("val")
+        result = node.meta.get("val")
+        if (
+            isinstance(value, torch.Tensor)
+            and value.dtype in (torch.float16, torch.bfloat16)
+            and not node.meta.get("helion_keep_tangent_cast")
+            and isinstance(result, torch.Tensor)
+            and result.dtype == torch.float32
+        ):
+            return src
+    return None
+
+
+class _FP32Dots:
+    """Use 16-bit matrix inputs with FP32 accumulation in device code.
+
+    AOT differentiates ordinary FP32 ATen matmuls. At emission time we can
+    recover an exact widening through copies and transposes, independently
+    for each product. Keep the original values for any other consumers.
+    """
+
+    def __init__(
+        self, nodes: list[Node], inputs: dict[Node, Node] | None = None
+    ) -> None:
+        self.sources = dict(inputs or {})
+        self.products: set[Node] = set()
+        self.omit: set[Node] = set()
+        for node in nodes:
+            if node.op != "call_function":
+                continue
+            if (src := _widened_matrix(node)) is not None:
+                self.sources[node] = src
+            elif node.target in (
+                torch.ops.aten.clone.default,
+                torch.ops.aten.permute.default,
+                torch.ops.aten.transpose.int,
+                torch.ops.aten.view.default,
+                torch.ops.aten.expand.default,
+                torch.ops.aten.squeeze.dim,
+                torch.ops.aten.unsqueeze.default,
+            ):
+                arg = node.args[0]
+                if (
+                    isinstance(arg, Node)
+                    and arg in self.sources
+                    and len(node.all_input_nodes) == 1
+                ):
+                    self.sources[node] = self.sources[arg]
+            elif node.target in (
+                torch.ops.aten.mm.default,
+                torch.ops.aten.bmm.default,
+                torch.ops.aten.addmm.default,
+                torch.ops.aten.baddbmm.default,
+            ):
+                if node.kwargs:
+                    continue
+                lhs, rhs = node.args[-2:]
+                assert isinstance(lhs, Node) and isinstance(rhs, Node)
+                if (
+                    lhs not in self.sources
+                    or rhs not in self.sources
+                    or self.sources[lhs].meta["val"].dtype
+                    != self.sources[rhs].meta["val"].dtype
+                ):
+                    continue
+                if len(node.args) == 3:
+                    acc = node.args[0]
+                    assert isinstance(acc, Node)
+                    # ATen permits broadcasting the addend. hl.dot needs
+                    # an accumulator of exactly the result shape and dtype.
+                    if (
+                        acc.meta["val"].shape != node.meta["val"].shape
+                        or acc.meta["val"].dtype != torch.float32
+                    ):
+                        continue
+                self.products.add(node)
+
+        # Layout operations on the narrow inputs are emitted at the dot.
+        # Drop a widened temporary only if every use has been replaced.
+        for node in reversed(nodes):
+            if (
+                node in self.sources
+                and node.op == "call_function"
+                and self.only_matrices(node)
+            ):
+                self.omit.add(node)
+
+    def only_matrices(self, node: Node, passthrough: Node | None = None) -> bool:
+        return all(
+            user in self.omit
+            or (user in self.products and node not in user.args[:-2])
+            or (user is passthrough and all(u.op == "output" for u in user.users))
+            for user in node.users
+        )
+
+    def render(self, node: Node, name: Callable[[Node], str]) -> str:
+        def matrix(arg: Node, *, outer: bool = True) -> str:
+            if arg.op == "placeholder" or _widened_matrix(arg) is not None:
+                return name(self.sources[arg])
+            src = arg.args[0]
+            assert isinstance(src, Node)
+            value = matrix(src, outer=False)
+            # AOT makes transposes contiguous for ATen. A dot can use the
+            # permutation directly and keep the load visible to codegen.
+            if outer and arg.target is torch.ops.aten.clone.default:
+                return value
+            return _render_op(arg, {src: value})
+
+        lhs, rhs = node.args[-2:]
+        assert isinstance(lhs, Node) and isinstance(rhs, Node)
+        args = [matrix(lhs), matrix(rhs)]
+        if len(node.args) == 3:
+            acc = node.args[0]
+            assert isinstance(acc, Node)
+            args.append(f"acc={name(acc)}")
+        return f"hl.dot({', '.join(args)}, out_dtype=torch.float32)"
 
 
 def _render_arg(arg: object, var_map: dict) -> str:
@@ -3160,6 +3311,7 @@ def _convert_scan_op_bw_to_helion(
 
     def _walk_combine_fn_body(
         combine_gm: torch.fx.GraphModule,
+        dots: _FP32Dots | None,
         carry_vars: list[str],
         xs_vars: list[str],
         add_vars: list[str],
@@ -3176,20 +3328,35 @@ def _convert_scan_op_bw_to_helion(
         for i, ph in enumerate(sub_phs):
             if i < n_carry:
                 sub_node_to_var[ph] = carry_vars[i]
+                if (
+                    dots is not None
+                    and ph in dots.sources
+                    and dots.sources[ph] is not ph
+                ):
+                    src = dots.sources[ph]
+                    idx = ", ".join([":"] * src.meta["val"].ndim)
+                    sub_node_to_var[src] = f"{render(src)}[{idx}]"
             elif i < n_carry + n_xs:
                 sub_node_to_var[ph] = xs_vars[i - n_carry]
             else:
                 sub_node_to_var[ph] = add_vars[i - n_carry - n_xs]
 
         for n in combine_gm.graph.nodes:
-            if n.op in ("placeholder", "output"):
+            if n.op in ("placeholder", "output") or (
+                dots is not None and n in dots.omit
+            ):
                 continue
             op_name = getattr(n.target, "_opname", None) or getattr(
                 n.target, "__name__", ""
             )
             v = fresh(op_name or "v")
             sub_node_to_var[n] = v
-            sub_lines.append(f"{depth}{v} = {_render_op(n, sub_node_to_var)}")
+            rhs = (
+                dots.render(n, sub_node_to_var.__getitem__)
+                if dots is not None and n in dots.products
+                else _render_op(n, sub_node_to_var, host=dots is None)
+            )
+            sub_lines.append(f"{depth}{v} = {rhs}")
 
         sub_out_node = next(n for n in combine_gm.graph.nodes if n.op == "output")
         rets = sub_out_node.args[0]
@@ -3201,23 +3368,46 @@ def _convert_scan_op_bw_to_helion(
         out_vars = [sub_node_to_var[r] if r is not None else None for r in rets]
         return sub_lines, out_vars
 
-    def _unchanged_carries(combine_gm: torch.fx.GraphModule, n_carry: int) -> set[int]:
-        """Carry indices the combine_fn returns as themselves (or a copy)."""
+    def _rejoins_carry(ret: Node, carry: Node) -> bool:
+        # The backward of where(mask, total + x, total) splits the gradient
+        # between the two arms, then adds the complementary parts back together.
+        if ret.target is not torch.ops.aten.add.Tensor or ret.kwargs:
+            return False
+        a, b = ret.args
+        if not (
+            isinstance(a, Node)
+            and isinstance(b, Node)
+            and a.target is b.target is torch.ops.aten.where.self
+        ):
+            return False
+        mask, x, y = a.args
+        if b.args != (mask, y, x) or carry not in (x, y):
+            return False
+        zero = y if x is carry else x
+        return (
+            isinstance(zero, Node)
+            and zero.target is torch.ops.aten.scalar_tensor.default
+            and zero.args == (0,)
+        )
+
+    def _updated_carries(combine_gm: torch.fx.GraphModule, n_carry: int) -> set[int]:
+        """Indices of carries a step must write back for the next step."""
         sub_phs = list(combine_gm.graph.find_nodes(op="placeholder"))
         sub_out_node = next(n for n in combine_gm.graph.nodes if n.op == "output")
         rets = sub_out_node.args[0]
         if not isinstance(rets, (list, tuple)):
             rets = (rets,)
-        unchanged: set[int] = set()
+        updated: set[int] = set()
         for i, ret in enumerate(rets[:n_carry]):
-            if (
-                isinstance(ret, torch.fx.Node)
-                and ret.target is torch.ops.aten.clone.default
-            ):
+            if ret is None:  # No gradient for this carry.
+                continue
+            if isinstance(ret, Node) and ret.target is torch.ops.aten.clone.default:
                 ret = ret.args[0]
-            if ret is sub_phs[i]:
-                unchanged.add(i)
-        return unchanged
+            if ret is not sub_phs[i] and not (
+                isinstance(ret, Node) and _rejoins_carry(ret, sub_phs[i])
+            ):
+                updated.add(i)
+        return updated
 
     out_args = out_node.args[0]
     if not isinstance(out_args, (list, tuple)):
@@ -3272,73 +3462,114 @@ def _convert_scan_op_bw_to_helion(
         ):
             rev_boundary_nodes.add(n)
 
-    # Carry-output getitems: the final value of a scan carry is a host buffer
-    # (clone of the init, updated in the loop) that is materialized after the
-    # loop. A grad output sourced from one must be written at host scope
-    # (post_lines), not inside the wrapper where the host buffer isn't loaded.
-    carry_output_nodes: set[torch.fx.Node] = set()
+    # Outermost tiles run in parallel. Only a single loop with no carry
+    # updates can be outermost. Decide this before rendering any expressions
+    # between scans, including scans that inline into the surrounding scope.
+    device_nodes: set[Node] = set()
+    carry_outputs: set[Node] = set()
+    scans: dict[Node, torch.fx.GraphModule] = {}
+    loop_updates: dict[Node, set[int]] = {}
     for n in backward_graph.nodes:
-        if n.op == "call_function" and n.target is _scan_op:
-            n_carry = len(n.args[1]) if isinstance(n.args[1], (list, tuple)) else 0
-            for u in n.users:
-                if (
-                    u.op == "call_function"
-                    and u.target is operator.getitem
-                    and isinstance(u.args[1], int)
-                    and u.args[1] < n_carry
-                ):
-                    carry_output_nodes.add(u)
+        if n.op != "call_function" or n.target is not _scan_op:
+            continue
+        combine, init, xs, _ = n.args
+        assert isinstance(combine, Node) and isinstance(combine.target, str)
+        assert isinstance(init, (list, tuple))
+        assert isinstance(xs, (list, tuple)) and isinstance(xs[0], Node)
+        gm = getattr(bw_module, combine.target)
+        scans[n] = gm
+        first = xs[0].meta.get("val")
+        if isinstance(first, torch.Tensor) and first.ndim and first.shape[0] != 1:
+            loop_updates[n] = _updated_carries(gm, len(init))
+        device_nodes.add(n)
+        for u in n.users:
+            if u.target is operator.getitem:
+                device_nodes.add(u)
+                if isinstance(u.args[1], int) and u.args[1] < len(init):
+                    carry_outputs.add(u)
+    wrap_body = len(loop_updates) != 1 or any(loop_updates.values())
+    # When all scans inline, keep the final views on the host so their
+    # concrete shapes don't have to match symbolic tile dimensions.
+    wrap_post = wrap_body and bool(loop_updates)
 
-    device_nodes: set[torch.fx.Node] = set()
-    device_loop_count = 0
+    scan_dots: dict[Node, _FP32Dots] = {}
+    for scan, gm in scans.items():
+        if not wrap_body and scan not in loop_updates:
+            # A single step beside a parallel loop runs on the host, where
+            # the matmuls must remain PyTorch operations.
+            continue
+        _, init, xs, additional = scan.args
+        assert isinstance(init, (list, tuple))
+        assert isinstance(xs, (list, tuple)) and isinstance(additional, (list, tuple))
+        # A BF16 output's tangent often enters the scan as grad_out.float().
+        # A single step or an unchanged carry retains the original value.
+        phs = list(gm.graph.find_nodes(op="placeholder"))
+        narrow: dict[Node, Node] = {}
+        for i, value in enumerate(init):
+            if isinstance(value, Node) and i not in loop_updates.get(scan, ()):
+                src = _widened_matrix(value)
+                if src is not None and src.op == "placeholder":
+                    narrow[phs[i]] = src
+        dots = _FP32Dots(list(gm.graph.nodes), narrow)
+        scan_dots[scan] = dots
+        # Elide the host-side widening too when the scan is its only
+        # consumer and the carry is only cloned back and used by dots.
+        for i, value in enumerate(init):
+            ph = phs[i]
+            if ph not in narrow or not dots.products:
+                continue
+            outputs = gm.graph.output_node().args[0]
+            assert isinstance(outputs, (list, tuple))
+            ret = outputs[i]
+            assert isinstance(value, Node)
+            if (
+                len(value.users) == 1
+                and init.count(value) == 1
+                and value not in xs
+                and value not in additional
+                and isinstance(ret, Node)
+                and ret.target is torch.ops.aten.clone.default
+                and ret.args[0] is ph
+                and dots.only_matrices(ph, ret)
+                and all(
+                    user.op == "output"
+                    for gi in scan.users
+                    if gi.target is operator.getitem and gi.args[1] == i
+                    for user in gi.users
+                )
+            ):
+                node_to_var[value] = render(narrow[ph])
+                dots.sources[ph] = ph
+
+    # The ys results are materialized in host buffers. A carry of an
+    # inlined scan lives only inside the wrapper.
+    scan_buffers = device_nodes - carry_outputs
     for n in backward_graph.nodes:
-        if n.op == "call_function" and n.target is _scan_op:
-            # Placement of inter-scan expressions depends on the final
-            # loop count. Single-block scans inline into their caller.
-            xs = n.args[2]
-            assert isinstance(xs, (list, tuple)) and isinstance(xs[0], Node)
-            first = xs[0].meta.get("val")
-            if isinstance(first, torch.Tensor) and first.ndim and first.shape[0] != 1:
-                device_loop_count += 1
+        if n.op != "call_function" or n.target is _scan_op:
+            continue
+        if any(arg in device_nodes for arg in n.all_input_nodes):
             device_nodes.add(n)
-            for u in n.users:
-                if u.op == "call_function" and u.target is operator.getitem:
-                    device_nodes.add(u)
-    # Propagate forward: any op that consumes a device node becomes one.
-    changed = True
-    while changed:
-        changed = False
-        for n in backward_graph.nodes:
-            if n in device_nodes:
-                continue
-            if n.op != "call_function":
-                continue
-            for arg in n.all_input_nodes:
-                if arg in device_nodes:
-                    device_nodes.add(n)
-                    changed = True
-                    break
 
-    # Inter-scan nodes: device-touched nodes that transitively feed into
-    # a later scan_op. These must stay inside the device wrapper (body),
-    # not in post_lines (which emit after the wrapper).
-    inter_scan_nodes: set[torch.fx.Node] = set()
-    for n in backward_graph.nodes:
-        if n.op == "call_function" and n.target is _scan_op:
-            for arg in n.all_input_nodes:
-                if arg in device_nodes:
-                    inter_scan_nodes.add(arg)
-    changed = True
-    while changed:
-        changed = False
-        for n in backward_graph.nodes:
-            if n not in device_nodes or n in inter_scan_nodes:
-                continue
-            for u in n.users:
-                if u in inter_scan_nodes:
-                    inter_scan_nodes.add(n)
-                    changed = True
-                    break
+    # Include operands of later scans. When the post-scan code runs on the
+    # host but the body runs on device, every consumer of a local must also
+    # run in the body, including consumers of shared dependencies.
+    inter_scan_nodes = {
+        arg for scan in scans for arg in scan.all_input_nodes if arg in device_nodes
+    }
+    if not loop_updates:
+        inter_scan_nodes.update(carry_outputs)
+    pending = list(inter_scan_nodes)
+    while pending:
+        n = pending.pop()
+        if n in scan_buffers:
+            continue
+        adjacent = n.all_input_nodes
+        if not loop_updates:
+            adjacent.extend(n.users)
+        for other in adjacent:
+            if other in device_nodes and other not in inter_scan_nodes:
+                inter_scan_nodes.add(other)
+                pending.append(other)
 
     # Post-host nodes: the reshape chain downstream of a reversed-buffer
     # boundary. They read a fully materialized host buffer and must emit AFTER
@@ -3385,6 +3616,9 @@ def _convert_scan_op_bw_to_helion(
                 return u
         return None
 
+    # Store returned gradients in the scope where we emitted their values.
+    # Host buffers can be copied after the last loop.
+    grad_targets: dict[Node, list[str]] = {}
     for n in backward_graph.nodes:
         if n.op != "call_function":
             continue
@@ -3394,7 +3628,7 @@ def _convert_scan_op_bw_to_helion(
             combine_attr_node, init_tuple, xs_tuple, add_tuple = n.args
             assert combine_attr_node.op == "get_attr"
             attr_name = combine_attr_node.target
-            combine_gm = getattr(bw_module, attr_name)
+            combine_gm = scans[n]
 
             xs_origins: list[tuple] = []
             for x in xs_tuple:
@@ -3459,6 +3693,9 @@ def _convert_scan_op_bw_to_helion(
                     gi = _find_getitem(n, i)
                     if gi is not None:
                         node_to_var[gi] = carry_vars[i]
+                        grad_targets[gi] = (
+                            body if init_tuple[i] in device_nodes else post_lines
+                        )
 
             cf_out_node = next(nn for nn in combine_gm.graph.nodes if nn.op == "output")
             cf_rets = cf_out_node.args[0]
@@ -3542,10 +3779,11 @@ def _convert_scan_op_bw_to_helion(
             cur_carry_vars: list[str] = []
             for i, (ci, rank) in enumerate(zip(carry_vars, carry_ranks, strict=True)):
                 cv = fresh("cur_carry")
-                if (inline and init_tuple[i] in device_nodes) or rank == 0:
-                    body.append(f"{inner}{cv} = {ci}")
-                elif init_tuple[i] in device_nodes:
-                    # Device-derived carry: alias (already a device tensor).
+                # An inlined scan can take a preceding loop's host buffer
+                # directly as its init. Load it just like any other tensor.
+                if rank == 0 or (
+                    not inline and wrap_body and init_tuple[i] in device_nodes
+                ):
                     body.append(f"{inner}{cv} = {ci}")
                 else:
                     idx = ", ".join([":"] * rank)
@@ -3565,7 +3803,12 @@ def _convert_scan_op_bw_to_helion(
                     add_load_vars.append(av)
 
             sub_lines, out_vars = _walk_combine_fn_body(
-                combine_gm, cur_carry_vars, xs_slice_vars, add_load_vars, inner
+                combine_gm,
+                scan_dots.get(n),
+                cur_carry_vars,
+                xs_slice_vars,
+                add_load_vars,
+                inner,
             )
             body.extend(sub_lines)
 
@@ -3578,8 +3821,8 @@ def _convert_scan_op_bw_to_helion(
                     nv = new_carry_vars[i]
                     if gi is not None and nv is not None:
                         node_to_var[gi] = nv
+                        grad_targets[gi] = body
             else:
-                unchanged = _unchanged_carries(combine_gm, n_carry)
                 for i, (ci, nv, rank, init_node) in enumerate(
                     zip(
                         carry_vars,
@@ -3589,10 +3832,7 @@ def _convert_scan_op_bw_to_helion(
                         strict=True,
                     )
                 ):
-                    if nv is None or i in unchanged:
-                        # None means "no gradient for this carry"; an unchanged
-                        # carry would store back the values it loaded.  Either
-                        # way leave ci as is.
+                    if i not in loop_updates[n]:
                         continue
                     if rank == 0:
                         # Rank-0 (scalar) carries must be updated via subscript
@@ -3689,6 +3929,8 @@ def _convert_scan_op_bw_to_helion(
                 and all(isinstance(d, int) and int(t_meta.shape[d]) == 1 for d in dims)
             ):
                 node_to_var[n] = node_to_var[t_arg]
+                if t_arg in grad_targets:
+                    grad_targets[n] = grad_targets[t_arg]
                 continue
 
         v = fresh(getattr(target, "__name__", "v"))
@@ -3701,7 +3943,9 @@ def _convert_scan_op_bw_to_helion(
             target_list = post_lines
         elif n not in device_nodes:
             target_list = host_lines
-        elif n in inter_scan_nodes:
+        else:
+            target_list = body if n in inter_scan_nodes else post_lines_inside
+            grad_targets[n] = target_list
             # Load host-tensor args before using in device wrapper.
             # Save originals so non-device nodes later still see host names.
             for arg_node in n.all_input_nodes:
@@ -3714,40 +3958,13 @@ def _convert_scan_op_bw_to_helion(
                 saved_vars[arg_node] = arg_var
                 loaded = fresh("loaded")
                 idx = ", ".join([":"] * arg_meta.dim())
-                body.append(f"{indent}{loaded} = {arg_var}[{idx}]")
+                target_list.append(f"{indent}{loaded} = {arg_var}[{idx}]")
                 node_to_var[arg_node] = loaded
-            target_list = body
-        else:
-            # If any input is from device scope, the op needs wrapper.
-            needs_wrapper = any(
-                arg in inter_scan_nodes or arg in device_nodes
-                for arg in n.all_input_nodes
-            )
-            if needs_wrapper:
-                # Pre-load ALL tensor inputs (host tensors need subscript
-                # loading inside the wrapper; device tensors get a no-op view).
-                # Save originals so non-device nodes later still see host names.
-                for arg_node in n.all_input_nodes:
-                    arg_meta = arg_node.meta.get("val")
-                    if not isinstance(arg_meta, torch.Tensor) or arg_meta.dim() == 0:
-                        continue
-                    arg_var = node_to_var.get(arg_node)
-                    if arg_var is None or arg_var.startswith("loaded_"):
-                        continue
-                    saved_vars[arg_node] = arg_var
-                    loaded = fresh("loaded")
-                    idx = ", ".join([":"] * arg_meta.dim())
-                    post_lines_inside.append(f"{indent}{loaded} = {arg_var}[{idx}]")
-                    node_to_var[arg_node] = loaded
-                target_list = post_lines_inside
-            else:
-                target_list = post_lines
-        # Only multiple device loops place post_lines_inside in a wrapper.
         host = (
             target_list is host_lines
             or target_list is post_lines
-            or (target_list is body and device_loop_count == 1)
-            or (target_list is post_lines_inside and device_loop_count <= 1)
+            or (target_list is body and not wrap_body)
+            or (target_list is post_lines_inside and not wrap_post)
         )
         rhs = _render_op(n, node_to_var, host=host)
         target_list.append(f"{indent}{v} = {rhs}")
@@ -3766,15 +3983,7 @@ def _convert_scan_op_bw_to_helion(
             continue
         buf_name, kin_idx = name_to_grad_buf[pname]
         rank = input_tensors[kin_idx].dim()
-        # If source is a device-scoped node, the write must be inside wrapper.
-        # Reversed-buffer (post-host) and carry-final sources are materialized
-        # after the loop, so their grad store belongs at host scope (post_lines).
-        val_in_wrapper = (
-            val in device_nodes
-            and val not in post_host_nodes
-            and val not in carry_output_nodes
-        )
-        target = post_lines_inside if val_in_wrapper else post_lines
+        target = grad_targets.get(val, post_lines)
         if rank == 0:
             # Use [()] for scalar tensor write; [None] would unsqueeze instead.
             target.append(f"{indent}{buf_name}[()] = {render(val)}")
@@ -3805,30 +4014,11 @@ def _convert_scan_op_bw_to_helion(
         f"def backward_kernel({', '.join(sig_params)}):",
     ]
     src_lines.extend(host_lines)
-    # Helion requires exactly one top-level device loop; wrap the body in
-    # a 1-iter outer loop when zero or more than one loop was emitted.
-    if device_loop_count == 0:
-        # Inline path (all scans had n_blocks==1): body was emitted without
-        # any tile loop.  Add a 1-iter wrapper to satisfy Helion's device-loop
-        # requirement, but keep post_lines_inside at the host level so that
-        # view/reshape ops with concrete shapes don't see symbolic tile dims.
+    if wrap_body:
         src_lines.append(f"{indent}for _outer in hl.tile(1, block_size=1):")
-        for line in body:
-            src_lines.append(indent + line)
-        src_lines.extend(post_lines_inside)
-        src_lines.extend(post_lines)
-    elif device_loop_count != 1:
-        # Multiple scan loops: wrap everything together.
-        src_lines.append(f"{indent}for _outer in hl.tile(1, block_size=1):")
-        for line in body:
-            src_lines.append(indent + line)
-        for line in post_lines_inside:
-            src_lines.append(indent + line)
-        src_lines.extend(post_lines)
-    else:
-        src_lines.extend(body)
-        src_lines.extend(post_lines_inside)
-        src_lines.extend(post_lines)
+    src_lines.extend(indent + line if wrap_body else line for line in body)
+    src_lines.extend(indent + line if wrap_post else line for line in post_lines_inside)
+    src_lines.extend(post_lines)
     src_lines.append(
         f"{indent}return ({''.join(f'{buf}, ' for buf in grad_buffer_names)})"
     )
@@ -4453,14 +4643,47 @@ class FXToHelionConverter:
     def _iter_tensor_name(self) -> str:
         """Prefer a full operand over one broadcast across its tiled axis.
 
-        Preserve input order when shapes tie or neither covers the other.
-        A matmul's iteration tensor is still the left operand.
+        A single-loop matmul can tile rows, columns or batches. A weight
+        loaded whole cannot give the loop its extent, even if loaded first.
         """
         best = max(
             self.grad_input_order, key=lambda name: len(self.tensor_shapes[name])
         )
         if self._has_root_matmul:
-            return best
+            rank = len(self.tensor_shapes[best])
+            axes = {
+                name: self._tile_axes[name]
+                for name in self.grad_input_order
+                if len(self._tile_axes[name]) == len(self.tensor_shapes[name]) == rank
+            }
+            # Direct callers can omit InputMapping.tile_axes altogether.
+            if not axes:
+                return best
+            tiled = {
+                (dim, axis)
+                for layout in axes.values()
+                for dim, axis in enumerate(layout)
+                if axis is not None
+            }
+            candidates = [
+                name
+                for name, layout in axes.items()
+                if all(layout[d] == axis for d, axis in tiled)
+            ]
+            # Compare only tiled extents. In a[:, :] @ b[:, j] + c[:, j]
+            # the full dimensions of b and c need not even have the same size.
+            for name in candidates:
+                shape = self.tensor_shapes[name]
+                if all(
+                    self.tensor_shapes[other][d] in (1, shape[d])
+                    for other in candidates
+                    for d, _ in tiled
+                ):
+                    return name
+            raise exc.AutodiffNotSupported(
+                "single-loop matmul with no input spanning all tiled axes"
+            )
+
         for name in self.grad_input_order:
             old, new = self.tensor_shapes[best], self.tensor_shapes[name]
             if (
@@ -4968,6 +5191,22 @@ class FXToHelionConverter:
         self._tiled_dims = [
             d for d in range(iter_ndim) if d not in self._full_slice_dims
         ]
+        if self._has_root_matmul:
+            axes = self._tile_axes[self._iter_tensor_name()]
+            for d in self._tiled_dims:
+                # Only the store may see the full axis. Iterating over an
+                # untiled operand or a singleton would lose gradient terms.
+                if len(axes) == iter_ndim and axes[d] is None:
+                    raise exc.AutodiffNotSupported(
+                        "single-loop matmul with a tile axis used only by the output"
+                    )
+                if iter_shape[d] == 1 and any(
+                    len(shape) == iter_ndim and shape[d] > 1
+                    for shape in self.grad_out_shapes
+                ):
+                    raise exc.AutodiffNotSupported(
+                        "single-loop matmul broadcasting every input along an output tile axis"
+                    )
 
         # A mask or weight read whole by the forward can broadcast
         # against a transposed scan. Its leading axis need not be the
@@ -5550,12 +5789,20 @@ class FXToHelionConverter:
         restored_inputs: dict[str, tuple[Node, ...]] = {}
         logical_shapes: dict[str, bool] = {}
         elided_padding: dict[str, tuple[int, ...]] = {}
+        dots = _FP32Dots([n for n in computations if n not in self._scan_products])
         for node in computations:
+            if node in dots.omit:
+                continue
             if node in self._scan_products:
                 node_to_var[node.name] = f"_scan_{node.name}_tile"
                 continue
             target = node.target
             op_name = getattr(target, "_opname", None)
+            if node in dots.products:
+                result_var = f"{node.name}_val"
+                node_to_var[node.name] = result_var
+                lines.append(f"{result_var} = {dots.render(node, process_arg)}")
+                continue
 
             # Identity ops alias the input variable (no codegen).
             if op_name in {"detach", "alias"}:
@@ -8152,7 +8399,15 @@ def backward(
         (t.device.type, t.device.index) for t in tensor_inputs
     )
 
-    cache_key = (autotune, autotune_effort, scalar_args, _fwd_block_sizes, _device_key)
+    # Which widenings can be removed depends on the supplied cotangents.
+    cache_key = (
+        autotune,
+        autotune_effort,
+        scalar_args,
+        _fwd_block_sizes,
+        _device_key,
+        tuple(g.dtype for g in grad_outs),
+    )
     # A scan bakes in its step count and tail padding. The current shape
     # also determines which stores overlap, e.g. indices -1 and 3.
     specialize_shapes = not bound.settings.static_shapes and singleton_slices is None
@@ -8177,6 +8432,7 @@ def backward(
     bwd_source: str = ""
     bwd_bound: object = None
     is_scan_hop: bool = False
+    has_root_matmul = False
 
     def _unpack_cached(cached: tuple) -> None:
         """Unpack a cache entry into the surrounding locals (via nonlocal).
@@ -8189,6 +8445,7 @@ def backward(
             bwd_source, \
             bwd_bound, \
             is_scan_hop, \
+            has_root_matmul, \
             cached_init_specs, \
             cached_input_mappings, \
             cached_kernel_names, \
@@ -8206,6 +8463,7 @@ def backward(
             cached_host_function,
             target_shapes,
             output_views,
+            has_root_matmul,
         ) = cached
 
     # Fast-path cache read (unlocked) avoids lock contention on the hot path.
@@ -8497,6 +8755,17 @@ def backward(
                 f"scan-based autodiff failed during AOT differentiation: {e}"
             ) from e
         bw_module = bw_module_holder[0] if bw_module_holder else None
+        _preserve_tangent_casts(
+            backward_graph,
+            bw_module,
+            {
+                ph
+                for ph in backward_graph.find_nodes(op="placeholder")
+                if ph.name.startswith("tangents_")
+                and ph.meta["val"].dtype
+                != grad_outs[int(ph.name.split("_")[1]) - 1].dtype
+            },
+        )
 
         converter = FXToHelionConverter(
             backward_graph=backward_graph,
@@ -8635,6 +8904,7 @@ def backward(
             cached_host_function,
             target_shapes,
             output_views,
+            has_root_matmul,
         )
 
     else:
@@ -8653,13 +8923,23 @@ def backward(
         m.view.apply(t) for m, t in zip(cached_input_mappings, host_inputs, strict=True)
     )
     if is_scan_hop:
-        grad_buffers = bwd_fn(  # pyrefly: ignore [not-callable]
-            *grad_outs,
-            *rt_inputs,
-            *_make_init_tensors(cached_init_specs, tensor_inputs),
-        )
+        try:
+            grad_buffers = bwd_fn(  # pyrefly: ignore [not-callable]
+                *grad_outs,
+                *rt_inputs,
+                *_make_init_tensors(cached_init_specs, tensor_inputs),
+            )
+        except exc.BackendUnsupported as e:
+            raise exc.AutodiffNotSupported(f"generated scan backward: {e}") from e
     else:
-        result = bwd_fn(*grad_outs, *rt_inputs)  # pyrefly: ignore [not-callable]
+        try:
+            result = bwd_fn(*grad_outs, *rt_inputs)  # pyrefly: ignore [not-callable]
+        except exc.BackendUnsupported as e:
+            if not has_root_matmul:
+                raise
+            raise exc.AutodiffNotSupported(
+                f"generated single-loop matmul backward: {e}"
+            ) from e
         grad_buffers = result if isinstance(result, tuple) else (result,)
 
     # Each backward argument represents a whole indexed view. Scatter the
