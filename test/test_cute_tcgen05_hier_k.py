@@ -424,6 +424,22 @@ class TestCuteTcgen05HierK(TestCase):
             bound = _relu_of_sum_over_heads._bind_isolated((x, w, bias, out))
             self.assertNotIn("cute.gemm(", bound.to_code(config))
 
+    def test_sums_over_heads_store_rows_that_tma_cannot(self) -> None:
+        # TMA stores rows that start at a multiple of 16 bytes, and threads any others.
+        x, w, out = (
+            torch.empty(shape, dtype=torch.bfloat16)
+            for shape in ((512, 16, 128), (300, 16, 128), (512, 300))
+        )
+        with gb300_target():
+            bound = cpu_bind(_sum_over_heads, (x, w.permute(1, 2, 0), out))
+            for config in (
+                bound.config_spec.default_config(),
+                helion.Config(block_sizes=[64, 32, 64]),
+            ):
+                code = bound.to_code(config)
+                self.assertIn("cute.gemm(", code)
+                self.assertIn("'lhs_hier_k_view':", code)
+
     def test_hier_k_wgrad_mid_batch_output_and_narrow_n_seed(self) -> None:
         o = torch.empty((2, 32, 2048, 128), dtype=torch.bfloat16)
         dy = torch.empty((2, 2048, 4096), dtype=torch.bfloat16)
