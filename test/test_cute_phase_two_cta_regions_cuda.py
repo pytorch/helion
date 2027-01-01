@@ -9,7 +9,8 @@ chain and its pointwise phase stay flat; the exact-shape auxiliary epilogues
 left flat keeps the one-CTA pipeline at the AB depth its tile fits.  Each
 render is checked against the fp32 torch reference and must match the flat
 chain's numerics bitwise (same tiles, same K order, same epilogue
-arithmetic).
+arithmetic).  Two more kernels launch a product in phases or next to a sum
+that no tcgen05 epilogue stores.
 """
 
 from __future__ import annotations
@@ -835,3 +836,75 @@ def test_bwd_dc_flat_launch_epi_tma_matches_bitwise() -> None:
     staged_out = bound.compile_config(staged, allow_print=False)(*args)
     torch.cuda.synchronize()
     torch.testing.assert_close(staged_out, flat_out, atol=0, rtol=0)
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", dot_precision="tf32"
+)
+def _products_into_arguments(
+    x: torch.Tensor, w: torch.Tensor, first: torch.Tensor, second: torch.Tensor
+) -> None:
+    """``x @ w``, twice that, and the product of the doubled one with ``w``."""
+    for i, j in hl.tile(first.shape):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = hl.dot(x[i, k], w[k, j], acc=acc)
+        first[i, j] = acc
+    hl.barrier()
+    for a, b in hl.tile(first.shape):
+        first[a, b] = first[a, b] * 2
+    hl.barrier()
+    for c, d in hl.tile(second.shape):
+        acc2 = hl.zeros([c, d], dtype=torch.float32)
+        for e in hl.tile(first.size(1)):
+            acc2 = hl.dot(first[c, e], w[e, d], acc=acc2)
+        second[c, d] = acc2
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", dot_precision="tf32"
+)
+def _less_the_sums_of_its_tiles(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> None:
+    for i, j in hl.tile(out.shape, block_size=[16, 16]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            acc = hl.dot(x[i, k], w[k, j], acc=acc)
+        out[i, j] = acc - acc.sum(-1, keepdim=True)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_products_of_a_kernel_that_returns_nothing(dtype: torch.dtype) -> None:
+    # Neither dtype had a config that compiled for a product and a second loop.
+    generator = torch.Generator().manual_seed(7)
+    x, w = (
+        torch.randint(-2, 3, size, generator=generator).to(DEVICE, dtype)
+        for size in ((96, 128), (128, 128))
+    )
+    first = torch.empty(96, 128, device=DEVICE, dtype=dtype)
+    second = torch.empty_like(first)
+    _products_into_arguments(x, w, first, second)
+    doubled = (x.double() @ w.double() * 2).to(dtype)
+    torch.testing.assert_close(first, doubled, rtol=0, atol=0)
+    expected = (doubled.double() @ w.double()).to(dtype)
+    torch.testing.assert_close(second, expected, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_an_fp32_product_less_the_sums_of_its_tiles() -> None:
+    # Code generation takes no such store to the tcgen05 pipeline in FP32, and the
+    # search held nothing else.
+    generator = torch.Generator().manual_seed(7)
+    x, w = (
+        torch.randint(-2, 3, size, generator=generator).to(DEVICE, torch.float32)
+        for size in ((64, 128), (128, 96))
+    )
+    out = torch.empty(64, 96, device=DEVICE)
+    _less_the_sums_of_its_tiles(x, w, out)
+    product = x @ w
+    sums = product.unflatten(1, (-1, 16)).sum(-1, keepdim=True)
+    torch.testing.assert_close(out, (product.unflatten(1, (-1, 16)) - sums).flatten(1))

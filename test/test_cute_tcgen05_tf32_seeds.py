@@ -277,6 +277,15 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
                 self.assertTrue(seed.get("cute_collective_mma"))
                 self.assertIsNone(spec.seeds.compiler_default_config)
                 bound.to_code(spec.default_config())
+            # TMA loads the rows of this a. But the tcgen05 pipeline has no store
+            # for an FP32 product less the sum of its tile, nor for one read back.
+            with self.subTest(kernel=kernel.name, rows="contiguous"), _gb300():
+                bound = kernel._bind_isolated((torch.empty(1024, 512), *args[1:]))
+                spec = bound.config_spec
+                in_phases = kernel is _gemm_then_scale
+                self.assertEqual(spec.tcgen05.search_enabled, in_phases)
+                code = bound.to_code(spec.default_config())
+                self.assertEqual("tma_atom_a" in code, in_phases)
 
     def test_untuned_product_of_functions_compiles(self) -> None:
         # The collective MMA evaluates the functions around the product in

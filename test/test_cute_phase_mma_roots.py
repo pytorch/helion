@@ -1311,6 +1311,42 @@ def _gemm_then_scale(
     return out
 
 
+def _gemm_into_then_scale(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(out.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    hl.barrier()
+    for tile_r, tile_c in hl.tile(out.shape):
+        out[tile_r, tile_c] = out[tile_r, tile_c] * 2.0
+
+
+def _gemm_beside_a_store_then_scale(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    shift: torch.Tensor,
+    out: torch.Tensor,
+    side: torch.Tensor,
+    other: torch.Tensor,
+    column: hl.constexpr,
+) -> None:
+    """Next to the product, half a tile of ``other``, or that less a row vector."""
+    for tile_m, tile_n in hl.tile(out.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        value = other[tile_m, tile_n]
+        out[tile_m, tile_n] = value + acc
+        if column:
+            side[tile_m, tile_n] = value - shift[tile_n]
+        else:
+            side[tile_m, tile_n] = value * 0.5
+    hl.barrier()
+    for tile_r, tile_c in hl.tile(other.shape):
+        other[tile_r, tile_c] = other[tile_r, tile_c] * 2.0
+
+
 def _gemm_then_a_loop_over_its_output(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = a.size()
     _, n = b.size()
@@ -1324,6 +1360,54 @@ def _gemm_then_a_loop_over_its_output(a: torch.Tensor, b: torch.Tensor) -> torch
     for tile_r, tile_c in hl.tile([m, n]):
         out[tile_r, tile_c] = product[tile_r, tile_c] * 2.0
     return out
+
+
+def test_phases_of_a_kernel_that_returns_nothing_launch_in_turn() -> None:
+    # It has no statement behind its last loop. The phases were kept in one
+    # launch for that, where a tcgen05 GEMM has no pid_type left, and the kernel
+    # did not bind.
+    a = torch.empty((256, 512), dtype=torch.bfloat16)
+    b = torch.empty((512, 128), dtype=torch.bfloat16)
+    out = torch.empty((256, 128), dtype=torch.bfloat16)
+    kernel = helion.kernel(_gemm_into_then_scale, backend="cute", static_shapes=True)
+    bound = kernel._bind_isolated((a, b, out))
+    assert bound.config_spec.allowed_pid_types == ("flat",)
+    product, scaled = _sources(bound.to_code(bound.config_spec.default_config()))
+    assert "cute.gemm(" in product
+    assert "cute.gemm(" not in scaled
+
+
+def test_phases_that_may_not_launch_in_turn_share_a_launch() -> None:
+    # Forced persistence leaves out the flat launches that phases take in turn.
+    # A GEMM next to an independent phase then keeps the loops of one launch.
+    a = torch.empty((256, 512), dtype=torch.bfloat16)
+    b = torch.empty((512, 128), dtype=torch.bfloat16)
+    out, side, other = (torch.empty(256, 128) for _ in range(3))
+    kernel = helion.kernel(
+        _gemm_beside_a_store_then_scale,
+        backend="cute",
+        static_shapes=True,
+        autotune_force_persistent=True,
+    )
+    bound = kernel._bind_isolated((a, b, torch.empty(128), out, side, other, False))
+    assert "flat" not in bound.config_spec.allowed_pid_types
+    assert "tcgen05" not in bound.to_code(bound.config_spec.default_config())
+
+
+@pytest.mark.parametrize("column", [False, True], ids=["tile", "column"])
+def test_a_phase_stores_beside_its_product(column: bool) -> None:
+    # The epilogue takes a store of whole tiles along, also of a tensor that a later
+    # phase writes. It has no element of a vector, and every tcgen05 config was
+    # refused: the product keeps the other loops, as in a kernel of one phase.
+    a = torch.empty((256, 512), dtype=torch.bfloat16)
+    b = torch.empty((512, 128), dtype=torch.bfloat16)
+    out, side, other = (torch.empty(256, 128) for _ in range(3))
+    kernel = helion.kernel(
+        _gemm_beside_a_store_then_scale, backend="cute", static_shapes=True
+    )
+    bound = kernel._bind_isolated((a, b, torch.empty(128), out, side, other, column))
+    code = bound.to_code(bound.config_spec.default_config())
+    assert ("cute.gemm(" in code) is (not column)
 
 
 def test_a_gemm_left_without_a_pid_type_is_refused_by_name() -> None:

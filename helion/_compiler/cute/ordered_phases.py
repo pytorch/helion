@@ -17,6 +17,7 @@ from ...language.constexpr import specialize
 from ...language.tunable_ops import register_tunable
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
+from ..ast_extension import create
 from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
 from ..tile_dependency import disjoint_2d_row_major_column_slices
@@ -470,7 +471,7 @@ def _ordered_phase_bundle(
         "each phase must contain one top-level grid loop",
     )
     roots = [phase.root_nodes[0] for phase in ir.phases]
-    return _capture_phase_bundle(host, ir, roots)
+    return _capture_phase_bundle(host, ir, roots, may_return_nothing=True)
 
 
 def independent_roots(ir: DeviceIR) -> bool:
@@ -645,13 +646,23 @@ def _independent_roots_bundle(
 
 
 def _capture_phase_bundle(
-    host: HostFunction, ir: DeviceIR, roots: list[ast.For], *, dtype_views: bool = False
+    host: HostFunction,
+    ir: DeviceIR,
+    roots: list[ast.For],
+    *,
+    dtype_views: bool = False,
+    may_return_nothing: bool = False,
 ) -> tuple[HostFunction, MaterializedFissionPlan]:
     """Capture once after a caller has proved its root/phase ordering.
 
     ``dtype_views``: the caller's stages bind as kernels of their own, each
     with the prelude it uses, so a ``view(dtype)`` of a dense tensor is the
-    host view it is in any kernel."""
+    host view it is in any kernel.
+
+    ``may_return_nothing``: take a kernel that stores into its arguments and
+    ends without a ``return``. Independent roots do not ask for it: two GEMMs
+    of such a kernel share one launch, and a config of that launch may have
+    tiles or thread counts that the tcgen05 launches refuse."""
     _require(
         len(roots) == len(ir.root_ids)
         and all(
@@ -674,6 +685,8 @@ def _capture_phase_bundle(
             "host effects between grid phases",
         )
     tail = host.body[last + 1 :]
+    if not tail and may_return_nothing:
+        tail = [create(ast.Return, value=None)]
     _require(
         len(tail) == 1 and isinstance(tail[0], ast.Return), "post-grid host effects"
     )

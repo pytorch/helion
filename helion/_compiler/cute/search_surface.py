@@ -326,7 +326,17 @@ def _stores_beside_the_epilogue(
     from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
     from .tcgen05.side_k_reduction import matched_side_k_reduction_row_store_nodes
 
-    graphs = device_ir.graphs
+    region = next(
+        region
+        for region in (
+            phase_region(device_ir.graphs, root) for root in device_ir.root_ids
+        )
+        if any(info.graph is matmul.graph for info in region)
+    )
+    # A launch of its own stores what it computes before the next one starts: what
+    # the other loops of the kernel write then is no concern of this epilogue.
+    in_turn = _phases_launch_in_turn(CompileEnvironment.current(), device_ir)
+    graphs = region if in_turn else device_ir.graphs
     staged = analyze_tcgen05_staged_epilogue(graphs, matmul)
     owned = {
         *(_trace_mma_to_stores(matmul, graphs) or ()),
@@ -337,12 +347,6 @@ def _stores_beside_the_epilogue(
     }
     prologue = candidate.operands.prologue
     side = prologue.side_store if prologue is not None else None
-    regions = (phase_region(graphs, root) for root in device_ir.root_ids)
-    region = next(
-        region
-        for region in regions
-        if any(info.graph is matmul.graph for info in region)
-    )
     return [
         node
         for info in region
@@ -729,9 +733,20 @@ def _roots_launch_separately(env: CompileEnvironment, device_ir: DeviceIR) -> bo
     ``hl.barrier()`` phases, which ``pid_type="flat"`` launches one after
     another."""
     state = cute_env_state(env)
-    if state.fission_plan is not None or state.dependent_phase_plan is not None:
-        return True
-    if not env.has_barrier or len(device_ir.phases) < 2:
+    return (
+        state.fission_plan is not None
+        or state.dependent_phase_plan is not None
+        or _phases_launch_in_turn(env, device_ir)
+    )
+
+
+def _phases_launch_in_turn(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    """Whether the kernel has ``hl.barrier()`` phases that each get a flat launch."""
+    if (
+        not env.has_barrier
+        or len(device_ir.phases) < 2
+        or "flat" not in env.config_spec.allowed_pid_types
+    ):
         return False
     from ..host_function import HostFunction
     from .ordered_phases import ordered_phases_supported
@@ -1395,7 +1410,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         # tcgen05 default the second store refuses. Drop both. Check the
         # products left after merging interleaved partners.
         # A product next to a store that no epilogue takes keeps the loops over
-        # single elements. Phases of a kernel plan such a store on their own, and
+        # single elements. Loops that share a launch have rules of their own, and
         # a fragment epilogue plans every store of its kernel.
         #
         # Of the other stores that read no product, such as
@@ -1410,6 +1425,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             if (
                 candidate.operands.has_leading_passthrough
                 or len(device_ir.root_ids) == 1
+                or _phases_launch_in_turn(env, device_ir)
             )
             and not candidate.requires_fragment_epilogue
             and not candidate.operands.rhs.rhs_is_grouped
@@ -1422,23 +1438,33 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             for stores in beside.values()
             for store in stores
         )
-        if any(
-            candidate.output_store_analysis is None
-            and not candidate.direct_stores_only
-            and candidate.dual_b is None
-            for candidate, _, _, _ in mma_candidates
-        ) or any(
-            (flat_only and candidate.operands.prologue is not None)
-            or _needs_an_element_of_a_tile(device_ir, beside.get(node, ()), of_product)
+        # Code generation takes an FP32 product to tcgen05 only if its epilogue stores
+        # what the kernel computes from it (``_tcgen05_fp32_lowering_blocked``). Of
+        #     out[tile_y, tile_x] = acc - acc.sum(-1, keepdim=True)
+        # only the epilogue of 16-bit operands is one that does.
+        fp32_without_a_store = any(
+            candidate.operands.lhs.mma_dtype == torch.float32
+            and analyze_tcgen05_matmul_store_chains(device_ir.graphs, node) is None
             for candidate, _, _, node in mma_candidates
+        )
+        if (
+            fp32_without_a_store
+            or any(
+                candidate.output_store_analysis is None
+                and not candidate.direct_stores_only
+                and candidate.dual_b is None
+                for candidate, _, _, _ in mma_candidates
+            )
+            or any(
+                (flat_only and candidate.operands.prologue is not None)
+                or _needs_an_element_of_a_tile(
+                    device_ir, beside.get(node, ()), of_product
+                )
+                for candidate, _, _, node in mma_candidates
+            )
         ):
             config_spec.tcgen05.fp32_product_without_tcgen05_store = (
-                len(mma_candidates) == 1
-                and mma_candidates[0][0].operands.lhs.mma_dtype == torch.float32
-                and analyze_tcgen05_matmul_store_chains(
-                    device_ir.graphs, mma_candidates[0][3]
-                )
-                is None
+                fp32_without_a_store and len(mma_candidates) == 1
             )
             mma_candidates.clear()
         # Loops that share one launch cannot take the tcgen05 pipeline, which
