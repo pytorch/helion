@@ -44,6 +44,8 @@ from .memory_access import _cute_scalar_pointer_expr
 if TYPE_CHECKING:
     import ast
 
+    from torch.fx import Node
+
     from ...inductor_lowering import CodegenState
     from ...lane_loop_context import LaneLoopContext
     from ...tile_strategy import PerThreadFlattenedTileStrategy
@@ -320,6 +322,13 @@ class CuteTileVecStoreSite:
     # (``memory_ops._cute_picked_row_store_ctx``): the restored store is what such
     # a body always had, so any later access restores it.
     picked: bool = False
+    # The store of the graph, the first one of a component packet (None for an atomic
+    # update).
+    node: Node | None = None
+    # Whether its lane loads the element again with no barrier between the two, and
+    # whether that load gave up a packet for it (``memory_ops._cute_reloaded_stores``).
+    reloaded: bool = False
+    spares_a_packet: bool = False
 
     def site_statements(self) -> list[ast.stmt]:
         """The statements standing in for this site's stores in the V-loop
@@ -681,6 +690,7 @@ class LanePacketEmitter:
                 scalar_stmt,
                 init_stmt,
                 flush_stmt,
+                node=state.fx_node,
             )
         )
         return body_stmt

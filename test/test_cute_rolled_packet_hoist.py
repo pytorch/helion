@@ -185,6 +185,327 @@ def test_written_tensor_stays_behind_the_raw_barrier() -> None:
     assert _loads(consume, "grad") == (0, 1)
 
 
+_KERNEL = {"backend": "cute", "static_shapes": True, "autotune_effort": "none"}
+
+
+@helion.kernel(**_KERNEL)
+def _two_updates_in_a_while_loop(x: torch.Tensor, y: torch.Tensor, n: int) -> None:
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < n:
+            x[i, 0, :] = x[i, 0, :] + y[i, :]
+            x[i, 0, :] = x[i, 0, :] * 2
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _two_updates_in_a_branch_of_the_config(
+    x: torch.Tensor, y: torch.Tensor, n: int
+) -> None:
+    for i in hl.tile(y.size(0)):
+        if i.block_size == 1:
+            x[i, 0, :] = x[i, 0, :] + y[i, :]
+            x[i, 0, :] = x[i, 0, :] * 2
+
+
+@helion.kernel(**_KERNEL)
+def _an_update_beside_another_row(x: torch.Tensor, y: torch.Tensor, n: int) -> None:
+    second = x[:, 1:]
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < n:
+            x[i, 0, :] = x[i, 0, :] + y[i, :]
+            y[i, :] = second[i, 0, :]
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _an_update_beside_a_store_that_keeps_its_packet(
+    x: torch.Tensor, y: torch.Tensor, n: int
+) -> None:
+    rows = x.view(3, 128)
+    first, ahead = rows[:, :64], rows[:, 1:65]
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < n:
+            following = ahead[i, :]
+            first[i, :] = y[i, :]
+            y[i, :] = y[i, :] + following
+            y[i, :] = y[i, :] * 2
+            step = step + 1
+
+
+# One vector loop for the row, without the passes that repeat its accesses.
+_WHOLE_ROWS = {
+    "block_sizes": [1],
+    "num_threads": [1, 16],
+    "reduction_loops": [64],
+    "cute_vector_widths": [4, 4],
+    "cute_pair_lane_math": False,
+}
+
+
+def _accesses(code: str, *tensors: str) -> str:
+    """What the kernel loads and stores of ``tensors``, in the order of its code."""
+    found = []
+    for line in code[code.index("def _helion_") :].splitlines():
+        if not any(f"{tensor}.iterator" in line for tensor in tensors):
+            continue
+        packet = "VectorType" in line or "_cute_store_u32_vec(" in line
+        store = "_cute_store_u32_vec(" in line or ".store(" in line
+        found.append(("packet " if packet else "") + ("store" if store else "load"))
+    return ", ".join(found)
+
+
+# Each kernel with its accesses of some tensors in the order of the code. A packet for the
+# second load would hold the row from before the first store.
+_UPDATED_TWICE = "packet load, store, load, packet store"
+_ROWS_BEHIND_A_STORE = [
+    (_two_updates_in_a_while_loop, {("x",): _UPDATED_TWICE}),
+    (_two_updates_in_a_branch_of_the_config, {("x",): _UPDATED_TWICE}),
+    # The store reaches no element of the other row, which keeps its packet.
+    (
+        _an_update_beside_another_row,
+        {("x", "second"): "packet load, packet load, packet store"},
+    ),
+    # ``first`` can't leave its packet, as lane 0 loads what lane 1 stores there. That
+    # does not keep the first store of ``y`` in one.
+    (
+        _an_update_beside_a_store_that_keeps_its_packet,
+        {("first",): "packet store", ("y",): _UPDATED_TWICE},
+    ),
+]
+
+
+@pytest.mark.parametrize(("kernel", "accesses"), _ROWS_BEHIND_A_STORE)
+def test_a_row_loads_behind_its_store(
+    kernel: helion.Kernel, accesses: dict[tuple[str, ...], str]
+) -> None:
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, (torch.empty(3, 2, 64), torch.empty(3, 64), 1))
+        code = bound.to_code(helion.Config.from_dict(_WHOLE_ROWS))
+    for tensors, expected in accesses.items():
+        assert _accesses(code, *tensors) == expected, code
+
+
+@helion.kernel(**_KERNEL)
+def _a_row_beside_the_next_packets(rows: torch.Tensor, y: torch.Tensor) -> None:
+    x = rows[:, :64]
+    ahead = rows[:, 4:68]
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            x[i, :] = -x[i, :]
+            y[i, :] = torch.abs(x[i, :] - ahead[i, :])
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _a_row_beside_the_next_one(rows: torch.Tensor, y: torch.Tensor) -> None:
+    x = rows[:4]
+    ahead = rows[1:]
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            x[i, :] = -x[i, :]
+            y[i, :] = torch.abs(x[i, :] - ahead[i, :])
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _a_row_beside_its_words(rows: torch.Tensor, y: torch.Tensor) -> None:
+    halves = rows[:, :64]
+    words = rows.view(torch.int32)
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            halves[i, :] = -halves[i, :]
+            y[i, :] = words[i, :]
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _a_row_beside_another_argument(
+    x: torch.Tensor, other: torch.Tensor, y: torch.Tensor
+) -> None:
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            x[i, :] = -x[i, :]
+            y[i, :] = x[i, :] - other[i, :]
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _a_row_that_the_launch_picks(x: torch.Tensor, y: torch.Tensor, n: int) -> None:
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            x[i, 0, :] = -x[i, 0, :]
+            y[i, :] = x[i, n, :]
+            step = step + 1
+
+
+@helion.kernel(**{**_KERNEL, "static_shapes": False})
+def _a_plane_whose_rows_may_overlap(x: torch.Tensor, y: torch.Tensor) -> None:
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            x[i, 0, :] = -x[i, 0, :]
+            y[i, :] = x[i, 1, :]
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _a_view_at_an_offset_of_the_storage(x: torch.Tensor, y: torch.Tensor) -> None:
+    second = x.as_strided((3, 64), (128, 1), 64)
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            x[i, :] = -x[i, :]
+            y[i, :] = second[i, :]
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _a_slice_at_an_offset_of_the_storage(rows: torch.Tensor, y: torch.Tensor) -> None:
+    start = 64 - rows.storage_offset() // 4
+    first, second = rows[:, :64], rows[:, start : start + 64]
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            first[i, :] = -first[i, :]
+            y[i, :] = second[i, :]
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _a_reload_with_a_cache_hint(x: torch.Tensor, y: torch.Tensor) -> None:
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            x[i, :] = -x[i, :]
+            y[i, :] = hl.load(x, [i, slice(None)], eviction_policy="evict_last")
+            step = step + 1
+
+
+@helion.kernel(**_KERNEL)
+def _a_row_behind_the_next_elements(
+    rows: torch.Tensor, y: torch.Tensor, z: torch.Tensor, w: torch.Tensor
+) -> None:
+    x, ahead = rows[:, : y.size(1)], rows[:, 1 : y.size(1) + 1]
+    for i in hl.tile(y.size(0)):
+        step = hl.zeros([], dtype=torch.int32)
+        while step < 1:
+            z[i, :] = ahead[i, :]
+            x[i, :] = y[i, :]
+            w[i, :] = x[i, :]
+            step = step + 1
+
+
+def _rows_of(columns: int) -> tuple[torch.Tensor, ...]:
+    return torch.empty(3, 72), *(torch.empty(3, columns) for _ in range(3))
+
+
+_X = torch.empty(3, 64)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "args"),
+    [
+        # Lane 0 loads what lane 4 stores, in the next pass of the lane loop.
+        pytest.param(
+            _a_row_beside_the_next_packets,
+            (torch.empty(3, 72), torch.empty(3, 64)),
+            id="the_next_packets",
+        ),
+        # The next row of the tile stores what this one loads.
+        pytest.param(
+            _a_row_beside_the_next_one,
+            (torch.empty(5, 64), torch.empty(4, 64)),
+            id="the_next_row",
+        ),
+        pytest.param(
+            _a_row_beside_its_words,
+            (
+                torch.empty(3, 128, dtype=torch.float16),
+                torch.empty(3, 64, dtype=torch.int32),
+            ),
+            id="wider_elements",
+        ),
+        # Nothing but the addresses of the call tells that the two are one.
+        pytest.param(
+            _a_row_beside_another_argument,
+            (_X, _X.view_as(_X), torch.empty(3, 64)),
+            id="another_argument",
+        ),
+        # ``n`` may be 0.
+        pytest.param(
+            _a_row_that_the_launch_picks,
+            (torch.empty(3, 2, 64), torch.empty(3, 64), 1),
+            id="a_row_that_the_launch_picks",
+        ),
+        # A call may hand over planes that begin 4 elements apart.
+        pytest.param(
+            _a_plane_whose_rows_may_overlap,
+            (torch.empty(300).as_strided((3, 2, 64), (68, 4, 1)), torch.empty(3, 64)),
+            id="rows_that_overlap",
+        ),
+        # The rows of ``x`` begin 4 elements into the storage, and end in ``second``.
+        pytest.param(
+            _a_view_at_an_offset_of_the_storage,
+            (torch.empty(400).as_strided((3, 64), (128, 1), 4), torch.empty(3, 64)),
+            id="an_offset_of_the_storage",
+        ),
+        # The trace has ``rows`` at the start of its storage, the launch 4 elements on.
+        pytest.param(
+            _a_slice_at_an_offset_of_the_storage,
+            (torch.empty(388)[4:].view(3, 128), torch.empty(3, 64)),
+            id="a_slice_at_an_offset",
+        ),
+        # Lane 0 has to load what lane 1 stores before that.
+        pytest.param(
+            _a_row_behind_the_next_elements, _rows_of(64), id="the_next_elements"
+        ),
+        # The last chunk has a store for each element behind the packets.
+        pytest.param(_a_row_behind_the_next_elements, _rows_of(70), id="a_last_chunk"),
+        # A single element with a hint is no plain load, which the lane checks know.
+        pytest.param(
+            _a_reload_with_a_cache_hint, (_X, torch.empty(3, 64)), id="a_cache_hint"
+        ),
+    ],
+)
+def test_a_row_that_may_miss_the_store_is_refused(
+    kernel: helion.Kernel, args: tuple[object, ...]
+) -> None:
+    config = helion.Config.from_dict({**_WHOLE_ROWS, "block_sizes": [4]})
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, args)
+        with pytest.raises(exc.BackendUnsupported, match="barrier order"):
+            bound.to_code(config)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("kernel", [kernel for kernel, _ in _ROWS_BEHIND_A_STORE])
+def test_a_row_behind_its_store_matches_eager(kernel: helion.Kernel) -> None:
+    x = torch.arange(3 * 2 * 64, device=DEVICE, dtype=torch.float32).view(3, 2, 64)
+    y = torch.ones(3, 64, device=DEVICE)
+    first, second, ones = x[:, 0].clone(), x[:, 1].clone(), y.clone()
+    if kernel is _an_update_beside_another_row:
+        rows, others = first + 1, second
+    elif kernel is _an_update_beside_a_store_that_keeps_its_packet:
+        rows, others = ones, (ones + x.view(3, 128)[:, 1:65]) * 2
+    else:
+        rows, others = (first + 1) * 2, ones
+    # One thread a row: nothing orders two that load and store the same elements through
+    # two views.
+    config = helion.Config.from_dict({**_WHOLE_ROWS, "num_threads": [1, 1]})
+    kernel.bind((x, y, 1)).compile_config(config)(x, y, 1)
+    torch.testing.assert_close(x, torch.stack((rows, second), 1), rtol=0, atol=0)
+    torch.testing.assert_close(y, others, rtol=0, atol=0)
+
+
 def _two_loop_raw_hoist(
     x: torch.Tensor,
     scale: torch.Tensor,
