@@ -21,6 +21,7 @@ import torch
 from torch._inductor.ir import Reduction
 from torch._inductor.virtualized import V
 from torch.fx import Node
+from torch.utils import _pytree as pytree
 
 from ... import exc
 from ...language import _tracing_ops
@@ -3393,14 +3394,18 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     compiler.local_allocations = prove_local_atomics(graphs)
     for info in region_graphs:
         for node in info.graph.nodes:
+            # A fragment is computed in one loop for all elements of the tile.  In
+            # ``if ids[c]:`` and ``for _ in hl.grid(ids[c]):`` each goes its own way.
+            deciding: object = ()
             if node.target is _tracing_ops._if:
-                predicate = node.args[0]
-                value = (
-                    predicate.meta["val"] if isinstance(predicate, Node) else predicate
-                )
-                if (
-                    isinstance(value, torch.Tensor)
-                    and math.prod(compiler.shape(value.shape)) != 1
+                deciding = node.args[0]
+            elif _tracing_ops.is_for_loop_target(node.target):
+                deciding = node.args[1:3]
+            for one in pytree.tree_leaves(deciding):
+                value = one.meta.get("val") if isinstance(one, Node) else one
+                # (The width of ``hl.tile(n, block_size=size)`` is known at the launch.)
+                if isinstance(value, torch.Tensor) and any(
+                    compiler.static_extent(size) != 1 for size in value.shape
                 ):
                     return decline()
     if not fragment_layouts_supported(compiler, region_graphs):

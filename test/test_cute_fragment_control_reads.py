@@ -13,6 +13,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import kernel_body
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_fragment_simulator import simulate_independent_fragment
+from helion._testing.cute_register_kernels import LANES
+from helion._testing.cute_register_kernels import THREADS
+from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -135,3 +138,178 @@ def test_fragment_loop_preserves_the_configured_int64_induction_value():
         source, {"x": x, "lo": lo}, {"out": out}, 1, int32=np.int32, int64=np.int64
     )
     torch.testing.assert_close(out, (2**32 * torch.arange(1, 5)).reshape(1, 4))
+
+
+def _a_length_for_each_element(x, lengths, out):
+    for row in hl.grid(4):
+        for col in hl.tile(8):
+            value = x[row, col]
+            for _ in hl.grid(lengths[col]):
+                value = value + 1
+            out[row, col] = value + x[row, :].sum(-1)
+
+
+def _a_begin_for_each_element(x, lengths, out):
+    for row in hl.grid(4):
+        for col in hl.tile(8):
+            value = x[row, col]
+            for _ in hl.grid(lengths[col], 4):
+                value = value + 1
+            out[row, col] = value + x[row, :].sum(-1)
+
+
+def _a_tile_for_each_element(x, lengths, out):
+    for row in hl.grid(4):
+        for col in hl.tile(8):
+            value = x[row, col]
+            for part in hl.tile(lengths[col], block_size=2):
+                value = value + part.index.sum(-1)
+            out[row, col] = value + x[row, :].sum(-1)
+
+
+def _a_tile_for_the_row(x, lengths, out):
+    for row in hl.grid(4):
+        for col in hl.tile(8):
+            value = x[row, col]
+            for part in hl.tile(lengths[row], block_size=2):
+                value = value + part.index.sum(-1)
+            out[row, col] = value + x[row, :].sum(-1)
+
+
+def _values(source, x, lengths, *, fragment: bool) -> torch.Tensor:
+    """What the kernel stores.  It is a computed fragment where each tile has one element,
+    or one length for all of them."""
+    out = torch.zeros(4, 8)
+    if fragment:
+        inputs = {"x": x, "lengths": lengths}
+        simulate_independent_fragment(source, inputs, {"out": out}, 32)
+    else:
+        execute_thread_program(source, (x, lengths, out))
+    return out
+
+
+@pytest.mark.parametrize("block_size", [8, 4, 1])
+@pytest.mark.parametrize(
+    "kernel", [_a_length_for_each_element, _a_begin_for_each_element]
+)
+def test_a_loop_of_another_length_for_each_element(kernel, block_size: int) -> None:
+    """A computed fragment has one loop for all elements of a tile, and ended in an
+    ``AssertionError``.  Such a tile is none now, so that each thread runs its own loop."""
+    x = torch.arange(32.0).reshape(4, 8)
+    lengths = torch.tensor([0, 3, 1, 2, 4, 0, 4, 1], dtype=torch.int32)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(helion.kernel(kernel, backend="cute"), (x, lengths, x.clone()))
+        code = bound.to_code(helion.Config(block_sizes=[block_size]))
+    rounds = lengths if kernel is _a_length_for_each_element else 4 - lengths
+    got = _values(code, x, lengths, fragment=block_size == 1)
+    assert torch.equal(got, x + rounds + x.sum(-1, keepdim=True))
+
+
+def _a_length_in_a_tile_of_any_width(x, lengths, out, width: int):
+    for row in hl.grid(4):
+        for col in hl.tile(8, block_size=width):
+            value = x[row, col]
+            for _ in hl.grid(lengths[col]):
+                value = value + 1
+            out[row, col] = value + x[row, :].sum(-1)
+
+
+def test_a_tile_whose_width_the_launch_knows_is_no_fragment() -> None:
+    """Its elements cannot be counted, and a fragment needs their number."""
+    x = torch.arange(32.0).reshape(4, 8)
+    lengths = torch.tensor([0, 3, 1, 2, 4, 0, 4, 1], dtype=torch.int32)
+    out = torch.zeros(4, 8)
+    kernel = helion.kernel(_a_length_in_a_tile_of_any_width, backend="cute")
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, (x, lengths, out, 4))
+        one_thread = [1] * len(bound.config_spec.num_threads)
+        code = bound.to_code(helion.Config(num_threads=one_thread))
+    execute_thread_program(code, (x, lengths, out, 4))
+    assert torch.equal(out, x + lengths + x.sum(-1, keepdim=True))
+
+
+def _sweeps_for_each_column(x, rows, lengths, out):
+    for col in hl.tile(8):
+        state = x[:, col]
+        for t in hl.grid(4):
+            total = (state * rows[t, :][:, None]).sum(0)
+            state = state + rows[t, :][:, None] * total[None, :]
+            for _ in hl.grid(lengths[col]):
+                state = state * 2
+            out[t, col] = (state * rows[t, :][:, None]).sum(0)
+
+
+def test_registers_hold_no_loop_of_another_length_for_each_element() -> None:
+    """With the registers of the threads as the storage the root has to be a fragment."""
+    args = (
+        torch.ones(64, 8),
+        torch.ones(4, 64),
+        torch.ones(8, dtype=torch.int32),
+        torch.ones(4, 8),
+    )
+    kernel = helion.kernel(_sweeps_for_each_column, backend="cute", static_shapes=True)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, args)
+        fields = {**bound.config_spec.default_config().config, "block_sizes": [8]}
+        config = helion.Config.from_dict({**fields, LANES: 16, THREADS: 32})
+        with pytest.raises(helion.exc.BackendUnsupported, match="between the elements"):
+            bound.to_code(config)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "block_size"), [(_a_tile_for_each_element, 1), (_a_tile_for_the_row, 8)]
+)
+def test_a_tile_of_a_loaded_length(kernel, block_size: int) -> None:
+    """``part`` has no size: with ``hl.tile(8, block_size=2)`` its block has the eight.
+    ``reduced_values`` asked for it, and the kernel did not bind."""
+    x = torch.arange(32.0).reshape(4, 8)
+    lengths = torch.tensor([0, 3, 1, 2, 4, 0, 6, 5], dtype=torch.int32)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(helion.kernel(kernel, backend="cute"), (x, lengths, x.clone()))
+        code = bound.to_code(helion.Config(block_sizes=[block_size]))
+    indices = lengths * (lengths - 1) // 2  # 0 + 1 + ... + (length - 1)
+    if kernel is _a_tile_for_the_row:
+        indices = indices[:4, None]
+    got = _values(code, x, lengths, fragment=True)
+    assert torch.equal(got, x + indices + x.sum(-1, keepdim=True))
+
+
+@pytest.mark.parametrize("length", [64, 8192])
+def test_a_reduced_tile_counts_its_own_elements(length: int) -> None:
+    """The registers that a sum over the tile ``part`` needs are those of its two
+    elements, however long the loop over the tiles is.  With the 8192 the root counted as
+    one that no thread's registers can hold."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def steps(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+        for row in hl.grid(4):
+            v = x[row, :]
+            for part in hl.tile(w.size(0), block_size=2):
+                scale = (w[part, :] * v[None, :]).sum(-1)
+                v = v + scale.sum(0) * v
+            out[row, :] = v
+
+    args = torch.ones(4, 32), torch.ones(length, 32), torch.ones(4, 32)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(steps, args)
+    # 2 * 32 products and the 2 of ``scale``, in bytes.
+    assert bound.config_spec.cute_fragment_register_values == ((256, ()), (8, ()))
+
+
+def test_a_reduced_tile_of_a_tunable_width_counts_its_loop() -> None:
+    """A config can give ``part`` all 64 rows."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def steps(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+        half = hl.register_block_size(1, 32)
+        for row in hl.grid(4):
+            v = x[row, :]
+            for part in hl.tile(w.size(0), block_size=2 * half):
+                scale = (w[part, :] * v[None, :]).sum(-1)
+                v = v + scale.sum(0) * v
+            out[row, :] = v
+
+    args = torch.ones(4, 32), torch.ones(64, 32), torch.ones(4, 32)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(steps, args)
+    assert bound.config_spec.cute_fragment_register_values == ((8192, ()), (256, ()))
