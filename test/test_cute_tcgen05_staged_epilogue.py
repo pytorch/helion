@@ -27,6 +27,9 @@ from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
+from helion._compiler.cute.tcgen05_constants import (
+    TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY,
+)
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import gb300_target
@@ -717,6 +720,45 @@ def test_full_width_store_narrow_rhs() -> None:
         assert _staged_plan(bk) is None
         code = bk.to_code(helion.Config(block_sizes=[128, 16], pid_type="flat"))
         assert "dot_product_0 = " in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _stored_row_statistics(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    high: torch.Tensor,
+    total: torch.Tensor,
+) -> None:
+    for i, j in hl.tile(out.shape):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[i, k], b[k, j])
+        v = acc.to(out.dtype)
+        out[i, j] = v
+        w = v.float()
+        peak = w.amax(1)
+        high[i, j.id] = peak
+        total[i, j.id] = (w - peak[:, None]).exp().sum(1)
+
+
+@pytest.mark.parametrize("stored", [torch.bfloat16, torch.float16])
+def test_the_default_of_row_statistics_stores_another_dtype(
+    stored: torch.dtype,
+) -> None:
+    # The launch path of whole 256x256 tiles stores values of the operands' dtype. It
+    # was the default for FP16 values of a BF16 product, too, and codegen refused it:
+    #     tcgen05_flat_role_coordinates=True requires the guarded static-full 16-bit ...
+    a = torch.empty((512, 256), dtype=torch.bfloat16)
+    b = torch.empty((256, 8192), dtype=torch.bfloat16)
+    sums = torch.empty((512, 128))
+    with gb300_target(), forbid_cuda_work():
+        out = torch.empty((512, 8192), dtype=stored)
+        bound = _stored_row_statistics._bind_isolated((a, b, out, sums, sums.clone()))
+        config = bound.config_spec.default_config()
+        flat = config.config.get(TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY, False)
+        assert flat == (stored == a.dtype)
+        assert "cute.gemm(" in bound.to_code(config)
 
 
 def test_staged_epilogue_requires_one_accumulator() -> None:

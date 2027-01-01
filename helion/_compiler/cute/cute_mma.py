@@ -448,6 +448,7 @@ if TYPE_CHECKING:
     from ..generate_ast import GenerateAST
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import DeviceGridState
+    from .cute_epilogue import Tcgen05UnaryEpilogueChain
     from .dense_aligned_n import DenseAlignedNPlan
     from .grouped_row_placement import GroupedRowPlacement
     from .simt_gemm_packed import StepRange
@@ -18603,6 +18604,15 @@ def _ordinary_epilogue_decline(
     return _new_program_decline(graphs, shifted_loops=shifted_loops, stores=stores)
 
 
+def _loads_row_vectors_only(chain: Tcgen05UnaryEpilogueChain) -> bool:
+    """Whether each tensor that an epilogue loads is a row of a tile, ``bias[j]``.
+
+    The launch path of whole 256x256 tiles loads no matrix (the guard of
+    ``tcgen05_flat_role_coordinates``).
+    """
+    return all(load.broadcast_axis == 1 for load in chain.auxiliary_tensor_loads)
+
+
 def _analyze_mma_output_stores(
     mma_node: Node,
     analysis: _MmaOperandAnalysis,
@@ -18674,8 +18684,14 @@ def _analyze_mma_output_stores(
                 batch_off_its_begin=off_its_begin,
             )
         if (staged := analyze_tcgen05_staged_epilogue(graphs, mma_node)) is not None:
+            # As for a store chain: the launch path of whole 256x256 tiles stores
+            # 16-bit values of the operands' dtype.
             return _MmaOutputStoreAnalysis(
-                explicit_epi_tile_compatible=staged.has_tile_store,
+                explicit_epi_tile_compatible=staged.has_tile_store
+                and all(
+                    store.tensor.dtype == analysis.lhs.source_fake.dtype
+                    for store in staged.tile_stores
+                ),
                 output_column_major=False,
                 batch_off_its_begin=off_its_begin,
             )
@@ -18829,7 +18845,7 @@ def _analyze_mma_output_stores(
                 radix_store = store
         explicit_epi_tile_compatible &= (
             tensor_fake.dtype == analysis.lhs.source_fake.dtype
-            and all(step.broadcast_axis == 1 for step in chain.auxiliary_tensor_loads)
+            and _loads_row_vectors_only(chain)
         )
         store_fake_for_major = (
             tensor_fake.select(singleton_zero_dim, 0)
@@ -18855,6 +18871,11 @@ def _analyze_mma_output_stores(
             output_column_major = store_column_major
         elif output_column_major != store_column_major:
             direct_only = True
+    # A reduction beside the store reads its operands through the same subtiles.
+    explicit_epi_tile_compatible &= all(
+        _loads_row_vectors_only(sink.chain)
+        for sink in tcgen05_row_reduction_sinks(graphs, mma_node)
+    )
     if direct_only:
         # Keep checking every chain before admitting just the direct
         # stores. out[m, n] together with out2[p, m, n] needs the lane

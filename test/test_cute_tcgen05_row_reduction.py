@@ -33,6 +33,7 @@ from helion._compiler.cute.dense_aligned_n import one_cta_aligned_n_defaults
 from helion._compiler.cute.pipeline_smem import pipeline_smem_bytes
 from helion._compiler.cute.tcgen05.row_reduction import tcgen05_row_reduction_sinks
 from helion._compiler.cute.tcgen05_config import facts as tcgen05_facts
+from helion._compiler.cute.tcgen05_config import seeds as tcgen05_seeds
 from helion._compiler.cute.tcgen05_schedule_facts import analyze_native_gemm
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
@@ -691,6 +692,59 @@ def test_sinks_of_the_stored_value_ride_its_store(ownership: str) -> None:
     assert len(narrow) == (0 if ownership == "lanes" else 1)
     # (the stored subtile value itself, not one of the FP32 steps)
     assert not any(name.startswith("tcgen05_red_step") for name in narrow)
+
+
+def _stored_rows_times_a_matrix(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    weights: torch.Tensor,
+    out: torch.Tensor,
+    sums: torch.Tensor,
+) -> None:
+    for i, j in hl.tile(out.shape):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[i, k], b[k, j])
+        out[i, j] = acc.to(out.dtype)
+        sums[i, j.id] = (acc * weights[i, j]).sum(1)
+
+
+def _stored_rows_times_a_row(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    weights: torch.Tensor,
+    out: torch.Tensor,
+    sums: torch.Tensor,
+) -> None:
+    for i, j in hl.tile(out.shape):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[i, k], b[k, j])
+        out[i, j] = acc.to(out.dtype)
+        sums[i, j.id] = (acc * weights[j][None, :]).sum(1)
+
+
+@pytest.mark.parametrize("matrix", [True, False])
+def test_the_default_of_a_sink_that_loads_a_matrix(matrix: bool) -> None:
+    """The threads of the launch path of whole 256x256 tiles load a row of a tile, not a
+    matrix.  It was the default beside such a sink as well, and codegen refused it."""
+    kernel = helion.kernel(
+        _stored_rows_times_a_matrix if matrix else _stored_rows_times_a_row,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    a = torch.empty((512, 256), dtype=torch.bfloat16)
+    b = torch.empty((256, 8192), dtype=torch.bfloat16)
+    out = torch.empty((512, 8192), dtype=torch.bfloat16)
+    weights = torch.empty_like(out) if matrix else torch.empty(8192)
+    with gb300_target():
+        bound = kernel._bind_isolated((a, b, weights, out, torch.empty((512, 128))))
+        whole_tiles = tcgen05_seeds.full_tile_direct_entry_seed_eligible(
+            bound.config_spec.tcgen05
+        )
+        assert whole_tiles == (not matrix)
+        assert "cute.gemm(" in bound.to_code(bound.config_spec.default_config())
 
 
 def test_narrow_maxima_past_n_read_the_identity() -> None:
