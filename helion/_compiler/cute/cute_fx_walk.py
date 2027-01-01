@@ -208,6 +208,24 @@ def _same_leading_scalar_index(lhs: object, rhs: object) -> bool:
     )
 
 
+def reads_the_only_row(node: torch.fx.Node) -> bool:
+    """Whether ``node`` loads elements of the only row of a tensor, as ``bias[0, tile_n]``
+    and ``bias[-1, tile_n]`` do where ``bias`` is ``(1, N)``."""
+    from ...language.memory_ops import load
+
+    if node.op != "call_function" or node.target is not load:
+        return False
+    tensor, index = node.args[:2]
+    return (
+        isinstance(tensor, torch.fx.Node)
+        and isinstance(index, (list, tuple))
+        and len(index) == 2
+        and type(index[0]) is int
+        and index[0] in (0, -1)
+        and tensor.meta["val"].shape[:-1] == (1,)
+    )
+
+
 def aux_tensor_load_kind(
     node: torch.fx.Node,
     *,
@@ -259,7 +277,8 @@ def aux_tensor_load_kind(
       explicit ``[1, N]`` row-broadcast form: PyTorch broadcasts
       row 0 of the aux to every output row. The splice site builds
       the same stride-``(0, 1)`` 2-D view as the trailing-axis
-      rowvec form (row 0 reused across M).
+      rowvec form (row 0 reused across M). ``bias[:, tile_n]`` and
+      ``bias[0, tile_n]`` of such a tensor are the same row.
     - ``("broadcast", 2)``: a per-row column-vector broadcast aux
       load (``scale_a[tile_m, tile_n]`` where ``scale_a`` is a full
       ``(M, N)`` view with **stride 0 on the trailing (N) axis** — an
@@ -342,6 +361,14 @@ def aux_tensor_load_kind(
         if len(aux_shape) == 0 and len(index_list) == 0:
             return ("scalar", None)
         return None
+
+    if reads_the_only_row(node) and broadcast_insert_axis in (None, 0):
+        # ``bias[0, tile_n]`` of a ``(1, N)`` tensor broadcasts over M as
+        # ``bias[:, tile_n]`` does, with or without ``[None, :]``. (With ``[:, None]``
+        # the elements are a column.)
+        aux_shape = (1, *aux_shape)
+        index_list = (slice(None, None, None), index_list[1])
+        broadcast_insert_axis = None
 
     # Collective MMA treats every axis before the trailing matrix pair as a
     # block-size-1 passthrough. Normalize that carrier here, where auxiliary

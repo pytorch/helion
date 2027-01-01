@@ -3551,17 +3551,18 @@ def _classify_auxiliary_tensor_expr_node(
             row_op is not None
             and carrier_tile_shape is not None
             and len(carrier_tile_shape) == 2
-            and aux_tensor_load_kind(
+        ):
+            # ``bias[tile_n]`` of a vector, or ``bias[0, tile_n]`` of a (1, N) tensor.
+            kind = aux_tensor_load_kind(
                 row_op[0],
                 carrier_tile_shape=carrier_tile_shape,
                 carrier_tile_index_nodes=carrier_tile_index_nodes,
                 carrier_global_shape=carrier_global_shape,
             )
-            == ("broadcast", 1)
-        ):
-            return _AuxiliaryTensorLoadExpr(
-                load_node=row_op[0], broadcast_axis=1, template=row_op[1]
-            )
+            if kind is not None and kind in (("broadcast", 0), ("broadcast", 1)):
+                return _AuxiliaryTensorLoadExpr(
+                    load_node=row_op[0], broadcast_axis=kind[1], template=row_op[1]
+                )
         if (column_base := _mask_base_from_broadcast(node, data_axis=0)) is not None:
             return _classify_auxiliary_tensor_expr_impl(
                 column_base,
