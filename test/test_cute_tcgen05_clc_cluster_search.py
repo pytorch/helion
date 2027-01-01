@@ -10,10 +10,12 @@ onto the static schedule.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from helion._compiler.cute import target_facts
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import surface
 from helion._testing import skipUnlessBackends
@@ -226,27 +228,33 @@ def test_a_row_bias_gemm_over_ragged_pair_tiles_gets_no_256_row_clc_seed(
 
 
 @pytest.mark.parametrize(
-    ("n", "groupings"),
-    [(8192, {4, 32}), (4096, {4})],
-    ids=["long_n_sweep", "short_n_sweep"],
+    ("n", "k", "l2_mib", "grouping"),
+    [
+        (8192, 8192, 129, 8),
+        (8192, 1024, 129, 32),
+        (8192, 8192, 516, 32),
+        (4096, 8192, 129, 4),
+    ],
+    ids=["a_quarter_of_l2", "32_at_most", "larger_l2", "short_n"],
 )
-def test_the_clc_pair_seeds_take_the_long_n_sweep_grouping(
-    n: int, groupings: set[int]
+def test_a_group_of_m_tiles_takes_a_quarter_of_l2(
+    n: int, k: int, l2_mib: int, grouping: int
 ) -> None:
-    # Over 32 or more N tiles the CLC pair and its deep-ring twin are seeded
-    # at the long sweep's M-tile grouping as well: the search's short windows
-    # read the groupings within 2% of each other, so it does not reliably
-    # leave the grouping its seed starts from.
     for kernel in (plain_mm_into, bias_mm_into):
-        with gb300_target(), forbid_cuda_work():
-            a, b, out = bf16_mm_args(8192, n, 8192, rhs_k_major=False)
+        with (
+            gb300_target(),
+            forbid_cuda_work(),
+            patch.object(target_facts, "l2_bytes", return_value=l2_mib << 20),
+        ):
+            a, b, out = bf16_mm_args(8192, n, k, rhs_k_major=False)
             args = (
                 (a, b, out)
                 if kernel is plain_mm_into
                 else (a, b, torch.empty(n, dtype=torch.bfloat16), out)
             )
             spec = kernel._bind_isolated(args).config_spec
-            pairs = [
+            default = spec.default_config().config
+            clc = [
                 seed.config
                 for seed in spec.compiler_seed_configs
                 if seed.config.get("tcgen05_persistence_model") == "clc_persistent"
@@ -255,5 +263,8 @@ def test_the_clc_pair_seeds_take_the_long_n_sweep_grouping(
                 and not seed.config.get("tcgen05_fallback_cluster")
             ]
             assert {
-                (seed["block_sizes"][2], seed["l2_groupings"][0]) for seed in pairs
-            } == {(bk, grouping) for bk in (128, 64) for grouping in groupings}
+                (seed["block_sizes"][2], seed["l2_groupings"][0]) for seed in clc
+            } == {(bk, grouping) for bk in (128, 64)}
+            assert default["block_sizes"][:2] == [256, 256]
+            if n == 8192:
+                assert default["l2_groupings"] == [grouping]

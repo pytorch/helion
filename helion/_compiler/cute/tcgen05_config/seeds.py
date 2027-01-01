@@ -200,7 +200,6 @@ from . import facts
 from . import repair
 from . import smem
 from . import surface
-from .knobs import long_n_sweep_l2_grouping
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -3819,8 +3818,8 @@ def straddled_row_store_seed_configs(
     storing 64-column epilogue subtiles two to a round, where the strict
     normalizer admits both (``epi_subtile_refusal``: the role-local
     TMA-store epilogue, on whole tiles or on an output edge's partial-output
-    store; ``epi_round_subtiles_refusal``), walking a long N sweep in groups
-    of ``TCGEN05_LONG_N_SWEEP_L2_GROUPING`` M tiles as the default does.
+    store; ``epi_round_subtiles_refusal``), walking N in the groups of M
+    tiles of the default (``facts.l2_grouping``).
 
     A row of N 16-bit elements that is not a whole number of 128-byte L2
     lines (N = 50264: 100528 bytes, 48 past a line) starts each (128, 32)
@@ -3884,9 +3883,8 @@ def straddled_row_store_seed_configs(
             TCGEN05_EPI_SUBTILE_N_CONFIG_KEY: TCGEN05_STRADDLED_ROW_SUBTILE_N,
             TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY: TCGEN05_STRADDLED_ROW_ROUND_SUBTILES,
             "l2_groupings": [
-                long_n_sweep_l2_grouping(
-                    -(-n // TCGEN05_TWO_CTA_BLOCK_N),
-                    short=TCGEN05_TWO_CTA_SEED_L2_GROUPING,
+                facts.l2_grouping(
+                    state, bm=TCGEN05_TWO_CTA_BLOCK_M, bn=TCGEN05_TWO_CTA_BLOCK_N
                 )
             ],
         }
@@ -4830,18 +4828,6 @@ def full_tile_direct_entry_seed_eligible(state: CuteTcgen05Config) -> bool:
     return full_tile_direct_entry_seed_pipeline(state) is not None
 
 
-def _direct_entry_l2_grouping(state: CuteTcgen05Config) -> int:
-    """The direct-entry pair's M-tile grouping
-    (``long_n_sweep_l2_grouping``): 2 (the measured direct-entry
-    default), or ``TCGEN05_LONG_N_SWEEP_L2_GROUPING`` on a long N sweep,
-    where grouping 2 re-reads B every two M tiles."""
-    extents = state.matmul_compile_time_static_extents
-    n = extents[1] if extents is not None else None
-    if not isinstance(n, int):
-        return 2
-    return long_n_sweep_l2_grouping(-(-n // TCGEN05_TWO_CTA_BLOCK_N), short=2)
-
-
 def full_tile_direct_entry_seed_config(
     state: CuteTcgen05Config, *, l2_groupings: list[object] | None = None
 ) -> Config | None:
@@ -4879,7 +4865,7 @@ def full_tile_direct_entry_seed_config(
     assert state.matmul_block_ids is not None
     l2_groupings[
         state.config_spec.l2_groupings.block_id_to_index(state.matmul_block_ids[0])
-    ] = _direct_entry_l2_grouping(state)
+    ] = facts.l2_grouping(state, bm=TCGEN05_TWO_CTA_BLOCK_M, bn=TCGEN05_TWO_CTA_BLOCK_N)
     seed: dict[str, Any] = {
         "block_sizes": block_sizes,
         "l2_groupings": l2_groupings,
@@ -5048,11 +5034,14 @@ def _plain_clc_seed_config(
     seed_config: dict[str, Any] = {
         "block_sizes": block_sizes,
         "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
-        # L2 grouping matters even under the hardware scheduler: CLC
-        # preserves the interleaved rasterization order it cancels into,
-        # and l2_groupings=[1] costs ~13% at fp16 16384^3 (780 vs 899
-        # TFLOP/s pinned) vs the measured-good [4].
-        "l2_groupings": [TCGEN05_TWO_CTA_SEED_L2_GROUPING],
+        # The hardware scheduler hands the tiles out in the order of the
+        # grouped raster, so the grouping decides what L2 holds as it does
+        # for a static sweep.
+        "l2_groupings": [
+            facts.l2_grouping(
+                state, bm=TCGEN05_TWO_CTA_BLOCK_M, bn=TCGEN05_TWO_CTA_BLOCK_N
+            )
+        ],
         "tcgen05_cluster_m": 2,
         "tcgen05_num_epi_warps": 4,
         "tcgen05_ab_stages": ab_stages,
@@ -5081,35 +5070,6 @@ def _plain_clc_seed_config(
     if launched is not None and launched > TCGEN05_CLC_MAX_GRID_CLUSTERS:
         return None
     return Config(**seed_config)
-
-
-def _long_n_sweep_clc_seed_config(
-    state: CuteTcgen05Config, seed: Config
-) -> Config | None:
-    """The twin of a plain CLC pair seed on the long N sweep's M-tile
-    grouping (``long_n_sweep_l2_grouping``); ``None`` where N is shorter.
-
-    The hardware scheduler hands tiles out in the grouped raster's order, so
-    the grouping decides a CLC schedule's L2 traffic as it does the static
-    sweep's. bf16 8192^3 + bias + relu on GB300 (32 N tiles), CLC 256x256
-    pairs: the search's short windows read 0.626 ms at grouping 4, 0.621 at
-    8, 0.615 at 32 and 0.610 at 64, and the final selection's sustained
-    windows 0.745 at 4 against 0.704 to 0.728 at 8, 32 and 64. A cold
-    search seeded at grouping 4 alone reached the larger groupings in one
-    run and kept a static schedule in the next (it measured no CLC pair
-    at another grouping); seeded at 32 as well, nine of its ten finalists
-    were CLC pairs.
-    """
-    extents = state.matmul_compile_time_static_extents
-    n = extents[1] if extents is not None else None
-    if not isinstance(n, int):
-        return None
-    grouping = long_n_sweep_l2_grouping(
-        -(-n // TCGEN05_TWO_CTA_BLOCK_N), short=TCGEN05_TWO_CTA_SEED_L2_GROUPING
-    )
-    if seed.config["l2_groupings"] == [grouping]:
-        return None
-    return Config.from_dict({**seed.config, "l2_groupings": [grouping]})
 
 
 def _fallback_cluster_seed_configs(
@@ -9694,9 +9654,6 @@ def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     plain_clc_seed = _plain_clc_seed_config(state)
     if plain_clc_seed is not None:
         seeds.append(plain_clc_seed)
-        long_sweep_clc_seed = _long_n_sweep_clc_seed_config(state, plain_clc_seed)
-        if long_sweep_clc_seed is not None:
-            seeds.append(long_sweep_clc_seed)
     plain_edge_seed = _plain_edge_seed_config(state)
     if plain_edge_seed is not None:
         seeds.extend(_plain_edge_pair128_seed_configs(state, plain_edge_seed))
@@ -9761,26 +9718,6 @@ def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 deep_seed_config["tcgen05_c_stages"] = 2
                 deep_clc_seed = Config(**deep_seed_config)
                 seeds.append(deep_clc_seed)
-                long_sweep_deep_seed = _long_n_sweep_clc_seed_config(
-                    state, deep_clc_seed
-                )
-                if long_sweep_deep_seed is not None:
-                    seeds.append(long_sweep_deep_seed)
-                dense = state.dense_gemm_facts
-                if (
-                    dense is not None
-                    and dense.row_reduction_partials
-                    and dense.shape[0]
-                    > TCGEN05_TWO_CTA_SEED_L2_GROUPING * TCGEN05_TWO_CTA_BLOCK_M
-                    and dense.input_dtype in (torch.float16, torch.bfloat16)
-                ):
-                    # Group more M tiles to reuse each B tile. On
-                    # GB300, bf16 8192x32768x4096 with a row maximum and
-                    # its fold takes 1287 us sustained at 16 vs 1360 at 4.
-                    # Keep 4 too: the wider grouping can lose at deep K.
-                    seeds.append(
-                        Config.from_dict({**deep_seed_config, "l2_groupings": [16]})
-                    )
     plain_cluster_n2_seed = _plain_cluster_n2_seed_config(state)
     if plain_cluster_n2_seed is not None:
         seeds.append(plain_cluster_n2_seed)

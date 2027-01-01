@@ -830,12 +830,10 @@ TCGEN05_BATCHED_ONE_TILE_PAIR_MAX_WAVES = 6
 # 128^3: 14.98-15.01 us either way), so a seed alone would not keep the four.
 # A taller matrix or a longer K loop, unmeasured, keeps the sampled C ring.
 TCGEN05_BATCHED_PAIR128_C_STAGES = 4
-# The M-tile grouping of a long N sweep (at least this many N tiles): a walk
-# that groups fewer M tiles re-reads B once per group (bf16 8192x32000x1024 +
-# bias, 125 N tiles, of the ATen GEMM: 0.84 grouped by 2, 0.94 by 8, 0.99 by
-# 32; the Inductor corpus' vocabulary projections likewise).
+# The N tiles of a long sweep, whose groups of M tiles follow the size of L2
+# (``facts.l2_grouping``), and the M tiles of a group at most.
 TCGEN05_LONG_N_SWEEP_MIN_TILES = 32
-TCGEN05_LONG_N_SWEEP_L2_GROUPING = 32
+TCGEN05_LONG_N_SWEEP_MAX_L2_GROUPING = 32
 # Grouped raster for the resident-cluster 2x2 twin seeds: the co-resident
 # wave walks this many pair rows per group across the cluster-N columns.
 TCGEN05_CLUSTER_N2_SEED_L2_GROUPING = 8

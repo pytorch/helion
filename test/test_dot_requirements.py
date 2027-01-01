@@ -314,7 +314,9 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         spec = _matmul_kernel.bind(args).config_spec
         self.assertEqual([x.min_size for x in spec.block_sizes], [2, 8, 16])
 
+    # (the L2 of a B200)
     @onlyBackends(["cute"])
+    @patch("helion._compiler.cute.target_facts.l2_bytes", new=lambda device: 126 << 20)
     def test_cute_tcgen05_equal_dims_keep_default_within_max_bound(self) -> None:
         args = (
             torch.randn([8192, 8192], device=DEVICE, dtype=HALF_DTYPE),
@@ -339,9 +341,10 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         # 16-bit 8192^3 is FFI-eligible (fp16 has full bf16 parity), so the
         # default is now the validated TVM-FFI full-tile envelope: the FFI
         # direct-entry seed's L2 grouping and the CtaGroup.TWO 256x256x128 tile.
-        # 8192 columns are a long N sweep (32 N tiles), grouped by 32 M tiles
-        # (B200, of cuBLAS: 0.98-1.03 ungrouped or grouped by 2, 4 or 32 here).
-        self.assertEqual(spec.default_config().config["l2_groupings"], [32])
+        # 8192 columns are a long N sweep (32 N tiles), grouped by the 8 M tiles
+        # whose A takes a quarter of L2 (B200, of cuBLAS: 0.98-1.03 ungrouped or
+        # grouped by 2, 4 or 32 here).
+        self.assertEqual(spec.default_config().config["l2_groupings"], [8])
         # K=8192 forms validated CtaGroup.TWO products at every K step: the
         # 16-bit pair runs up to TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES (4096)
         # K tiles, so bk=16 (512 tiles) keeps the pair on the persistent
@@ -451,7 +454,7 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
                 self.assertEqual(config["pid_type"], "persistent_interleaved")
                 self.assertEqual(config["block_sizes"][:3], [256, 256, 64])
                 self.assertEqual(config["tcgen05_ab_stages"], 6)
-                self.assertEqual(config["l2_groupings"], [2])
+                self.assertEqual(config["l2_groupings"], [4])
                 self.assertIs(config[TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY], True)
 
     @onlyBackends(["cute"])

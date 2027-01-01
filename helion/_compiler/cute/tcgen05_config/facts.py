@@ -21,6 +21,7 @@ import torch
 from ....autotuner.config_fragment import BlockSizeFragment
 from ....exc import InvalidConfig
 from ....runtime.config import Config
+from .. import target_facts
 from ..cute_warp_mma_gemm import WARP_MMA_GROUPED_MAX_GROUPS
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BM
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
@@ -93,6 +94,8 @@ from ..tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from ..tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_K_PARTS_FIXED_COORDS
+from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_MAX_L2_GROUPING
+from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_MIN_TILES
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
@@ -113,6 +116,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_NARROW_BLOCK_N
+from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
 from ..tcgen05_schedule_facts import n_edge_cluster_geometry_supported
 from ..tcgen05_schedule_facts import native_tma_schedule_supported
@@ -828,6 +832,59 @@ def _matmul_config_tiles(
     ):
         return block_sizes[0], block_sizes[1], block_sizes[2]
     return None
+
+
+def l2_grouping(state: CuteTcgen05Config, *, bm: int, bn: int) -> int:
+    """The M tiles that a group of the grouped raster walks.
+
+    The generated raster takes a group along all of N before the next one:
+
+        for first in range(0, num_m, group):
+            for n in range(num_n):
+                for m in range(first, first + group):
+                    tile(m, n)
+
+    A group reads each tile of B from memory once, so taller groups read B
+    less often. It reads its rows of A once as long as they stay in L2 from
+    one N tile to the next. The tiles that it stores for an N tile, and those
+    that its epilogue loads, pass through L2 meanwhile (they count where the
+    analysis of the epilogue names them, ``pipeline_smem_facts``). A group
+    therefore takes as many M tiles as bring all of these to a quarter of L2
+    (the nearest power of two, at most
+    ``TCGEN05_LONG_N_SWEEP_MAX_L2_GROUPING``). bf16 on GB300
+    (129 MiB of L2), 256x256x64 pairs, CUDA graphs over cold inputs, us by the
+    M tiles of a group:
+
+                                              4       8      16      32
+        8192x16384x2048                   290.9   279.8   274.2   270.7
+        8192x32768x4096                  1139.7  1093.6  1076.9  1168.9
+        8192x8192x8192                    590.0   579.8   590.8   621.9
+        16384x16384x16384, CLC           4528.7  4495.5  4758.5  5227.2
+        8192x8192x2048, eleven residuals  623.9   617.2   619.1   636.1
+
+    Over 55 GEMMs of 32 or more tiles of N (K = 768 to 16384, static and CLC
+    schedules) this grouping runs at 0.99 to 1.00 of the speed of the best
+    from 1 to 64, groups of 32 whatever K at 0.86 to 1.00, groups of 4 at
+    0.92 to 1.00. Over 10 more that add one to eleven residuals it runs at
+    0.96 to 1.00.
+
+    Over fewer than ``TCGEN05_LONG_N_SWEEP_MIN_TILES`` tiles of N a group
+    takes 4: over 16 GEMMs of 4 to 28 of them at 0.97 to 1.00 of the best
+    from 1 to 16, where a raster without groups runs at 0.76 to 1.00.
+    """
+    assert state.matmul_compile_time_static_extents is not None
+    _m, n, k = state.matmul_compile_time_static_extents
+    if n is None or k is None or -(-n // bn) < TCGEN05_LONG_N_SWEEP_MIN_TILES:
+        return TCGEN05_TWO_CTA_SEED_L2_GROUPING
+    assert state.matmul_input_dtype is not None
+    row_bytes = k * state.matmul_input_dtype.itemsize
+    if (epilogue := state.pipeline_smem_facts) is not None:
+        stored = epilogue.output_count * epilogue.output_dtype_bytes
+        row_bytes += bn * (stored + sum(epilogue.exact_aux_itemsizes))
+    fits = target_facts.l2_bytes(state.config_spec.device) / 4 / (bm * row_bytes)
+    return min(
+        TCGEN05_LONG_N_SWEEP_MAX_L2_GROUPING, 2 ** max(0, round(math.log2(fits)))
+    )
 
 
 def _region_output_facts(

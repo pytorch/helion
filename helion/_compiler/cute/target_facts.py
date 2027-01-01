@@ -49,6 +49,19 @@ def validate_grid_yz(counts: Iterable[int | None]) -> None:
         raise exc.InvalidConfig("CUDA grid dimensions Y and Z cannot exceed 65535")
 
 
+# L2 capacity when the device cannot be queried (CPU code generation,
+# mocked devices): a conservative value below every current data-center part.
+FALLBACK_L2_BYTES = 64 << 20
+
+
+def l2_bytes(device: torch.device | None) -> int:
+    """The bytes of the L2 cache of ``device``."""
+    if device is None or device.type != "cuda" or not torch.cuda.is_available():
+        return FALLBACK_L2_BYTES
+    props = torch.cuda.get_device_properties(device)
+    return int(getattr(props, "L2_cache_size", 0)) or FALLBACK_L2_BYTES
+
+
 def per_cta_smem_capacity_bytes(device: torch.device) -> int:
     """The opt-in dynamic shared memory one CTA of ``device`` may request
     (bytes); 0 off CUDA.  The tcgen05 planners' capacity, and the probe the

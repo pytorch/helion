@@ -62,7 +62,6 @@ from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
 from ...tcgen05_config import surface
-from ...tcgen05_config.knobs import long_n_sweep_l2_grouping
 from ...tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from ...tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -83,7 +82,6 @@ from ...tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_EPI_TMA_AUX_STAGE_COUNT_CHOICES
 from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
-from ...tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
 from ...tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
 from ...tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ...tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
@@ -162,12 +160,6 @@ _TMA_STORE_MIN_WAVES = 16
 # K tiles per output tile up to which the epilogue bounds a pair GEMM, so its
 # default stages promoted bias rows (``pre_acc_wait``; see ``_pick``).
 _EPILOGUE_BOUND_MAX_K_TILES = 2
-# An output-edge auxiliary GEMM's default grouping on sweeps shorter than
-# the long-N-sweep grouping's (``TCGEN05_LONG_N_SWEEP_*``; see ``_pick``).
-_SHORT_N_SWEEP_L2_GROUPING = 4
-# The grouping of a long N sweep whose epilogue stages exact-shape operands
-# through the epilogue-issued ring (see ``_pick``).
-_STAGED_AUX_LONG_N_SWEEP_L2_GROUPING = 8
 # AB stages the epilogue-issued auxiliary TMA ring must leave a pair's tile
 # for the default to stage its exact-shape operands (``_epi_tma_aux_values``).
 _EPI_TMA_MIN_AB_STAGES = 4
@@ -1899,7 +1891,6 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
                 TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
             )
         waves = best[2]
-        staged_aux = False
         if (
             surface.epi_tma_search_enabled(state)
             # Keep rank-2 boolean-mask-only kernels on their measured 2/3-group
@@ -1922,7 +1913,6 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         ):
             # The ring may narrow the tile: the grouping below reads its tiles.
             values = staged
-            staged_aux = True
             view = facts._matmul_config_view(state, values)
             assert view is not None
             bn = cast("int", view[0][view[2]])
@@ -1933,24 +1923,19 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             state, values
         ):
             # An output-edge auxiliary GEMM walks its tiles in groups of M
-            # tiles: 32 on long N sweeps (at least 32 N tiles: a group's A,
-            # 12.6 MB at K=768, stays resident in L2 while the group sweeps N,
-            # so B is re-read once per 32 M tiles), 4 on short ones (a wave
-            # then covers every N tile of a few M tiles); a group as tall as
+            # tiles (``facts.l2_grouping``), over a short N 4 of them: a wave
+            # then covers every N tile of a few M tiles. A group as tall as
             # the M tiles decodes the plain raster. Inductor corpus on B200, +
             # bias, of the ATen GEMM, plain / grouped (4) / grouped (8) /
             # grouped (32): 16384x30528x768 0.96 / - / 0.94 / 0.98,
             # 32768x30528x768 0.86 / - / 0.94 / 0.96; 25216x2304x768 (9 N
             # tiles) 1.02 / 1.10 / 1.09 / 1.06, 32768x576x192 (3) 1.02 / 1.07
-            # / 1.06 / -. Not measured past K=768, where a group's A panel
-            # outgrows L2 (67 MB at K=4096).
+            # / 1.06 / -.
             assert state.matmul_block_ids is not None
             groupings: list[object] = list(
                 values.get("l2_groupings") or [1] * len(spec.l2_groupings)
             )
-            grouping = long_n_sweep_l2_grouping(
-                cdiv(n, bn), short=_SHORT_N_SWEEP_L2_GROUPING
-            )
+            grouping = facts.l2_grouping(state, bm=bm, bn=bn)
             groupings[
                 spec.l2_groupings.block_id_to_index(state.matmul_block_ids[0])
             ] = grouping if cdiv(m, bm) > grouping else 1
@@ -1964,25 +1949,9 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # The proved-schedule seeds walk the grid ungrouped or by the
             # seed grouping; a multi-wave default needs the grouped raster so
             # concurrent tiles share their A/B panels in L2 (bf16
-            # 10240x2560x4096 on 256x128 pair tiles: 0.80 -> 1.05 of cuBLAS),
-            # and a long N sweep groups 32 M tiles
-            # (``long_n_sweep_l2_grouping``; plain 16384x30528x768, which
-            # takes this branch: 0.92 grouped by 4, 0.96 by 32; the direct
-            # entry's 8192x32000x1024 + bias: 0.95 by 8, 1.00 by 32): the
-            # group's A panels stay resident in L2. Staged exact-shape operands stream through
-            # L2 beside them, so such a sweep groups 8 (eleven residuals on
-            # 256x128 pairs, grouped by 32 / 8: 16384x4096x4096 0.74 / 0.85,
-            # 4096x16384x4096 0.80 / 0.83, 4096^3 0.85 / 0.86; three, 4096^3:
-            # 1.01 / 1.00).
-            values["l2_groupings"] = [
-                long_n_sweep_l2_grouping(
-                    cdiv(n, bn),
-                    short=TCGEN05_TWO_CTA_SEED_L2_GROUPING,
-                    long=_STAGED_AUX_LONG_N_SWEEP_L2_GROUPING
-                    if staged_aux
-                    else TCGEN05_LONG_N_SWEEP_L2_GROUPING,
-                )
-            ]
+            # 10240x2560x4096 on 256x128 pair tiles: 0.80 -> 1.05 of cuBLAS;
+            # over a long N, 16384x30528x768: 0.92 grouped by 4, 0.96 by 32).
+            values["l2_groupings"] = [facts.l2_grouping(state, bm=bm, bn=bn)]
         if pipeline_facts.epilogue_transcendental or (
             # An exact-shape operand read on registers over a short K loop
             # bounds the pair by its epilogue too (B200, of the ATen GEMM:
