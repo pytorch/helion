@@ -21,6 +21,9 @@ import torch
 
 import helion
 from helion._compiler.cute.target_facts import resident_clusters
+from helion._compiler.cute.tcgen05_config.seeds import (
+    _one_cta_cluster_split_k_seed_configs,
+)
 from helion._compiler.cute.tcgen05_constants import tcgen05_cluster_split_k
 from helion._compiler.cute.tcgen05_constants import tcgen05_cluster_split_k_one_cta
 from helion._compiler.cute.tcgen05_constants import (
@@ -213,6 +216,47 @@ def test_the_ctas_reduce_scatter_their_partials() -> None:
     ) in code
 
 
+def test_the_first_ctas_take_one_k_tile_more() -> None:
+    """65 K tiles in 8 splits are 9 for CTA 0 of a cluster and 8 for each other one. The
+    last tiles of this product end past its rows and its columns: a thread stores what it
+    owns of a whole tile at once, and of one of these the elements inside the output."""
+    code = _code(100, 60, 4160, 64, 32, 8)
+    for line in (
+        (
+            "tcgen05_split_k_tile_begin = tcgen05_split_k_idx * cutlass.Int32(8) + "
+            "cutlass.min(tcgen05_split_k_idx, cutlass.Int32(1))"
+        ),
+        (
+            "tcgen05_split_k_tile_end = (tcgen05_split_k_idx + cutlass.Int32(1)) * "
+            "cutlass.Int32(8) + cutlass.min(tcgen05_split_k_idx + cutlass.Int32(1), "
+            "cutlass.Int32(1))"
+        ),
+        (
+            "tcgen05_split_k_end = cutlass.min(tcgen05_split_k_tile_end * "
+            "cutlass.Int32(64), cutlass.Int32(4160))"
+        ),
+    ):
+        assert line in code
+    loop = (
+        "for tile_offset_2 in range(tcgen05_split_k_begin, tcgen05_split_k_end, "
+        "cutlass.Int32(_BLOCK_SIZE_2)):"
+    )
+    assert code.count(loop) == 2
+    store = code[code.index("cute.arch.mbarrier_wait(tcgen05_split_k_recv_bar, 0)") :]
+    order = [
+        store.index("if tcgen05_full_tile:"),
+        store.index("cute.copy(tcgen05_simt_atom, tcgen05_tTR_rD, "),
+        store.index("_chunk_pred = _coord[0] < 100 and _coord[1] + "),
+    ]
+    assert order == sorted(order)
+
+
+def test_every_cta_of_a_cluster_has_a_k_tile() -> None:
+    spec = _spec(100, 60, 15 * 64)
+    with gb300_target(), pytest.raises(InvalidConfig, match="at least 16 K tiles"):
+        spec.normalize(dict(_config(64, 32, 16).config))
+
+
 @pytest.mark.parametrize(
     ("bm", "bn", "split", "subtile"),
     [
@@ -229,6 +273,28 @@ def test_the_epilogue_subtiles_divide_among_the_splits(
     code = _code(2048, max(128, bn), 8192, bm, bn, split)
     assert f"tcgen05_epi_tile = {subtile}" in code
     assert f"_helion_cute_cluster_shape = (1, {split}, 1)" in code
+
+
+def _seed_configs(spec) -> list[helion.Config]:
+    """The seeds for a few tiles of a 16-bit product (beside those of
+    ``cute_product_tile``)."""
+    seeds = _one_cta_cluster_split_k_seed_configs(spec._cute_tcgen05_config)
+    assert all(seed["tcgen05_split_k_cluster"] for seed in seeds)
+    registered = [
+        (seed["block_sizes"], seed["tcgen05_split_k"])
+        for seed in spec.compiler_seed_configs
+        if seed.get("tcgen05_split_k_cluster")
+    ]
+    for seed in seeds:
+        assert (seed["block_sizes"], seed["tcgen05_split_k"]) in registered
+    return seeds
+
+
+def _seeds(spec) -> list[tuple[list[int], int]]:
+    """Their tiles and splits."""
+    return [
+        (seed["block_sizes"], seed["tcgen05_split_k"]) for seed in _seed_configs(spec)
+    ]
 
 
 def _spec(m: int, n: int, k: int):
@@ -278,6 +344,32 @@ def test_the_normalizer_keeps_the_envelope(
         spec.normalize(dict(_config(64, 64, 4).config) | changes)
 
 
+@pytest.mark.parametrize("columns", [508, 4])
+def test_an_output_that_ends_inside_a_packet_is_stored_by_threads(columns: int) -> None:
+    # TMA stores whole packets of 16 bytes, so buf[:, :508] in BF16 has a tail of four
+    # columns, and buf[:, :4] is nothing else. What the CTAs of a cluster add up through
+    # TMA's stores left out the one, and each CTA stored its own part of K in the other.
+    buffer = torch.empty(256, 512, dtype=torch.bfloat16)
+    args = (
+        torch.empty(256, 4096, dtype=torch.bfloat16),
+        torch.empty(columns, 4096, dtype=torch.bfloat16).T,
+        buffer[:, :columns],
+    )
+    with gb300_target(), forbid_cuda_work():
+        bound = plain_mm_into._bind_isolated(args)
+        spec = bound.config_spec
+        config = dict(_config(64, 64, 4).config)
+        with pytest.raises(InvalidConfig, match="inside a 16-byte packet"):
+            spec.normalize(dict(config))
+        code = bound.to_code(
+            helion.Config.from_dict(config | {"tcgen05_c_store_mode": "direct"})
+        )
+        assert "'kind': 'tcgen05_d_tma'" not in code
+        default = spec.default_config()
+        assert default.config["tcgen05_split_k_cluster"] is True
+        assert default.config["tcgen05_c_store_mode"] == "direct"
+
+
 def test_128x128_refuses_thread_owned_split_k_16_and_direct_store() -> None:
     """128x128 exceeds the 64-float thread-owned register budget: S=16 has
     only eight 16-column subtiles and cannot fall back to thread-owned."""
@@ -325,12 +417,7 @@ def test_narrow_seeds_respect_resident_clusters_and_cover_swapped_decode() -> No
     # on subtile-owned S=8 (not spilled S=16).
     spec_dgw = _spec(512, 128, 32768)
     with gb300_target(), forbid_cuda_work():
-        seeds_dgw = [
-            (s["block_sizes"], s["tcgen05_split_k"])
-            for s in spec_dgw.compiler_seed_configs
-            if s.get("tcgen05_split_k_cluster")
-        ]
-        assert seeds_dgw == [
+        assert _seeds(spec_dgw) == [
             ([64, 64, 64], 4),
             ([64, 128, 64], 8),
             ([128, 64, 64], 8),
@@ -341,27 +428,16 @@ def test_narrow_seeds_respect_resident_clusters_and_cover_swapped_decode() -> No
     # S=16 (4 <= 7).
     spec_32 = _spec(512, 32, 16384)
     with gb300_target(), forbid_cuda_work():
-        seeds_32 = [
-            (s["block_sizes"], s["tcgen05_split_k"])
-            for s in spec_32.compiler_seed_configs
-            if s.get("tcgen05_split_k_cluster")
-        ]
-        assert seeds_32 == [([64, 32, 64], 8), ([128, 32, 64], 16)]
+        assert _seeds(spec_32) == [([64, 32, 64], 8), ([128, 32, 64], 16)]
 
     # Plain 16-token decode (16x1024x8192) runs swapped (swap_ab=True) and
     # gets thread-owned cluster split-K seeds storing through cute.select.
     spec_sw = _spec(16, 1024, 8192)
     with gb300_target(), forbid_cuda_work():
         assert spec_sw.tcgen05.swap_ab
-        sw_seeds = [
-            s for s in spec_sw.compiler_seed_configs if s.get("tcgen05_split_k_cluster")
-        ]
-        assert [(s["block_sizes"], s["tcgen05_split_k"]) for s in sw_seeds] == [
-            ([16, 64, 64], 4),
-            ([16, 128, 64], 8),
-        ]
+        assert _seeds(spec_sw) == [([16, 64, 64], 4), ([16, 128, 64], 8)]
         bound_sw = plain_mm_into._bind_isolated(_decode_args(16, 1024, 8192))
-        code_sw = bound_sw.to_code(sw_seeds[1])
+        code_sw = bound_sw.to_code(_seed_configs(spec_sw)[1])
         assert "cute.select(" in code_sw
         assert "skc_owner" in code_sw
         assert "CopyR2GOp()" in code_sw
@@ -371,16 +447,9 @@ def test_narrow_seeds_respect_resident_clusters_and_cover_swapped_decode() -> No
     spec_sw_tma = _spec(32, 8192, 8192)
     with gb300_target(), forbid_cuda_work():
         assert spec_sw_tma.tcgen05.swap_ab
-        sw_tma_seeds = [
-            s
-            for s in spec_sw_tma.compiler_seed_configs
-            if s.get("tcgen05_split_k_cluster")
-        ]
-        assert [(s["block_sizes"], s["tcgen05_split_k"]) for s in sw_tma_seeds] == [
-            ([32, 128, 64], 2)
-        ]
+        assert _seeds(spec_sw_tma) == [([32, 128, 64], 2)]
         bound_sw_tma = plain_mm_into._bind_isolated(_decode_args(32, 8192, 8192))
-        code_sw_tma = bound_sw_tma.to_code(sw_tma_seeds[0])
+        code_sw_tma = bound_sw_tma.to_code(_seed_configs(spec_sw_tma)[0])
         assert "'d_transposed': True" in code_sw_tma
         assert (
             "tcgen05_epi_tile = (cute.make_layout(128), cute.make_layout(16))"
@@ -446,9 +515,11 @@ def test_a_few_tile_decode_is_seeded_with_the_cluster_split() -> None:
             if seed.get("tcgen05_split_k_cluster")
         ]
         # 33 tiles of 64x64 in 4 splits (132 CTAs of GB300's 152)
-        assert [(s["block_sizes"], s["tcgen05_split_k"]) for s in seeds] == [
-            ([64, 64, 64], 4)
-        ]
+        assert _seeds(spec) == [([64, 64, 64], 4)]
+        assert (seeds[0]["block_sizes"], seeds[0]["tcgen05_split_k"]) == (
+            [64, 64, 64],
+            4,
+        )
         gen = ConfigGeneration(spec)
         _flat, normalized = gen.strict_config_pair(helion.Config(**seeds[0]))
         assert normalized.config["tcgen05_split_k_cluster"] is True
@@ -542,6 +613,99 @@ def test_the_split_matches_torch_mm_with_the_same_bits(
     bound(a, b, out)
     # each element is summed by the same CTA in the same order every launch
     assert torch.equal(first, out)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("shape", "tile", "split", "options"),
+    [
+        # 67 K tiles, and rows that end inside a tile: TMA stores its subtiles
+        ((100, 64, 4288), (64, 64), 4, {}),
+        # 65 K tiles, rows and columns that end inside a tile: threads store theirs
+        ((100, 64 + 16, 4160), (64, 32), 8, {}),
+        # output rows of 122 bytes, operand rows of 8200: threads store, TMA loads copies
+        (
+            (100, 61, 4100),
+            (64, 64),
+            16,
+            {"tcgen05_c_store_mode": "direct", "tcgen05_prologue_precopy": True},
+        ),
+        # a tile of 8 columns for 5 of them, and 11 K tiles
+        (
+            (250, 5, 700),
+            (64, 8),
+            4,
+            {"tcgen05_c_store_mode": "direct", "tcgen05_prologue_precopy": True},
+        ),
+    ],
+    ids=("rows", "columns", "copies", "narrow"),
+)
+def test_a_split_of_any_size_is_exact(
+    shape: tuple[int, int, int],
+    tile: tuple[int, int],
+    split: int,
+    options: dict[str, object],
+) -> None:
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("tcgen05 needs an SM100-family GPU")
+    m, n, k = shape
+    generator = torch.Generator().manual_seed(0)
+    a, b = (
+        torch.randint(-3, 4, size, generator=generator).to(DEVICE, torch.bfloat16)
+        for size in ((m, k), (k, n))
+    )
+    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=DEVICE)
+    compiled = plain_mm_into._bind_isolated((a, b, out)).compile_config(
+        _config(*tile, split, **options)
+    )
+    compiled(a, b, out)
+    # (FP32 holds every sum, which is rounded once.)
+    want = (a.double() @ b.double()).to(torch.bfloat16)
+    torch.testing.assert_close(out, want, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("shape", "pitch", "by_columns", "store"),
+    [
+        # rows that end inside a packet: threads store all of them
+        ((256, 508, 4096), 512, False, "direct"),
+        ((64, 5, 2048), 16, False, "direct"),
+        # an output stored column by column, as of a transposed product: TMA stores it
+        ((48, 4096, 4096), 48, True, "normal"),
+    ],
+    ids=("tail", "no-packet", "columns"),
+)
+def test_an_untuned_product_fills_its_part_of_a_buffer(
+    shape: tuple[int, int, int], pitch: int, by_columns: bool, store: str
+) -> None:
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("the untuned product splits K on a B200 and a GB300")
+    m, n, k = shape
+    generator = torch.Generator().manual_seed(0)
+    a, b = (
+        torch.randint(-3, 4, size, generator=generator).to(DEVICE, torch.bfloat16)
+        for size in ((m, k), (n, k))
+    )
+    buffer = torch.full(
+        (n if by_columns else m, pitch),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device=DEVICE,
+    )
+    out = buffer[:, :m].T if by_columns else buffer[:, :n]
+    bound = plain_mm_into._bind_isolated((a, b.T, out))
+    config = bound._unsearched_default_config()
+    assert config.config["tcgen05_split_k_cluster"] is True
+    assert config.config.get("tcgen05_c_store_mode", "normal") == store
+    by_tma = "'kind': 'tcgen05_d_tma'" in bound.to_code(config)
+    assert by_tma == (store == "normal")
+    bound.compile_config(config)(a, b.T, out)
+    want = (a.double() @ b.double().T).to(torch.bfloat16)
+    torch.testing.assert_close(out, want, rtol=0, atol=0)
+    assert int(buffer.isnan().sum()) == buffer.numel() - m * n
 
 
 def test_the_one_cta_cluster_exchanges_fp32_partials() -> None:

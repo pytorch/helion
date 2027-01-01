@@ -4170,7 +4170,12 @@ def _codegen_cute_store_tcgen05_tile(
         )
 
     def _simt_edge_vector_copy_source(
-        indent: str, src: str, dst: str, *, n_size_static: int
+        indent: str,
+        src: str,
+        dst: str,
+        *,
+        n_size_static: int,
+        subtile_var: str = "_tcgen05_subtile",
     ) -> str:
         # Fringe tiles of a ragged destination with a proven static layout:
         # store whole per-thread chunks (the ``num_bits`` vector the interior
@@ -4217,7 +4222,7 @@ def _codegen_cute_store_tcgen05_tile(
             if n_size_static & width
         )
         return (
-            _simt_edge_coord_subtile_source(indent)
+            _simt_edge_coord_subtile_source(indent, subtile_var=subtile_var)
             + f"{indent}{edge_src} = cute.logical_divide({src}, cute.make_layout({vector}))\n"
             f"{indent}{edge_dst} = cute.logical_divide({dst}, cute.make_layout({vector}))\n"
             f"{indent}{edge_coord} = cute.logical_divide({ttr_cc_subtile}, cute.make_layout({vector}))\n"
@@ -6635,6 +6640,8 @@ def _codegen_cute_store_tcgen05_tile(
     )
     staged_store = (
         (simt_mixed_store or simt_edge_only)
+        # (its threads store what they own of the tile)
+        and not split_k_cluster_thread_store
         and not tcgen05_value.use_tma_store_epilogue
         # Each store site and each root of a merged launch would allocate
         # its own SMEM tile. A persistent kernel reuses its tile after the
@@ -7164,7 +7171,6 @@ def _codegen_cute_store_tcgen05_tile(
         (``split_k_exchange.render_split_k_cluster_thread_exchange``)."""
         if (
             not tcgen05_value.split_k_cluster_one_cta
-            or not (direct_full_tile_store or simt_edge_only)
             or simt_early_aux
             or fragment_epilogue is not None
             or staged_store
@@ -7200,17 +7206,30 @@ def _codegen_cute_store_tcgen05_tile(
         # compiled output dtype so ``launcher._validate_compiled_dtypes`` still
         # rejects launches with a mismatched output element type.
         df.cute_state.tcgen05.compiled_dtypes[tensor_name] = target_dtype
-        edge_copy_lines = (
-            _simt_edge_logical_divide_copy_source(
+        if direct_full_tile_store:
+            edge_copy_lines = None
+        elif simt_mixed_store and simt_static_strides is not None:
+            assert isinstance(static_n_size, int)
+            edge_copy_lines = (
+                f"if {full_tile}:\n"
+                f"    cute.copy({simt_atom}, {ttr_rd}, {ttr_gc_subtile})\n"
+                "else:\n"
+                + _simt_edge_vector_copy_source(
+                    "    ",
+                    ttr_rd,
+                    ttr_gc_subtile,
+                    n_size_static=static_n_size,
+                    subtile_var="skc_s",
+                )
+            )
+        else:
+            edge_copy_lines = _simt_edge_logical_divide_copy_source(
                 "",
                 ttr_rd,
                 ttr_gc_subtile,
                 include_coord_setup=not simt_store_edge_coord_preloaded,
                 subtile_var="skc_s",
             )
-            if not direct_full_tile_store
-            else None
-        )
         return render_split_k_cluster_thread_exchange(
             Tcgen05SplitKClusterThreadNames(
                 epi_active=tcgen05_lifecycle.epi_active,

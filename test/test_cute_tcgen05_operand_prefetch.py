@@ -357,6 +357,7 @@ PAIR_128x128 = {
 }
 
 
+@without_product_tile_default()
 def _code(
     m: int, n: int, k: int, *, lhs_k_major: bool, rhs_k_major: bool, **overrides
 ) -> str:

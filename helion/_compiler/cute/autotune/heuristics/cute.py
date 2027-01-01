@@ -20829,6 +20829,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         from ...cute_mma import host_function_matmul_output_matches_extents
         from ...cute_mma import host_function_matmul_output_staging
         from ...cute_mma import host_function_matmul_stores_tiles
+        from ...cute_mma import host_function_outputs_end_in_packets
         from ...cute_mma import host_function_prologue_tma_store_provable
 
         # Codegen proves a pointer-preserving host view operand through its
@@ -20852,6 +20853,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
                 env, host_function
             )
             output_staging = host_function_matmul_output_staging(env, host_function)
+            whole_packets = host_function_outputs_end_in_packets(env, host_function)
             # Both producers need the row-major proof. The epilogue can
             # also load a column-major residual into a matching layout.
             # An operand that the epilogue callable captures (a lambda over a
@@ -20876,6 +20878,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         tcgen05_state = env.config_spec.tcgen05
         tcgen05_state.matmul_operands_tma_provable = provable
         tcgen05_state.matmul_inputs_tma_provable = inputs_provable
+        tcgen05_state.outputs_end_in_packets = whole_packets
         if tcgen05_state.prologue_active:
             tcgen05_state.prologue_tma_store_available = prologue_tma_store
             tcgen05_state.matmul_stores_tiles = host_function_matmul_stores_tiles(

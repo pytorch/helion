@@ -3102,6 +3102,7 @@ class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
     """helion.inductor's transposed skinny products: out.T = b.T @ a.T, an
     N-contiguous output, the operands as views of a and b."""
 
+    @without_product_tile_default()
     def test_small_n_runs_one_zero_filled_tile(self) -> None:
         # A transposed GEMV (N = 4): the default's 8-column tcgen05 tile,
         # whose edge TMA zero-fills a.T's rows 4-7, over a flat and a
@@ -3111,7 +3112,7 @@ class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
         b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
         # the result row-major, so that out.T is Inductor's (1, n) buffer
         out = torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16)
-        bound = plain_mm_into.bind((b.T, a.T, out.T))
+        bound = plain_mm_into._bind_isolated((b.T, a.T, out.T))
         default = bound.config_spec.default_config()
         self.assertEqual(default.config["block_sizes"][1], 8)
         for split_k in (1, 4):
@@ -3224,6 +3225,7 @@ class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
                         out, expected.to(out.dtype), rtol=1e-2, atol=1e-1
                     )
 
+    @without_product_tile_default()
     def test_flat_one_cta_tiles_prefetch_their_footprint(self) -> None:
         # bf16 128x192x1000 with b stored [K, N], transposed onto flat
         # [64, 8, 128] one-CTA tiles (48 CTAs): the epilogue warps prefetch
@@ -3236,7 +3238,7 @@ class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
             a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
             b = torch.randn(k, n, device=DEVICE, dtype=torch.bfloat16)
             out = torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16)
-            bound = plain_mm_into.bind((b.T, a.T, out.T))
+            bound = plain_mm_into._bind_isolated((b.T, a.T, out.T))
             config = helion.Config(
                 **{
                     **bound.config_spec.default_config().config,

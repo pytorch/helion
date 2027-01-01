@@ -391,6 +391,8 @@ class CuteTcgen05Config:
         # the compiler-facts phase by
         # ``CuteTcgen05ClusterM2FfiHeuristic.register_facts``.
         self.matmul_operands_tma_provable: bool = True
+        # ``host_function_outputs_end_in_packets``.
+        self.outputs_end_in_packets: bool = True
         # Every MMA's A is an unaligned operand the flat one-CTA kernel's
         # epilogue warps copy with ``cp.async`` beside a TMA-legal B
         # (``host_function_cp_async_a_layouts``).

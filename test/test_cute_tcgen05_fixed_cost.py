@@ -48,6 +48,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing.cute_dense_tcgen05 import batched_gemm
 from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
+from helion._testing.cute_dense_tcgen05 import without_product_tile_default
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_mma_dag import _ordinary_gemm
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
@@ -411,6 +412,7 @@ def test_small_grid_seeds_take_8_wide_tiles_on_a_skinny_n() -> None:
     assert ((64, 16, 128), TCGEN05_C_STORE_MODE_NORMAL) in tiles, tiles
 
 
+@without_product_tile_default()
 def _default_tile(shape: tuple[int, int, int]) -> dict[str, object]:
     bound = _bind_gemm(shape, torch.bfloat16)
     with bound.env:
@@ -451,6 +453,7 @@ def test_small_grid_default_runs_the_persistent_one_cta_tile_on_a_skinny_gemm(
     assert tile["l2_groupings"] == ([4] if shared_rows and shape[0] > 64 else [1]), tile
 
 
+@without_product_tile_default()
 def _transposed_gemv_default(shape: tuple[int, int, int]) -> dict[str, object]:
     # A decode GEMV computed transposed, out.T = b.T @ a.T (helion.inductor's
     # skinny product for two to seven rows of a, or a Helion kernel written
@@ -1271,6 +1274,7 @@ def test_direct_store_batched_output() -> None:
     ],
     ids=["m64", "t16-b-k-major", "t16-b-n-major"],
 )
+@without_product_tile_default()
 def test_small_grid_one_cta_default_matches_torch(
     m: int, n: int, k: int, b_k_major: bool
 ) -> None:
@@ -1297,6 +1301,7 @@ def test_small_grid_one_cta_default_matches_torch(
 @pytest.mark.parametrize(
     ("rows", "cols"), [(1, 4096), (4, 4096), (1, 14336)], ids=["t1", "t4", "t1-wide"]
 )
+@without_product_tile_default()
 def test_small_n_gemv_default_matches_torch(rows: int, cols: int) -> None:
     # A decode GEMV computed transposed, out.T = b.T @ a.T over one or four
     # rows of a: the persistent default, its N one zero-filled 8-column tile,

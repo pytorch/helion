@@ -21,6 +21,7 @@ from helion._testing import patch_target_facts
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -226,6 +227,7 @@ def _bound(
     k: int,
     kernel: object = _product,
     by_columns: bool | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> BoundKernel:
     # (Where rows of more than 8 columns are no whole number of 16 bytes, the columns of y
     # are stored one after another, like a Linear's weight.)
@@ -238,7 +240,11 @@ def _bound(
     )
     with _gb300():
         return kernel._bind_isolated(  # pyrefly: ignore[missing-attribute]
-            (torch.empty(m, k, dtype=dtype), y, torch.empty(m, n, dtype=dtype))
+            (
+                torch.empty(m, k, dtype=dtype),
+                y,
+                torch.empty(m, n, dtype=out_dtype or dtype),
+            )
         )
 
 
@@ -276,7 +282,7 @@ def test_a_k_tile_lies_within_a_head() -> None:
 
 # M x N x K, then the tile (CTAs, rows, columns, steps of K, pairs that share their
 # loads) and its ring of operands. One case for each way that a kind of operands and the
-# sizes limit a CTA, as measured on a GB300: whole pairs, pairs that take one tile each,
+# sizes limit a CTA: whole pairs, pairs that take one tile each,
 # one CTA for a small grid, pairs that clip the last tiles, loads that two pairs share,
 # stores that take longer than the loop, columns that fill a part of one tile, and rows
 # that every CTA loads.
@@ -293,11 +299,10 @@ def test_a_k_tile_lies_within_a_head() -> None:
         (torch.bfloat16, (4096, 4096, 16), (1, 128, 128, 16, 1), 12),
         (torch.bfloat16, (3000, 5000, 32), (1, 128, 256, 32, 1), 8),
         (torch.bfloat16, (4096, 4096, 48), (2, 256, 128, 16, 1), 12),
-        (torch.bfloat16, (4096, 4, 1024), (1, 64, 8, 128, 1), 8),
-        (torch.bfloat16, (4096, 8, 1024), (1, 64, 8, 128, 1), 8),
-        (torch.bfloat16, (32, 1280, 1000), (1, 64, 32, 128, 1), 8),
-        (torch.bfloat16, (1, 1000, 1000), (1, 64, 16, 128, 1), 8),
-        (torch.bfloat16, (200, 200, 200), (1, 64, 16, 64, 1), 4),
+        (torch.bfloat16, (16384, 4, 1024), (1, 64, 8, 128, 1), 11),
+        (torch.bfloat16, (16384, 8, 1024), (1, 64, 8, 128, 1), 11),
+        (torch.bfloat16, (32, 8192, 1000), (1, 64, 128, 128, 1), 4),
+        (torch.bfloat16, (200, 200, 100), (1, 64, 16, 64, 1), 2),
         (torch.bfloat16, (1000, 1000, 1000), (2, 128, 128, 64, 2), 12),
         (torch.bfloat16, (30000, 200, 504), (2, 256, 256, 64, 1), 6),
     ],
@@ -326,33 +331,80 @@ def test_an_untuned_product_has_the_fastest_measured_tile(
     assert "_helion_tcgen05_persistent_total_tiles" not in source
 
 
-# (15 cases: each limit of ``_shares_a_long_k`` from both sides.)
+# The tile (rows, columns, steps of K) and the CTAs that take a part of K each.  (21
+# cases: for both types of operands the two sides of each limit, which are two steps of K
+# for every CTA, clusters that all run at once, a pair that is as fast alone, 4 rows that
+# all tiles load, a tile that is half empty, and rows or columns that are better computed in
+# the transposed product.)
 @pytest.mark.parametrize(
-    ("dtype", "sizes", "splits"),
+    ("dtype", "sizes", "tile", "splits"),
     [
-        (torch.float32, (64, 64, 2048), 1),
-        (torch.float32, (64, 300, 2048), 8),
-        (torch.float32, (64, 64, 4096), 16),
-        (torch.float32, (256, 256, 5120), 1),
-        (torch.float32, (256, 256, 6144), 16),
-        (torch.float32, (256, 1024, 8192), 1),
-        (torch.float32, (2048, 32, 2048), 1),
-        (torch.float32, (2048, 32, 4096), 8),
-        (torch.bfloat16, (64, 64, 6144), 1),
-        (torch.bfloat16, (64, 200, 4096), 1),
-        (torch.bfloat16, (64, 200, 6144), 16),
-        (torch.bfloat16, (64, 64, 8192), 16),
-        (torch.bfloat16, (256, 8, 2048), 1),
-        (torch.bfloat16, (256, 8, 4096), 16),
-        (torch.bfloat16, (256, 16, 2048), 8),
+        (torch.float32, (64, 64, 256), (64, 32, 32), 1),
+        (torch.float32, (64, 64, 512), (64, 32, 32), 8),
+        (torch.float32, (64, 64, 4096), (64, 32, 32), 16),
+        (torch.float32, (512, 512, 4096), (128, 64, 32), 4),
+        (torch.float32, (1024, 1024, 1024), (256, 64, 32), 1),
+        (torch.float32, (1024, 1024, 4096), (128, 128, 32), 2),
+        (torch.float32, (2048, 8, 4096), (64, 32, 32), 4),
+        (torch.float32, (4, 1000, 4096), (64, 64, 32), 4),
+        (torch.float32, (5, 1000, 4096), (64, 32, 32), 4),
+        (torch.float32, (32, 8192, 4096), (64, 64, 64), 1),
+        (torch.bfloat16, (64, 64, 64), (64, 16, 64), 1),
+        (torch.bfloat16, (64, 64, 256), (64, 8, 64), 2),
+        (torch.bfloat16, (64, 64, 4096), (64, 16, 64), 16),
+        (torch.bfloat16, (512, 512, 4096), (128, 64, 64), 4),
+        (torch.bfloat16, (1024, 1024, 4096), (128, 128, 64), 1),
+        (torch.bfloat16, (2048, 8, 4096), (64, 8, 64), 4),
+        (torch.bfloat16, (8192, 8, 4096), (64, 8, 128), 1),
+        (torch.bfloat16, (8192, 32, 4096), (64, 32, 128), 1),
+        (torch.bfloat16, (8192, 48, 4096), (128, 64, 64), 2),
+        (torch.bfloat16, (100, 60, 4160), (64, 16, 64), 8),
+        (torch.bfloat16, (32, 4096, 4096), (16, 64, 128), 1),
     ],
     ids=str,
 )
-def test_ctas_share_a_long_k_of_few_tiles(
-    dtype: torch.dtype, sizes: tuple[int, int, int], splits: int
+def test_clusters_share_the_k_of_few_tiles(
+    dtype: torch.dtype,
+    sizes: tuple[int, int, int],
+    tile: tuple[int, int, int],
+    splits: int,
 ) -> None:
-    config = _bound(dtype, *sizes).config_spec.default_config()
-    assert config.config.get("tcgen05_split_k", 1) == splits
+    bound = _bound(dtype, *sizes)
+    config = bound.config_spec.default_config()
+    values = config.config
+    assert tuple(values["block_sizes"]) == tile
+    assert values.get("tcgen05_split_k", 1) == splits
+    assert (values.get("tcgen05_split_k_cluster") is True) == (splits > 1)
+    with _gb300():
+        source = bound.to_code(config)
+    assert f"_helion_cute_cluster_shape = (1, {splits}, 1)" in source or splits == 1
+
+
+#: An uneven number of tiles with a partial one, copied rows of 5 columns, a part of a tile
+#: in both directions, and 5 rows that all tiles load.
+_FEW_TILES = [(60, 60, 4100), (33, 5, 700), (130, 304, 2000), (5, 1000, 1024)]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=str)
+def test_the_products_checked_on_a_device_split_k(dtype: torch.dtype) -> None:
+    for sizes in _FEW_TILES:
+        bound = _bound(dtype, *sizes, by_columns=False, out_dtype=torch.float32)
+        config = bound.config_spec.default_config()
+        assert config.config["tcgen05_split_k_cluster"] is True, sizes
+
+
+def test_clusters_leave_a_faster_tile_of_another_rule() -> None:
+    # One row of x by a weight, computed transposed: ``out.T = w @ x.T``. For a single
+    # column that TMA stores, ``cute_product_tile`` has no tile with all of K.
+    x = torch.empty(1, 4096, dtype=torch.bfloat16)
+    for rows, tile, splits in ((8192, [64, 8, 128], 1), (1024, [64, 8, 64], 4)):
+        w = torch.empty(rows, 4096, dtype=torch.bfloat16)
+        out = torch.empty(1, rows, dtype=torch.bfloat16)
+        with _gb300():
+            bound = plain_mm_into._bind_isolated((w, x.T, out.T))
+            values = bound.config_spec.default_config().config
+        assert values["block_sizes"] == tile, rows
+        assert values.get("tcgen05_split_k", 1) == splits, rows
 
 
 @pytest.mark.parametrize(
@@ -392,7 +444,7 @@ def test_a_large_product_launches_the_clusters_that_run_together(
     ("dtype", "sizes", "tile", "ring"),
     [
         (torch.float32, (500000, 42, 256), [128, 64, 32], 7),
-        (torch.float32, (4096, 42, 4096), [64, 32, 32], 12),
+        (torch.float32, (8192, 30, 4096), [64, 32, 32], 12),
         (torch.bfloat16, (4096, 1001, 16), [128, 128, 16], 12),
         (torch.bfloat16, (10000, 99, 1000), [128, 128, 64], 5),
     ],
@@ -421,7 +473,7 @@ def test_threads_that_store_a_partial_tile_leave_the_tensor_memory_free() -> Non
         bound = _product._bind_isolated((x, y, out))
         spec = bound.config_spec
         values = {
-            **spec.default_config().config,
+            **spec.autotune_reference_config().config,
             "block_sizes": [128, 32, 128],
             "pid_type": "persistent_interleaved",
             "tcgen05_persistence_model": "static_persistent",
@@ -443,7 +495,7 @@ def test_whole_cache_lines_and_narrow_outputs_keep_the_tuned_tiles() -> None:
     # 16-bit operands: the tiles of ``cute_product_tile`` are more seeds for the search.
     for sizes, tile in (
         ((1024, 1024, 1024), [128, 128, 64]),
-        ((4096, 16, 4096), [64, 8, 128]),
+        ((8192, 16, 4096), [64, 16, 128]),
     ):
         spec = _bound(torch.bfloat16, *sizes).config_spec
         assert spec.default_config().config["block_sizes"] == tile, sizes
@@ -463,7 +515,7 @@ def test_whole_cache_lines_and_narrow_outputs_keep_the_tuned_tiles() -> None:
         ((960, 1984, 1280), (2, 256, 128, 64, 1), 8),
         # Too few columns for a pair on a quarter of the SMs, and one CTA where a pair would
         # take as long.
-        ((704, 384, 2048), (1, 64, 32, 64, 1), 12),
+        ((704, 384, 512), (1, 64, 32, 64, 1), 8),
         ((320, 1664, 64), (1, 64, 64, 64, 1), 2),
     ],
     ids=str,
@@ -760,7 +812,8 @@ def test_untuned_products_in_whole_cache_lines_match_eager(
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=str)
 # (M x N x K, each of which has a tile, a load or a store of its own for one of the dtypes:
 # copied columns, whole and partial steps of K, pairs that clip the last tiles beside a
-# partial step, rows that threads store, and fewer rows than a tile has.)
+# partial step, rows that threads store, and fewer rows than a tile has. The CTAs of a
+# cluster share the K of ``_FEW_TILES``.)
 @pytest.mark.parametrize(
     "sizes",
     [
@@ -774,6 +827,7 @@ def test_untuned_products_in_whole_cache_lines_match_eager(
         (8, 72, 64),
         (33, 48, 100),
         (48, 1000, 256),
+        *_FEW_TILES,
     ],
 )
 def test_untuned_products_match_eager(

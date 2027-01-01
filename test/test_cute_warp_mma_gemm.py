@@ -2813,6 +2813,7 @@ def test_a_gemm_kept_plain_has_the_swapped_tile_as_its_default() -> None:
             assert default[key] == value, (shape, key)
 
 
+@without_product_tile_default()
 def test_a_gemm_without_the_swapped_tile_binds_swapped() -> None:
     # The swapped seeds are built once the surface is registered, behind
     # gates of their own.  A GEMM that would have none stays with the
