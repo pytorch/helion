@@ -737,8 +737,8 @@ def test_a_config_is_not_refused_for_later_barriers() -> None:
 
 
 def test_a_scan_keeps_its_order_rather_than_later_barriers() -> None:
-    # A barrier between the loads of a tile and a store ahead of a scan stands in the way of
-    # a pass of its own for that store, which a loop has without it.
+    # Such a barrier between the loads of a tile and a store ahead of a scan stands in the
+    # way of a pass of its own for that store, which a loop has without it.
     kernel = helion.kernel(updates_twice, backend="cute")
     bound = cpu_bind(kernel, (torch.empty(8, 4),) * 3)
     config, policy = bound.config_spec.default_config(), CuteRegeneration()

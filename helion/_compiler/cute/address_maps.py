@@ -549,7 +549,9 @@ class AddressMaps:
     constants, ``axis_sizes`` the launch thread count along each axis,
     ``grid`` the launch's CTA count along each axis where it is known and
     ``carried`` the names whose value a loop around the body carries, which
-    their definition ahead of the loop does not give.
+    their definition ahead of the loop does not give.  A loop around the body
+    (``outer_loops``) counts as beginning at one place for all threads, unless
+    ``starts_differ``.
     """
 
     def __init__(
@@ -563,6 +565,7 @@ class AddressMaps:
         loaded: Iterable[str],
         constants: Mapping[str, int],
         outer_loops: Sequence[ast.For] = (),
+        starts_differ: bool = False,
         loads: Mapping[str, Load] | None = None,
         written: Iterable[str] = (),
         carried: Iterable[str] = (),
@@ -599,6 +602,10 @@ class AddressMaps:
         # its iterations, and for itself within one.
         self._variables: dict[sympy.Symbol, _Variable] = {}
         self.iteration_values: dict[sympy.Symbol, sympy.Expr] = {}
+        # With ``starts_differ``: where a loop around the body begins, if that can be
+        # another place on each thread.  Its variable is that plus the steps since then,
+        # and ``uniform_symbol`` stands for these.
+        self._starts: dict[str, tuple[ast.expr, _Local]] = {}
         # The variables of the loops inside the body's own statements.
         self.body_loops: set[str] = set()
         # The values the translation does not know, one variable each
@@ -653,6 +660,8 @@ class AddressMaps:
         for name, loop, local in around:
             symbol = iteration_symbol(name)
             variable = self._model_loop(loop, local, symbol)
+            if starts_differ and name not in self.body_loops:
+                variable = self._from_its_start(name, loop, local, symbol) or variable
             if name in self.body_loops:
                 known[loop_symbol(name)] = dataclasses.replace(
                     variable, value=loop_symbol(name), count=None
@@ -824,6 +833,28 @@ class AddressMaps:
         )
         return _Variable(value, count, int(start) < 0, plain=plain)
 
+    def _from_its_start(
+        self, name: str, loop: ast.For, local: _Local, symbol: sympy.Symbol
+    ) -> _Variable | None:
+        """The steps that ``loop``, around the body, has made, if its threads can begin at
+        different places (``_starts``)."""
+        arguments = self._loop_arguments(loop, local)
+        if arguments is None or len(arguments) == 1:
+            return None
+        start = arguments[0]
+        if start is None or start.free_symbols.isdisjoint(
+            {*self.unknowns, *map(thread_symbol, self.axis_sizes)}
+        ):
+            return None
+        self._starts[name] = cast("ast.Call", loop.iter).args[0], local
+        step = arguments[2] if len(arguments) > 2 else sympy.Integer(1)
+        if step is None or not step.is_Integer or int(step) <= 0:
+            return _Variable(
+                symbol, self.trip_count(loop), signed=True, grows=False, plain=False
+            )
+        steps = sympy.Mul(step, symbol)
+        return _Variable(steps, self.trip_count(loop), signed=False, plain=False)
+
     def _is_literal(self, node: ast.expr) -> bool:
         """Whether ``node`` is a number in [0, 2**31) as it stands: a literal or a
         block-size constant, in casts to 32 or 64 bits or not.  What arithmetic makes
@@ -991,6 +1022,17 @@ class AddressMaps:
             return sympy.Integer(node.value)
         if isinstance(node, ast.Name):
             return self._name(node.id, local, active, bounded)
+        if isinstance(node, ast.IfExp) and self._starts:
+            # An index that may count from the end, ``... if k < 0 else k``.  (The rounds
+            # without ``starts_differ`` keep the barriers that they have for it.)
+            match node.test:
+                case ast.Compare(
+                    left=index, ops=[ast.Lt()], comparators=[ast.Constant(value=0)]
+                ):
+                    value = self._translate(index, local, active, bounded)
+                    if value is not None and self._nonnegative(value):
+                        return self._translate(node.orelse, local, active, bounded)
+            return None
         if isinstance(node, ast.UnaryOp):
             operand = self._translate(node.operand, local, active, bounded)
             if operand is None:
@@ -1204,13 +1246,18 @@ class AddressMaps:
         if name in self._reassigned:
             self._approximates |= _Approximation.VALUE
         variable = self._variables.get(loop_symbol(name))
-        if variable is not None:
+        if variable is not None and name not in self._starts:
             return variable.value
         uniform = uniform_symbol(name)
         if uniform in self.iteration_values:
             # The variable of a loop around the body: one value within an
             # iteration, whatever defined the name before the loop.
-            return uniform
+            if name not in self._starts:
+                return uniform
+            begin = self._translate(
+                *self._starts[name], active | self._reassigned | {name}, frozenset()
+            )
+            return None if begin is None else sympy.Add(begin, uniform)
         if name in self.carried:
             return None
         if name in self.loaded:

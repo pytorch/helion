@@ -1542,6 +1542,70 @@ def test_barrier_pass_untags_a_read_after_write_barrier_it_counts_on(
     assert (getattr(barrier, HELION_RAW_BARRIER_TENSORS_ATTR, None) is None) is gathered
 
 
+def test_barrier_pass_keeps_the_tag_if_its_own_barrier_orders_the_pair() -> None:
+    """The stores of ``a`` get a barrier of their own, which orders them in the next
+    iteration, too.  So the one ahead of the load keeps its tag, and a later pass can take
+    it out of the loop (``hoist_reload_barriers``)."""
+    body: list[ast.AST] = ast.parse(
+        "cute.arch.sync_threads()\n"
+        "g = (d.iterator + tile_offset_2).load()\n"
+        "(a.iterator + 0).store(0)\n"
+        "(a.iterator + indices_1).store(v)\n"
+    ).body
+    setattr(body[0], HELION_RAW_BARRIER_TENSORS_ATTR, frozenset({"d"}))
+    add_thread_barriers(
+        body,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=ast.parse(
+            "indices_1 = tile_offset_1 + cutlass.Int32(cute.arch.thread_idx()[0])"
+        ).body,
+        masks=frozenset(),
+        loop_variables=frozenset({"tile_offset_2"}),
+    )
+    tags = [
+        getattr(node, HELION_RAW_BARRIER_TENSORS_ATTR, None)
+        for node in body
+        if is_barrier(node)
+    ]
+    assert tags == [frozenset({"d"}), None], [ast.unparse(node) for node in body]
+
+
+def test_last_barrier_round_asks_for_a_pair_across_iterations_behind_a_load() -> None:
+    """The threads past the end of the tile over ``e`` store the 9.  The barrier of the load
+    does not order it behind the 6 of the iteration before, as a later pass can take it out
+    of the loop.  The one that the stores of ``out`` need would, so the nest gets none."""
+    body: list[ast.AST] = ast.parse(
+        "(out.iterator + 0).store(6)\n"
+        "(out.iterator + c).store(7)\n"
+        "cute.arch.sync_threads()\n"
+        "v = (ids.iterator + e).load() if mask else 0\n"
+        "if not v:\n"
+        "    (a.iterator + 0).store(9)\n"
+        "(a.iterator + tile_offset_2).store(6)\n"
+    ).body
+    setattr(body[2], HELION_RAW_BARRIER_TENSORS_ATTR, frozenset({"ids"}))
+    text = [ast.unparse(node) for node in body]
+    add_thread_barriers(
+        body,
+        [],
+        rename_groups={},
+        axis_sizes={0: 8, 1: 8},
+        definitions=ast.parse(
+            "c = tile_offset_1 + cutlass.Int32(cute.arch.thread_idx()[0])\n"
+            "e = tile_offset_2 + cutlass.Int32(cute.arch.thread_idx()[1])\n"
+            "mask = e < 13"
+        ).body,
+        masks=frozenset({"mask"}),
+        loop_variables=frozenset({"tile_offset_2"}),
+        outer_dims=True,
+        tile_masks=frozenset({"mask"}),
+    )
+    assert [ast.unparse(node) for node in body] == text
+    assert getattr(body[2], HELION_RAW_BARRIER_TENSORS_ATTR) == frozenset({"ids"})
+
+
 @pytest.mark.parametrize(
     ("config", "loop"),
     [(_THREE_LOOPS_SCALAR_CONFIG, "lane_1"), (_THREE_LOOPS_CONFIG, "lane_0")],

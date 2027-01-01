@@ -72,6 +72,7 @@ from ..persistent_branch_vec import _binding_write_roots
 from ..register_tile_admission import RegisterTileOptions
 from ..register_tile_admission import RegisterTileUnsupported
 from ..scalar_integer import _pointer_root_name
+from .barriers import take_back_outer_barriers
 from .markers import _CUTE_THREAD_VARYING_INTRINSICS
 from .markers import _CUTE_UNIFORM_GLOBAL_NAMES
 from .markers import _HELION_LANE_REDUCE_MARKER
@@ -94,6 +95,7 @@ from .markers import _is_lane_reduce_marker_assign
 from .markers import _LaneReduceMarker
 from .markers import _literal_lane_loop_extent
 from .markers import _static_lane_loop_extent
+from .markers import is_outer_barrier
 from .owner_guards import _atomic_pointer_and_value
 from .owner_guards import _bound_names
 from .owner_guards import _guard_loop_stores
@@ -170,7 +172,14 @@ def split_lane_loop_reductions(
     from fewer names than ``uniform_names``.  ``uniform_names`` (the kernel
     arguments, the preamble's scalars) also seed the scalar rule that alone
     proves a loop's iterator (``_uniform_names_within``).
+
+    Without ``cta_uniform`` the caller places the result under a condition of
+    its own, so some threads may not come to a barrier in ``body``.  Those of
+    the last round of the barrier pass go then, from a body without markers,
+    too (``take_back_outer_barriers``).
     """
+    if not cta_uniform:
+        take_back_outer_barriers(body)
     if not any(_find_lane_reduce_call(stmt) is not None for stmt in body):
         return body
     if every_thread_names is None:
@@ -2096,7 +2105,10 @@ def _walks_an_unrolled_masked_row(lane_var: str) -> bool:
     cannot predicate it: the config is refused and normalization's chunked
     row is rendered instead
     (``ConfigSpec.warn_wide_persistent_rows_refused``).  The unrolled form
-    with the barrier between the passes has not been run on a device."""
+    with the barrier between the passes has not been run on a device.
+
+    Only a barrier that the last round of the barrier pass has put into a loop
+    of its own stays (``_guard_loop_stores``).  That form has run on a device."""
     try:
         lanes = DeviceFunction.current().cute_state.lanes
     except NoCurrentFunction:
@@ -2989,9 +3001,15 @@ def _lane_write_roots(
     later lane's read only a write that a statement left in the lane loop
     makes, whose storage it names, or one that would race with the first
     lane's read.
+
+    A barrier that only the last round of the barrier pass asks for
+    (``is_outer_barrier``) is accepted anywhere.  Without that round the
+    guard is lifted to the same place, so the lift gives the code that it
+    gives without the barrier, and the barrier.
     """
     roots: set[str] = set()
     iterators: set[int] = set()
+    barriers: set[int] = set()
     for node in (node for statement in statements for node in ast.walk(statement)):
         if (
             isinstance(node, ast.For)
@@ -2999,6 +3017,8 @@ def _lane_write_roots(
             and call_path_str(node.iter.func) in _LOOP_ITERATORS
         ):
             iterators.add(id(node.iter))
+        if is_outer_barrier(node):
+            barriers.add(id(cast("ast.Expr", node).value))
         if isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(
             node.ctx, (ast.Store, ast.Del)
         ):
@@ -3008,7 +3028,7 @@ def _lane_write_roots(
             if target is None:
                 return None
             roots.update(target)
-        if not isinstance(node, ast.Call) or id(node) in iterators:
+        if not isinstance(node, ast.Call) or id(node) in iterators | barriers:
             continue
         if in_branch and (
             call_path_str(node.func) == _HELION_LANE_REDUCE_MARKER
@@ -3070,7 +3090,8 @@ def _lift_lane_invariant_if(
     (``_guard_read_roots``).  Read storage, nothing left in the loop may
     write under a name that may alias it (``tensor_roots_may_alias`` over
     ``proven_disjoint_tensor_pairs``), write storage it does not name or
-    order another thread's write before the read (``_lane_write_roots``).
+    order another thread's write before the read (``_lane_write_roots``), but
+    for a barrier that only the last round of the barrier pass asks for.
 
     The branches named in ``unlooped`` (``"body"``, ``"orelse"``) run without
     the lane loop and without the statements of the loop body at the

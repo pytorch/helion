@@ -33,13 +33,16 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute.lane_loops.markers import HELION_BARRIER_ROUND_ATTR
 from helion._compiler.cute.lane_loops.markers import HELION_LANE_CARRY_ATTR
 from helion._compiler.cute.lane_loops.markers import _create_lane_loop
 from helion._compiler.cute.lane_loops.markers import _lane_reduce_marker_expr
+from helion._compiler.cute.lane_loops.markers import _Round
 from helion._compiler.cute.lane_loops.split import _lane_invariant_tail_after_consume
 from helion._compiler.cute.lane_loops.split import _lane_invariant_tail_order
 from helion._compiler.cute.lane_loops.split import _stores_for_accumulate_pass
 from helion._compiler.cute.lane_loops.split import split_lane_loop_reductions
+from helion._compiler.cute.lane_loops.statements import is_barrier
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -1075,6 +1078,43 @@ def test_a_body_its_caller_runs_on_some_threads_refuses_the_barrier() -> None:
     # of its own.
     with pytest.raises(exc.BackendUnsupported, match=_NOT_EVERY_THREAD):
         _split([_read_back_loop()], cta_uniform=False)
+
+
+def _loop_with_a_barrier_beside_a_sum(asked: _Round) -> ast.For:
+    loop = _lane_loop(
+        _ROW_LOAD,
+        f"total = {_lane_marker('row')}",
+        "for j in range(2):",
+        "    cute.arch.sync_threads()",
+        "    (out.iterator + j).store(total)",
+    )
+    (barrier,) = filter(is_barrier, ast.walk(loop))
+    setattr(barrier, HELION_BARRIER_ROUND_ATTR, asked)
+    return loop
+
+
+@pytest.mark.parametrize("cta_uniform", [True, False])
+def test_a_barrier_in_a_loop_beside_a_sum_is_refused(cta_uniform: bool) -> None:
+    with pytest.raises(exc.BackendUnsupported, match="containing sync_threads"):
+        _split(
+            [_loop_with_a_barrier_beside_a_sum(_Round.NEWER)], cta_uniform=cta_uniform
+        )
+
+
+@pytest.mark.parametrize("beside_a_sum", [True, False])
+@pytest.mark.parametrize("cta_uniform", [True, False])
+def test_a_barrier_of_the_last_round_stays_if_every_thread_comes_to_it(
+    cta_uniform: bool, beside_a_sum: bool
+) -> None:
+    """That round refuses nothing, so where some threads may not, its barriers go."""
+    (ahead,) = ast.parse("cute.arch.sync_threads()").body
+    setattr(ahead, HELION_BARRIER_ROUND_ATTR, _Round.OUTER)
+    body: list[ast.AST] = [ahead]
+    if beside_a_sum:
+        body.append(_loop_with_a_barrier_beside_a_sum(_Round.OUTER))
+    barriers = len(body) if cta_uniform else 0
+    code = "\n".join(map(ast.unparse, _split(body, cta_uniform=cta_uniform)))
+    assert code.count("cute.arch.sync_threads()") == barriers, code
 
 
 def _branch_in_a_loop(first: str, last: str) -> tuple[ast.For, ast.If]:

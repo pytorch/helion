@@ -27,6 +27,7 @@ from .lane_loops.markers import _HELION_LANE_REDUCE_MARKER
 from .lane_loops.markers import _is_lane_reduce_marker_assign
 from .lane_loops.markers import _literal_lane_loop_extent
 from .lane_loops.markers import _static_lane_loop_extent
+from .lane_loops.markers import is_outer_barrier
 from .lane_loops.owner_guards import _is_atomic_call
 from .lane_loops.owner_guards import _is_isolated_store_statement
 from .lane_loops.owner_guards import _memory_write_calls
@@ -933,6 +934,10 @@ def _unclassified_accesses(
     and a subscript read (with ``writes``, write) whose base is no name
     (``aliases[0][col]``) unless it reads metadata.
 
+    A barrier that only the last round of the barrier pass asks for is no access
+    either (``is_outer_barrier``): it stays between the two stores that it orders.  One
+    of an earlier round still counts as one, and the nest is declined for it.
+
     The scalar fallback of a load marker (``_marker_fallback_loads``) counts
     as such an access unless ``marker_fallbacks`` says the caller resolves it
     with its marker.  The passes of the two-nest interchange do not, so they
@@ -940,6 +945,11 @@ def _unclassified_accesses(
     ``serial_loop_outside_lanes_keeps_memory`` proves the single nest that
     takes it."""
     known = {id(call) for call in [*_memory_load_calls(node), *_write_calls(node)]}
+    known.update(
+        id(cast("ast.Expr", child).value)
+        for child in ast.walk(node)
+        if is_outer_barrier(child)
+    )
     if marker_fallbacks:
         known.update(id(call) for call in _marker_fallback_loads(node))
     context = ast.Store if writes else ast.Load

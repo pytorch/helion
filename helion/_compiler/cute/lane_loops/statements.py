@@ -63,6 +63,7 @@ from ..cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from ..packet_access import match_packet_access
 from ..reduce_call import CLUSTER_REDUCES
 from .markers import _HELION_LANE_REDUCE_MARKER
+from .markers import HELION_BARRIER_ROUND_ATTR
 from .markers import _find_lane_reduce_call
 from .markers import _is_lane_reduce_marker_assign
 from .markers import _LaneReduceMarker
@@ -384,9 +385,6 @@ def _assigns_a_collective_reduce(node: ast.AST) -> bool:
 
 
 _BARRIER_CALL = "cute.arch.sync_threads"
-# On a barrier, and on a statement that needs one ahead of it: the round of the barrier
-# pass that asks for it (``barriers._Round``), unless that is the first one.
-HELION_BARRIER_ROUND_ATTR = "_helion_barrier_round"
 # On such a statement: the place of its root loop in the kernel, if the round is the one for
 # the axes that a later loop claims.
 HELION_LATER_ROOT_ATTR = "_helion_later_root"
@@ -402,7 +400,7 @@ def is_barrier(node: ast.AST) -> bool:
 
 
 def _added_barrier(node: ast.AST) -> bool:
-    """Whether ``node`` is a barrier that the first round (``barriers._Round``) does not ask for.
+    """Whether ``node`` is a barrier that the first round (``_Round``) does not ask for.
 
     The loop around it stays the statement that it is without the barrier::
 

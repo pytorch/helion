@@ -51,6 +51,7 @@ from .markers import _CUTE_THREAD_VARYING_INTRINSICS
 from .markers import _int_literal
 from .markers import _is_lane_reduce_marker_assign
 from .markers import _LaneReduceMarker
+from .markers import is_outer_barrier
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -630,7 +631,11 @@ def _guard_loop_stores(
     before it.  A name that an earlier trip of a loop assigned, or a loop inside,
     has no thread axes known here: a store that reads one is not judged, nor a nest
     whose trips depend on the thread.  The values that a packet collects in a list
-    (``values.append(v)``) carry their axes to the list."""
+    (``values.append(v)``) carry their axes to the list.
+
+    A barrier in the nest is refused, but for one that only the last round of the barrier
+    pass asks for (``_Round.OUTER``), which refuses nothing.  Each thread comes to that one:
+    the pass places none where some may not."""
     collected: dict[str, set[int]] = {}
 
     def walk(
@@ -641,6 +646,9 @@ def _guard_loop_stores(
     ) -> list[ast.stmt] | None:
         result: list[ast.stmt] = []
         for stmt in body:
+            if is_outer_barrier(stmt):
+                result.append(stmt)
+                continue
             reads = set(ReadWrites.from_ast(stmt).reads)
             writes = set(ReadWrites.from_ast(stmt).writes)
             if isinstance(stmt, ast.For):

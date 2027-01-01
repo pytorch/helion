@@ -10282,6 +10282,60 @@ inputs with two seeds, six element layouts and three loop layouts.
   there, and the others by
   `test/test_cute_loop_lengths.py::test_a_kernel_gets_no_new_barrier_that_can_hang_it`.
 
+## cute-races-on-an-outer-dim-where-no-barrier-can-stand
+
+- Area: CuTe backend, two accesses to one element of which one is a store. What
+  decides on one of them, or on where it is, is an element of an outer dim of a tile
+  over several (`c` of `for c, d in hl.tile([64, 4])`) or the variable of a loop that
+  begins at another place on each thread (`hl.grid(c.index, c.index + 2)`). And no
+  block-wide barrier can stand between the two:
+  - in a branch or loop that some threads may skip,
+  - in a kernel that one more barrier can hang (`another_barrier_can_hang`),
+  - in two lanes of one thread,
+  - in a loop with a reduction over the lanes of its threads, for two iterations,
+    or if the barrier cannot stand behind the reduction (`_defer_past_lane_reduces`),
+  - in a loop with another placeholder that a later pass fills in, such as
+    `_helion_pending_collective_mma`.
+
+  Nor does the pass place any in a nest where the second access of such a pair is a store of
+  a thread without an element, or reads one. An element decides on the store, and it lacks
+  the mask of a tile that may end ahead of its threads, as
+  `hl.tile([13, 4], block_size=[16, 4])` does (`stored_past_the_end`).
+- What is wrong: the threads make the two in any order, and nothing says so. The
+  barrier pass places what it can for the outer dims and refuses nothing for
+  them (`_add_barriers` in `helion/_compiler/cute/lane_loops/nest_check.py`).
+
+  ```python
+  for i in hl.grid(a.size(0)):
+      for c, d in hl.tile([64, 4], block_size=[64, 4]):
+          if x[0, d] > 0:
+              a[i] = 6
+              if ids[c] > 0:
+                  a[i] = 9
+  ```
+
+  With ones in `x`, a one in `ids[5]` and zeros elsewhere in `ids`, each of 512
+  `a[i]` should end as 9. On a B200 the untuned config left a 6 in all of them,
+  in each of 100 launches. As `for d, c in hl.tile([4, 64])`, where `c` is the
+  inner dim, the kernel is refused.
+- Since: on `main` when the entry was added. Before the pass knew the outer
+  dims, such a pair had no barrier in any place.
+- Why deferred: a refusal takes kernels that are right, as one where every
+  thread passes both tests. Nothing here can tell those apart, and they
+  compile today. An order takes a branch that ends at the barrier and a second
+  one on the same condition behind it.
+  The store of a thread without an element is wrong by itself. As long as it is made,
+  a barrier would only make it the last one in each launch: with `if ids[c] < 1`, no
+  such `c` and a tile of 13 in 16 threads, `a[i]` ended as 6 in 60 of 60 launches on a
+  B200 without the barrier, and as 9 in 60 of 60 with it.
+  The pass does not ask whether a zero passes the test, as it does not with `ids[c] > 0`.
+  Nor does it ask where in the nest a barrier would stand. So such a nest keeps all the
+  races that it had.
+- Pinned by: three tests,
+  `test/test_cute_outer_dims_of_a_tile.py::test_a_kernel_without_a_place_for_the_barrier_stays_as_it_is`,
+  `::test_a_store_that_a_thread_without_an_element_can_make_takes_no_barrier` and
+  `::test_a_barrier_of_a_load_still_leaves_such_a_nest`.
+
 ## cute-two-updates-where-no-barrier-can-stand
 
 - Area: CuTe backend, two atomics on one element that do not commute, such
@@ -10805,30 +10859,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   and a refusal takes kernels that are right, such as one that uses
   `a[:, :4]` and `a[:, 4:]`. The walk, the thread barriers and the lane
   loops would have to compare where two views lie in the storage.
-- Pinned by: none.
-
-## cute-iterations-that-scatter-to-one-place-left-unordered
-
-- Area: CuTe backend, a loop of the device whose later iterations store to
-  places that the data picks and that earlier ones stored to.
-- What is wrong: with `loop_orders=[[1, 0]]` for the inner loop no barrier
-  stands between two iterations, so a slow thread can store an earlier row
-  over a later one. The last row should win:
-
-  ```python
-  for b in hl.tile(256, block_size=1):  # x and cols: 256 x 16 x 60
-      for i, j in hl.tile([16, 60], block_size=[1, 64]):
-          hl.store(out, [b.index[:, None], cols[b, i, j]], x[b, i, j])
-  ```
-
-  On a GB300, 6 of 200 launches were wrong with a permutation of the columns
-  in each row, in up to 17 of 15,360 elements. In the order `[0, 1]`, which
-  has a barrier behind the loop over the columns, and on Triton, all were
-  right.
-- Since: on `main` when the entry was added.
-- Why deferred: a store at an index that the data picks would wait for every
-  thread in each iteration, also where the places never repeat, as in most
-  scatters. Only timings can judge that.
 - Pinned by: none.
 
 ## cute-serial-scan-copy-depends-on-an-inner-lane
