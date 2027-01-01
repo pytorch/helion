@@ -4516,6 +4516,57 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
                 self.compile(fn, *args, tol=1e-4, backend="cute")
 
     @needs_native_matmul
+    def test_a_shared_matrix_beside_a_batch_of_them(self):
+        def fn(x, w, b):
+            y = x * 0.5
+            return y @ w.t(), y @ b
+
+        for dtype in (torch.float32, torch.bfloat16):
+            # Integers, so that each sum of the products is exact.
+            x, w, b = (
+                torch.randint(-4, 5, size, device=DEVICE).to(dtype)
+                for size in ((2, 76, 129), (128, 76), (2, 76, 128))
+            )
+            for backend in ("cute", "triton"):
+                with self.subTest(backend=backend, dtype=dtype):
+                    self.compile(fn, x.mT, w, b, tol=0, backend=backend)
+
+    @needs_native_matmul
+    def test_products_of_a_batch_whose_rows_have_gaps(self):
+        # Inductor merges the loops of x @ w to [24, 5], as all matrices of this x read
+        # w. With a v for each matrix, also one that is computed from its number, the
+        # kernel of both products keeps the loop over the matrices.
+        def fn(x, w, v):
+            x = x[..., :4]
+            return x @ w, x @ v
+
+        def pairs(x, w, v):
+            return fn(x, w, v.repeat_interleave(2, 0))
+
+        def numbered(x, w, v):
+            number = torch.arange(6, dtype=v.dtype, device=v.device)[:, None, None]
+            return fn(x, w, number.expand(6, 4, 5))
+
+        # All products are exact in BF16.
+        x, w, v, half, shared = (
+            randn(*size).sign()
+            for size in ((6, 4, 6), (4, 5), (6, 4, 5), (3, 4, 5), (4, 5))
+        )
+        for program, other, tiles in (
+            (fn, v, "[6, 4, 5]"),
+            (pairs, half, "[6, 4, 5]"),
+            (numbered, v, "[6, 4, 5]"),
+            (fn, shared, "[24, 5]"),
+        ):
+            for backend in ("cute", "triton"):
+                with self.subTest(program=program, v=other.shape, backend=backend):
+                    sources = self.compile(program, x, w, other, tol=0, backend=backend)
+                    # (CuTe stores the numbers first.)
+                    (products,) = (s for s in sources if "mm(" in s)
+                    self.assertIn(f"hl.tile({tiles})", products)
+                    self.assertEqual(products.count("mm("), 2)
+
+    @needs_native_matmul
     def test_dot_axes_follow_the_output(self):
         # The dot's rows are the axis the output's store scales by its row stride,
         # whatever the operands load: ones_like(a) @ b keeps its rows on tile_y.

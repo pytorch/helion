@@ -629,11 +629,31 @@ class HelionScheduling(SIMDScheduling):
         corrections (it no longer knows the index is non-negative), and the
         backend does not see that consecutive tile_x are consecutive addresses,
         so its loads do not vectorize. A schedule with a matmul keeps
-        Inductor's tiling unless it dropped a unit axis (dot_layouts()) or
-        loop merging flattened the matrix axes."""
+        Inductor's tiling unless it dropped a unit axis (dot_layouts()), loop
+        merging flattened the matrix axes, or the tiling is that of y @ w while
+        y @ b behind it has a matrix of b for each matrix of y."""
         inductor_tiling, scores = super().get_tiling_and_scores(
             node_schedule, numel, reduction_numel, coalesce_analysis
         )
+        # Inductor tiles the kernel as its first product indexes the output. For y @ w,
+        # y @ b with one w for all matrices of y, that is one matrix of rows and
+        # columns, in which the rows of all matrices of y follow each other. If each
+        # has a matrix of b to itself, there is no tile of b in it:
+        #     in2[tile_y.index // 129, tile_r, tile_x]
+        # With one b for all of them there is, and an MMA tile spans rows of several.
+        for node in node_schedule:
+            if not (isinstance(node, SchedulerNode) and has_dot(node)):
+                continue
+            ranges, _ = node.get_ranges()
+            grid = cls.create_tiling(ranges, [reduction_numel])
+            if len(grid) <= len(inductor_tiling):
+                continue
+            matrix, rows, *_ = node._body.iter_vars
+            if any(
+                index.has(matrix) and not index.has(rows)
+                for index in node._body.indexing_exprs.values()
+            ):
+                inductor_tiling = grid
         for node in node_schedule:
             if isinstance(node, BaseSchedulerNode) and (layouts := dot_layouts(node)):
                 ((rows_on_x, shape),) = layouts
