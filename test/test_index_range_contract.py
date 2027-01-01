@@ -241,17 +241,19 @@ class _Contract:
                 continue
             actual, lanes = oracle._full(found)
             lanes = lanes & (actual >= 0) & (actual < size)
-            end = item.hi if item.cap is None else sympy.Min(item.hi, item.cap)
-            lo, end = (
-                oracle._aligned(
-                    np.broadcast_to(self.concrete(e, values), (self.points.count,)),
-                    actual.ndim - 1,
+            held = np.zeros_like(lanes)
+            for way in item.ways:
+                lo, end = (
+                    oracle._aligned(
+                        np.broadcast_to(self.concrete(e, values), (self.points.count,)),
+                        actual.ndim - 1,
+                    )
+                    for e in (way.lo, way.end)
                 )
-                for e in (item.lo, end)
-            )
-            if not np.all(~lanes | ((actual >= lo) & (actual < end))):
+                held |= (actual >= lo) & (actual < end)
+            if not np.all(~lanes | held):
                 self.fail(
-                    f"{node.name} dim {position}: {item} misses {actual[lanes & ((actual < lo) | (actual >= end))][:4]}"
+                    f"{node.name} dim {position}: {item} misses {actual[lanes & ~held][:4]}"
                 )
             self.checked["dims"] += 1
 

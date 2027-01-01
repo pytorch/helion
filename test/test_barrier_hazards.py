@@ -897,6 +897,80 @@ def _pair() -> tuple[torch.Tensor, torch.Tensor]:
     return torch.randn(32, 128), torch.randn(32, 128)
 
 
+def _stores_a_row_from_the_end(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``x[i - 4]`` is row ``i`` of four, and other threads stored what this one loads."""
+    out = torch.empty_like(y)
+    for i in hl.grid(4):
+        for tx in hl.tile(256, block_size=256):
+            x[i - 4, tx] = y[i, tx]
+            out[i, tx] = hl.load(x, [i, tx.index + 64])
+    return out
+
+
+def _stores_a_row_from_the_end_of_a_loaded_range(
+    x: torch.Tensor, y: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """So it is where the loop starts at a loaded number: ``rows`` is (0, 4)."""
+    out = torch.empty_like(y)
+    for tx in hl.tile(256, block_size=256):
+        for row in hl.tile(rows[0], rows[1], block_size=8):
+            x[row.begin - 4, tx] = y[0, tx]
+            out[0, tx] = hl.load(x, [row.begin, tx.index + 64])
+    return out
+
+
+def _updates_a_row_twice_from_the_end(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Row -4 of four, and then row 0: the second tile loads what the first one stored."""
+    for tx in hl.tile(256, block_size=256):
+        for row in hl.tile(-4, 4, block_size=4):
+            v = hl.load(x, [row.begin, tx.index + 64])
+            x[row.begin, tx] = v + y[0, tx]
+    return x
+
+
+def _updates_a_row_twice_from_a_loaded_start(
+    x: torch.Tensor, y: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """The same with the -4 and the 4 in ``rows``."""
+    for tx in hl.tile(256, block_size=256):
+        for row in hl.tile(rows[0], rows[1], block_size=4):
+            v = hl.load(x, [row.begin, tx.index + 64])
+            x[row.begin, tx] = v + y[0, tx]
+    return x
+
+
+def _stores_rows_below_zero(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """The index of the grid itself is below zero."""
+    out = torch.empty_like(y)
+    for tx in hl.tile(256, block_size=256):
+        for i in hl.grid(-4, 0):
+            x[i, tx] = y[i, tx]
+            out[i, tx] = hl.load(x, [i, tx.index + 64])
+    return out
+
+
+def _stores_the_row_before(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Row ``2 * i - 1`` of eight is another one than row ``2 * i``, the last for 0, too."""
+    out = torch.empty_like(y)
+    for i in hl.grid(4):
+        for tx in hl.tile(256, block_size=256):
+            x[2 * i - 1, tx] = y[i, tx]
+            out[i, tx] = hl.load(x, [2 * i, tx.index + 64])
+    return out
+
+
+def _stores_even_rows_and_loads_odd_ones(
+    x: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """Both count from the end for the first ``i``."""
+    out = torch.empty_like(y)
+    for i in hl.grid(4):
+        for tx in hl.tile(256, block_size=256):
+            x[2 * i - 2, tx] = y[i, tx]
+            out[i, tx] = hl.load(x, [2 * i - 1, tx.index + 64])
+    return out
+
+
 # The arguments of the kernels that take other than one 32 x 128 tensor.
 _ARGS: dict[object, tuple[object, ...]] = {
     _gathers_and_updates: (torch.randn(64), torch.randint(0, 64, [32])),
@@ -910,6 +984,8 @@ _ARGS: dict[object, tuple[object, ...]] = {
     _writes_a_shifted_view: _pair(),
     _stores_reversed_every_other_iteration: (torch.randn(32, 64), torch.randn(32, 128)),
     _stores_two_slots: (torch.randn(32, 2, 128),),
+    _stores_the_row_before: (torch.randn(8, 320), torch.randn(4, 256)),
+    _stores_even_rows_and_loads_odd_ones: (torch.randn(8, 320), torch.randn(4, 256)),
     _stores_slots_through_a_zero_stride: (torch.randn(32, 2, 128),),
     _stores_shifted_column_blocks: (torch.randn(32, 512),),
     _stores_a_block_past_the_first: (torch.randn(32, 256),),
@@ -1106,6 +1182,25 @@ def _tma_code(fn: object, indexing: list[str], **config: object) -> str:
             "tl.store(x",
             "tl.load(x",
             (torch.randn(16, 64),),
+        ),
+        # A scalar index below zero, which counts from the end.
+        (
+            _stores_a_row_from_the_end,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(4, 320), torch.randn(4, 256)),
+        ),
+        (
+            _stores_rows_below_zero,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(8, 320), torch.randn(4, 256)),
+        ),
+        (
+            _updates_a_row_twice_from_the_end,
+            None,
+            "tl.load(x",
+            (torch.randn(4, 320), torch.randn(1, 256)),
         ),
         # Another iteration's loop index, and a window that begins elsewhere.
         (_reads_the_slot_the_last_iteration_stored, None, "tl.load(x", ()),
@@ -1343,6 +1438,9 @@ def test_a_torch_laid_out_allocation_takes_no_barrier(
         _reads_the_other_row_after_the_loop,
         # Another iteration's slot, whatever the index's spelling.
         _stores_a_slot_per_token,
+        # Rows that count from the end, and that no other access of the loop reaches.
+        _stores_the_row_before,
+        _stores_even_rows_and_loads_odd_ones,
     ],
 )
 def test_accesses_that_never_meet_take_no_barrier(fn: object) -> None:
@@ -1622,6 +1720,40 @@ def test_the_walk_meets_pending_accesses_in_issue_order() -> None:
     assert [(a.node, a.storage) for a in issued.accesses] == [
         (node, storage) for node in nodes[4:] for storage in (7, 3)
     ]
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize(
+    ("kernel", "rows", "before"),
+    [
+        # Row ``r - 4`` is stored, and then row ``r`` loaded.
+        (_stores_a_row_from_the_end_of_a_loaded_range, [0, 4], "tl.store(x"),
+        # The pass before stored the row.
+        (_updates_a_row_twice_from_a_loaded_start, [-4, 4], " in tl.range("),
+    ],
+)
+def test_rows_of_a_loaded_range_may_count_from_the_end(
+    kernel: object, rows: list[int], before: str
+) -> None:
+    # (On their own, as test_index_range_contract.py counts the tasks of the others.)
+    args = (torch.randn(4, 320), torch.randn(1, 256), torch.tensor(rows).int())
+    code = _code(kernel, args, block_sizes=[])
+    load = code.index("tl.load(x")
+    assert _BARRIER in code[code.rindex(before, 0, load) : load], code
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.cuda
+def test_a_row_stored_from_the_end_is_loaded_behind_its_store() -> None:
+    kernel = helion.kernel(
+        _stores_a_row_from_the_end,
+        config=helion.Config(num_warps=8),
+        static_shapes=True,
+    )
+    x = torch.zeros(4, 320, device=DEVICE)
+    y = torch.randn(4, 256, device=DEVICE)
+    out = kernel(x, y)
+    torch.testing.assert_close(out[:, :192], y[:, 64:], rtol=0, atol=0)
 
 
 @skipUnlessTritonBarriers

@@ -1881,7 +1881,14 @@ def _disjoint(
     each loop's count bounded by its anchors (``_Proofs.counted``): the
     opaque values cancel within one iteration; across two, the distance is
     the loop's steps (and the pair's ``masked`` anchors' bounds,
-    ``_Proofs.masked_anchors``)."""
+    ``_Proofs.masked_anchors``).  A scalar index that may be negative is
+    taken in both of its ways (``Range.ways``)."""
+    if first.from_end is not None or second.from_end is not None:
+        return all(
+            _disjoint(one, other, domain, proofs, masked)
+            for one in first.ways
+            for other in second.ways
+        )
     wraps = first.wraps is not None or second.wraps is not None
     return any(
         # pyrefly: ignore [unsupported-operation]

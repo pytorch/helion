@@ -933,7 +933,10 @@ def _entry_values(
         return None
     fake = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else None
     if not isinstance(fake, torch.Tensor):
-        return found
+        # A scalar below zero counts from the end, as the bound of a slice above.
+        values = found.values
+        counted = np.where(values < 0, values + size, values)
+        return dataclasses.replace(found, values=counted)
     return _tile_masked(evaluator, found, positions or tuple(fake.size()))
 
 
