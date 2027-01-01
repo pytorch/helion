@@ -34,10 +34,12 @@ from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.fx_passes import pad_mm
 from torch._inductor.fx_passes import post_grad as inductor_post_grad
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings
 from torch._inductor.lowering import make_pointwise
+from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops as inductor_ops
@@ -6591,6 +6593,21 @@ class TestBatchNormBackwardStaysWhole(TestCase):
         (source,) = helion_sources(with_sibling, *args)
         self.assertEqual(source.count("for tile_r in hl.tile(32768):"), 2)
         self.assertEqual(source.count("torch.sum("), 3)
+
+
+class TestFakeCuda(TestCase):
+    def test_no_product_is_timed_on_the_gpu_of_the_host(self):
+        # pad_mm asks for Triton first, which a host without a GPU has for no device.
+        # Here it goes on as on a host with one.
+        w, x = cuda_tensor(3581, 512), cuda_tensor(1024, 512)
+        with (
+            patch.object(pad_mm, "has_triton_for_device", lambda device: True),
+            patch.object(
+                benchmarker, "benchmark_gpu", side_effect=AssertionError("timed")
+            ),
+        ):
+            sources = helion_sources(F.linear, x, w)
+        self.assertIn("hl.tile([1024, 3581])", "".join(sources))
 
 
 if __name__ == "__main__":

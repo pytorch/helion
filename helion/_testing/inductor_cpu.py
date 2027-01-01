@@ -122,6 +122,7 @@ def fake_cuda() -> Iterator[None]:
     import torch._inductor.compile_fx as compile_fx
     import torch._inductor.constant_folding as constant_folding
     import torch._inductor.fx_passes.fuse_attention as fuse_attention
+    import torch._inductor.fx_passes.pad_mm as pad_mm
     from torch.utils._triton import has_triton
 
     run = constant_folding.ConstantFolder.run
@@ -156,6 +157,11 @@ def fake_cuda() -> Iterator[None]:
         mock.patch("torch.cuda.set_device", lambda *a, **k: None),
         mock.patch.object(constant_folding.ConstantFolder, "run", folding_on_cpu),
         mock.patch.object(fuse_attention, "_sfdp_init", lambda *a, **k: None),
+        # _should_pad() times a product with and without padding on the GPU of the
+        # host, so that the kernels of linear(x, w) with 3581 columns depend on it:
+        # rows of 3584 where the padded product runs faster. Without a GPU, pad_mm
+        # leaves before it. (force_shape_pad is read before it, too.)
+        mock.patch.object(pad_mm, "_should_pad", lambda *a, **k: False),
         # The Triton backend's hash, which Inductor puts in its autotune cache
         # key and in its Triton kernels' metadata: the real one asks Triton's
         # driver for the device, whose CUDA driver loads libcuda, which a host
