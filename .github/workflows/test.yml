@@ -631,6 +631,14 @@ jobs:
             # calls os._exit(1), which xdist reports as a crashed worker with
             # no traceback. Give it the same headroom as A10G.
             TIMEOUT=180
+          elif [[ "${{ matrix.alias }}" == "xpu" ]]; then
+            # Pushes to main run the slow tier, and on this runner its real
+            # autotune searches (test_full_effort_selection_runs,
+            # test_heuristic_search_modes_on_a_real_kernel) run past 60s and
+            # lose their worker the same way. Give them the same headroom,
+            # dump stacks before the limit, and list the slowest tests.
+            TIMEOUT=180
+            EXTRA_FLAGS="$EXTRA_FLAGS -o faulthandler_timeout=120 --durations=20"
           elif [[ "$HELION_BACKEND" == "cute" ]]; then
             # The CuTe shards run eight xdist workers on one B200 and the CuTe
             # CPU lanes one worker per CPU. Tests that take ~25s alone (the
