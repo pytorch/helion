@@ -1376,9 +1376,21 @@ class TestSupervisedWorker(TestCase):
                 self.addCleanup(_kill, pid)
             group.wait_any(0.05)
             self.assertEqual(group.running(), 3)
-            before = time.monotonic()
-            group.close()
-            self.assertLess(time.monotonic() - before, 2.5)
+            release_retired = process_utils.release_retired_supervisors
+
+            def release_after_discard() -> bool:
+                self.assertEqual(group._workers, [])
+                return release_retired()
+
+            with patch.object(
+                process_utils,
+                "release_retired_supervisors",
+                side_effect=release_after_discard,
+            ) as release:
+                before = time.monotonic()
+                group.close()
+                self.assertLess(time.monotonic() - before, 2.5)
+                release.assert_called_once_with()
         self.assertEqual(group._workers, [])
         for worker in workers:
             assert worker.outcome is not None
@@ -1386,7 +1398,12 @@ class TestSupervisedWorker(TestCase):
             assert_worker_released(worker)
         for pid in pids:
             self.assertTrue(_wait_gone(pid))
+        # close() bounds the final wait. A supervisor can still be
+        # reaping its worker when that worker is already gone.
+        self.assertTrue(process_utils.release_retired_supervisors(30))
         self.assertEqual(process_utils._retired_supervisors, [])
+        for worker in workers:
+            self.assertTrue(worker.close())
 
     def test_group_waits_for_news_of_any_worker(self) -> None:
         group = WorkerGroup()
