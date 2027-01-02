@@ -90,6 +90,7 @@ from .mpp_registers import register_split_runs
 from .msl_expr import DEVICE_BARRIER
 from .msl_expr import GLOBAL_SCOPE
 from .msl_expr import TEMPLATE_CALLS
+from .msl_expr import _cast
 from .msl_expr import is_atomic_add
 from .msl_phases import PHASE_NAMESPACE
 from .msl_reduction import REDUCTION_NAMESPACE
@@ -4094,6 +4095,7 @@ def select_masked_loads(
     uniform: frozenset[str],
     inside_slices: Mapping[str, frozenset[str]],
     lane_copies: frozenset[str],
+    narrow_loads: frozenset[str] = frozenset(),
 ) -> tuple[list[ast.stmt], set[str]]:
     """Rewrite each masked ``tl.load(buf + offset, mask, other)`` of a buffer
     in *candidates* to ``_helion_masked(tl.load(buf + (offset if mask else
@@ -4102,7 +4104,9 @@ def select_masked_loads(
     which keeps Metal from issuing loads together.  A load that carries its
     own in-bounds pointer (``INSIDE_LOAD``, a fragment operand's element
     with each masked position moved inside its dim) loads at that pointer
-    instead.
+    instead. For buffers in *narrow_loads*, the native launch proves that
+    every valid element offset fits a uint. Only narrow the offset when
+    selecting the whole address, never a position the mask still needs.
 
     Where the offset reads a full ``:`` slice of the buffer that no mask
     bounds, that index stays out of the select
@@ -4180,11 +4184,17 @@ def select_masked_loads(
             ) is not None:
                 safe = ast.BinOp(left=ptr.left, op=ast.Add(), right=moved)
             else:
+                # The native launch bounds these buffers, not the individual
+                # indices. Narrow only the final live offset, so Metal can use
+                # 32-bit address arithmetic without truncating the mask.
+                offset = ptr.right
+                if ptr.left.id in narrow_loads:
+                    offset = _cast("uint", offset)
                 safe = ast.BinOp(
                     left=ptr.left,
                     op=ast.Add(),
                     right=ast.IfExp(
-                        test=copy.deepcopy(mask), body=ptr.right, orelse=ast.Constant(0)
+                        test=copy.deepcopy(mask), body=offset, orelse=ast.Constant(0)
                     ),
                 )
             return ast.Call(

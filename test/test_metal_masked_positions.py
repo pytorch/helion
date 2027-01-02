@@ -15,10 +15,12 @@ import torch
 
 import helion
 from helion._compiler.metal import metal_jit
+from helion._compiler.metal.export import record_launches
 from helion._compiler.metal.lane_fold import INSIDE_SLICE_GLOBAL
 from helion._compiler.metal.msl_ast_walker import _masked_positions_moved
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import _load
+from helion._testing.metal import copy_intervals
 from helion._testing.metal import elementwise_add
 from helion._testing.metal import previous_rows
 from helion._testing.metal import render_code_and_msl
@@ -126,6 +128,39 @@ def test_scalar_selection_rechecks_a_warm_plan(monkeypatch: pytest.MonkeyPatch) 
     mod.shifted_copy(*apart)
     assert compiler.call_count == 3
     assert compiler.call_args.args[0] == guarded
+
+
+def test_wide_lanes_narrow_only_the_live_load_offset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    x = torch.empty(2, 7)
+    bounds = torch.tensor([[0, 7], [1, 6]])
+    config = helion.Config(block_sizes=[4], num_threads=[4])
+    mod, _, _ = _load(copy_intervals, (x, bounds), config, module_key="wide_loads")
+    narrow_lib, wide_lib = Mock(), Mock()
+    compiler = Mock(side_effect=[narrow_lib, wide_lib])
+    monkeypatch.setattr(torch.mps, "compile_shader", compiler)
+    # The same argument shape can bind a different backing storage. Model
+    # the uint boundary without allocating a multi-gigabyte buffer.
+    extent = metal_jit._extent
+    size = 2**32
+    monkeypatch.setattr(metal_jit, "_extent", lambda t: size if t is x else extent(t))
+    mod.copy_intervals(x, bounds)
+    size += 1
+    mod.copy_intervals(x, bounds)
+    mod.copy_intervals(torch.empty(15)[1:].view_as(x), bounds)
+    size -= 1
+    mod.copy_intervals(x, bounds)
+    assert compiler.call_count == 2
+    assert len(narrow_lib.method_calls) == len(wide_lib.method_calls) == 2
+    fast, wide = [call.args[0] for call in compiler.call_args_list]
+    assert "_helion_masked(x[(mask_1 ? static_cast<uint>(" in fast, fast
+    assert "static_cast<ulong>(offset_1)" in fast
+    assert "(indices_1 >= offset_1)" in fast and "(indices_1 < stop)" in fast
+    assert "_helion_masked(x[(mask_1 ? static_cast<uint>(" not in wide
+    # Captures do not have the native launch guard, even for a small example.
+    (launch,) = record_launches(mod.copy_intervals, (x, bounds), num_sm=16)
+    assert launch.source == wide
 
 
 def test_fresh_output_keeps_selection_without_launch_checks(

@@ -294,6 +294,18 @@ def elementwise_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=False)
+def copy_intervals(x: torch.Tensor, bounds: torch.Tensor) -> torch.Tensor:
+    """Copy each row's interval, leaving the other elements undefined."""
+    out = torch.empty_like(x)
+    for row in hl.grid(bounds.size(0)):
+        start = bounds[row, 0]
+        stop = bounds[row, 1]
+        for tile in hl.tile(start, stop):
+            out[row, tile] = x[row, tile]
+    return out
+
+
 @helion.kernel(backend="metal", static_shapes=True)
 def previous_rows(x: torch.Tensor) -> torch.Tensor:
     """Row t is x's row t - 1, 0 for t = 0: a load of a column tile under
