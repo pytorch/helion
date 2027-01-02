@@ -3649,7 +3649,7 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
 
 
 def propagate_types(func: HostFunction) -> None:
-    # Lock needed since patch.object(torch.SymInt.__index__, ...) is not thread safe
+    # It replaces functions of PyTorch for its time, which two threads cannot do at once.
     with compile_lock, func, enable_python_dispatcher():
         prop = _create_type_propagation(func)
         env = CompileEnvironment.current()

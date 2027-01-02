@@ -65,12 +65,10 @@ from typing import Any
 from typing import Callable
 from typing import NamedTuple
 from typing import cast
-from unittest.mock import patch
 
 import torch
 from torch.fx import Node
 from torch.fx.experimental import proxy_tensor
-from torch.fx.traceback import preserve_node_meta
 
 from ... import exc
 from ...language import _tracing_ops
@@ -81,6 +79,7 @@ from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
 from ..device_function import DeviceFunction
 from ..source_location import SourceLocation
+from ..source_location import nodes_have_locations
 from ._ast_pass_utils import rename_names
 from .attention_plan import FlexAuxBuffer
 from .attention_plan import FlexRegion
@@ -3710,15 +3709,7 @@ def build_flex_region(
     location = SourceLocation(
         code.co_firstlineno, 0, code.co_firstlineno, 0, fn.__name__, code.co_filename
     )
-    with (
-        preserve_node_meta(),
-        patch.object(
-            torch.fx.proxy,
-            "_COPY_META_FIELDS",
-            [*torch.fx.proxy._COPY_META_FIELDS, "location"],
-        ),
-        location,
-    ):
+    with nodes_have_locations(), location:
         module = proxy_tensor.make_fx(
             fn, decomposition_table=_get_custom_decomp_table()
         )(score, b, h, q_idx, kv_idx, *aux_tensors, *scalars)

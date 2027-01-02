@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import re
 import sys
 import threading
@@ -9,13 +10,15 @@ from typing import TYPE_CHECKING
 from typing import Protocol
 from typing import TypeVar
 
-from torch.fx.traceback import get_current_meta
-from torch.fx.traceback import has_preserved_node_meta
+import torch.fx
+from torch.fx.traceback import preserve_node_meta
 
+from .symbolic_method_checks import replaced_in_this_thread
 from .traceback_compat import format_frame_summary
 
 if TYPE_CHECKING:
     import ast
+    from collections.abc import Iterator
     import types
     from typing_extensions import Self
 
@@ -137,23 +140,9 @@ class SourceLocation(traceback.FrameSummary):
             tls.locations.append(self)
         except AttributeError:
             tls.locations = [self]
-        self.set_fx_location()
 
     def __exit__(self, *args: object) -> None:
-        locations = tls.locations
-        locations.pop()
-        if locations:
-            locations[-1].set_fx_location()
-        else:
-            UnknownLocation().set_fx_location()
-
-    def set_fx_location(self) -> None:
-        if has_preserved_node_meta():
-            meta = get_current_meta()
-            meta["location"] = self
-            meta["stack_trace"] = re.sub(
-                r"^((?:.*\n){2})(.|\n)*$", r"\1", self.format()
-            )
+        tls.locations.pop()
 
 
 class UnknownLocation(SourceLocation):
@@ -171,12 +160,6 @@ class UnknownLocation(SourceLocation):
 
     def __bool__(self) -> bool:
         return False
-
-    def set_fx_location(self) -> None:
-        if has_preserved_node_meta():
-            meta = get_current_meta()
-            meta.pop("location", None)
-            meta.pop("stack_trace", None)
 
 
 class SyntheticLocation(SourceLocation):
@@ -201,15 +184,43 @@ class SyntheticLocation(SourceLocation):
     def __bool__(self) -> bool:
         return False
 
-    def set_fx_location(self) -> None:
-        if has_preserved_node_meta():
-            meta = get_current_meta()
-            meta.pop("location", None)
-            meta.pop("stack_trace", None)
-
 
 def current_location() -> SourceLocation:
     try:
         return tls.locations[-1]
     except (AttributeError, IndexError):
         return UnknownLocation()
+
+
+@contextlib.contextmanager
+def nodes_have_locations() -> Iterator[None]:
+    """A node that this thread traces in the block gets ``meta["location"]``, where the
+    thread is in the kernel, and that line as its ``stack_trace``.
+
+    FX can copy both from its ``current_meta``, but the process has that once.  A thread
+    that generates the code of another kernel enters and leaves locations meanwhile, so a
+    node would get the line of the other kernel, or none::
+
+        with node.meta["location"]:  # KeyError: 'location'
+    """
+    traced = torch.fx.proxy.TracerBase.create_node
+
+    def create_node(
+        tracer: torch.fx.proxy.TracerBase, *args: object, **kwargs: object
+    ) -> torch.fx.Node:
+        node = traced(tracer, *args, **kwargs)  # pyrefly: ignore[bad-argument-type]
+        if location := current_location():
+            node.meta["location"] = location
+            node.stack_trace = "".join(location.format().splitlines(True)[:2])
+        else:
+            # (FX gives it that of the node which an outer trace is at.)
+            node.meta.pop("stack_trace", None)
+        return node
+
+    with (
+        # (First, for its lock: FX preserves the metadata in the whole process.)
+        replaced_in_this_thread(torch.fx.proxy.TracerBase, "create_node", create_node),
+        # (For ``meta["original_aten"]``.)
+        preserve_node_meta(),
+    ):
+        yield

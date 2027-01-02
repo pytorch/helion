@@ -23,7 +23,6 @@ from typing import NamedTuple
 from typing import Protocol
 from typing import TypeAlias
 from typing import cast
-from unittest.mock import patch
 
 import sympy
 import torch
@@ -41,7 +40,6 @@ from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.node import map_arg
-from torch.fx.traceback import preserve_node_meta
 from torch.utils import _pytree as pytree
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.symbol import SymT
@@ -140,6 +138,8 @@ from .node_masking import remove_unnecessary_masking
 from .roll_reduction import EffectfulReductionReplay
 from .roll_reduction import ReductionRoller
 from .source_location import current_location
+from .source_location import nodes_have_locations
+from .symbolic_method_checks import replaced_in_this_thread
 from .type_info import BlockSizeType
 from .type_info import CallableType
 from .type_info import ClassType
@@ -960,20 +960,11 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     get_proxy_slot: Callable[..., object] = proxy_tensor.get_proxy_slot
 
     with (
-        preserve_node_meta(),
-        patch.object(proxy_tensor, "get_proxy_slot", _get_proxy_slot),
-        patch.object(dedupe_symint_uses, "dedupe_symints", _dedupe_symints),
-        patch.object(
-            torch.fx.proxy,
-            "_COPY_META_FIELDS",
-            [*torch.fx.proxy._COPY_META_FIELDS, "location"],
-        ),
-        patch.object(torch, "matmul", torch_matmul_replacement),
-        patch.object(
-            torch.Tensor,
-            "matmul",
-            tensor_matmul_replacement,
-        ),
+        nodes_have_locations(),
+        replaced_in_this_thread(proxy_tensor, "get_proxy_slot", _get_proxy_slot),
+        replaced_in_this_thread(dedupe_symint_uses, "dedupe_symints", _dedupe_symints),
+        replaced_in_this_thread(torch, "matmul", torch_matmul_replacement),
+        replaced_in_this_thread(torch.Tensor, "matmul", tensor_matmul_replacement),
         # As type propagation evaluates the same operations.  PyTorch infers
         # the result of some of them (``addcmul``, ``addcdiv``, the shifts)
         # with a Python function that expands the operands itself, and
@@ -981,7 +972,6 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
         # that takes no symbolic size.
         enable_python_dispatcher(),
     ):
-        current_location().set_fx_location()
         return proxy_tensor.make_fx(fn, decomposition_table=_get_custom_decomp_table())(
             *args
         ).graph

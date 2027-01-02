@@ -13,6 +13,7 @@ import functools
 from typing import TYPE_CHECKING
 
 import torch
+from torch._dynamo.convert_frame import compile_lock
 from torch._inductor.decomposition import select_decomp_table
 from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -247,7 +248,7 @@ def trace_coarse_rank_selection(
     decompositions.pop(torch.ops.aten.fmax.default, None)
     # Register-program geometry is fixed by this cache key. torch.cond uses
     # Dynamo internally; do not generalize dimensions across previous traces.
-    with torch._dynamo.config.patch(automatic_dynamic_shapes=False):
+    with compile_lock, torch._dynamo.config.patch(automatic_dynamic_shapes=False):
         return make_fx(program, decomposition_table=decompositions)(
             torch.ones((groups, registers), dtype=dtype, device="cpu")
         )
