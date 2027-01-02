@@ -2944,12 +2944,21 @@ class DeviceIRAnalysis:
                     op_slab = memory_fact.default_gather_numel
             max_op_slab_numel = max(max_op_slab_numel, op_slab)
             storage_itemsize = max(storage_itemsize, memory_fact.dtype.itemsize)
-            for block_id, stride in zip(
+            for block_id, stride, extent in zip(
                 memory_fact.subscript_block_ids,
                 memory_fact.subscript_strides,
+                memory_fact.subscript_extents,
                 strict=True,
             ):
-                if block_id is not None and stride == 1 and block_id in tiled_ids:
+                # Size-1 dims carry an arbitrary stride (often 1 in PyTorch) but
+                # never step across memory addresses, so exclude them from
+                # contiguous axes to avoid false coalescing conflicts.
+                if (
+                    block_id is not None
+                    and stride == 1
+                    and extent > 1
+                    and block_id in tiled_ids
+                ):
                     contiguous_block_ids.add(block_id)
             if op_slab > 1:
                 untiled_runs.append(
@@ -2966,13 +2975,19 @@ class DeviceIRAnalysis:
                         0,
                     )
                 )
-            for block_id, scale, stride in zip(
+            for block_id, scale, stride, extent in zip(
                 memory_fact.subscript_affine_block_ids,
                 memory_fact.subscript_index_scales,
                 memory_fact.subscript_strides,
+                memory_fact.subscript_extents,
                 strict=True,
             ):
-                if block_id is not None and block_id in tiled_ids and stride == 1:
+                if (
+                    block_id is not None
+                    and block_id in tiled_ids
+                    and stride == 1
+                    and extent > 1
+                ):
                     gather_stride = max(gather_stride, scale)
 
         return PointwiseElementwiseFact(
