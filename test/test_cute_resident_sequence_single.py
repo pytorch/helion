@@ -20,7 +20,6 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_sequence import (
     CuteResidentSequenceHeuristic,
 )
 from helion._compiler.cute.lane_loops.markers import _lane_reduce_marker_expr
-from helion._compiler.cute.merge_sibling_v_loops import merge_sibling_v_loops
 from helion._compiler.cute.resident_reductions import ResidentPassContext
 from helion._compiler.cute.resident_sequence import _MARKER
 from helion._compiler.cute.resident_sequence import SequenceRegion
@@ -290,9 +289,6 @@ def test_single_sequence_rounding_witnesses(witness: str) -> None:
     else:
         x[0, 0] = np.nan
     lowered = _rewrite(_source(32, 2, 1), threads=32, slots=2, vector=1, groups=1)
-    lowered = ast.unparse(
-        ast.Module(body=merge_sibling_v_loops(ast.parse(lowered).body), type_ignores=[])
-    )
     actual, counts = _execute(lowered, x, y, threads=32, groups=1, initial=initial)
     np.testing.assert_array_equal(actual, _reference(x, y, 64, initial))
     assert counts["cute.arch.warp_reduction_sum"] == 2

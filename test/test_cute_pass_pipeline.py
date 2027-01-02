@@ -69,7 +69,6 @@ DEVICE_BODY_PASS_NAMES = [
     "pack_lane_adds",
     "merge_literal_offset_loads",
     "fuse_fp4_pair_dot",
-    "merge_sibling_v_loops",
     "optimize_vector_reductions",
     "hoist_lane_invariant_reductions",
     "hoist_lane_invariant_loads",

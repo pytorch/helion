@@ -20,10 +20,9 @@ pinned by ``test/test_cute_ast_pass_utils.py`` against the legacy copies:
   ``comparison_is_always_true`` (interval proof of one ``ast.Compare``).
 * loops -- ``loop_extent`` with the one canonical literal-extent predicate and
   ``is_vloop`` for ``cutlass.range_constexpr(<int>)`` V-loops;
-  ``constexpr_v_loop`` keeps the looser grammar of the warp-reduce hoist and
-  the sibling V-loop merge; ``is_staged_loop`` / ``is_trace_time_test``
-  tell the loops and tests the DSL preprocessor stages from the ones it
-  runs as Python.
+  ``constexpr_v_loop`` keeps the looser grammar of the warp-reduce hoist;
+  ``is_staged_loop`` / ``is_trace_time_test`` tell the loops and tests the DSL
+  preprocessor stages from the ones it runs as Python.
 * memory -- ``tensor_roots_may_alias`` over the passes' tensor-root facts.
 * rewrites -- ``replace_node`` (identity), ``replace_call`` (structural or
   textual match), ``substitute_names`` / ``rename_names`` / ``expand_lane``;
@@ -590,10 +589,10 @@ def constexpr_v_loop(node: ast.AST) -> tuple[ast.For, int] | None:
     """``for X in cutlass.range_constexpr(V, ...)`` with a literal ``int``
     first argument -> ``(loop, V)``, else None.
 
-    This is the looser grammar the warp-reduce hoist and the sibling V-loop
-    merge match (any target, ``else`` clauses, keywords, ``bool`` literals and
-    the multi-argument spelling, where ``V`` is the start); ``loop_extent`` is
-    the canonical predicate for everything else.  Pinned by
+    This is the looser grammar the warp-reduce hoist matches (any target,
+    ``else`` clauses, keywords, ``bool`` literals and the multi-argument
+    spelling, where ``V`` is the start); ``loop_extent`` is the canonical
+    predicate for everything else.  Pinned by
     ``test_cute_ast_pass_utils.LEGACY_LOOP_TABLE``.
     """
     if not isinstance(node, ast.For):

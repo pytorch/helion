@@ -360,34 +360,6 @@ LEGACY_LOOP_TABLE = {
         4,
         None,
     ],
-    "merge_sibling_v_loops._is_constexpr_v_loop": [
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        4,
-        1,
-        0,
-        2,
-        True,
-        None,
-        None,
-        4,
-        7,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        4,
-        None,
-        4,
-    ],
     "pack_bf16_recurrence._constexpr_trip_count": [
         None,
         None,
@@ -1534,18 +1506,12 @@ def test_is_vloop_is_the_lane_loop_distribution_predicate() -> None:
 
 
 def test_constexpr_v_loop_keeps_the_legacy_grammar() -> None:
-    # The warp-reduce hoist's parser (any target, keywords, else clauses, bool
-    # literals, multi-argument spellings) and the sibling V-loop merge's, which
-    # additionally requires a plain Name target.
+    # The warp-reduce hoist's parser: any target, keywords, else clauses, bool
+    # literals, multi-argument spellings.
     hoist = LEGACY_LOOP_TABLE["hoist_warp_reduce._is_constexpr_v_loop"]
-    merge = LEGACY_LOOP_TABLE["merge_sibling_v_loops._is_constexpr_v_loop"]
     for index, loop in enumerate(_loops()):
         match = constexpr_v_loop(loop)
-        got = None if match is None else match[1]
-        assert got == hoist[index], LOOPS[index]
-        if match is not None and not isinstance(match[0].target, ast.Name):
-            got = None
-        assert got == merge[index], LOOPS[index]
+        assert (None if match is None else match[1]) == hoist[index], LOOPS[index]
     assert constexpr_v_loop(ast.parse("x = 1").body[0]) is None
 
 

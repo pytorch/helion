@@ -147,31 +147,6 @@ for tile_offset_1 in range(1):
 """
 
 
-def test_pair_cache_reads_preserve_expression_grouping() -> None:
-    def folds(grouped: bool) -> bool:
-        value = "(packet[j] + 1000.0)" if grouped else "packet[j] + 1000.0"
-        source = (
-            _pair_source()
-            .replace(
-                "for v in",
-                "cache = cute.make_rmem_tensor((4,), cutlass.Float32)\n"
-                "        for j in",
-                1,
-            )
-            .replace(
-                "acc = cute.arch.fmax(acc, packet[v]",
-                "cache[j] = packet[j] + 1000.0\n"
-                f"            acc = cute.arch.fmax(acc, {value} * j",
-            )
-            .replace("packet[v] - frame", "cache[v] * v - frame")
-        )
-        code = ast.unparse(ast.fix_missing_locations(ast.Module(_fold(source), [])))
-        return "_pair_root" in code
-
-    assert not folds(False)
-    assert folds(True)
-
-
 def test_pair_rejects_a_loop_variable_shadowing_an_outer_value() -> None:
     # The maximum subtracts a lane scalar, the sum an element position.
     source = (

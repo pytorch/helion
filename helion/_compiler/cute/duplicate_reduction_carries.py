@@ -6,9 +6,8 @@ tile then has exactly the same contribution as an unrestricted reduction. This
 proof compares the typed contribution, iteration domain, collective, and carry;
 it never uses a variable prefix or a kernel/shape identity.
 
-Run after lane reduction hoisting and before sibling vector loops acquire
-register caches. Unknown effects, predicates, casts, recurrences, and observable
-intermediate values keep the original reductions.
+Run after lane reduction hoisting. Unknown effects, predicates, casts,
+recurrences, and observable intermediate values keep the original reductions.
 """
 
 from __future__ import annotations

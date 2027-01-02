@@ -741,12 +741,12 @@ def test_pass_rejects_subscript_stores_outside_register_caches() -> None:
         ast.unparse(ast.Module(body=_lane_body(), type_ignores=[]))
         .replace(
             "            acc = cute.arch.fmax(acc, v_0, nan=True)",
-            "            _helion_vmerge_cache_0[vec_lane_1] = v_0\n"
+            "            lane_cache[vec_lane_1] = v_0\n"
             "            acc = cute.arch.fmax(acc, v_0, nan=True)",
         )
         .replace(
             "        acc = cutlass.Float32(float('-inf'))\n",
-            "        _helion_vmerge_cache_0 = cute.make_rmem_tensor(16, cutlass.Float32)\n"
+            "        lane_cache = cute.make_rmem_tensor(16, cutlass.Float32)\n"
             "        acc = cutlass.Float32(float('-inf'))\n",
         )
     )
