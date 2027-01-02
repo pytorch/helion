@@ -51,12 +51,13 @@ each staging statement has one lowering:
 
       x = _cute_padded_rows(x, 31, (4097, 4097))[..., :4097]
 
-  which returns the tensor ``torch.constant_pad_nd(x, [0, 31])`` returns,
-  element for element (the pad columns are zero), and makes it with less
-  work for the operand the kernel was bound with: ``torch.cat`` of the
+  which returns what ``torch.constant_pad_nd(x, [0, 31])`` returns but for
+  its pad columns, which may stay unwritten, and makes it with less work for
+  the operand the kernel was bound with: ``torch.cat`` of a contiguous
   operand and a block of zero pad columns that lives across calls is one
-  launch of a kernel that walks rows (``helion.runtime.cute.staged_operand``,
-  which also says which operands keep the constant pad).
+  launch of a kernel that walks rows, and ``copy_`` of any other operand is
+  one launch too (``helion.runtime.cute.staged_operand``, which also says
+  which operands keep the constant pad).
 * Of those, an operand whose pad is wider than its rows keeps the statement
   as the pass wrote it: the block of zero columns that the runtime keeps
   would be larger than the operand. So does a copy by columns that the copy
@@ -2358,8 +2359,9 @@ def lower_host_staging_copies(
     so the two never lower one statement, whichever runs first
     (``CuteBackend.finalize_host_statements`` runs the copy kernel's first).
 
-    The runtime's copy is the constant pad's tensor
-    (``helion.runtime.cute.staged_operand.padded_rows``), so the statement
+    The runtime's copy is the constant pad's tensor but for its pad columns,
+    which may stay unwritten and which the statement's slice leaves out
+    (``helion.runtime.cute.staged_operand.padded_rows``). So the statement
     this pass wrote stays what type propagation and the host proofs read,
     and only the generated host function names the other call. A staging
     statement is one that this pass inserted, still in the form the pass

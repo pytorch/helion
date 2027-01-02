@@ -234,13 +234,14 @@ def _staging_statements(
     return [ast.unparse(body[index]) for index in staged]
 
 
-class _RefusesConcatenation(torch.Tensor):
-    """A tensor that answers every function of torch but ``torch.cat``."""
+class _RefusesOtherCopies(torch.Tensor):
+    """A tensor that answers every function of torch but the two with which the
+    runtime copies a plain operand, ``torch.cat`` and ``copy_``."""
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
-        if func is torch.cat:
-            raise TypeError("this tensor cannot be concatenated")
+        if func in (torch.cat, torch.Tensor.copy_):
+            raise TypeError("this tensor cannot be copied like that")
         return super().__torch_function__(func, types, args, kwargs)
 
 
@@ -2467,7 +2468,7 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
     ) -> None:
         # ``copied``: staged through the module's copy kernel (rows of the
         # unit-stride axis); ``padded``: re-laid out by the runtime's copy
-        # (``_cute_padded_rows``), which makes the constant pad's tensor.
+        # (``_cute_padded_rows``).
         bound = _gemm.bind((a, b))
         config = bound.config_spec.default_config()
         code = bound.to_code(config)
@@ -2585,6 +2586,51 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
             out.float(), torch.bmm(a.float(), b.float()), rtol=2e-2, atol=5e-2
         )
 
+    def test_no_kernel_reads_the_pad_columns_of_a_copy(self) -> None:
+        # ``padded_rows`` leaves the pad columns of an operand with gaps
+        # unwritten:
+        #     a = _cute_padded_rows(a, 61, (65, 4099))[:, :4099]
+        # They hold NaN here, next to the last K tile, which reaches past K. A
+        # TensorMap covers the slice and fills the rest of its last box with
+        # zeros, and a thread that loads by index masks it.
+        copies: list[int] = []
+
+        def poisoned(x: torch.Tensor, pad: int, shape: tuple[int, ...]) -> torch.Tensor:
+            staged = padded_rows(x, pad, shape)
+            staged[..., shape[-1] :] = float("nan")
+            copies.append(pad)
+            return staged
+
+        for dtype, precision in (
+            (torch.bfloat16, "tf32"),
+            (torch.float16, "tf32"),
+            (torch.float32, "tf32"),
+            (torch.float32, "ieee"),
+        ):
+            a = torch.randn(65, 4099, 17, device=DEVICE, dtype=dtype)[:, :, 0]
+            b = torch.randn(4099, 128, device=DEVICE, dtype=dtype)
+            # No other test has a kernel of this dtype, precision and these
+            # shapes: a module that was loaded before would keep the copy that
+            # it imported.
+            kernel = helion.kernel(
+                _gemm.fn, static_shapes=True, dot_precision=precision
+            )
+            bound = kernel.bind((a, b))
+            spec = bound.config_spec
+            threads = helion.Config(block_sizes=[16, 16, 16])
+            for config in (spec.default_config(), spec.normalized_config(threads)):
+                with (
+                    self.subTest(dtype=dtype, precision=precision, config=config),
+                    patch.object(staged_operand, "padded_rows", poisoned),
+                ):
+                    copies.clear()
+                    bound.set_config(config)
+                    out = bound(a, b)
+                    self.assertEqual(len(copies), 1)
+                    torch.testing.assert_close(
+                        out.float(), a.float() @ b.float(), rtol=2e-2, atol=5e-1
+                    )
+
     def test_misaligned_base_and_small_stride_copy_through_copy_kernel(self) -> None:
         torch.manual_seed(0)
         bf = torch.bfloat16
@@ -2688,12 +2734,12 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
             oout.float(), oa.float() @ ob.float(), rtol=2e-2, atol=0.5
         )
 
-    def test_an_operand_that_refuses_concatenation_is_padded(self) -> None:
+    def test_an_operand_that_refuses_other_copies_is_padded(self) -> None:
         # The runtime's copy of an operand of a tensor subclass is the
         # program's call as it was, ``torch.constant_pad_nd``: a subclass
         # sees no function of torch that it did not see before (here one
-        # that refuses ``torch.cat``, which the runtime's copy runs on plain
-        # tensors). ``b`` is the operand of
+        # that refuses ``torch.cat`` and ``copy_``, which the runtime's copy
+        # runs on plain tensors). ``b`` is the operand of
         # ``test_each_staged_operand_has_one_lowering`` that the runtime's
         # copy takes, its elements 18 bytes apart; the copy kernel, which
         # takes the 16-bit rows on the unit-stride axis, concatenates nothing.
@@ -2704,7 +2750,7 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
         self.assertIn("b = _cute_padded_rows(b, ", bound.to_code(config))
         bound.set_config(config)
         plain = bound(a, b)
-        out = bound(a, b.as_subclass(_RefusesConcatenation))
+        out = bound(a, b.as_subclass(_RefusesOtherCopies))
         self.assertEqual(
             (out.as_subclass(torch.Tensor) != plain).sum().item(),
             0,
@@ -2728,8 +2774,9 @@ def _ready(x: torch.Tensor, pad: int) -> torch.Tensor:
 @pytest.mark.usefixtures("no_zero_blocks")
 class TestCuteStagedOperandCopyGpu(RefEagerTestDisabled, TestCase):
     """``helion.runtime.cute.staged_operand.padded_rows`` on the device: the
-    tensor ``torch.constant_pad_nd`` returns, concatenated with zero columns
-    that live across calls."""
+    tensor ``torch.constant_pad_nd`` returns, of a contiguous operand with the
+    zero columns that live across calls, of any other with pad columns that stay
+    unwritten."""
 
     def _values(self, *shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         count = 1
@@ -2738,16 +2785,13 @@ class TestCuteStagedOperandCopyGpu(RefEagerTestDisabled, TestCase):
         return (torch.arange(count, device=DEVICE) % 97 - 48).reshape(shape).to(dtype)
 
     def test_the_copy_is_the_tensor_of_the_constant_pad(self) -> None:
-        # An operand of the bound extents is concatenated with a block of
-        # zero columns, whatever its strides: a row-major operand, a
-        # transposed one (the copy transposes), every other column of a wider
-        # tensor, an offset in a buffer, a batch, the other MMA dtypes and a
-        # parameter. Each is the constant pad's tensor, pad columns
-        # included, on the call that reads the block first and on the next.
+        # A contiguous operand of the bound extents is concatenated with a
+        # block of zero columns: a matrix, an offset in a buffer, a batch, the
+        # other MMA dtypes and a parameter. Each is the constant pad's tensor,
+        # pad columns included, on the call that reads the block first and on
+        # the next.
         operands = (
             self._values(5, 7),
-            self._values(7, 5).T,
-            self._values(5, 14)[:, ::2],
             self._values(42)[7:].reshape(5, 7),
             self._values(2, 5, 7),
             self._values(5, 7, dtype=torch.int8),
@@ -2773,6 +2817,41 @@ class TestCuteStagedOperandCopyGpu(RefEagerTestDisabled, TestCase):
         self.assertEqual(len(staged_operand._BLOCKS), 12)
         self.assertFalse(staged_operand._FILLING)
         self.assertTrue(_kept_rows_are_zero())
+
+    def test_an_operand_with_gaps_is_copied_in_one_launch(self) -> None:
+        # ``torch.cat`` moves the elements of such an operand one by one. It is
+        # copied into the first columns of an uninitialized tensor instead:
+        # an operand stored by columns, a batch of those, every other column
+        # and every other row of a wider matrix, rows of a wider matrix, a
+        # parameter, and one under CUDA-graph capture. No zeros are made.
+        operands = (
+            self._values(7, 5).T,
+            self._values(7, 5, dtype=torch.bfloat16).T,
+            self._values(7, 5, dtype=torch.int8).T,
+            self._values(2, 7, 5).mT,
+            self._values(5, 14)[:, ::2],
+            self._values(10, 7)[::2],
+            self._values(5, 9)[:, 1:8],
+            torch.nn.Parameter(self._values(7, 5)).T,
+        )
+        refused = AssertionError("another copy")
+        for x in operands:
+            expected = torch.constant_pad_nd(x, [0, 3])
+            with (
+                patch.object(torch, "cat", side_effect=refused),
+                patch.object(torch, "constant_pad_nd", side_effect=refused),
+            ):
+                copies = [padded_rows(x, 3, tuple(x.shape))]
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    copies.append(padded_rows(x, 3, tuple(x.shape)))
+                graph.replay()
+            for staged in copies:
+                self.assertEqual(staged.shape, expected.shape)
+                self.assertEqual(staged.stride(), expected.stride())
+                self.assertEqual(staged.dtype, x.dtype)
+                self.assertTrue(torch.equal(staged[..., :7], x))
+        self.assertTrue(_no_zeros_were_made())
 
     def test_no_call_waits_for_the_zero_columns(self) -> None:
         # The call that finds no row allocates one, records an event behind
@@ -2876,7 +2955,7 @@ class TestCuteStagedOperandCopyGpu(RefEagerTestDisabled, TestCase):
             staged = padded_rows(values.as_subclass(_Records), 3, (5, 7))
             self.assertEqual(_Records.seen, [torch.constant_pad_nd])
             self.assertIs(type(staged), _Records)
-            for subclass in (_RefusesConcatenation, _RefusesItsAttributes):
+            for subclass in (_RefusesOtherCopies, _RefusesItsAttributes):
                 staged = padded_rows(values.as_subclass(subclass), 3, (5, 7))
                 self.assertIs(type(staged), subclass)
                 self.assertTrue(
@@ -2933,6 +3012,17 @@ class TestCuteStagedOperandCopyGpu(RefEagerTestDisabled, TestCase):
                 ],
                 [torch.ops.aten.constant_pad_nd.default],
             )
+
+            # Nor are operands with gaps copied in another way then.
+            columns = self._values(2, 7, 5).mT
+            self.assertTrue(
+                torch.equal(
+                    torch.vmap(lambda x: padded_rows(x, 3, (5, 7)))(columns),
+                    torch.constant_pad_nd(columns, [0, 3]),
+                )
+            )
+            refuses = columns[0].as_subclass(_RefusesOtherCopies)
+            self.assertIs(type(padded_rows(refuses, 3, (5, 7))), type(refuses))
 
             # A dtype that no MMA operand has, and tensors that are not
             # ordinary dense ones, are answered as the constant pad answers
@@ -3080,6 +3170,9 @@ class TestCuteStagedOperandCopyGpu(RefEagerTestDisabled, TestCase):
         staged = padded_rows(tracked, 3, (5, 7))
         _assert_is_the_constant_pad(staged, tracked, 3)
         staged.sum().backward()
+        self.assertTrue(torch.equal(tracked.grad, torch.ones_like(values)))
+        tracked.grad = None
+        padded_rows(tracked.T, 3, (7, 5))[:, :5].sum().backward()
         self.assertTrue(torch.equal(tracked.grad, torch.ones_like(values)))
         half = values.to(torch.float16)
         _assert_is_the_constant_pad(_ready(half, 2), half, 2)
