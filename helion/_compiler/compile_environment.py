@@ -1651,6 +1651,9 @@ class CompileEnvironment:
             tuple[torch.SymInt | torch.SymFloat | torch.SymBool, int | float | bool],
         ] = {}
         self._symbolic_fragment_domain_warned = False
+        self.reserving_config = False
+        self.reserved_fixed_blocks: set[int] = set()
+        self.reserved_tunables: set[str] = set()
         self.tensor_descriptor_layout_guards: dict[
             Source, TensorDescriptorLayoutGuard
         ] = {}
@@ -1771,7 +1774,9 @@ class CompileEnvironment:
 
     def warn_symbolic_fragment_domain(self) -> None:
         """Emit at most once per binding, subject to Python's warning filters."""
-        if not self._symbolic_fragment_domain_warned:
+        # A symbolic induction variable used only to recover a saved
+        # slot says nothing about the domain on the selected steps.
+        if not self.reserving_config and not self._symbolic_fragment_domain_warned:
             self._symbolic_fragment_domain_warned = True
             location = current_location()
             warnings.warn_explicit(
@@ -4493,38 +4498,12 @@ class CompileEnvironment:
             # cached resolutions of unrelated symbolic block sizes.
             self.shape_env.var_to_range[info.symbol()] = ValueRanges(1, int_oo)
         if isinstance(source, FixedBlockSizeSource):
-            if isinstance(source.value, torch.SymInt):
-                source_expr = _symint_expr(source.value)
-                if isinstance(source_expr, sympy.Symbol):
-                    _constrain_unify(self.shape_env, source.value, info.var)
-                    # The solver can see either side of this alias.
-                    if not source.grid_step:
-                        resolved = source.value._sympy_()
-                        if isinstance(resolved, sympy.Symbol):
-                            self.shape_env.var_to_range[resolved] &= ValueRanges(
-                                1, int_oo
-                            )
-                    # Match the block var's hint to the size it is now unified
-                    # with, so both agree once the shared range is narrowed.
-                    shape_env_var_hints(self.shape_env)[info.symbol()] = sympy.Integer(
-                        self.size_hint(source.value)
-                    )
-            elif source.value != 1:
-                # A fixed integer extent is exact, but keep its block symbol
-                # distinct so backend codegen can still track the tile axis.
-                # A singleton range gives fake-tensor propagation the same
-                # equality fact without replacing the symbol with the integer.
-                # An extent of 1 needs no such fact (a literal 1 broadcasts
-                # against the symbol anyway), and narrowing the symbol to
-                # [1, 1] makes every size-1 check take the tile dim for a
-                # broadcast dim and drop its block id from derived shapes
-                # (``routing[tile.index + 1]`` traces as shape [1]).
-                shape_env_var_hints(self.shape_env)[info.symbol()] = sympy.Integer(
-                    source.value
-                )
-                self.shape_env.constrain_symbol_range(
-                    info.symbol(), source.value, source.value
-                )
+            if self.reserving_config and not source.grid_step:
+                # The first live iteration supplies the fixed width. Do
+                # not constrain its symbol to a speculative value.
+                self.reserved_fixed_blocks.add(idx)
+            else:
+                self.constrain_fixed_block(info, source)
 
         from .host_function import HostFunction
         from .host_function import SymbolOrigin
@@ -4536,6 +4515,40 @@ class CompileEnvironment:
                 origin=BlockSizeOrigin(idx),
             )
         return idx
+
+    def constrain_fixed_block(
+        self, info: BlockSizeInfo, source: FixedBlockSizeSource
+    ) -> None:
+        if isinstance(source.value, torch.SymInt):
+            source_expr = _symint_expr(source.value)
+            if isinstance(source_expr, sympy.Symbol):
+                _constrain_unify(self.shape_env, source.value, info.var)
+                # The solver can see either side of this alias.
+                if not source.grid_step:
+                    resolved = source.value._sympy_()
+                    if isinstance(resolved, sympy.Symbol):
+                        self.shape_env.var_to_range[resolved] &= ValueRanges(1, int_oo)
+                # Match the block var's hint to the size it is now unified
+                # with, so both agree once the shared range is narrowed.
+                shape_env_var_hints(self.shape_env)[info.symbol()] = sympy.Integer(
+                    self.size_hint(source.value)
+                )
+        elif source.value != 1:
+            # A fixed integer extent is exact, but keep its block symbol
+            # distinct so backend codegen can still track the tile axis.
+            # A singleton range gives fake-tensor propagation the same
+            # equality fact without replacing the symbol with the integer.
+            # An extent of 1 needs no such fact (a literal 1 broadcasts
+            # against the symbol anyway), and narrowing the symbol to
+            # [1, 1] makes every size-1 check take the tile dim for a
+            # broadcast dim and drop its block id from derived shapes
+            # (``routing[tile.index + 1]`` traces as shape [1]).
+            shape_env_var_hints(self.shape_env)[info.symbol()] = sympy.Integer(
+                source.value
+            )
+            self.shape_env.constrain_symbol_range(
+                info.symbol(), source.value, source.value
+            )
 
     def allocate_reduction_dimension(
         self, size: torch.SymInt | int, *, guard: bool = True

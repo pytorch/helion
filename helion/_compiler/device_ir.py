@@ -22,6 +22,7 @@ from typing import Iterator
 from typing import NamedTuple
 from typing import Protocol
 from typing import TypeAlias
+from typing import TypeGuard
 from typing import cast
 
 import sympy
@@ -82,6 +83,7 @@ from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .ast_read_writes import Liveness
 from .ast_read_writes import ReadWrites
+from .ast_read_writes import target_names
 from .aten_lowering import alias_lowering
 from .aten_lowering import resolve_reduction_sizes
 from .aten_lowering import restate_reduction_extents
@@ -149,6 +151,7 @@ from .scalar_expressions import propagate_float_joins
 from .scalar_expressions import record_float_join
 from .source_location import current_location
 from .source_location import nodes_have_locations
+from .static_loop_unroller import static_step
 from .symbolic_method_checks import replaced_in_this_thread
 from .type_info import BlockSizeType
 from .type_info import CallableType
@@ -172,6 +175,8 @@ from .type_info import TypeInfo
 from .type_info import _eval_binary
 from .type_info import _eval_compare
 from .type_info import _eval_unary
+from .type_info import _GeneratorIdentity
+from .type_info import _GeneratorTuple
 from .type_info import _host_number
 from .type_info import device_scalar_conversion
 from .type_info import helper_zero_guards
@@ -203,7 +208,6 @@ if TYPE_CHECKING:
     from collections.abc import Sized
     from types import BuiltinMethodType
     from types import NotImplementedType
-    from typing_extensions import Self
 
     from ..autotuner.config_spec import AccumulatorFact
     from ..autotuner.config_spec import MemoryOpFact
@@ -218,6 +222,9 @@ if TYPE_CHECKING:
 
     class _TLS(Protocol):
         device_irs: list[DeviceIR]
+
+    class _TensorView(Protocol):
+        def _view_func(self, base: torch.Tensor) -> torch.Tensor: ...
 
 
 tls: _TLS = cast("_TLS", threading.local())
@@ -1465,7 +1472,7 @@ def _in_place_update(node: torch.fx.Node) -> bool:
 def _writes_through_merge(node: torch.fx.Node) -> bool:
     """An otherwise unused += behind a merge may still update a live view.
     Keep it through FX dead code elimination, before the reductions have
-    lowerings and _separate_reduction_bindings can see the alias.
+    lowerings and _separate_conditional_bindings can see the alias.
     """
     if node.users or not _in_place_update(node):
         return False
@@ -1504,11 +1511,11 @@ def eliminate_dead_code(graph: torch.fx.Graph) -> None:
     )
 
 
-def _separate_reduction_bindings(graphs: list[GraphInfo]) -> None:
-    """A direct reduction always binds a fresh tensor. Preserve the
-    previous holder and mirror subsequent writes while they still alias.
-    Work after rolling so the binding is the completed reduction, including
-    when its chunk loop has no trips.
+def _separate_conditional_bindings(graphs: list[GraphInfo]) -> None:
+    """A direct reduction or functional counter increment binds a fresh
+    tensor. Preserve the previous holder and mirror subsequent writes until
+    the assignment runs. Work after rolling so a reduction binds its
+    completed result, including when its chunk loop has no trips.
     """
     state = HostFunction.current().compiler_state
 
@@ -1757,6 +1764,11 @@ def _separate_reduction_bindings(graphs: list[GraphInfo]) -> None:
             for _, phi, initial in control_flow_merges(
                 call, graphs, include_updates=True
             ):
+                if initial.target is _new_var and initial.meta.get("counter_input"):
+                    # The tracer already separated this loop input. A
+                    # zero-trip loop leaves its two names on one tensor.
+                    bindings[initial] = (initial.all_input_nodes[0], phi)
+                    continue
                 for output in merged_values(phi):
                     if output is not initial and _reduction_result(
                         graphs.__getitem__, output
@@ -4079,7 +4091,7 @@ class DeviceIR:
             and self.host_function.compiler_state.updates_in_place
             and CompileEnvironment.current().backend_name != "pallas"
         ):
-            _separate_reduction_bindings(temp.graphs)
+            _separate_conditional_bindings(temp.graphs)
         temp.rebind_control_flow_captures()
         return temp.graphs
 
@@ -4577,54 +4589,6 @@ class _MappingOrigin:
 _StaticOrigin: TypeAlias = Origin | _SequenceOrigin | _MappingOrigin | None
 
 
-class _GeneratorIdentity:
-    """Which generator a ``_GeneratorTuple`` is.  pytree keeps it
-    as the context of the node, so that the copies of a generator that a
-    branch or a loop on the device lifts are the same generator.  Any two
-    compare equal: pytree compares the contexts of two trees to match their
-    structure, and generators at the same places match."""
-
-    __slots__ = ()
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _GeneratorIdentity)
-
-    def __hash__(self) -> int:
-        return hash(_GeneratorIdentity)
-
-
-# A tuple subclass keeps an attribute of its own only in a ``__dict__``:
-# nonempty ``__slots__`` are not supported for it.
-class _GeneratorTuple(tuple):  # noqa: SLOT001
-    """The value of a generator expression in device code: the tuple of its
-    elements, which the walk computes where the expression stands
-    (KNOWN_GAPS.md, generator-expression-evaluated-where-it-is-written).
-
-    A generator object is true with elements or without, and so is this
-    tuple, wherever its truth is taken: a test, ``not``, ``bool()``,
-    ``and`` / ``or``, ``any()``, or a helper that the kernel calls.  It is
-    itself and no other value for ``is`` (``WalkDeviceAST.visit_Compare``),
-    also where pytree copies it.  It is a tuple for every other use, ``==``
-    included, as type propagation types it, by its elements
-    (KNOWN_GAPS.md, comprehension-value-held-as-a-tuple), and
-    ``tuple(g)`` is a plain tuple of its elements, with their truth."""
-
-    _identity: _GeneratorIdentity
-
-    def __new__(
-        cls, values: Iterable[object], identity: _GeneratorIdentity | None = None
-    ) -> Self:
-        result = super().__new__(cls, values)
-        result._identity = _GeneratorIdentity() if identity is None else identity
-        return result
-
-    def __bool__(self) -> bool:
-        return True
-
-    def same_generator(self, other: object) -> bool:
-        return isinstance(other, _GeneratorTuple) and other._identity is self._identity
-
-
 def _flatten_generator_tuple(
     value: _GeneratorTuple,
 ) -> tuple[list[object], _GeneratorIdentity]:
@@ -4671,21 +4635,9 @@ def _item_origin(origin: _StaticOrigin, index: int | str) -> _StaticOrigin:
 
 
 def _not_typed(what: str) -> exc.TypeInferenceError:
-    """The error for device code that type propagation never reached, where
-    the code needs what it would have given: a host name's value, the target
-    of a store, a tensor subscript that it completes.  A type can stand for
-    several values: an item that the index of a static loop selects is typed
-    as the first item.  Type propagation follows the type where the code
-    depends on it (the branch of an ``if`` whose test the type decides, the
-    key and the value of a dict comprehension, typed once per element of the
-    type), and the unrolled loop follows each value, so it can reach code
-    that has no types.  Code there that computes with the loop's own values
-    (``acc + 1``) needs none."""
+    """A walk can reach untyped code, e.g. after a helper mutates a list."""
     return exc.TypeInferenceError(
-        f"{what} is not supported here: type propagation did not reach this "
-        "code, which the unrolled device code reaches with other values (an "
-        "item that the index of a static loop selects is typed as the first "
-        "item)"
+        f"{what} is not supported here: type propagation did not reach this code"
     )
 
 
@@ -4742,8 +4694,7 @@ class WalkDeviceAST(NodeVisitor):
         hf = device_ir.host_function
         self.tuple_constants = hf.tuple_constants if hf is not None else None
         self.scope: dict[str, object] = {}
-        # Static unrolling changes values without changing the shared AST types.
-        # Preserve their actual input paths for folded comparison guards.
+        # Preserve actual input paths through unrolling for folded comparison guards.
         self.scope_origins: dict[str, _StaticOrigin] = {}
         self.expression_origins: dict[ast.AST, _StaticOrigin] = {}
         # The expression ``_visit_truth`` is visiting, for ``visit_BoolOp``.
@@ -4752,6 +4703,8 @@ class WalkDeviceAST(NodeVisitor):
         # of a sequence from a place on: the names of the caller of a function that
         # the kernel defines, and the items that an unrolled loop has not reached.
         self._held: list[tuple[Sequence[object], int]] = []
+        self._held_views: dict[torch.Tensor, int] = {}
+        self._aliased_counters: dict[torch.UntypedStorage, torch.Tensor] = {}
 
     def _value_origin(self, node: ast.AST) -> _StaticOrigin:
         if isinstance(node, ast.Name) and node.id in self.scope_origins:
@@ -4780,7 +4733,12 @@ class WalkDeviceAST(NodeVisitor):
         return result
 
     def _assign(
-        self, target: ast.AST, value: object, origin: _StaticOrigin = None
+        self,
+        target: ast.AST,
+        value: object,
+        origin: _StaticOrigin = None,
+        *,
+        address: tuple[object, list[object]] | None = None,
     ) -> None:
         if isinstance(target, ast.Name):
             if isinstance(
@@ -4853,11 +4811,12 @@ class WalkDeviceAST(NodeVisitor):
                 raise exc.HostTensorDirectUsage(host_origin.host_str(), "store")
             # Marked as the assignment statement's store is: the container is
             # a tensor or a stack tensor (checked above), as it is there.
-            self._store_assigned(
-                self.visit(target.value),
-                self._subscript_slice_proxy(target.slice),
-                value,
-            )
+            if address is None:
+                address = (
+                    self.visit(target.value),
+                    self._subscript_slice_proxy(target.slice),
+                )
+            self._store_assigned(*address, value)
         else:
             raise NotImplementedError(
                 f"Unsupported target type {type(target).__name__}"
@@ -4921,7 +4880,14 @@ class WalkDeviceAST(NodeVisitor):
 
     @staticmethod
     def _live_behind(statement: ast.For | ast.If | ast.While) -> set[str]:
-        return HostFunction.current().live_behind.get(statement, set())
+        live = HostFunction.current().live_behind
+        if (
+            statement not in live
+            and isinstance(statement, ExtendedAST)
+            and isinstance(statement._static_source, ast.stmt)
+        ):
+            return live.get(statement._static_source, set())
+        return live.get(statement, set())
 
     def _lift_inputs(self, names: Iterable[str]) -> LiftGraphArgs:
         return LiftGraphArgs(
@@ -4962,13 +4928,31 @@ class WalkDeviceAST(NodeVisitor):
                 claimed.append(v)
         return LiftGraphArgs(outputs)
 
-    @staticmethod
-    def _rebound(rw: ReadWrites) -> dict[str, int]:
+    def _rebound(
+        self, rw: ReadWrites, node: ast.If | ast.For | ast.While
+    ) -> dict[str, int]:
         """The names ``rw``'s statements rebind: assigned ones and the tensors
         an in-place method mutates (``acc.add_(x)``), which ``make_fx`` rebinds
         to the in-place node's output, so a loop or branch must carry them out
         as it does an assigned value."""
-        return {**rw.method_writes, **rw.writes}
+        rebound = {**rw.method_writes, **rw.writes}
+        if rw.static_writes:
+            # Two arms often use the same induction variable. Carry only
+            # targets that escape the subgraph, or a dead integer index
+            # would need a runtime phi. A later trip can also read it.
+            live = self._live_behind(node)
+            if not isinstance(node, ast.If):
+                live = live | Liveness().ahead(node.body, set())
+                if isinstance(node, ast.While):
+                    live = live | ReadWrites.from_ast(node.test).reads.keys()
+            for name, count in rw.static_writes.items():
+                if (
+                    name not in live
+                    and name not in rw.method_writes
+                    and count == rw.writes[name]
+                ):
+                    rebound.pop(name)
+        return rebound
 
     @staticmethod
     def _rw_names(rw: ReadWrites) -> tuple[str, ...]:
@@ -5036,6 +5020,7 @@ class WalkDeviceAST(NodeVisitor):
         def runner(*args: object) -> object:
             nonlocal outputs_holder
             subgraph_walker = WalkDeviceAST(self.device_ir)
+            subgraph_walker._aliased_counters = self._aliased_counters
             subgraph_walker.scope.update(self._static_scope())
             subgraph_walker.scope_origins.update(self.scope_origins)
             scope = inputs.replace_graph_args(args, copy_tensors=copy_tensor_args)
@@ -5190,9 +5175,10 @@ class WalkDeviceAST(NodeVisitor):
             assert isinstance(rhs_node, ExtendedAST)
             left_type, right_type = lhs_node._type_info, rhs_node._type_info
             if (
-                isinstance(op, ast.Eq)
+                isinstance(op, (ast.Eq, ast.NotEq))
                 and isinstance(left_type, SequenceType)
                 and isinstance(right_type, SequenceType)
+                and type(lhs) is type(rhs)
             ):
                 self._guard_sequence_equality(
                     lhs, self._value_origin(lhs_node), rhs, self._value_origin(rhs_node)
@@ -5227,6 +5213,9 @@ class WalkDeviceAST(NodeVisitor):
         right: object,
         right_origin: _StaticOrigin,
     ) -> None:
+        if type(left) is _GeneratorTuple or type(right) is _GeneratorTuple:
+            # Identity decides the comparison without reading the elements.
+            return
         if isinstance(left, (tuple, list)) and isinstance(right, (tuple, list)):
             for index, (a, b) in enumerate(zip(left, right, strict=False)):
                 self._guard_sequence_equality(
@@ -5309,6 +5298,12 @@ class WalkDeviceAST(NodeVisitor):
                 return origin.is_device()
         return True
 
+    @staticmethod
+    def _simple_callee(func: ast.expr) -> bool:
+        return isinstance(func, ast.Name) or (
+            isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+        )
+
     def _extract_tile_range(
         self, for_node: ast.For, *, supports_step: bool
     ) -> tuple[object, object, object | None]:
@@ -5319,6 +5314,8 @@ class WalkDeviceAST(NodeVisitor):
         func_type = func_node._type_info
         assert isinstance(func_type, CallableType)
         assert func_type.value in (hl.jagged_tile, hl.tile, hl.grid, builtins.range)
+        if not self._simple_callee(func_node):
+            self.visit(func_node)
         # A normal nested tile's size is resolved during type propagation
         # and can refer to a sibling that is no longer active. Reevaluate
         # it only on replay, including after source unrolling has removed
@@ -5329,13 +5326,16 @@ class WalkDeviceAST(NodeVisitor):
             or call_node.keywords
             or any(isinstance(arg, ast.Starred) for arg in call_node.args)
         ):
-            replay = call_node in self.device_ir.traced_tiles or any(
+            assert isinstance(call_node, ExtendedAST)
+            site = call_node._static_source or call_node
+            assert isinstance(site, ast.Call)
+            replay = site in self.device_ir.traced_tiles or any(
                 isinstance(parent, ast.For)
                 and isinstance(parent.iter, ExtendedAST)
                 and isinstance(parent.iter._type_info, SequenceType)
                 for parent in ExtendedAST.current()
             )
-            self.device_ir.traced_tiles.add(call_node)
+            self.device_ir.traced_tiles.add(site)
         if (
             replay
             or func_type.value is hl.jagged_tile
@@ -5454,79 +5454,42 @@ class WalkDeviceAST(NodeVisitor):
             )
         return begin, end, step
 
-    def _handle_sequence_unrolling(
-        self,
-        sequence_iter: ast.AST,
-        target: ast.AST,
-        element_processor: Callable[[], object | None],
-        preserve_scope: bool = False,
-        typed_without_steps: bool = False,
-    ) -> list[object]:
-        """Common logic for unrolling sequences in both loops and comprehensions.
-
-        ``typed_without_steps``: whether type propagation leaves the body
-        untyped when the sequence's type has no element (a ``for`` loop, a
-        list comprehension; it refuses a generator expression over such a
-        sequence)."""
-        # Get the sequence of values to iterate over
-        sequence_value = self.visit(sequence_iter)
-        assert isinstance(sequence_value, (tuple, list)), (
-            f"Expected tuple or list, got {type(sequence_value)}"
-        )
-        if typed_without_steps and sequence_value:
+    def _static_values(
+        self, sequence_iter: ast.expr
+    ) -> Iterator[tuple[int, object, _StaticOrigin]]:
+        """Evaluate the iterable once and keep later elements live."""
+        held = self.visit(sequence_iter)
+        assert isinstance(held, (tuple, list))
+        # A generator object is true even when it has no elements.
+        if len(held):
             assert isinstance(sequence_iter, ExtendedAST)
             typed = sequence_iter._type_info
             if typed is not None and typed.iterates_nothing():
-                # Type propagation took this loop as one without steps and
-                # left its body untyped.  A type can stand for several
-                # values: an item that a static loop's index selects is
-                # typed as the first item, which may be empty where the
-                # others are not.
                 raise exc.TypeInferenceError(
                     f"Iteration over {typed!s} is not supported: it has no "
                     "elements where the kernel is typed, and "
-                    f"{len(sequence_value)} where the loop is unrolled"
+                    f"{len(held)} where the loop is unrolled"
                 )
 
-        results = []
-        for index, element_value in enumerate(sequence_value):
-            element_origin = self._index_origin(sequence_iter, index)
-            with self._holding(sequence_value, index + 1):
-                if preserve_scope:
-                    # For loops: don't create new scope, allow state to persist
-                    self._assign(target, element_value, element_origin)
-                    element_processor()
-                    continue
-                # For comprehensions: create isolated scope for each iteration.
-                # Every element is collected, ``None`` too.
-                old_scope = self.scope.copy()
-                old_origins = self.scope_origins.copy()
-                try:
-                    self._assign(target, element_value, element_origin)
-                    results.append(element_processor())
-                finally:
-                    self.scope = old_scope
-                    self.scope_origins = old_origins
+        # A view's FX proxy names the version of the base at view creation.
+        # Replay just the view on an updated base, never its source expression.
+        for value in pytree.tree_leaves(held):
+            if (
+                isinstance(value, torch.Tensor)
+                and not isinstance(value, Tile)
+                and value._base is not None
+                and not value.is_inference()
+            ):
+                self._held_views.setdefault(value, value._version)
+        for index, value in enumerate(held):
+            with self._holding(held, index + 1):
+                yield index, value, self._index_origin(sequence_iter, index)
 
-        return results
-
-    def _handle_tuple_unrolling(
-        self,
-        node: ast.For,
-    ) -> None:
-        """Handle unrolling of loops that iterate over tuples of tensors."""
-
-        def execute_body() -> None:
-            self._body(node.body)
-            return None  # No result to collect for loops
-
-        self._handle_sequence_unrolling(
-            node.iter,
-            node.target,
-            execute_body,
-            preserve_scope=True,
-            typed_without_steps=True,
-        )
+    def _handle_tuple_unrolling(self, node: ast.For) -> None:
+        for index, value, origin in self._static_values(node.iter):
+            step = static_step(node, index)
+            self._assign(step.target, value, origin)
+            self._body(step.body)
 
     def visit_For(self, node: ast.For) -> None:
         assert isinstance(node, ExtendedAST)
@@ -5559,10 +5522,6 @@ class WalkDeviceAST(NodeVisitor):
             self._assign(node.target, inner_type.proxy())
             self._body(node.body)
         elif node._loop_type == LoopType.DEVICE:
-            rw: ReadWrites = ReadWrites.from_ast(node)
-            names = self._rw_names(rw)
-            self._start_apart(self._rebound(rw), {*names, *self._live_behind(node)})
-            inputs = self._lift_inputs(names)
             supports_step = False
             if isinstance(inner_type, SequenceType):
                 supports_step = all(
@@ -5573,6 +5532,16 @@ class WalkDeviceAST(NodeVisitor):
             begin, end, step = specialize_quotient(
                 self._extract_tile_range(node, supports_step=supports_step)
             )
+            # The callee and bounds execute once, before the loop reads
+            # any inputs. Only the body contributes loop-carried writes.
+            rw = ReadWrites.from_list(node.body)
+            # Keep the capture order of ordinary loops, including their
+            # bounds. CuTe KV attention identifies the start and end
+            # among the inputs of the traced body.
+            names = self._rw_names(ReadWrites.from_ast(node))
+            rebound = self._rebound(rw, node)
+            self._start_apart(rebound, {*names, *self._live_behind(node)})
+            inputs = self._lift_inputs(names)
             if isinstance(inner_type, SequenceType):
                 iter_vars = inner_type.unpack()
                 # The loop node takes its bounds and steps as lists, and a
@@ -5594,7 +5563,7 @@ class WalkDeviceAST(NodeVisitor):
 
                     inputs.set_jagged_parent(
                         jagged_parent,
-                        (self.scope.get(name) for name in self._rebound(rw)),
+                        (self.scope.get(name) for name in rebound),
                     )
 
                     # Flatten so the global max becomes a single-axis reduction —
@@ -5612,9 +5581,7 @@ class WalkDeviceAST(NodeVisitor):
             ) -> tuple[list[object], LiftGraphArgs]:
                 subgraph_walker._assign(node.target, inner_type.proxy())
                 subgraph_walker._body(node.body)
-                loop_outputs = self._collect_outputs(
-                    subgraph_walker.scope, self._rebound(rw)
-                )
+                loop_outputs = self._collect_outputs(subgraph_walker.scope, rebound)
                 return loop_outputs.get_graph_args(), loop_outputs
 
             block_ids: list[int] = []
@@ -5687,13 +5654,47 @@ class WalkDeviceAST(NodeVisitor):
         if node.orelse:
             raise exc.StatementNotSupported("while ... else ...")
 
+        if isinstance(node, ExtendedAST) and node._counted_while_trips is not None:
+            for index in range(node._counted_while_trips):
+                self._body(static_step(node, index).body)
+            return
+
         test_rw = ReadWrites.from_ast(node.test)
         body_rw = ReadWrites.from_list(node.body)
+        # A functional counter update rebinds just the loop variable.
+        # Give its phi a separate input after earlier in-place updates
+        # have reached all aliases of the initial tensor.
+        counter_aliases: dict[str, list[str]] = {}
+        if self._aliased_counters:
+            for name in test_rw.reads.keys() & body_rw.writes.keys():
+                value = self.scope.get(name)
+                if not self._is_counter(value):
+                    continue
+                if name not in body_rw.augassign_reads:
+                    self.scope[name] = initial = _new_var(value)
+                    mode = proxy_tensor.get_proxy_mode()
+                    assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
+                    slot = proxy_tensor.get_proxy_slot(initial, mode.tracer)
+                    slot.proxy.node.meta["counter_input"] = True
+                    # Keep tracking the result, but let the conditional
+                    # binding decide which earlier aliases it still has.
+                    counter_aliases[name] = []
+                else:
+                    counter_aliases[name] = [
+                        key
+                        for key, alias in self.scope.items()
+                        if alias is value
+                        and (
+                            key not in body_rw.writes
+                            or key in body_rw.augassign_reads
+                            and body_rw.writes[key] == 1
+                        )
+                    ]
         names = tuple(
             dict.fromkeys((*self._rw_names(test_rw), *self._rw_names(body_rw)))
         )
 
-        rebound = self._rebound(body_rw)
+        rebound = self._rebound(body_rw, node)
         read = {*names, *self._live_behind(node)}
         # The trace of the body copies floats, but not tensors (see below).
         floats = [n for n in rebound if isinstance(self.scope.get(n), torch.SymFloat)]
@@ -5720,10 +5721,11 @@ class WalkDeviceAST(NodeVisitor):
             # The body traces the loop's own tensors, not copies, so a tensor an
             # in-place method mutated (``acc.add_(x)``) is still the object
             # bound outside the loop: give it a fresh variable to carry out.
-            for name in body_rw.method_writes:
+            for name in rebound:
                 value = subgraph_walker.scope.get(name)
                 if (
                     isinstance(value, torch.Tensor)
+                    and (name in body_rw.method_writes or self._is_counter(value))
                     and value is self.scope.get(name)
                     and self.should_become_arg(value)
                 ):
@@ -5798,6 +5800,12 @@ class WalkDeviceAST(NodeVisitor):
                 self.scope[name] = self._merge(name, self.scope[name], value)
             else:
                 self.scope[name] = value
+        for name, aliases in counter_aliases.items():
+            counter = self.scope[name]
+            assert isinstance(counter, torch.Tensor)
+            self._aliased_counters[counter.untyped_storage()] = counter
+            for alias in aliases:
+                self.scope[alias] = counter
 
     def visit_If(self, node: ast.If) -> object:
         test = node.test
@@ -5859,12 +5867,12 @@ class WalkDeviceAST(NodeVisitor):
             # the branch escapes through it. (``other``'s names include those
             # bound only in its nested statements: such a name keeps its
             # output, as before.)
-            joined = self._rebound(other)
+            joined = self._rebound(other, node)
             outputs_local = self._collect_outputs(
                 subgraph_walker.scope,
                 {
                     name: count
-                    for name, count in self._rebound(rw).items()
+                    for name, count in self._rebound(rw, node).items()
                     if name in self.scope or name in joined
                 },
                 include_new=True,
@@ -6080,7 +6088,33 @@ class WalkDeviceAST(NodeVisitor):
 
     def visit_Name(self, node: ast.Name) -> object:
         if node.id in self.scope:
-            return self.scope[node.id]
+            value = self.scope[node.id]
+            if (
+                self._aliased_counters
+                and isinstance(value, torch.Tensor)
+                and (base := self._counter_view_base(value)) is not None
+            ):
+                # Inference tensors have no version counter. Refresh the
+                # view's proxy from the current scalar, keeping its identity.
+                mode = proxy_tensor.get_proxy_mode()
+                assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
+                view = base.view(value.shape)
+                proxy = proxy_tensor.get_proxy_slot(view, mode.tracer).proxy
+                proxy_tensor.track_tensor_tree(
+                    value, proxy, constant=None, tracer=mode.tracer
+                )
+                return value
+            if (
+                self._held_views
+                and isinstance(value, torch.Tensor)
+                and value in self._held_views
+                and self._held_views[value] != value._version
+            ):
+                assert value._base is not None
+                value = cast("_TensorView", value)._view_func(value._base)
+                self._held_views[value] = value._version
+                self.scope[node.id] = value
+            return value
         assert isinstance(node, ExtendedAST)
         type_info = node._type_info
         if type_info is None:
@@ -6115,9 +6149,23 @@ class WalkDeviceAST(NodeVisitor):
             (TileIndexType, GridIndexType)
         ):
             raise exc.CrossRootDeviceValue(node.id)
+        if isinstance(type_info, NestedFunctionType):
+            # A helper can be held under another name or in a display.
+            # The call site supplies the typed body when it is invoked.
+            return type_info
         try:
             return type_info.proxy()
         except NotImplementedError:
+            if (
+                isinstance(type_info, (SequenceType, DictType))
+                and not type_info.contains_approximate_contents()
+                and type_info.contains_type(NestedFunctionType)
+            ):
+                return type_info.tree_map(
+                    lambda item: (
+                        item if isinstance(item, NestedFunctionType) else item.proxy()
+                    )
+                )
             raise exc.CantReadOnDevice(type_info) from None
 
     def _subscript_slice_proxy(self, slice_node: ast.AST) -> list[object]:
@@ -6160,103 +6208,64 @@ class WalkDeviceAST(NodeVisitor):
         return values
 
     def _visit_comprehension(
-        self, node: ast.ListComp | ast.GeneratorExp, name: str
-    ) -> tuple[object, ...]:
-        """Handle list comprehension or generator expression unrolling."""
-        assert isinstance(node, ExtendedAST)
-
-        # Only handle simple cases with single generator and no if conditions
+        self, node: ast.ListComp | ast.GeneratorExp | ast.DictComp, name: str
+    ) -> Iterator[object]:
         if len(node.generators) != 1 or node.generators[0].ifs:
             raise exc.StatementNotSupported(f"Complex {name}s are not supported")
-
         generator = node.generators[0]
         assert isinstance(generator.iter, ExtendedAST)
-        iter_type = generator.iter._type_info
+        if not isinstance(generator.iter._type_info, SequenceType):
+            raise exc.StatementNotSupported(
+                f"{name.capitalize()}s over non-sequence types are not supported"
+            )
 
-        # Check if we're iterating over a sequence (similar to tuple unrolling)
-        if isinstance(iter_type, SequenceType):
-            return self._handle_comprehension_unrolling(node, generator)
-
-        # For non-sequence iterables, we could extend this later
-        raise exc.StatementNotSupported(
-            f"{name.capitalize()}s over non-sequence types are not supported"
+        origins: list[_StaticOrigin] = []
+        entries: dict[object, _StaticOrigin] = {}
+        self.expression_origins[node] = (
+            _MappingOrigin(entries, constructed=True)
+            if isinstance(node, ast.DictComp)
+            else _SequenceOrigin(origins, constructed=True)
         )
+        # Only the iteration target belongs to the comprehension. Keep
+        # assignment expressions in the scope that contains it.
+        private = target_names(generator.target)
+        for index, value, origin in self._static_values(generator.iter):
+            step = static_step(node, index)
+            saved = {k: self.scope[k] for k in private if k in self.scope}
+            paths = {
+                k: self.scope_origins[k] for k in private if k in self.scope_origins
+            }
+            try:
+                self._assign(step.generators[0].target, value, origin)
+                if isinstance(step, ast.DictComp):
+                    key = self.visit(step.key)
+                    result = (key, self.visit(step.value))
+                    entries[key] = self._value_origin(step.value)
+                else:
+                    result = self.visit(step.elt)
+                    origins.append(self._value_origin(step.elt))
+                    if isinstance(result, torch.SymInt) and not free_unbacked_symbols(
+                        result
+                    ):
+                        with contextlib.suppress(ValueError, TypeError):
+                            result = int(result)
+            finally:
+                for k in private:
+                    self.scope.pop(k, None)
+                    self.scope_origins.pop(k, None)
+                self.scope.update(saved)
+                self.scope_origins.update(paths)
+            yield result
 
-    def visit_ListComp(self, node: ast.ListComp) -> tuple[object, ...]:
-        return self._visit_comprehension(node, "list comprehension")
+    def visit_ListComp(self, node: ast.ListComp) -> list[object]:
+        return list(self._visit_comprehension(node, "list comprehension"))
 
-    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> tuple[object, ...]:
-        return self._visit_comprehension(node, "generator expression")
-
-    def _handle_comprehension_unrolling(
-        self, node: ast.ListComp | ast.GeneratorExp, generator: ast.comprehension
-    ) -> tuple[object, ...]:
-        """Handle unrolling of comprehensions (list comp or generator exp) over sequences."""
-        elt = node.elt
-        origins = []
-
-        def evaluate_expression() -> object:
-            # Evaluate the comprehension expression
-            result = self.visit(elt)
-            origins.append(self._value_origin(elt))
-            # If the result is a SymInt that can be evaluated to a concrete value, do so
-            if isinstance(result, torch.SymInt):
-                if free_unbacked_symbols(result):
-                    # A value that only the run knows (an integer argument
-                    # of the kernel, a host number merged over a branch, a
-                    # block size) has a hint, not a value.
-                    return result
-                try:
-                    return int(result)
-                except (ValueError, TypeError):
-                    return result
-            return result
-
-        results = self._handle_sequence_unrolling(
-            generator.iter,
-            generator.target,
-            evaluate_expression,
-            preserve_scope=False,
-            typed_without_steps=True,
-        )
-        self.expression_origins[node] = _SequenceOrigin(origins)
-        if isinstance(node, ast.GeneratorExp):
-            return _GeneratorTuple(results)
-        # Return as tuple to match the expected type for tuple unrolling
-        return tuple(results)
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> _GeneratorTuple:
+        return _GeneratorTuple(self._visit_comprehension(node, "generator expression"))
 
     def visit_DictComp(self, node: ast.DictComp) -> dict[object, object]:
-        """Handle dict comprehension unrolling."""
-        assert isinstance(node, ExtendedAST)
-
-        if len(node.generators) != 1 or node.generators[0].ifs:
-            raise exc.StatementNotSupported(
-                "Complex dict comprehensions are not supported"
-            )
-
-        generator = node.generators[0]
-        assert isinstance(generator.iter, ExtendedAST)
-        iter_type = generator.iter._type_info
-
-        if not isinstance(iter_type, SequenceType):
-            raise exc.StatementNotSupported(
-                "Dict comprehensions over non-sequence types are not supported"
-            )
-
-        result: dict[object, object] = {}
-        origins: dict[object, _StaticOrigin] = {}
-
-        def evaluate_key_value() -> None:
-            key = self.visit(node.key)
-            value = self.visit(node.value)
-            result[key] = value
-            origins[key] = self._value_origin(node.value)
-
-        self._handle_sequence_unrolling(
-            generator.iter, generator.target, evaluate_key_value, preserve_scope=False
-        )
-        self.expression_origins[node] = _MappingOrigin(origins)
-        return result
+        pairs = self._visit_comprehension(node, "dict comprehension")
+        return dict(cast("Iterator[tuple[object, object]]", pairs))
 
     def visit_Dict(self, node: ast.Dict) -> dict[object, object]:
         result: dict[object, object] = {}
@@ -6329,6 +6338,21 @@ class WalkDeviceAST(NodeVisitor):
 
         return slice(lower, upper, step)
 
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> object:
+        # A walrus reached inside a generator would bind too early. Keep
+        # the existing refusal until we can evaluate elements on demand.
+        if any(
+            isinstance(parent, ast.GeneratorExp) for parent in ExtendedAST.current()
+        ):
+            raise exc.StatementNotSupported(
+                "assignment expression in a device generator"
+            )
+        value = self.visit(node.value)
+        origin = self._value_origin(node.value)
+        self._assign(node.target, value, origin)
+        self.expression_origins[node] = origin
+        return value
+
     def visit_Assign(self, node: ast.Assign) -> None:
         if len(node.targets) != 1:
             raise exc.AssignmentMultipleTargets
@@ -6336,11 +6360,19 @@ class WalkDeviceAST(NodeVisitor):
         if isinstance(target, ast.Name):
             # TODO(jansel): should assert that name is only used on device
             value = self.visit(node.value)
-            # For simple variable assignments like `a = b`, we need to create a new
-            # variable to avoid phi node issues when the source variable gets mutated
+            if (
+                isinstance(node.value, ExtendedAST)
+                and node.value._aliased_counter
+                and isinstance(value, torch.Tensor)
+            ):
+                self._aliased_counters[value.untyped_storage()] = value
+            # Ordinary name assignments need a separate input to a phi.
+            # A counter alias has to see mutations until the loop itself
+            # separates a functional update from its initial value.
             if isinstance(node.value, ast.Name) and (
                 isinstance(value, (torch.Tensor, torch.SymFloat))
                 and not isinstance(value, Tile)
+                and not self._is_counter(value)
             ):
                 value = _new_var(value)
                 host_function = HostFunction.current()
@@ -6359,7 +6391,7 @@ class WalkDeviceAST(NodeVisitor):
         if isinstance(target, ast.Tuple):
             # Handle tuple unpacking
             value = self.visit(node.value)
-            if not isinstance(value, tuple):
+            if not isinstance(value, (tuple, list)):
                 raise exc.InvalidAssignment
             if len(target.elts) != len(value):
                 raise exc.InvalidAssignment
@@ -6380,21 +6412,14 @@ class WalkDeviceAST(NodeVisitor):
             raise _not_typed(f"Storing to {ast.unparse(target)!r}")
         # Handle list element assignment (e.g., cached[i] = tensor in static_range)
         if isinstance(target.value._type_info, SequenceType):
+            val = self.visit(node.value)
+            base_list = self.visit(target.value)
             index_value = specialize_quotient(self.visit(target.slice))
             if not isinstance(index_value, int):
                 raise exc.InvalidSequenceSubscription(target.slice)
-            val = self.visit(node.value)
-            base_list = self.visit(target.value)
             if not isinstance(base_list, list):
-                # The value of a list comprehension or of a generator
-                # expression, which type propagation types as a list and the
-                # device code holds as a tuple (KNOWN_GAPS.md,
-                # comprehension-value-held-as-a-tuple).
                 raise exc.TypeInferenceError(
-                    f"Assigning to an item of {ast.unparse(target.value)!r} is not "
-                    "supported in device code: it holds the value of a list "
-                    "comprehension or a generator expression, which device code "
-                    "holds as a tuple"
+                    f"TypeError: '{type(base_list).__name__}' object does not support item assignment"
                 )
             try:
                 base_list[index_value] = val
@@ -6495,43 +6520,103 @@ class WalkDeviceAST(NodeVisitor):
                 )
             )
 
+    def _is_counter(self, value: object) -> TypeGuard[torch.Tensor]:
+        return (
+            bool(self._aliased_counters)
+            and isinstance(value, torch.Tensor)
+            and not isinstance(value, Tile)
+            and self._aliased_counters.get(value.untyped_storage()) is value
+        )
+
+    def _counter_view_base(self, value: torch.Tensor) -> torch.Tensor | None:
+        # A same-dtype view of a scalar with only unit axes covers the
+        # counter exactly. Its FX proxy and the base's are still distinct.
+        if (
+            self._aliased_counters
+            and not isinstance(value, Tile)
+            and (base := self._aliased_counters.get(value.untyped_storage()))
+            is not None
+            and value is not base
+            and value.dtype == base.dtype
+            and not value.is_conj()
+            and not value.is_neg()
+            and all(type(size) is int and size == 1 for size in value.shape)
+        ):
+            return base
+        return None
+
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        assert isinstance(node, ExtendedAST)
         assert isinstance(node.target, ExtendedAST)
-        receiver = self.visit(node.target)
-        is_store = (
+        address = None
+        if (
             isinstance(node.target, ast.Subscript)
             and isinstance(node.target.value, ExtendedAST)
-            and isinstance(node.target.value._type_info, (TensorType, StackTensorType))
-        )
-        update = isinstance(receiver, torch.Tensor) and not is_store
-        if update:
+            and (
+                isinstance(node.target.value._type_info, StackTensorType)
+                or isinstance(node.target.value._type_info, TensorType)
+                and node.target.value._type_info.origin.is_host()
+            )
+        ):
+            # Augmented stores evaluate the base and index only once, before
+            # the RHS. Keep that address for the store as well as the load.
+            with node.target:
+                address = (
+                    self.visit(node.target.value),
+                    self._subscript_slice_proxy(node.target.slice),
+                )
+                receiver = hl.load(*address)  # pyrefly: ignore [bad-argument-type]
+        else:
+            receiver = self.visit(node.target)
+        if isinstance(receiver, torch.Tensor) and address is None:
             HostFunction.current().compiler_state.updates_in_place = True
-        value = _eval_binary(node.op, receiver, self.visit(node.value))
-        if update and isinstance(value, torch.Tensor):
-            # The FX add of a += b is indistinguishable from a = a + b.
+        result = _eval_binary(node.op, receiver, self.visit(node.value))
+        if (
+            address is None
+            and isinstance(receiver, torch.Tensor)
+            and isinstance(result, torch.Tensor)
+        ):
             mode = proxy_tensor.get_proxy_mode()
             assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
-            slot = proxy_tensor.get_proxy_slot(value, mode.tracer, default=None)
+            slot = proxy_tensor.get_proxy_slot(result, mode.tracer, default=None)
             if isinstance(slot, proxy_tensor._ProxyTensor):
                 slot.proxy.node.meta["augmented_assignment"] = True
                 state = HostFunction.current().compiler_state
-                if value.untyped_storage() != receiver.untyped_storage():
-                    state.augmented_receivers[value.untyped_storage()] = receiver
-        self._assign(node.target, value, DeviceOrigin(current_location()))
+                if result.untyped_storage() != receiver.untyped_storage():
+                    state.augmented_receivers[result.untyped_storage()] = receiver
+        # A rebinding must leave captured values alone. An augmented
+        # assignment updates the object an iterable or counter alias holds.
+        if isinstance(receiver, torch.Tensor) and isinstance(result, torch.Tensor):
+            base = self._counter_view_base(receiver)
+            if (
+                node._updates_static_element
+                or self._is_counter(receiver)
+                or base is not None
+            ):
+                result = receiver.copy_(result)
+                if base is not None:
+                    base.copy_(result.reshape(()))
+        self._assign(
+            node.target, result, DeviceOrigin(current_location()), address=address
+        )
 
     def visit_Subscript(self, node: ast.Subscript) -> object:
         value = node.value
         assert isinstance(value, ExtendedAST)
         type_info = value._type_info
         if isinstance(type_info, SequenceType):
+            record = (
+                type_info.record_choices
+                and isinstance(value, ast.Name)
+                and value.id not in self.scope
+                and type_info.origin.is_host()
+            )
+            # Python evaluates the container before its index.
+            sequence = None if record else self.visit(value)
             index_value = specialize_quotient(self.visit(node.slice))
             if isinstance(index_value, int):
-                if (
-                    type_info.record_choices
-                    and isinstance(value, ast.Name)
-                    and value.id not in self.scope
-                    and type_info.origin.is_host()
-                ):
+                if record:
+                    assert isinstance(value, ast.Name)
                     # A variable-length host record has no single proxy.
                     # Lift its actual field, just like its length.
                     origin = GetItemOrigin(NameOrigin(value.id), index_value)
@@ -6540,13 +6625,10 @@ class WalkDeviceAST(NodeVisitor):
                     )
                     field.populate_symbol_origins(origin)
                     return field.proxy()
-                sequence = self.visit(value)
-                # The item first: an index that the sequence does not hold
-                # gets the sequence's own error, not the one for an item
-                # that its record misses.
+                # Look up the item before its origin so a missing item
+                # gets the sequence's own error.
                 try:
-                    # pyrefly: ignore [bad-index]
-                    item = sequence[index_value]
+                    item = cast("Sequence[object]", sequence)[index_value]
                 except IndexError as e:
                     raise type_info.subscript_error(e) from None
                 self.expression_origins[node] = self._index_origin(value, index_value)
@@ -6557,9 +6639,9 @@ class WalkDeviceAST(NodeVisitor):
             # pyrefly: ignore [bad-argument-type]
             return hl.load(self.visit(value), self._subscript_slice_proxy(node.slice))
         if isinstance(type_info, DictType):
+            mapping = self.visit(value)
             key_value = specialize_quotient(self.visit(node.slice))
             if isinstance(key_value, (str, int)):
-                mapping = self.visit(value)
                 try:
                     # pyrefly: ignore [bad-index]
                     item = mapping[key_value]
@@ -6681,6 +6763,10 @@ class WalkDeviceAST(NodeVisitor):
         assert isinstance(node, ExtendedAST)
         # pyrefly: ignore [missing-attribute]
         func_type_info = node.func._type_info
+        # Evaluating a computed callee can bind names or mutate tensors,
+        # even when we inline the call or already know its replacement.
+        simple = self._simple_callee(node.func)
+        func = None if simple else self.visit(node.func)
         if (
             isinstance(func_type_info, CallableType)
             and any(func_type_info.value is builtin for builtin in (len, bool))
@@ -6758,6 +6844,25 @@ class WalkDeviceAST(NodeVisitor):
                         "fragment constructor arguments changed during static unrolling"
                     )
             return node._type_info.as_literal()
+        # Evaluate the receiver before any argument can rebind it.
+        replacement = (
+            get_device_func_replacement(func_type_info.value)
+            if isinstance(func_type_info, CallableType)
+            else None
+        )
+        if isinstance(func_type_info, NestedFunctionType) or replacement is not None:
+            func = replacement
+            opaque_call = False
+        else:
+            if simple:
+                func = self.visit(node.func)
+            # Tensor methods have dedicated type propagation and operate on
+            # tracing proxies; they do not inspect opaque fragment state.
+            opaque_call = (
+                not builtin_fragment_constructor
+                and not isinstance(func_type_info, TensorAttributeType)
+                and not is_api_func(func)
+            )
         # ``bool(x)`` uses the truth of ``x`` only.
         args, arg_origins = self._visit_call_args(
             node,
@@ -6784,20 +6889,6 @@ class WalkDeviceAST(NodeVisitor):
             # config, which running the helper again here would replace
             # with the tunables' hints.
             return result_type_info.value
-        if isinstance(func_type_info, CallableType) and (
-            replacement := get_device_func_replacement(func_type_info.value)
-        ):
-            func = replacement
-            opaque_call = False
-        else:
-            func = self.visit(node.func)
-            # Tensor methods have dedicated type propagation and operate on
-            # tracing proxies; they do not inspect opaque fragment state.
-            opaque_call = (
-                not builtin_fragment_constructor
-                and not isinstance(func_type_info, TensorAttributeType)
-                and not is_api_func(func)
-            )
         if (rounded := device_scalar_conversion(func, args, kwargs)) is not None:
             return rounded
         offset_tensor = self._named_tensor(storage_offset_receiver(func, args, kwargs))
@@ -6856,8 +6947,8 @@ class WalkDeviceAST(NodeVisitor):
         if written != (None, None) and mode is not None:
             graph = mode.tracer.graph
             last = next(iter(reversed(graph.nodes)), None)
-        # Type propagation sees only a representative element of a sequence
-        # indexed by an unrolled loop. Observe each actual helper call too.
+        # The walk can encounter a different object than type propagation
+        # saw (for example after a helper mutated a list).
         env = CompileEnvironment.current()
         with (
             device_assertion_context(func, args, kwargs),
@@ -6881,17 +6972,27 @@ class WalkDeviceAST(NodeVisitor):
         if graph is not None:
             added = itertools.takewhile(lambda n: n is not last, reversed(graph.nodes))
             mark_written_bounds(written, added)
-        if (
-            func is tuple
-            and len(args) == 1
-            and not kwargs
-            and type(result) is tuple
-            and (result is args[0] or type(args[0]) is _GeneratorTuple)
-        ):
-            # ``tuple(t)`` is ``t``, and ``tuple(g)`` holds the elements of
-            # ``g``, in its order (a generator's value is never changed in
-            # place, so the two can share the record).
-            self.expression_origins[node] = arg_origins[0]
+        if mode is not None and isinstance(result, torch.Tensor):
+            if (base := self._counter_view_base(result)) is not None:
+                # An in-place operation updates the view's proxy. The
+                # loop condition reads the base, so update it too.
+                slot = proxy_tensor.get_proxy_slot(result, mode.tracer, default=None)
+                if (
+                    isinstance(slot, proxy_tensor._ProxyTensor)
+                    and isinstance(op := slot.proxy.node.target, torch._ops.OpOverload)
+                    and op._schema.is_mutable
+                ):
+                    base.copy_(result.reshape(()))
+        if len(args) == 1 and not kwargs and (func is tuple or func is list):
+            if result is args[0]:
+                self.expression_origins[node] = arg_origins[0]
+            elif type(args[0]) is _GeneratorTuple and isinstance(
+                arg_origins[0], _SequenceOrigin
+            ):
+                # A new list can replace an item without changing its source.
+                self.expression_origins[node] = _SequenceOrigin(
+                    arg_origins[0].items.copy(), constructed=True
+                )
         if opaque_call:
             if not any(func is fn for fn in (tuple, list, dict)):
                 record_opaque_container_result(result)
@@ -6971,8 +7072,8 @@ class WalkDeviceAST(NodeVisitor):
                 f"function '{func_node.name}'"
             )
         func.find_effective_return()
-        old_scope = self.scope.copy()
-        old_origins = self.scope_origins.copy()
+        old_scope, old_origins = self.scope, self.scope_origins
+        self.scope, self.scope_origins = old_scope.copy(), old_origins.copy()
         for param, arg_val, origin in zip(params.args, args, arg_origins, strict=True):
             self.scope[param.arg] = arg_val
             self.scope_origins[param.arg] = origin
@@ -7196,9 +7297,25 @@ class WalkHostAST(NodeVisitor):
     def visit_For(self, node: ast.For) -> None:
         assert isinstance(node, ExtendedAST)
         if node._loop_type == LoopType.GRID:
-            self.device_ir.add_root_graph(
-                _make_fx(lambda: WalkDeviceAST(self.device_ir).visit(node))
+            # Inference tensors have neither a view base nor a version.
+            # Trace kernels holding views across static iterations with
+            # ordinary no-grad fakes so updates can reach those views.
+            need_versions = torch.is_inference_mode_enabled() and any(
+                isinstance(loop, (ast.For, ast.comprehension))
+                and isinstance(loop.iter, ExtendedAST)
+                and isinstance(loop.iter._type_info, SequenceType)
+                and loop.iter._type_info.contains_tensor()
+                for loop in ast.walk(node)
             )
+            with (
+                torch.inference_mode(False)
+                if need_versions
+                else contextlib.nullcontext(),
+                torch.no_grad() if need_versions else contextlib.nullcontext(),
+            ):
+                self.device_ir.add_root_graph(
+                    _make_fx(lambda: WalkDeviceAST(self.device_ir).visit(node))
+                )
             # pyrefly: ignore [missing-attribute]
             iter_type = node.iter._type_info
             assert isinstance(iter_type, IterType)

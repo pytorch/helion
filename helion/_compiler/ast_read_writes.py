@@ -148,6 +148,8 @@ def _is_tensor_metadata_read(node: ast.Attribute) -> bool:
 
 # TODO(oulgen): This visitor is extremely primitive, does not consider alpha renaming or scopes
 class _ReadWriteVisitor(ast.NodeVisitor):
+    _private: frozenset[str] = frozenset()
+
     def __init__(self) -> None:
         super().__init__()
         self.rw = ReadWrites(
@@ -158,9 +160,12 @@ class _ReadWriteVisitor(ast.NodeVisitor):
             set(),
             set(),
             collections.Counter(),
+            collections.Counter(),
         )
 
     def _update(self, name: str, ctx: ast.expr_context) -> None:
+        if name in self._private:
+            return
         if isinstance(ctx, ast.Load):
             self.rw.reads[name] += 1
         elif isinstance(ctx, ast.Store):
@@ -170,12 +175,16 @@ class _ReadWriteVisitor(ast.NodeVisitor):
         self._update(node.id, node.ctx)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if _is_tensor_metadata_read(node) and isinstance(node.value, ast.Name):
+        if (
+            _is_tensor_metadata_read(node)
+            and isinstance(node.value, ast.Name)
+            and node.value.id not in self._private
+        ):
             self.rw.tensor_metadata_reads[node.value.id] += 1
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
-        if isinstance(node.value, ast.Name):
+        if isinstance(node.value, ast.Name) and node.value.id not in self._private:
             self._update(node.value.id, node.ctx)
             if isinstance(node.ctx, ast.Store):
                 self.rw.inplace_writes[node.value.id] += 1
@@ -192,7 +201,7 @@ class _ReadWriteVisitor(ast.NodeVisitor):
             and node.args
         ):
             first_arg = node.args[0]
-            if isinstance(first_arg, ast.Name):
+            if isinstance(first_arg, ast.Name) and first_arg.id not in self._private:
                 self.rw.writes[first_arg.id] += 1
                 self.rw.inplace_writes[first_arg.id] += 1
                 if func.attr.startswith("atomic_"):
@@ -200,6 +209,7 @@ class _ReadWriteVisitor(ast.NodeVisitor):
         if (
             isinstance(func, ast.Attribute)
             and isinstance(func.value, ast.Name)
+            and func.value.id not in self._private
             and func.attr.endswith("_")
             and not func.attr.endswith("__")
         ):
@@ -216,11 +226,64 @@ class _ReadWriteVisitor(ast.NodeVisitor):
             self.rw.augassign_reads.add(target.value.id)
         self.generic_visit(node)
 
+    def _iteration_updates(self, node: ast.AST) -> None:
+        if isinstance(node, ExtendedAST) and node._iteration_updates:
+            for name in node._iteration_updates:
+                if name not in self._private:
+                    self.rw.method_writes[name] += 1
+
+    def visit_ListComp(
+        self, node: ast.ListComp | ast.GeneratorExp | ast.DictComp | ast.SetComp
+    ) -> None:
+        # A comprehension reads its iterable in the enclosing scope.
+        # Only its targets are private. A walrus can still write a name
+        # that a later statement or a later loop trip reads.
+        self._iteration_updates(node)
+        outer = self._private
+        for generator in node.generators:
+            self.visit(generator.iter)
+            self._private = self._private.union(target_names(generator.target))
+            self.visit(generator.target)
+            for condition in generator.ifs:
+                self.visit(condition)
+        self._visit_element(node)
+        if isinstance(node, ExtendedAST) and node._static_steps:
+            # A later element can read a different tensor from the first.
+            for step in node._static_steps:
+                assert isinstance(step, (ast.ListComp, ast.DictComp, ast.GeneratorExp))
+                self._visit_element(step)
+        self._private = outer
+
+    def _visit_element(
+        self, node: ast.ListComp | ast.GeneratorExp | ast.DictComp | ast.SetComp
+    ) -> None:
+        if isinstance(node, ast.DictComp):
+            self.visit(node.key)
+            self.visit(node.value)
+        else:
+            self.visit(node.elt)
+
+    visit_GeneratorExp = visit_DictComp = visit_SetComp = visit_ListComp
+
     def visit_For(self, node: ast.For) -> None:
-        # Skip target
         self.visit(node.iter)
+        # A nonempty, statically unrolled sequence assigns its target
+        # like a normal statement. The dynamic loop indices stay local.
+        if isinstance(node, ExtendedAST) and node._static_steps is not None:
+            self._iteration_updates(node)
+            self.visit(node.target)
+            for leaf in target_leaves(node.target):
+                if isinstance(leaf, ast.Name):
+                    self.rw.static_writes[leaf.id] += 1
         for stmt in node.body:
             self.visit(stmt)
+        if isinstance(node, ExtendedAST) and node._static_steps:
+            # A nested loop can first be reached (and classified as
+            # static) on a later step. The iterable is shared by all steps.
+            for step in node._static_steps:
+                assert isinstance(step, ast.For)
+                for stmt in step.body:
+                    self.visit(stmt)
         for stmt in node.orelse:
             self.visit(stmt)
 
@@ -243,12 +306,15 @@ class ReadWrites(typing.NamedTuple):
     # Atomic operations are read-modify-writes even when the generic Name walk
     # sees only the synthetic first-argument read paired with the in-place write.
     atomic_reads: set[str]
-    # Receivers of trailing-underscore method calls (``acc.add_(x)``).  An
+    # Receivers of trailing-underscore method calls (``acc.add_(x)``) and
+    # tensors that a static iteration target updates in place. An
     # in-place tensor method rebinds a device value to its result, which loops
     # and branches carry out like an assignment (``device_ir``).  A module
     # function ending in an underscore (``cutlass.select_``) lands here too, so
     # only analyses that know their receivers are tensors read this.
     method_writes: dict[str, int]
+    # The subset of writes made by a static loop binding its target.
+    static_writes: dict[str, int]
 
     def __iter__(self) -> typing.Iterator[str]:
         return iter({**self.reads, **self.writes})

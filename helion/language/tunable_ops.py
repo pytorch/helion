@@ -173,6 +173,9 @@ def _(
     existing_block_id = (
         env.get_block_id(max_proxy) if isinstance(max_proxy, torch.SymInt) else None
     )
+    site = ExtendedAST.current()[-1]
+    if existing_block_id is None:
+        existing_block_id = (site._static_source or site)._reserved_block_id
     if existing_block_id is None:
         result = TileIndexType.allocate(AutoSize(), origin)
         block_id = result.block_id
@@ -183,7 +186,7 @@ def _(
     loop_spec.declared_max_size = loop_spec.max_size
     loop_spec.registered_bounds = (loop_spec.min_size, loop_spec.max_size)
     # None where hl.register_block_size(1, fixed) names a block again
-    one_size = _asks_for_one_size(ExtendedAST.current()[-1])
+    one_size = _asks_for_one_size(site)
     loop_spec.only_size = loop_spec.max_size if one_size else None
     return BlockSizeType(
         origin,
@@ -483,23 +486,33 @@ def _register_tunable_type(
         fragment_val = snapshot[1]
     if (
         name_val in env.config_spec.user_defined_tunables
+        and name_val not in env.reserved_tunables
+        and not env.reserving_config
         and not _same_tunable_fragment_domain(
             env.config_spec.user_defined_tunables[name_val], fragment_val
         )
     ):
         raise exc.TunableNameConflict(name_val)
 
-    env.config_spec.user_defined_tunables[name_val] = fragment_val
-
     python_type = type(fragment_val.default())
     if python_type is not int and python_type is not float and python_type is not bool:
         raise exc.TunableTypeNotSupported(python_type)
+    if env.reserving_config:
+        # Keep the key of an unused declaration. A symbolic induction
+        # variable can occur anywhere in its domain. The first live call
+        # supplies the concrete choices and subsequent calls must agree.
+        if name_val not in env.config_spec.user_defined_tunables:
+            env.config_spec.user_defined_tunables[name_val] = fragment_val
+            env.reserved_tunables.add(name_val)
+        return NumericType.subtype(python_type).new_unbacked(origin)
+    env.reserved_tunables.discard(name_val)
     symbolic_type = {int: torch.SymInt, float: torch.SymFloat, bool: torch.SymBool}[
         python_type
     ]
     for (registered_name, _), value in env.tunable_values.items():
         if registered_name == name_val and type(value) is not symbolic_type:
             raise exc.TunableNameConflict(name_val)
+    env.config_spec.user_defined_tunables[name_val] = fragment_val
     site = (name_val, tuple(ExtendedAST.current()))
     if site in env.tunable_values:
         return NumericType.subtype(python_type)(origin, env.tunable_values[site])

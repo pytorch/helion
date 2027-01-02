@@ -540,7 +540,8 @@ class CompilerState:
     # The copies of ``w = y`` whose name the kernel's source binds once, to a
     # name that it binds at most once: such a name holds what ``y`` holds.
     # And the copies that a loop's body or a branch's arm reads its inputs
-    # through, for names with at most one binding.
+    # through, for names with at most one binding. A join of two such
+    # copies names the same object when both inputs do.
     named_copies: dict[torch.UntypedStorage, torch.Tensor] = dataclasses.field(
         default_factory=dict
     )
@@ -592,8 +593,27 @@ class CompilerState:
             return None
         if storage not in self.ssa_inputs:
             return tensor
-        sources = {id(s): s for s in map(self.ssa_source, self.ssa_inputs[storage])}
-        return next(iter(sources.values())) if len(sources) == 1 else None
+        # A conditional in-place update joins a tensor with a copy of it.
+        # Each unrolled step can double the number of paths to its source.
+        # Visit each copy once, but compare leaves by object identity since
+        # two different views can have the same storage.
+        pending = list(self.ssa_inputs[storage])
+        seen = {storage}
+        source = None
+        while pending:
+            value = pending.pop()
+            storage = value.untyped_storage()
+            if storage in self.ambiguous_ssa_inputs:
+                return None
+            if storage in self.ssa_inputs:
+                if storage not in seen:
+                    seen.add(storage)
+                    pending.extend(self.ssa_inputs[storage])
+            elif source is None:
+                source = value
+            elif source is not value:
+                return None
+        return source
 
     def guard_quotient_hints(self, observed: set[sympy.Basic]) -> None:
         """Key implicit integer reads made by Python or torch, e.g. a
@@ -669,6 +689,12 @@ class CompilerState:
     ) -> None:
         """Record the tensors a fresh SSA fake copies."""
         self.ssa_inputs[copy.untyped_storage()] = inputs
+        # A method can update a tensor through a private iteration target.
+        # A join of two names of that same tensor keeps its Python identity.
+        if len(inputs) == 2 and self.named_tensor(inputs[0]) is self.named_tensor(
+            inputs[1]
+        ):
+            self.named_copies[copy.untyped_storage()] = copy
         if self.ssa_source(copy) is None:
             self.ambiguous_ssa_inputs.update(t.untyped_storage() for t in inputs)
 
@@ -681,16 +707,16 @@ class CompilerState:
         and binds the name it was assigned from at most once, so no loop,
         branch or join gives either name another object.  The copy that a
         loop's body or a branch's arm gets of such a name is followed for
-        the same reason: the body cannot bind the name again.  A join, a
-        loop's result and a copy of a name with a second binding are
-        themselves.
+        the same reason: the body cannot bind the name again. A join
+        follows its first input only when both inputs name the same object.
+        A copy of a name with a second binding stays itself.
 
         The copies are followed object by object, where ``ssa_source``
         follows storages for the allocation that a read reaches: a view of a
         copy shares the copy's storage and is another object.
         """
         while self.named_copies.get(storage := tensor.untyped_storage()) is tensor:
-            (tensor,) = self.ssa_inputs[storage]
+            tensor = self.ssa_inputs[storage][0]
         return tensor
 
 

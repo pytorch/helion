@@ -23,8 +23,10 @@ from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_thread_model import execute_thread_program
 from helion._testing.triton_codegen import use_triton_cpu_interpreter
 import helion.language as hl
+from helion.runtime.kernel import BoundKernel
 
 if requires_torch_version("2.11"):
     from helion._compiler._dynamo.higher_order_ops import (
@@ -159,17 +161,32 @@ def _fill_each_selected(x, y):
     reason="requires functional Helion HOP capture",
 )
 @pytest.mark.parametrize("fill", [_fill_each, _fill_each_selected])
-def test_a_graph_keeps_a_store_to_a_tensor_named_by_a_loop(fill) -> None:
-    """Code generation refuses such a store.  It has to see the call: a graph leaves out one
-    that writes no input, and the store was gone without an error."""
+def test_a_graph_keeps_a_store_to_a_tensor_named_by_a_loop(fill, monkeypatch) -> None:
+    """A graph must retain the writes even when the call returns nothing."""
+    if _get_backend() != "cute":
+        use_triton_cpu_interpreter(monkeypatch)
+    else:
+
+        def compile_on_cpu(bound, config, **kwargs):
+            source = bound.to_code(config)
+            return lambda *args: execute_thread_program(source, args).result
+
+        monkeypatch.setattr(BoundKernel, "compile_config", compile_on_cpu)
 
     def step(x, y):
         fill(x, y)
         return y + 1
 
-    for call in (step, torch.compile(step, backend="aot_eager", fullgraph=True)):
-        with cpu_render_target(), pytest.raises(exc.TypeInferenceError):
-            call(torch.zeros(4), torch.zeros(4))
+    with cpu_render_target():
+        compiled = torch.compile(step, backend="aot_eager", fullgraph=True)
+        for call in (step, compiled):
+            for offset in (0, 1):
+                x, y = (torch.zeros(4 + offset)[offset:] for _ in range(2))
+                # The selected call clones at offset zero and aliases otherwise.
+                expected = torch.full_like(x, 9 if fill is _fill_each or offset else 0)
+                torch.testing.assert_close(call(x, y), expected + 1)
+                torch.testing.assert_close(x, expected)
+                torch.testing.assert_close(y, expected)
 
 
 @pytest.mark.parametrize("split", [False, True])

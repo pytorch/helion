@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import unittest
 
+import pytest
 import torch
 from torch.testing._internal.common_device_type import largeTensorTest
 
@@ -13,11 +14,13 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfMTIA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
 from helion._testing import skipIfXPU
+from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
 
@@ -740,24 +743,27 @@ class TestUnrollTuples(RefEagerTestBase, TestCase):
         expected = sum(tensors)
         torch.testing.assert_close(result, expected)
 
+    @pytest.mark.cpu_only
     @skipIfRefEager("Type inference errors are not raised in ref eager mode")
-    def test_static_range_tuple_indexing_requires_uniform_types(self):
+    def test_runtime_tuple_indexing_requires_uniform_types(self):
+        # Static indices now select the actual item (see heterogeneous_tuple
+        # in test_static_loop_elements). A runtime argument still cannot.
         @helion.kernel(autotune_effort="none")
-        def kernel_static_range_tuple_mismatch(x: torch.Tensor) -> torch.Tensor:
+        def kernel_runtime_tuple_mismatch(x: torch.Tensor, idx: int) -> torch.Tensor:
             heterogeneous = (x, 1)
 
             for _tile_n in hl.tile(x.size(0)):
-                for idx in hl.static_range(2):
-                    _ = heterogeneous[idx]
+                _ = heterogeneous[idx]
             return x
 
-        x = torch.ones((8,), device=DEVICE)
-
-        with self.assertRaisesRegex(
-            exc.TypeInferenceError,
-            r"Sequence indexing with non-literal index requires all elements to have the same type",
+        with (
+            cpu_render_target(),
+            self.assertRaisesRegex(
+                exc.TypeInferenceError,
+                r"Sequence indexing with non-literal index requires all elements to have the same type",
+            ),
         ):
-            code_and_output(kernel_static_range_tuple_mismatch, (x,))
+            cpu_bind(kernel_runtime_tuple_mismatch, (torch.ones(8), 0))
 
     def test_mixed_constants_and_tensors(self):
         """Test mixed iteration over both tensors and constants."""

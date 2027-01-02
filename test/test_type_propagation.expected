@@ -723,12 +723,7 @@ a.size(
         # Name: LiteralType(None) ArgumentOrigin(name='c')
 c is not 
         # Constant: LiteralType(None) DeviceOrigin(location=<SourceLocation test_type_propagation.py:N>)
-None and 
-        # Compare: LiteralType(False) DeviceOrigin(location=<SourceLocation test_type_propagation.py:N>)
-        # Name: LiteralType(None) ArgumentOrigin(name='d')
-d is not 
-        # Constant: LiteralType(None) DeviceOrigin(location=<SourceLocation test_type_propagation.py:N>)
-None:
+None and d is not None:
             a[h] = t[h] + c[h] + d[h]
         else:
             
@@ -1065,7 +1060,7 @@ tensor_list:
             # Name: TensorType([block_size_0], torch.float32) DeviceOrigin(location=<SourceLocation test_type_propagation.py:N>)
 acc + 
             # Subscript: TensorType([block_size_0], torch.float32) DeviceOrigin(location=<SourceLocation test_type_propagation.py:N>)
-            # Name: TensorType([16], torch.float32) GetItemOrigin(value=ArgumentOrigin(name='tensor_list'), key=3)
+            # Name: TensorType([16], torch.float32) GetItemOrigin(value=ArgumentOrigin(name='tensor_list'), key=0)
 tensor[
             # Name: TileIndexType(0) SourceOrigin(location=<SourceLocation test_type_propagation.py:N>)
 tile_m]

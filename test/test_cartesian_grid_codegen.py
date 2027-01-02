@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 from functools import partial
 import inspect
 import operator
@@ -1874,12 +1875,595 @@ def test_fragment_replay_distinguishes_bool_from_a_symbolic_integer_equal_to_one
 
 
 @skipUnlessBackends(["triton", "cute"])
-@pytest.mark.xfail(
-    strict=True,
-    raises=helion.exc.TorchOpTracingError,
-    reason="unrolled-sequence-index-types-a-library-call-with-an-unselected-mapping",
-)
-def test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop():
+def test_static_steps_share_one_collapse_warning(capsys):
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        out = torch.empty_like(x)
+        for j in hl.grid(2):
+            for i in hl.static_range(3):
+                for t in hl.tile(4):
+                    out[j * 4 + t.index] = x[j * 4 + t.index] + i
+        return out
+
+    with cpu_render_target():
+        cpu_bind(apply, (torch.arange(8.0),))
+    assert capsys.readouterr().err.count("WARNING[NestedTileUnderGridCollapse]") == 1
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_short_circuit_keeps_existing_device_config_slots():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, enabled: hl.constexpr):
+        for t in hl.tile(x.size(0)):
+            width = (
+                hl.register_block_size(1, 2)
+                if enabled
+                else hl.register_block_size(1, 4)
+            )
+            _unused = enabled and hl.register_tunable("extra_k", EnumFragment((1, 2)))
+            _chain = 0 < enabled < hl.register_tunable("chain_k", EnumFragment((1, 2)))
+            x[t] += width
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8), False))
+        config = bound.config_spec.default_config()
+        # Saved configs include the two registrations, even with enabled=False.
+        assert config["block_sizes"][-2:] == [2, 4]
+        assert config["extra_k"] == config["chain_k"] == 1
+        saved = helion.Config(
+            **(config.config | {"block_sizes": [8, 1, 4], "extra_k": 2})
+        )
+        bound.to_code(saved)
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_static_branches_keep_saved_config_positions(tmp_path, monkeypatch):
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, enabled: hl.constexpr):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            acc = x[t]
+            for i in hl.static_range(2):
+                if enabled:
+                    # A constexpr statement never reserved a slot.
+                    acc = acc + hl.register_block_size(1, 16)
+                if i == 1:
+                    _unused = enabled and hl.register_tunable(
+                        "extra_k", EnumFragment((1, 2))
+                    )
+                    acc = acc + hl.register_block_size(1, 2)
+                j = i + 1
+                if j == 6:
+                    width = 4
+                    _never = hl.register_tunable("never_k", EnumFragment((1, 2)))
+                    acc = acc + hl.register_block_size(1, width)
+                acc = acc + hl.register_block_size(1, 8)
+            out[t] = acc
+        return out
+
+    x = torch.arange(8.0)
+    with cpu_render_target():
+        bound = cpu_bind(apply, (x, False))
+        config = bound.config_spec.default_config()
+        assert config["block_sizes"] == [8, 2, 4, 8]
+        assert config["extra_k"] == config["never_k"] == 1
+        saved = helion.Config(block_sizes=[8, 1, 2, 4], extra_k=2, never_k=2)
+        source = bound.to_code(saved)
+    if _get_backend() == "triton":
+        actual = interpret_triton_selection(
+            source, (x, False), tmp_path / "saved.py", monkeypatch
+        )
+        torch.testing.assert_close(actual, x + 9)
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize("advance", [True, False])
+def test_nested_counted_whiles_keep_saved_config_positions(
+    advance, tmp_path, monkeypatch
+):
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, enabled: hl.constexpr):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            acc = x[t]
+            i = 0
+            j = 0
+            if enabled:
+                i += 1
+            while i < 4:
+                if i == 5:
+                    acc = acc + hl.register_block_size(1, 8)
+                while j < 3:
+                    j += 1
+                    acc = acc + hl.register_block_size(1, 2)
+                acc = acc + hl.register_block_size(1, 4)
+                i += 1
+            out[t] = acc
+        return out
+
+    args = (torch.arange(8.0), advance)
+    with cpu_render_target():
+        bound = cpu_bind(apply, args)
+        # A changed counter was symbolic on the first trip. An unchanged
+        # one became symbolic on the second, after both live declarations.
+        expected = [8, 8, 2, 4] if advance else [8, 2, 4, 8]
+        assert bound.config_spec.default_config()["block_sizes"] == expected
+        saved = [8, 4, 1, 2] if advance else [8, 1, 2, 4]
+        source = bound.to_code(helion.Config(block_sizes=saved))
+    if _get_backend() == "triton":
+        actual = interpret_triton_selection(
+            source, args, tmp_path / "counted.py", monkeypatch
+        )
+        torch.testing.assert_close(actual, args[0] + 3 + (4 - advance) * 2)
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_later_step_supplies_concrete_registration_bounds(tmp_path, monkeypatch):
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            acc = x[t]
+            for i in hl.static_range(2):
+                if i == 1:
+                    k = hl.register_tunable("later_k", EnumFragment((i + 1,)))
+                    extra = hl.register_tunable("other_k", EnumFragment((1, i + 2)))
+                    width = hl.register_block_size(1, i + 1)
+                    for _ in hl.tile(6, block_size=i + 1):
+                        acc = acc + width + k + extra
+                acc = acc + hl.register_block_size(1, 4)
+            out[t] = acc
+        return out
+
+    x = torch.arange(8.0)
+    with cpu_render_target():
+        bound = cpu_bind(apply, (x,))
+        config = bound.config_spec.default_config()
+        assert config["block_sizes"] == [8, 2, 4]
+        assert config["later_k"] == 2
+        assert bound.config_spec.user_defined_tunables["other_k"].choices == (1, 3)
+        source = bound.to_code(
+            helion.Config(block_sizes=[8, 2, 4], later_k=2, other_k=3)
+        )
+    if _get_backend() == "triton":
+        actual = interpret_triton_selection(
+            source, (x,), tmp_path / "concrete.py", monkeypatch
+        )
+        torch.testing.assert_close(actual, x + 29)
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_skipped_helper_keeps_device_loop_slots():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, enabled: hl.constexpr):
+        def inner(a, row):
+            _, width = a.size()
+            acc = a[row, 0]
+            for k in hl.tile(width):
+                acc = acc + a[row, k].sum(-1)
+            return acc
+
+        out = torch.empty_like(x[:, 0])
+        for t in hl.tile(x.size(0)):
+            acc = inner(*(x, t)) if enabled else x[t, 0]
+            out[t] = acc + hl.register_block_size(1, 4)
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8, 16), False))
+        config = bound.config_spec.default_config()
+        assert config["block_sizes"][-2:] == [16, 4]
+        bound.to_code(helion.Config(block_sizes=[8, 2, 4]))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_reservation_leaves_heterogeneous_inputs_and_skipped_calls_alone():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, y, enabled: hl.constexpr):
+        def double(n):
+            total = 0
+            for _ in hl.static_range(2):
+                total += n
+            return total
+
+        helpers = (double,)
+        ops = (min, max)
+        inputs = (x, y)
+        for t in hl.tile(x.size(0)):
+            dead = ops[1 // 0](2, 3) if enabled else 0
+            dead = [pair[0] for pair in (ops, ops)][1 // 0](2, 3) if enabled else dead
+            dead = helpers[1 // 0](-2) if enabled else dead
+            dead = helpers[1 // 0](x.size(0) - 1) if enabled else dead
+            for value in inputs:
+                if enabled:
+                    dead = hl.register_block_size(1, 4)
+                value[t] += dead + 1
+
+    with cpu_render_target():
+        bound = cpu_bind(
+            apply, (torch.ones(8), torch.ones(8, dtype=torch.int32), False)
+        )
+        config = bound.config_spec.default_config()
+        assert config["block_sizes"] == [8]
+        bound.to_code(config)
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize("kind", ["augmented", "branch", "walrus"])
+def test_reserve_blocks_after_a_rebinding(kind):
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, form: hl.constexpr):
+        for t in hl.tile(x.size(0)):
+            for i in hl.static_range(2):
+                j = 0
+                if form == "augmented":
+                    j += i
+                elif form == "branch":
+                    if i == 1:
+                        j = 1
+                else:
+                    _unused = 3 + (j := j + i)
+                if j == 1:
+                    x[t] += hl.register_block_size(1, 2)
+                x[t] += hl.register_block_size(1, 8)
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8), kind))
+        assert bound.config_spec.default_config()["block_sizes"] == [8, 2, 8]
+        bound.to_code(helion.Config(block_sizes=[8, 1, 4]))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_reserve_blocks_after_a_static_loop():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, enabled: hl.constexpr):
+        def declare(reg):
+            _valid = (alias := reg) is not None
+            return alias("extra_k", EnumFragment((1, 2)))
+
+        for t in hl.tile(x.size(0)):
+            register = hl.register_tunable
+            _unused = enabled and (declare,)[0](register)
+            ops = (register,)
+            _other = enabled and (ops + ops)[0]("later_k", EnumFragment((1, 3)))
+            mapping = {"register": register}
+            _union = enabled and (mapping | {})["register"](
+                "union_k", EnumFragment((2, 3))
+            )
+            _third = enabled and [pair[0] for pair in (ops, ops)][1](
+                "third_k", EnumFragment((1, 4))
+            )
+            for i in hl.static_range(2):
+                last = i
+            if i == 0:
+                x[t] += hl.register_block_size(1, 2)
+            if last == 0:
+                x[t] += hl.register_block_size(1, 4)
+            x[t] += hl.register_block_size(1, 8)
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8), False))
+        config = bound.config_spec.default_config()
+        assert config["block_sizes"] == [8, 2, 4, 8]
+        assert config["extra_k"] == 1
+        assert config["later_k"] == 1
+        assert config["third_k"] == 1
+        assert config["union_k"] == 2
+        bound.to_code(
+            helion.Config(
+                block_sizes=[8, 1, 2, 4], extra_k=2, later_k=3, third_k=4, union_k=3
+            )
+        )
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_reserve_display_target_and_body_in_saved_config():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        a, b = 16, 32
+        for t in hl.tile(x.size(0)):
+            for i in hl.static_range(2):
+                if i == 3:
+                    for v in [a, b]:  # noqa: B007
+                        pass
+                    if v == 16:
+                        x[t] += hl.register_block_size(1, 32)
+                    if i == 4:
+                        x[t] += hl.register_block_size(1, 2)
+            for w in (a, b):
+                last = w
+            if w == 16:
+                x[t] += hl.register_block_size(1, 8)
+            if last == 16:
+                x[t] += hl.register_block_size(1, 16)
+            x[t] += hl.register_block_size(1, 4)
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8),))
+        # The old source unroller left both targets at 32. The shared
+        # reads of i and of w in the assignment to last were symbolic.
+        assert bound.config_spec.default_config()["block_sizes"] == [8, 2, 16, 4]
+        bound.to_code(helion.Config(block_sizes=[8, 1, 4, 2]))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_display_reserves_slots_as_each_field_changes(tmp_path, monkeypatch):
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        a, b = 16, 32
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0)):
+            acc = x[t]
+            for w, v in ((a, a), (a, b), (b, a)):
+                if w == 12:
+                    acc += hl.register_block_size(1, 8)
+                if v == 4:
+                    acc += hl.register_block_size(1, 2)
+                if w == 16:
+                    acc += hl.register_block_size(1, 16)
+            out[t] = acc + hl.register_block_size(1, 4)
+        return out
+
+    x = torch.arange(8.0)
+    with cpu_render_target():
+        bound = cpu_bind(apply, (x,))
+        # The first step took the last arm. The second made v symbolic,
+        # and only the third made w symbolic.
+        assert bound.config_spec.default_config()["block_sizes"] == [8, 16, 2, 8, 4]
+        source = bound.to_code(helion.Config(block_sizes=[8, 2, 1, 4, 1]))
+    if _get_backend() == "triton":
+        actual = interpret_triton_selection(
+            source, (x,), tmp_path / "display.py", monkeypatch
+        )
+        torch.testing.assert_close(actual, x + 5)
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_reserve_through_a_helpers_static_loop():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        def last_index():
+            for i in hl.static_range(2):
+                last = i
+            return last
+
+        def tail():
+            items = (0, 1)
+            for _j in items:
+                pass
+            return _j
+
+        for t in hl.tile(x.size(0)):
+            j = last_index()
+            if j == 0:
+                x[t] += hl.register_block_size(1, 2)
+            if tail() == 0:
+                x[t] += hl.register_block_size(1, 4)
+            x[t] += hl.register_block_size(1, 8)
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8),))
+        assert bound.config_spec.default_config()["block_sizes"] == [8, 2, 4, 8]
+        bound.to_code(helion.Config(block_sizes=[8, 1, 2, 4]))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_skipped_registration_inside_a_helper_argument():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, enabled: hl.constexpr):
+        def use(v):
+            key = "inner_k"
+            return v + len(key)
+
+        for t in hl.tile(x.size(0)):
+            for _ in hl.static_range(2):
+                key = "outer_k"
+                _value = use(
+                    hl.register_tunable(key, EnumFragment((1, 2))) if enabled else 0
+                )
+            x[t] = x[t] + 1
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8), False))
+        config = bound.config_spec.default_config()
+        assert "inner_k" not in config and config["outer_k"] == 1
+        bound.to_code(helion.Config(block_sizes=[8], outer_k=2))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_reserve_after_a_loop_inside_a_helper():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        def check(k):
+            if k == 0:
+                hl.register_block_size(1, 4)
+            return k
+
+        def tail():
+            items = (0, 1)
+            for _j in items:
+                pass
+            if _j == 0:
+                hl.register_block_size(1, 2)
+            return check(_j)
+
+        for t in hl.tile(x.size(0)):
+            x[t] += tail() + hl.register_block_size(1, 8)
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8),))
+        assert bound.config_spec.default_config()["block_sizes"] == [8, 2, 4, 8]
+        bound.to_code(helion.Config(block_sizes=[8, 1, 2, 4]))
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.parametrize("qualified", [False, True])
+def test_skipped_helper_keeps_python_range_slot(qualified):
+    @helion.kernel(backend="triton", static_shapes=True)
+    def apply(x, enabled: hl.constexpr, named: hl.constexpr):
+        def inner(a):
+            for _ in range(2):
+                a = a + 1
+            return a
+
+        def qualified_inner(a):
+            for _ in builtins.range(2):
+                a = a + 1
+            return a
+
+        for t in hl.tile(x.size(0)):
+            if named:
+                value = qualified_inner(x[t]) if enabled else x[t]
+            else:
+                value = inner(x[t]) if enabled else x[t]
+            for _ in range(4):
+                value = value + 2
+            x[t] = value
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8), False, qualified))
+        assert len(bound.config_spec.static_ranges) == 2
+        source = bound.to_code(
+            helion.Config(block_sizes=[8], static_ranges=[False, True])
+        )
+    assert "tl.static_range(" in source
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_host_helper_body_keeps_its_lowered_registration():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        def width(items):
+            for _ in items:
+                w = hl.register_block_size(4, 4)
+            return w
+
+        amount = width((1,))
+        out = torch.empty([amount], device=x.device, dtype=x.dtype)
+        for t in hl.tile(x.size(0)):
+            out[t] = x[t] + width((1,))
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(4),))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "register_block_size(" not in ast.unparse(ast.parse(code))
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize("comprehension", [True, False])
+@pytest.mark.parametrize("groups", [((1,), (0,)), ((1, 1, 1), (0, 0))])
+def test_reserve_nested_iterables_in_the_enclosing_common_scope(comprehension, groups):
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, use_list: hl.constexpr, groups: hl.constexpr):
+        for t in hl.tile(x.size(0)):
+            for i in hl.static_range(1, -1, -1):
+                if use_list:
+                    values = [
+                        2 * hl.register_block_size(1, 4 // j)
+                        if j
+                        else hl.register_block_size(1, 2)
+                        for _, j in enumerate(groups[i])
+                    ]
+                    x[t] += values[0]
+                else:
+                    items = groups[i]
+                    for j in items:
+                        x[t] += (
+                            2 * hl.register_block_size(1, 4 // j)
+                            if j
+                            else hl.register_block_size(1, 2)
+                        )
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8), comprehension, groups))
+        assert bound.config_spec.default_config()["block_sizes"] == [8, 4, 2]
+        bound.to_code(helion.Config(block_sizes=[8, 2, 1]))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_skipped_comprehension_can_have_an_invalid_iterable():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x):
+        groups = ((1,), (0,))
+        for t in hl.tile(x.size(0)):
+            values = [
+                sum(
+                    [
+                        abs(v) + 2 * hl.register_block_size(1, width)
+                        for v, width in ((1 // groups[i][0], 4),)
+                    ]
+                )
+                + hl.register_block_size(1, 8)
+                if groups[i][0]
+                else hl.register_block_size(1, 2)
+                for i in (1, 0)
+            ]
+            x[t] += sum(values)
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8),))
+        assert bound.config_spec.default_config()["block_sizes"] == [8, 4, 8, 2]
+        bound.to_code(helion.Config(block_sizes=[8, 2, 4, 1]))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_skipped_registration_does_not_type_unrelated_operands():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def apply(x, enabled: hl.constexpr):
+        groups = ((1,), ())
+        for t in hl.tile(x.size(0)):
+            _unused = enabled and sum(
+                hl.register_tunable(name, EnumFragment((1, 2))) for name in ("extra_k",)
+            )
+            for i in hl.static_range(1, -1, -1):
+                width = (
+                    (min, max)[1](groups[i][0], 0) + (hl.register_block_size,)[0](1, 4)
+                    if groups[i]
+                    else hl.register_block_size(1, 2)
+                )
+                x[t] += width
+
+    with cpu_render_target():
+        bound = cpu_bind(apply, (torch.ones(8), False))
+        config = bound.config_spec.default_config()
+        assert config["block_sizes"] == [8, 4, 2]
+        assert config["extra_k"] == 1
+        bound.to_code(helion.Config(block_sizes=[8, 2, 1], extra_k=2))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_static_steps_construct_their_own_tunable_domains():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def distinct(x):
+        for t in hl.tile(x.size(0)):
+            for i in hl.static_range(2):
+                k = hl.register_tunable(
+                    ("left_k", "right_k")[i], EnumFragment((i + 1,))
+                )
+                x[t] += k
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def conflict(x):
+        for t in hl.tile(x.size(0)):
+            for i in hl.static_range(2):
+                k = hl.register_tunable("left_k", EnumFragment((i + 1,)))
+                x[t] += k
+
+    x = torch.ones(4)
+    with cpu_render_target():
+        bound = cpu_bind(distinct, (x,))
+        config = bound.config_spec.default_config()
+        assert (config["left_k"], config["right_k"]) == (1, 2)
+        bound.to_code(config)
+        with pytest.raises(helion.exc.TunableNameConflict, match="left_k"):
+            cpu_bind(conflict, (x,))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop(
+    tmp_path, monkeypatch
+):
     @helion.kernel(backend=_get_backend(), static_shapes=True)
     def apply(x):
         for t in hl.tile(x.size(0)):
@@ -1887,9 +2471,62 @@ def test_unselected_keywords_do_not_change_a_torch_call_in_a_static_loop():
             for i in hl.static_range(1, 3):
                 x[t] = torch.sum(x[t], **options[i])
 
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def through_helper(x):
+        def reduce(value, i):
+            options = ({"unused_keyword": 1}, {}, {})
+            return torch.sum(value, **options[i])
+
+        for t in hl.tile(x.size(0)):
+            for i in hl.static_range(1, 3):
+                x[t] = reduce(x[t], i)
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def selected_invalid(x):
+        for t in hl.tile(x.size(0)):
+            options = ({}, {"unused_keyword": 1})
+            for i in hl.static_range(2):
+                x[t] = torch.sum(x[t], **options[i])
+
+    x = torch.ones(4)
     with cpu_render_target():
-        bound = cpu_bind(apply, (torch.ones(4),))
-        bound.to_code(bound.config_spec.default_config())
+        bound = cpu_bind(apply, (x,))
+        source = bound.to_code(bound.config_spec.default_config())
+        helper = cpu_bind(through_helper, (x,))
+        helper_source = helper.to_code(helper.config_spec.default_config())
+        with pytest.raises(helion.exc.TorchOpTracingError, match="unused_keyword"):
+            cpu_bind(selected_invalid, (x,))
+    if _get_backend() == "triton":
+        interpret_triton_selection(source, (x,), tmp_path / "mapping.py", monkeypatch)
+        torch.testing.assert_close(x, torch.full_like(x, 16))
+        y = torch.ones_like(x)
+        interpret_triton_selection(
+            helper_source, (y,), tmp_path / "helper.py", monkeypatch
+        )
+        torch.testing.assert_close(y, x)
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_static_keyword_selection_types_each_reduction_shape(tmp_path, monkeypatch):
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def reduce_rows(x, out):
+        for t in hl.tile(4, block_size=4):
+            options = ({"dim": 1}, {"dim": 0, "keepdim": True})
+            for i in hl.static_range(2):
+                result = torch.sum(x[t, :], **options[i])
+                if i == 0:
+                    out[t, 0] = result
+                else:
+                    out[t, 1] = result.sum(0)
+
+    x = torch.arange(16.0).reshape(4, 4)
+    args = x, torch.empty(4, 2)
+    with cpu_render_target():
+        bound = cpu_bind(reduce_rows, args)
+        source = bound.to_code(bound.config_spec.default_config())
+    if _get_backend() == "triton":
+        interpret_triton_selection(source, args, tmp_path / "shapes.py", monkeypatch)
+        torch.testing.assert_close(args[1], torch.stack((x.sum(1), x.sum(0)), 1))
 
 
 @skipUnlessBackends(["cute"])

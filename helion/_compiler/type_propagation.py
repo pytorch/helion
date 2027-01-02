@@ -27,8 +27,10 @@ from torch.utils._pytree import tree_leaves
 
 from .. import exc
 from .. import language as language_module
+from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..language._decorators import get_device_func_replacement
 from ..language._decorators import is_api_func
+from ..language.tile_proxy import Tile
 from ..runtime.kernel import Kernel
 from ..runtime.kernel import _endless_argument_error
 from .ast_extension import ExtendedAST
@@ -37,6 +39,9 @@ from .ast_extension import checked_call_keyword
 from .ast_extension import create
 from .ast_read_writes import _TENSOR_METADATA_ATTRIBUTES
 from .ast_read_writes import _carries_a_value
+from .ast_read_writes import _ReadWriteVisitor
+from .ast_read_writes import binding_names
+from .ast_read_writes import target_names
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_free_symbols
@@ -52,11 +57,18 @@ from .host_range import shape_only_range_calls
 from .output_header import library_imports
 from .scalar_expressions import preserve_float_operations
 from .source_location import current_location
+from .static_loop_unroller import StaticLoopUnroller
+from .static_loop_unroller import copy_static_tree
+from .static_loop_unroller import prepare_counted_while_steps
+from .static_loop_unroller import prepare_static_steps
+from .static_loop_unroller import static_step
 from .tensor_utils import patch_tensor_factories
 from .type_info import BarrierResultType
+from .type_info import BlockSizeType
 from .type_info import CallableType
 from .type_info import CollectionType
 from .type_info import DictType
+from .type_info import GeneratorType
 from .type_info import IterType
 from .type_info import LiteralType
 from .type_info import NestedFunctionType
@@ -83,6 +95,7 @@ from .type_info import _is_known_host_format_value
 from .type_info import _is_size_backed_float
 from .type_info import _register_host_operator_allocation
 from .type_info import _reject_untraced_host_protocol
+from .type_info import _TensorWrites
 from .type_info import _track_host_storage_effects
 from .type_info import specialize_quotient
 from .type_info import storage_offset_receiver
@@ -100,6 +113,7 @@ from .variable_origin import TensorStorageOffsetOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
 
     from ..language._decorators import APIFunc
@@ -164,7 +178,7 @@ class GlobalScope(Scope):
 class LocalScope(Scope):
     parent: Scope
     variables: dict[str, TypeInfo] = dataclasses.field(default_factory=dict)
-    # Only a function boundary hides a name before its first assignment.
+    # Functions and comprehension targets hide outer bindings.
     local_names: frozenset[str] = frozenset()
 
     def get(self, name: str) -> TypeInfo:
@@ -175,6 +189,10 @@ class LocalScope(Scope):
         return self.parent.get(name)
 
     def maybe_get(self, name: str) -> TypeInfo | None:
+        if name in self.local_names:
+            # A fresh comprehension target has no previous value. Avoid
+            # formatting an UndefinedVariable for each element.
+            return self.variables.get(name)
         try:
             return self.get(name)
         except exc.UndefinedVariable:
@@ -331,6 +349,388 @@ class _LocalRead(NameOrigin):
         return sys.maxsize
 
 
+class _IterationInputs(_ReadWriteVisitor):
+    """Outer names supplying tensors to an iterable, including nested steps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.names: dict[torch.Tensor, dict[str, None]] = {}
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if (
+            isinstance(node.ctx, ast.Load)
+            and node.id not in self._private
+            and isinstance(node, ExtendedAST)
+            and isinstance(value := node._type_info, TensorType)
+            and value.origin.is_device()
+        ):
+            self.names.setdefault(value.fake_value, {})[node.id] = None
+
+
+class _DeclarationScope(LocalScope):
+    """Read a skipped local or helper argument only if a declaration needs it."""
+
+    def __init__(self, parent: LocalScope, prop: TypePropagation) -> None:
+        super().__init__(parent)
+        self.prop = prop
+        self.pending: dict[str, ast.stmt | ast.NamedExpr] = {}
+        self.arguments: dict[str, ast.expr] = {}
+
+    def bind(self, stmt: ast.stmt | ast.NamedExpr) -> None:
+        # An assignment expression can be nested inside any statement.
+        # Replay the whole statement only if one of its bindings matters.
+        self.pending.update(dict.fromkeys(binding_names(stmt), stmt))
+
+    def get(self, name: str) -> TypeInfo:
+        if name not in self.variables:
+            if name in self.arguments:
+                assert isinstance(self.parent, LocalScope)
+                with self.prop.swap_scope(self.parent):
+                    self.set(
+                        name, self.prop.visit(copy_static_tree(self.arguments[name]))
+                    )
+            elif name in self.pending:
+                with self.prop.swap_scope(LocalScope(self.parent)):
+                    self.prop.visit(copy_static_tree(self.pending[name]))
+                    self.variables.update(self.prop.scope.variables)
+        return super().get(name)
+
+
+class _ConfigDeclarations(ast.NodeVisitor):
+    """Reserve config slots without typing a skipped operand or statement.
+
+    A saved config addresses blocks and ranges by position, including sites
+    that emit no code. Visit those sites in source order. Only the declaration
+    and the expressions supplying it need types. Use private copies so this
+    cannot specialize the live AST or annotate a skipped helper's definition.
+    """
+
+    def __init__(self, prop: TypePropagation) -> None:
+        self.prop = prop
+        self.helpers: set[ast.FunctionDef] = set()
+
+    def _type(self, expr: ast.expr) -> TypeInfo:
+        return self.prop.visit(copy_static_tree(expr))
+
+    def visit(self, node: ast.AST) -> None:
+        # Speculation can fail anywhere, e.g. in an iterable or a
+        # helper's unpacked argument. Skip that subtree and keep
+        # reserving declarations in its siblings. A reached step
+        # still validates the entire expression.
+        with contextlib.suppress(exc.Base):
+            super().visit(node)
+
+    def may_declare(self, node: ast.AST) -> bool:
+        # A declaration can arrive through a parameter, a nested
+        # binding or a computed container. Let normal type propagation
+        # resolve the callee, whatever its syntax or spelling.
+        return any(isinstance(child, ast.Call) for child in ast.walk(node))
+
+    def visit_Call(self, node: ast.Call) -> None:
+        try:
+            func = self._type(node.func)
+        except exc.Base:
+            # This operand was skipped. Its callee (e.g. a subscript
+            # into an empty tuple) need not even exist. A reached step
+            # still types and validates the full call normally.
+            func = None
+        if isinstance(func, CallableType) and (
+            func.value is language_module.register_block_size
+            or func.value is language_module.register_tunable
+        ):
+            # The former representative may not supply a valid domain
+            # (e.g. a symbolic default). Continue with later declarations.
+            with contextlib.suppress(exc.TunableTypeNotSupported):
+                self._type(node)
+            return
+        self.generic_visit(node)
+        if not isinstance(func, NestedFunctionType):
+            return
+        helper = func.func_node
+        if helper in self.helpers:
+            return
+        self.helpers.add(helper)
+        try:
+            with self.prop.swap_scope(self._arguments(helper, node)):
+                self._body(helper.body)
+        finally:
+            self.helpers.remove(helper)
+
+    def _arguments(self, helper: ast.FunctionDef, node: ast.Call) -> LocalScope:
+        scope = _DeclarationScope(self.prop.scope, self.prop)
+        args: list[ast.expr | TypeInfo] = []
+        for arg in node.args:
+            if isinstance(arg, ast.Starred):
+                if isinstance(arg.value, (ast.Tuple, ast.List)):
+                    args.extend(arg.value.elts)
+                else:
+                    args.extend(self._type(arg.value).unpack())
+            else:
+                args.append(arg)
+        for param, value in zip(helper.args.args, args, strict=False):
+            if isinstance(value, TypeInfo):
+                scope.set(param.arg, value)
+            else:
+                scope.arguments[param.arg] = value
+        return scope
+
+    def _common_scope(self) -> bool:
+        # A statement skipped by a constexpr condition never had config
+        # slots. A test of a static induction variable, on the other hand,
+        # used to be typed with the common element type. Restore this scope
+        # just for declarations. Literal displays already unrolled in source.
+        # A static result can escape through a helper called from an
+        # earlier statement or even from the test itself. Replay the
+        # bindings the declaration needs once such a loop was typed.
+        symbolic = self.prop._saw_step_loop
+        for parent, child in itertools.pairwise(ExtendedAST.current()):
+            # Lists and generators used to type their element once
+            # with the common target, even for a literal display.
+            # Dict comprehensions already typed each entry separately.
+            loop: ast.For | ast.comprehension | None = None
+            if parent._static_steps is not None:
+                if isinstance(parent, ast.For) and not isinstance(
+                    parent.iter, (ast.List, ast.Tuple)
+                ):
+                    loop = parent
+                elif isinstance(parent, (ast.ListComp, ast.GeneratorExp)):
+                    loop = parent.generators[0]
+            if (
+                isinstance(parent, ast.While)
+                and parent._counted_while_trips is not None
+                and isinstance(parent.test, ast.Compare)
+                and isinstance(counter := parent.test.left, ast.Name)
+                and isinstance(counter, ExtendedAST)
+                and (counter.id, counter._type_info) in self.prop._joined_counters
+            ):
+                # The first trip used to see the join of the integer
+                # before a static branch and the one the branch assigned.
+                self.prop.scope.set(
+                    counter.id, SymIntType.new_unbacked(self.prop.origin())
+                )
+                symbolic = True
+            if (
+                loop is not None
+                and child is not loop.iter
+                # Type the iterable in the scope just reconstructed.
+                # In a nested loop its live annotation may already have
+                # selected a single element of the outer sequence.
+                and isinstance(iterator := self._type(loop.iter), SequenceType)
+            ):
+                common = iterator.propagate_iter(self.prop.origin())
+                self.prop._assign(copy_static_tree(loop.target), common)
+                symbolic = True
+            if isinstance(parent, (ast.For, ast.If, ast.While)):
+                # A later iteration has a private copy of the body. Use
+                # the original statements to replay its preceding bindings.
+                if child._static_source is not None:
+                    child = child._static_source
+                    parent = parent._static_source or parent
+                    assert isinstance(parent, (ast.For, ast.If, ast.While))
+                if child not in parent.body and child not in parent.orelse:
+                    continue
+                for stmt in parent.body if child in parent.body else parent.orelse:
+                    if stmt is child:
+                        break
+                    if symbolic:
+                        self._defer_assignment(stmt)
+            if (
+                symbolic
+                and isinstance(parent, ast.Call)
+                and isinstance(parent.func, ExtendedAST)
+            ):
+                func = parent.func._type_info
+                if isinstance(func, NestedFunctionType):
+                    helper = func.func_node
+                    # The argument and callee still see the caller's
+                    # scope. Switch only on entering a body statement
+                    # or a directly visited return expression.
+                    for index, stmt in enumerate(helper.body):
+                        if stmt is child or (
+                            isinstance(stmt, ast.Return) and stmt.value is child
+                        ):
+                            self.prop.scope = self._arguments(helper, parent)
+                            for previous in helper.body[:index]:
+                                self._defer_assignment(previous)
+                            break
+        return symbolic
+
+    def reserve(
+        self,
+        node: ast.expr | ast.If | ast.For,
+        skipped: list[ast.stmt] | list[ast.expr],
+    ) -> None:
+        if not any(self.may_declare(stmt) for stmt in skipped):
+            return
+        with self._replay():
+            self._reserve(node, skipped)
+
+    def check_generator(self, node: ast.GeneratorExp | ast.For | ast.ListComp) -> None:
+        # Until generators have a lazy cursor, keep the common-type check
+        # on the enclosing loop too. A helper or an earlier statement can
+        # make the generator reachable only with per-step types.
+        with self._replay():
+            if not isinstance(node, ast.GeneratorExp) or self._common_scope():
+                self.prop.visit(copy_static_tree(node))
+
+    @contextlib.contextmanager
+    def _replay(self) -> Iterator[None]:
+        # Keep speculative bindings and annotations private. Block and
+        # loop identities, on the other hand, belong to the source site.
+        self.prop = copy.copy(self.prop)
+        self.prop.scope = LocalScope(self.prop.scope)
+        self.prop.device_names = self.prop.device_names.copy()
+        self.prop._reserving = True
+        env = CompileEnvironment.current()
+        prior = env.reserving_config
+        env.reserving_config = True
+        try:
+            yield
+        finally:
+            env.reserving_config = prior
+
+    @staticmethod
+    def activate_fixed_blocks(iterator: IterType, block: TypeInfo) -> None:
+        env = CompileEnvironment.current()
+        if not env.reserved_fixed_blocks:
+            return
+        axes = iterator.inner
+        tiles = axes.unpack() if isinstance(axes, SequenceType) else [axes]
+        sizes = Tile._tiles_to_sizes(block.proxy())
+        sizes = sizes if isinstance(sizes, (list, tuple)) else [sizes]
+        for tile, size in zip(tiles, sizes, strict=False):
+            if (
+                isinstance(tile, TileIndexType)
+                and tile.block_id in env.reserved_fixed_blocks
+                and isinstance(size, (int, torch.SymInt))
+            ):
+                env.reserved_fixed_blocks.remove(tile.block_id)
+                info = env.block_sizes[tile.block_id]
+                source = info.block_size_source
+                assert isinstance(source, FixedBlockSizeSource)
+                source.value = size
+                env.constrain_fixed_block(info, source)
+
+    def _reserve(
+        self,
+        node: ast.expr | ast.If | ast.For,
+        skipped: list[ast.stmt] | list[ast.expr],
+    ) -> None:
+        symbolic = self._common_scope()
+        if isinstance(node, ast.If):
+            if not symbolic:
+                return
+            try:
+                truth = self._type(node.test).truth_value()
+            except (NotImplementedError, exc.Base):
+                pass
+            else:
+                if (node.body if truth else node.orelse) is not skipped:
+                    return
+        self._body(skipped)
+
+    def _body(self, body: list[ast.stmt] | list[ast.expr]) -> None:
+        for stmt in body:
+            self.visit(stmt)
+            if isinstance(stmt, ast.Return):
+                break
+
+    def visit_Assign(self, node: ast.Assign | ast.AnnAssign | ast.NamedExpr) -> None:
+        if node.value is not None:
+            self.visit(node.value)
+        self._defer_assignment(node)
+
+    visit_AnnAssign = visit_NamedExpr = visit_Assign
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self.visit(node.value)
+        self._defer_assignment(node)
+
+    def _defer_assignment(self, node: ast.stmt | ast.NamedExpr) -> None:
+        # Snapshot the input bindings. A later assignment must not change
+        # what this expression reads when a declaration finally uses it.
+        scope = _DeclarationScope(self.prop.scope, self.prop)
+        scope.bind(node)
+        self.prop.scope = scope
+
+    def visit_If(self, node: ast.If) -> None:
+        if not self.may_declare(node):
+            self._defer_assignment(node)
+            return
+        try:
+            truth = self._type(node.test).truth_value()
+        except (NotImplementedError, exc.Base):
+            with self.prop.swap_scope(self.prop.scope):
+                self._body(node.body)
+            self._body(node.orelse)
+        else:
+            self._body(node.body if truth else node.orelse)
+
+    def _bind_iteration(self, target: ast.expr, iterable: ast.expr) -> bool:
+        # A skipped iterable can fail even though the body contains
+        # valid declarations. Leave the target unbound in that case,
+        # hiding any shadowed name, and still visit the body. Only an
+        # iterable known to be empty rules out the whole body.
+        try:
+            iterator = self._type(iterable)
+            if iterator.iterates_nothing():
+                return False
+            self.prop._assign(
+                copy_static_tree(target), iterator.propagate_iter(self.prop.origin())
+            )
+        except exc.Base:
+            pass
+        self.prop.scope.local_names |= frozenset(target_names(target))
+        return True
+
+    def visit_For(self, node: ast.For) -> None:
+        assert isinstance(node, ExtendedAST)
+        if (
+            isinstance(node.iter, (ast.List, ast.Tuple))
+            and len(node.iter.elts) > 1
+            and any(self.may_declare(stmt) for stmt in node.body)
+        ):
+            # The shared reads became symbolic as their values changed.
+            # For unpacked targets, different fields can change on different
+            # steps. Visit each prefix before the common binding below.
+            with node, contextlib.suppress(exc.Base):
+                common = None
+                for item in node.iter.elts[:-1]:
+                    element = self._type(item)
+                    common = element if common is None else common.merge(element)
+                    with self.prop.swap_scope(LocalScope(self.prop.scope)):
+                        self.prop._assign(copy_static_tree(node.target), common)
+                        self._body(node.body)
+        with node, self.prop.swap_scope(LocalScope(self.prop.scope)):
+            if self._bind_iteration(node.target, node.iter):
+                self._body(node.body)
+            self._body(node.orelse)
+        if isinstance(node.iter, (ast.List, ast.Tuple)):
+            # The target of a display remains bound after the loop, even
+            # when we are reconstructing the body of a skipped branch.
+            self._defer_assignment(node)
+
+    def visit_ListComp(
+        self, node: ast.ListComp | ast.GeneratorExp | ast.DictComp
+    ) -> None:
+        # A declaration in a comprehension can read the private target.
+        # Avoid typing the rest of its element, just as in a skipped call.
+        if not self.may_declare(node):
+            return
+        with self.prop.swap_scope(LocalScope(self.prop.scope)):
+            for generator in node.generators:
+                if not self._bind_iteration(generator.target, generator.iter):
+                    return
+                self._body(generator.ifs)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key)
+                self.visit(node.value)
+            else:
+                self.visit(node.elt)
+
+    visit_DictComp = visit_GeneratorExp = visit_ListComp
+
+
 class TypePropagation(ast.NodeVisitor):
     def __init__(self, func: HostFunction, scope: LocalScope) -> None:
         super().__init__()
@@ -340,8 +740,9 @@ class TypePropagation(ast.NodeVisitor):
             (func.name, func.location.lineno or 0), frozenset()
         )
         self.device_loop_depth = 0
-        # The target of the assignment of a number that is being typed.
-        self._number_assignment_target: ast.Subscript | None = None
+        # A tensor store has already evaluated its base. The region's
+        # shape is compared with the value only if it is a tensor.
+        self._store_target: tuple[ast.Subscript, TypeInfo, bool] | None = None
         self.device_loop_count = 0
         self.range_sites: dict[ast.AST, str] = {}
         self.observed_range_sites: set[ast.AST] = set()
@@ -362,6 +763,18 @@ class TypePropagation(ast.NodeVisitor):
         self._collapse_carried_loops: set[int] = set()
         # Names bound inside device code; they never exist on the host.
         self.device_names: set[str] = set()
+        self._declarations: dict[ExtendedAST, TypeInfo] = {}
+        self._reserving = False
+        self._saw_step_loop = False
+        self._saw_generator = False
+        self._generator_loops: set[ast.For | ast.ListComp] = set()
+        self._joined_counters: set[tuple[str, LiteralType]] = set()
+        self._reserved_paths: set[ExtendedAST] = set()
+        self._static_storages: set[torch.UntypedStorage] = set()
+        self._iter_inputs: dict[ast.expr, _IterationInputs] = {}
+        self._device_calls: dict[
+            ast.FunctionDef, tuple[ast.FunctionDef, dict[ast.Call, NestedFunctionType]]
+        ] = {}
 
     def push_scope(self) -> None:
         self.scope = LocalScope(parent=self.scope)
@@ -394,7 +807,7 @@ class TypePropagation(ast.NodeVisitor):
         finally:
             self.scope = prior
 
-    def visit(self, node: ast.AST) -> TypeInfo:
+    def visit(self, node: ast.AST, *, callee_of: ast.Call | None = None) -> TypeInfo:
         assert isinstance(node, ExtendedAST)
         with node:
             try:
@@ -407,18 +820,41 @@ class TypePropagation(ast.NodeVisitor):
                 assert isinstance(type_info, TypeInfo), (
                     f"expected TypeInfo, got {type_info!r} from {visitor!r}"
                 )
+                # An ordinary Python helper can consume a generator from
+                # anywhere in an argument without another AST visit. Check
+                # the container itself, including for *args and **kwargs.
+                if isinstance(type_info, GeneratorType):
+                    self._saw_generator = True
+                if (
+                    self._saw_generator
+                    and isinstance(type_info, CollectionType)
+                    and type_info.contains_generator()
+                ):
+                    self._check_generator_context(node)
+                if (
+                    callee_of is not None
+                    and self.device_loop_depth
+                    and isinstance(type_info, NestedFunctionType)
+                ):
+                    # Specialize the resolved callee, including a subscript
+                    # or conditional, before joining with the preceding pass.
+                    type_info = self._device_callee(callee_of, type_info)
+                    if self._reserving:
+                        # The private declaration walk has its own helper
+                        # definition. Never join it with the live site's.
+                        node._type_info = None
                 if (
                     self.device_loop_depth
-                    and type(type_info) is SequenceType
-                    and type_info.origin.is_device()
+                    and isinstance(type_info, SequenceType)
+                    and type_info.python_type is list
                     and type_info.contents_exact
-                    and isinstance(type_info.element_types, list)
+                    and type_info.origin.is_device()
                 ):
                     # A later item assignment updates the live list through
                     # all its aliases. Keep the AST's type at this point in
                     # the loop for the next pass over the same initializer.
                     snapshot = copy.copy(type_info)
-                    snapshot.element_types = type_info.element_types.copy()
+                    snapshot.element_types = list(type_info.element_types)
                     node.update_type_info(snapshot)
                     result = type_info
                 else:
@@ -557,19 +993,31 @@ class TypePropagation(ast.NodeVisitor):
         return result
 
     def _compare(self, op: ast.cmpop, left: TypeInfo, right: TypeInfo) -> TypeInfo:
+        if isinstance(left, GeneratorType) or isinstance(right, GeneratorType):
+            if isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)):
+                same = (
+                    isinstance(left, GeneratorType)
+                    and isinstance(right, GeneratorType)
+                    and left.identity is right.identity
+                )
+                return LiteralType(
+                    self.origin(), same == isinstance(op, (ast.Eq, ast.Is))
+                )
+            if isinstance(op, CMP_IN):
+                return LiteralType(
+                    self.origin(), self._compare_values(op, left.proxy(), right.proxy())
+                )
         if isinstance(op, CMP_IN):
             guard_fragment_membership(left, right)
             if self.origin().is_host():
                 _guard_host_membership_protocol(left, right)
-        # Handle `tensor is None` and `tensor is not None` checks
-        # When comparing a TensorType with LiteralType(None), we can determine the result
+        # A tensor or a known sequence cannot be None.
         if isinstance(op, (ast.Is, ast.IsNot)):
             left_is_none = isinstance(left, LiteralType) and left.value is None
             right_is_none = isinstance(right, LiteralType) and right.value is None
-            left_is_tensor = isinstance(left, TensorType)
-            right_is_tensor = isinstance(right, TensorType)
-            # tensor is None -> False, tensor is not None -> True
-            if (left_is_tensor and right_is_none) or (right_is_tensor and left_is_none):
+            if (isinstance(left, (TensorType, SequenceType)) and right_is_none) or (
+                isinstance(right, (TensorType, SequenceType)) and left_is_none
+            ):
                 result = isinstance(op, ast.IsNot)
                 return LiteralType(origin=self.origin(), value=result)
             # None is None -> True, None is not None -> False
@@ -638,8 +1086,15 @@ class TypePropagation(ast.NodeVisitor):
         if (
             isinstance(left, SequenceType)
             and isinstance(right, SequenceType)
-            and isinstance(op, ast.Eq)
+            and (
+                isinstance(op, ast.Eq)
+                or self.device_loop_depth
+                and isinstance(op, ast.NotEq)
+            )
         ):
+            negative = isinstance(op, ast.NotEq)
+            if left.python_type is not right.python_type and self.device_loop_depth:
+                return LiteralType(self.origin(), negative)
             guard_fragment_sequence_equality(left, right)
             if self.origin().is_host() and any(
                 _has_untraced_host_protocol(value, nested=False)
@@ -651,7 +1106,7 @@ class TypePropagation(ast.NodeVisitor):
                 or right.contains_approximate_contents()
             )
             if not approximate and len(left.element_types) != len(right.element_types):
-                return LiteralType(origin=self.origin(), value=False)
+                return LiteralType(origin=self.origin(), value=negative)
             if self.origin().is_host() and any(
                 _has_untraced_host_protocol(value) for value in (left, right)
             ):
@@ -684,7 +1139,9 @@ class TypePropagation(ast.NodeVisitor):
                     break
 
             if can_determine_statically:
-                return LiteralType(origin=self.origin(), value=all_elements_equal)
+                return LiteralType(
+                    origin=self.origin(), value=all_elements_equal != negative
+                )
             return SymBoolType.new_unbacked(self.origin())
         raise exc.TypeInferenceError(
             f"{type(op).__name__} not supported on {left!s} and {right!s}"
@@ -717,7 +1174,9 @@ class TypePropagation(ast.NodeVisitor):
                 env.fragment_global_literals[id(value.value)] = (value.value, captured)
         return value
 
-    def _assign(self, lhs: ast.AST, rhs: TypeInfo) -> None:
+    def _assign(
+        self, lhs: ast.AST, rhs: TypeInfo, *, loaded: ast.Subscript | None = None
+    ) -> None:
         if isinstance(lhs, ast.Name):
             if self.device_loop_depth:
                 binds_host_tensor = isinstance(rhs, TensorType) and (
@@ -759,7 +1218,7 @@ class TypePropagation(ast.NodeVisitor):
                             f"jagged_tile alone cannot be used without its parent in assignment {lhs.id}"
                         )
 
-            if self.device_loop_depth > 0:
+            if self.device_loop_depth > 0 and lhs.id not in self.scope.local_names:
                 self.device_names.add(lhs.id)
             return self.scope.set(lhs.id, rhs)
         if isinstance(lhs, ast.Starred):
@@ -849,7 +1308,13 @@ class TypePropagation(ast.NodeVisitor):
             return None
         if isinstance(lhs, ast.Subscript):
             # TODO(jansel): test different types of subscript
-            lhs_base_type = self.visit(lhs.value)
+            if loaded is None:
+                lhs_base_type = self.visit(lhs.value)
+            else:
+                assert isinstance(loaded.value, ExtendedAST)
+                lhs_base_type = loaded.value._type_info
+                assert lhs_base_type is not None
+                lhs.slice = loaded.slice
             if not self.device_loop_depth and isinstance(lhs_base_type, TensorType):
                 CompileEnvironment.current().host_written_tensors.add(
                     lhs_base_type.fake_value
@@ -862,12 +1327,22 @@ class TypePropagation(ast.NodeVisitor):
                 lhs_base_type, TensorType
             )
             if isinstance(lhs_base_type, (TensorType, StackTensorType)):
-                self._number_assignment_target = None if compared else lhs
-                try:
-                    self.visit(lhs)  # need to populate shape info
-                finally:
-                    self._number_assignment_target = None
-            slice_type = self._subscript_key(lhs_base_type, lhs.slice)
+                if loaded is None:
+                    previous = self._store_target
+                    self._store_target = (lhs, lhs_base_type, compared)
+                    try:
+                        self.visit(lhs)  # need to populate shape info
+                    finally:
+                        self._store_target = previous
+                else:
+                    assert isinstance(lhs, ExtendedAST)
+                    assert isinstance(loaded, ExtendedAST)
+                    lhs._type_info = loaded._type_info
+                assert isinstance(lhs.slice, ExtendedAST)
+                slice_type = lhs.slice._type_info
+                assert slice_type is not None
+            else:
+                slice_type = self._subscript_key(lhs_base_type, lhs.slice)
             if compared:
                 updated_type = lhs_base_type.propagate_setitem(
                     slice_type, rhs, self.origin()
@@ -1010,6 +1485,31 @@ class TypePropagation(ast.NodeVisitor):
             raise exc.CannotReadDeviceVariableOnHost(node.id)
         return result
 
+    def _device_callee(
+        self, call: ast.Call, func: NestedFunctionType
+    ) -> NestedFunctionType:
+        # Different sites may have different ranks or static loop lengths.
+        # Save the body before subscript padding. Type the original for the
+        # wrapper's checks (in particular the nested grid loop diagnostic).
+        definition = func.func_node
+        if self._reserving:
+            return NestedFunctionType(func.origin, copy_static_tree(definition))
+        if any(
+            isinstance(parent, ast.GeneratorExp) for parent in ExtendedAST.current()
+        ):
+            # Until a device generator owns a lazy cursor, retain the
+            # common helper body and loop types that constrained its uses.
+            return func
+        if definition not in self._device_calls:
+            self._device_calls[definition] = (
+                copy_static_tree(definition),
+                {call: func},
+            )
+        template, calls = self._device_calls[definition]
+        if call not in calls:
+            calls[call] = NestedFunctionType(func.origin, copy_static_tree(template))
+        return calls[call]
+
     # pyrefly: ignore [bad-assignment, bad-param-name-override, bad-override-mutable-attribute]
     visit_Starred: _VisitMethod = generic_visit
 
@@ -1134,10 +1634,41 @@ class TypePropagation(ast.NodeVisitor):
             f"{type(node.op).__name__} not supported on {left!s} and {right!s}"
         )
 
+    def _reserve_declarations(
+        self,
+        node: ast.expr | ast.If | ast.For,
+        *,
+        skipped: list[ast.stmt] | list[ast.expr],
+    ) -> None:
+        assert isinstance(node, ExtendedAST)
+        if self._reserving and isinstance(node, ast.If):
+            return
+        source = node._static_source or node
+        if source in self._reserved_paths or source._type_info is not None:
+            return
+        self._reserved_paths.add(source)
+        # Unreachable metadata can itself be invalid, for instance a
+        # subscript into an empty tuple. Only a reached call must validate.
+        with contextlib.suppress(exc.Base):
+            _ConfigDeclarations(self).reserve(node, skipped)
+
+    def _shared_static_body(self) -> bool:
+        # An arm skipped by the representative step can be reached by
+        # another step that uses these very same annotations.
+        return any(
+            isinstance(parent, ast.For)
+            and parent._static_steps is None
+            and isinstance(parent.iter, ExtendedAST)
+            and isinstance(parent.iter._type_info, SequenceType)
+            for parent in ExtendedAST.current()
+        )
+
     def _type_skipped_expression(self, node: ast.expr) -> None:
-        # A later static iteration might reach this expression. Keep
-        # its annotations, but let neither a walrus nor an unbound read
-        # in a skipped expression affect the current path.
+        if self.device_loop_depth and not self._shared_static_body():
+            self._reserve_declarations(node, skipped=[node])
+            return
+        # A reused host wrapper can take another path. Keep annotations
+        # without leaking a walrus or an unbound read.
         with (
             self.swap_scope(self.scope.clone()),
             contextlib.suppress(exc.UndefinedVariable),
@@ -1152,7 +1683,10 @@ class TypePropagation(ast.NodeVisitor):
             except NotImplementedError:
                 stop = False
             if stop:
-                # A later static iteration may reach this entire suffix.
+                # A skipped operand need not even be valid on this step.
+                if self.device_loop_depth and not self._shared_static_body():
+                    self._reserve_declarations(node, skipped=node.values[i:])
+                    break
                 # Keep the normal per-operand joins in the copy: if a
                 # mutable global changes, any operand may be the last
                 # one executed, even when two writes cancel each other.
@@ -1167,11 +1701,10 @@ class TypePropagation(ast.NodeVisitor):
                         self.pop_scope_merge()
                 # Only bindings that already existed can reach the host
                 # via this skipped path, including enclosing block locals.
-                if not self.device_loop_depth:
-                    prior = self.scope.extract_locals()
-                    for name, info in skipped.variables.items():
-                        if name in prior and self.scope.maybe_get(name) is not None:
-                            self.scope.set(name, info)
+                prior = self.scope.extract_locals()
+                for name, info in skipped.variables.items():
+                    if name in prior and self.scope.maybe_get(name) is not None:
+                        self.scope.set(name, info)
                 break
             self.push_scope()
             values.append(self.visit(value))
@@ -1183,6 +1716,29 @@ class TypePropagation(ast.NodeVisitor):
         return result
 
     def visit_Compare(self, node: ast.Compare) -> TypeInfo:
+        if (
+            self.device_loop_depth
+            and len(node.ops) > 1
+            and not self._shared_static_body()
+        ):
+            left = self.visit(node.left)
+            result = None
+            for index, (op, operand) in enumerate(
+                zip(node.ops, node.comparators, strict=True)
+            ):
+                right = self.visit(operand)
+                part = self._compare(op, left, right)
+                result = (
+                    part if result is None else self._bool_op(ast.And(), result, part)
+                )
+                if isinstance(part, LiteralType) and not part.truth_value():
+                    self._reserve_declarations(
+                        node, skipped=node.comparators[index + 1 :]
+                    )
+                    break
+                left = right
+            assert result is not None
+            return result
         comparators = [
             self.visit(node.left),
             *[self.visit(comparator) for comparator in node.comparators],
@@ -1343,8 +1899,43 @@ class TypePropagation(ast.NodeVisitor):
             ),
         )
 
+    def _record_iteration_update(self, receiver: torch.Tensor) -> None:
+        if self._reserving:
+            return
+        # A private target can mutate a tensor read from the outer scope.
+        # Record the actual receiver while the first pass still has that
+        # tensor. A later type join can replace it with a fresh fake.
+        for owner, child in itertools.pairwise(ExtendedAST.current()):
+            if owner._static_steps is None or isinstance(owner, ast.While):
+                continue
+            if isinstance(owner, ast.For):
+                iterable = owner.iter
+            else:
+                assert isinstance(owner, (ast.ListComp, ast.GeneratorExp, ast.DictComp))
+                iterable = owner.generators[0].iter
+            if child is iterable:
+                continue
+            if iterable not in self._iter_inputs:
+                # Build this index only for loops with in-place updates,
+                # once per display even when every step updates a tensor.
+                inputs = _IterationInputs()
+                inputs.visit(iterable)
+                self._iter_inputs[iterable] = inputs
+            names = self._iter_inputs[iterable].names.get(receiver)
+            if names:
+                if owner._iteration_updates is None:
+                    owner._iteration_updates = {}
+                owner._iteration_updates.update(names)
+
     def visit_Call(self, node: ast.Call) -> TypeInfo:
-        func = self.visit(node.func)
+        func = self.visit(node.func, callee_of=node)
+        if (
+            self.device_loop_depth
+            and isinstance(func, TensorAttributeType)
+            and func.attr().endswith("_")
+            and not func.attr().endswith("__")
+        ):
+            self._record_iteration_update(func.tensor.fake_value)
 
         # Check for calling a Helion kernel from within another Helion kernel
         if isinstance(func, CallableType) and isinstance(func.value, Kernel):
@@ -1611,10 +2202,70 @@ class TypePropagation(ast.NodeVisitor):
                             args[position] = sample
                         else:
                             kwargs[key] = sample
+        # Keep one config slot per loop or block declaration. A fragment
+        # is a value: two steps may register different tunables. Only
+        # expanded metadata has the additional replay check in the walk.
+        assert isinstance(node, ExtendedAST)
+        shared = (
+            (node._static_source is not None or node in self._declarations)
+            and self.device_loop_depth
+            and isinstance(func, CallableType)
+            and (
+                is_api_func(func.value)
+                and (
+                    func.value._is_device_loop
+                    or func.value is language_module.register_block_size
+                )
+                or any(func.value is cls for cls in _BUILTIN_TUNABLE_FRAGMENTS)
+                and (
+                    any(kw.arg is None for kw in node.keywords)
+                    or any(isinstance(arg, ast.Starred) for arg in node.args)
+                )
+            )
+        )
+        if shared:
+            source = node._static_source or node
+            first = source._type_info or self._declarations.get(source)
+            if first is not None:
+                if (
+                    isinstance(first, IterType)
+                    and not self._reserving
+                    and isinstance(func, CallableType)
+                    and func.value is language_module.tile
+                ):
+                    block = args[2] if len(args) > 2 else kwargs.get("block_size")
+                    if block is not None:
+                        _ConfigDeclarations.activate_fixed_blocks(first, block)
+                return first
+        call_kwargs = cast("dict[str, TypeInfo]", kwargs)
         if isinstance(func, NestedFunctionType):
-            result = self._call_nested_function(func, args, kwargs)  # pyrefly: ignore [bad-argument-type]
+            result = self._call_nested_function(func, args, call_kwargs)
+        elif (
+            self.device_loop_depth
+            and isinstance(func, CallableType)
+            and any(owner._static_steps is not None for owner in ExtendedAST.current())
+            and any(item.contains_tensor() for item in (*args, *call_kwargs.values()))
+        ):
+            # A free function or an unbound Tensor method takes the receiver
+            # as an argument. Observe actual writes, including wrappers and
+            # overloaded ATen calls. Inference tensors have no version counter.
+            written: set[torch.Tensor] = set()
+            with _TensorWrites(written, set()):
+                result = func.propagate_call(tuple(args), call_kwargs, self.origin())
+            for receiver in written:
+                self._record_iteration_update(receiver)
         else:
-            result = func.propagate_call(tuple(args), kwargs, self.origin())  # pyrefly: ignore [bad-argument-type]
+            result = func.propagate_call(tuple(args), call_kwargs, self.origin())
+        if shared and result is not None:
+            source = node._static_source or node
+            if not self._reserving or isinstance(result, IterType):
+                self._declarations[source] = result
+            elif (
+                isinstance(result, BlockSizeType) and result.registration_key[2] is None
+            ):
+                # Reserve the new slot, not the symbolic bounds. The first
+                # selected step fixes them and later steps must still agree.
+                source._reserved_block_id = result.block_id
         if isinstance(result, (SymIntType, SequenceType)) and (
             isinstance(func, TensorAttributeType)
             and not func.tensor.origin.is_argument()
@@ -1818,6 +2469,7 @@ class TypePropagation(ast.NodeVisitor):
                 f"{len(params.args)} arguments, got {len(args)}"
             )
         effective_return = func.find_effective_return()
+        caller = self.scope
         self.push_scope()
         assert isinstance(func_node, ExtendedAST)
         self.scope.local_names = self.func.definition.function_locals.get(
@@ -1827,7 +2479,7 @@ class TypePropagation(ast.NodeVisitor):
             self.scope.set(param.arg, arg_type)
         try:
             result: TypeInfo = NoType(origin=self.origin())
-            for stmt in func_node.body:
+            for stmt in self._statements(func_node.body):
                 if isinstance(stmt, ast.Return):
                     result = (
                         self.visit(stmt.value)
@@ -1837,7 +2489,11 @@ class TypePropagation(ast.NodeVisitor):
                     break
                 result = self.visit(stmt)
         finally:
-            self.pop_scope()
+            if self.device_loop_depth:
+                # A helper's loops may have left local scopes open.
+                self.scope = caller
+            else:
+                self.pop_scope()
         if effective_return is None or effective_return.value is None:
             return NoType(origin=self.origin())
         return result
@@ -2280,7 +2936,11 @@ class TypePropagation(ast.NodeVisitor):
         return index_type
 
     def visit_Subscript(self, node: ast.Subscript) -> TypeInfo:
-        value_type = self.visit(node.value)
+        if self._store_target is not None and node is self._store_target[0]:
+            _, value_type, compared = self._store_target
+        else:
+            value_type = self.visit(node.value)
+            compared = True
         # Only the device lowering needs one entry per input dimension.
         # Host passes also count written tuples of literal indices. Keep
         # every other host key intact: adding a slice to a computed tuple
@@ -2301,13 +2961,12 @@ class TypePropagation(ast.NodeVisitor):
             if isinstance(node.slice, ast.Tuple):
                 slice_type = self._visit_tensor_index_tuple(node.slice, ndim)
             else:
-                self._pad_trailing_dims(node, ndim)
-                slice_type = self.visit(node.slice)
+                slice_type = self._pad_trailing_dims(node, ndim)
         else:
             slice_type = self._subscript_key(value_type, node.slice)
         with (
             CompileEnvironment.current().subscript_that_nothing_compares()
-            if node is self._number_assignment_target
+            if not compared
             else contextlib.nullcontext()
         ):
             if (
@@ -2786,23 +3445,29 @@ class TypePropagation(ast.NodeVisitor):
                 entries[start:stop] = [self.visit(elt) for elt in slices]
             return sl.update_type_info(SequenceType(self.origin(), tuple(entries)))
 
-    def _pad_trailing_dims(self, node: ast.Subscript, ndim: int) -> None:
+    def _pad_trailing_dims(self, node: ast.Subscript, ndim: int) -> TypeInfo:
+        """Type the index once, including when padding creates a new tuple."""
         sl = node.slice
+        if isinstance(sl, ast.Slice):
+            return self.visit(sl)
         if isinstance(sl, ast.Constant) and sl.value is ...:
-            slices = [
-                create(ast.Slice, lower=None, upper=None, step=None)
-                for _ in range(ndim)
-            ]
-            node.slice = create(ast.Tuple, elts=slices, ctx=create(ast.Load))
-        elif not isinstance(sl, ast.Slice):
+            elts: list[ast.expr] = []
+            entries: list[TypeInfo] = []
+            missing = ndim
+        else:
             slice_type = self.visit(sl)
             missing = ndim - self._index_dimensions(slice_type)
-            if missing > 0:
-                elts = [sl] + [
-                    create(ast.Slice, lower=None, upper=None, step=None)
-                    for _ in range(missing)
-                ]
-                node.slice = create(ast.Tuple, elts=elts, ctx=create(ast.Load))
+            if missing <= 0:
+                return slice_type
+            elts = [sl]
+            entries = [slice_type]
+        for _ in range(missing):
+            extra = create(ast.Slice, lower=None, upper=None, step=None)
+            elts.append(extra)
+            entries.append(self.visit(extra))
+        node.slice = create(ast.Tuple, elts=elts, ctx=create(ast.Load))
+        assert isinstance(node.slice, ExtendedAST)
+        return node.slice.update_type_info(SequenceType(self.origin(), tuple(entries)))
 
     def visit_Slice(self, node: ast.Slice) -> TypeInfo:
         lower = (
@@ -2849,6 +3514,7 @@ class TypePropagation(ast.NodeVisitor):
         return NoType(origin=self.origin())
 
     def visit_AugAssign(self, node: ast.AugAssign) -> TypeInfo:
+        assert isinstance(node, ExtendedAST)
         assert isinstance(node.target, ExtendedAST)
         if (
             self.device_loop_depth > 0
@@ -2877,7 +3543,38 @@ class TypePropagation(ast.NodeVisitor):
             ):
                 raise exc.CannotModifyHostVariableOnDevice(node.target.id) from e
             raise
-        self._assign(node.target, type_info)
+        if (
+            self.device_loop_depth
+            and isinstance(node.target, ast.Name)
+            and isinstance(original := receiver._type_info, TensorType)
+            and isinstance(type_info, TensorType)
+            and (
+                self._static_storages
+                and original.fake_value.untyped_storage() in self._static_storages
+                or node._updates_static_element
+            )
+        ):
+            # The functional result is copied back to the receiver. copy_
+            # alone would allow narrowing casts that += rejects in PyTorch.
+            dst, src = original.fake_value, type_info.fake_value
+            if not torch.can_cast(src.dtype, dst.dtype):
+                raise exc.TypeInferenceError(
+                    f"Cannot cast an in-place result of type {src.dtype} to {dst.dtype}"
+                )
+            if src.shape != dst.shape:
+                raise exc.TypeInferenceError(
+                    f"Cannot update shape {dst.shape} in place with shape {src.shape}"
+                )
+            type_info = original
+            node._updates_static_element = True
+            self._record_iteration_update(original.fake_value)
+        self._assign(
+            node.target,
+            type_info,
+            loaded=receiver
+            if self.device_loop_depth and isinstance(receiver, ast.Subscript)
+            else None,
+        )
         return NoType(origin=self.origin())
 
     def visit_Assert(self, node: ast.Assert) -> TypeInfo:
@@ -2942,11 +3639,28 @@ class TypePropagation(ast.NodeVisitor):
             truth_val = None
             has_truth_val = False
         if has_truth_val:
-            # For constant conditions, only type propagate one branch
+            if self.device_loop_depth and not truth_val:
+                self._reserve_declarations(node, skipped=node.body)
             selected = self._body(node.body if truth_val else node.orelse)
-            if not self.device_loop_depth and (
-                self.range_results or self.range_symbols
-            ):
+            if self.device_loop_depth and truth_val and node.orelse:
+                self._reserve_declarations(node, skipped=node.orelse)
+            if self.device_loop_depth:
+                # A known static condition has only one reaching definition.
+                # Remember a formerly symbolic integer for config replay.
+                for name, value in selected.variables.items():
+                    if (
+                        not self._reserving
+                        and isinstance(value, LiteralType)
+                        and type(value.value) is int
+                        and isinstance(
+                            before := self.scope.variables.get(name), LiteralType
+                        )
+                        and type(before.value) is int
+                        and before.value != value.value
+                    ):
+                        self._joined_counters.add((name, value))
+                self.scope.overwrite(selected)
+            elif self.range_results or self.range_symbols:
                 for name, value in selected.variables.items():
                     if self._contains_range_observation(
                         value
@@ -2963,16 +3677,21 @@ class TypePropagation(ast.NodeVisitor):
             self.scope.merge_if_else(self._body(node.body), self._body(node.orelse))
         return NoType(origin=self.origin())
 
+    def _statements(self, stmts: list[ast.stmt]) -> Iterable[ast.stmt]:
+        if self.device_loop_depth and any(isinstance(s, ast.While) for s in stmts):
+            return StaticLoopUnroller(self.func).typed_statements(stmts)
+        return stmts
+
     def _body(self, stmts: list[ast.stmt]) -> LocalScope:
         self.push_scope()
-        for stmt in stmts:
+        for stmt in self._statements(stmts):
             self.visit(stmt)
         return self.pop_scope()
 
     def _loop_body(self, stmts: list[ast.stmt]) -> LocalScope:
         self.push_scope()
         exit_scopes = [self.scope]
-        for stmt in stmts:
+        for stmt in self._statements(stmts):
             self.visit(stmt)
             if isinstance(stmt, (ast.Break, ast.Continue)):
                 exit_scopes.append(self.scope.clone())
@@ -3005,14 +3724,99 @@ class TypePropagation(ast.NodeVisitor):
         parent_scope = self.scope
         self.push_scope()
         iter_type = self.visit(node.iter)
+        if self.device_loop_depth == 0:
+            assert isinstance(node, ExtendedAST)
+            node._host_iteration = True
         if iter_type.iterates_nothing():
             return self._loop_without_steps(node)
+        if (
+            self._reserving
+            and isinstance(node.iter, (ast.List, ast.Tuple))
+            and isinstance(iter_type, SequenceType)
+            and iter_type.contents_exact
+        ):
+            # Source unrolling assigned the actual elements in order, but
+            # reused the body. Thus the target keeps the final element while
+            # reads in the body join across steps. Preserve both facts when
+            # reconstructing the condition of a skipped declaration.
+            self.scope.local_names = frozenset(target_names(node.target))
+            for element in iter_type.element_types:
+                self._assign(node.target, element)
+                for stmt in node.body:
+                    self.visit(stmt)
+            return NoType(self.origin())
+        if (
+            self.device_loop_depth
+            and isinstance(iter_type, SequenceType)
+            and iter_type.contents_exact
+            and iter_type.element_types
+            and not self._reserving
+            and not any(
+                isinstance(parent, ast.GeneratorExp) for parent in ExtendedAST.current()
+            )
+        ):
+            # This loop executes in the compiler. Thread assignments through
+            # the steps in order, without joining unrelated intermediate
+            # values or inventing an index for a representative iteration.
+            assert isinstance(node, ExtendedAST)
+            node._loop_type = LoopType.DEVICE
+            prepare_static_steps(node, len(iter_type.element_types))
+            self._saw_step_loop = True
+            if (
+                node._type_info is None
+                and node._static_steps
+                and isinstance(node.iter, (ast.List, ast.Tuple))
+                and any(isinstance(stmt, ast.If) for stmt in ast.walk(node))
+            ):
+                # Preserve the declaration order of the shared display body.
+                self._reserve_declarations(node, skipped=[node])
+            # A display keeps references, including views. Restrict in-place
+            # augmented assignment to that lifetime. Step annotations survive
+            # the enclosing loop's second pass, where a type join can have
+            # replaced a fake tensor by one with fresh storage.
+            outer = self._static_storages
+            self._static_storages = outer.copy()
+
+            def hold(value: TypeInfo) -> None:
+                if isinstance(value, TensorType) and value.origin.is_device():
+                    self._static_storages.add(value.fake_value.untyped_storage())
+
+            try:
+                iter_type.tree_map(hold)
+                for index, element in enumerate(iter_type.element_types):
+                    step = static_step(node, index)
+                    self._assign(step.target, element)
+                    for stmt in self._statements(step.body):
+                        self.visit(stmt)
+            finally:
+                self._static_storages = outer
+            # Leave the loop scope open, as for the other forms of
+            # visit_For. A nested induction variable can shadow a name
+            # from a preceding loop. Do not merge those grid axes in
+            # the fixed-point pass of an enclosing loop.
+            while self.scope.parent is not parent_scope:
+                self.pop_scope_overwrite()
+            if node in self._generator_loops and node._type_info is None:
+                with self.swap_scope(parent_scope):
+                    _ConfigDeclarations(self).check_generator(node)
+            return NoType(self.origin())
         self._assign(node.target, iter_type.propagate_iter(self.origin()))
         call_node = node.iter
         fn = _device_loop_function(call_node)
         device_loop = fn is not None
 
         assert isinstance(node, ExtendedAST)
+        if (
+            not self.device_loop_depth
+            and not device_loop
+            and node._loop_type == LoopType.UNSET
+        ):
+            # Source unrolling deferred displays under an unknown loop.
+            # It is a host loop, so its nested displays need the same
+            # one-time evaluation as displays outside the loop.
+            unroller = StaticLoopUnroller(self.func)
+            node.body = unroller.unroll_counted_whiles(node.body)
+            node.orelse = unroller.unroll_counted_whiles(node.orelse)
         node._loop_type = (
             LoopType.HOST if self.device_loop_depth == 0 else LoopType.DEVICE
         )
@@ -3049,7 +3853,7 @@ class TypePropagation(ast.NodeVisitor):
             self.device_loop_stack.append(
                 (
                     fn is language_module.grid,
-                    id(node),
+                    id(node._static_source or node),
                     _grid_is_literal_one(call_node, fn),
                 )
             )
@@ -3157,7 +3961,9 @@ class TypePropagation(ast.NodeVisitor):
         if all(grid_levels):
             # Every enclosing grid is a literal ``hl.grid(1)``.
             return
-        if id(node) in self._recorded_collapse_loops or any(
+        assert isinstance(node, ExtendedAST)
+        site = id(node._static_source or node)
+        if site in self._recorded_collapse_loops or any(
             loop_id in self._recorded_collapse_loops
             for _, loop_id, _ in self.device_loop_stack
         ):
@@ -3168,12 +3974,12 @@ class TypePropagation(ast.NodeVisitor):
             # grid), the deeper loops stay quiet by the same rule: one
             # record per collapsed nest.
             return
-        if id(node) in self._collapse_carried_loops:
+        if site in self._collapse_carried_loops:
             return
         if _device_loop_has_carried_state(node):
-            self._collapse_carried_loops.add(id(node))
+            self._collapse_carried_loops.add(site)
             return
-        self._recorded_collapse_loops.add(id(node))
+        self._recorded_collapse_loops.add(site)
         root_id = CompileEnvironment.current().typing_root_id
         if root_id is None:
             return
@@ -3196,7 +4002,36 @@ class TypePropagation(ast.NodeVisitor):
         )
 
     def visit_While(self, node: ast.While) -> TypeInfo:
+        assert isinstance(node, ExtendedAST)
+        node._counted_while_trips = None
         self.visit(node.test)
+        # A retained loop or branch may have assigned the counter. Its final
+        # value can become known only now, after typing the individual steps.
+        if (
+            self.device_loop_depth
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+        ):
+            name = node.test.left.id
+            counter = self.scope.get(name)
+            unroller = StaticLoopUnroller(self.func)
+            start = None
+            if isinstance(counter, LiteralType) and type(counter.value) is int:
+                start = counter.value
+            elif isinstance(counter, TensorType) and node._counter_start is not None:
+                start = unroller.typed_counter_start(
+                    node, self.scope.extract_locals().get
+                )
+            if start is not None:
+                node._counted_while_trips = unroller.counted_while_trips(
+                    node, {name: start}
+                )
+            if node._counted_while_trips is not None:
+                prepare_counted_while_steps(node, node._counted_while_trips)
+                for index in range(node._counted_while_trips):
+                    for stmt in self._statements(static_step(node, index).body):
+                        self.visit(stmt)
+                return NoType(self.origin())
         body = self._loop_body(node.body)
         with self.swap_scope(body):
             # second pass for fixed point
@@ -3241,18 +4076,83 @@ class TypePropagation(ast.NodeVisitor):
     def _not_supported(self, node: ast.AST) -> TypeInfo:
         raise exc.StatementNotSupported(type(node).__name__)
 
+    @contextlib.contextmanager
+    def _comprehension_scope(
+        self, target: ast.expr, element: TypeInfo
+    ) -> Iterator[None]:
+        # Only the iteration target is private. An assignment expression
+        # binds in the enclosing function, including in nested comprehensions.
+        outer = self.scope
+        self.push_scope()
+        private = frozenset(target_names(target))
+        self.scope.local_names = private
+        # A materialized device generator can be consumed more than once.
+        # Keep the original host-binding check for its target until it
+        # supports lazy iteration, just as we keep the common type check.
+        if self.device_loop_depth and any(
+            isinstance(parent, ast.GeneratorExp) for parent in ExtendedAST.current()
+        ):
+            for name in private:
+                if (
+                    existing := outer.maybe_get(name)
+                ) is not None and existing.origin.is_host():
+                    self.scope.set(name, existing)
+        try:
+            self._assign(target, element)
+            yield
+        finally:
+            step = self.pop_scope()
+        if not self.device_loop_depth:
+            return
+        for name, value in step.variables.items():
+            if name not in step.local_names:
+                self.scope.set(name, value)
+
     def _evaluate_comprehension(
         self,
-        generator: ast.comprehension,
-        expression: ast.AST,
-        *,
-        generator_expression: bool = False,
+        node: ast.ListComp | ast.GeneratorExp,
     ) -> TypeInfo:
         """Helper method to evaluate comprehension type propagation."""
-        # Visit the iterable to get its type
+        generator = node.generators[0]
+        expression = node.elt
         iter_type = self.visit(generator.iter)
+        if (
+            self.device_loop_depth
+            and not generator.ifs
+            and isinstance(iter_type, SequenceType)
+            and iter_type.contents_exact
+            and (
+                iter_type.element_types
+                or iter_type.iterates_nothing()
+                or isinstance(generator.iter, ast.List)
+            )
+        ):
+            prepare_static_steps(node, len(iter_type.element_types))
+            if len(iter_type.element_types) > 1 and (
+                self._reserving
+                or any(
+                    isinstance(parent, ast.GeneratorExp)
+                    for parent in ExtendedAST.current()
+                )
+            ):
+                # A materialized generator still requires a common target
+                # type and a body that works with it. Otherwise repeated
+                # consumption would give wrong answers in newly admitted
+                # kernels. Keep this check separate from the actual steps,
+                # where each condition can select a different operand.
+                common = iter_type.propagate_iter(self.origin())
+                with self._comprehension_scope(generator.target, common):
+                    self.visit(expression)
+            results = []
+            for index, element in enumerate(iter_type.element_types):
+                step = static_step(node, index)
+                with self._comprehension_scope(step.generators[0].target, element):
+                    results.append(self.visit(step.elt))
+            if isinstance(node, ast.GeneratorExp):
+                return GeneratorType(self.origin(), tuple(results))
+            return SequenceType(self.origin(), results)
         if iter_type.iterates_nothing():
-            if generator_expression:
+            if isinstance(node, ast.GeneratorExp):
                 # A generator is typed as the sequence of its elements, which
                 # is false without any, where a generator object is true.
                 raise exc.TypeInferenceError(
@@ -3267,18 +4167,13 @@ class TypePropagation(ast.NodeVisitor):
             return SequenceType(self.origin(), [], contents_exact=True)
 
         # Get element type and evaluate expression in scope
-        self.push_scope()
-        try:
-            element_type = iter_type.propagate_iter(self.origin())
-            self._assign(generator.target, element_type)
-
+        element_type = iter_type.propagate_iter(self.origin())
+        with self._comprehension_scope(generator.target, element_type):
             # Process conditional filters (basic validation)
             for if_clause in generator.ifs:
                 self.visit(if_clause)
 
             element_result_type = self.visit(expression)
-        finally:
-            self.pop_scope()
 
         # Try to determine exact result by unpacking iterable
         try:
@@ -3286,15 +4181,11 @@ class TypePropagation(ast.NodeVisitor):
             result_elements = []
 
             for element_type in iterable_elements:
-                self.push_scope()
-                try:
-                    self._assign(generator.target, element_type)
+                with self._comprehension_scope(generator.target, element_type):
                     # For now, assume all conditions pass
                     for if_clause in generator.ifs:
                         self.visit(if_clause)
                     result_elements.append(self.visit(expression))
-                finally:
-                    self.pop_scope()
 
             # If there are conditions, we can't determine exact length
             if generator.ifs and result_elements:
@@ -3324,19 +4215,48 @@ class TypePropagation(ast.NodeVisitor):
             raise exc.StatementNotSupported(
                 f"{name.capitalize()}s with multiple generators are not supported"
             )
-        return self._evaluate_comprehension(
-            node.generators[0],
-            node.elt,
-            generator_expression=isinstance(node, ast.GeneratorExp),
-        )
+        return self._evaluate_comprehension(node)
 
     def visit_ListComp(self, node: ast.ListComp) -> TypeInfo:
-        return self._visit_comprehension(node, "list comprehension")
+        result = self._visit_comprehension(node, "list comprehension")
+        assert isinstance(node, ExtendedAST)
+        if node in self._generator_loops and node._type_info is None:
+            _ConfigDeclarations(self).check_generator(node)
+        return result
+
+    def _check_generator_context(self, node: ast.AST) -> None:
+        assert isinstance(node, ExtendedAST)
+        if not self.device_loop_depth or self._reserving or node._type_info is not None:
+            return
+        parents = ExtendedAST.current()
+        # Direct construction and full consumption leave no generator
+        # that another step can read. A name or a helper result can escape.
+        if (
+            isinstance(node, ast.GeneratorExp)
+            and isinstance(call := parents[-2], ast.Call)
+            and call.args == [node]
+            and not call.keywords
+            and isinstance(call.func, ExtendedAST)
+            and isinstance(fn := call.func._type_info, CallableType)
+            and any(fn.value is consume for consume in (sum, tuple, list))
+        ):
+            return
+        # Check both the loop that constructs a generator and a loop that
+        # reads one from the surrounding scope, including through a helper.
+        for parent in parents:
+            if (
+                isinstance(parent, (ast.ListComp, ast.For))
+                and parent._static_steps is not None
+            ):
+                self._generator_loops.add(parent)
+                return
+        if isinstance(node, ast.GeneratorExp) and self._saw_step_loop:
+            _ConfigDeclarations(self).check_generator(node)
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> TypeInfo:
         result = self._visit_comprehension(node, "generator expression")
-        assert isinstance(result, CollectionType)
-        result.length_projection_safe = False
+        if isinstance(result, CollectionType):
+            result.length_projection_safe = False
         return result
 
     def visit_DictComp(self, node: ast.DictComp) -> TypeInfo:
@@ -3349,9 +4269,10 @@ class TypePropagation(ast.NodeVisitor):
         generator = node.generators[0]
         iter_type = self.visit(generator.iter)
 
-        # Try to unpack the iterable
         try:
             iterable_elements = self._unpack(iter_type)
+            if self.device_loop_depth:
+                prepare_static_steps(node, len(iterable_elements))
         except NotImplementedError:
             raise exc.StatementNotSupported(
                 "Dict comprehensions over non-unpackable iterables are not supported"
@@ -3366,17 +4287,16 @@ class TypePropagation(ast.NodeVisitor):
             for child in ast.iter_child_nodes(n):
                 clear_type_info(child)
 
-        for element_type in iterable_elements:
-            self.push_scope()
-            try:
-                self._assign(generator.target, element_type)
-                for if_clause in generator.ifs:
+        for index, element_type in enumerate(iterable_elements):
+            step = static_step(node, index)
+            with self._comprehension_scope(step.generators[0].target, element_type):
+                for if_clause in step.generators[0].ifs:
                     self.visit(if_clause)
-                # Clear type info before visiting to avoid merging with previous iteration
-                clear_type_info(node.key)
-                clear_type_info(node.value)
-                key_type = self.visit(node.key)
-                value_type = self.visit(node.value)
+                if not self.device_loop_depth:
+                    clear_type_info(node.key)
+                    clear_type_info(node.value)
+                key_type = self.visit(step.key)
+                value_type = self.visit(step.value)
                 # Get the literal key value by evaluating with proxy
                 try:
                     key = key_type.proxy()
@@ -3407,8 +4327,6 @@ class TypePropagation(ast.NodeVisitor):
                     result_elements[key] = previous.merge(value_type)
                 else:
                     result_elements[key] = value_type
-            finally:
-                self.pop_scope()
 
         return DictType(
             self.origin(),

@@ -931,8 +931,10 @@ class TestErrors(RefEagerTestDisabled, TestCase):
 
         x_int = torch.randint(0, 10, (128,), device=DEVICE)
         x_float = torch.randn(128, device=DEVICE)
-        with self.assertRaises(helion.exc.ControlFlowTensorMismatch):
-            code_and_output(fn, (x_int, x_float))
+        # Each call site has its own typed helper body.
+        _, (doubled_int, doubled_float) = code_and_output(fn, (x_int, x_float))
+        torch.testing.assert_close(doubled_int, x_int * 2)
+        torch.testing.assert_close(doubled_float, x_float * 2)
 
     def test_nested_function_no_return_in_value_context(self):
         @helion.kernel()
