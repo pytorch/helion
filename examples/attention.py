@@ -582,7 +582,16 @@ def biased_attention(
     lse = torch.empty([q_view.size(0), m_dim], device=q_in.device, dtype=torch.float32)
     qk_scale = 1.0 / math.sqrt(head_dim)
     for tile_b, tile_m in hl.tile([q_view.size(0), m_dim]):
-        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        # A finite sentinel start (not -inf): a KV tile that bias masks to
+        # -inf everywhere leaves m_ij at the sentinel, where alpha is 1 and
+        # p is exp(-inf - sentinel) = 0, so the tile contributes nothing and
+        # the first unmasked tile rescales the row onto its true maximum; a
+        # -inf start computes (-inf) - (-inf) = NaN instead and poisons l_i,
+        # acc and lse for the valid tiles after it. The CuTe flash fused
+        # bodies admit exactly this sentinel start, the one gap being the
+        # documented KNOWN_GAPS.md row whose every finite score stays below
+        # the sentinel (see cute-flash-sentinel-start-taken-for-minus-inf).
+        m_i = hl.full([tile_b, tile_m], -1e30, dtype=torch.float32)
         l_i = torch.full_like(m_i, 1.0)
         acc = hl.zeros([tile_b, tile_m, head_dim], dtype=torch.float32)
         q = q_view[tile_b, tile_m, :]
@@ -641,7 +650,16 @@ def biased_attention_output(
     out = torch.empty_like(q_view)
     qk_scale = 1.0 / math.sqrt(head_dim)
     for tile_b, tile_m in hl.tile([q_view.size(0), m_dim]):
-        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        # A finite sentinel start (not -inf): a KV tile that bias masks to
+        # -inf everywhere leaves m_ij at the sentinel, where alpha is 1 and
+        # p is exp(-inf - sentinel) = 0, so the tile contributes nothing and
+        # the first unmasked tile rescales the row onto its true maximum; a
+        # -inf start computes (-inf) - (-inf) = NaN instead and poisons l_i,
+        # acc and lse for the valid tiles after it. The CuTe flash fused
+        # bodies admit exactly this sentinel start, the one gap being the
+        # documented KNOWN_GAPS.md row whose every finite score stays below
+        # the sentinel (see cute-flash-sentinel-start-taken-for-minus-inf).
+        m_i = hl.full([tile_b, tile_m], -1e30, dtype=torch.float32)
         l_i = torch.full_like(m_i, 1.0)
         acc = hl.zeros([tile_b, tile_m, head_dim], dtype=torch.float32)
         q = q_view[tile_b, tile_m, :]
