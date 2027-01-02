@@ -76,8 +76,8 @@ class _MetalPrinter(HelionTritonPrinter):
         return cast_source("long", f"metal.{rounding}({value})")
 
     def _print_RoundToInt(self, expr: sympy.Expr) -> str:
-        # SymPy never dropped ``round`` of a scalar: refused there.
-        return self._print_rounding_to_int(expr, "round")
+        # For an ordered tunable sum use Python's ties-to-even rule.
+        return self._print_rounding_to_int(expr, "rint")
 
 
 class _SignedIndexPrinter(_MetalPrinter):

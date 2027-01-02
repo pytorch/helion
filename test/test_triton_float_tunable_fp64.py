@@ -296,7 +296,7 @@ def test_tunable_with_runtime_division_in_double(
 @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
 def _nested(x: torch.Tensor, m: int) -> torch.Tensor:
     e = hl.register_tunable("e", EnumFragment((0.1, 1.5)))
-    out = torch.empty([5, x.size(0), x.size(1)], dtype=x.dtype, device=x.device)
+    out = torch.empty([7, x.size(0), x.size(1)], dtype=x.dtype, device=x.device)
     for row in hl.tile(x.size(0)):
         f = hl.register_tunable("f", EnumFragment((0.25, 0.5)))
         q = f
@@ -308,6 +308,8 @@ def _nested(x: torch.Tensor, m: int) -> torch.Tensor:
             out[2, row, col] = x[row, col] * mixed
             out[3, row, col] = x[row, col] * (e + offset)
             out[4, row, col] = x[row, col] * (((e + offset) + 1e18) - 1e18)
+            out[5, row, col] = x[row, col] * ((q + m * 2**24) - m * 2**24)
+            out[6, row, col] = x[row, col] + (((f + m * 2**24) - m * 2**24) > 0.0)
             q = q + 0.5
     return out
 
@@ -325,11 +327,14 @@ def test_only_the_invariant_operand_is_a_constant(
     assert torch.equal(got[1, :, :4], x[:, :4] * 0.25)
     assert torch.equal(got[1, :, 4:], x[:, 4:] * 0.75)
     assert torch.equal(got[2], x * (0.1 + (-5 // 2))), code
-    # The captured integer still depends on m. SymPy gives both factors
-    # the same expression, but the large addition rounds before subtraction.
+    # The captured integer still depends on m. The ordered sum keeps
+    # the rounding of the large addition before the subtraction.
     factor = 0.1 + (args[1] - 2)
     assert torch.equal(got[3], x * factor), code
     assert torch.equal(got[4], x * ((factor + 1e18) - 1e18)), code
+    # The sum must read the current carry. Both values vanish in fp32.
+    assert torch.equal(got[5], got[1]), code
+    assert torch.equal(got[6], x + 1), code
 
 
 @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")

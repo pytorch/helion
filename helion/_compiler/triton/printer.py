@@ -20,6 +20,9 @@ from ... import exc
 from ..._compat import INDUCTOR_ROUNDS_BY_HELPER
 from ..compile_environment import CompileEnvironment
 from ..host_function import FloatSymbol
+from ..scalar_expressions import OrderedFloat
+from ..scalar_expressions import OrderedFloatValue
+from ..scalar_expressions import simplified_float_expr
 
 # The modules of a Triton kernel, which Inductor's printer names in the text
 # of every function that a printer building on it does not override.
@@ -50,6 +53,11 @@ def was_an_integer(expr: sympy.Basic) -> sympy.Basic:
     with the unrounded scalar.  A PyTorch that keeps the rounding of an
     integer symbol hands the expression back with it, and the kernel had
     Inductor's text of the rounding."""
+    if expr.has(OrderedFloat):
+        # TileIR and FlyDSL have no libdevice. Check the old simplified
+        # expression for compatibility (e.g. (s + h) - h was just s),
+        # but print the actual operand in order.
+        expr = simplified_float_expr(expr)
     return expr.xreplace(
         {
             symbol: sympy.Symbol(symbol.name, integer=True)
@@ -64,7 +72,8 @@ def refuse_rounding_that_sympy_kept(backend: str, expr: sympy.Expr) -> None:
     It was Inductor's Triton text then, on a backend whose kernels have no
     Triton module, and its kernel ended in an error: a rounding of a
     quotient or of an integer scalar's float, for example, and ``round``
-    of any operand.
+    of any operand. Ordered tunable sums have a native rounding path
+    below, including those that previously simplified to a bare symbol.
 
     What SymPy dropped then is not refused.  A kernel with ``math.floor``,
     ``math.ceil`` or ``math.trunc`` of a float scalar itself (a float
@@ -72,9 +81,6 @@ def refuse_rounding_that_sympy_kept(backend: str, expr: sympy.Expr) -> None:
     ceiling of a remainder of float scalars, compiled, computing with the
     unrounded scalar, and is rounded now.  An operand that has only Triton
     text (``abs(s)`` under a truncation) is refused where it is printed.
-    (PyTorch drops the truncation of a remainder for float symbols as
-    well, so none arrives here: KNOWN_GAPS.md,
-    scalar-truncation-rewritten-before-lowering.)
 
     A PyTorch that keeps the rounding of an integer symbol dropped none of
     these: every kernel with a rounding of a scalar ended in the error of
@@ -86,10 +92,12 @@ def refuse_rounding_that_sympy_kept(backend: str, expr: sympy.Expr) -> None:
     What a refused rounding would compute reads a float32 argument or
     divides in float32, which can miss Python's number:
     ``math.trunc(0.7 / 0.1)`` is 6 in Python and 7 in float32
-    (KNOWN_GAPS.md, float-arguments-read-as-fp32); ``s // r`` of float
-    scalars is the float of such a floor (KNOWN_GAPS.md,
-    host-scalar-float-floor-division).  It stays an error, by name."""
-    if isinstance(was_an_integer(expr), type(expr)):
+    (KNOWN_GAPS.md, float-arguments-read-as-fp32)."""
+    # An ordered sum can be a formerly bare scalar, as in
+    # ceil((s + h) - h). Print its rounding with the backend's function.
+    if not isinstance(expr.args[0], (OrderedFloat, OrderedFloatValue)) and isinstance(
+        was_an_integer(expr), type(expr)
+    ):
         raise exc.BackendUnsupported(backend, f"scalar expression {expr}")
 
 
@@ -205,31 +213,17 @@ class HelionTritonPrinter(TritonPrinter):
         the installed PyTorch has it and by the libdevice call that the
         helper makes for a float where it has not.  Any other operand keeps
         Inductor's text, as before; the helper's path for an integer is
-        exact (a quotient of integers is a float32 there: KNOWN_GAPS.md,
-        int-quotient-divided-in-float32).
-
-        The rounding calls libdevice, which only Triton's compiler runs.  On
-        TileIR, whose compiler fails on those calls, on FlyDSL, and for a
-        printer that builds on this one without a form of its own, a
-        rounding that SymPy dropped while each symbol was named an integer
-        (that of a scalar, ``math.floor(s)``, and of a remainder of scalars,
-        ``math.floor(s % r)``) stays dropped: the operand is printed
-        unrounded, so a kernel that rounds a whole float compiles and
-        computes as it did (KNOWN_GAPS.md,
-        float-scalar-rounding-without-libdevice).  ``round(s)`` is no such
-        case: SymPy kept it, and those backends failed on its text, as they
-        do.  A PyTorch that keeps the rounding of an integer symbol dropped
-        none: there the text of every rounding names libdevice on those
-        backends, as it did."""
+        exact. Host arithmetic that requires Python division has already
+        been lifted. For the remaining device values, TileIR and FlyDSL
+        use native operations instead of dropping the rounding.
+        """
         (operand,) = expr.args
         if not operand.has(FloatSymbol):
             return self._inductor_rounding_to_int(expr, rounding)
         value = self._print(operand)  # pyrefly: ignore [missing-attribute]
-        if (
-            not CompileEnvironment.current().backend.uses_triton_compiler
-            and not isinstance(was_an_integer(expr), type(expr))
-        ):
-            return value
+        backend = CompileEnvironment.current().backend
+        if backend._rounds_scalars_on_host:
+            return backend._device_scalar_rounding(rounded=rounding, operand=value)
         widened = f"tl.cast({value}, {scalar_float_type()})"
         index_dtype = V.kernel.index_dtype
         if INDUCTOR_ROUNDS_BY_HELPER:

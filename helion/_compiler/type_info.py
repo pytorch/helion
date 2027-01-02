@@ -36,6 +36,9 @@ from torch.utils._pytree import tree_map_only
 from torch.utils._sympy.functions import FloatTrueDiv
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import IntTrueDiv
+from torch.utils._sympy.functions import Max as TorchMax
+from torch.utils._sympy.functions import Min as TorchMin
+from torch.utils._sympy.functions import PythonMod
 from torch.utils._sympy.functions import ToFloat
 
 try:
@@ -70,9 +73,11 @@ from .compile_environment import FixedBlockSizeSource
 from .compile_environment import LoopSpecBlockSizeSource
 from .compile_environment import RuntimeInputSpecialization
 from .compile_environment import _ContainerIdentity
+from .compile_environment import _is_supported_tensor_input_source
 from .compile_environment import _symint_expr
 from .compile_environment import _symint_free_symbols
 from .compile_environment import compute_symbolic_min_max
+from .compile_environment import shape_env_var_hints
 from .compile_environment import warning
 from .container_identity import record_opaque_container_result
 from .device_assertion import device_assertion_context
@@ -91,14 +96,19 @@ from .utils import host_subscript_geometry
 from .utils import is_basic_host_subscript
 from .utils import refuse_bool_index_entry
 from .variable_origin import AttributeOrigin
+from .variable_origin import BlockSizeOrigin
+from .variable_origin import ConfiguredBlockSizeOrigin
 from .variable_origin import GetItemOrigin
 from .variable_origin import GridOrigin
 from .variable_origin import Origin
 from .variable_origin import ScalarArithmeticOrigin
+from .variable_origin import ScalarRoundingOrigin
 from .variable_origin import TensorSizeOrigin
 from .variable_origin import TensorStrideOrigin
 from .variable_origin import TileBeginOrigin
 from .variable_origin import TileEndOrigin
+from .variable_origin import guarded_arithmetic
+from .variable_origin import integer_arithmetic
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1345,6 +1355,12 @@ def _called_on_proxies(
     whose value PyTorch knows
     (``torch.full_like(x[tile], torch.tensor(2.5))``)."""
     env = CompileEnvironment.current()
+    if (
+        origin.is_device()
+        and (rounded := device_scalar_conversion(fn, proxy_args, proxy_kwargs))
+        is not None
+    ):
+        return rounded
     pending = env.shape_env.pending_fresh_unbacked_symbols
     before = len(pending)
     reads = _TensorsReadAsNumbers() if host_tensors else None
@@ -4886,7 +4902,7 @@ def _preserve_host_float_operation(
 ) -> object:
     # These operations cannot raise for exact float operands. Integer literals
     # also need a finite float conversion; symbolic integers have no such proof.
-    # Do not hoist division/powers out of a potentially untaken device branch.
+    # Division is handled separately, with a guard on the loop or branch.
     operator = next(
         (
             kind
@@ -4906,6 +4922,108 @@ def _preserve_host_float_operation(
     return result if computed is None else computed
 
 
+_INTEGER_BITWISE_OPS = {
+    "BitwiseFn_bitwise_and": ast.BitAnd,
+    "BitwiseFn_bitwise_or": ast.BitOr,
+    "BitwiseFn_bitwise_xor": ast.BitXor,
+}
+
+
+def _host_number(
+    expr: sympy.Basic, *, integer: bool = False
+) -> Origin | int | float | None:
+    """A host operand that can be evaluated without a device value.
+
+    Arithmetic on integers may precede a division. Keep those operations
+    integral, especially for a negation of an argument above 2**53.
+    """
+    host = HostFunction.current()
+    expr = host.compiler_state.invariant_floats.get(expr, expr)
+    if (info := host.expr_to_origin.get(expr)) and info.origin.is_host():
+        return info.origin
+    if info is not None and isinstance(info.origin, BlockSizeOrigin):
+        # An ordinary tile width is a config constant or a value the
+        # host supplies. Do not assume the same of a reduction or grid.
+        source = (
+            CompileEnvironment.current()
+            .block_sizes[info.origin.block_id]
+            .block_size_source
+        )
+        if isinstance(source, LoopSpecBlockSizeSource) or (
+            isinstance(source, FixedBlockSizeSource) and not source.grid_step
+        ):
+            return ConfiguredBlockSizeOrigin(info.origin.block_id)
+    if isinstance(expr, sympy.Integer):
+        return int(expr)
+    if isinstance(expr, sympy.Float):
+        return float(expr)
+    if isinstance(expr, (IntTrueDiv, FloatTrueDiv, FloorDiv, PythonMod)):
+        integral = isinstance(expr, (IntTrueDiv, FloorDiv))
+        left, right = (_host_number(arg, integer=integral) for arg in expr.args)
+        if left is None or right is None:
+            return None
+        if isinstance(expr, PythonMod):
+            return ScalarArithmeticOrigin(ast.Mod, (left, right))
+        if isinstance(expr, FloorDiv):
+            return ScalarArithmeticOrigin(ast.FloorDiv, (left, right))
+        return ScalarArithmeticOrigin(ast.Div, (left, right))
+    if isinstance(expr, ToFloat):
+        original = _host_number(expr.args[0], integer=True)
+        if original is not None:
+            return ScalarArithmeticOrigin(ast.Mult, (original, 1.0))
+    if isinstance(expr, sympy.Pow):
+        # SymPy collects repeated factors into powers. Keep integer
+        # products exact, but never evaluate a dynamic exponent here.
+        base, exponent = expr.args
+        if (
+            isinstance(exponent, sympy.Integer)
+            and 0 <= int(exponent) <= 64
+            and (integer or base.is_integer)  # pyrefly: ignore [missing-attribute]
+        ):
+            if (arg := _host_number(base)) is not None:
+                return ScalarArithmeticOrigin(ast.Pow, (arg, int(exponent)))
+    if (
+        isinstance(expr, (sympy.Abs, sympy.Min, sympy.Max, TorchMin, TorchMax))
+        and (integer or expr.is_integer)  # pyrefly: ignore [missing-attribute]
+    ):
+        # A compound width can change sign with the selected config.
+        # Bind the original builtins even with a parameter named "max".
+        name = type(expr).__name__.lower()
+        arguments = tuple(map(_host_number, expr.args))
+        if None not in arguments:
+            return ScalarArithmeticOrigin(
+                host.import_from_module(vars(builtins), name),
+                cast("tuple[Origin | int | float, ...]", arguments),
+                integer=True,
+            )
+    if integer:
+        # These opaque PyTorch functions have no integer assumption.
+        # Only replay them inside an integer operand of a division.
+        bitwise = _INTEGER_BITWISE_OPS.get(type(expr).__name__)
+        if bitwise is not None:
+            left, right = (_host_number(arg, integer=True) for arg in expr.args)
+            if left is not None and right is not None:
+                return ScalarArithmeticOrigin(bitwise, (left, right), integer=True)
+    if isinstance(expr, (sympy.Add, sympy.Mul)) and (integer or expr.is_integer):  # pyrefly: ignore [missing-attribute]
+        op = ast.Add if isinstance(expr, sympy.Add) else ast.Mult
+        left = _host_number(expr.args[0], integer=True)
+        for arg in expr.args[1:]:
+            if left is None or (right := _host_number(arg, integer=True)) is None:
+                return None
+            left = ScalarArithmeticOrigin(op, (left, right))
+        return left
+    return None
+
+
+def _guarded_operand(host: HostFunction, value: object) -> bool:
+    if not isinstance(value, (torch.SymFloat, torch.SymInt)):
+        return False
+    expr = value._sympy_()
+    original = host.compiler_state.invariant_floats.get(expr, expr)
+    info = host.expr_to_origin.get(original)
+    return info is not None and guarded_arithmetic(info.origin)
+
+
 def host_float_operation(
     operator: type[ast.operator | ast.unaryop], operands: tuple[object, ...]
 ) -> torch.SymFloat | None:
@@ -4917,9 +5035,23 @@ def host_float_operation(
         host = HostFunction.current()
     except NoCurrentFunction:
         return None
+    # Only a division or an operation on its result needs the extended
+    # operand set. Keep other integer arithmetic (e.g. n // m + s) on the
+    # device, and don't change the handling of tunables or loop carries.
+    state = host.compiler_state
+    division = operator in (ast.Div, ast.FloorDiv)
+    if not division and state.scalar_quotients:
+        division = any(_guarded_operand(host, value) for value in operands)
     origins: list[Origin | int | float | bool] = []
     for value in operands:
-        if isinstance(value, torch.SymFloat):
+        if division and isinstance(value, (torch.SymFloat, torch.SymInt)):
+            number = _host_number(
+                value._sympy_(), integer=isinstance(value, torch.SymInt)
+            )
+            if number is None:
+                return None
+            origins.append(number)
+        elif isinstance(value, torch.SymFloat):
             info = host.expr_to_origin.get(value._sympy_())
             if info is None or not info.origin.is_host():
                 return None
@@ -4934,9 +5066,295 @@ def host_float_operation(
         else:
             return None
     origin = ScalarArithmeticOrigin(operator, tuple(origins))
+    key = None
+    if division:
+        key = (
+            operator,
+            *(
+                v._sympy_()
+                if isinstance(v, (torch.SymInt, torch.SymFloat))
+                else repr(v)
+                for v in operands
+            ),
+        )
+        if key in state.scalar_quotients:
+            return state.scalar_quotients[key]
     result = SymFloatType.new_unbacked(origin).value
+    if key is not None:
+        state.scalar_quotients[key] = result
+        state.quotient_operations[result._sympy_()] = (
+            operator,
+            tuple(sympy.sympify(v) for v in operands),
+        )
     CompileEnvironment.current().preserve_tunable_float_provenance(result, operands)
     host.expr_to_origin[result._sympy_()] = SymbolOrigin(origin)
+    return result
+
+
+def specialize_quotient(value: _T) -> _T:
+    """Recover the Python integer for a compile-time consumer of int(q).
+
+    Keep the positional static_ranges slots that grid and tile used to
+    have. Like sequence selection and unrolling, these need the actual
+    integers in both type propagation and tracing. Guard the original
+    inputs, never a proxy hint for a tunable, a loop carry or a device value.
+    """
+    if not isinstance(value, (torch.SymInt, tuple, list)):
+        return value
+    state = HostFunction.current().compiler_state
+    if not state.explicit_integers:
+        return value
+    if isinstance(value, (tuple, list)):
+        return cast("_T", tree_map_only(torch.SymInt, specialize_quotient, value))
+    expr = value._sympy_()
+    if not expr.free_symbols or not expr.free_symbols <= state.explicit_integers.keys():
+        return value
+    env = CompileEnvironment.current()
+    bound = expr.xreplace(shape_env_var_hints(env.shape_env))
+    if not isinstance(bound, sympy.Integer):
+        return value
+    for symbol in expr.free_symbols:
+        inputs = state.explicit_integers[symbol]
+        if inputs is None:
+            raise exc.ShapeSpecializingCall
+        env.specialized_vars.update(inputs)
+    return cast("_T", int(bound))
+
+
+def _can_key_quotient_input(source: Source) -> bool:
+    """Only sources that a binding key can read from a kernel argument."""
+    if isinstance(source, TensorPropertySource):
+        return source.prop in (
+            TensorProperty.SIZE,
+            TensorProperty.STRIDE,
+        ) and _is_supported_tensor_input_source(source.base)
+    return _is_supported_tensor_input_source(source)
+
+
+def _record_quotient_hint(symbol: sympy.Symbol, expr: sympy.Basic) -> None:
+    """Provide the actual int(q) to static consumers, never the generic
+    unbacked placeholder. The guards of any implicit read are processed
+    by CompilerState.guard_quotient_hints after tracing.
+    """
+    host = HostFunction.current()
+    state = host.compiler_state
+    if symbol in state.explicit_integers:
+        return
+    state.explicit_integers[symbol] = None
+    env = CompileEnvironment.current()
+    hints = shape_env_var_hints(env.shape_env)
+    inputs: set[sympy.Symbol] = set()
+
+    @functools.cache
+    def number(part: sympy.Basic) -> int | float | None:
+        part = state.invariant_floats.get(part, part)
+        if isinstance(part, sympy.Float):
+            return float(part)
+        if isinstance(part, ToFloat):
+            original = number(part.args[0])
+            return None if original is None else float(original)
+        if part in state.quotient_operations:
+            op, args = state.quotient_operations[part]
+        elif isinstance(part, (IntTrueDiv, FloatTrueDiv)):
+            op, args = ast.Div, part.args
+        else:
+            replacements = {}
+            for source in part.free_symbols:
+                if not isinstance(source, sympy.Symbol):
+                    return None
+                if source in state.explicit_integers:
+                    dependencies = state.explicit_integers[source]
+                    if dependencies is None:
+                        return None
+                    inputs.update(dependencies)
+                elif (info := host.expr_to_origin.get(source)) and isinstance(
+                    info.origin, BlockSizeOrigin
+                ):
+                    block = env.block_sizes[info.origin.block_id].block_size_source
+                    if (
+                        not isinstance(block, FixedBlockSizeSource)
+                        or type(block.value) is not int
+                        or block.factor_config_key is not None
+                    ):
+                        return None
+                    replacements[source] = sympy.Integer(block.value)
+                    continue
+                elif (
+                    source in hints
+                    and (sources := env.shape_env.var_to_sources.get(source))
+                    and _can_key_quotient_input(sources[0])
+                ):
+                    inputs.add(source)
+                else:
+                    # Binding a captured integer to a local can replace its
+                    # global origin. Match the captured symbol itself. A
+                    # global tensor's size or stride has no such literal.
+                    literal = next(
+                        (
+                            value
+                            for proxy, value in env.fragment_global_literals.values()
+                            if type(value) is int and proxy.node._expr == source
+                        ),
+                        None,
+                    )
+                    if literal is None:
+                        return None
+                    replacements[source] = sympy.Integer(literal)
+                    continue
+                replacements[source] = hints[source]
+            resolved = part.xreplace(replacements)
+            return int(resolved) if isinstance(resolved, sympy.Integer) else None
+        values = tuple(map(number, args))
+        if None in values:
+            return None
+        result = (
+            _eval_unary_impl(op(), values[0])
+            if issubclass(op, ast.unaryop)
+            else _eval_binary_op(op(), values[0], values[1])
+        )
+        return cast("int | float", result)
+
+    # Arithmetic in a skipped device branch need not succeed.
+    try:
+        result = number(expr)
+        if result is None:
+            return
+        hint = int(result)
+    except (ArithmeticError, ValueError):
+        return
+    hints[symbol] = sympy.Integer(hint)
+    state.explicit_integers[symbol] = frozenset(inputs)
+
+
+def _exact_block_truncation(magnitude: sympy.Expr) -> bool:
+    """When does dividing a width as an integer preserve Python truncation?
+
+    For 0 <= a < 2**53, rounding a / b to double moves it by less
+    than 1 / b, too little to cross an integer boundary. A scaled
+    width can exceed that limit even for a very small tile.
+    """
+    if not _is_scaled_block_extent(magnitude):
+        return False
+    (symbol,) = magnitude.free_symbols
+    origin = HostFunction.current().expr_to_origin[symbol].origin
+    assert isinstance(origin, BlockSizeOrigin)
+    env = CompileEnvironment.current()
+    source = env.block_sizes[origin.block_id].block_size_source
+    if isinstance(source, FixedBlockSizeSource):
+        if type(source.value) is not int or source.factor_config_key is not None:
+            return False
+        width = source.value
+    else:
+        # Keep ordinary shape relations such as sym_int(block_size / 2).
+        # A backend without a tile limit needs the configured value for
+        # a multiplied width.
+        if not magnitude.has(sympy.Mul):
+            return True
+        width = env.backend.max_tensor_numel
+        if width is None:
+            return False
+    # _is_scaled_block_extent permits only monotone integer operations.
+    return int(magnitude.xreplace({symbol: sympy.Integer(width)})) < 2**53
+
+
+def device_scalar_conversion(
+    fn: object, args: Sequence[object], kwargs: dict[str, object]
+) -> torch.SymInt | torch.SymFloat | torch.SymBool | int | None:
+    """Preserve the scalar conversion before PyTorch simplifies the operand.
+
+    TruncToInt(IntTrueDiv(...)) simplifies to FloorDiv, and PythonMod
+    advertises an integer result even for a SymFloat. Neither rewrite
+    implements Python's truncation. Do this in both typing and tracing.
+    """
+    if len(args) != 1 or kwargs or not isinstance(value := args[0], torch.SymFloat):
+        return None
+    explicit_int = fn is int
+    if explicit_int or fn is torch.sym_int:
+        fn = math.trunc
+    if not any(
+        fn is op for op in (math.trunc, math.floor, math.ceil, round, float, bool)
+    ):
+        return None
+    host = HostFunction.current()
+    env = CompileEnvironment.current()
+    expr = value._sympy_()
+    expr = host.compiler_state.invariant_floats.get(expr, expr)
+    info = host.expr_to_origin.get(expr)
+    if fn is float or fn is bool:
+        # A lifted quotient has no trace-time hint. Neither conversion
+        # should ask Python to specialize it to the first call's number.
+        if (
+            info
+            and isinstance(info.origin, ScalarArithmeticOrigin)
+            and info.origin.guarded
+        ):
+            if fn is float:
+                return value
+            return cast(
+                "torch.SymBool | bool",
+                _eval_compare(ast.NotEq(), value, 0, device=True),
+            )
+        return None
+    operand: Origin
+    if isinstance(expr, IntTrueDiv) and fn is math.trunc and not explicit_int:
+        numerator, divisor = expr.args
+        if (
+            isinstance(divisor, sympy.Integer)
+            and divisor
+            and isinstance(numerator, sympy.Expr)
+        ):
+            # Preserve the symbolic size relation of a width used for
+            # reshaping or indexing. For a negative quotient divide the
+            # positive magnitude and negate the result. Shifted widths
+            # of unknown sign take the configured value below.
+            if contains_only_block_size_symbols(numerator):
+                positive = (
+                    -numerator if numerator.could_extract_minus_sign() else numerator
+                )
+                if _exact_block_truncation(positive):
+                    if (positive != numerator) == (int(divisor) < 0):
+                        return None
+                    quotient = -cast("sympy.Expr", FloorDiv(positive, abs(divisor)))
+                    return cast(
+                        "torch.SymInt",
+                        env.shape_env.create_symintnode(quotient, hint=None),
+                    )
+    if info is not None and info.origin.is_host():
+        operand = info.origin
+        if not env.backend._rounds_scalars_on_host and not (
+            isinstance(operand, ScalarArithmeticOrigin) and operand.guarded
+        ):
+            return None
+    elif isinstance(expr, (IntTrueDiv, PythonMod, FloatTrueDiv)) and (
+        env.backend._rounds_scalars_on_host
+        or env.backend.uses_triton_compiler
+        and isinstance(expr, (FloatTrueDiv, IntTrueDiv))
+        or fn is math.trunc
+        and isinstance(expr, (IntTrueDiv, PythonMod))
+    ):
+        number = _host_number(expr)
+        if not isinstance(number, Origin):
+            return None
+        operand = number
+    else:
+        return None
+    module = builtins if fn is round else math
+    function = host.import_from_module(
+        vars(module), cast("Callable[..., object]", fn).__name__
+    )
+    origin = ScalarRoundingOrigin(function, operand)
+    result = env.cached_create_unbacked_symint(
+        ("scalar_rounding", fn, expr, explicit_int)
+    )
+    symbol = result.node._expr
+    assert isinstance(symbol, sympy.Symbol)
+    if explicit_int:
+        _record_quotient_hint(symbol, expr)
+        if host.compiler_state.explicit_integers[symbol] == frozenset():
+            # Only literals and fixed tile widths. Preserve Python's int
+            # for every consumer, with no wrapper or kernel argument.
+            return int(shape_env_var_hints(env.shape_env)[symbol])
+    host.expr_to_origin[symbol] = SymbolOrigin(origin)
     return result
 
 
@@ -4972,7 +5390,9 @@ def _eval_unary_impl(op: ast.unaryop, value: object) -> object:
     raise AssertionError(f"{type(op).__name__} unknown unary op")
 
 
-def _eval_binary(op: ast.operator, left: object, right: object) -> object:
+def _eval_binary(
+    op: ast.operator, left: object, right: object, *, device: bool = True
+) -> object:
     # A bare extent divided by a positive literal needs only a
     # nonnegative numerator. Keep derived block sizes like n // 2
     # unkeyed. A shifted numerator (n - 1) can change sign at zero.
@@ -4984,6 +5404,81 @@ def _eval_binary(op: ast.operator, left: object, right: object) -> object:
         and right > 0
     ):
         _key_scalar_operands(left, right)
+    if (
+        device
+        and isinstance(op, (ast.Mod, ast.FloorDiv))
+        and isinstance(left, torch.SymInt)
+        and isinstance(right, (int, torch.SymInt))
+        and CompileEnvironment.has_current()
+        and (info := HostFunction.current().expr_to_origin.get(left._sympy_()))
+        and integer_arithmetic(info.origin)
+        and (rhs := _host_number(sympy.sympify(right))) is not None
+    ):
+        # A launcher integer may be narrower than the rounded result.
+        # Divide or take its remainder before passing it to the device.
+        result = CompileEnvironment.current().cached_create_unbacked_symint(
+            ("rounded_divmod", type(op), left._sympy_(), sympy.sympify(right))
+        )
+        host = HostFunction.current()
+        explicit = host.compiler_state.explicit_integers
+        symbol = result.node._expr
+        assert isinstance(symbol, sympy.Symbol)
+        kind = ast.Mod if isinstance(op, ast.Mod) else ast.FloorDiv
+        right_expr = sympy.sympify(right)
+        if left._sympy_() in explicit and right_expr.free_symbols <= explicit.keys():
+            # Record the operation before any symbolic simplification.
+            # Both inputs may be explicit int(q) values. Their hints and
+            # binding dependencies are needed together at a static read.
+            host.compiler_state.quotient_operations[symbol] = (
+                kind,
+                (left._sympy_(), right_expr),
+            )
+            _record_quotient_hint(symbol, symbol)
+        host.expr_to_origin[symbol] = SymbolOrigin(
+            ScalarArithmeticOrigin(
+                kind,
+                (info.origin, rhs),
+                integer=True,
+            )
+        )
+        return result
+    if (
+        device
+        and isinstance(op, (ast.Div, ast.FloorDiv))
+        and isinstance(left, (int, float, torch.SymInt, torch.SymFloat))
+        and isinstance(right, (int, float, torch.SymInt, torch.SymFloat))
+        and (
+            isinstance(left, (torch.SymInt, torch.SymFloat))
+            or isinstance(right, (torch.SymInt, torch.SymFloat))
+        )
+        and CompileEnvironment.has_current()
+        and (
+            (env := CompileEnvironment.current()).backend._lift_host_division
+            or (
+                env.backend.host_tunable_math
+                and isinstance(right, (torch.SymInt, torch.SymFloat))
+                and env.is_tunable_expr(right._sympy_())
+            )
+        )
+    ):
+        # SymFloat.__floordiv__ traces float(floor(s / r)), losing the
+        # remainder correction and the sign of zero. And converting the
+        # operands of integer / to double first loses bits above 2**53.
+        floating = isinstance(left, (float, torch.SymFloat)) or isinstance(
+            right, (float, torch.SymFloat)
+        )
+        if floating == isinstance(op, ast.FloorDiv) and not (
+            isinstance(left, torch.SymInt)
+            and type(right) is int
+            and contains_only_block_size_symbols(cast("sympy.Expr", left._sympy_()))
+        ):
+            computed = host_float_operation(
+                ast.FloorDiv if floating else ast.Div, (left, right)
+            )
+            if computed is not None:
+                return CompileEnvironment.current().record_fragment_global_operation(
+                    computed, _eval_binary_impl, op, (left, right)
+                )
     result = _eval_binary_impl(op, left, right)
     result = _preserve_host_float_operation(result, op, (left, right))
     if CompileEnvironment.has_current():
@@ -5257,6 +5752,9 @@ def _sequences_unequal_whatever_a_symbol_is(left: object, right: object) -> bool
     )
 
 
+_COMPARISONS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+
+
 def _eval_compare(
     op: ast.cmpop, left: object, right: object, *, device: bool = False
 ) -> object:
@@ -5266,9 +5764,26 @@ def _eval_compare(
     refused (``_device_bool_comparison``)."""
     _key_scalar_operands(left, right, comparison=True)
     result = _eval_compare_impl(op, left, right, device=device)
-    if CompileEnvironment.has_current() and isinstance(
-        op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
-    ):
+    if CompileEnvironment.has_current() and isinstance(op, _COMPARISONS):
+        if (
+            device
+            and isinstance(result, torch.SymBool)
+            and isinstance(left, (torch.SymFloat, torch.SymInt, int, float))
+            and isinstance(right, (torch.SymFloat, torch.SymInt, int, float))
+            and result._sympy_().is_Relational
+        ):
+            # Compare both operands as Python numbers. Reconstructing just
+            # one double on the device can break n / m == s / r. Keep the
+            # comparison's own scope for a possibly failing second divisor.
+            host = HostFunction.current()
+            if _guarded_operand(host, left) or _guarded_operand(host, right):
+                lhs = _host_number(sympy.sympify(left))
+                rhs = _host_number(sympy.sympify(right))
+                if lhs is not None and rhs is not None:
+                    kind = next(kind for kind in _COMPARISONS if isinstance(op, kind))
+                    host.expr_to_origin[result._sympy_()] = SymbolOrigin(
+                        ScalarArithmeticOrigin(kind, (lhs, rhs))
+                    )
         return CompileEnvironment.current().record_fragment_global_operation(
             result, _eval_compare_impl, op, (left, right)
         )
@@ -5427,13 +5942,9 @@ def _device_bool_comparison(
       kernel calls is refused the same question
       (``_decided_bool_comparisons_refused``).
 
-    They are not computed from the bool's value instead (``b == 1`` as
-    ``b == True``): where the bool compares a float that value is wrong for
-    a NaN, and no check of the value can tell (KNOWN_GAPS.md,
-    ``symbolic-bool-value-takes-float-comparisons-as-complementary``).  What
-    the errors name is computed as it was: ``==`` and ``!=`` with a bool or
-    with another symbolic bool, and with a plain symbol (an int argument),
-    for which sympy keeps the comparison.
+    SymPy keeps ``==`` and ``!=`` with a bool, another symbolic bool, or a
+    plain symbol (an int argument), so these comparisons can use the
+    symbolic bool's value.
 
     A Python bool beside a symbolic int (a comparison of a static size)
     meets the same ``Eq``, and an order of the two raises.  No symbolic bool
@@ -5478,9 +5989,7 @@ def _device_bool_comparison(
                 "which the kernel computes"
                 if expression
                 else "Compare the bool with `True` or `False` by `==` or `!=`, "
-                "which the kernel computes (for the negation of a float's "
-                "comparison write `(a > 5.0) == False`: `not (a > 5.0)` is "
-                "wrong for a NaN)"
+                "which the kernel computes"
             )
         )
     if isinstance(op, (ast.Is, ast.IsNot)) and all(
@@ -5491,8 +6000,7 @@ def _device_bool_comparison(
             "in device code between a symbolic bool and a bool: it compares two "
             "Python objects while the kernel is traced, the same answer for "
             "every value of the bool. Compare the two with `==` or `!=`, which "
-            "the kernel computes (for the negation of a float's comparison "
-            "write `(a > 5.0) == False`: `not (a > 5.0)` is wrong for a NaN)"
+            "the kernel computes"
         )
     return left, right
 

@@ -22,7 +22,9 @@ import sympy
 import torch
 from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
+from torch._inductor.utils import device_supports_fp64
 from torch.fx.graph import _Namespace
+from torch.utils._sympy.functions import ToFloat
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
 
@@ -45,6 +47,8 @@ from .ast_read_writes import dead_lane_loop_elimination
 from .backend_registry import all_reserved_launch_param_names
 from .compile_environment import CompileEnvironment
 from .compile_environment import _to_sympy
+from .host_function import FLOAT_ROUNDINGS
+from .host_function import FloatSymbol
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .host_function import float_rounding
@@ -52,16 +56,27 @@ from .host_function import named_symbol
 from .lane_loop_context import LaneLoopContext
 from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
+from .scalar_expressions import OrderedFloat
+from .scalar_expressions import OrderedFloatValue
+from .scalar_expressions import device_float_expr
+from .scalar_expressions import double_tunable_expr
+from .scalar_expressions import host_tunable_operands
+from .scalar_expressions import mixed_tunable_float
 from .source_location import SyntheticLocation
 from .variable_origin import BlockSizeOrigin
 from .variable_origin import BlockSizeValueOrigin
 from .variable_origin import GridOrigin
+from .variable_origin import NameOrigin
 from .variable_origin import Origin
+from .variable_origin import ScalarArithmeticOrigin
+from .variable_origin import ScalarRoundingOrigin
 from .variable_origin import TensorSizeOrigin
 from .variable_origin import TensorStorageOffsetOrigin
 from .variable_origin import TensorStrideOrigin
 from .variable_origin import TileBeginOrigin
 from .variable_origin import TileExtentOrigin
+from .variable_origin import guarded_arithmetic
+from .variable_origin import integer_arithmetic
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -658,6 +673,11 @@ class DeviceFunction:
         self.exchanged_operands: dict[torch.fx.Node, dict[torch.fx.Node, ast.AST]] = {}
         self._scale_values: dict[tuple[ScaleExpression, str | None], str] = {}
         self._scalar_doubles: dict[str, str] = {}
+        self.quotient_arguments: dict[sympy.Basic, str] = {}
+        self._scalar_failures: dict[str, str] = {}
+        self._floating_reads: dict[sympy.Expr, NumericArgument] = {}
+        self._host_arithmetic: dict[tuple[str, str | None], str] = {}
+        self._arithmetic_names: dict[tuple[int, str | None], str] = {}
         self.signed_host_grid_bounds: set[sympy.Expr] = set()
         self.host_grid_size_exprs: set[sympy.Expr] = set()
         self._device_grid_products: dict[sympy.Expr, str] = {}
@@ -1313,7 +1333,46 @@ class DeviceFunction:
         with contextlib.suppress(Exception):
             expr = env.shape_env.simplify(expr)
         expr = env.specialize_expr(expr)
-        resolved = HostFunction.current().resolve_tunable_expr(expr, self.config)
+        host = HostFunction.current()
+        if env.tunable_symbols and expr.has(OrderedFloat):
+            from .inductor_lowering_extra import reads_a_carried_value
+
+            # In a nested loop the float is a fresh SSA copy. Only an
+            # invariant copy still has the value selected ahead of the loop.
+            state = host.compiler_state
+            copies = {
+                symbol: original
+                for symbol in expr.free_symbols
+                if isinstance(symbol, sympy.Symbol)
+                and symbol in state.float_copies
+                and (
+                    env.is_tunable_expr(original := state.float_source_expr(symbol))
+                    or env.backend.host_tunable_math
+                    and host_tunable_operands(original)
+                )
+                and (
+                    symbol in state.invariant_tunable_copies
+                    or (info := self.expr_to_var_info.get(symbol)) is not None
+                    and not reads_a_carried_value(info.fx_node, self.graph_infos())
+                )
+            }
+            if copies:
+                expr = expr.xreplace(copies)
+            # An index such as m + ceil(h + 0.1 + 2.2) can still contain
+            # a fully selected integer. Resolve that part before printing
+            # the remaining runtime arithmetic.
+            if not env.is_tunable_expr(expr):
+                integers = {
+                    part: sympy.Integer(value)
+                    for part in expr.atoms(*FLOAT_ROUNDINGS)
+                    if env.is_tunable_expr(part)
+                    and isinstance(
+                        value := host.resolve_tunable_expr(part, self.config), int
+                    )
+                }
+                if integers:
+                    expr = expr.xreplace(integers)
+        resolved = host.resolve_tunable_expr(expr, self.config)
         if isinstance(resolved, (int, float, bool)):
             return expr, resolved
         return expr, env.config_constants(resolved, self.config)
@@ -1339,15 +1398,6 @@ class DeviceFunction:
         if sym in expr_to_origin:
             return sym
         return None
-
-    def reads_a_variable(self, expr: sympy.Expr) -> bool:
-        """Whether a symbol of ``expr`` stands for a variable of the generated code, and
-        not for a number that the config selects."""
-        return any(
-            isinstance(name := self._symbol_source(symbol), str) and name.isidentifier()
-            for symbol in expr.free_symbols
-            if isinstance(symbol, sympy.Symbol)
-        )
 
     def sympy_expr(self, expr: sympy.Expr) -> str:
         if expr in self._device_grid_products:
@@ -1380,15 +1430,46 @@ class DeviceFunction:
             # need no new arithmetic. Prove integer powers only for the residual
             # expression that will actually be evaluated in this device scope.
             expr = prepare_integer_powers(expr, self)
-        replacements = {}
+        replacements: dict[sympy.Symbol, sympy.Symbol] = {}
         for sym in sorted(expr.free_symbols, key=lambda x: x.name):
             assert isinstance(sym, sympy.Symbol)
             source = self._symbol_source(sym)
+            if (
+                self.quotient_arguments
+                and env.backend.uses_triton_compiler
+                and (
+                    not expr.is_Relational
+                    or (mixed_tunable_float(expr) and env.backend.double_tunable_math)
+                )
+            ):
+                # Do not widen only one operand of a comparison.
+                # double_tunable_expr widens both operands together.
+                # A tensor reader chooses its precision in config_float_operands.
+                original = host.compiler_state.invariant_floats.get(sym, sym)
+                if (
+                    argument := self.quotient_arguments.get(original)
+                ) is not None and device_supports_fp64(env.device):
+                    source = self.scalar_double(argument)
+            if (
+                self._host_arithmetic
+                and isinstance(source, str)
+                and env.backend.codegen_name == "triton"
+                and (info := host.expr_to_origin.get(sym)) is not None
+                and integer_arithmetic(info.origin)
+            ):
+                # The launcher may have inferred int32 from this particular
+                # integer, yet the next addition can overflow it.
+                source = env.backend.cast_expr(
+                    source, env.backend.dtype_str(torch.int64)
+                )
             if isinstance(source, (int, float, bool)):
                 # A selected constant cannot depend on an inner-loop alias:
                 # lift_symnode may hoist this expression outside that loop.
-                replacements[sym] = named_symbol(
-                    sym, f"({env.backend.scalar_literal_expr(source)})"
+                literal = f"({env.backend.scalar_literal_expr(source)})"
+                replacements[sym] = (
+                    FloatSymbol(literal)
+                    if isinstance(source, float)
+                    else named_symbol(sym, literal)
                 )
             elif isinstance(source, str):
                 replacements[sym] = named_symbol(sym, source)
@@ -1399,8 +1480,211 @@ class DeviceFunction:
             else:
                 host.refuse_unnamed_root_loop_number(constants, sym, self.config)
                 raise AssertionError(f"no origin found for {sym.name}")
+        if (
+            env.tunable_symbols
+            and expr.has(OrderedFloat)
+            and env.backend.host_tunable_math
+        ):
+            expr = self._host_tunable_expr(expr, replacements)
+        render = env.backend.sympy_printer_expr
+        if mixed_tunable_float(expr) and env.backend.double_tunable_math:
+            render = double_tunable_expr
+            if env.backend.uses_triton_compiler:
+                # A quotient and a runtime float in the same ordered
+                # expression need their original bits on both sides.
+                for sym, value in replacements.items():
+                    original = host.compiler_state.invariant_floats.get(sym, sym)
+                    if (
+                        isinstance(value, FloatSymbol)
+                        and isinstance(original, sympy.Expr)
+                        and (arg := self._expr_args.get(original)) is not None
+                        and not isinstance(arg, ConstExprArg)
+                    ):
+                        replacements[sym] = FloatSymbol(
+                            self.scalar_double(arg.host_str())
+                        )
         # pyrefly: ignore [bad-argument-type]
-        return env.backend.sympy_printer_expr(expr.xreplace(replacements))
+        return render(expr.xreplace(replacements))
+
+    def _ordered_host_arg(self, expr: sympy.Expr, text: str) -> str:
+        if expr not in self._expr_args:
+            # The launch can read the value more than once, e.g. to
+            # choose the dtype of the scalar's one-element tensor.
+            name = self._host_var("host_scalar")
+            self.host_constexpr_def(name, text)
+            arg = SymbolArgument(name, name)
+            self._expr_args[expr] = arg
+            self.arguments.append(arg)
+        return self._expr_args[expr].name
+
+    def _rounded_host_number(self, text: str, *, integer: bool) -> str:
+        """A rounded value may outgrow the launch integer or even a double.
+
+        Conversion happens ahead of device control flow. Don't raise on
+        an unused conversion. Keep fitting integers exact across launch.
+        """
+        value = self.host_constexpr_def(self._host_var("rounded"), text)
+        host = HostFunction.current()
+        floating = host.import_from_module(vars(builtins), "float").host_str()
+        inf = host.import_from_module(vars(math), "inf").host_str()
+        # Halfway from the largest finite double to 2**1024. Python
+        # rounds the tie up and raises on conversion to float.
+        limit = "((1 << 1024) - (1 << 970))"
+        cast_value = (
+            f"({inf} if {value} >= {limit} else -{inf} if {value} <= -{limit} "
+            f"else {floating}({value}))"
+        )
+        if integer:
+            return f"({value} if -(1 << 63) <= {value} < (1 << 63) else {cast_value})"
+        return cast_value
+
+    def _ordered_host_text(self, expr: sympy.Basic) -> str:
+        """Render arithmetic containing a rounding without narrowing it.
+
+        Evaluate nested roundings before a comparison or sum. Keep each
+        result in the wrapper until the whole expression is evaluated.
+        A nonfinite operand in a skipped branch must not raise here.
+        """
+        host = HostFunction.current()
+        if (
+            isinstance(expr, sympy.Symbol)
+            and (info := host.expr_to_origin.get(expr)) is not None
+            and guarded_arithmetic(info.origin)
+        ):
+            # A conditional integer read can be skipped while the
+            # expression that needs this number still runs. Use the
+            # guarded Python value before either argument narrows it.
+            number = self._host_arithmetic_value(info.origin, None)
+            return f"({number} if {number} is not None else 0)"
+        if not expr.has(*FLOAT_ROUNDINGS, ToFloat) and not any(
+            (source := host.expr_to_origin.get(sym)) is not None
+            and guarded_arithmetic(source.origin)
+            for sym in expr.free_symbols
+        ):
+            # The host printer renders a square as multiplication.
+            # Float ** can raise where the authored product gives inf.
+            return host.sympy_expr(cast("sympy.Expr", expr), self.config)
+        if (rounding := FLOAT_ROUNDINGS.get(type(expr))) is not None:
+            value = self._host_var("round_operand")
+            self.host_constexpr_def(value, self._ordered_host_text(expr.args[0]))
+            module = builtins if rounding == "round" else math
+            fn = host.import_from_module(vars(module), rounding).host_str()
+            finite = host.import_from_module(vars(math), "isfinite").host_str()
+            return f"({fn}({value}) if {finite}({value}) else {value})"
+        if isinstance(expr, ToFloat):
+            return self._rounded_host_number(
+                self._ordered_host_text(expr.args[0]), integer=False
+            )
+        if isinstance(expr, sympy.Pow):
+            # A guarded or converted operand cannot go through the
+            # usual host printer. Evaluate the base once and retain its
+            # multiplication semantics even when the product overflows.
+            base = self._ordered_host_text(expr.base)
+            value = self.host_constexpr_def(self._host_var("factor"), base)
+            assert isinstance(expr.exp, sympy.Integer) and expr.exp >= 0
+            # pyrefly: ignore [missing-attribute]
+            if expr.base.is_integer is True:
+                return f"({value} ** {expr.exp})"
+            count = int(expr.exp)
+            if count == 2:
+                return f"({value} * {value})"
+            prod = host.import_from_module(vars(math), "prod").host_str()
+            repeat = host.import_from_module(vars(itertools), "repeat").host_str()
+            return f"{prod}({repeat}({value}, {count}))"
+        if isinstance(expr, (sympy.Add, sympy.Mul)):
+            op = " + " if isinstance(expr, sympy.Add) else " * "
+            return (
+                "("
+                + op.join(f"({self._ordered_host_text(item)})" for item in expr.args)
+                + ")"
+            )
+        if isinstance(expr, OrderedFloat):
+            op = expr.sign
+        elif isinstance(
+            expr, (sympy.Lt, sympy.Gt, sympy.Le, sympy.Ge, sympy.Eq, sympy.Ne)
+        ):
+            op = expr.rel_op
+        else:
+            return host.sympy_expr(cast("sympy.Expr", expr), self.config)
+        a, b = expr.args
+        return f"(({self._ordered_host_text(a)}) {op} ({self._ordered_host_text(b)}))"
+
+    def _host_tunable_expr(
+        self, expr: sympy.Expr, names: dict[sympy.Symbol, sympy.Symbol]
+    ) -> sympy.Expr:
+        """Compute uniform tunable arithmetic before the fp32 launch.
+
+        Only hoist non-raising arithmetic. A grid coordinate, carry or
+        division must stay on device. For those keep the former symbolic
+        simplification, since executing each intermediate in fp32 can
+        lose even an exactly representable input to (s + h) - h.
+        """
+        host = HostFunction.current()
+        env = CompileEnvironment.current()
+        replacements: dict[sympy.Basic, sympy.Basic] = {}
+        parts = sympy.preorder_traversal(expr)
+        for part in parts:
+            # A comparison or rounding must observe the double too.
+            # For example 1 + 2**-25 lands exactly on 1 in fp32.
+            if (
+                isinstance(
+                    part, (sympy.Lt, sympy.Gt, sympy.Le, sympy.Ge, sympy.Eq, sympy.Ne)
+                )
+                and part.has(OrderedFloat)
+                and all(map(host_tunable_operands, part.args))
+            ):
+                comparison = cast("sympy.Expr", part)
+                test = self._ordered_host_text(comparison)
+                name = self._ordered_host_arg(comparison, f"1 if {test} else 0")
+                replacements[part] = sympy.Ne(sympy.Symbol(name, integer=True), 0)
+                parts.skip()
+                continue
+            if (
+                type(part) in FLOAT_ROUNDINGS
+                and isinstance(part.args[0], OrderedFloat)
+                or isinstance(part, (sympy.Add, sympy.Mul, sympy.Pow))
+                and part.has(OrderedFloat)
+                and part.has(*FLOAT_ROUNDINGS)
+            ) and host_tunable_operands(part):
+                # A rounding or integer expression over one can lose low
+                # bits on an fp32 launch. Keep fitting integers exact.
+                integer = not env.backend.host_tunable_roundings_as_float
+                if part in self._expr_args:
+                    name = self._expr_args[part].name
+                else:
+                    text = self._ordered_host_text(part)
+                    name = self._ordered_host_arg(
+                        part, self._rounded_host_number(text, integer=integer)
+                    )
+                # The fallback for a nonfinite or oversized value is a
+                # float. Preserve an integer type for integer operations.
+                # On Pallas a runtime rounding stays floating point, since
+                # a TPU scalar can only hold 32 bits and a float consumer
+                # can still use the larger values.
+                if integer:
+                    name = env.backend.cast_expr(
+                        name, env.backend.dtype_str(torch.int64)
+                    )
+                    replacements[part] = sympy.Symbol(name, integer=True)
+                else:
+                    replacements[part] = OrderedFloatValue(name)
+                parts.skip()
+                continue
+            if not isinstance(part, OrderedFloat):
+                continue
+            parts.skip()
+            if part in replacements:
+                continue
+            if isinstance(
+                number := host.resolve_tunable_expr(part, self.config), float
+            ):
+                text = env.backend.scalar_literal_expr(number)
+            elif host_tunable_operands(part):
+                text = self._ordered_host_arg(part, self._ordered_host_text(part))
+            else:
+                text = device_float_expr(part, names, self.config)
+            replacements[part] = OrderedFloatValue(f"({text})")
+        return cast("sympy.Expr", expr.xreplace(replacements))
 
     @staticmethod
     def _input_offset_origin(sym: sympy.Symbol) -> TensorStorageOffsetOrigin | None:
@@ -1511,7 +1795,17 @@ class DeviceFunction:
             # symbol's own block may have no active loop.
             derived = dataclasses.replace(origin.origin, block_id=resolved)
             return f"({derived.host_str()})"
-        return self.expr_arg(expr, origin.origin).name
+        return self.lift_scalar_arg(expr, origin.origin)
+
+    def lift_scalar_arg(
+        self, expr: sympy.Expr, origin: Origin, *, floating_read: bool = False
+    ) -> str:
+        name = self.expr_arg(expr, origin, floating_read=floating_read).name
+        if (check := self._scalar_failures.get(name)) is not None:
+            # An argument can be shared by both arms of a branch. Each
+            # use must test it in its own device scope.
+            self.codegen.add_statement(statement_from_string(check))
+        return name
 
     def tile_extent_expr(self, block_id: int) -> str:
         """The elements the current tile of ``block_id`` holds, as device code.
@@ -1586,6 +1880,20 @@ class DeviceFunction:
             # The float of a rounding that a host statement computed: the
             # host's number, which the consumer converts.
             return self.sympy_expr(operand)
+        if operand.has(OrderedFloat):
+            # Reprinting a selected double and rounding on device could
+            # first narrow it to fp32. Use the integer the index reads.
+            assert isinstance(value, (torch.SymInt, torch.SymFloat))
+            expr = value._sympy_()
+            assert isinstance(expr, sympy.Expr)
+            _, number = self._resolve_for_config(expr)
+            if isinstance(number, (int, float)):
+                return backend.scalar_literal_expr(float(number))
+            if backend.host_tunable_math:
+                if isinstance(number, ToFloat):
+                    number = cast("sympy.Expr", number.args[0])
+                if number in self._expr_args:
+                    return self._expr_args[number].name
         return backend.float_rounding_expr(rounding, self.user_sympy_expr(operand))
 
     def literal_expr(self, expr: object) -> str:
@@ -2115,8 +2423,137 @@ class DeviceFunction:
             self._tensor_descriptor_args[key] = arg
         return self._tensor_descriptor_args[key]
 
-    def expr_arg(self, sym: sympy.Expr, origin: Origin) -> NumericArgument:
-        if sym not in self._expr_args:
+    def _host_arithmetic_value(self, origin: Origin, reach: str | None) -> str:
+        """Evaluate each operation once, retaining Python's integer division
+        and float divmod semantics. A loop or branch can skip this operation,
+        so a bad divisor must not raise when preparing launch arguments.
+        """
+        if not isinstance(origin, (ScalarArithmeticOrigin, ScalarRoundingOrigin)):
+            return origin.host_str()
+        # A shared operand (e.g. repeated q + q) must be visited only
+        # once. Origins remain live throughout generation.
+        identity = (id(origin), reach)
+        if identity in self._arithmetic_names:
+            return self._arithmetic_names[identity]
+        need = []
+
+        def operand(value: Origin) -> Origin:
+            if not isinstance(value, (ScalarArithmeticOrigin, ScalarRoundingOrigin)):
+                return value
+            name = self._host_arithmetic_value(value, reach)
+            need.append(f"{name} is not None")
+            return NameOrigin(name)
+
+        if isinstance(origin, ScalarRoundingOrigin):
+            expr = dataclasses.replace(origin, operand=operand(origin.operand))
+        else:
+            args = tuple(
+                operand(v) if isinstance(v, Origin) else v for v in origin.operands
+            )
+            expr = dataclasses.replace(origin, operands=args)
+        text = expr.host_str()
+        key = text, reach
+        if key not in self._host_arithmetic:
+            name = self._host_arithmetic[key] = self._host_var("scalar_value")
+            if reach is None and need:
+                text = f"{text} if {' and '.join(need)} else None"
+            self._emit_host_arithmetic([f"    {name} = {text}"], name, reach)
+        self._arithmetic_names[identity] = self._host_arithmetic[key]
+        return self._host_arithmetic[key]
+
+    def _scalar_argument(
+        self, expr: sympy.Expr, origin: Origin, arg_name: str, *, floating_read: bool
+    ) -> str:
+        if not guarded_arithmetic(origin):
+            return origin.host_str()
+        host = HostFunction.current()
+        ir = host.device_ir
+        needs_integer = not floating_read and (
+            expr in ir.integer_scalar_extents or expr not in ir.scalar_extents
+        )
+        extents = (
+            ir.integer_scalar_extents if needs_integer else ir.scalar_extents
+        ).get(expr)
+        reach = None if extents is None else self._scalar_reach(extents)
+        backend = CompileEnvironment.current().backend
+        # Reuse the outer computation for a conditional signed read. Only
+        # the signed argument and its range check depend on the branch.
+        compute_reach = reach
+        if needs_integer and (outer := ir.scalar_extents.get(expr)) is not None:
+            outer_reach = self._scalar_reach(outer)
+            if not outer_reach or (
+                extents is not None and extents[: len(outer)] == outer
+            ):
+                compute_reach = outer_reach
+        name = self._host_arithmetic_value(origin, compute_reach)
+        if reach and reach != compute_reach:
+            value = name
+            name = self._host_var("scalar_value")
+            self._emit_host_arithmetic([f"    {name} = {value}"], name, reach)
+        failure = f"{name} is None"
+        argument = name
+        zero = "False" if expr.is_Relational else "0.0"
+        if integer_arithmetic(origin):
+            # Only floating consumers can take an out-of-range whole float.
+            # An index, bound or integer operand needs every integer bit.
+            zero = "0"
+            lower, upper = backend._scalar_integer_range
+            # A launcher may accept a uint64, but a signed operand would
+            # wrap it. Keep the full launcher range for floating uses.
+            if needs_integer:
+                upper = min(upper, 2**63)
+            valid = f"{lower} <= {name} < {upper}"
+            if needs_integer:
+                if reach is None:
+                    failure += f" or not ({valid})"
+                else:
+                    exception = host.import_from_module(
+                        vars(builtins), "OverflowError"
+                    ).host_str()
+                    self.codegen.host_statements.append(
+                        statement_from_string(
+                            f"if not ({valid}):\n    raise {exception}('scalar integer out of range for {backend.name}')"
+                        )
+                    )
+            else:
+                convert = host.import_from_module(vars(builtins), "float").host_str()
+                argument = f"{name} if {valid} else {convert}({name})"
+                if upper < 2**63 and isinstance(origin, ScalarArithmeticOrigin):
+                    # Above 2**53, low bits from the final addition can
+                    # decide which side of an fp32 midpoint the integer
+                    # lies on. Going through a Python double loses them.
+                    # Box once, only for these large integer operands.
+                    dtype = f"torch.int64 if {name} < (1 << 63) else torch.uint64"
+                    argument = self._host_var("scalar_operand")
+                    text = (
+                        f"{name} if {valid} else "
+                        f"{convert}({name}) if -(1 << 53) <= {name} <= (1 << 53) "
+                        f"or not -(1 << 63) <= {name} < (1 << 64) else "
+                        f"torch.tensor({name}, dtype={dtype}, device='cpu').float().item()"
+                    )
+                    # A product too large even for float() can be skipped.
+                    if reach is None:
+                        text = f"None if {failure} else {text}"
+                    self._emit_host_arithmetic(
+                        [f"    {argument} = {text}"],
+                        argument,
+                        None if reach is None else "",
+                    )
+                    failure = f"{argument} is None"
+        if reach is None:
+            # No host check can distinguish a skipped expression from a
+            # failed one here. Trap at the read where the backend can
+            # (KNOWN_GAPS.md, conditional-scalar-errors-without-a-device-trap).
+            if (check := backend._scalar_error_check(self, failure)) is not None:
+                self._scalar_failures[arg_name] = check
+            return f"{zero} if {failure} else {argument}"
+        return argument
+
+    def expr_arg(
+        self, sym: sympy.Expr, origin: Origin, *, floating_read: bool = False
+    ) -> NumericArgument:
+        arguments = self._floating_reads if floating_read else self._expr_args
+        if sym not in arguments:
             env = CompileEnvironment.current()
             # An expression over tunables, and over the values a host helper
             # computes from them (config_value_expressions), is constant for
@@ -2134,13 +2571,21 @@ class DeviceFunction:
                 )
                 else SymbolArgument
             )
+            name = self.new_var(origin.suggest_var_name())
             arg = arg_type(
-                name=self.new_var(origin.suggest_var_name()),
-                _host_str=origin.host_str(),
+                name,
+                self._scalar_argument(sym, origin, name, floating_read=floating_read),
             )
             self.arguments.append(arg)
-            self._expr_args[sym] = arg
-        return self._expr_args[sym]
+            arguments[sym] = arg
+            if (
+                isinstance(origin, ScalarArithmeticOrigin)
+                and origin.guarded
+                and not origin.integer
+                and not sym.is_Relational
+            ):
+                self.quotient_arguments[sym] = arg.host_str()
+        return arguments[sym]
 
     def promote_expr_arg_to_constexpr(self, expr: object) -> None:
         """Bake a runtime scalar into the CuTe launcher specialization key.
@@ -2258,7 +2703,14 @@ class DeviceFunction:
             return names[arg]
 
         name = self._scale_values[key] = render(scalar)
+        self._emit_host_arithmetic(lines, name, reach)
+        return name
+
+    def _emit_host_arithmetic(
+        self, lines: list[str], name: str, reach: str | None
+    ) -> None:
         if reach is None:
+            host = HostFunction.current()
             # floor, ceil and trunc raise ValueError on NaN. A skipped
             # branch must not fail while evaluating its launch arguments.
             errors = ", ".join(
@@ -2273,9 +2725,8 @@ class DeviceFunction:
                 self.codegen.host_statements.append(
                     statement_from_string(line.lstrip())
                 )
-            return name
+            return
         self.codegen.host_statements.append(statement_from_string("\n".join(lines)))
-        return name
 
     def _host_scalar_text(
         self, scalar: sympy.Expr | ScaleExpression, reach: str | None = ""
@@ -2313,6 +2764,14 @@ class DeviceFunction:
         """The host boolean passed to an operation under device control."""
         from .inductor_lowering_extra import ScaleExpression
 
+        if (
+            isinstance(check.scalar, sympy.Expr)
+            and (info := HostFunction.current().expr_to_origin.get(check.scalar))
+            is not None
+            and guarded_arithmetic(info.origin)
+        ):
+            text = self._host_arithmetic_value(info.origin, None)
+            return f"{text} is None or {check.failure.format(scalar=text)}"
         text = self._host_scalar_text(check.scalar, None)
         failure = check.failure.format(scalar=text)
         if isinstance(check.scalar, ScaleExpression):
@@ -3064,6 +3523,7 @@ class DeviceFunction:
                 self._tensor_args,
                 self._tensor_descriptor_args,
                 self._expr_args,
+                self._floating_reads,
                 self._tensor_properties,
             ],
         ):

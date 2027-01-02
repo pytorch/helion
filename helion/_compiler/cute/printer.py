@@ -14,6 +14,7 @@ import sympy
 
 from ... import exc
 from ..host_function import FloatSymbol
+from ..scalar_expressions import OrderedFloat
 from ..triton.printer import HelionTritonPrinter
 from ..triton.printer import names_triton_module
 from ..triton.printer import was_an_integer
@@ -81,21 +82,21 @@ class HelionCutePrinter(HelionTritonPrinter):
         raise exc.BackendUnsupported("cute", "unproved scalar integer power")
 
     def _print_rounding_to_int(self, expr: sympy.Expr, rounding: str) -> str:
-        """``math.floor``, ``math.ceil`` or ``math.trunc`` of a float scalar
-        itself: a float argument, or a float that the host computed.
+        """Round a preserved tunable sum or a float scalar itself (a
+        float argument, or a float that the host computed).
 
         SymPy dropped that rounding while every symbol was named an integer,
         and the kernel computed with the unrounded scalar.  Here it is the
         Int64 of the float rounding (``cute_float_rounding``).  A rounding
-        of anything else failed when the DSL compiled the kernel: of a
-        quotient or of an integer scalar's float it was Inductor's
+        of an ordinary compound expression failed when the DSL compiled
+        the kernel. For a quotient or an integer scalar's float it was Inductor's
         ``triton_helpers.rounding_to_int``, and the truncation of ``abs(s)``,
         which SymPy dropped too, left ``tl_math.abs``.  It reads a float32
         argument or divides in float32, which can miss Python's number
         (``math.trunc(0.7 / 0.1)`` is 6 in Python and 7 in float32;
         KNOWN_GAPS.md, float-arguments-read-as-fp32), and so does
         ``s // r`` of float scalars, the float of such a floor
-        (host-scalar-float-floor-division): it stays an error, by name.
+        in the symbolic form printed here. These stay errors by name.
 
         A PyTorch that keeps the rounding of an integer symbol dropped
         none (``was_an_integer``): there the rounding of the scalar itself
@@ -103,8 +104,12 @@ class HelionCutePrinter(HelionTritonPrinter):
         others.
         """
         (operand,) = expr.args
-        if not isinstance(operand, FloatSymbol) or isinstance(
-            was_an_integer(expr), type(expr)
+        # A preserved sum can be the operand of a rounding that used to
+        # reach us as just a symbol, e.g. ceil((s + h) - h). The mixed
+        # expression printer has widened the operands before the sum.
+        if not isinstance(operand, OrderedFloat) and (
+            not isinstance(operand, FloatSymbol)
+            or isinstance(was_an_integer(expr), type(expr))
         ):
             self._refuse(expr)
         value = self._print_basic_expr(operand)
@@ -115,9 +120,7 @@ class HelionCutePrinter(HelionTritonPrinter):
         return f"abs({self._print_basic_expr(expr.args[0])})"
 
     def _print_RoundToInt(self, expr: sympy.Expr) -> str:
-        # ``round`` of a scalar: SymPy never dropped it, and its text was
-        # libdevice's.  Refused, as the roundings of an expression are.
-        self._refuse(expr)
+        return self._print_rounding_to_int(expr, "round")
 
     # The parent refuses ``s ** r`` of float scalars itself, with the name of
     # the compile environment's backend.  It is refused ahead of it, with

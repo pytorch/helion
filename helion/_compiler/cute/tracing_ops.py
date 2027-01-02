@@ -33,6 +33,7 @@ from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
 from ..compile_environment import CompileEnvironment
 from ..dtype_utils import cast_ast
+from ..host_function import HostFunction
 from ..type_info import GridIndexType
 from ..type_info import IterType
 from ..type_info import SequenceType
@@ -332,20 +333,14 @@ def _(state: CodegenState) -> list[object]:
         if isinstance(val, torch.Tensor):
             dtype = val.dtype
         elif isinstance(val, torch.SymFloat):
-            # A float (the one scalar that branches can merge) joins like a
-            # tensor, but has no FX dtype: its DSL type is a Float32 where it
-            # comes from float arguments and a Float64 where an int is mixed
-            # in (``k + 0.0``).  A float bound ahead of the if keeps the type
-            # it had; one first bound in both branches is declared with the
-            # type the launcher gives a float argument
-            # (``runtime.cute.arg_signature``).  So is one whose variable
-            # held a value of another kind ahead of the if (a tensor): both
-            # branches replace that value, and its type is not the float's.
-            # A float has no dtype to be rounded to, so its cast is exact:
-            # a branch's Float64 that would become a Float32 is refused
-            # while the DSL traces the kernel (``join_cast``).
-            dtype = torch.float32
-            if live_in is None:
+            # A float has no FX dtype to round to. Keep its existing DSL
+            # type or declare a new float with the launcher's Float32.
+            # join_cast refuses any loss of precision. For a mixed tunable
+            # sum both definitions were widened, so declare a Float64 even
+            # when both arms replace an older Float32 binding.
+            wide = val.node.expr in HostFunction.current().compiler_state.double_joins
+            dtype = torch.float64 if wide else torch.float32
+            if live_in is None and not wide:
                 live_in = outer_floats.get(variable)
         else:
             continue

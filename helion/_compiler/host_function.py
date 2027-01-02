@@ -48,12 +48,15 @@ from .variable_origin import AttributeOrigin
 from .variable_origin import GlobalOrigin
 from .variable_origin import NameOrigin
 from .variable_origin import Origin
+from .variable_origin import ScalarRoundingOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterator
     import inspect
+
+    from torch.fx.experimental.sym_node import SymNode
 
     from ..runtime.config import Config
     from .device_ir import DeviceIR
@@ -356,7 +359,7 @@ def named_symbol(symbol: sympy.Symbol, name: str) -> sympy.Symbol:
 
 # ``math.floor``, ``math.ceil``, ``math.trunc`` and ``round`` of a scalar, by
 # the name ``Backend.float_rounding_expr`` takes for each.
-_FLOAT_ROUNDINGS: dict[type, str] = {
+FLOAT_ROUNDINGS: dict[type, str] = {
     FloorToInt: "floor",
     CeilToInt: "ceil",
     TruncToInt: "trunc",
@@ -394,7 +397,13 @@ def float_rounding(value: object) -> tuple[str | None, sympy.Expr] | None:
         if not isinstance(expr, ToFloat):
             return None
         (expr,) = expr.args
-    rounding = _FLOAT_ROUNDINGS.get(type(expr))
+    if isinstance(value, torch.SymFloat) and isinstance(expr, sympy.Symbol):
+        # masked_fill converts its operand through torch.sym_float. Keep
+        # a lifted integer intact until the destination dtype is known.
+        info = HostFunction.current().expr_to_origin.get(expr)
+        if info is not None and isinstance(info.origin, ScalarRoundingOrigin):
+            return None, expr
+    rounding = FLOAT_ROUNDINGS.get(type(expr))
     if rounding is None:
         return None
     if expr in HostFunction.current().expr_to_origin:
@@ -479,6 +488,40 @@ class CompilerState:
     float_copies: dict[sympy.Basic, torch.SymFloat] = dataclasses.field(
         default_factory=dict
     )
+    # Repeated type propagation and the device trace must agree on the
+    # symbol of a quotient. Merging two fresh symbols loses their origin.
+    scalar_quotients: dict[tuple[object, ...], torch.SymFloat] = dataclasses.field(
+        default_factory=dict
+    )
+    # Preserve Python evaluation order when a static consumer needs
+    # int(q + 1) or a similar expression. Ordinary uses stay dynamic.
+    quotient_operations: dict[
+        sympy.Basic, tuple[type[ast.operator | ast.unaryop], tuple[sympy.Basic, ...]]
+    ] = dataclasses.field(default_factory=dict)
+    # For each explicit int(q), the binding inputs that justify its hint.
+    # None if the host inputs have no guardable value during tracing.
+    explicit_integers: dict[sympy.Basic, frozenset[sympy.Symbol] | None] = (
+        dataclasses.field(default_factory=dict)
+    )
+    # Only these copies are known to keep their value across iterations.
+    invariant_floats: dict[sympy.Basic, sympy.Basic] = dataclasses.field(
+        default_factory=dict
+    )
+
+    # Copies of a device tunable with a single binding. A nested graph can
+    # capture a rounding by expression after the copy itself has gone dead.
+    invariant_tunable_copies: set[sympy.Basic] = dataclasses.field(default_factory=set)
+    # Values entering and leaving scalar joins with a device tunable.
+    # Both paths must agree on the precision before entering the join.
+    double_joins: set[sympy.Basic] = dataclasses.field(default_factory=set)
+    float_joins: list[tuple[sympy.Basic, sympy.Basic, sympy.Basic]] = dataclasses.field(
+        default_factory=list
+    )
+    # A nested graph captures a SymInt without the outer FX operators.
+    # Keep their operands for configs which retype that integer as float.
+    retypable_integers: dict[SymNode, tuple[str, SymNode, SymNode | None]] = (
+        dataclasses.field(default_factory=dict)
+    )
     # Numbers of a kernel's code that no expression of the config's values
     # gives (``HostFunction.config_number``): symbol -> the number under a
     # config.
@@ -547,6 +590,29 @@ class CompilerState:
         sources = {id(s): s for s in map(self.ssa_source, self.ssa_inputs[storage])}
         return next(iter(sources.values())) if len(sources) == 1 else None
 
+    def guard_quotient_hints(self, observed: set[sympy.Basic]) -> None:
+        """Key implicit integer reads made by Python or torch, e.g. a
+        sequence repetition count or a reduction dimension. An ordinary
+        tensor operand has no guard and stays dynamic.
+        """
+        if not self.explicit_integers:
+            return
+        env = CompileEnvironment.current()
+        observed.update(env.shape_env.replacements)
+        for guard in env.shape_env.guards:
+            observed.update(guard.expr.free_symbols)
+        for symbol in observed.intersection(self.explicit_integers):
+            inputs = self.explicit_integers[symbol]
+            if inputs is None:
+                raise exc.ShapeSpecializingCall
+            env.specialized_vars.update(inputs)
+
+    def record_invariant_float(self, value: torch.SymFloat) -> None:
+        expr = value._sympy_()
+        if (source := self.float_copies.get(expr)) is not None:
+            original = source._sympy_()
+            self.invariant_floats[expr] = self.invariant_floats.get(original, original)
+
     def float_source(self, value: torch.SymFloat) -> torch.SymFloat:
         """The float scalar that ``value`` copies, through every copy, or
         ``value`` when it copies none.
@@ -563,13 +629,17 @@ class CompilerState:
             value = source
         return value
 
-    def float_source_expr(self, expr: sympy.Basic) -> sympy.Basic:
+    def float_source_expr(
+        self, expr: sympy.Basic, *, stop_at_join: bool = False
+    ) -> sympy.Basic:
         """``expr`` with every copy of a float scalar replaced by the scalar
-        that it copies (``float_source``)."""
+        that it copies (``float_source``). For precision decisions, stop
+        at a wide carry even if it was initialized from an fp32 input."""
         while copies := {
             symbol: self.float_copies[symbol]._sympy_()
             for symbol in expr.free_symbols
             if symbol in self.float_copies
+            and not (stop_at_join and symbol in self.double_joins)
         }:
             expr = expr.xreplace(copies)
         return expr

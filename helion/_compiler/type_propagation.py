@@ -50,6 +50,7 @@ from .host_range import observe_shape_only_arange
 from .host_range import range_scalar_needs_observation
 from .host_range import shape_only_range_calls
 from .output_header import library_imports
+from .scalar_expressions import preserve_float_operations
 from .source_location import current_location
 from .tensor_utils import patch_tensor_factories
 from .type_info import BarrierResultType
@@ -83,6 +84,7 @@ from .type_info import _is_size_backed_float
 from .type_info import _register_host_operator_allocation
 from .type_info import _reject_untraced_host_protocol
 from .type_info import _track_host_storage_effects
+from .type_info import specialize_quotient
 from .type_info import storage_offset_receiver
 from .variable_origin import ArgumentOrigin
 from .variable_origin import AttributeOrigin
@@ -405,7 +407,22 @@ class TypePropagation(ast.NodeVisitor):
                 assert isinstance(type_info, TypeInfo), (
                     f"expected TypeInfo, got {type_info!r} from {visitor!r}"
                 )
-                result = node.update_type_info(type_info)
+                if (
+                    self.device_loop_depth
+                    and type(type_info) is SequenceType
+                    and type_info.origin.is_device()
+                    and type_info.contents_exact
+                    and isinstance(type_info.element_types, list)
+                ):
+                    # A later item assignment updates the live list through
+                    # all its aliases. Keep the AST's type at this point in
+                    # the loop for the next pass over the same initializer.
+                    snapshot = copy.copy(type_info)
+                    snapshot.element_types = type_info.element_types.copy()
+                    node.update_type_info(snapshot)
+                    result = type_info
+                else:
+                    result = node.update_type_info(type_info)
                 if not self.device_loop_depth and (
                     node._reads_storage_offset or isinstance(result, NumericType)
                 ):
@@ -850,7 +867,7 @@ class TypePropagation(ast.NodeVisitor):
                     self.visit(lhs)  # need to populate shape info
                 finally:
                     self._number_assignment_target = None
-            slice_type = self.visit(lhs.slice)
+            slice_type = self._subscript_key(lhs_base_type, lhs.slice)
             if compared:
                 updated_type = lhs_base_type.propagate_setitem(
                     slice_type, rhs, self.origin()
@@ -1065,7 +1082,12 @@ class TypePropagation(ast.NodeVisitor):
                 with _track_host_storage_effects(
                     (left_example, right_example), self.origin()
                 ):
-                    example = _eval_binary(node.op, left_example, right_example)
+                    example = _eval_binary(
+                        node.op,
+                        left_example,
+                        right_example,
+                        device=self.device_loop_depth > 0,
+                    )
                 if self.device_loop_depth == 0:
                     env = CompileEnvironment.current()
                     env.propagate_runtime_tensor_layout(
@@ -2244,6 +2266,19 @@ class TypePropagation(ast.NodeVisitor):
             return all(integer(part) for part in index.elts)
         return scalar(index)
 
+    def _subscript_key(self, container: TypeInfo, key: ast.expr) -> TypeInfo:
+        """A compile-time sequence index selects the same item on a read or write."""
+        index_type = self.visit(key)
+        if (
+            self.device_loop_depth
+            and isinstance(container, (SequenceType, DictType))
+            and not isinstance(container, StackTensorType)
+            and isinstance(index_type, SymIntType)
+            and isinstance(index := specialize_quotient(index_type.proxy()), int)
+        ):
+            return LiteralType(index_type.origin, index)
+        return index_type
+
     def visit_Subscript(self, node: ast.Subscript) -> TypeInfo:
         value_type = self.visit(node.value)
         # Only the device lowering needs one entry per input dimension.
@@ -2269,7 +2304,7 @@ class TypePropagation(ast.NodeVisitor):
                 self._pad_trailing_dims(node, ndim)
                 slice_type = self.visit(node.slice)
         else:
-            slice_type = self.visit(node.slice)
+            slice_type = self._subscript_key(value_type, node.slice)
         with (
             CompileEnvironment.current().subscript_that_nothing_compares()
             if node is self._number_assignment_target
@@ -3663,6 +3698,7 @@ def propagate_types(func: HostFunction) -> None:
                 prop.observed_range_sites.add(active[-1])
 
         with (
+            preserve_float_operations(env),
             observe_shape_only_arange(
                 env.fake_mode,
                 lambda: (
@@ -3673,7 +3709,7 @@ def propagate_types(func: HostFunction) -> None:
                 note_count,
             )
             if sites
-            else contextlib.nullcontext()
+            else contextlib.nullcontext(),
         ):
             for stmt in func.body:
                 prop.visit(stmt)

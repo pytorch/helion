@@ -7,7 +7,7 @@ from ..host_tensor_placeholders import module_globals
 from ..host_tensor_placeholders import raise_unloaded_host_tensor
 
 # cache_key -> @flyc.jit-wrapped launcher / flyc.CompiledFunction. Both grow
-# unbounded across distinct (kernel, nargs, grid, threads) keys; acceptable for
+# unbounded across distinct (kernel, signature, grid, threads) keys; acceptable for
 # the experimental backend, but revisit with eviction if a long-lived process
 # autotunes many shapes.
 _flydsl_jit_cache: dict = {}
@@ -25,7 +25,7 @@ def default_flydsl_launcher(
     """Default launcher for FlyDSL kernels on ROCm devices.
 
     @flyc.kernel can only run inside @flyc.jit, so build a launcher wrapping it in
-    @flyc.jit with explicit fx.Tensor params. flyc's ASTRewriter re-parses the
+    @flyc.jit with typed params. flyc's ASTRewriter re-parses the
     wrapper via ``inspect.getsource``, so its source must be retrievable -- we
     register it in ``linecache`` under a synthetic name rather than writing a temp
     file (no disk I/O, nothing to leak if the process dies mid-compile).
@@ -46,9 +46,16 @@ def default_flydsl_launcher(
     # id(flydsl_kernel) is safe as a key component only because the cached closure
     # (_make(flydsl_kernel)) keeps the kernel object alive, so its id can't be
     # recycled for a different kernel while the entry lives.
-    cache_key = (id(flydsl_kernel), n, gx, gy, gz, _num_threads)
+    # Scalars (including a rounding computed by the wrapper) are values,
+    # not tensor descriptors. Different values share the same compiled
+    # launch as long as the argument types agree.
+    # The unannotated FlyDSL float ABI is fp32. A device-side comparison
+    # or rounding needs the original Python double, even for fp32 tensors.
+    scalar_types: dict[type, str] = {int: "Int64", float: "Float64", bool: "Boolean"}
+    types = tuple(scalar_types.get(type(arg), "Tensor") for arg in args)
+    cache_key = (id(flydsl_kernel), types, gx, gy, gz, _num_threads)
     if cache_key not in _flydsl_jit_cache:
-        params = ", ".join(f"_a{i}: fx.Tensor" for i in range(n))
+        params = ", ".join(f"_a{i}: fx.{kind}" for i, kind in enumerate(types))
         call = ", ".join(f"_a{i}" for i in range(n))
         src = f"""import flydsl.expr as fx
 import flydsl.compiler as flyc

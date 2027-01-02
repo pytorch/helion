@@ -93,6 +93,7 @@ from .compile_environment import DESCRIPTOR_BASE_ALIGNMENT
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_expr
+from .compile_environment import _symint_sympy_symbol
 from .compile_environment import warn_dropped
 from .compile_environment import warning
 from .container_identity import compare_container_identity
@@ -111,6 +112,7 @@ from .inductor_lowering import APIFuncLowering
 from .inductor_lowering import CodegenState
 from .inductor_lowering import ReductionLowering
 from .inductor_lowering import codegen_call_with_graph
+from .inductor_lowering import float_operand_dtype
 from .inductor_lowering import outer_nodes_of_placeholders
 from .inductor_lowering import prepare_graph_lowerings
 from .inductor_lowering import replays_a_config_scalar
@@ -137,6 +139,10 @@ from .node_masking import mask_loop_carries
 from .node_masking import remove_unnecessary_masking
 from .roll_reduction import EffectfulReductionReplay
 from .roll_reduction import ReductionRoller
+from .scalar_expressions import OrderedFloat
+from .scalar_expressions import preserve_float_operations
+from .scalar_expressions import propagate_float_joins
+from .scalar_expressions import record_float_join
 from .source_location import current_location
 from .source_location import nodes_have_locations
 from .symbolic_method_checks import replaced_in_this_thread
@@ -162,8 +168,11 @@ from .type_info import TypeInfo
 from .type_info import _eval_binary
 from .type_info import _eval_compare
 from .type_info import _eval_unary
+from .type_info import _host_number
+from .type_info import device_scalar_conversion
 from .type_info import helper_zero_guards
 from .type_info import host_tensor_stride
+from .type_info import specialize_quotient
 from .type_info import storage_offset_receiver
 from .type_info import tensor_may_have_many_elements
 from .type_info import tile_spanned_by_slice
@@ -175,7 +184,10 @@ from .variable_origin import DeviceOrigin
 from .variable_origin import GetItemOrigin
 from .variable_origin import NameOrigin
 from .variable_origin import Origin
+from .variable_origin import ScalarArithmeticOrigin
 from .variable_origin import TileBeginOrigin
+from .variable_origin import guarded_arithmetic
+from .variable_origin import integer_arithmetic
 from .view_order import order_of_views
 
 if TYPE_CHECKING:
@@ -702,17 +714,11 @@ def _dedupe_symints(graph: torch.fx.Graph) -> None:
     """PyTorch's ``dedupe_symints``, but two numbers computed from config
     or argument floats merge only for the same operation and operands.
 
-    PyTorch keeps one node for each SymPy expression, and SymPy adds the constants of a
-    sum: ``(h + 0.1) + 2.2`` and ``h + (0.1 + 2.2)`` have one expression.  With one node
-    the code has one number for both, for a tunable ``h`` of -0.3::
-
-        low = cutlass.Float64(2.0)
-        high = cutlass.Float64(2.0)  # Python has 2.0000000000000004
-
-    A nested loop can capture ``n = math.ceil(h + 0.1 + 2.2)`` as just a
-    SymPy expression. It cannot replay the additions that produced ``n``.
-    Match ``n + 0.5`` to an outer argument for the same sum only once
-    we have the parent's FX operands (``_reuse_outer_scalars``).
+    OrderedFloat distinguishes sums of tunables, but other operations
+    can still share a SymPy expression, e.g. a sum of runtime arguments
+    and literals. A nested loop can capture an integer by expression
+    alone. Match it to a parent value only once we have the parent's FX
+    operands (``_reuse_outer_scalars``).
 
     Of several nodes with one expression the first names it in the code
     (``GraphInterpreter.names``).
@@ -2320,6 +2326,12 @@ class DeviceIR:
             tuple[int | torch.SymInt | None, int | torch.SymInt]
         ] = []
         self.root_ids: list[int] = []
+        # A rounded result can feed a floating store outside a branch
+        # and signed arithmetic inside it. Only the latter needs to fit.
+        self.scalar_extents: dict[sympy.Basic, tuple[sympy.Expr, ...] | None] = {}
+        self.integer_scalar_extents: dict[
+            sympy.Basic, tuple[sympy.Expr, ...] | None
+        ] = {}
         self.rolled_reductions: list[RolledReductionInfo] = []
         # The dims that some graph reduces over twice (``_RdimRollAnalysis.fusible``)
         self.fusible_reduction_block_ids: set[int] = set()
@@ -2497,11 +2509,15 @@ class DeviceIR:
             ):
                 raise exc.NotAllowedInHelperFunction
         resolve_scalar_index_aliases(graph)
-        if (
-            CompileEnvironment.has_current()
-            and CompileEnvironment.current().codegen_name == "triton"
-        ):
-            self._record_coordinate_masks(graph)
+        if CompileEnvironment.has_current():
+            env = CompileEnvironment.current()
+            if env.codegen_name == "triton":
+                self._record_coordinate_masks(graph)
+            if (
+                self.host_function is not None
+                and env.backend._scalar_integer_range[1] < 2**63
+            ):
+                _lift_rounded_integer_operands(graph)
         graph.eliminate_dead_code(is_impure_node=is_impure_node)
         _note_extrema_with_index(graph)
         graph_id = len(self.graphs)
@@ -4266,7 +4282,6 @@ class WalkDeviceAST(NodeVisitor):
         hf = device_ir.host_function
         self.tuple_constants = hf.tuple_constants if hf is not None else None
         self.scope: dict[str, object] = {}
-        self._tunable_float_copies: set[sympy.Basic] = set()
         # Static unrolling changes values without changing the shared AST types.
         # Preserve their actual input paths for folded comparison guards.
         self.scope_origins: dict[str, _StaticOrigin] = {}
@@ -4315,6 +4330,10 @@ class WalkDeviceAST(NodeVisitor):
                 # outputs can overwrite their input's generated name, so each
                 # device binding needs its own SSA value at the assignment.
                 value = _new_var(value)
+            if isinstance(value, torch.SymFloat):
+                host = HostFunction.current()
+                if host.binding_counts[target.id] == 1:
+                    host.compiler_state.record_invariant_float(value)
             if isinstance(value, torch.Tensor):
                 # rename the node to match the variable name
                 mode = proxy_tensor.get_proxy_mode()
@@ -4415,7 +4434,12 @@ class WalkDeviceAST(NodeVisitor):
                 ]
                 later = [values[start:] for values, start in self._held]
                 leaves = pytree.tree_leaves([others, later])
-                if not any(value is leaf for leaf in leaves):
+                # A repeated ordered expression can reuse this very node
+                # after the merge, even without a second name in scope.
+                if not (
+                    isinstance(value, torch.SymFloat)
+                    and value.node.expr.has(OrderedFloat)
+                ) and not any(value is leaf for leaf in leaves):
                     continue
                 if isinstance(value, torch.SymFloat):
                     self.scope[name] = _new_var(value)
@@ -4509,7 +4533,7 @@ class WalkDeviceAST(NodeVisitor):
         """
         # A direct declaration can be rounded in the parent itself, or
         # in a middle loop which reads a proven invariant copy.
-        tunables = self._tunable_float_copies | {
+        tunables = HostFunction.current().compiler_state.invariant_tunable_copies | {
             v._sympy_()
             for v in CompileEnvironment.current().tunable_values.values()
             if isinstance(v, torch.SymFloat)
@@ -4562,7 +4586,13 @@ class WalkDeviceAST(NodeVisitor):
                 # holds outside, on every trip and in either arm.
                 host_function = HostFunction.current()
                 named_copies = host_function.compiler_state.named_copies
+                invariant = host_function.compiler_state.invariant_tunable_copies
                 for name, value in scope.items():
+                    if (
+                        isinstance(value, torch.SymFloat)
+                        and host_function.binding_counts[name] == 1
+                    ):
+                        host_function.compiler_state.record_invariant_float(value)
                     if (
                         isinstance(value, torch.Tensor)
                         and value is not inputs.values[name]
@@ -4572,15 +4602,19 @@ class WalkDeviceAST(NodeVisitor):
                     elif (
                         isinstance(value, torch.SymFloat)
                         and host_function.binding_counts[name] == 1
-                        and any(
-                            inputs.values[name] is t
-                            and t._sympy_() not in host_function.expr_to_origin
-                            for t in CompileEnvironment.current().tunable_values.values()
+                        and (
+                            isinstance(source := inputs.values[name], torch.SymFloat)
+                            and source._sympy_() in invariant
+                            or any(
+                                source is t
+                                and t._sympy_() not in host_function.expr_to_origin
+                                for t in CompileEnvironment.current().tunable_values.values()
+                            )
                         )
                     ):
                         # Compare by identity. An expression like (e + 1e18)
                         # - 1e18 has e's symbol but can have a different value.
-                        subgraph_walker._tunable_float_copies.add(value._sympy_())
+                        invariant.add(value._sympy_())
             subgraph_walker.scope.update(scope)
             result, outputs_holder = build_fn(subgraph_walker)
             return result
@@ -5076,8 +5110,8 @@ class WalkDeviceAST(NodeVisitor):
                 )
             else:
                 supports_step = isinstance(inner_type, GridIndexType)
-            begin, end, step = self._extract_tile_range(
-                node, supports_step=supports_step
+            begin, end, step = specialize_quotient(
+                self._extract_tile_range(node, supports_step=supports_step)
             )
             if isinstance(inner_type, SequenceType):
                 iter_vars = inner_type.unpack()
@@ -5523,11 +5557,15 @@ class WalkDeviceAST(NodeVisitor):
         """The value of ``name`` after a loop or branch that leaves it
         ``lhs`` on one path and ``rhs`` on the other."""
         try:
-            return _tracing_ops._phi(lhs, rhs)
+            result = _tracing_ops._phi(lhs, rhs)
         except Exception as e:
             raise exc.CantCombineTypesInControlFlow(
                 name, lhs, rhs, hint=_merge_hint(lhs, rhs)
             ) from e
+        if isinstance(result, torch.SymFloat):
+            assert isinstance(lhs, torch.SymFloat) and isinstance(rhs, torch.SymFloat)
+            record_float_join(lhs, rhs, result)
+        return result
 
     def _identity_operand(self, node: ast.AST) -> object:
         if isinstance(node, ast.Name) and node.id not in self.scope:
@@ -5882,7 +5920,7 @@ class WalkDeviceAST(NodeVisitor):
             raise _not_typed(f"Storing to {ast.unparse(target)!r}")
         # Handle list element assignment (e.g., cached[i] = tensor in static_range)
         if isinstance(target.value._type_info, SequenceType):
-            index_value = self.visit(target.slice)
+            index_value = specialize_quotient(self.visit(target.slice))
             if not isinstance(index_value, int):
                 raise exc.InvalidSequenceSubscription(target.slice)
             val = self.visit(node.value)
@@ -6018,7 +6056,7 @@ class WalkDeviceAST(NodeVisitor):
         assert isinstance(value, ExtendedAST)
         type_info = value._type_info
         if isinstance(type_info, SequenceType):
-            index_value = self.visit(node.slice)
+            index_value = specialize_quotient(self.visit(node.slice))
             if isinstance(index_value, int):
                 if (
                     type_info.record_choices
@@ -6051,7 +6089,7 @@ class WalkDeviceAST(NodeVisitor):
             # pyrefly: ignore [bad-argument-type]
             return hl.load(self.visit(value), self._subscript_slice_proxy(node.slice))
         if isinstance(type_info, DictType):
-            key_value = self.visit(node.slice)
+            key_value = specialize_quotient(self.visit(node.slice))
             if isinstance(key_value, (str, int)):
                 mapping = self.visit(value)
                 try:
@@ -6292,6 +6330,8 @@ class WalkDeviceAST(NodeVisitor):
                 and not isinstance(func_type_info, TensorAttributeType)
                 and not is_api_func(func)
             )
+        if (rounded := device_scalar_conversion(func, args, kwargs)) is not None:
+            return rounded
         offset_tensor = self._named_tensor(storage_offset_receiver(func, args, kwargs))
         if isinstance(offset_tensor, torch.Tensor):
             return offset_tensor.storage_offset()
@@ -7296,6 +7336,101 @@ def _scale_reach(
     return tuple(result)
 
 
+def _lift_rounded_integer_operands(graph: torch.fx.Graph) -> None:
+    """Finish integer arithmetic before a narrow launch for floating uses.
+
+    In ``x + (math.trunc(s % r) + 1)``, both the truncation and the sum
+    can exceed int32. Sending the truncation as a float instead can lose
+    low bits needed by the sum. Capture the final value in the graph
+    that reads it, so its usual branch and empty-loop guards still apply.
+    """
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
+    for node in graph.nodes:
+        if node.op != "call_function":
+            continue
+        # masked_fill's scalar_tensor has a sym_float between the
+        # arithmetic and the floating consumer. Convert only once.
+        source = node.args[0] if node.target is torch.sym_float else node
+        if not isinstance(source, torch.fx.Node) or not isinstance(
+            source.meta.get("val"), torch.SymInt
+        ):
+            continue
+        expr = _traced_expr(source)
+        if (
+            expr is None
+            or expr.is_Symbol
+            or not any(
+                (info := origins.get(sym)) and integer_arithmetic(info.origin)
+                for sym in expr.free_symbols
+            )
+        ):
+            continue
+        floating = [
+            user
+            for user in node.users
+            if (source is node or user.target is torch.ops.aten.scalar_tensor.default)
+            and user.target is not torch.sym_float
+            and not isinstance(user.meta.get("val"), torch.SymBool)
+            and not _needs_integer_scalar(user, node)
+        ]
+        if not floating:
+            continue
+        origin = _host_number(expr, integer=True)
+        if not isinstance(origin, ScalarArithmeticOrigin) or not origin.guarded:
+            continue
+        # Keep any use as an index or integer operand on its signed path.
+        value = env.cached_create_unbacked_symint(("rounded_operand", expr))
+        symbol = _symint_sympy_symbol(value)
+        origins[symbol] = SymbolOrigin(dataclasses.replace(origin, integer=True))
+        with graph.inserting_before(node):
+            capture = graph.call_function(
+                _tracing_ops._get_symnode, (env.sympy_debug(symbol),)
+            )
+        capture.meta.update(
+            val=value, location=node.meta["location"], helion_host_scalar=True
+        )
+        for user in floating:
+            if user.target in hl._MEMORY_OPS:
+                # The same integer can also occur in the address.
+                for index in (2, 3) if user.target is hl.atomic_cas else (2,):
+                    if user.args[index] is node:
+                        user.update_arg(index, capture)
+            elif user.target is hl.full:
+                user.update_arg(1, capture)
+            else:
+                user.replace_input_with(node, capture)
+
+
+def _needs_integer_scalar(user: torch.fx.Node, node: torch.fx.Node) -> bool:
+    """Does this user need every bit of an integer launch argument?"""
+    if user.target is torch.sym_float:
+        return False
+    if user.target is hl.full and user.args[1] is node:
+        return not user.meta["val"].dtype.is_floating_point
+    if (
+        user.target in hl._MEMORY_OPS
+        and user.target is not hl.load
+        and (
+            user.args[2] is node
+            or user.target is hl.atomic_cas
+            and user.args[3] is node
+        )
+    ):
+        target = user.args[0]
+        if isinstance(target, torch.fx.Node):
+            return not target.meta["val"].dtype.is_floating_point
+    if isinstance(user.meta.get("val"), torch.SymBool):
+        # A comparison lifted as a whole uses the original integer.
+        expr = _traced_expr(user)
+        if expr is not None and (
+            info := HostFunction.current().expr_to_origin.get(expr)
+        ):
+            if guarded_arithmetic(info.origin):
+                return False
+    return float_operand_dtype(user, node) is None
+
+
 def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
     """Keep the checks of host scalars (``HostScalarCheck``) of the
     operations that the host function knows a launch to reach, and settle
@@ -7421,8 +7556,42 @@ def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
                     own = extents(loop.block_ids)
                 around[child] = around[graph_id] + own
                 walk.append(child)
+    captures: dict[sympy.Basic, list[tuple[torch.fx.Node, bool]]] = {}
     for info in device_ir.graphs:
         for node in info.graph.nodes:
+            if (
+                (
+                    node.target is _tracing_ops._get_symnode
+                    or isinstance(node.meta.get("val"), torch.SymBool)
+                )
+                and (symbol := _traced_expr(node)) is not None
+                and (origin := origins.get(symbol)) is not None
+                and guarded_arithmetic(origin.origin)
+            ):
+                # As for checked scales, execute Python arithmetic only
+                # where the device statement runs. Different uses can have
+                # different conditions, or a condition only the device knows.
+                path = reached.get(info.graph_id)
+                if path is None:
+                    path = _scale_reach(info.graph_id, device_ir, parents, reached)
+                uses = device_ir.scalar_extents
+                if isinstance(node.meta.get("val"), torch.SymInt):
+                    integer = any(
+                        _needs_integer_scalar(user, node) for user in node.users
+                    )
+                    captures.setdefault(symbol, []).append((node, integer))
+                    if integer:
+                        uses = device_ir.integer_scalar_extents
+                previous = uses.setdefault(symbol, path)
+                if previous != path:
+                    # Reading in an outer loop guarantees a read whenever
+                    # the inner one runs. Otherwise check at each use.
+                    if previous is None or path is None:
+                        uses[symbol] = None
+                    elif previous[: len(path)] == path:
+                        uses[symbol] = path
+                    elif path[: len(previous)] != previous:
+                        uses[symbol] = None
             checks = node.meta.pop(HOST_SCALAR_CHECKS, None)
             if INTEGER_POWER_SCALAR in node.meta and info.graph_id in around:
                 node.meta[INTEGER_POWER_SCALAR] = node.meta[
@@ -7447,6 +7616,18 @@ def settle_host_scalar_checks(device_ir: DeviceIR) -> None:
                     with node.meta["location"]:
                         raise env.backend.unsupported(check.refusal)
 
+    # A signed argument suffices when its check runs on every floating
+    # read. Otherwise a skipped integer operand must stay integral even
+    # when the floating operand needs a value outside the launcher range.
+    for symbol in (
+        device_ir.integer_scalar_extents.keys() & device_ir.scalar_extents.keys()
+    ):
+        signed = device_ir.integer_scalar_extents[symbol]
+        path = device_ir.scalar_extents[symbol]
+        if signed is None or path is None or path[: len(signed)] != signed:
+            for node, integer in captures[symbol]:
+                node.meta[_tracing_ops.INTEGER_SCALAR_READ] = integer
+
 
 def lower_to_device_ir(func: HostFunction) -> DeviceIR:
     device_ir = DeviceIR()
@@ -7456,8 +7637,10 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         env.renew_pinned_subscript_extents()
         env.renew_factory_pinned_extents()
         visitor = WalkHostAST(device_ir)
-        for stmt in func.body:
-            visitor.visit(stmt)
+        with preserve_float_operations(env, device_trace=True):
+            for stmt in func.body:
+                visitor.visit(stmt)
+        propagate_float_joins(func)
         visitor.flush_phases()
         device_ir.phases = visitor.phases
         device_ir.root_nodes = visitor.root_nodes

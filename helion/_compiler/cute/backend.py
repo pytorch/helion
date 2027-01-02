@@ -6059,15 +6059,17 @@ class CuteBackend(Backend):
     def scalar_float_operand_ast(
         self, x: ast.AST, value: torch.SymFloat | float, *, computes_in_float64: bool
     ) -> ast.AST:
-        # The DSL types a Python float combined with an Int as Float64
-        # (``n + 0.0`` for ``ToFloat(n)``), which would turn the op's float32
-        # math, and any loop carry it feeds, into Float64.  Float kernel
-        # arguments are Float32 (see the launcher), and so is an expression
-        # of only them and constants.  A float constant alone would take the
-        # other operand's type, a 16-bit one too.
+        from ..scalar_expressions import mixed_tunable_float
+
+        # A sum of a tunable and an argument is evaluated in Float64.
+        # Narrow it here so the tensor operation and any loop carry that
+        # reads it keep their opmath dtype. Ordinary float arguments are
+        # Float32, but mixing an Int and a Python float can also give
+        # Float64 depending on the SDK version.
         float_symbols = (SymT.FLOAT, SymT.UNBACKED_FLOAT)
         if computes_in_float64 or (
             isinstance(value, torch.SymFloat)
+            and not mixed_tunable_float(value._sympy_())
             and all(
                 symbol_is_type(symbol, float_symbols)
                 for symbol in value._sympy_().free_symbols
@@ -6157,6 +6159,10 @@ class CuteBackend(Backend):
         from .printer import cute_texpr
 
         return cute_texpr(expr)
+
+    @property
+    def double_tunable_math(self) -> bool:
+        return True
 
     @property
     def rounds_floats_as_floats(self) -> bool:
@@ -6330,6 +6336,10 @@ class CuteBackend(Backend):
 
     def double_from_bits(self, bits: str) -> str:
         return f"cutlass.Int64({bits}).bitcast(cutlass.Float64)"
+
+    @property
+    def _checks_scalar_errors(self) -> bool:
+        return True
 
     def device_error_stmt(self, message: str) -> str:
         return (

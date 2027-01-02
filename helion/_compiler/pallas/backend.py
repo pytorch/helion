@@ -629,6 +629,9 @@ class PallasBackend(Backend):
     ) -> str:
         return f"{offsets_var} = {lid} * {block_size_var} + jnp.arange(0, {block_size_var}, dtype={dtype})"
 
+    host_tunable_math = True
+    host_tunable_roundings_as_float = True
+
     def sympy_printer_expr(self, expr: sympy.Expr) -> str:
         from .printer import pallas_texpr
 
@@ -692,6 +695,11 @@ class PallasBackend(Backend):
         return expr_from_string(
             f"lax.convert_element_type({{x}}, {self.dtype_str(target_dtype)})", x=x
         )
+
+    @property
+    def _scalar_integer_range(self) -> tuple[int, int]:
+        # transform_host_arg boxes scalar integers as torch.int32.
+        return -(2**31), 2**31
 
     def transform_host_arg(
         self,

@@ -1075,12 +1075,15 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Area: list and dict types in type propagation
   (`CollectionType.propagate_setitem`, `CallableType.propagate_call`,
   `visit_AugAssign`) and device lowering, every backend.
-- What is wrong: the type of a list or a dict is one object for every
-  statement that names the container, and it has no order of changes. A
-  change in place either changes the type for the statements before it as
-  well, or does not reach the type, and the statements after it are
-  compiled with the old contents. A change in a branch counts as made
-  whether or not the branch runs.
+- What is wrong: statements that name a host list or a dict share one
+  type for the container. A change in place can affect earlier statements
+  or leave later ones using the old contents. A change in a branch counts
+  as made whether or not the branch runs.
+
+  For an exact list created in a device loop, each statement now keeps
+  a shallow snapshot of its element types. An item assignment through
+  any alias leaves earlier snapshots intact. The cases below involving
+  nested containers, calls, augmented assignments and branches remain.
 
   A change that reaches the statements before it: an assignment to an
   element changes the type object in place.
@@ -1187,11 +1190,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   the same reads stores `y` where eager stores `x`: 8 of 8 elements in
   each, in Triton's CPU interpreter and on CuTe's thread simulator.
 
-  Measured against Python, with the kernel bound on the CPU and its Triton
-  code run through Triton's CPU interpreter: of 3788 kernels that cross 66
-  ways of changing a list or a dict (and no change) with the reads after
-  it, in host code, in the device loop and in a branch, 224 compute another
-  value.
+  Before the device list snapshot, 224 of 3788 kernels computed a
+  different value from Python in Triton's CPU interpreter. The kernels
+  crossed 66 ways of changing a list or a dict (and no change) with
+  reads in host code, in the device loop and in a branch.
 - Since: on `main` when this entry was added.
 - Why deferred: the fix gives container types an order of changes under
   every name, in type propagation and device lowering. A tried marking
@@ -1202,7 +1204,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   test_item_that_a_host_call_added_gets_the_error_of_a_literal_index` (the
   subscript of an item that a call added) and `TestLoopsOverNothing::
   test_loop_over_an_empty_list_or_dict_is_refused` (the refusal of a loop
-  over the empty container); the other forms: none.
+  over the empty container). The device list snapshot is covered by
+  `test_integer_quotient_selects_a_single_list_element_for_assignment`
+  in `test/test_host_scalar_expressions.py`.
 
 ## host-control-flow-binds-as-if-it-ran
 
@@ -1783,109 +1787,59 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## python-conversion-taken-at-the-binding-call
 
-- Area: tracing of scalars, every backend: `int()` or `bool()` of an
-  integer that depends on an integer argument of the kernel, and `int()`,
-  `float()` or `bool()` of a float computed from integer arguments or,
-  without static shapes, from a size. The conversion runs where the
-  kernel is traced and hands the kernel a Python number; every later call
-  with other values of those arguments, or with another size. Kernels
-  also reach it through a loop over a range or an `hl.static_range` that
-  such a number bounds, which takes no step where the call that binds the
-  kernel makes the number 0 (`TypeInfo.iterates_nothing`,
-  `TypePropagation.visit_For` and `_evaluate_comprehension`).
-- What is wrong: PyTorch answers the conversion with the values the kernel
-  is traced with (`SymInt.__int__`; `SymFloat.__int__`, which truncates and
-  asks the integer; `SymFloat.__float__`; `__bool__` of both): an integer
-  argument's symbol has the value of the call that binds the kernel, a
-  size's symbol its hint. The code holds the result as a constant: for
-  `x[tile] + int(n / m)` bound with `n = 7` and `m = 2` it is
-  `v_0 = tl.full([], 3.0, tl.float32)` on Triton, `v_0 = 3` on CuTe and
-  `v_0 = jnp.array(3, dtype=jnp.float32)` on Pallas. The values of integer
-  arguments are no part of the bound kernel's key, so a later call with
-  other values reuses that kernel and computes with the first call's
-  number.
+- Area: Python scalar conversions that read an argument or a dynamic
+  size while tracing, on every backend. This includes conversions in
+  loop bounds and comprehensions.
+- What is wrong: the bound kernel keeps a Python number computed with
+  the binding call's inputs. An argument's value or a dynamic size need
+  not be in the binding key. For example, in
+  `for tile in hl.tile(x.size(0)):`, `out[tile] = x[tile] + int(n)`
+  bound with `n = 7` still adds 7 on a call with `n = 11`.
 
-  Each form is measured with `out[tile] = x[tile] + <form>` in
-  `for tile in hl.tile(x.size(0)):` over 8 float32 zeros, called with
-  `n = 7`, `m = 2` and then with `n = 11`, `m = 12` (for a size: 8
-  elements and then 16, with `static_shapes=False`), at origin/main
-  9f249f95a and at this entry's commit, with the same outcome at both:
-  the first call is right and the second adds the first call's number.
-  Triton's code is bound on a CPU with `Kernel.bind`, which returns the
-  same bound kernel for both calls, and run in Triton's CPU interpreter;
-  CuTe's the same way on a model of its threads; under pallas-interpret
-  the kernel is called twice. 22 kernels, the same on the three backends:
+  The following cases were measured on 8 float32 zeros, first with
+  `n = 7, m = 2`, then with `n = 11, m = 12`. Size cases use 8 elements
+  then 16 with `static_shapes=False`. The measurements at 9f249f95a
+  used Triton's CPU interpreter, CuTe's thread model and
+  pallas-interpret.
 
-  1. `int()` of an integer argument. `int(n)` adds 7 where Python adds 11.
-     So does `k = int(n)` in a host statement above the loop with
-     `x[tile] + k`, `y[int(n)]` as an index, and `for _ in range(int(n)):`
-     as the bound of a loop in device code that adds 1 each time.
-  2. `int()` of a float of integer arguments. `int(n / m)` adds 3 for 0
-     and `int(n * 0.5)` adds 3 for 5; each also as `y[int(...)]` and as
-     `range(int(...))`.
-  3. `int()` of a float of a size without static shapes.
-     `int(x.size(0) / 4)` adds 2 for 4; also as an index and as a range
-     bound.
-  4. `float()` of the same floats. `float(n / m)` adds 3.5 for
-     0.9166666865348816, `float(n * 0.5)` adds 3.5 for 5.5, and
-     `float(x.size(0) / 4)` adds 2.0 for 4.0, the last also from a host
-     statement (`k = float(x.size(0) / 4)`).
-  5. `bool()`. `bool(n - 7)` adds 0 for 1, in device code and from a host
-     statement; `bool(n / m - 3.5)`, `bool(n * 0.5 - 3.5)` and
-     `bool(x.size(0) / 4 - 2.0)` do in device code.
+  * `int(n)` gives 7 for 11, including in a host assignment before
+    the loop, as an index and as the bound of `range(int(n))`.
+    `int(n * 0.5)` gives 3 for 5, also as an index or range bound.
+  * `float(n * 0.5)` gives 3.5 for 5.5. In a host assignment
+    `k = float(x.size(0) / 4)` gives 2.0 for 4.0.
+  * `bool(n - 7)` gives False for True in host and device code.
+    So does `bool(n * 0.5 - 3.5)` in device code.
+  * On CuTe and Pallas, device `float(n / m)` gives 3.5 for
+    0.9166666865348816 and `float(x.size(0) / 4)` gives 2.0 for 4.0.
+    The device conversions `bool(n / m - 3.5)` and
+    `bool(x.size(0) / 4 - 2.0)` give False for True there.
 
-  A loop that such a number bounds takes no step where the call that
-  binds the kernel makes the number 0, and the kernel is compiled without
-  the loop's body. With `f = 2` and `for _ in range(int(n)): f = f + 1` in
-  host code ahead of `out[tile] = x[tile] * f`, bound with `n = 0`, a call
-  with `n = 3` computes `x * 2` for `x * 5`; bound with `n = 1` instead,
-  the loop's names are read when the kernel runs, and every call is right.
-  The same loop in a branch that runs, and a loop over
-  `tuple(range(int(n)))` there, do the same. In device code,
-  `for _ in hl.static_range(int(n)):` around `acc = acc + 1`, bound with
-  `n = 0`, adds 0 where a call with `n = 2` adds 2 (bound with `n = 1` it
-  adds 1 at every call, as `range(int(n))` of item 1 does);
-  `len([1 for _ in hl.static_range(int(n))])` adds 0 for 3; and without
-  static shapes `hl.static_range(int(x.size(0) / 8) - 1)`, bound with 8
-  elements, adds 0 for 1 with 16. Measured on the CPU with `x` from
-  `torch.arange`, Triton's code bound once and run in Triton's CPU
-  interpreter for both calls: each second call differs from eager in every
-  element but, in the host forms, the one where `x` is 0. These kernels
-  were refused while a loop over no element did not compile.
+  In device code `int(n / m)` and `int(x.size(0) / 4)` now read the
+  call's operands. A compile-time consumer such as
+  `hl.static_range(int(x.size(0) / 8) - 1)` or
+  `hl.grid(int(n / m) % int(p / q))` guards the inputs it uses.
+  Implicit reads such as `len((4, 9) * int(n / m))` also key on
+  those inputs when profiling suppresses PyTorch's shape guards.
+  Triton also retains the runtime values of the quotient expressions in
+  the last bullet. Conversions of comparisons have a separate entry,
+  `symbolic-bool-number-taken-at-a-hint`.
 
-  Not in this entry, each measured the same way at both trees. A float
-  argument of the kernel has no value where the kernel is traced: its
-  `int()`, `float()` and `bool()` end in a `TorchOpTracingError` from
-  PyTorch's guard error, in device code and in a host statement.
-  `float(n)` of an integer argument in device code raises
-  `ShapeSpecializingCall`. `math.trunc(n / m)` and `torch.sym_int(n / m)`
-  in device code stay expressions of the arguments, which each call
-  computes with its own values: right at both calls here
-  (`scalar-truncation-rewritten-before-lowering` says what they compute
-  at other values). In a
-  host statement `int()`, `float()` and `bool()` of a float of integer
-  arguments end in the same guard error, and `int(x.size(0) / 4)` is
-  computed by each call. With static shapes a size is a number, and a
-  call with another size binds another kernel. The conversions of a
-  comparison of integer arguments (`int(n > m)`, `bool(n > m)` and
-  `torch.sym_int(n > m)`) keep the first call's number as well, in 8
-  kernels on each of the three backends: `x[tile] + int(n > m)` called
-  with 7 and 2 and then with 11 and 12 adds 1 where Python adds 0. They
-  are listed by `symbolic-bool-number-taken-at-a-hint`, which the
-  commit "[compiler] Refuse device forms that compile wrong; lower
-  Pallas's or of bools" adds.
+  A loop typed without iterations can lose its body entirely. With
+  `f = 2` and `for _ in range(int(n)): f = f + 1` in host code before
+  `out[tile] = x[tile] * f`, binding at 0 then calling with 3 gives
+  `x * 2` for `x * 5`. The same happens inside a branch and with
+  `tuple(range(int(n)))`. In device code, `hl.static_range(int(n))`
+  around `acc = acc + 1` bound at 0 adds 0 on a call with 2, and
+  `len([1 for _ in hl.static_range(int(n))])` gives 0 on a call with 3.
+  Measured in Triton's CPU interpreter.
 
-  The way out that works today: `n = hl.specialize(n)` above the loop
-  (and `m`; for a size, `hl.specialize(x.size(0))`) makes the value part
-  of the bound kernel's key. Each of the 22 forms is then right at both
-  calls, the second one bound anew, on Triton and CuTe; under
-  pallas-interpret 21 are, and the second call of `range(int(n / m))`,
-  whose bound is 0, ends in Pallas's own `ValueError` for a grid of 0.
+  Explicit `hl.specialize(n)` before the loop (likewise for `m` or
+  `x.size(0)`) makes each value part of the binding key.
 - Since: on `main` when this entry was added.
-- Why deferred: Keying the bound kernel on the converted value changes
-  dispatch keys and compile counts of working programs. Refusing the
-  conversion stops kernels that are right today, 9 of 22 forms for `int()`
-  of a float. Both are the user's decision.
+- Why deferred: specializing every such conversion changes dispatch
+  keys and compile counts for working kernels. Keeping arbitrary Python
+  uses symbolic requires tracking which conversions are consumed at
+  compile time, including by host control flow and helpers.
 - Pinned by: none.
 
 ## host-reads-of-a-filtered-list
@@ -1991,39 +1945,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `x.reshape(2, size)` that compiles today.
 - Pinned by: none.
 
-## host-scalar-float-floor-division
-
-- Area: host scalar expressions in device code (a kernel's `float` argument
-  and what is computed from it, a `torch.SymFloat`), on the Triton backend.
-  CuTe, Pallas, Metal and FlyDSL refuse the expression
-  (`BackendUnsupported`), and with it `math.floor(s / r)`, the integer
-  whose float it is (the first three refuse every rounding of an operand
-  that holds a quotient of float scalars: `float-arguments-read-as-fp32`).
-  TileIR prints Triton's text and was not run.
-- What is wrong: `SymFloat.__floordiv__` floors the rounded quotient, which
-  is one too high where the exact quotient lies just below a whole number.
-  Python divides the dividend less its remainder. With a float argument
-  `s`,
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] + (s // 0.1)
-  ```
-
-  adds 10.0 for `s = 1.0`, 70.0 for 7.0 and 25.0 for 2.5 on a B200, where
-  Python gives 9.0, 69.0 and 24.0. `main` has the same values.
-- Since: on `main` when this entry was added.
-- Why deferred: PyTorch builds `ToFloat(FloorToInt(FloatTrueDiv(s, 0.1)))`,
-  the expression of `float(math.floor(s / 0.1))`, for which the floor is
-  right. Python's result needs a new symbolic float floor division that
-  the ShapeEnv evaluates and every backend's printer prints.
-- Pinned by: none for the value. The refusals: `test/test_pallas.py`
-  (`test_a_scalar_function_without_a_pallas_form_is_refused`),
-  `test/test_host_scalar_expressions.py`
-  (`test_metal_refuses_a_scalar_function_it_has_no_text_for`) and
-  `test/test_scalar_printer.py`
-  (`test_the_floor_division_of_float_scalars_stays_refused`, CuTe).
-
 ## caches-miss-an-edited-function-of-the-settings
 
 - Area: every backend, a kernel with a function among its settings:
@@ -2067,32 +1988,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   same shape again and append a duplicate.
 - Pinned by: `test_an_unknown_setting_counts_by_whether_there_is_one`
   (`test/test_custom_op.py`), for Inductor's cache.
-
-## float-scalar-rounding-without-libdevice
-
-- Area: rounding of float scalars to integers in device code, TileIR and
-  FlyDSL.
-- What is wrong: Under a PyTorch that takes `FloorToInt(n)` of an integer
-  symbol for `n`, `math.floor`, `math.ceil`, `math.trunc` and
-  `torch.sym_int` of a float scalar are dropped. With a float argument `s`,
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] + math.floor(s)
-  ```
-
-  adds 1.5 for `s = 1.5` where Python adds 1. A whole value is right. Under
-  a PyTorch that keeps the rounding no value is wrong, but TileIR's
-  compiler fails on libdevice's trunc and llrint and FlyDSL refuses by
-  name. TileIR ran on a B200 only under PyTorch 2.13, which keeps the
-  rounding. FlyDSL was read from the printer's text and not run.
-- Since: on `main` when this entry was added.
-- Why deferred: Each backend needs a rounding of its own, found and
-  measured on hardware that was not available. Refusing instead would turn
-  away kernels that are right today for whole values.
-- Pinned by: `test/test_host_scalar_expressions.py`
-  (`test_tileir_keeps_a_float_scalar_s_rounding_as_it_was`,
-  `test_flydsl_refuses_a_scalar_function_it_has_no_text_for`).
 
 ## round-decimal-in-float32-without-float64
 
@@ -2157,23 +2052,25 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## float-arguments-read-as-fp32
 
-- Area: Python float kernel arguments used in device code, on Triton, CuTe
-  and Pallas. On Triton and CuTe this includes runtime float arguments
-  used as `alpha` in `torch.add` or `value` in `addcmul` or `addcdiv`
-  with fp64 operands.
+- Area: Python float kernel arguments used in device code on Triton, CuTe,
+  Pallas, Metal and TileIR. This includes TileIR roundings that still
+  need a device operand. On Triton and CuTe
+  this includes runtime float arguments used as `alpha` in `torch.add`
+  or `value` in `addcmul` or `addcdiv` with fp64 operands.
 - What is wrong: the launch passes a float argument as fp32. Triton types a
   Python float argument fp32; the CuTe launcher declares it
   `cutlass.Float32` (`helion/runtime/cute/arg_signature.py`); the host
   function of a Pallas kernel wraps it in a one-element float32 tensor
-  (`PallasBackend.transform_host_arg`). Device code
-  therefore computes with the argument rounded to fp32, where Python, eager
-  and reference mode compute with the double. A statement of the host
+  (`PallasBackend.transform_host_arg`). TileIR uses Triton's frontend.
+  Metal binds a Python float as `float`. Device code therefore computes
+  with the argument rounded to fp32, where Python, eager and reference
+  mode compute with the double. A statement of the host
   function above the device loop computes with the double, and the kernel
   takes its result as an argument. One float is not such a result:
   `torch.sym_float` of an integer that a host statement computed, which
   PyTorch makes of `masked_fill`'s number inside the loop. The Triton,
   Metal and CuTe backends take the float of the host's integer for it;
-  Pallas, TileIR and FlyDSL print it from the argument, as `main` does on
+  Pallas and TileIR print it from the argument, as `main` does on
   every backend.
 
   ```python
@@ -2185,7 +2082,7 @@ inputs with two seeds, six element layouts and three loop layouts.
   Python adds 2; `x[tile] + math.ceil(s * 2.0)` adds 2 for 3, and
   `if s > 1.0:` in the loop takes the other branch. With an fp64 `x`,
   `x[tile] * s` for `s = 0.1` multiplies by 0.10000000149011612. Measured
-  on a B200 on both backends, on `main` and at this entry's commit.
+  on a B200 on Triton and CuTe, on `main` and at this entry's commit.
   Against eager on 11,032 fp64 values, on both backends, `x * s` differs
   in all but 7 elements and `x + s` in 9,284; on CuTe `s ** x` differs in
   6,430 and `x ** s` in 9,015 (the Triton backend refuses a float power by
@@ -2206,24 +2103,42 @@ inputs with two seeds, six element layouts and three loop layouts.
   numbers; a rounding was not in a Pallas kernel there
   (`x[tile] + math.ceil(s)` added `s`). Nothing ran on a TPU.
 
-  A rounding of a quotient of float scalars (`math.floor`, `math.ceil`,
-  `math.trunc` or `round` of `s / r`, `s / 0.1`, `0.7 / r` or `n / s`)
-  shows the float32 at ordinary arguments: float32's `0.7 / 0.1` is 7.0,
-  which Python's quotient is below, so `x[tile] + math.trunc(s / r)` for
-  `s = 0.7` and `r = 0.1` adds 7 where Python adds 6. Triton's kernel
-  adds 7, on `main` and at this entry's commit (in Triton's CPU
-  interpreter, libdevice's calls computed with numpy).
+  Triton and TileIR now round a direct quotient of host
+  arguments in Python. For example, `math.trunc(s / r)` for `s = 0.7`
+  and `r = 0.1` gives 6. A float32 division would give 7.0. A plain
+  float argument still crosses the launch boundary in fp32.
+
+  TileIR also rounds a plain host argument before launch.
+  A device operand keeps the division on the device. In TileIR code
+  run in Triton's CPU interpreter, with eight fp32 ones and width 4,
+  `x[tile] + math.trunc(s / (tile.begin + 1))` gives 2 in the first
+  tile for `s = 1 - 2**-30`, where Python gives 1. With `math.ceil`
+  and `s = 1 + 2**-30`, it gives 2 for 3. At 003ebefee TileIR emitted
+  a call to libdevice for truncation that its compiler could not lower.
+  No native TileIR run.
+
+  FlyDSL passes the original double as `fx.Float64`. For the same
+  device quotients with `x[tile, :]` and four rows of 256 elements,
+  `fmath.trunc` and `fmath.ceil` receive the quotient before conversion
+  to the tensor's dtype. At 003ebefee both roundings were refused.
+  A floor of a residual float quotient is still refused on FlyDSL.
+  Checked in generated code and with a stub launcher only.
+
+  The following restrictions describe expressions without ordered
+  tunable arithmetic. CuTe can now round an ordered sum in double
+  precision, though a runtime float argument still arrives in fp32.
+  Pallas and Metal can compute the sum and its rounding before launch
+  when all operands are available on the host.
 
   CuTe, Pallas and Metal compile the roundings that `main` compiles
   there: `math.floor`, `math.ceil` and `math.trunc` of a float scalar
   itself (a float argument, or a float that the host computed), and on
   Pallas and Metal `math.floor` and `math.ceil` of a remainder of two
   float scalars. `main` dropped such a rounding and computed with the
-  unrounded scalar; it is applied now, to the float32 argument. Two
-  truncations compile at both trees without being one
-  (`scalar-truncation-rewritten-before-lowering`): `math.trunc` of a
-  quotient of int arguments, and on Pallas and Metal of a remainder of
-  float scalars. Every other rounding that reaches a printer there
+  unrounded scalar; it is applied now, to the float32 argument.
+  Truncation of an integer quotient or a float remainder of host
+  arguments now takes place in Python before launch on all three.
+  Every other rounding that reaches a printer there
   (`math.floor`, `math.ceil`, `math.trunc` or `round`) ended in an
   error on `main` (Inductor's Triton text: a `NameError` for
   `triton_helpers`, `libdevice` or `tl_math` when a Pallas or a CuTe
@@ -2236,16 +2151,16 @@ inputs with two seeds, six element layouts and three loop layouts.
   and `math.ceil` of a quotient of ints, and `round` of any operand.
   Metal is read from its code; nothing ran on a Metal device.
 
-  This paragraph is a PyTorch that takes the rounding of an integer
-  symbol for the integer. Under one that keeps that rounding, `main`
-  dropped none and every rounding there ended in the error of Inductor's
-  text; each is refused by name, the rounding of a float scalar itself
-  among them, so that no kernel reaches this gap there that did not
-  compile on `main`.
+  The preceding CuTe, Pallas and Metal cases use a PyTorch that takes
+  the rounding of an integer symbol for the integer. With a PyTorch that
+  keeps the rounding, every such rounding left to the printer used
+  Inductor's Triton text on `main` and failed. It is now refused by name.
 - Since: on `main` when this entry was added.
 - Why deferred: The scalar argument type is part of every kernel's launch
   signature and caches, so a double changes the generated code of every
-  kernel with a float argument. Pallas traces with JAX's 64-bit mode off.
+  kernel with a float argument. A tile offset varies within a launch,
+  so lifting a host-only quotient cannot fix these device divisions.
+  Pallas traces with JAX's 64-bit mode off.
 - Pinned by: none for the values. The refusals: `test/test_pallas.py`
   (`test_a_scalar_function_without_a_pallas_form_is_refused`),
   `test/test_host_scalar_expressions.py`
@@ -2253,63 +2168,43 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_scalar_printer.py`
   (`test_a_rounding_that_was_triton_text_stays_refused`, CuTe), each
   with the roundings of `helion/_testing/host_scalars.py`
-  (`REFUSED_ROUNDINGS`).
+  (`REFUSED_ROUNDINGS`). The TileIR device rounding forms are covered
+  in `test/test_host_scalar_expressions.py` by
+  `test_tileir_rounds_device_scalars_without_libdevice`.
 
-## scalar-truncation-rewritten-before-lowering
+## conditional-scalar-errors-without-a-device-trap
 
-- Area: `math.trunc` and `torch.sym_int` of an int quotient or a float
-  remainder of kernel arguments, every backend that compiles them.
-- What is wrong: PyTorch rewrites the truncation before a Helion printer
-  sees it. With int arguments `n`, `m` and float arguments `s`, `r`,
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] + math.trunc(n / m)
-  ```
-
-  computes the floor division. For `n = -7`, `m = 3` it adds -3 where
-  Python adds -2, and with float64 `x` in Triton's interpreter alone, for `n =
-  2**54 - 1`, `m = 2` it adds
-  9007199254740991 for 9007199254740992. `ShapeEnv.simplify` replaces the
-  atom,
-
-  ```python
-  # TruncToInt(IntTrueDiv(a,b)) == FloorDiv(a, b)
-  trunc_replacements[atom] = FloorDiv(base, divisor)
-  ```
-
-  which works for an exact nonnegative quotient but fails for a negative
-  fractional quotient.
+- Area: invalid scalar arithmetic reached only under device control
+  on Pallas and Metal.
+- What is wrong: a taken branch can return a value instead of raising
+  for division by zero. This example uses eight fp32 ones in Pallas
+  interpret mode.
 
   ```python
   for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] + math.trunc(s % r)
+      if x[0] > 0:
+          out[tile] = x[tile] + math.trunc(n / m)
+      else:
+          out[tile] = x[tile]
   ```
 
-  adds the remainder itself, 1.5 where Python adds 1 for `s = 7.5`,
-  `r = 2.0`. `TruncToInt.eval` returns its operand,
-
-  ```python
-  if number.is_integer is True and not number.is_Float:
-      return number
-  ```
-
-  because `PythonMod` declares `is_integer = True`. Measured on the CPU in
-  Triton's interpreter and under `pallas-interpret`, with nothing on a GPU.
-  A PyTorch whose `TruncToInt.eval` lacks that test keeps the remainder's
-  truncation.
-- Since: on `main` when this entry was added.
-- Why deferred: The wrong step is in PyTorch. Helion would have to keep the
-  quotient atom from `ShapeEnv.simplify` and intercept `math.trunc` in type
-  propagation and tracing with a rounding function of its own, which
-  changes generated code on four backends.
-- Pinned by: `test/test_host_scalar_expressions.py`
-  (`test_pytorch_rewrites_two_truncations_of_scalars`, the two
-  rewrites on PyTorch's functions;
-  `test_a_truncation_that_pytorch_rewrites_computes_another_number`,
-  the two kernels' code run in Triton's CPU interpreter; under a
-  PyTorch that keeps the truncation of a remainder both pin that the
-  truncation is there).
+  With `n = 7, m = 0` this returned -1 at 003ebefee. After lifting the
+  quotient it returns 1 because the wrapper substitutes zero for the
+  failed operation. Both versions return the input for negative ones,
+  as required when the branch is skipped. A host-decidable guard such
+  as `if n > 0` now raises on the taken path. Metal generated a device
+  integer division at 003ebefee. Its wrapper now uses the same
+  placeholder where reach is unknown.
+  Only the Pallas case was executed.
+- Since: Reproduced on Pallas at 003ebefee and 5419b83c6 on main.
+- Why deferred: these backends have no device trap for the scalar
+  check. Raising before launch breaks the skipped path. Reporting
+  the failure only when reached needs backend error handling or
+  a device status buffer and synchronization with the host.
+- Pinned by: none for a taken invalid device branch. The skipped paths
+  are covered by `test_scalar_quotients_under_control_flow` in
+  `test/test_pallas.py` and `test_metal_can_skip_an_invalid_division` in
+  `test/test_host_scalar_expressions.py`.
 
 ## integer-alpha-intermediate-overflow
 
@@ -2349,139 +2244,29 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## int-quotient-divided-in-float32
 
-- Area: true division of two int scalars in device code and what reads it,
-  Triton backend.
-- What is wrong: Triton divides two ints in float32, where Python's
-  quotient is a double. With int arguments `n` and `m`,
+- Area: Triton scalar true division with an operand that the device
+  computes, such as a loop offset. Quotients of host integer arguments
+  now use Python division before launch.
+- What is wrong: in Triton's CPU interpreter with eight float64 ones,
+  both at 003ebefee and after the host quotient fix,
 
   ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] + math.floor(n / m)
+  for tile in hl.tile(x.size(0), block_size=4):
+      out[tile] = x[tile] * (tile.begin / 3)
   ```
 
-  adds 16777216 for `n = 2**24 + 1`, `m = 1` where Python adds 16777217.
-  Of six roundings on 23 input pairs, 76 agree with Python, 56 disagree and 6
-  raise.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] * (n / m)
-  ```
-
-  With a float64 `x` and `n = 7`, `m = 3` this multiplies by
-  2.3333332538604736 where Python has 2.3333333333333335. Both were
-  measured in Triton's CPU interpreter, on `main` and at this entry's
-  commit.
-- Since: on `main` when this entry was added.
-- Why deferred: A float64 quotient under a rounding makes right results
-  wrong for ints from `2**53`, beside a float32 argument, and where SymPy
-  folds a sum, a case `dedupe_symints` leaves unguardable. A reader that
-  is no rounding is not known where the quotient is printed.
-- Pinned by: `test/test_host_scalar_expressions.py`
-  (`test_a_float_takes_a_rounding_with_no_integer_in_between`: the text
-  of a rounding of the quotient, Inductor's for `n / 2` as it is:
-  `floor = triton_helpers.rounding_to_int(n / 2, tl.int64, 'floor')`
-  where PyTorch has that helper); none for the reader that is no
-  rounding, and none for the numbers that miss Python's.
-
-## integer-of-a-tunable-sum-rounds-another-number
-
-- Area: an integer or a condition that a device loop computes from a float
-  sum with a tunable that it declares, on every backend that compiles one.
-  Also a float sum in a nested loop that reads such an integer from outside.
-- What is wrong: the code has the number of SymPy's expression, which adds
-  the constants of the sum first. Python adds from left to right.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      h = hl.register_tunable("h", EnumFragment(choices=(-0.3, 0.1)))
-      out[0, tile] = x[tile] * math.ceil(h + 0.1 + 2.2)
-      v = x[tile]
-      if h + 0.1 + 2.2 > 2.0:
-          v = v + 1
-      out[1, tile] = v
-  ```
-
-  For `h = -0.3` and an int32 `x` of ones, Python has 2 and 1. CuTe and
-  Triton store 3 and 2 on a GB300. By CuTe's code, `x[n]` and `hl.tile(n)`
-  for that `n` read element 3 and three elements. A float that the loop
-  computes from the integer, as `math.ceil(h + 0.1 + 2.2) + 0.5`, is right.
-  In a nested loop that has the integer from outside it is right only if
-  the outer loop computes the same sum. The nested loop has the integer as
-  text, and adds the terms in the order of the text, also where the integer
-  itself is right.
-
-  ```python
-  for row in hl.tile(x.size(0)):
-      g = hl.register_tunable("g", EnumFragment(choices=(0.4, 0.2)))
-      n = hl.register_tunable("n", EnumFragment(choices=(3, 5)))
-      whole = math.floor(n * 0.29 * 100)
-      for column in hl.tile(x.size(1)):
-          out[row, column] = x[row, column] * ((g + whole) + g)
-  ```
-
-  For `n = 3` and an fp64 `x` of ones, Python has 86.80000000000001, with
-  86 for the integer. CuTe has the 86 and stores 86.8 on a GB300. A wrong
-  integer also changes a sum that it drops out of, as in
-  `(whole + g) - whole` with `whole = math.floor((h + 1.0) - h) + n`.
-- Since: on `main` when this entry was added.
-- Why deferred: the code has such an integer in many places, and each one
-  prints the expression by itself: the range of a loop, an index, a
-  condition, an exponent. To correct one of them alone would give one name
-  two numbers. A nested loop does not know which operation of the outer
-  loop made the integer, and two of them can have one expression.
-- Pinned by: none.
-
-## float-sum-with-an-argument-adds-in-another-order
-
-- Area: a float sum of tunables that a device loop declares and of a scalar
-  argument of the kernel, on CuTe and on Triton where the consumer is
-  narrower than fp64 or the graph does not expose the terms as constants
-  and kernel arguments. Other backends were not checked.
-- What is wrong: the code adds the terms in the order that SymPy prints
-  them, and `h + h` as `2 * h`. Python adds from left to right.
-
-  ```python
-  def scale(x: torch.Tensor, out: torch.Tensor, m: int):
-      for row in hl.tile(x.size(0)):
-          h = hl.register_tunable("h", EnumFragment(choices=(0.1, 0.7)))
-          g = hl.register_tunable("g", EnumFragment(choices=(-1.1, 0.4)))
-          out[row, :] = x[row, :] * (((h + g) + h) + m)
-  ```
-
-  For `m = 1` and an fp64 `x` of ones, Python has 0.09999999999999998.
-  CuTe stores 0.09999999999999987 on a GB300. Triton now replays this
-  sum in source order for an fp64 consumer. Where Triton still prints
-  the symbolic expression, it can both reorder the terms and read the
-  tunables in fp32 alongside a runtime argument. A float argument itself
-  still reaches the device in fp32 (`float-arguments-read-as-fp32`).
-- Since: on `main` when this entry was added.
-- Why deferred: replaying these sums for CuTe and narrower Triton
-  consumers would change the generated arithmetic and its precision.
-  When tracing folds terms away, the graph has already lost their order.
-- Pinned by: `test/test_triton_float_tunable_fp64.py` checks the corrected
-  fp64 sum with a runtime integer.
-
-## float-sum-without-its-tunable-folded
-
-- Area: a float sum in which a tunable that the device loop declares
-  cancels, on every backend that compiles one.
-- What is wrong: the code has the number that SymPy's expression has
-  without the tunable. Python adds the numbers of the config.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      h = hl.register_tunable("h", EnumFragment(choices=(0.3, 0.7)))
-      out[tile] = x[tile] * ((h + 0.1) - h)
-  ```
-
-  For `h = 0.3` Python has 0.10000000000000003. CuTe and Triton multiply an
-  fp64 `x` by 0.1 on a GB300.
-- Since: on `main` when this entry was added.
-- Why deferred: such a sum is a constant to PyTorch, whose trace puts its
-  number into the graph and keeps no node for the sum. Helion would have to
-  trace the arithmetic of floats by itself.
-- Pinned by: none.
+  produces 1.3333333730697632 in the second tile instead of Python's
+  1.3333333333333333. The generated `offset_0 / 3` divides in fp32.
+  With `(tile.begin + 2**24 + 1) / 1` the first tile gets 16777216
+  instead of 16777217.
+- Since: reproduced on `origin/main` at 003ebefee.
+- Why deferred: a loop offset varies within a launch. A correct device
+  implementation needs to preserve integer bits beyond 2**53 before
+  rounding the quotient and choose precision at each scalar and tensor
+  use. Casting both inputs to double misses `(2**53 + 1) / 3`.
+  Widening every use also changes fp32 comparisons and the cost of
+  device loops. This needs a device lowering and measurements of its own.
+- Pinned by: none for these device values.
 
 ## float-sum-of-an-int-quotient-folded
 
@@ -2498,27 +2283,49 @@ inputs with two seeds, six element layouts and three loop layouts.
       )
   ```
 
-  The kernel floors the quotient and adds 1 where Python adds 2 for
-  `n = 3`, `m = 2`. Triton's code has no constant. Without `floor` the
-  multiplier is 1.5 where Python has 2.0, in Triton's CPU interpreter,
-  CuTe's thread simulator and `pallas-interpret`. Metal's code was read,
-  not run. A float argument in place of `n / m` keeps Python's number.
+  For `n = 3`, `m = 2`, Python adds 2. On CuTe and Pallas where the
+  rounded form compiles by folding to `FloorDiv(n, m)`, it adds 1.
+  A build that retains `FloorToInt(IntTrueDiv(n, m))` can instead refuse
+  that rounding (observed in CuTe and Pallas code generation with
+  PyTorch 2.17 on f3c015dc0 and after the host division fix).
+  Without `floor`, CuTe's thread simulator and pallas-interpret give
+  1.5 for 2.0. Metal's code was read without running it. Triton now
+  evaluates this host quotient and both additions in order. A float
+  argument in place of `n / m` keeps Python's number.
 
-  A sum with a grid index folds the same way, alone or with a tunable:
+  A sum with a grid index alone folds the same way.
 
   ```python
   for i in hl.grid(8):
-      h = hl.register_tunable("h", EnumFragment(choices=(-0.3, 0.1)))
-      out[i] = i + ((h + 9007199254740992.0) - 9007199254740988.0)
+      out[i] = (i + 9007199254740992.0) - 9007199254740988.0
   ```
 
-  With `h = -0.3` and an fp64 `out`, Python has 4.0 in row 0. On a B200,
-  CuTe and Triton store 3.700000047683716.
+  In Triton's CPU interpreter and CuTe's thread simulator with an fp64
+  `out`, row 1 holds 5.0 where Python has 4.0. The variant
+  `i + ((h + 9007199254740992.0) - 9007199254740988.0)` with a device
+  tunable `h = -0.3` now gives `i + 4.0` in both and in
+  `pallas-interpret` with an fp32 output. The config settles the
+  difference before it meets the index.
+
+  On targets without fp64 the index itself can still participate in
+  the fold. In the same loop, use
+  `g = hl.register_tunable("g", EnumFragment((9007199254740992.0, 0.25)))`
+  and `out[i] = (i + g) - g`. For the first choice Python has 0.0 at
+  row 1. On `origin/main` at b64e13b2b and here, `pallas-interpret`
+  gives 1.0. Metal's generated shader also stores the index. With
+  `g = 33554432.0`, folding preserves the correct 1.0 while evaluating
+  both steps in fp32 would give 0.0.
 - Since: on `main` when this entry was added.
-- Why deferred: the fold is SymPy's, on PyTorch's symbolic float, so
-  Helion has no local correction. Keeping Python's rounding needs a value
-  for each float operation of a device loop, on every backend.
-- Pinned by: none.
+- Why deferred: a device quotient or plain grid index still follows
+  PyTorch's symbolic shape arithmetic. Preserving the float steps there
+  also requires lowering the runtime operands in the right precision.
+  A device index cannot be evaluated in the Python launch wrapper.
+  Targets without fp64 would need to emulate double arithmetic there.
+- Pinned by: `test_grid_index_added_to_ordered_tunable_difference` in
+  `test/test_config_selected_float.py` checks the fixed tunable variant.
+  `test_grid_index_and_config_subexpression_without_fp64` checks that
+  variant and the smaller cancelling constant on Pallas. None for the
+  plain grid, large cancelling constant or quotient.
 
 ## pallas-root-loop-bound-of-one-element
 
@@ -3096,26 +2903,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test/test_loop_symbol_bool.py::test_a_bool_of_no_loop_symbol_is_not_refused`
   holds that conversions of a bool of an argument, of a size and of a
   block size bind; none for the numbers.
-
-## symbolic-bool-value-takes-float-comparisons-as-complementary
-
-- Area: scalar tracing, every backend. A symbolic bool that compares a
-  float and is negated or combined with its opposite comparison.
-- What is wrong: sympy takes `a > 5.0` and `a <= 5.0` as each other's
-  negation, but a NaN makes both false. With `a = NaN` in a tile loop,
-  `x[tile] + (not (a <= 5.0))` beside `x[tile] + (a > 5.0)` adds 0 where
-  Python adds 1. `(a > 5.0) ^ True` and `torch.sym_not(a > 5.0)` also add
-  0 for 1, and `(a > 5.0) | (a <= 5.0)` adds 1 for 0. Measured in Triton's
-  CPU interpreter and under pallas-interpret. CuTe was not run. Every
-  other float is right. A `while` test and `NumericType.known_equal` are
-  affected by code reading only.
-- Since: on `main` when this entry was added.
-- Why deferred: the value is built in many places (`_not`, `_and`, `_or`,
-  `_eval_unary_impl`, `_eval_binary_op`, `_bool_op`, called functions). An
-  `Eq(b, False)` predicate fixed only Python's `not` forms. A full fix
-  redesigns how device code reads a symbolic bool and changes generated
-  code.
-- Pinned by: none.
 
 ## lower-rank-operand-placed-at-the-first-dim-of-its-size
 
@@ -4175,21 +3962,30 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## int-of-a-negative-symbolic-quotient-floors
 
-- Area: tracing of scalars, every backend, `int()` of a true division of
-  a symbolic integer by an integer with a negative, non-integer quotient.
-- What is wrong: Python's `int()` truncates toward zero, and the kernel
-  computes the floor. Inside
-  `for tile in hl.tile(x.size(0), block_size=4):`,
-  `out[tile] = x[tile] + int((-tile.block_size) / 3)` adds -2 where
-  Python adds -1, in Triton's CPU interpreter with int32 elements.
-  PyTorch's `ShapeEnv.simplify` replaces
-  `TruncToInt(IntTrueDiv(-s, 3))` by `FloorDiv(-s, 3)` without asking
-  for the quotient's sign.
-- Since: on `main` when this entry was added.
-- Why deferred: the rewrite and the operations are PyTorch's (2.13, 2.14
-  and the 2.16 development build), so the fix belongs there. Avoiding it
-  here means recognizing the pattern in the typing of every scalar
-  expression, for every backend.
+- Area: a symbolic truncation of a scalar integer quotient whose sign
+  depends on a device loop coordinate. The original `int()` cases with
+  host arguments or a block width, including
+  `int((-tile.block_size - 1) / 3)`, now truncate toward zero.
+- What is wrong: the symbolic conversion still floors a quotient
+  computed from a loop offset. With eight ones,
+
+  ```python
+  for tile in hl.tile(x.size(0), block_size=4):
+      out[tile] = x[tile] + math.trunc((tile.begin - 5) / 3)
+  ```
+
+  the two tiles hold -1 and 0 instead of 0 and 1 in Triton's CPU
+  interpreter and CuTe's thread model, both at 003ebefee and after
+  the host division fix. PyTorch's `ShapeEnv.simplify` replaces
+  `TruncToInt(IntTrueDiv(a, b))` with `FloorDiv(a, b)`. An explicit
+  Python `int()` of a loop offset is refused at both trees.
+- Since: reproduced on `origin/main` at 003ebefee.
+- Why deferred: a loop coordinate varies within one launch. Its sign
+  can change across tiles. Preserving truncation requires a device
+  operation that survives ShapeEnv simplification on each backend.
+  Integer division itself truncates on Triton and floors on CuTe.
+  Neither implements truncation of Python's rounded double quotient
+  for all 64-bit inputs.
 - Pinned by: none.
 
 ## triton-16-bit-remainder-of-a-range-lost-by-ptxas

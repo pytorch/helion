@@ -6,8 +6,8 @@ scalars once ``cutlass`` and ``cute`` are stood in for: the kernel is called
 once per thread of each block, as the launch would run it.
 
 The stand-ins are Python's own numbers: ``cutlass.Float32`` is ``float``, so
-the arithmetic is in double precision until a store, and ``cutlass.Int32``
-is ``int``, which does not wrap.  They tell which element a statement reads
+the arithmetic is in double precision until a store, and the integer
+types are ``int``, which does not wrap. They tell which element a statement reads
 and writes, and are no check of rounding or overflow.  A vector load
 (``cute.arch.load``, which CuTe's default config makes of two columns of an
 even row stride) and ``cute.arch.sync_threads`` are not stood in for.
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import math
 import operator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -76,6 +77,11 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
                 current["thread"] = thread[::-1]
                 kernel(*tensors)
 
+    def inline_asm(*args: object, asm: str, **kwargs: object) -> None:
+        if asm == "mov.u32 $0, 0; trap;":
+            raise ArithmeticError("device trap")
+        raise NotImplementedError(asm)
+
     tree = ast.parse(source)
     # The stand-ins replace the DSL imports. A global tensor is read
     # from the kernel's actual source module by the generated wrapper.
@@ -84,14 +90,22 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
         for node in tree.body
         if not isinstance(node, (ast.Import, ast.ImportFrom))
         or isinstance(node, ast.Import)
-        and any(name.asname == SOURCE_MODULE for name in node.names)
+        and any(
+            name.asname == SOURCE_MODULE or name.name in ("builtins", "math")
+            for name in node.names
+        )
     ]
     scope: dict[str, object] = {
         "torch": torch,
         "operator": operator,
-        "cutlass": SimpleNamespace(Int32=int, Float32=float, Boolean=bool),
+        "cutlass": SimpleNamespace(
+            Int32=int, Int64=int, Float32=float, Float64=float, Boolean=bool
+        ),
         "cute": SimpleNamespace(
             kernel=lambda function: function,
+            math=SimpleNamespace(
+                ceil=math.ceil, floor=math.floor, trunc=math.trunc, roundeven=round
+            ),
             arch=SimpleNamespace(
                 block_idx=lambda: current["block"],
                 thread_idx=lambda: current["thread"],
@@ -99,6 +113,7 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
         ),
         "_cute_lane_value": lambda value, *lanes: value,
         "_default_cute_launcher": launcher,
+        "_cute_inline_asm_elementwise": inline_asm,
         "_cute_join_cast": lambda value, like, exact=False: value,
         "_cute_python_mod": operator.mod,
     }

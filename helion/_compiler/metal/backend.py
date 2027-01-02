@@ -1321,6 +1321,8 @@ class MetalBackend(Backend):
             return cast_source("bfloat", cast_source("float", expr_str))
         return cast_source(dtype_str, expr_str)
 
+    host_tunable_math = True
+
     def sympy_printer_expr(self, expr: sympy.Expr) -> str:
         from .printer import metal_texpr
 
@@ -1332,9 +1334,10 @@ class MetalBackend(Backend):
 
     def float_rounding_expr(self, rounding: str, operand: str) -> str:
         # MSL's function, without the cast to long of ``metal_texpr``'s
-        # integer rounding: the floor, the ceiling or the truncation
-        # (``round`` is refused when its integer is printed).  ``+ 0.0``
+        # integer rounding. Use ties to even for an ordered sum. +0.0
         # makes a negative zero the +0.0 of the integer.
+        if rounding == "round":
+            rounding = "rint"
         return f"(metal.{rounding}({operand}) + 0.0)"
 
     def thread_index(self, axis: int) -> str:
@@ -2596,11 +2599,19 @@ class MetalBackend(Backend):
     def transform_host_arg(
         self, arg: Argument, host_str: str, tensor_host_args: list[str]
     ) -> str:
-        """A per-tile phased launch's state holds one counter per group."""
+        """Prepare host values for Metal's scalar and phased launch arguments."""
         from ..device_function import DeviceFunction
+        from ..device_function import SymbolArgument
         from ..program_id import _compile_device_str
         from .ticketed_phases import per_tile_state
 
+        if isinstance(arg, SymbolArgument) and any(
+            value is arg and expr.is_Relational
+            for expr, value in DeviceFunction.current()._expr_args.items()
+        ):
+            # A comparison lifted with a quotient is a Python bool.
+            # Metal binds runtime scalars by value as long or float.
+            return f"1 if ({host_str}) else 0"
         if arg.name == self._phase_state:
             cases = self._per_tile_cases(DeviceFunction.current())
             if cases is not None:

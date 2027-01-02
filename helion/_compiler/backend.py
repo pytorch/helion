@@ -1405,12 +1405,58 @@ class Backend(abc.ABC):
         return texpr(expr)
 
     @property
+    def double_tunable_math(self) -> bool:
+        """Whether mixed scalar tunable arithmetic and its joins use fp64."""
+        return False
+
+    # Backends without int64 keep runtime roundings floating on device.
+    host_tunable_roundings_as_float: bool = False
+
+    @property
+    def host_tunable_math(self) -> bool:
+        """Evaluate uniform tunable expressions ahead of an fp32 launch."""
+        return False
+
+    @property
     def integer_quotient_truncates(self) -> bool:
         """Whether ``a // b`` of two integer scalars in this backend's device
         code rounds toward zero where Python floors: the two differ for a
         negative quotient that is no integer (``-3 // 2`` is -1 and not
         -2).  Triton's does; the CuTe DSL's floors."""
         return False
+
+    @property
+    def _lift_host_division(self) -> bool:
+        """Compute integer / and floating // in the Python wrapper."""
+        return False
+
+    @property
+    def _checks_scalar_errors(self) -> bool:
+        """Whether a compile-time flag can guard a device precondition."""
+        return False
+
+    def _scalar_error_check(self, fn: DeviceFunction, failure: str) -> str | None:
+        """Device statement reporting a failed scalar operation at its read."""
+        if not self._checks_scalar_errors:
+            return None
+        failed = fn.new_var("scalar_failed")
+        fn.constexpr_arg(failed, failure)
+        error = self.device_error_stmt("invalid scalar arithmetic")
+        return f"if {failed}:\n    {error}"
+
+    @property
+    def _scalar_integer_range(self) -> tuple[int, int]:
+        """The launcher's inclusive lower and exclusive upper integer bounds."""
+        return -(2**63), 2**63
+
+    @property
+    def _rounds_scalars_on_host(self) -> bool:
+        """Round host scalars in Python when device math lacks the operation."""
+        return False
+
+    def _device_scalar_rounding(self, *, rounded: str, operand: str) -> str:
+        """Integer rounding for device-only operands without libdevice."""
+        raise exc.BackendUnsupported(self.name, f"scalar {rounded}")
 
     @property
     def rounds_floats_as_floats(self) -> bool:

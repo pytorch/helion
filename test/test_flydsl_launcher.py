@@ -28,6 +28,9 @@ class TestFlydslLauncher(unittest.TestCase):
         fx = types.ModuleType("flydsl.expr")
         fx.Stream = Mock(return_value="stream")  # pyrefly: ignore[missing-attribute]
         fx.Tensor = object  # pyrefly: ignore[missing-attribute]
+        fx.Int64 = int  # pyrefly: ignore[missing-attribute]
+        fx.Float64 = float  # pyrefly: ignore[missing-attribute]
+        fx.Boolean = bool  # pyrefly: ignore[missing-attribute]
         flyc = types.ModuleType("flydsl.compiler")
         flyc.jit = lambda fn: fn  # pyrefly: ignore[missing-attribute]
         flyc.compile = Mock(return_value=None)  # pyrefly: ignore[missing-attribute]
@@ -46,7 +49,24 @@ class TestFlydslLauncher(unittest.TestCase):
             for _ in range(2):
                 self.assertIsNone(launcher.default_flydsl_launcher(kernel, (1,), 1, 2))
             self.assertEqual(compiled_cache, {})
-        self.assertEqual(flyc.compile.call_count, 2)
+            for scalar in (1.0 - 2**-30, 1.0 + 2**-30):
+                launcher.default_flydsl_launcher(kernel, (1,), 1, scalar)
+            for failed in (False, True):
+                launcher.default_flydsl_launcher(kernel, (1,), 1, failed)
+            # The same kernel can take a rounded integer or a whole
+            # float outside int64. Only the argument types change the ABI.
+            launches = [call.args[0] for call in flyc.compile.call_args_list]
+            self.assertIs(launches[0], launches[1])
+            self.assertIsNot(launches[0], launches[2])
+            self.assertIs(launches[2], launches[3])
+            self.assertIsNot(launches[3], launches[4])
+            self.assertIs(launches[4], launches[5])
+            self.assertEqual(launches[0].__annotations__["_a1"], "fx.Int64")
+            self.assertEqual(launches[2].__annotations__["_a1"], "fx.Float64")
+            self.assertEqual(flyc.compile.call_args_list[2].args[2], 1.0 - 2**-30)
+            self.assertEqual(flyc.compile.call_args_list[3].args[2], 1.0 + 2**-30)
+            self.assertEqual(launches[4].__annotations__["_a1"], "fx.Boolean")
+        self.assertEqual(flyc.compile.call_count, 6)
 
     def test_runtime_name_is_the_launcher(self) -> None:
         # Generated and saved FlyDSL code imports the launcher from

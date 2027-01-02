@@ -7,24 +7,19 @@ to emit plain Python operators instead of Triton runtime helpers.  Moved out of
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 from typing import cast
 
+import sympy
 import torch
-from torch.utils._sympy.functions import CeilToInt
-from torch.utils._sympy.functions import FloorToInt
-from torch.utils._sympy.functions import RoundToInt
-from torch.utils._sympy.functions import TruncToInt
 from torch.utils._sympy.printers import PRECEDENCE
 
 from ... import exc
+from ..device_function import DeviceFunction
+from ..host_function import FLOAT_ROUNDINGS
 from ..host_function import HostFunction
 from ..triton.printer import HelionTritonPrinter
 from ..triton.printer import names_triton_module
 from ..triton.printer import refuse_rounding_that_sympy_kept
-
-if TYPE_CHECKING:
-    import sympy
 
 
 def _with_a_positive_zero(rounded: str) -> str:
@@ -40,8 +35,8 @@ def rounding_stays_a_float(value: object) -> bool:
     ``math.ceil``, ``math.trunc`` or ``round`` of a scalar.  Each of them
     stays a float here (``_print_rounding_to_int``, ``_print_RoundToInt``),
     and so does arithmetic over one.  A rounding that a host statement
-    computed is the host's integer, which the kernel takes as an argument:
-    no float.
+    computed is the host's integer. A rounding settled by the config is
+    an integer literal, even in a larger expression like m + ceil(h).
 
     A tensor of integers does not take such a value
     (``codegen.scalar_in_tensor_dtype`` refuses it by name)."""
@@ -50,7 +45,10 @@ def rounding_stays_a_float(value: object) -> bool:
     expr = value._sympy_()
     if expr in HostFunction.current().expr_to_origin:
         return False
-    return expr.has(FloorToInt, CeilToInt, TruncToInt, RoundToInt)
+    if not isinstance(expr, sympy.Expr) or not expr.has(*FLOAT_ROUNDINGS):
+        return False
+    _, resolved = DeviceFunction.current()._resolve_for_config(expr)
+    return isinstance(resolved, sympy.Expr) and resolved.has(*FLOAT_ROUNDINGS)
 
 
 class HelionPallasPrinter(HelionTritonPrinter):
@@ -81,8 +79,7 @@ class HelionPallasPrinter(HelionTritonPrinter):
         return _with_a_positive_zero(f"jnp.{rounding}({value})")
 
     def _print_RoundToInt(self, expr: sympy.Expr) -> str:
-        # ``round`` of a scalar: SymPy never dropped it, so it is refused
-        # with the roundings that it kept.
+        # A preserved tunable sum rounds to nearest, ties to even.
         return self._print_rounding_to_int(expr, "round")
 
     def _print_FloorDiv(self, expr: sympy.Expr) -> str:

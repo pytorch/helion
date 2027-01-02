@@ -70,6 +70,9 @@ EXTENT_VALUE = "helion_extent_value"
 # An integer captured from a parent graph, expressed in the original
 # tunables after checking its FX operands before dead code elimination.
 TUNABLE_INTEGER = "helion_tunable_integer"
+# Present only for a rounded scalar with separate signed and floating
+# arguments. True selects the signed one for this capture.
+INTEGER_SCALAR_READ = "helion_integer_scalar_read"
 
 
 def symnode_value(node: torch.fx.Node) -> object:
@@ -92,6 +95,17 @@ def _(state: CodegenState) -> ast.AST:
     host = HostFunction.current()
     origins = host.expr_to_origin
     origin_info = origins.get(sym_expr)
+    if state.fx_node is not None and INTEGER_SCALAR_READ in state.fx_node.meta:
+        # An enclosing scope can already name this symbol with the other
+        # argument type. Select the argument and its check at this read.
+        assert origin_info is not None
+        return expr_from_string(
+            state.device_function.lift_scalar_arg(
+                sym_expr,
+                origin_info.origin,
+                floating_read=not state.fx_node.meta[INTEGER_SCALAR_READ],
+            )
+        )
     # A nested graph can import a scalar registered in an outer device loop.
     # It has config provenance, but no replayable host origin. Preserve its
     # selected value and Python type instead of inventing a runtime argument.
@@ -765,6 +779,28 @@ def _(state: CodegenState) -> ast.AST:
     varname = state.codegen.tmpvar(
         prefix=value.id if isinstance(value, ast.Name) else "new_var"
     )
+    # A bare float assigned to a temporary already becomes fp32 in
+    # Triton's frontend. Give a widened carry its width on first use.
+    if (
+        state.fx_node is not None
+        and isinstance(scalar := state.fx_node.meta["val"], torch.SymFloat)
+        and scalar.node.expr in HostFunction.current().compiler_state.double_joins
+    ):
+        from .._compiler.inductor_lowering import config_scalar_value
+        from .._compiler.inductor_lowering_extra import reads_a_carried_value
+
+        backend = CompileEnvironment.current().backend
+        source = state.fx_node.args[0]
+        graphs = state.device_function.graph_infos()
+        if isinstance(source, torch.fx.Node) and not reads_a_carried_value(
+            source, graphs
+        ):
+            # Even a literal can have been stored in an fp32 temporary
+            # earlier (e.g. a unary minus or another branch read it).
+            resolved = config_scalar_value(source, state.config, graphs)
+            if isinstance(resolved, float):
+                value = expr_from_string(backend.scalar_literal_expr(resolved))
+        value = expr_from_string(backend.full_expr([], "{x}", torch.float64), x=value)
     state.add_statement(statement_from_string(f"{varname} = {{expr}}", expr=value))
     return create(ast.Name, id=varname, ctx=ast.Load())
 

@@ -290,7 +290,17 @@ def register_tunable(name: str, fragment: ConfigSpecFragment) -> int | float | b
     augmented assignments. ``torch.where`` is supported when its traced scalar
     conversion retains the selected value's promoted dtype. Config-local typing
     preserves integer selections without promoting the whole domain to floating point.
-    Other cross-type uses, including scalar expressions such as ``round(value)``,
+    In supported pointwise expressions, a float selection keeps the order of
+    scalar additions, subtractions, multiplications and unary signs even when
+    the default is an integer. On CuTe and on Triton targets with double
+    precision, mixed runtime and tunable float arithmetic can use double
+    precision through branches and loops. Runtime float arguments still
+    arrive in fp32. Pallas, Metal and Triton targets without double precision
+    can evaluate these operations on host scalars and selected values in the
+    Python wrapper, including a final rounding or comparison. Arithmetic that
+    needs a device value, such as a grid index, retains the target's precision
+    limits and can still simplify algebraically.
+    Other cross-type uses, including scalar calls such as ``round(value)``,
     local helpers capturing a selected value, type-changing loop carries and
     unsupported device control flow, raise
     ``TypeInferenceError`` instead of reusing the default's tensor casts. Use a

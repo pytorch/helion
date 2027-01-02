@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import functools
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
+from torch._dynamo.convert_frame import compile_lock
 from torch.fx.experimental.sym_node import SymNode
 from torch.fx.node import map_arg
 
@@ -24,6 +26,7 @@ from .compile_environment import CompileEnvironment
 from .inductor_lowering import PointwiseLowering
 from .inductor_lowering import SympyExprLowering
 from .inductor_lowering import prepare_added_node_lowering
+from .scalar_expressions import preserve_float_operations
 from .type_info import CallableType
 from .type_info import LiteralType
 from .type_info import NestedFunctionType
@@ -548,6 +551,7 @@ def specialize_selected_tunable_types(
         return
     if func.backend_rewrote_ast:
         _refuse("a backend-rewritten source")
+    float_symbols = {expr for expr, kind in selected.items() if kind is float}
     named_types = _prove_source(func, selected)
 
     def ordered_scalar_type(origin: object) -> type[int | float | bool] | None:
@@ -588,11 +592,39 @@ def specialize_selected_tunable_types(
     visited: set[int] = set()
     where_casts: list[tuple[torch.fx.Node, torch.fx.Node]] = []
 
+    integer_ops = func.compiler_state.retypable_integers
+
+    @functools.cache
+    def replay_integer(node: SymNode) -> torch.SymInt | torch.SymFloat | int:
+        """Replay a nested graph's integer capture with the selected types.
+
+        Use the original subtraction. Rebuilding it from SymPy's addition
+        would negate an integer before promoting it, overflowing at INT_MIN.
+        """
+        if isinstance(node.constant, int):
+            return node.constant
+        if node.expr in float_symbols:
+            return torch.SymFloat(SymNode(node.expr, env.shape_env, float, hint=None))
+        if node not in integer_ops or node.expr.free_symbols.isdisjoint(float_symbols):
+            return torch.SymInt(node)
+        name, left, right = integer_ops[node]
+        if right is None:
+            operand = replay_integer(left)
+            return -operand if name == "neg" else +operand
+        operation = {"add": operator.add, "sub": operator.sub, "mul": operator.mul}[
+            name
+        ]
+        return operation(replay_integer(left), replay_integer(right))
+
     def signature(value: object) -> object:
         if isinstance(value, torch.Tensor):
             return type(value), value.dtype, tuple(value.shape), tuple(value.stride())
         if isinstance(value, (tuple, list)):
             return type(value), tuple(map(signature, value))
+        if isinstance(value, torch.SymFloat):
+            # Promotion may still produce a float while the expression
+            # it reads has changed from integer to float arithmetic.
+            return type(value), value.node.expr
         return type(value)
 
     def update(node: torch.fx.Node, value: object) -> None:
@@ -619,6 +651,15 @@ def specialize_selected_tunable_types(
             original = node.meta.get("val")
             if isinstance(original, _SCALARS):
                 expression = original._sympy_()
+                if (
+                    node.target is _tracing_ops._get_symnode
+                    and isinstance(original, torch.SymInt)
+                    and original.node in integer_ops
+                    and not expression.free_symbols.isdisjoint(float_symbols)
+                    and expression not in func.expr_to_origin
+                ):
+                    update(node, replay_integer(original.node))
+                    continue
                 if expression not in selected:
                     origin = func.expr_to_origin.get(expression)
                     if origin is not None:
@@ -686,6 +727,10 @@ def specialize_selected_tunable_types(
                     operator.truediv,
                     operator.neg,
                     operator.pos,
+                    # Inserted by PyTorch for an integer default beside
+                    # a float operand. Explicit calls still need the
+                    # normal source proof above.
+                    torch.sym_float,
                 )
                 and isinstance(original, _SCALARS)
                 and isinstance(node.meta.get("lowering"), SympyExprLowering)
@@ -809,8 +854,11 @@ def specialize_selected_tunable_types(
             prepare_added_node_lowering(graph, node)
         return False
 
-    for root_id in func.device_ir.root_ids:
-        walk(root_id)
+    # Arithmetic that was integral in the original trace now needs the
+    # same operation ordering as a tunable with a float default.
+    with compile_lock, preserve_float_operations(env):
+        for root_id in func.device_ir.root_ids:
+            walk(root_id)
     for scalar_node, tensor_node in where_casts:
         assert isinstance(scalar_node.args[0], torch.fx.Node)
         selected_scalar = value(scalar_node.args[0])

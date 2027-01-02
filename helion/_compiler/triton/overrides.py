@@ -31,6 +31,8 @@ from ..inductor_lowering_extra import int_past_a_double
 from ..inductor_lowering_extra import keeps_negative_nan_literal
 from ..inductor_lowering_extra import scalar_operation_args
 from ..inductor_lowering_extra import value_before_copies
+from ..scalar_expressions import OrderedFloat
+from ..scalar_expressions import mixed_tunable_float
 from .backend import _FP8
 
 if TYPE_CHECKING:
@@ -251,7 +253,14 @@ def _config_expression(
                 if isinstance(value, torch.SymFloat):
                     # A runtime float can cross the same rounding boundary
                     # as the config value. Read its original bits too.
-                    if arg is not None and has_rounding(source):
+                    if arg is not None and (
+                        expr in fn.quotient_arguments
+                        or has_rounding(source)
+                        or (
+                            isinstance(number := source.meta.get("val"), torch.SymFloat)
+                            and mixed_tunable_float(number.node.expr)
+                        )
+                    ):
                         arg_value = expr_from_string(fn.scalar_double(arg.host_str()))
                     else:
                         arg_value = expr_from_string(
@@ -275,6 +284,20 @@ def _config_expression(
             rounded = expression(node.args[0])
             if rounded is None:
                 return None
+            # A config-only sum is already a Python double. Use the same
+            # integer as the loop bound or index instead of rounding again
+            # inside the kernel.
+            if (literal := rounded.float_literal()) is not None and math.isfinite(
+                literal
+            ):
+                assert callable(node.target)
+                number = node.target(literal)
+                if node is source and not integer_result:
+                    return expression(float(number))
+                if -(2**63) <= number < 2**63:
+                    return _ScalarExpression(
+                        expr_from_string(f"tl.full([], {number}, tl.int64)"), False
+                    )
             result = expr_from_string(
                 f"(libdevice.{rounding}(tl.cast({{x}}, tl.float64)) + 0.0)",
                 x=rounded.materialize(fn, dtype),
@@ -441,6 +464,30 @@ def config_float_operands(
             continue
         if dtype is None:
             continue
+        if (
+            fn.quotient_arguments
+            and isinstance(val, torch.SymFloat)
+            and (
+                dtype is torch.float64
+                or (
+                    is_integer_dtype(dtype)
+                    and device_supports_fp64(CompileEnvironment.current().device)
+                )
+            )
+        ):
+            # A Python float argument normally arrives as fp32. Ship the
+            # original double to fp64 consumers and integer conversions.
+            # Narrow math and loop carries keep their usual scalar type.
+            original = value_before_copies(source, fn)
+            if original is not None and isinstance(
+                number := original.meta.get("val"), torch.SymFloat
+            ):
+                argument = fn.quotient_arguments.get(number._sympy_())
+                if argument is not None:
+                    replacements[source] = expr_from_string(fn.scalar_double(argument))
+                    continue
+        if not CompileEnvironment.current().tunable_values:
+            continue
         rounded = has_rounding(source)
         if not rounded and (
             isinstance(val, torch.SymInt) or dtype not in (torch.float32, torch.float64)
@@ -449,6 +496,14 @@ def config_float_operands(
         # The rounding selects an integer before the tensor's dtype
         # matters. Even an int8 or fp32 consumer needs the fp64 product.
         work = torch.float64 if rounded else dtype
+        if (
+            work is torch.float64
+            and val.node.expr.has(OrderedFloat)
+            and CompileEnvironment.current().backend.host_tunable_math
+        ):
+            # Replaying the wrapper's rounding in fp64 would require
+            # instructions that this target does not have.
+            continue
         scalar = _config_expression(
             source, fn, work, has_rounding, integer_result=not dtype.is_floating_point
         )
@@ -457,6 +512,7 @@ def config_float_operands(
             # constexpr names explicit since their values can vary.
             if (
                 dtype is torch.float32
+                and not rounded
                 and (literal := scalar.float_literal()) is not None
                 and 2.0**-126 <= abs(literal) <= torch.finfo(torch.float32).max
             ):
