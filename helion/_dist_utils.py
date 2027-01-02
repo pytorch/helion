@@ -19,6 +19,9 @@ from torch.utils._pytree import tree_leaves
 
 import helion
 from helion import exc
+from helion._process_state import keep_synced_seed
+from helion._process_state import random_here
+from helion._process_state import synced_seed_here
 
 T = TypeVar("T")
 
@@ -212,22 +215,29 @@ class SeedEnsemble:
         the initial seed.
 
         This method instead re-initialize the seed by incrementing the
-        initial seed by 1
+        initial seed by 1, in a search the last seed of that search
         """
-        seed = torch.initial_seed()
-        return SeedEnsemble(
-            seed + 1,
-            seed + 1,
-        )
+        seed = SeedEnsemble._seed_after(1)
+        return SeedEnsemble(seed, seed)
+
+    @staticmethod
+    def _seed_after(steps: int) -> int:
+        """Behind that of PyTorch, or behind the last one of the search that this thread
+        runs: another search can have set that of PyTorch since."""
+        seed = synced_seed_here()
+        last = torch.initial_seed() if seed is None else seed
+        return (last + steps) % 2**64  # (PyTorch takes no larger one.)
 
     @staticmethod
     def set_seeds(seeds: SeedEnsemble) -> None:
         torch.manual_seed(seeds.torch_seed)
         random.seed(seeds.py_random_seed)
+        random_here.seed(seeds.py_random_seed)
+        keep_synced_seed(seeds.torch_seed)
 
     @classmethod
     def update_seeds_with_rank(cls) -> None:
-        seed = torch.initial_seed() + 1 + dist.get_rank()
+        seed = cls._seed_after(1 + dist.get_rank())
         cls.set_seeds(SeedEnsemble(seed, seed))
 
 

@@ -19,6 +19,8 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.triton.backend import TritonBackend
+from helion._process_state import temporary_cache_directory
+from helion._process_state import variable_here
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
@@ -1832,14 +1834,18 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
         case.settings.autotune_baseline_fn = lambda *args: None
         provider, _ = self._make_provider([case], relative_to="baseline")
         windows: list[tuple[int, int]] = []
+        variable = "THE_CACHE_DIR_OF_A_BACKEND"
 
         def do_bench(fn: object, *, warmup: int, rep: int, **kwargs: object) -> float:
             windows.append((warmup, rep))
+            # What the function compiles goes to the cache of the user.
+            self.assertIsNone(variable_here(variable))
             return 3.0
 
         with (
             patch.object(benchmark_provider_module, "do_bench", do_bench),
             patch.object(benchmark_provider_module, "CANDIDATE_WINDOW_MS", 37),
+            temporary_cache_directory(variable, "helion_a_test_"),
         ):
             provider.setup()
 

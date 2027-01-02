@@ -26,12 +26,12 @@ from __future__ import annotations
 
 import math
 import operator
-import random
 from typing import TYPE_CHECKING
 from typing import Any
 
 import numpy as np
 
+from .._process_state import random_here as random
 from .differential_evolution import DifferentialEvolutionSearch
 from .effort_profile import DIFFERENTIAL_EVOLUTION_DEFAULTS
 from .surrogate_pattern_search import HAS_ML_DEPS

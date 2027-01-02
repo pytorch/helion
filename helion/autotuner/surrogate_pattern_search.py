@@ -6,13 +6,13 @@ import importlib.util
 import json
 import math
 import operator
-import random
 from typing import TYPE_CHECKING
 from typing import cast
 
 import numpy as np
 
 from .. import exc
+from .._process_state import random_here as random
 from ..runtime.config import _config_key
 from ..runtime.config import _config_value_key
 from ..runtime.config_cache import ConfigCache

@@ -352,6 +352,18 @@ class TestAutotuneHandoff(unittest.TestCase):
             self.assertIs(record, faults)
         self.assertIsNone(_BASELINE_FAULTS.get())
 
+    def test_confirmation_has_the_precompile_mode_of_the_backend(self) -> None:
+        """Also for a search that the application makes, which has ended then."""
+        script = _Script({1: [0.1]})
+        kernel = _Kernel(script)
+        kernel.settings.autotune_precompile = "spawn"
+        backend = _Backend()
+        backend.supports_precompile = backend.supports_parallel_render = lambda: False
+        kernel.config_spec.backend = backend
+        find_handoff(_Search(kernel, [[1]]))
+        modes = {provider.settings.autotune_precompile for provider in script.providers}
+        self.assertEqual((len(script.providers), modes), (4, {None}))
+
     def test_a_compile_failure_does_not_alias_a_faulted_kernel(self) -> None:
         kernel = _Kernel(_Script({}))
         search = _Search(kernel, [])

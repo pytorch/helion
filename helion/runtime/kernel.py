@@ -116,6 +116,7 @@ from .._dist_utils import check_config_consistancy as dist_check_config_consista
 from .._dist_utils import kernel_declares_process_group
 from .._dist_utils import kernel_uses_symm_mem
 from .._logging import LazyString
+from .._process_state import settings_here
 from .._utils import _read_cell
 from .._utils import counters
 from .._utils import eval_guard_source
@@ -8223,9 +8224,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         Retrieve the settings associated with the kernel.
 
         Returns:
-            Settings: The settings of the kernel.
+            Settings: The settings of the kernel. In a search, its own copy of them.
         """
-        return self.kernel.settings
+        return settings_here(self.kernel.settings)
 
     def _keyed_argument(self, position: int) -> Hashable:
         """What the base specialization key of this binding holds of the

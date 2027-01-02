@@ -23,6 +23,7 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
 
 from ... import exc
+from ..._process_state import with_own_settings
 from ..ast_extension import convert
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
@@ -3074,6 +3075,7 @@ class MetalBackend(Backend):
             return "warn"
         return None
 
+    @with_own_settings
     def autotune(
         self,
         bound_kernel: BoundKernel[Any],

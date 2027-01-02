@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Container
-import random
 from typing import TYPE_CHECKING
 from typing import Callable
+
+from .._process_state import random_here as random
 
 if TYPE_CHECKING:
     from .config_fragment import ConfigSpecFragment

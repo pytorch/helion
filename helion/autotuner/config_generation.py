@@ -7,7 +7,6 @@ import functools
 import itertools
 import math
 import operator
-import random
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
@@ -18,6 +17,7 @@ from typing import cast
 import torch
 
 from .._compat import warps_to_threads
+from .._process_state import random_here as random
 from ..exc import AutotuneError
 from ..exc import InvalidConfig
 from ..runtime.config import Config

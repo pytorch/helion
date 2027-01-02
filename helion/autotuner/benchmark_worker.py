@@ -22,6 +22,7 @@ from typing import Callable
 from typing import TypeVar
 import weakref
 
+from .._process_state import with_variables_here
 from .benchmark_prelude import PreludeFailed
 from .benchmarking import steady_graph_dispatch
 from .logger import _exception_attributes
@@ -715,6 +716,7 @@ class BenchmarkWorker:
         accepted = False
         result: list[tuple[SupervisedWorker, Connection]] = []
         errors: list[BaseException] = []
+        target = with_variables_here(_worker_loop)
 
         def launch() -> None:
             connection = None
@@ -723,7 +725,7 @@ class BenchmarkWorker:
                 release_retired_supervisors(timeout=0.0)
                 with worker_pipe() as (connection, child):
                     process = SupervisedWorker(
-                        "spawn", _worker_loop, (self.device,), job_pipe=child
+                        "spawn", target, (self.device,), job_pipe=child
                     )
                     if decided.is_set():
                         return
@@ -804,7 +806,7 @@ class BenchmarkWorker:
         else:
             with worker_pipe() as (parent_connection, child_connection):
                 process = mp.get_context("spawn").Process(
-                    target=_worker_loop,
+                    target=with_variables_here(_worker_loop),
                     args=(child_connection, self.device),
                     daemon=True,
                 )

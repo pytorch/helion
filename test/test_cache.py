@@ -117,7 +117,7 @@ class CapturingSearch(BaseSearch):
     """Search that captures os.environ during autotuning.
 
     Overrides _autotune() (not autotune()) so that BaseSearch.autotune()
-    runs its full setup including patch.dict env overrides.
+    runs its full setup including the environment variables that it sets.
     """
 
     captured_env: ClassVar[dict[str, str | None]] = {}

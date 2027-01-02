@@ -35,6 +35,7 @@ from typing import cast
 
 import torch
 
+from ..._process_state import variable_here
 from .launch_caches import drop_relaunch_state
 from .launch_caches import outside_captures
 from .launch_descriptor import cooperative
@@ -461,7 +462,7 @@ class CompiledCuteLauncher:
         Used by ``finalize_ephemeral_cache``: the artifact written during
         autotuning died with the ephemeral dir, but the compiled module is
         still in memory and ``_cache_file_paths`` resolves the destination
-        from the (now restored) ``CUTE_DSL_CACHE_DIR`` at call time.
+        from ``CUTE_DSL_CACHE_DIR`` at call time, behind the search.
         """
         if self._cache_key is not None and self._compiled is not None:
             self._persist_to_disk(self._compiled)
@@ -469,7 +470,9 @@ class CompiledCuteLauncher:
     def _cache_file_paths(self) -> tuple[str, str, str]:
         from cutlass.base_dsl.cache_helpers import get_default_generated_ir_path
 
-        cache_dir = get_default_generated_ir_path("CUTE_DSL")
+        cache_dir = variable_here(
+            "CUTE_DSL_CACHE_DIR"
+        ) or get_default_generated_ir_path("CUTE_DSL")
         mlir = os.path.join(cache_dir, f"cute_dsl_{self._cache_key}.mlir")
         meta = os.path.join(cache_dir, f"cute_dsl_{self._cache_key}.json")
         return cache_dir, mlir, meta

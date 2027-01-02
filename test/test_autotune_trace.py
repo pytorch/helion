@@ -243,7 +243,10 @@ def test_logging_io_failure_does_not_abort_search(
             return winner
 
     search = SimpleNamespace(
-        log=log, _autotune_with_logging=tune, _selected_config_measured_as=None
+        log=log,
+        settings=Settings(),
+        _autotune_with_logging=tune,
+        _selected_config_measured_as=None,
     )
     with (
         patch.object(path_type, "open", open_file),
@@ -291,7 +294,10 @@ def test_logging_serialization_failure_is_nonfatal(
             return winner
 
     search = SimpleNamespace(
-        log=log, _autotune_with_logging=tune, _selected_config_measured_as=None
+        log=log,
+        settings=Settings(),
+        _autotune_with_logging=tune,
+        _selected_config_measured_as=None,
     )
     with patch(
         "helion.autotuner.logger.json.dumps",
@@ -654,6 +660,7 @@ def test_trace_records_returned_config_independently_of_historical_best(
 
     search = SimpleNamespace(
         log=log,
+        settings=Settings(),
         _autotune_with_logging=autotune_with_logging,
         _selected_config_measured_as=None,
     )

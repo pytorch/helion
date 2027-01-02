@@ -18,6 +18,7 @@ import torch
 from torch._inductor.codegen.simd import constant_repr
 
 from .. import exc
+from .._process_state import with_own_settings
 from .._utils import next_power_of_2
 from .ast_extension import expr_from_string
 from .emitter_protocols import NO_RETRY
@@ -4304,6 +4305,7 @@ class Backend(abc.ABC):
         """
         return None
 
+    @with_own_settings
     def autotune(
         self,
         bound_kernel: BoundKernel[Any],

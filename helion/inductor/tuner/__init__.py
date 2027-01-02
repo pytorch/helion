@@ -407,10 +407,8 @@ class _TunerProcess:
                 device=index,
                 pci=_pci_location(index),
                 # As this process has it now: a search here reads it (the
-                # autotune cache's directory and HELION_SKIP_CACHE, the
-                # temporary compile-cache directories of BoundKernel.autotune
-                # around this call), not as it was when the tuner process
-                # started.
+                # autotune cache's directory and HELION_SKIP_CACHE), not as it
+                # was when the tuner process started.
                 environ=dict(os.environ),
                 default_dtype=torch.get_default_dtype(),
                 # As the search here would read them: the kernel object's,

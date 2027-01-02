@@ -13,7 +13,6 @@ import math
 from math import inf
 import os
 from pathlib import Path
-import random
 import re
 import statistics
 import sys
@@ -27,7 +26,6 @@ from typing import ParamSpec
 from typing import Protocol
 from typing import TypeVar
 from typing import cast
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -36,6 +34,10 @@ from torch.utils._pytree import tree_flatten
 from .. import exc
 from .._compat import extract_device
 from .._compat import get_device_name
+from .._process_state import changed_variable
+from .._process_state import own_settings
+from .._process_state import seeded_random
+from .._process_state import settings_here
 from ..runtime.config import _config_key
 from ..runtime.config import _config_value_key
 from ..runtime.config import _copy_config_structure
@@ -140,6 +142,7 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from .._compiler.backend import Backend
+    from .._process_state import Saved
     from ..runtime.config import Config
     from ..runtime.settings import Settings
     from ..runtime.structural_policy import StructuralPolicy
@@ -691,7 +694,7 @@ class BaseSearch(BaseAutotuner):
     _requires_unversioned_aot_export: bool = False
     # The global RNG's state before ``_prepare`` seeded it, until the search
     # puts it back (``_restore_caller_random_state``).
-    _caller_random_state: tuple[object, ...] | None = None
+    _caller_random_state: Saved | None = None
     # Snapshot the timing policy for all queued measurements in this search.
     _input_bank_count: int = 1
     # The prelude this search's candidates are timed behind, read when the
@@ -744,7 +747,7 @@ class BaseSearch(BaseAutotuner):
         """
         super().__init__()
         self.kernel = kernel
-        self.settings: Settings = kernel.settings
+        self.settings = kernel.settings
         self._input_bank_count = self.settings.autotune_benchmark_input_banks
         self._benchmark_prelude = active_prelude()
         self._followed_in_sequence = is_followed_in_sequence()
@@ -972,6 +975,7 @@ class BaseSearch(BaseAutotuner):
         This is called at the start of autotune() so that cache hits skip it.
         """
         if self._prepared:
+            self.benchmark_provider.settings = self.settings
             if self._caller_random_state is None:
                 # Prepared before, with the caller's stream put back since
                 # (AOT ``measure`` mode prepares the search, and searches
@@ -1544,6 +1548,15 @@ class BaseSearch(BaseAutotuner):
         """
         return 0
 
+    @property
+    def settings(self) -> Settings:
+        """Those of the kernel.  While the search runs, its own copy of them."""
+        return settings_here(self._settings)
+
+    @settings.setter
+    def settings(self, settings: Settings) -> None:
+        self._settings = settings
+
     def autotune(self, *, skip_cache: bool = False) -> Config:
         """
         Perform autotuning to find the best configuration.
@@ -1553,7 +1566,10 @@ class BaseSearch(BaseAutotuner):
         Returns:
             The best configuration found during autotuning.
         """
-        with self.log.autotune_tracing(type(self).__name__):
+        with (
+            own_settings(self.settings),
+            self.log.autotune_tracing(type(self).__name__),
+        ):
             config = self._autotune_with_logging(skip_cache=skip_cache)
             self.log.record_selected_config(
                 config, measured_as=self._selected_config_measured_as
@@ -1613,27 +1629,27 @@ class BaseSearch(BaseAutotuner):
         return False
 
     def _seed_random(self) -> None:
-        """Seed the global RNG with ``autotune_random_seed`` for the search,
-        which draws its configs from it, so that a seed reproduces the
-        search; the caller's stream is recorded first and put back when the
-        search ends (``_restore_caller_random_state``)."""
+        """Give the search a generator seeded with ``autotune_random_seed``,
+        from which it draws its configs, so that a seed reproduces the
+        search.  The global RNG is seeded as well, for what the application
+        draws in a search; the caller's stream is recorded first and put back
+        when the search ends (``_restore_caller_random_state``)."""
         seed = self.settings.autotune_random_seed
-        self._caller_random_state = random.getstate()
-        random.seed(seed)
+        self._caller_random_state = seeded_random(seed)
         self.log(f"Autotune random seed: {seed}")
 
     def _restore_caller_random_state(self) -> None:
         """Put the global RNG back in the state ``_prepare`` found it in,
-        once: the search seeds it (``autotune_random_seed``) and draws its
-        configs from it, which used to leave every later draw of the caller
-        on the search's stream. A benchmark that draws its inputs from
+        once: the search seeds it (``autotune_random_seed``), which used to
+        leave every later draw of the caller on the search's stream. A
+        benchmark that draws its inputs from
         ``random`` (TritonBench's jagged sequence lengths) then measured other
         inputs after its first autotuned shape than a run whose configs were
         cached, or given."""
         state = self._caller_random_state
         if state is not None:
             self._caller_random_state = None
-            random.setstate(state)
+            state.restore()
 
     def _autotune_and_log(self, *, skip_cache: bool) -> Config:
         self._skip_cache = skip_cache
@@ -1648,8 +1664,8 @@ class BaseSearch(BaseAutotuner):
         try:
             with exit_stack:
                 # set_adaptive_compile_timeout narrows the compile deadline
-                # for this search. The kernel's settings are shared by every
-                # shape the kernel is bound to, whose searches (and accuracy
+                # for this search. Its copy of the settings is that of the
+                # later stages and trials, whose searches (and accuracy
                 # baselines) would otherwise inherit the narrowed deadline.
                 exit_stack.callback(
                     setattr,
@@ -1678,11 +1694,12 @@ class BaseSearch(BaseAutotuner):
                 # Skip storing Triton intermediate IRs (.ttir, .ttgir, .llir, etc.)
                 # during autotuning to reduce cache size by ~40%. Only binaries and
                 # metadata are needed for execution.
-                env_overrides = {"TRITON_LOCAL_BUILD": "1"}
-                if "TRITON_STORE_BINARY_ONLY" not in os.environ:
-                    env_overrides["TRITON_STORE_BINARY_ONLY"] = "1"
+                exit_stack.enter_context(changed_variable("TRITON_LOCAL_BUILD", "1"))
+                # (Also where it is set: another search can have done that, and
+                # takes its value away when it ends.)
+                store_binary_only = os.environ.get("TRITON_STORE_BINARY_ONLY", "1")
                 exit_stack.enter_context(
-                    patch.dict(os.environ, env_overrides, clear=False)
+                    changed_variable("TRITON_STORE_BINARY_ONLY", store_binary_only)
                 )
                 self.benchmark_provider.setup()
                 exit_stack.callback(self.benchmark_provider.cleanup)

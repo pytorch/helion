@@ -13,7 +13,6 @@ import math
 import os
 from pathlib import Path
 import sys
-import tempfile
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Sequence
@@ -22,6 +21,8 @@ import torch
 
 from ... import _compat
 from ... import exc
+from ..._process_state import temporary_cache_directory
+from ..._process_state import variable_here
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..backend import Backend
@@ -947,7 +948,8 @@ class TritonBackend(Backend):
         return 64.0
 
     def setup_compile_cache_dir(self, device_index: int) -> None:
-        if "TRITON_CACHE_DIR" not in os.environ:
+        in_search = variable_here("TRITON_CACHE_DIR") is not None
+        if "TRITON_CACHE_DIR" not in os.environ and not in_search:
             from ...autotuner.local_cache import helion_triton_cache_dir
 
             triton_dir = helion_triton_cache_dir(device_index)
@@ -974,17 +976,18 @@ class TritonBackend(Backend):
         deleted on exit.  The winning config is recompiled afterward into the
         real cache by the caller.
         """
-        saved = os.environ.get("TRITON_CACHE_DIR")
-        with tempfile.TemporaryDirectory(prefix="helion_autotune_") as ephemeral:
-            os.environ["TRITON_CACHE_DIR"] = ephemeral
-            log.debug("Ephemeral Triton cache: %s", ephemeral)
-            try:
+        from triton.runtime._async_compile import active_mode
+
+        # ``triton.AsyncCompileMode`` compiles in other threads: to the cache of the user.
+        mode = active_mode.set(None)
+        try:
+            with temporary_cache_directory(
+                "TRITON_CACHE_DIR", "helion_autotune_"
+            ) as ephemeral:
+                log.debug("Ephemeral Triton cache: %s", ephemeral)
                 yield
-            finally:
-                if saved is not None:
-                    os.environ["TRITON_CACHE_DIR"] = saved
-                else:
-                    os.environ.pop("TRITON_CACHE_DIR", None)
+        finally:
+            active_mode.reset(mode)
 
     def finalize_ephemeral_cache(
         self, bound_kernel: BoundKernel[Any], config: Config

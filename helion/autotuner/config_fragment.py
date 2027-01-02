@@ -4,7 +4,6 @@ from bisect import bisect_left
 import dataclasses
 import enum
 import math
-import random
 import struct
 from typing import TYPE_CHECKING
 from typing import Iterable
@@ -12,6 +11,7 @@ from typing import TypeAlias
 from typing import TypeGuard
 from typing import cast
 
+from .._process_state import random_here as random
 from ..exc import InvalidConfig
 from ..runtime.config import _config_value_key
 

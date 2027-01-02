@@ -273,7 +273,7 @@ the repro script to `stderr`, which is helpful for debugging and for sharing min
 To force autotuning, bypassing provided configurations, set `HELION_FORCE_AUTOTUNE=1` or invoke `foo_kernel.autotune(args,
 force=True)`.
 
-For reproducible autotuning results, set `HELION_AUTOTUNE_RANDOM_SEED=<seed>` to seed Python's random module before the search begins. You can also pass `autotune_random_seed=...` to `@helion.kernel` to control the seed per kernel. A search can also start from what earlier searches left in the cache; `HELION_BEST_AVAILABLE_MAX_CONFIGS=0` turns that off.
+For reproducible autotuning results, set `HELION_AUTOTUNE_RANDOM_SEED=<seed>` to seed the search's random generator (and Python's random module) before the search begins. You can also pass `autotune_random_seed=...` to `@helion.kernel` to control the seed per kernel. A search can also start from what earlier searches left in the cache; `HELION_BEST_AVAILABLE_MAX_CONFIGS=0` turns that off.
 
 Additional settings are available in the {doc}`api/settings` documentation. If both an environment
 variable and a kernel decorator argument are set, the kernel decorator argument takes precedence, and the environment

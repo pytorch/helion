@@ -44,6 +44,8 @@ import torch
 
 from .. import exc
 from .._hardware import get_hardware_info
+from .._process_state import outside_of_searches
+from .._process_state import own_settings
 from .._utils import indexing_uses_tensor_descriptor
 from ..runtime.config import Config
 from ..runtime.config import _copy_config_structure
@@ -1122,7 +1124,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
         # (with the search's L2 flush sweep, ``autotune_l2_flush_sweep``)
         with l2_flush_sweep(self.autotuner.settings.autotune_l2_flush_sweep):
             try:
-                return self._measure_all_configs()
+                with own_settings(self.autotuner.settings):
+                    return self._measure_all_configs()
             finally:
                 # (``_prepare`` seeded the global RNG: the caller's stream
                 # goes on as after a search)
@@ -2328,7 +2331,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
         try:
             if self.mode == "collect" and self._collect_fn is not None:
-                self._run_collect_fn_workflow()
+                with outside_of_searches():
+                    self._run_collect_fn_workflow()
                 if self._measure_fn is not None:
                     # One-shot: run measure immediately after collect
                     self._run_measure_fn_workflow()
