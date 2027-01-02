@@ -3432,6 +3432,25 @@ class TestBucketize(InductorBackendTestCase):
                     backend=_get_backend(),
                 )
 
+    def test_padding_searches_inside_the_edges(self):
+        # One kernel computes the search, for both pads. 100,000 edges for each of a million
+        # rows of padding would be far outside of the GPU's memory.
+        rows = torch.rand(16, 100000, device=DEVICE).sort().values
+        x = torch.rand(16, 4, device=DEVICE)
+        for dtype in (torch.int64, torch.int32):
+            with self.subTest(dtype=dtype):
+                search = functools.partial(
+                    torch.searchsorted, out_int32=dtype == torch.int32
+                )
+
+                def padded(rows, x, search=search):
+                    i = search(rows, x)
+                    return F.pad(i, (0, 0, 1, 2**20)), F.pad(i.t(), (1, 2**20))
+
+                expected = padded(rows, x)
+                self.compile(padded, rows, x, expected=expected, backend=_get_backend())
+                self.assertIn("binary_search(", self.code)
+
     def test_searches_over_powers_of_two(self):
         # More queries than threads: a search that does not look ahead.
         def fn(x, edges, rows):

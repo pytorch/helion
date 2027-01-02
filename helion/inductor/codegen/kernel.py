@@ -4821,6 +4821,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             tmp3 = binary_search(tmp0, in1, 5, 2, tmp2, False, torch.int64)
         The base includes the slice offset; each probe adds twice its index
         into the flat storage, not into the already strided slice.
+
+        A kernel can also compute the padding of z = searchsorted(b, x), where b has no
+        row. For F.pad(z, (0, 0, 1, 3)), beside the same pad of z.t(), and b [16, 31]:
+            tmp5 = tmp2 & tmp4                               # a row of z
+            tmp7 = ((-31) + 31*tile_y.index).to(torch.int64)
+            tmp8 = torch.where(tmp5, tmp7, tmp1)             # tmp1 = 0
+            tmp9 = tmp8.reshape([tile_y, 1])
+            tmp10 = binary_search(tmp6, in1, 31, 1, tmp9, False, torch.int64)
+        With tmp7 as the base the search would probe addresses outside of b. Nobody
+        reads what it finds there, but far from b the load fails: "CUDA error: an
+        illegal memory access was encountered".
         """
         assert sorter is None and sorter_indices is None
         # Use the view's storage span, including its offset. If b is a
@@ -4833,6 +4844,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         values = self.as_tensor(values)
         shape = values.shape
         if isinstance(boundary_indices, CSEVariable) and length != 0:
+            mask, _ = self.load_mask(tile_axes(boundary_indices.shape), unproven=False)
+            if mask is not None:
+                assert boundary_indices.dtype is not None
+                start = V.ops.constant(0, boundary_indices.dtype)
+                boundary_indices = V.ops.where(mask, boundary_indices, start)
             values, boundary_indices = self.align_args((values, boundary_indices))
             shape = self.value_shape(
                 [*tile_axes(values.shape), *tile_axes(boundary_indices.shape)]

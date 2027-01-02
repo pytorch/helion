@@ -100,6 +100,24 @@ class TestBucketize(TestCase):
         self.assertIn(", 6, 2, 1, False, torch.int64, lookahead=True)", source)
         self.assertIn("in2[tmp", source)
 
+    def test_padding_searches_inside_the_edges(self):
+        # The base of a row of padding is 0. Another row y of the pad holds row y - 1 of z,
+        # whose base is 31 * (y - 1).
+        def fn(edges, x):
+            z = torch.searchsorted(edges, x)
+            return F.pad(z, (0, 0, 1, 3)), F.pad(z.t(), (1, 3))
+
+        with stock_inductor_fusion():
+            (source,) = helion_sources(fn, cuda_tensor(16, 31), cuda_tensor(16, 4))
+        self.assertRegex(
+            source,
+            r"(tmp\d+) = hl\.full\(\[\], 0, dtype=torch\.int64\)\n(?s:.*)"
+            r"(tmp\d+) = \(\(-31\) \+ 31\*tile_y\.index\)\.to\(torch\.int64\)\n"
+            r" *(tmp\d+) = torch\.where\(tmp\d+, \2, \1\)\n"
+            r" *(tmp\d+) = \3\.reshape\(\[tile_y, 1\]\)\n"
+            r" *tmp\d+ = binary_search\(tmp\d+, in1, 31, 1, \4, ",
+        )
+
     @skipUnlessBackends(["cute"])
     @skipUnlessCuteAvailable("the two-sweep load cache is CuTe's")
     def test_bucketize_gather_across_reduction_sweeps(self):
