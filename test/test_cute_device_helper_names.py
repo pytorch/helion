@@ -717,6 +717,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "pack_e4m3x4",
         "pack_s8x4",
         "round_bf16_f32",
+        "round_tf32",
         "shfl_down_add_f32",
         "shfl_up_add_f32",
         "stg_b32",
@@ -1563,6 +1564,17 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("f32",),
         "f32",
         "Float32",
+    ),
+    "round_tf32": (
+        (
+            "{ .reg .pred finite; .reg .f32 x; mov.b32 x, $1; abs.f32 x, x; setp.lt.f32 finite, x, "
+            "0f7F800000; mov.b32 $0, $1; @finite add.s32 $0, $1, 4096; }"
+        ),
+        "=r,r",
+        False,
+        ("i32",),
+        "i32",
+        "Uint32",
     ),
     "scale_e2m1x8_to_e4m3x8": (
         (

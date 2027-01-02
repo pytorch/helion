@@ -90,6 +90,52 @@ def test_a_stored_16_bit_matmul_is_the_rounded_product(batched: bool) -> None:
 
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((8, 0))
+def test_tf32_operands_are_rounded() -> None:
+    # Truncated positive operands are all too small, and so are their products: the
+    # sums are 7e-4 off then, and 1e-5 with rounded operands.
+    torch.manual_seed(0)
+    a, b = torch.rand(128, 64, device=DEVICE), torch.rand(64, 128, device=DEVICE)
+    out = torch.empty(128, 128, device=DEVICE)
+    bound = _kernel(mm_stored).bind((a, b, out))
+    config = {**bound.config_spec.default_config().config, "cute_mma_dag": "warp"}
+    assert "mma_tf32(" in bound.to_code(helion.Config(**config))
+    bound.set_config(helion.Config(**config))
+    bound(a, b, out)
+    exact = a.double() @ b.double()
+    assert (out.double() - exact).norm() < 1e-4 * exact.norm()
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((8, 0))
+def test_rounding_to_tf32_keeps_nan_and_infinity() -> None:
+    # round_tf32 adds half a tf32 step, 0x1000, to finite words alone: 0x7FFFFFFF, the
+    # NaN of the GPU's own arithmetic, would wrap around to a zero. The MMA drops the
+    # low 13 bits of the sum, those of 0x7F7FFFFF + 0x1000 (an infinity), too.
+    words = {
+        0x3F800FFF: 1.0,
+        0x3F801000: 1 + 2**-10,  # a tie goes away from zero
+        0xBF801000: -1 - 2**-10,
+        0x7F7FFFFF: float("inf"),
+        0x7F800000: float("inf"),
+        0xFF800000: float("-inf"),
+        0x7FFFFFFF: float("nan"),
+        0xFFFFFFFF: float("nan"),
+    }
+    a, b = torch.zeros(128, 64), torch.ones(64, 128, device=DEVICE)
+    a[: len(words), 0] = torch.tensor(list(words)).int().view(torch.float32)
+    a, out = a.to(DEVICE), torch.empty(128, 128, device=DEVICE)
+    bound = _kernel(mm_stored).bind((a, b, out))
+    config = dict(bound.config_spec.default_config().config)
+    config.update(cute_mma_dag="warp", cute_mma_dag_loads="lane")
+    bound.set_config(helion.Config(**config))
+    bound(a, b, out)
+    row = torch.tensor(list(words.values()), device=DEVICE)[:, None]
+    result, expected = out[: len(words)], row.expand(-1, 128)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((8, 0))
 @pytest.mark.parametrize("m", [56, 49])
 def test_one_cta_covers_a_small_ragged_matrix(m: int) -> None:
     # A 64 x 64 tile over each 56 x 56 matrix (N ragged, whole 16-byte

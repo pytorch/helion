@@ -1947,6 +1947,14 @@ def _round_bf16(value: float) -> float:
     return struct.unpack("<f", struct.pack("<I", bits))[0]
 
 
+def _tf32_word(value: float) -> int:
+    """The fp32 bits of the tf32 number nearest to ``value``, ties away from zero, as
+    ``mma_tf32`` reads ``round_tf32`` of a register. The sum would make the NaN
+    0x7FFFFFFF a zero."""
+    word = struct.unpack("<I", struct.pack("<f", value))[0]
+    return word if math.isnan(value) else (word + 0x1000) & 0xFFFFE000
+
+
 def _is_tile_value(value: Value) -> bool:
     if value.ndim < 2:
         return False
@@ -4056,15 +4064,15 @@ class _Emitter:
             layout.done.add((mi, tile))
 
     def bits(self, op: Operand) -> str:
+        """The word of ``op`` rounded for ``mma_tf32``, which drops its low 13 bits."""
         if isinstance(op, ConstF):
-            word = struct.unpack("<I", struct.pack("<f", op.value))[0]
-            return f"cutlass.Uint32({word})"
+            return f"cutlass.Uint32({_tf32_word(op.value)})"
         text = self.f32(op)
         hit = self.bits_memo.get(text)
         if hit is not None:
             return hit
         name = self.new_var()
-        self.emit(f"{name} = {_RT_DAG}.f32_bits({text})")
+        self.emit(f"{name} = {_RT_DAG}.round_tf32({_RT_DAG}.f32_bits({text}))")
         self.bits_memo[text] = name
         return name
 

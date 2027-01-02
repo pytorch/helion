@@ -1438,8 +1438,8 @@ def mma_dag_padded_row(extent: int) -> int:
 
 
 _OPERAND_DTYPES: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16)
-# fp32 operands run as tf32 (``mma.sync.m16n8k8.tf32``, inputs truncated to
-# tf32 like Triton's ``input_precision='tf32'``) only under that setting.
+# fp32 operands run as tf32 (``mma.sync.m16n8k8.tf32``, inputs rounded to tf32;
+# Triton's ``input_precision='tf32'`` truncates them) only under that setting.
 _TF32_DTYPE = torch.float32
 
 

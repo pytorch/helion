@@ -45,6 +45,8 @@ def grouped_warp_tf32_module(plan: GroupedWarpTF32Plan) -> str:
             cute.arch.sync_threads()
             cute.copy(ca, pa, da)
             cute.copy(cb, pb, db)
+            _grouped_warp_round(raw_a, ra)
+            _grouped_warp_round(raw_b, rb)
             for ki in cutlass.range_constexpr(8):
                 cute.gemm(mma, acc, ra[None, None, ki], rb[None, None, ki], acc)
 """
@@ -78,6 +80,13 @@ def _grouped_warp_mma():
         atom_layout_mnk=cute.make_layout((4, 4, 1), stride=(4, 1, 0)),
         permutation_mnk=(64, 32, 16),
     )
+
+
+@cute.jit
+def _grouped_warp_round(raw, words):
+    # The tensor core drops the low 13 bits of an FP32 word.
+    for word in cutlass.range_constexpr(cute.size(raw)):
+        words[word] = cutlass.Int32(cute.arch.cvt_f32_tf32(raw[word]))
 
 
 @cute.jit
@@ -144,8 +153,8 @@ def _grouped_warp_copy_ab(a, b, a_packed, b_grouped, start, length, group, offse
 def _helion_native_grouped_rna(offsets, a_packed, b_grouped, bias, out, tcgen05_grouped_ab_tensormaps):
     # Retain the grouped host ABI; this implementation does not use its workspace.
     storage = cute.arch.alloc_smem(cutlass.Uint8, 81920, alignment=16)
-    ap = cute.recast_ptr(storage, dtype=cutlass.TFloat32)
-    bp = cute.recast_ptr(storage + 65536, dtype=cutlass.TFloat32)
+    ap = cute.recast_ptr(storage, dtype=cutlass.Float32)
+    bp = cute.recast_ptr(storage + 65536, dtype=cutlass.Float32)
     cp = cute.recast_ptr(storage + 32768, dtype=cutlass.Float32)
     a = cute.make_tensor(ap, _grouped_warp_ab_layout(128))
     b = cute.make_tensor(bp, _grouped_warp_ab_layout(64))
@@ -158,19 +167,21 @@ def _helion_native_grouped_rna(offsets, a_packed, b_grouped, bias, out, tcgen05_
     thread = mma.get_slice(t)
     ra = thread.make_fragment_A(thread.partition_A(a))
     rb = thread.make_fragment_B(thread.partition_B(b))
+    raw_a = cute.make_fragment_like(ra, cutlass.Float32)
+    raw_b = cute.make_fragment_like(rb, cutlass.Float32)
     coords = thread.partition_C(cute.make_identity_tensor((128, 64)))
     acc = cute.make_rmem_tensor(coords.shape, cutlass.Float32)
     values = cute.make_rmem_tensor(coords.shape, cutlass.Float32)
     ca = cute.make_tiled_copy_A(
-        cute.make_copy_atom(cute.nvgpu.warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.TFloat32), mma
+        cute.make_copy_atom(cute.nvgpu.warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.Float32), mma
     )
     cb = cute.make_tiled_copy_B(
-        cute.make_copy_atom(cute.nvgpu.warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.TFloat32), mma
+        cute.make_copy_atom(cute.nvgpu.warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.Float32), mma
     )
     pa = ca.get_slice(t).partition_S(a)
     pb = cb.get_slice(t).partition_S(b)
-    da = ca.get_slice(t).retile(ra)
-    db = cb.get_slice(t).retile(rb)
+    da = ca.get_slice(t).retile(raw_a)
+    db = cb.get_slice(t).retile(raw_b)
     vector_copy = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy=128)
     bias_copy = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy=64)
     bias_values = cute.make_rmem_tensor((2, 2), cutlass.Float32)
@@ -185,6 +196,8 @@ def _helion_native_grouped_rna(offsets, a_packed, b_grouped, bias, out, tcgen05_
         cute.arch.sync_threads()
         cute.copy(ca, pa, da)
         cute.copy(cb, pb, db)
+        _grouped_warp_round(raw_a, ra)
+        _grouped_warp_round(raw_b, rb)
         acc.fill(0.0)
         for ki in cutlass.range_constexpr(8):
             # All four fragment chains execute one K8 wave before their next wave.

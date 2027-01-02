@@ -590,7 +590,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
     @staticmethod
     def mma_kind(dtype: torch.dtype) -> str:
         """The ``mma.sync`` operand kind: ``bf16`` / ``f16`` (m16n8k16),
-        ``tf32`` (m16n8k8, fp32 registers truncated to tf32) or ``s8``
+        ``tf32`` (m16n8k8, fp32 registers rounded to tf32) or ``s8``
         (m16n8k32, int32 accumulators)."""
         if dtype == torch.float32:
             return "tf32"
@@ -962,6 +962,14 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 for dot, operand in plan.ring_operands(loop.index)
                 if operand.load is not None and operand.load.node not in derived
             }
+            # The fp32 tiles that the tf32 MMA alone reads. TMA rounds their words on
+            # the way, and no warp has to. A vector that takes its elements from a
+            # row of the tile (``ring_aliases``) needs the words as they are.
+            tf32_tiles = {
+                self.tiles[(dot.node, operand.role)].name
+                for dot, operand in plan.ring_operands(loop.index)
+                if operand.dtype == torch.float32 and not self.tf32x3
+            } - {alias.tile.name for alias in self.ring_aliases.values()}
             for tile, load, rows_pos in self.ring_items(loop.index):
                 if load.node in plan.load_hints:
                     # A hinted tile keeps its cp.async packets: the L2 policy
@@ -1006,7 +1014,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 if len(dims) > 5 or not all(1 <= b <= 256 for b in box):
                     continue
                 swizzle = _TMA_SWIZZLE[tile.row_bytes]
-                key = (load.fake, dims, box, swizzle)
+                tf32 = tile.name in tf32_tiles
+                key = (load.fake, dims, box, swizzle, tf32)
                 tmap = shared.get(key)
                 if tmap is None:
                     tmap = shared[key] = _TmaMap(
@@ -1016,6 +1025,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                         dims,
                         box,
                         swizzle,
+                        tf32=tf32,
                     )
                     self.tma_maps.append(tmap)
                 self.tma_tiles[(tile.name, load.node)] = (tmap, loop.index)
@@ -1691,17 +1701,18 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     for e, value in enumerate(values):
                         row = f"({pch} * 8 + {e})"
                         dst = _transposed_swizzle(row, col4, cpr)
-                        self.emit(
-                            f"{_RUNTIME}.sts_f32({smem} + {row} * {row_bytes} + {dst} * 16 + {pk.srow} % 4 * 4, {value})"
+                        self.store_operand(
+                            f"{smem} + {row} * {row_bytes} + {dst} * 16 + {pk.srow} % 4 * 4",
+                            value,
                         )
                     return
                 # Raw packet p of a row holds columns 8p..8p+7: fp32 chunks
                 # 2p and 2p + 1.
                 for half in range(2):
                     dst = _swizzled_chunk(pk.srow, f"({pch} * 2 + {half})", cpr)
-                    self.emit(
-                        f"{_RUNTIME}.sts_v4_f32({smem} + {pk.offset(row_bytes)} + {dst} * 16, "
-                        f"{', '.join(values[4 * half : 4 * half + 4])})"
+                    self.store_operand(
+                        f"{smem} + {pk.offset(row_bytes)} + {dst} * 16",
+                        *values[4 * half : 4 * half + 4],
                     )
 
             self.own_packets(raw, widen)
@@ -1780,10 +1791,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     for lane, value in zip(lanes, pair, strict=True)
                 )
             dst = _swizzled_chunk(pk.srow, pch, cpr)
-            self.emit(
-                f"{_RUNTIME}.sts_v4_f32({smem} + {pk.offset(row_bytes)} + {dst} * 16, "
-                f"{', '.join(values)})"
-            )
+            self.store_operand(f"{smem} + {pk.offset(row_bytes)} + {dst} * 16", *values)
 
         self.own_packets(raw, body)
 
@@ -1808,6 +1816,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         load_es = load.dtype.itemsize
         row_stride = load.tile_dim_strides[operand.rows_pos] * load_es
         self.hoist_scalars(operand.value)
+        stores: list[tuple[str, list[str]]] = []
         for rep in range(-(-pairs // threads)):
             idx = f"({rep * threads} + md_tidx)" if rep else "md_tidx"
             guard = pairs < (rep + 1) * threads
@@ -1886,8 +1895,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             # 2 * es * (p % per_chunk).
             swz = _swizzled_chunk(prow, f"({pcol} // {per_chunk})", tile.cpr)
             address = f"{smem} + {prow} * {tile.row_bytes} + {swz} * 16 + ({pcol} % {per_chunk}) * {2 * es}"
-            if es == 4:
-                self.emit(f"{_RUNTIME}.sts_v2_f32({address}, {values[0]}, {values[1]})")
+            if es == 4 and nest is None:
+                stores.append((address, values))
+            elif es == 4:
+                self.store_operand(address, *values)
             elif es == 1:
                 self.emit(
                     f"{_RUNTIME}.sts_b16({address}, {self.pack_s8x2(values[0], values[1])})"
@@ -1899,6 +1910,43 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             self.evaluator.pop()
             if nest is not None:
                 nest.__exit__(None, None, None)
+        # A thread rounds the first fp32 word once it has loaded all of them:
+        #     md_lo = ldg_f32_pred(md_p + ..., md_ok)
+        #     md_lo_1 = ldg_f32_pred(md_p + ..., md_ok_2)
+        #     sts_v2_b32(md_t0 + ..., round_tf32(f32_bits(md_lo)), ...)
+        # With each store beside its loads, ptxas rounds md_lo in front of the load of
+        # md_lo_1, which then waits for the one of md_lo. Untuned, x.T @ w of 33 x 15
+        # outputs and K = 1379 took 31.8 us (GB300) that way, and takes 15.4.
+        # 3xTF32 rounds nothing and would do with either order. Words that only some
+        # threads load end with their branch, and are stored there.
+        for address, values in stores:
+            self.store_operand(address, *values)
+
+    def store_operand(self, address: str, *values: str) -> None:
+        """Store fp32 elements of an operand tile as words that the tf32 MMA reads as the
+        nearest tf32 numbers:
+            sts_v2_b32(md_x0 + ..., round_tf32(f32_bits(md_v0)), ...)
+        3xTF32 takes the whole words (``tf32_split``)."""
+        size = "" if len(values) == 1 else f"v{len(values)}_"
+        if self.tf32x3:
+            self.emit(f"{_RUNTIME}.sts_{size}f32({address}, {', '.join(values)})")
+            return
+        words = (f"{_RUNTIME}.round_tf32({_RUNTIME}.f32_bits({v}))" for v in values)
+        self.emit(f"{_RUNTIME}.sts_{size}b32({address}, {', '.join(words)})")
+
+    def holds_rounded(self, dot: Dot, operand: Operand) -> bool:
+        """Whether an fp32 operand comes from a tile whose words were rounded for the
+        tf32 MMA: by the threads that stored them (``store_operand``) or by TMA
+        (``_TmaMap.tf32``; ties go to even there, and away from zero in registers).
+        cp.async copies the words as they are, and a fragment's registers hold them as
+        the dot before left them."""
+        route = self.plan.route(dot, operand)
+        if route != ROUTE_DIRECT:
+            return route not in REGISTER_ROUTES
+        assert operand.load is not None
+        tile = self.tiles[(dot.node, operand.role)]
+        by_tma = self.tma_tiles.get((tile.name, operand.load.node))
+        return by_tma is not None and by_tma[0].tf32
 
     @staticmethod
     def pack_s8x2(lo: str, hi: str) -> str:
@@ -2100,15 +2148,16 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 for e, value in enumerate(values):
                     row = f"({pg} * 8 + {e})"
                     dst = _transposed_swizzle(row, col4, cpr)
-                    self.emit(
-                        f"{_RUNTIME}.sts_f32({smem} + {row} * {row_bytes} + {dst} * 16 + {pk.srow} % 4 * 4, {value})"
+                    self.store_operand(
+                        f"{smem} + {row} * {row_bytes} + {dst} * 16 + {pk.srow} % 4 * 4",
+                        value,
                     )
                 return
             for half in range(2):
                 dst = _swizzled_chunk(pk.srow, f"({pg} * 2 + {half})", cpr)
-                self.emit(
-                    f"{_RUNTIME}.sts_v4_f32({smem} + {pk.offset(row_bytes)} + {dst} * 16, "
-                    f"{', '.join(values[4 * half : 4 * half + 4])})"
+                self.store_operand(
+                    f"{smem} + {pk.offset(row_bytes)} + {dst} * 16",
+                    *values[4 * half : 4 * half + 4],
                 )
 
         self.own_packets(grid, body)
@@ -2175,17 +2224,16 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                         for bit in range(2):
                             trow = f"({col} + {bit})" if bit else col
                             swz = _transposed_swizzle(trow, f"(({row}) // 4)", tile.cpr)
-                            self.emit(
-                                f"{_RUNTIME}.sts_f32({base} + {trow} * {tile.row_bytes} + {swz} * 16 + ({row}) % 4 * 4, {values[bit]})"
+                            self.store_operand(
+                                f"{base} + {trow} * {tile.row_bytes} + {swz} * 16 + ({row}) % 4 * 4",
+                                values[bit],
                             )
                         continue
                     chunk = f"(({col}) * {es} // 16)"
                     swz = _swizzled_chunk(row, chunk, tile.cpr)
                     address = f"{base} + {row} * {tile.row_bytes} + {swz} * 16 + ({col}) * {es} % 16"
                     if es == 4:
-                        self.emit(
-                            f"{_RUNTIME}.sts_v2_f32({address}, {values[0]}, {values[1]})"
-                        )
+                        self.store_operand(address, *values)
                     else:
                         self.emit(
                             f"{_RUNTIME}.sts_b32({address}, {self.pack(values[0], values[1], operand.dtype)})"
@@ -2967,6 +3015,20 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                         self.emit(
                             f"md_b_{an}_{j}, md_bl_{an}_{j} = {_RUNTIME}.tf32_split(md_b_{an}_{j})"
                         )
+            elif tf32:
+                # The MMA drops the low 13 bits of a word. All products of positive
+                # operands are too small then, and a sum of 64 is 6.5e-4 off. It is
+                # 4.4e-5 off, as torch.matmul's, if each word is rounded first:
+                #     md_a_0_0 = _helion_mma_dag.round_tf32(md_a_0_0)
+                for operand, atoms, count in (
+                    (dot.a, layout.atoms_m, 4),
+                    (dot.b, layout.atoms_n, 2),
+                ):
+                    if self.holds_rounded(dot, operand):
+                        continue
+                    for atom, j in itertools.product(range(atoms), range(count)):
+                        word = f"md_{operand.role}_{atom}_{j}"
+                        self.emit(f"{word} = {_RUNTIME}.round_tf32({word})")
             for am in range(layout.atoms_m):
                 for an in range(layout.atoms_n):
                     acc = ", ".join(self.reg(dot.slot, am, an, j) for j in range(4))

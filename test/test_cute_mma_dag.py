@@ -20,6 +20,7 @@ import signal
 import subprocess
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 from unittest.mock import patch
 
@@ -54,9 +55,11 @@ from helion._testing.cute_mma_dag import bind_se_block
 from helion._testing.cute_mma_dag import compiled_path_mark
 from helion._testing.cute_mma_dag import se_block_inputs
 from helion._testing.cute_mma_dag_stored import bmm_stored
+from helion._testing.cute_mma_dag_stored import mm_stored
 from helion._testing.cute_mma_dag_views import pair_load_offsets
 from helion._testing.cute_mma_dag_views import transposed_gram_wy
 from helion._testing.cute_mma_dag_views import transposed_seed_fwd
+from helion._testing.cute_offline import compile_offline
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -4069,16 +4072,19 @@ def test_wy_runs_the_neumann_chain_on_tf32_mmas() -> None:
     # tile; both are read by ldmatrix (four fp32 per 16-byte chunk), never
     # per lane or with .trans.
     assert body.count(f"{RT}.shfl_pick_b32(") == 64
-    assert body.count(f"{RT}.f32_bits(") == 128
+    assert body.count(f"{RT}.f32_bits(") == 128 + 128
     assert body.count("md_qsl + 2") == 32 and "md_tsl" not in body
-    assert len(re.findall(rf"{RT}\.sts_v2_f32\(md_x", body)) == 16
-    assert len(re.findall(rf"{RT}\.sts_f32\(md_x", body)) == 64
+    assert len(re.findall(rf"{RT}\.sts_v2_b32\(md_x", body)) == 16
+    assert len(re.findall(rf"{RT}\.sts_b32\(md_x", body)) == 64
     assert len(re.findall(rf"{RT}\.ldmatrix_x4\(md_x", body)) == 64 + 16
     assert f"{RT}.lds_b32(md_x" not in body
     assert f"{RT}.ldmatrix_x4_trans(md_x" not in body
     # The bf16 k / v tiles widen into transposed fp32 operand tiles.
-    assert len(re.findall(rf"{RT}\.sts_f32\(md_t", body)) == 32
-    assert f"{RT}.sts_v4_f32(" not in body
+    assert len(re.findall(rf"{RT}\.sts_b32\(md_t", body)) == 32
+    assert not re.search(rf"{RT}\.sts_v4_\w+\(md_[xt]", body)
+    # Each word is rounded to tf32 once: in front of its store into a tile, or as the
+    # shuffle delivers it, however many MMAs read it.
+    assert body.count(f"{RT}.round_tf32(") == (2 * 16 + 64 + 32) + 64
     # dot(Apow, Apow) lands in a fresh slot and moves into Apow's carry.
     copies = _carry_copy_statements(body, 1, 3)
     assert len(copies) == 32
@@ -4180,7 +4186,7 @@ def test_m4_kernels_pin_their_inert_knobs_and_repair_over_budget_configs() -> No
     assert config["cute_mma_dag_exchange"] == "smem"
     body = _kernel_body(_source(bound, helion.Config(**config)))
     assert f"{RT}.shfl_pick_b32(" not in body
-    assert len(re.findall(rf"{RT}\.sts_v2_f32\(md_x", body)) == 48
+    assert len(re.findall(rf"{RT}\.sts_v2_b32\(md_x", body)) == 48
 
 
 # --------------------------------------------------------------------------
@@ -5715,6 +5721,100 @@ def test_exact_16_bit_values_widen_without_a_cast_pair() -> None:
     )
 
 
+def _fp32_x_tiles(
+    w: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    out: torch.Tensor,
+    scaled: torch.Tensor,
+    last_row: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Each [C, D] tile of x is an operand, a factor of another operand, and with
+    # ``last_row`` the source of a vector.
+    b, t, c, d = x.size()
+    block_d = hl.register_block_size(16, 128)
+    for tile_b, tile_d in hl.tile([b, d], block_size=[1, block_d]):
+        idx = tile_b.id
+        acc = hl.zeros([c, tile_d], dtype=torch.float32)
+        total = hl.zeros([c, tile_d], dtype=torch.float32)
+        for i in hl.grid(t):
+            w_i, x_i = w[idx, i, :, :], x[idx, i, :, tile_d]
+            if last_row:
+                acc = acc * torch.exp2(x[idx, i, c - 1, tile_d])
+            acc = hl.dot(w_i, x_i, acc=acc, out_dtype=torch.float32)
+            total = hl.dot(
+                w_i, x_i * y[idx, i, :, tile_d], acc=total, out_dtype=torch.float32
+            )
+        out[idx, :, tile_d] = acc
+        scaled[idx, :, tile_d] = total
+    return out, scaled
+
+
+@pytest.mark.parametrize(
+    ("dot_precision", "last_row", "tf32_maps"),
+    [
+        # The maps: x for its product with w, then x and y for the other operand.
+        ("tf32", False, [True, False, False]),
+        # A vector comes from the first tile, too. It needs the words of x as they are,
+        # so the two products of x share one map.
+        ("tf32", True, [False, False]),
+        ("tf32x3", False, [False, False]),
+    ],
+)
+def test_tma_rounds_the_tiles_that_the_tf32_mma_alone_reads(
+    dot_precision: Literal["tf32", "tf32x3"],
+    last_row: bool,
+    tf32_maps: list[bool],
+    tmp_path: Path,
+) -> None:
+    kernel = helion.kernel(
+        _fp32_x_tiles, backend="cute", static_shapes=True, dot_precision=dot_precision
+    )
+    empty = functools.partial(torch.empty, device=CPU_DEVICE)
+    x, out = empty(2, 8, 64, 128), empty(2, 64, 128)
+    args = empty(2, 8, 64, 64), x, x + 1, out, out + 1, last_row
+    bound = kernel.bind(args)
+    knobs = {"cute_mma_dag_loads": "tma", "cute_mma_dag_derived": "pass"}
+    source = _source(bound, _config(32, warps=4, stages=2, **knobs))
+    maps = re.findall(r"'tma\d_elem': 4(, 'tma\d_tf32': True)?", source)
+    assert [bool(tf32) for tf32 in maps] == tf32_maps
+    # The threads round the computed operand in front of its store, and registers the
+    # words of x, two in each of 8 K steps, if TMA did not.
+    stores = re.findall(rf"{RT}\.sts_[bf]32\(md_t2.*", source)
+    assert len(stores) == 16
+    assert {"round_tf32(" in store for store in stores} == {dot_precision == "tf32"}
+    assert source.count(f"{RT}.round_tf32(md_b_") == (2 * 8 if last_row else 0)
+    if any(tf32_maps):
+        compile_offline(bound, args, source, tmp_path)  # (the DSL takes such a map)
+
+
+@pytest.mark.parametrize(
+    ("m", "k", "n", "tile", "rounds", "indent"),
+    [
+        # Neither TMA nor cp.async takes the rows of 33 words of x. The threads load
+        # them pair by pair, in 16 rounds.
+        (100, 33, 60, (128, 64), 16, 4),
+        # Half of the threads have a pair of w. They store it in the branch that has
+        # loaded it: ``if md_tidx < 128:``.
+        (100, 16, 5, (128, 8), 1, 8),
+    ],
+)
+def test_threads_load_the_words_of_a_tile_before_they_round_one(
+    m: int, k: int, n: int, tile: tuple[int, int], rounds: int, indent: int
+) -> None:
+    # Beside the loads of a pair, its rounding would hold up the next ones.
+    empty = functools.partial(torch.empty, device=CPU_DEVICE)
+    bound = _bind_fn(mm_stored, (empty(m, k), empty(k, n), empty(m, n)))
+    body = _kernel_body(_source(bound, _config(*tile, warps=8, stages=1)))
+    loads = [match.start() for match in re.finditer(rf"{RT}\.ldg_f32_pred\(", body)]
+    stores = [
+        *re.finditer(rf"^( *){RT}\.sts_v2_b32\(.*round_tf32\(", body, re.MULTILINE)
+    ]
+    assert len(loads) == 2 * rounds and len(stores) == rounds
+    assert max(loads) < min(store.start() for store in stores)
+    assert {len(store[1]) for store in stores} == {indent}
+
+
 def test_the_tma_ring_fetches_each_ring_tile_as_one_bulk_tensor_copy() -> None:
     # ``cute_mma_dag_loads="tma"`` in the warp mode: the K loop's two ring
     # tiles (cb [16, 64] and x [64, 64], 128-byte rows) arrive by one bulk
@@ -5737,6 +5837,7 @@ def test_the_tma_ring_fetches_each_ring_tile_as_one_bulk_tensor_copy() -> None:
     source = _source(bound, config)
     body = _kernel_body(source)
     assert "md_tma0: cutlass.GridConstant[_helion_mma_dag_tc.cuda.TensorMap]" in body
+    assert "_tf32'" not in source  # (bf16 elements)
     # 30720 of ring and staged tiles + the epilogue's [16, 64] x tile staged
     # ahead of the loops under ``tma``.
     assert "alloc_smem(cutlass.Uint8, 32768, alignment=1024)" in body
@@ -9783,7 +9884,7 @@ def test_the_derived_pass_writes_the_operand_tile_from_the_staged_sources() -> N
     assert f"{RT}.mma_tf32(" in passed
     # The exchange route: the chain's registers, written into ``md_x0``.
     assert re.search(rf"md_c{slot}_\d+_\d+_\d = ", exchange)
-    assert f"{RT}.sts_v2_f32(md_x0" in exchange
+    assert f"{RT}.sts_v2_b32(md_x0" in exchange
     assert exchange.count(f"{RT}.lds_b32(md_d") == 32
     # The pass route: the same shared memory, one 16-byte load per source and
     # group (64x64 / 8 groups over 256 threads: two per thread), two fp32
@@ -9791,13 +9892,13 @@ def test_the_derived_pass_writes_the_operand_tile_from_the_staged_sources() -> N
     assert "md_x0" not in pass_body
     assert not re.search(rf"md_c{slot}_", passed)
     assert passed.count(f"{RT}.lds_v4_b32(md_d") == 6
-    assert passed.count(f"{RT}.sts_v4_f32(md_t0 + ") == 4
+    assert passed.count(f"{RT}.sts_v4_b32(md_t0 + ") == 4
     assert passed.count("cute.arch.barrier()") == exchange.count("cute.arch.barrier()")
     assert _smem_bytes(pass_body) == _smem_bytes(exchange_body)
     assert "md_t0 = md_s0 + 0" in pass_body
     # Order: refill issue, the pass, its barrier, the operand reads.
     refill = passed.index("cute.arch.cp_async_commit_group()")
-    first_pass_store = passed.index(f"{RT}.sts_v4_f32(md_t0 + ")
+    first_pass_store = passed.index(f"{RT}.sts_v4_b32(md_t0 + ")
     barrier = passed.index("cute.arch.barrier()", first_pass_store)
     assert (
         refill < first_pass_store < barrier < passed.index(f"{RT}.ldmatrix_x4(md_t0 + ")
@@ -11358,6 +11459,32 @@ _STATE_CASES = (
 @_COMPILED_PATH
 @pytest.mark.cuda
 @pytest.mark.parametrize(
+    ("loads", "last_row"), [("tma", False), ("tma", True), ("lane", False)]
+)
+def test_tf32_operands_reach_the_mma_rounded(loads: str, last_row: bool) -> None:
+    # TMA, the threads that store a tile, or registers behind ldmatrix round the words.
+    # Without it, positive products are all too small: these sums are 7e-4 off then.
+    torch.manual_seed(0)
+    w = torch.rand(2, 8, 64, 64, device=DEVICE)
+    x, y = (torch.rand(2, 8, 64, 128, device=DEVICE) for _ in range(2))
+    out, scaled = (torch.empty(2, 64, 128, device=DEVICE) for _ in range(2))
+    args = (w, x, y, out, scaled, last_row)
+    config = _device_config([32], 4, 2, cute_mma_dag_loads=loads)
+    source, results = _run_cute(_fp32_x_tiles, args, config)
+    assert ("cp_async_bulk_tensor_shared_cta_global" in source) == (loads == "tma")
+    w, x, y = w.double(), x.double(), y.double()
+    acc = torch.zeros(2, 64, 128, dtype=torch.float64, device=DEVICE)
+    for i in range(8):
+        if last_row:
+            acc *= torch.exp2(x[:, i, -1:])
+        acc += w[:, i] @ x[:, i]
+    for result, exact in zip(results, (acc, (w @ (x * y)).sum(1)), strict=True):
+        assert (result.double() - exact).norm() < 1e-4 * exact.norm()
+
+
+@_COMPILED_PATH
+@pytest.mark.cuda
+@pytest.mark.parametrize(
     ("kernel", "mode", "has_h0", "shape", "dtype", "bm", "bn", "warps", "stages"),
     _STATE_CASES,
     ids=[
@@ -12129,7 +12256,7 @@ def test_wy_with_an_unaligned_key_matches_the_triton_backend() -> None:
                 fn, args, _device_config(block_sizes, warps, stages)
             )
             assert f"{RT}.mma_tf32(" in source and f"{RT}.lds_b32(" in source
-            ref = run_triton(fn, args, block_sizes)
+            ref = run_triton(fn, args, block_sizes, rounded_operands=True)
             for lhs, rhs in zip(out, ref, strict=True):
                 assert torch.equal(lhs, rhs)
 
@@ -12355,7 +12482,7 @@ def test_m4_kernels_match_the_triton_backend(
         fn, args, _device_config(block_sizes, warps, stages, **extra)
     )
     assert f"block=({32 * warps}, 1, 1)" in source
-    ref = run_triton(fn, args, block_sizes)
+    ref = run_triton(fn, args, block_sizes, rounded_operands=True)
     # bf16 products accumulated in fp32 in the same order: the delta modes
     # are bit-identical to Triton, except the vectors summed over a
     # fragment dim.
@@ -12516,7 +12643,7 @@ def test_kda_kernels_match_the_triton_backend(
     args = _kda_args(kernel, t, 2)
     fn = _kernel_fn(kernel)
     _source, out = _run_cute(fn, args, _device_config(block_sizes, warps, stages))
-    ref = run_triton(fn, args, block_sizes)
+    ref = run_triton(fn, args, block_sizes, rounded_operands=True)
     inexact = _KDA_INEXACT.get(kernel, set())
     for index, (lhs, rhs) in enumerate(zip(out, ref, strict=True)):
         if index not in inexact:
@@ -12587,7 +12714,7 @@ def test_a_rescaled_acc_read_by_an_operand_matches_the_triton_backend(
     _source, out = _run_cute(
         fn, (k,), _device_config([64], warps, 2, cute_mma_dag_exchange=exchange)
     )
-    ref = run_triton(fn, (k,), [64])
+    ref = run_triton(fn, (k,), [64], rounded_operands=True)
     for lhs, rhs in zip(out, ref, strict=True):
         assert torch.equal(lhs, rhs)
 
@@ -12614,7 +12741,7 @@ def test_shuffle_route_shapes_match_the_triton_backend(
     if exchange == "auto" and warps == 4:
         marker = "md_aw" if name == "_hoisted_a_chain" else "md_qsl + 2"
         assert marker in source
-    ref = run_triton(fn, args, [64])
+    ref = run_triton(fn, args, [64], rounded_operands=True)
     for lhs, rhs in zip(out, ref, strict=True):
         assert torch.equal(lhs, rhs)
 
@@ -13550,7 +13677,7 @@ def test_dqkg_with_the_gate_gradient_matches_the_triton_backend(
         fn, args, _device_config(block_sizes, warps, stages)
     )
     assert f"{RT}.shfl_down_add_f32(" in source
-    rq, rk, rg = run_triton(fn, args, block_sizes)
+    rq, rk, rg = run_triton(fn, args, block_sizes, rounded_operands=True)
     assert torch.equal(dq, rq)
     assert_close((dk,), (rk,), scaled=True)
     assert_close((dg,), (rg,))
@@ -13572,7 +13699,7 @@ def test_anchored_wy_state_key_matches_the_triton_backend() -> None:
         if backend == "cute":
             _source, out = _run_cute(fn, args, _device_config([32, 32], 4, 2))
         else:
-            out = run_triton(fn, args, [32, 32], cache=False)
+            out = run_triton(fn, args, [32, 32], cache=False, rounded_operands=True)
         outs.append((*out, kso))
     for lhs, rhs in zip(*outs, strict=True):
         assert torch.equal(lhs, rhs)
@@ -13646,7 +13773,7 @@ def test_the_anchored_wy_autotune_fault_config_is_verified_before_it_runs() -> N
             assert torch.equal(lhs, rhs)
     kso = torch.empty_like(t["k"])
     args = (t["k"], t["v"], t["beta"], t["gc"], akk, kso, False, True)
-    ref = (*run_triton(fn, args, [8, 8], cache=False), kso)
+    ref = (*run_triton(fn, args, [8, 8], cache=False, rounded_operands=True), kso)
     # T and the state key do not differ; only the final w/u dot reductions
     # may cross a BF16 midpoint. Preserve exact hint and relaunch checks.
     for lhs, rhs in zip(plain[2:], ref[2:], strict=True):
@@ -13801,7 +13928,7 @@ def test_se_block_backward_matches_the_triton_backend(
     if derived == "pass":
         assert "md_x0" not in source
         assert f"{RT}.lds_v4_b32(md_d" in source
-    ref = run_triton(fn, args, block_sizes)
+    ref = run_triton(fn, args, block_sizes, rounded_operands=True)
     for lhs, rhs in zip(out, ref, strict=True):
         assert torch.equal(lhs, rhs)
 

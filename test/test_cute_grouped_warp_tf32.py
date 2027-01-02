@@ -61,7 +61,12 @@ def test_ordinary_binding_emits_the_complete_raw_tf32_family(k, n):
         assert "_helion_cute_disable_bake_tensor_shapes = True" in device
         assert "MmaTF32Op((16, 8, 8))" in device
         assert device.count("LdMatrix8x8x16bOp") == 2
-        assert "cvt" not in device and "convert" not in device
+        # Each word is rounded between the copies and the MMAs of its K tile.
+        assert device.count("cvt_f32_tf32(") == 1
+        tiles = 1 + (k > 64)
+        for copied, rounded in (("da", "raw_a, ra"), ("db", "raw_b, rb")):
+            assert device.count(f"_grouped_warp_round({rounded})") == tiles
+            assert device.count(f", {copied})\n") == tiles
         assert "tcgen05." not in device
 
 

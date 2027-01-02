@@ -10,6 +10,7 @@ end of the module.
 from __future__ import annotations
 
 import re
+import struct
 from typing import TYPE_CHECKING
 
 import pytest
@@ -639,6 +640,8 @@ def test_literal_slices_are_static_windows() -> None:
     assert dot.a.dims[2] == family.IdxWindow(16, 16)
     body = _kernel_body(_source(bound, block_sizes=[16], **{KEY: "on"}))
     assert body.count("_helion_rsb.mma_tf32(") == 4
+    words = body.count("_helion_rsb_dag.round_tf32(_helion_rsb_dag.f32_bits(")
+    assert words == body.count("f32_bits(") > 0
     assert body.count("_helion_rsb.stg_v4_f32(") == 2
 
 
@@ -1628,6 +1631,37 @@ def test_gated_program_matches_float64(knobs: dict[str, object]) -> None:
             (s64[:, r0 : r0 + 16] * lower) @ (x64[:, r0 : r0 + 16] * e)
         ) * e
     assert _rel(out, ref) < TF32_REL
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="the register sub-block family runs mma.sync tf32 (sm_80+)",
+)
+@pytest.mark.cuda
+def test_operands_are_rounded_to_tf32() -> None:
+    # Truncated positive operands are all too small: their sums are 7e-4 off then, and
+    # 2e-5 with rounded operands.
+    torch.manual_seed(8)
+    a = torch.rand(64, 64, 64, device=DEVICE)
+    b = torch.rand(64, 64, 128, device=DEVICE)
+    out = _run(_plain_dot, (a, b), bk=16)
+    assert _rel(out, a.double()[:, :16, :16] @ b.double()[:, :16]) < 1e-4
+
+
+def test_a_constant_operand_is_rounded_to_tf32() -> None:
+    step = 2.0**-10  # between two tf32 numbers from 1 to 2
+    (nan,) = struct.unpack("<f", struct.pack("<I", 0x7FFFFFFF))
+    for value, rounded in (
+        (1 + 0.49 * step, 1.0),
+        (1 + step / 2, 1 + step),
+        (-1 - step / 2, -1 - step),
+        (2 - step / 2, 2.0),
+        (0.0, 0.0),
+        (float("-inf"), float("-inf")),
+        (nan, nan),
+    ):
+        word = struct.unpack("<I", struct.pack("<f", rounded))[0]
+        assert family._tf32_word(value) == word
 
 
 def _leading_literal(

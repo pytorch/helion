@@ -1138,8 +1138,8 @@ f32_bits = ptx_op(
     side_effects=False,
     memory=False,
     doc=(
-        "``mov.b32``: the bit pattern of an fp32 value (an operand word the "
-        "tensor core truncates to tf32)."
+        "``mov.b32``: the bit pattern of an fp32 value (an operand word that "
+        "``round_tf32`` takes)."
     ),
 )
 
@@ -1479,7 +1479,7 @@ mma_tf32 = ptx_op(
         "``mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32``: lane (g, c) "
         "supplies A rows g / g+8 at k c (a0 / a1) and k c+4 (a2 / a3), column "
         "g of B at the same k (b0 / b1), as fp32 bit patterns the tensor core "
-        "truncates to tf32 (the ``input_precision='tf32'`` numerics)."
+        "truncates to tf32: ``round_tf32`` rounds them first."
     ),
 )
 
@@ -1550,6 +1550,22 @@ pack_s8x4 = ptx_op(
     doc=(
         "The low bytes of four registers packed into one word, the first in "
         "the low byte (four int8 elements of an operand tile row)."
+    ),
+)
+
+round_tf32 = ptx_op(
+    "round_tf32",
+    "{ .reg .pred finite; .reg .f32 x; mov.b32 x, $1; abs.f32 x, x; "
+    "setp.lt.f32 finite, x, 0f7F800000; mov.b32 $0, $1; @finite add.s32 $0, $1, 4096; }",
+    (cutlass.Uint32,),
+    (cutlass.Uint32,),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "The word that ``mma_tf32`` reads as the tf32 number nearest to an fp32 value, "
+        "ties away from zero: half a tf32 step is added to a finite word, and the MMA "
+        "drops the low 13 bits. ``cvt.rna.tf32.f32`` clears them as well, one more "
+        "instruction for a word that goes to shared memory."
     ),
 )
 

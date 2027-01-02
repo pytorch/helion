@@ -10,14 +10,18 @@ process.
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import hashlib
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from . import DEVICE
 from . import in_ref_eager_mode
+from .cute_collective import round_tf32
 from .cute_mma_dag_views import seeded_grad_x
 import helion
 import helion.language as hl
@@ -116,14 +120,50 @@ def _argument_key(value: object) -> tuple[object, ...]:
     return ("value", type(value).__name__, repr(value))
 
 
+_ROUND_TF32 = """
+@triton.jit
+def _round_tf32(x):
+    if x.dtype == tl.float32:
+        bits = x.to(tl.int32, bitcast=True)
+        finite = (bits & 0x7F800000) != 0x7F800000
+        x = tl.where(finite, (bits + 4096) & -8192, bits).to(tl.float32, bitcast=True)
+    return x
+"""
+
+
+def _round_tf32_operands(code: str) -> str:
+    """Triton code whose TF32 dots read operands rounded to the nearest TF32 number, ties
+    away from zero, infinities and NaNs as they are."""
+    module = ast.parse(code)
+    for node in ast.walk(module):
+        if isinstance(node, ast.Call) and "input_precision='tf32'" in map(
+            ast.unparse, node.keywords
+        ):
+            assert ast.unparse(node.func) == "tl.dot"
+            node.args[:2] = [
+                ast.Call(ast.Name("_round_tf32", ast.Load()), [operand], [])
+                for operand in node.args[:2]
+            ]
+    kernel = next(
+        i for i, node in enumerate(module.body) if isinstance(node, ast.FunctionDef)
+    )
+    module.body[kernel:kernel] = ast.parse(_ROUND_TF32).body
+    return ast.unparse(module)
+
+
 def run_triton(
     fn: Callable[..., object],
     args: tuple[object, ...],
     block_sizes: Sequence[int],
     *,
     cache: bool = True,
+    rounded_operands: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """The Triton backend's outputs of ``fn(*args)`` at ``block_sizes``.
+
+    With ``rounded_operands`` its TF32 dots read rounded operands, as the warps' MMA
+    of the cute backend does with ``cute_mma_dag_loads="lane"`` (TMA rounds ties to
+    even, not away from zero). ``tl.dot`` drops the low 13 bits of each.
 
     With ``cache`` the reference is compiled and launched once per process
     for each (kernel, inputs, block sizes) and kept for the process's life:
@@ -134,12 +174,23 @@ def run_triton(
     """
     key = None
     if cache:
-        key = (fn, tuple(block_sizes), *(_argument_key(value) for value in args))
+        values = (_argument_key(value) for value in args)
+        key = (fn, tuple(block_sizes), rounded_operands, *values)
     reference = _TRITON_REFERENCES.get(key) if key is not None else None
     if reference is None:
         kernel = helion.kernel(fn, backend="triton", static_shapes=True)
         bound = kernel.bind(args)
-        compiled = bound.compile_config(helion.Config(block_sizes=list(block_sizes)))
+        config = helion.Config(block_sizes=list(block_sizes))
+        to_code = bound.to_triton_code
+        with contextlib.ExitStack() as stack:
+            if rounded_operands:
+                patched = patch.object(
+                    bound,
+                    "to_triton_code",
+                    lambda *a, **k: _round_tf32_operands(to_code(*a, **k)),
+                )
+                stack.enter_context(patched)
+            compiled = bound.compile_config(config)
         reference = tensors(compiled(*args))
         torch.cuda.synchronize()
         if key is not None:
@@ -172,8 +223,8 @@ def assert_tf32_bf16_dot(
 ) -> None:
     """Check BF16 dots independently of the FP32 accumulation order.
 
-    Warp ``mma_tf32`` consumes FP32 bit patterns with the low 13 mantissa
-    bits truncated. Compute those products and their sum in FP64. A chain
+    Warps round FP32 operands to TF32 in front of ``mma_tf32``. Compute those
+    products and their sum in FP64. A chain
     of K FP32 accumulations has forward error at most gamma_K * sum(abs
     products). Use one relative FP32 ulp per step, conservatively allowing
     directed as well as nearest accumulation rounding. The BF16 rounding
@@ -183,10 +234,7 @@ def assert_tf32_bf16_dot(
     assert left.dtype == right.dtype == torch.float32
     assert left.shape[-1] == right.shape[-2]
     assert torch.isfinite(left).all() and torch.isfinite(right).all()
-    left64 = (left.contiguous().view(torch.int32) & -8192).view(torch.float32).double()
-    right64 = (
-        (right.contiguous().view(torch.int32) & -8192).view(torch.float32).double()
-    )
+    left64, right64 = (round_tf32(side).double() for side in (left, right))
     reference = left64 @ right64
     magnitude = left64.abs() @ right64.abs()
     steps = left.shape[-1]

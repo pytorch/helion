@@ -545,9 +545,10 @@ def emit_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             raise exc.BackendUnsupported(
                 "cute", "mma_dag tensor maps require 16-byte-aligned bases"
             )
+        tf32 = ", tf32=True" if plan.get(f"tma{index}_tf32") is True else ""
         ctx.body.append(
             f"    {param} = _helion_mma_dag_tensor_map(arg{tensor_idx}, "
-            f"{tuple(dims)!r}, {tuple(box)!r}, {swizzle!r})"
+            f"{tuple(dims)!r}, {tuple(box)!r}, {swizzle!r}{tf32})"
         )
         tma_params.append(param)
     ctx.call_args.extend(tma_params)
