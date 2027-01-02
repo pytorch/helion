@@ -36,8 +36,10 @@ from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.handoff_bundle import _accuracy
 from helion.autotuner.handoff_bundle import _input_metadata
 from helion.autotuner.handoff_bundle import _tolerances
+from helion.autotuner.handoff_evaluation import _check_input_storage
 from helion.autotuner.handoff_inputs import _clone_inputs
 from helion.autotuner.handoff_inputs import _load_inputs
+from helion.autotuner.handoff_inputs import _restore_alignment
 from helion.autotuner.handoff_inputs import _save_inputs
 import helion.language as hl
 
@@ -62,6 +64,26 @@ def test_nonfinite_input_metadata(value: float) -> None:
     assert json.loads(json.dumps(metadata, allow_nan=False)) == [
         {"type": "float", "value": str(value)}
     ]
+
+
+def test_shifted_storage_wrappers_in_a_handoff(tmp_path: Path) -> None:
+    x = torch.ones(17)
+    args = (x[:1], torch.from_dlpack(x[2:]))
+    residue = (x.data_ptr() + 64) % 256
+    aligned = cast(
+        "tuple[torch.Tensor, torch.Tensor]",
+        _restore_alignment(args, (residue, (residue + 8) % 256)),
+    )
+    path = tmp_path / "inputs.pt"
+    _save_inputs(aligned, path)
+    for first, second in (aligned, _load_inputs(path)):
+        assert first.data_ptr() % 256 == residue
+        assert second.data_ptr() == first.data_ptr() + 8
+        second.add_(0.001)
+        _check_input_storage((first, second), args)
+        first.as_strided([1], [1], 1).zero_()
+        with pytest.raises(AssertionError, match="outside input views"):
+            _check_input_storage((first, second), args)
 
 
 def test_saved_inputs_preserve_named_fields_and_storage(tmp_path: Path) -> None:

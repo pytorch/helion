@@ -24,6 +24,8 @@ from helion._compiler.tensor_utils import exact_tensor
 from helion._dist_utils import _clone_symm_mem_tensor
 from helion._dist_utils import get_signal_pad_ptrs_dev
 from helion._dist_utils import is_symm_mem_tensor
+from helion._storage import has_storage_bytes
+from helion._storage import overlapping_storages
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -740,32 +742,95 @@ def _copy_function_operands(
     return rebuilt
 
 
+def _storage_union(
+    group: list[tuple[int, torch.UntypedStorage]],
+    *,
+    residue: int | None = None,
+) -> tuple[torch.UntypedStorage, int]:
+    """One private byte buffer for a connected set of storage ranges."""
+    _, first = group[0]
+    size = max(offset + storage.nbytes() for offset, storage in group)
+    if first.device.type == "mps":
+        # All the wrappers name one Metal buffer.
+        return max(group, key=lambda pair: pair[1].nbytes())[1].clone(), 0
+    # A byte view can start before a more strictly aligned tensor.
+    # Preserve the group's alignment even for unaligned DLPack bases.
+    alignment = 256
+    backing = torch.empty(size + alignment, dtype=torch.uint8, device=first.device)
+    address = first.data_ptr() if residue is None else residue
+    pad = (address - backing.data_ptr()) % alignment
+    copied = 0
+    for offset, storage in group:
+        end = offset + storage.nbytes()
+        if end > copied:
+            source = torch.empty(0, dtype=torch.uint8, device=first.device).set_(
+                storage, copied - offset, (end - copied,), (1,)
+            )
+            backing[pad + copied : pad + end].copy_(source)
+            copied = end
+    return backing.untyped_storage(), pad
+
+
+def _copy_overlapping_storages(
+    group: list[tuple[int, torch.UntypedStorage]],
+    *,
+    residue: int | None = None,
+) -> dict[torch.UntypedStorage, torch.UntypedStorage]:
+    """Storage slices keep the offsets and lengths used by _clone_restore_pairs.
+    MPS wrappers share a handle and use the full buffer.
+    """
+    backing, pad = _storage_union(group, residue=residue)
+    if backing.device.type == "mps":
+        return {storage: backing for _, storage in group}
+    clones: dict[torch.UntypedStorage, torch.UntypedStorage] = {}
+    for offset, storage in group:
+        start = pad + offset
+        clones[storage] = backing[start : start + storage.nbytes()]
+    return clones
+
+
+def _on_storage(leaf: torch.Tensor, storage: torch.UntypedStorage) -> torch.Tensor:
+    view = torch.empty(0, dtype=leaf.dtype, device=leaf.device)
+    view.set_(storage, leaf.storage_offset(), leaf.size(), leaf.stride())
+    if leaf.is_conj():
+        view = view.conj()
+    if leaf.is_neg():
+        view = torch._neg_view(view)
+    return view
+
+
 def _clone_tensor_leaves(args: Sequence[object]) -> Sequence[object]:
     """``args`` with every tensor leaf on private storage, aliasing preserved."""
-    storage_clones: dict[int, torch.Tensor] = {}
+    storages: set[torch.UntypedStorage] = set()
+    storage_clones: dict[torch.UntypedStorage, torch.UntypedStorage] = {}
+
+    def select(leaf: object) -> bool:
+        # The first walk of _map_leaves sees every operand before the
+        # second one makes any copies. Keep one flattening of each holder.
+        if not isinstance(leaf, torch.Tensor):
+            return False
+        if not storage_clones and has_storage_bytes(leaf):
+            storages.add(leaf.untyped_storage())
+        return True
 
     def clone_tensor(leaf: torch.Tensor) -> torch.Tensor:
+        if leaf._is_zerotensor():
+            return leaf.detach().clone()
+        if not storage_clones:
+            for group in overlapping_storages(storages):
+                storage_clones.update(_copy_overlapping_storages(group))
         storage = leaf.untyped_storage()
-        key = storage.data_ptr()
-        base = storage_clones.get(key)
-        if base is None:
-            base = torch.empty(storage.nbytes(), dtype=torch.uint8, device=leaf.device)
-            base.untyped_storage().copy_(storage)
-            storage_clones[key] = base
-        view = torch.empty(0, dtype=leaf.dtype, device=leaf.device)
-        view.set_(
-            base.untyped_storage(), leaf.storage_offset(), leaf.size(), leaf.stride()
-        )
-        if leaf.is_conj():
-            view = view.conj()
-        if leaf.is_neg():
-            view = torch._neg_view(view)
-        return view
+        clone = storage_clones.get(storage)
+        if clone is None:
+            clone = storage.clone()
+            storage_clones[storage] = clone
+        return _on_storage(leaf, clone)
 
     try:
-        return _map_tensor_leaves(args, clone_tensor)
+        return _map_leaves(args, select, clone_tensor)
     finally:
-        storage_clones.clear()  # (_map_tensor_leaves leaves clone_tensor in a cycle)
+        storages.clear()
+        storage_clones.clear()  # (_map_leaves leaves clone_tensor in a cycle)
 
 
 def _map_tensor_leaves(
@@ -1044,7 +1109,8 @@ def _clone_restore_pairs(
     strides in both, and read the same way. An original that PyTorch reads
     negated or conjugated (its neg or conj bit; the storage holds the
     untransformed bytes) is cloned into a storage of its own that holds the
-    values, without the bit. Such a clone, and a compact clone of one
+    values, without the bit, unless the grouped copy kept it. Such
+    a value copy, and a compact clone of one
     contiguous tensor, is restored through detached views of the two
     tensors, which copy values. No target is a leaf that requires grad, so
     the copies run in any grad mode.
@@ -1180,7 +1246,6 @@ def _clone_args(
     collect(args)
     tensor_replacements: dict[int, torch.Tensor] = {}
     signal_pad_replacements: dict[int, int] = {}
-    symmetric_tensor_ids: set[int] = set()
     if not in_ordinary_memory and any(
         _should_clone(i)
         and isinstance(arg, torch.Tensor)
@@ -1191,7 +1256,6 @@ def _clone_args(
             args, process_group_name, clone_indices, graph
         ):
             arg_id = id(arg)
-            symmetric_tensor_ids.add(arg_id)
             if arg_id not in tensor_replacements:
                 new_arg = _clone_symm_mem_tensor(
                     arg, process_group_name, before_rendezvous=before_rendezvous
@@ -1209,48 +1273,66 @@ def _clone_args(
         except RuntimeError:
             return None
 
-    # A partial selection must include all ordinary tensor arguments that alias
-    # a selected tensor.  Otherwise an in-place candidate sees a different
-    # alias relationship from the original invocation.
-    selected_storage_ids: set[int] = set()
-    selected_tensor_ids: set[int] = set()
-    for i, arg in enumerate(args_flat):
-        if (
-            _should_clone(i)
-            and isinstance(arg, torch.Tensor)
-            and id(arg) not in symmetric_tensor_ids
-        ):
-            selected_tensor_ids.add(id(arg))
-            storage_id = _storage_id(arg)
-            if storage_id is not None:
-                selected_storage_ids.add(storage_id)
-
-    ordinary_tensors: list[torch.Tensor] = []
+    # Select entire storage groups. A second wrapper over any of their
+    # bytes (DLPack, frombuffer) can extend the group transitively.
+    selected: set[tuple[str, int]] = set()
     seen_tensor_ids: set[int] = set()
-    for arg in args_flat:
+    storage_groups: dict[tuple[str, int], list[torch.Tensor]] = {}
+    for i, arg in enumerate(args_flat):
         if not isinstance(arg, torch.Tensor) or id(arg) in tensor_replacements:
             continue
-        arg_id = id(arg)
         storage_id = _storage_id(arg)
-        if arg_id not in selected_tensor_ids and (
-            storage_id is None or storage_id not in selected_storage_ids
-        ):
+        key = ("storage", storage_id) if storage_id is not None else ("tensor", id(arg))
+        if _should_clone(i):
+            selected.add(key)
+        if id(arg) not in seen_tensor_ids:
+            seen_tensor_ids.add(id(arg))
+            storage_groups.setdefault(key, []).append(arg)
+
+    if selected and len(storage_groups) > 1:
+        ordinary = [
+            tensors[0].untyped_storage()
+            for (kind, _), tensors in storage_groups.items()
+            if kind == "storage" and has_storage_bytes(tensors[0])
+        ]
+        for group in overlapping_storages(ordinary):
+            if not any(("storage", storage._cdata) in selected for _, storage in group):
+                continue
+            copies = _copy_overlapping_storages(group)
+            # Tensor.__deepcopy__ consults the torch sub-memo for its
+            # storage. A derived tensor can share a wrapper with a plain
+            # tensor and still needs the derived type's copy hooks.
+            memo: dict[Any, Any] = {"torch": {s._cdata: t for s, t in copies.items()}}
+            for storage, clone in copies.items():
+                for tensor in storage_groups.pop(("storage", storage._cdata)):
+                    if (
+                        exact_tensor(tensor)
+                        and not tensor.is_quantized
+                        and not tensor.is_nested
+                    ):
+                        private = _on_storage(tensor, clone)
+                    elif (
+                        type(tensor).__deepcopy__ is torch.Tensor.__deepcopy__
+                        and type(tensor).new_empty is torch.Tensor.new_empty
+                        and not torch._C._dispatch_keys(tensor).has(
+                            torch._C.DispatchKey.Python
+                        )
+                        and not tensor.is_quantized
+                        and not tensor.is_nested
+                    ):
+                        # A plain subclass inherits new_empty, which can
+                        # return a base Tensor and defeat Tensor.__deepcopy__.
+                        private = _on_storage(tensor, clone).as_subclass(type(tensor))
+                    else:
+                        private = copy.deepcopy(tensor.detach(), memo)
+                    tensor_replacements[id(tensor)] = private.requires_grad_(
+                        tensor.requires_grad
+                    )
+
+    for key, tensors in storage_groups.items():
+        if key not in selected:
             continue
-        if arg_id not in seen_tensor_ids:
-            seen_tensor_ids.add(arg_id)
-            ordinary_tensors.append(arg)
-
-    storage_groups: dict[tuple[str, int], list[torch.Tensor]] = {}
-    for tensor in ordinary_tensors:
-        storage_id = _storage_id(tensor)
-        key = (
-            ("storage", storage_id)
-            if storage_id is not None
-            else ("tensor", id(tensor))
-        )
-        storage_groups.setdefault(key, []).append(tensor)
-
-    for (kind, _), tensors in storage_groups.items():
+        kind, _ = key
         first = tensors[0]
         if not preserve_storage and len(tensors) == 1 and first.is_contiguous():
             # Keep the compact clone for a contiguous singleton, including

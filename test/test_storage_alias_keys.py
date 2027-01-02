@@ -17,6 +17,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 import helion
+from helion import _storage
 from helion._compat import gluon_api_available
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._testing import DEVICE
@@ -28,6 +29,8 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessTritonBarriers
 from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.triton_codegen import gluon_cpu_codegen
+from helion._utils import _compiled_guard_source
+from helion.autotuner.kernel_args import _clone_args
 import helion.language as hl
 from helion.runtime.kernel import _input_tensor_aliases
 from helion.runtime.kernel import _make_prepared_arg_guard
@@ -78,6 +81,13 @@ def test_the_partition_keys_runtime_overlap() -> None:
         ((x, 1e-5, x, y), (0, 0, 1)),
         ((Inputs(x, y), x), (0, 1, 0)),
     )
+    for other in (
+        torch.empty(4, device=torch.device("meta")),
+        torch._efficientzerotensor((4,)),
+    ):
+        assert _input_tensor_aliases(
+            (x, torch.from_dlpack(x), other), by_storage=True
+        ) == ((0, 0), (0, 1), (1, 2))
     for args, expected in cases:
         assert _input_tensor_aliases(args, by_storage=True) == expected, args
 
@@ -89,6 +99,95 @@ def test_the_partition_keys_runtime_overlap() -> None:
 
     compiled = torch.compile(fn, backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled(x, x.view_as(x)), x + x)
+
+
+@skipUnlessTritonBarriers
+def test_overlap_across_storage_wrappers() -> None:
+    kernel = helion.kernel(_store_then_load_argument, static_shapes=True)
+    x = torch.empty(64, 128)
+    y = torch.empty_like(x)
+    same = torch.from_dlpack(x)
+    assert x.untyped_storage() is not same.untyped_storage()
+    distinct = _make_prepared_arg_guard(kernel, (x, y))
+    aliased = _make_prepared_arg_guard(kernel, (x, same))
+    assert not distinct((x, same))
+    assert aliased((x, x.view_as(x)))
+    assert not aliased((x, y))
+    # The two storage objects have the same sizes and relative tensor
+    # offsets in both cases. Only their locations differ.
+    left = torch.arange(128 * 128).float().view(128, 128)
+    partial = torch.from_dlpack(left[32:96])
+    adjacent = torch.from_dlpack(left[64:])
+    assert distinct((left[:64], adjacent))
+    assert not distinct((left[:64], partial))
+    assert aliased((left[:64], partial))
+    assert not aliased((left[:64], adjacent))
+    for _ in range(2):
+        assert _input_tensor_aliases((x, y), by_storage=True) is None
+        assert _input_tensor_aliases((x, same), by_storage=True) == ((0, 0), (0, 1))
+        assert _input_tensor_aliases((x, same, x), by_storage=True) == (
+            (0, 0),
+            (0, 1),
+            (0, 0),
+        )
+    columns = torch.empty(64, 256)
+    assert (
+        _input_tensor_aliases(
+            (columns[:, :128], torch.from_dlpack(columns[:, 128:])), by_storage=True
+        )
+        is None
+    )
+    with cpu_render_target():
+        separate = kernel.bind((x, y))
+        shared = kernel.bind((x, same))
+        assert shared is not separate
+        assert shared is kernel.bind((x, x.view_as(x)))
+        config = helion.Config(block_sizes=[1], num_warps=4)
+        assert "tl.debug_barrier()" in shared.to_code(config)
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize("arity", [2, 3, 5])
+def test_prepared_span_checks_share_code_across_allocation_orders(arity: int) -> None:
+    kernel = helion.kernel(_store_then_load_argument, static_shapes=True)
+    kernel._annotations = [None] * arity
+    args = tuple(torch.ones(16) for _ in range(arity))
+    reverse = args[::-1]
+    guard = _make_prepared_arg_guard(kernel, args)
+    misses = _compiled_guard_source.cache_info().misses
+    other = _make_prepared_arg_guard(kernel, reverse)
+    assert _compiled_guard_source.cache_info().misses == misses
+    assert guard(reverse) and other(args)
+    for left in range(arity):
+        for right in range(left):
+            values = list(args)
+            values[left] = torch.from_dlpack(values[right])
+            assert not guard(tuple(values)) and not other(tuple(values))
+
+
+def test_storage_compatibility_for_a_dispatch_subclass(monkeypatch) -> None:
+    class Derived(torch.Tensor):
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            with torch._C._DisableTorchDispatch():
+                return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(_storage, "_has_data", None)
+    x = torch.arange(8.0)
+    derived = torch.Tensor._make_subclass(Derived, x)
+    assert _input_tensor_aliases((derived, x), by_storage=True) == ((0, 0), (0, 1))
+    a, b, c = _clone_args((derived, x, torch.from_dlpack(x)), None, idx_to_clone=(2,))
+    assert a.data_ptr() == b.data_ptr() == c.data_ptr() != x.data_ptr()
+
+
+@skipUnlessTritonBarriers
+def test_guard_uses_the_physical_span_of_a_strided_view() -> None:
+    kernel = helion.kernel(_store_then_load_argument, static_shapes=True)
+    a, b = torch.empty(8)[::2], torch.empty(8)[::2]
+    a.numel = lambda: 0
+    guard = _make_prepared_arg_guard(kernel, (a, b))
+    v = torch.empty(8)[::2]
+    assert not guard((v, v.view_as(v)))
 
 
 @skipUnlessTritonBarriers
@@ -368,6 +467,7 @@ def test_gluon_binds_a_view_of_another_argument_apart() -> None:
         aliased = kernel.bind(_call_args(scratch, scratch, aliased=True))
         distinct = kernel.bind(_call_args(scratch, torch.randn(64, 128), False))
         assert aliased is not distinct
+        assert kernel.bind((scratch, torch.from_dlpack(scratch))) is aliased
         aliased_code = aliased.to_triton_code(config)
         distinct_code = distinct.to_triton_code(config)
     assert aliased_code.count("barrier()") > distinct_code.count("barrier()")
@@ -399,6 +499,10 @@ def test_fake_arguments_bind_by_identity() -> None:
         fake = torch.empty(64, 128)
         fake_view = fake.view_as(fake)
     assert _input_tensor_aliases((fake, fake_view), by_storage=True) is None
+    real = torch.ones(16)
+    assert _input_tensor_aliases(
+        (fake, fake, real, real.view_as(real)), by_storage=True
+    ) == ((0, 0), (0, 0), (1, 1), (1, 2))
     scratch = torch.randn(64, 128)
     with cpu_render_target():
         assert kernel.bind((fake, fake_view)) is not kernel.bind(
@@ -418,9 +522,19 @@ def test_eager_calls_keep_the_two_bindings_apart() -> None:
     )
     scratch = torch.randn(64, 128, device=DEVICE)
     other = torch.randn(64, 128, device=DEVICE)
-    for aliased in (False, False, True, True, False):
-        args = _call_args(scratch, other, aliased)
-        read = scratch * 2.0 if aliased else other
+    for kind in (
+        "other",
+        "other",
+        "view",
+        "dlpack",
+        "other",
+        "dlpack",
+        "dlpack",
+        "other",
+    ):
+        left, right = _call_args(scratch, other, kind == "view")
+        args = (left, torch.from_dlpack(left) if kind == "dlpack" else right)
+        read = other if kind == "other" else left * 2.0
         torch.testing.assert_close(
             kernel(*args), torch.cat([read[:, 64:], read[:, :64]], dim=-1)
         )

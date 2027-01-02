@@ -3894,8 +3894,7 @@ inputs with two seeds, six element layouts and three loop layouts.
     by a store or an atomic of that tensor or of one that overlaps it,
     through a device pointer, or by another Helion op with an effect, such as
     `hl.inline_triton`, `hl.triton_kernel`, inline assembly or a remote
-    copy. (Of two arguments that overlap the pass knows what the binding
-    knows: `triton-gluon-overlap-across-storage-wrappers`.)
+    copy. The pass uses the binding's overlap information.
   - A tile of K that the program gives a size (`block_size=64`), or a loop
     over K with a bound that the program loads, or takes from a tile of the
     grid whose size the config picks.
@@ -7674,9 +7673,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Why deferred: Skipping the hook makes all three
   `test_bmm_cast_keeps_distinct_tile_axes` cases lose a symbolic tile at
   the cast (the second multiply's `m_block_id` is `None`). A private Python
-  mode still receives C++ fake inputs from Dynamo, and
-  `_overlap_aliases((x[:4], x[4:8]))` on a strict C++ fake tensor calls
-  `data_ptr()` and raises. Alias and layout proofs
+  mode still receives C++ fake inputs from Dynamo. The dispatch overlap
+  key handles these by identity. Other alias and layout proofs
   (`CompileEnvironment.live_example_input`) need agreement across backends.
 - Pinned by: `test/test_fake_tensor.py::test_fake_tensor_mode_supports_cond`
   and `test_bmm_cast_keeps_distinct_tile_axes` exercise these constraints in
@@ -7700,26 +7698,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   consumers or writes through negative views. A shared fix must handle
   fresh and cached launches, graph capture and write propagation.
 - Pinned by: none.
-
-## triton-gluon-overlap-across-storage-wrappers
-
-- Area: Triton and Gluon eager binding, prepared-call guards and in-kernel
-  ordering for arguments that share memory.
-- What is wrong: `y = torch.from_dlpack(x)` shares all bytes of a
-  contiguous `x` under a different PyTorch storage. In
-  `_store_then_load_argument` of `test/test_storage_alias_keys.py`, bind
-  `(x, y)` instead of `(x, x.view_as(x))` with static shapes and a
-  four-warp, one-row tile. The ordinary view emits a CTA barrier between
-  the write to `x` and the cross-lane read. The DLPack pair reuses the
-  disjoint binding, emits none and passes the disjoint prepared guard.
-  Both were reproduced with the actual CPU code generators for Triton and
-  Gluon. No numerical failure rate is claimed.
-- Since: Reproduced on bare main at `fae7cd0e9`, `ba2e8c720` and `854fbf8ce`. The overlap-aware binding from #4531 handles views of one PyTorch storage; it did not cover multiple storage wrappers over one allocation.
-- Why deferred: This needs a runtime change shared by both backends.
-  Overlap detection, cached partitions and the fast prepared guard must
-  agree on occupied bytes and device across storage identities, without
-  querying pointers on fake tensors.
-- Pinned by: Existing `test/test_storage_alias_keys.py` controls cover same-storage views and disjoint inputs; none currently pins ordering for the DLPack pair.
 
 ## grouped-d-shift-store-below-output
 
@@ -8735,25 +8713,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   reproducer) and
   `test_poison_cached_device_memory_beside_an_expandable_segment` in
   `test/test_autotuner_accuracy.py`.
-
-## autotune-copies-split-storages-over-one-allocation
-
-- Area: autotuner argument copies (`_clone_args` in
-  `helion/autotuner/kernel_args.py`), every backend.
-- What is wrong: aliases are found by storage object, not by the memory
-  behind it. With `y = torch.from_dlpack(x)` over a contiguous `x`,
-  `_clone_args((x, y), None, idx_to_clone=(0,))` copies `x` alone and
-  returns `y` itself. Expected is two results that still alias. Actual is
-  that a write to the first does not show in the second, and a write to
-  the second reaches the caller's `x`. Selecting both gives two unrelated
-  copies. Measured on CPU and on MPS (M4 Pro). CUDA runs the CPU's code
-  and was not measured.
-- Since: on `main` when the entry was added; reproduced at `8b8c8618a`.
-- Why deferred: the copies would have to group arguments by covered byte
-  ranges, copy each group once and rebuild every view, since `deepcopy`
-  memoizes by storage object. That redesigns argument copying for every
-  backend and needs CUDA hardware to judge.
-- Pinned by: none.
 
 ## cute-raw-unsigned-member-joins-use-the-native-carrier
 

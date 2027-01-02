@@ -15,8 +15,11 @@ from torch.utils._pytree import is_namedtuple
 from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_map
 
+from .._storage import overlapping_storages
 from .benchmark_provider import _clone_args
+from .kernel_args import _copy_overlapping_storages
 from .kernel_args import _InputCloneGraph
+from .kernel_args import _on_storage
 from .tensor_serialization import save_tensor_tree
 
 if TYPE_CHECKING:
@@ -59,32 +62,24 @@ def _restore_alignment(value: object, residues: tuple[int, ...]) -> object:
     tensors = [
         item for item in tree_flatten(value)[0] if isinstance(item, torch.Tensor)
     ]
-    storages: dict[int, torch.UntypedStorage] = {}
+    wanted = {
+        tensor.untyped_storage(): residue
+        for tensor, residue in zip(tensors, residues, strict=True)
+    }
+    storages: dict[torch.UntypedStorage, torch.UntypedStorage] = {}
+    for group in overlapping_storages(wanted):
+        _, first = group[0]
+        if first.data_ptr() % 256 != wanted[first]:
+            storages.update(_copy_overlapping_storages(group, residue=wanted[first]))
     replacements: dict[int, torch.Tensor] = {}
-    for tensor, residue in zip(tensors, residues, strict=True):
+    for tensor in tensors:
         storage = tensor.untyped_storage()
+        residue = wanted[storage]
         if storage.data_ptr() % 256 == residue or id(tensor) in replacements:
             continue
-        if storage._cdata not in storages:
-            size = storage.nbytes()
-            allocation = torch.empty(
-                size + 256, dtype=torch.uint8, device=tensor.device
-            )
-            offset = (residue - allocation.data_ptr()) % 256
-            # DLPack gives the shifted slice its own exact-sized storage, so
-            # padding does not change the input's observable storage offset.
-            target = torch.from_dlpack(allocation[offset : offset + size])
-            source = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
-                storage, 0, (size,), (1,)
-            )
-            target.copy_(source)
-            storages[storage._cdata] = target.untyped_storage()
-        replacement = torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
-            storages[storage._cdata],
-            tensor.storage_offset(),
-            tensor.size(),
-            tensor.stride(),
-        )
+        if storage not in storages:
+            storages.update(_copy_overlapping_storages([(0, storage)], residue=residue))
+        replacement = _on_storage(tensor, storages[storage])
         replacement.requires_grad_(tensor.requires_grad)
         replacements[id(tensor)] = replacement
     return tree_map(lambda item: replacements.get(id(item), item), value)

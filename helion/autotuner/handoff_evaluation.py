@@ -23,6 +23,7 @@ import uuid
 import torch
 from torch.utils._pytree import tree_flatten
 
+from .._storage import overlapping_storages
 from .accuracy import AtolScale
 from .accuracy import assert_close
 from .accuracy import is_fp8_dtype
@@ -357,31 +358,41 @@ def _check_input_storage(
     actual_flat: Sequence[object], expected_flat: Sequence[object]
 ) -> None:
     """Check bytes outside all input views, including gaps in strided views."""
-    groups: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+    groups: dict[torch.UntypedStorage, list[tuple[torch.Tensor, torch.Tensor]]] = {}
     for actual, expected in zip(actual_flat, expected_flat, strict=True):
         if isinstance(expected, torch.Tensor):
             assert isinstance(actual, torch.Tensor)
-            groups.setdefault(expected.untyped_storage()._cdata, []).append(
-                (actual, expected)
+            groups.setdefault(expected.untyped_storage(), []).append((actual, expected))
+    # A gap in one wrapper can be covered by a second wrapper's view.
+    # Compare such values with the input tolerances, and only bytes
+    # outside the union exactly.
+    regions = list(overlapping_storages(groups))
+    shared = {storage for region in regions for _, storage in region}
+    regions.extend([(0, storage)] for storage in groups if storage not in shared)
+    for region in regions:
+        length = max(offset + storage.nbytes() for offset, storage in region)
+        covered = torch.zeros(length, device=region[0][1].device, dtype=torch.bool)
+        for offset, storage in region:
+            for _, view in groups[storage]:
+                width = view.element_size()
+                covered.as_strided(
+                    (*view.shape, width),
+                    (*[stride * width for stride in view.stride()], 1),
+                    offset + view.storage_offset() * width,
+                ).fill_(True)
+        for offset, storage in region:
+            actual, expected = groups[storage][0]
+            actual_bytes, expected_bytes = (
+                _storage_bytes(actual),
+                _storage_bytes(expected),
             )
-    for views in groups.values():
-        actual, expected = views[0]
-        actual_bytes, expected_bytes = _storage_bytes(actual), _storage_bytes(expected)
-        if actual_bytes.shape != expected_bytes.shape:
-            raise AssertionError(
-                "Input storage size does not match the handoff reference"
-            )
-        covered = torch.zeros_like(expected_bytes, dtype=torch.bool)
-        for _, view in views:
-            width = view.element_size()
-            covered.as_strided(
-                (*view.shape, width),
-                (*[stride * width for stride in view.stride()], 1),
-                view.storage_offset() * width,
-            ).fill_(True)
-        outside = ~covered
-        if not torch.equal(actual_bytes[outside], expected_bytes[outside]):
-            raise AssertionError("Storage outside input views was modified")
+            if actual_bytes.shape != expected_bytes.shape:
+                raise AssertionError(
+                    "Input storage size does not match the handoff reference"
+                )
+            outside = ~covered[offset : offset + storage.nbytes()]
+            if not torch.equal(actual_bytes[outside], expected_bytes[outside]):
+                raise AssertionError("Storage outside input views was modified")
 
 
 def _atol_scale(case: dict[str, Any]) -> AtolScale | None:
