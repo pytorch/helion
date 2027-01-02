@@ -61,7 +61,7 @@ docs = [
     # Keep this toolchain compatible with pytorch_sphinx_theme2, which caps
     # Sphinx at 7.2.6 (and consequently Docutils, MyST and autodoc-typehints).
     # Documentation builds require Python 3.11+; CI uses Python 3.14.
-    "docutils==0.20.1",
+    "docutils==0.23.1",
     "linkify-it-py==2.2.0",
     "myst-parser==4.0.1",
     "pillow==13.0.0",
