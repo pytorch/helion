@@ -25,8 +25,8 @@ packets get that encoding is the assembler's register allocation (the same
 render encodes differently across kernels and the first hinted packet of a
 kernel is often fine), so nothing at plan time can rule it out; the check
 reads the assembler's actual output instead (``hinted_cp_async_misencoding``:
-the defect's signature, a uniform register the kernel never writes, plus a
-documented conservative condition on the instruction form).
+the defect's signature, a uniform register the kernel never writes, and unless the
+assembler is known to encode it the instruction form that lost them).
 """
 
 from __future__ import annotations
@@ -72,6 +72,11 @@ _UR_DESTINATION_RE = re.compile(
 )
 # The assembler a cubin names in its ``.note.nv.tkinfo`` section.
 _PRODUCER_RE = re.compile(rb"Cuda compilation tools, release \d+\.\d+, V[\d.]+")
+# The assemblers whose hinted copies keep a uniform register of their shared address:
+# that of CuTe DSL 4.8.1 and 4.9.0. On a GB300, 210 kernels of the one and 208 of the
+# other, with 24,497 such copies, equal eager bit for bit. (With another assembler
+# test_cute_mma_dag_paged_attention.py fails: ``MMA_DAG_ONE_STAGE_ASSEMBLER``.)
+_KEEP_UNIFORM_ADDRESSES = ("Cuda compilation tools, release 13.4, V13.4.59",)
 
 
 def functions(sass: str) -> list[list[str]]:
@@ -145,22 +150,14 @@ def unwritten_uniform_register_read(sass: str) -> str | None:
 
 
 def uniform_shared_address_beside_descriptor(sass: str) -> str | None:
-    """The conservative condition: the first LDGSTS of ``sass`` whose shared
-    address names a uniform register beside a cache-policy descriptor
-    (``[R42+UR10+0xc00], desc[UR11]``), or None.
+    """The first LDGSTS of ``sass`` whose shared address names a uniform register
+    beside a cache-policy descriptor (``[R42+UR10+0xc00], desc[UR11]``), or None.
 
-    This is the *form* the misencoding took, not the misencoding: ptxas
-    13.4.59 emits the same form, correctly encoded, for the same PTX (the
-    shared base kept uniform in a K loop), and the written-register rule
-    above passes that listing.  The DSL's assembler dropped the operand
-    fields in every observed instance of the form, and a kernel that
-    happened to write UR0 and UR1 elsewhere would hide the defect from the
-    written-register rule, so until a DSL release ships an assembler
-    validated on this form the check refuses the form as well.  The cost is
-    the hint on the kernels whose shared base the assembler keeps uniform
-    (K-loop kernels such as the kda WY transform); retire this condition
-    behind a gate on the producer the cubin names (``assembler``) once that
-    assembler is validated.  A uniform register in the shared address
+    This is the *form* the misencoding took, not the misencoding. V13.3.27 (CuTe DSL
+    4.7.0) dropped both registers in every observed instance of it, and a kernel that
+    happened to write UR0 and UR1 elsewhere would hide that from the written-register
+    rule above. So the check refuses the form as well, unless the assembler is known to
+    encode it (``_KEEP_UNIFORM_ADDRESSES``). A uniform register in the shared address
     without a descriptor is a plain packet's legal form.
     """
     for texts in functions(sass):
@@ -179,15 +176,15 @@ def uniform_shared_address_beside_descriptor(sass: str) -> str | None:
     return None
 
 
-def hinted_cp_async_misencoding(sass: str) -> str | None:
+def hinted_cp_async_misencoding(sass: str, producer: str | None = None) -> str | None:
     """The first finding against the hinted ``cp.async`` packets of ``sass``
-    (``unwritten_uniform_register_read``, then the conservative
-    ``uniform_shared_address_beside_descriptor``), or None when every LDGSTS
-    passes both.  Every LDGSTS of an sm_90+ kernel carries a descriptor, so
+    (``unwritten_uniform_register_read``, and where the assembler ``producer``
+    may drop registers ``uniform_shared_address_beside_descriptor``), or None when
+    every LDGSTS passes.  Every LDGSTS of an sm_90+ kernel carries a descriptor, so
     a kernel that declares this check (one with hinted packets) is judged on
     all of them."""
     found = unwritten_uniform_register_read(sass)
-    if found is None:
+    if found is None and producer not in _KEEP_UNIFORM_ADDRESSES:
         found = uniform_shared_address_beside_descriptor(sass)
     return found
 
@@ -285,12 +282,14 @@ def disassemble(cubin: bytes) -> str:
     return result.stdout
 
 
-def misencoding(sass: str, checks: Iterable[str]) -> str | None:
-    """The first finding of ``checks`` over ``sass`` as ``"<check>: <text>"``,
-    or None when every check passes."""
+def misencoding(
+    sass: str, checks: Iterable[str], producer: str | None = None
+) -> str | None:
+    """The first finding of ``checks`` over ``sass``, which the assembler ``producer``
+    wrote, as ``"<check>: <text>"``, or None when every check passes."""
     for check in checks:
         if check == HINTED_CP_ASYNC_CHECK:
-            found = hinted_cp_async_misencoding(sass)
+            found = hinted_cp_async_misencoding(sass, producer)
         else:
             found = f"unknown SASS check {check!r}"
         if found is not None:
@@ -323,11 +322,12 @@ def verify_compiled(compiled: object, checks: Sequence[str], kernel_name: str) -
             raise exc.CuteSassCheckFailed(
                 kernel_name, ", ".join(checks), f"could not disassemble: {error}"
             ) from error
-        found = misencoding(sass, checks)
+        producer = assembler(blob)
+        found = misencoding(sass, checks, producer)
         if found is not None:
-            producer = assembler(blob) or "an assembler the cubin does not name"
+            named = producer or "an assembler the cubin does not name"
             raise exc.CuteSassCheckFailed(
-                kernel_name, ", ".join(checks), f"{found} (assembled by {producer})"
+                kernel_name, ", ".join(checks), f"{found} (assembled by {named})"
             )
     log.debug(
         "SASS checks %s passed for %s (%d cubin(s), assembled by %s)",

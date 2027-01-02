@@ -3177,6 +3177,7 @@ class TestGluonRing(TestCase):
         """A tail's fill opens steps in its own root's task only: another root's
         shared slot stays shared beside it (one put of each x tile, its first
         reader keeping the slot), bit for bit as without the tail."""
+        torch.manual_seed(0)
         x = torch.randn([32 * 40, 128], device=DEVICE, dtype=torch.bfloat16)
         wa, wb = (
             torch.randn([128, 128], device=DEVICE, dtype=torch.bfloat16) / 8

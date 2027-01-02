@@ -203,9 +203,7 @@ def test_the_defect_is_a_uniform_register_the_kernel_never_writes() -> None:
 def test_the_form_condition_is_conservative_and_documented_as_such() -> None:
     # The split shared address beside a descriptor is the form the
     # misencoding took; ptxas 13.4.59 emits it correctly encoded for the
-    # same PTX, and the form condition flags that listing too (the price,
-    # until the DSL's assembler is validated on the form, is the hint on
-    # kernels whose shared base the assembler keeps uniform).
+    # same PTX, and the form condition flags that listing too.
     found = sass_check.uniform_shared_address_beside_descriptor(_WY_PTXAS)
     assert found is not None and found.startswith(_WY_CORRECT_FIRST)
     assert "refused conservatively" in found
@@ -238,6 +236,34 @@ def test_the_check_reports_the_defect_first_then_the_form() -> None:
     found = sass_check.hinted_cp_async_misencoding(_WY_PTXAS)
     assert found is not None and "refused conservatively" in found
     assert found.startswith(_WY_CORRECT_FIRST)
+
+
+@pytest.mark.parametrize(
+    "version, runs",
+    [("13.3, V13.3.27", False), ("13.4, V13.4.59", True), ("14.0, V14.0.3", False)],
+)
+def test_an_assembler_that_encodes_the_form_may_write_it(
+    version: str, runs: bool
+) -> None:
+    # V13.4.59 encodes the form, and a search lost one in five random configs with hints
+    # to it. Another assembler has to show it first. The defect is refused from any.
+    producer = f"Cuda compilation tools, release {version}"
+    found = sass_check.hinted_cp_async_misencoding(_WY_PTXAS, producer)
+    assert (found is None) is runs
+    found = sass_check.hinted_cp_async_misencoding(_WY_DSL, producer)
+    assert found is not None and "which no instruction of the kernel writes" in found
+    compiled = SimpleNamespace(ir_module=object())
+    checks = (sass_check.HINTED_CP_ASYNC_CHECK,)
+    cubin = _elf(producer.encode())
+    with (
+        patch.object(sass_check, "_cubin_blobs", return_value=[cubin]),
+        patch.object(sass_check, "disassemble", return_value=_WY_PTXAS),
+    ):
+        if runs:
+            sass_check.verify_compiled(compiled, checks, "k")
+        else:
+            with pytest.raises(exc.CuteSassCheckFailed, match="refused conservatively"):
+                sass_check.verify_compiled(compiled, checks, "k")
 
 
 def test_misencoding_names_its_check_and_rejects_unknown_checks() -> None:

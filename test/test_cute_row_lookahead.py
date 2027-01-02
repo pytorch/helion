@@ -1223,7 +1223,12 @@ def test_the_lookahead_assembles_for_sm103(
     # uniform register); the plain ones the default one.
     assert (f"{L2_EVICT_FIRST_POLICY >> 32:#x}" in sass) == hinted
     if hinted:
-        assert sass_check.hinted_cp_async_misencoding(sass) is None
+        producer = sass_check.assembler(cubin)
+        assert producer in sass_check._KEEP_UNIFORM_ADDRESSES, (
+            f"{producer} has to show that hinted copies keep their uniform registers: "
+            "until then a search loses the configs whose kernels have such copies"
+        )
+        assert sass_check.hinted_cp_async_misencoding(sass, producer) is None
 
 
 # -- on a device ---------------------------------------------------------------
