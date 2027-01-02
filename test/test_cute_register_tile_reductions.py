@@ -60,6 +60,7 @@ from helion._compiler.cute.register_tile_admission import (
     _CUTE_REGISTER_TILE_CONTROL_FLOW,
 )
 from helion._compiler.cute.register_tile_admission import RegisterTileUnsupported
+from helion._compiler.cute.smem_footprint import check_smem_budget
 from helion._compiler.cute.smem_footprint import smem_footprint
 from helion._compiler.emitter_protocols import RetryPolicy
 from helion._testing import DEVICE
@@ -1981,3 +1982,63 @@ def test_broadcast_values_match_reference() -> None:
         )
         x.uniform_(-1, 1)
         b.uniform_(-1, 1)
+
+
+def test_register_tile_retries_when_static_arrays_exceed_sm80_limit() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def maxima(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x[0])
+        for t in hl.tile(x.size(1)):
+            out[t] = x[:, t].amax(0) + y[:, t].amax(0) + z[:, t].amax(0)
+        return out
+
+    # Three maxima on four columns allocate 12 interleaved buffers of
+    # 1,152 fp32 values. Static allocations on sm80 stop at 48 KiB even
+    # though the opt-in budget admits 55,296 bytes.
+    args = tuple(torch.empty((32, 4096)) for _ in range(3))
+    bound = cpu_bind(maxima, args, capability=(8, 0))
+    config = column_config(
+        bound, block=512, tile_threads=128, reduction_threads=8, vec=4
+    )
+    code = bound.to_code(config)
+    assert "for roffset_" in code
+    assert code.count("cute.arch.warp_reduction_max(") == 3
+
+    modern = cpu_bind(maxima, args, capability=(9, 0))
+    code = modern.to_code(
+        column_config(modern, block=512, tile_threads=128, reduction_threads=8, vec=4)
+    )
+    assert code.count("_cute_grouped_reduce_shared_two_stage(") == 12
+
+
+def test_register_tiles_retry_for_the_whole_kernels_static_limit() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def paired(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x[0])
+        for t in hl.tile(x.size(1)):
+            out[t] = x[:, t].amax(0) + y[:, t].amax(0)
+        return out
+
+    # 36,864 bytes of register-tile buffers fit alone. Model a second
+    # copy of this loop in the final footprint. Check that the compiler
+    # retries with rolled lanes when the combined buffers do not fit.
+    args = (torch.empty((32, 4096)), torch.empty((32, 4096)))
+    bound = cpu_bind(paired, args, capability=(8, 0))
+    config = column_config(
+        bound, block=512, tile_threads=128, reduction_threads=8, vec=4
+    )
+    attempts = []
+
+    def with_extra_buffer(
+        definition: ast.FunctionDef, *args: Any, **kwargs: Any
+    ) -> None:
+        attempts.append(kwargs["register_tile_smem"])
+        with patch.object(definition, "body", definition.body * 2):
+            check_smem_budget(definition, *args, **kwargs)
+
+    with patch(
+        "helion._compiler.cute.smem_footprint.check_smem_budget", with_extra_buffer
+    ):
+        code = bound.to_code(config)
+    assert attempts == [True, False]
+    assert "for roffset_" in code

@@ -160,7 +160,9 @@ CASES = {
 
 
 @functools.cache
-def _rendered(case: str) -> tuple[BoundKernel[object], tuple[torch.Tensor, ...], str]:
+def _rendered(
+    case: str, budget: int = 232448
+) -> tuple[BoundKernel[object], tuple[torch.Tensor, ...], str]:
     """One bind and render of ``case`` for the module."""
     fn, dtypes, config, index_dtype = CASES[case]
     kernel = helion.kernel(
@@ -171,7 +173,7 @@ def _rendered(case: str) -> tuple[BoundKernel[object], tuple[torch.Tensor, ...],
         index_dtype=index_dtype,
     )
     args = tuple(torch.empty((ROWS, COLUMNS), dtype=dtype) for dtype in dtypes)
-    with cpu_render_target(reduction_smem_budget_bytes=232448):
+    with cpu_render_target(reduction_smem_budget_bytes=budget):
         bound = cpu_bind(kernel, args)
         source = bound.to_code(bound.config_spec.normalized_config(config))
     return bound, args, source
@@ -209,6 +211,13 @@ def test_int64_maximum_and_minimum_are_exchanged() -> None:
     assert sum(f"'max', cutlass.Int64({INT64_MIN})," in call for call in calls) == 1
     assert sum(f"'min', cutlass.Int64({INT64_MAX})," in call for call in calls) == 1
     assert all(f"cluster_n={CLUSTER})" in call for call in calls)
+
+
+def test_cluster_capacity_includes_the_barrier() -> None:
+    required = SLOTS * 8 + 8
+    with pytest.raises(helion.exc.BackendUnsupported, match="shared-memory budget"):
+        _rendered("tiled_count", required - 1)
+    assert len(_exchanges(_rendered("tiled_count", required)[2])) == 1
 
 
 def test_the_lane_reduce_exchanges_an_int64_count() -> None:

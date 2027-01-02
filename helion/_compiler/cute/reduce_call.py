@@ -10,9 +10,8 @@ passes consume; :class:`ReduceCall` records one call of the scalar family
 (``(input, 'op', identity, lane, ...)``) and renders it back to the exact
 text the emitters write.  ``test/test_cute_reduce_call.py`` asserts the
 table against the dispatchers and ``CuteBackend.library_imports``.  The
-dispatchers' routing and buffer sizes are in ``reduce_routing``; the column
-reduce's whole buffer (``shared_columns_elements``), which only the emitters
-and ``smem_footprint`` count, is sized here.
+dispatchers' routing and buffer sizes are in ``reduce_routing``; the emitters and
+``smem_footprint`` count the elements of the routed buffers here.
 """
 
 from __future__ import annotations
@@ -23,6 +22,8 @@ import enum
 import re
 
 from .reduce_routing import cooperative_column_slots
+from .reduce_routing import use_interleaved_shared_reduce
+from .reduce_routing import use_serial_block_reduce
 
 
 class ReduceScope(enum.Enum):
@@ -122,6 +123,21 @@ _SCALAR_SCOPES: dict[str, ReduceScope] = {
         ReduceScope.BLOCK,
     )
 }
+
+
+def shared_two_stage_elements(pre: int, group_span: int, group_count: int) -> int:
+    """The elements of the buffer ``_cute_grouped_reduce_shared_two_stage``
+    allocates, by the form it routes the group shape to (the predicates it
+    shares with ``reduce_routing``): the serial form one slot per warp, the
+    interleaved block form (from 32 siblings) every thread's value plus the
+    results, the interleaved warp form and the two-stage form the per-warp
+    partials of every sibling plus the results."""
+    warps = group_span // 32
+    if use_serial_block_reduce(pre, group_span, group_count):
+        return warps
+    if use_interleaved_shared_reduce(pre, group_span) and pre >= 32:
+        return group_count * (group_span + pre)
+    return group_count * pre * (warps + 1)
 
 
 def shared_columns_elements(

@@ -3757,7 +3757,12 @@ class CuteBackend(Backend):
         )
         # The final body, the spread pad included: a kernel whose shared
         # memory cannot fit one block fails here, not in libNVVM.
-        check_smem_budget(fn_def, ctx.constexpr_values, fn.pid)
+        check_smem_budget(
+            fn_def,
+            ctx.constexpr_values,
+            fn.pid,
+            register_tile_smem=fn.cute_state.lanes.register_tile_smem,
+        )
         check_kernel_keeps_partial_sums(fn, fn_def)
         wide_loops = fn.cute_state.lanes.wide_pid_loops
         if wide_loops:
@@ -3787,7 +3792,12 @@ class CuteBackend(Backend):
             from .selection_handoff import install as install_selection_handoff
 
             install_selection_handoff(fn, fn_def)
-            check_smem_budget(fn_def, ctx.constexpr_values, fn.pid)
+            check_smem_budget(
+                fn_def,
+                ctx.constexpr_values,
+                fn.pid,
+                register_tile_smem=fn.cute_state.lanes.register_tile_smem,
+            )
         if fn.config.get(SPARE_ROW_PREFETCH_KEY):
             from .spare_row_prefetch import install as install_spare_row_prefetch
 

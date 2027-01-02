@@ -12,6 +12,8 @@ the plain warp reduce kept for a reduction on the lowest axis.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import torch
 
 import helion
@@ -48,6 +50,17 @@ def _sum_middle(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _two_columns(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for m in hl.tile(x.size(0)):
+        acc = hl.zeros([m], dtype=x.dtype)
+        for n in hl.tile(x.size(1)):
+            acc = acc + torch.sum(x[m, n], dim=-1)
+        out[m] = acc
+    return out
+
+
 # (shape, block size, grouped reduce helper): groups within one warp and
 # groups spanning warps, with masked reduced (3, 5) and kept extents.
 _CASES = (
@@ -62,6 +75,21 @@ _CASES = (
 
 @onlyBackends(["cute"])
 class TestCuteReductionAboveSiblingAxis(TestCase):
+    def test_grouped_sum_fits_a_smaller_shared_memory_budget(self) -> None:
+        # The interleaved helper stages 1,024 inputs and 512 results.
+        # Charging 512 partials per warp instead exceeded 99 KiB.
+        for dtype in (torch.int64, torch.float64):
+            x = torch.arange(1024 * 8, device=DEVICE, dtype=dtype).view(1024, 8)
+            with patch(
+                "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
+                return_value=101376,
+            ):
+                code, result = code_and_output(
+                    _two_columns, (x,), block_sizes=[512, 2], num_threads=[512, 2]
+                )
+            self.assertIn("_cute_grouped_reduce_shared_two_stage(", code)
+            torch.testing.assert_close(result, x.sum(1), rtol=0, atol=0)
+
     def test_sum_and_argmax_over_upper_axis(self) -> None:
         for shape, block_size, helper in _CASES:
             torch.manual_seed(0)

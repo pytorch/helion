@@ -4009,6 +4009,7 @@ class DeviceIR:
             if _indexing_uses_tensor_descriptor(indexing, slot):
                 descriptor_output_nodes_by_graph.setdefault(graph_id, set()).add(node)
 
+        rolled = set(self._rolled_reduction_block_ids(config))
         for graph_info in self.graphs:
             # Epilogue output ops can live in nested/reduction/control-flow graphs,
             # not just roots.  The indexing configs are global across codegen_graphs.
@@ -4018,6 +4019,7 @@ class DeviceIR:
                 configured_block_sizes,
                 descriptor_output_nodes_by_graph.get(graph_info.graph_id, set()),
                 configured_extents,
+                rolled,
             )
         # The pieces of a store run what it stores directly ahead of it, where a loop may
         # have changed what that reads.
