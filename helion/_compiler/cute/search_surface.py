@@ -1230,7 +1230,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
         from .cute_mma import dual_b_base_aligned_provable
-        from .cute_mma import hier_k_max_bk
+        from .cute_mma import hier_k_steps
         from .cute_mma import operands_tma_provable
         from .cute_mma import tcgen05_fragment_epilogue_search_plan
         from .cute_mma import tcgen05_member_major
@@ -1856,18 +1856,17 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             if candidate.operands.has_hier_k and search_plan is not None:
                 k_in = candidate.operands.hier_k_inner_size
                 assert k_in is not None
-                max_hier_bk = hier_k_max_bk(
+                step, widest = hier_k_steps(
                     k_in,
                     candidate.operands.lhs.mma_dtype,
                     mma_k=search_plan.mma_k,
                     max_search_k=search_plan.max_search_k,
                 )
-                if max_hier_bk < search_plan.mma_k:
+                if step < search_plan.mma_k:
                     search_plan = None
                 else:
                     search_plan = dataclasses.replace(
-                        search_plan,
-                        max_search_k=min(search_plan.max_search_k, max_hier_bk),
+                        search_plan, max_search_k=step, widest_step=widest
                     )
             if search_plan is None or not candidate.supports_tcgen05_search_plan(
                 search_plan

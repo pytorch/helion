@@ -506,6 +506,41 @@ def widen_swapped_n_pair_m_search(state: CuteTcgen05Config) -> bool:
     return True
 
 
+def widen_steps_of_heads(state: CuteTcgen05Config) -> bool:
+    """Let the search of a K loop over heads take steps that end past a head
+    (``cute_mma.hier_k_steps``). The default keeps the steps that it has."""
+    ids = state.matmul_block_ids
+    if not state.search_enabled or not state.widest_step or ids is None:
+        return False
+    spec = state.config_spec
+    if ids[2] not in spec.block_sizes.valid_block_ids():
+        return False
+    block = spec.block_sizes.block_id_lookup(ids[2])
+    if (
+        block.max_size >= state.widest_step
+        or block.structural_pin is not None
+        or block.registered_bounds is not None
+        or block.bounded_by_block_id is not None
+    ):
+        return False
+    state.narrow_steps = (block.max_size, block.default_size)
+    if block.default_size is None:
+        block.default_size = block._fragment(spec).default()
+    block.max_size = state.widest_step
+    return True
+
+
+def narrow_steps_of_heads(state: CuteTcgen05Config) -> None:
+    """Take ``widen_steps_of_heads`` back: the seeds of a binding can be ranked a second
+    time (``BoundKernel._rank_compiler_seeds_again``), and come from the steps that divide
+    a head."""
+    if state.narrow_steps is not None:
+        assert state.matmul_block_ids is not None
+        block = state.config_spec.block_sizes.block_id_lookup(state.matmul_block_ids[2])
+        block.max_size, block.default_size = state.narrow_steps
+        state.narrow_steps = None
+
+
 def widen_paired_pipeline_k_search(
     state: CuteTcgen05Config, env: CompileEnvironment
 ) -> bool:

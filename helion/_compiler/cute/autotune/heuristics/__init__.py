@@ -52,6 +52,8 @@ from ...split_k_cluster_config import FINALIZER_KEY
 from ...tcgen05_config.seeds import even_round_seed_configs
 from ...tcgen05_config.seeds import ring_shift_seed_configs
 from ...tcgen05_config.seeds import streamed_operand_seed_configs
+from ...tcgen05_config.seeds import wide_step_seed_configs
+from ...tcgen05_config.surface import narrow_steps_of_heads
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
@@ -507,6 +509,7 @@ def register_seed_facts(
     from ...single_row_publication import publication_roots
     from ...warp_row_partition import row_sum_roots
 
+    narrow_steps_of_heads(env.config_spec.tcgen05)
     if (
         env.config_spec.cute_staged_indexed_row_axes
         and device_ir.host_function is not None
@@ -1160,12 +1163,14 @@ def postprocess_seed_configs(
             for seed in configs
             if seed.config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off"
         ]
+    # The steps of a K loop over heads that the default does not take.
+    state = env.config_spec._cute_tcgen05_config
+    configs = wide_step_seed_configs(state, configs)
     # Last, over every seed that is left: the L2 policy of an operand a
     # tcgen05 seed's launch reads as a stream. The promoted default was taken
     # before this hook and keeps its plain loads; it stays a seed beside its
     # twin. (A twin keeps its seed's grouped and ragged-K modes, so the two
     # filters above would keep or drop it with its seed.)
-    state = env.config_spec._cute_tcgen05_config
     default = env.config_spec.compiler_default_config
     configs = streamed_operand_seed_configs(state, configs, default=default)
     # A lead seed is named by value (``ConfigSpec.autotuner_lead_seeds``):

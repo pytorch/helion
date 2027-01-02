@@ -4649,7 +4649,8 @@ def full_tile_direct_entry_seed_bk(state: CuteTcgen05Config) -> int | None:
     ):
         return None
     bk_fragment = fragments[2]
-    bk = bk_fragment.high
+    # (The default is such a tile, and keeps the steps that divide a head.)
+    bk = bk_fragment.high if state.narrow_steps is None else state.narrow_steps[0]
     while bk >= bk_fragment.low:
         if repair.cluster_m2_bk_is_valid(bk, constraints):
             return bk
@@ -9604,6 +9605,18 @@ def size_row_stats_seeds(
 
 
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    seeds = _seeds_of_the_search(state)
+    if state.narrow_steps is None:
+        return seeds
+    # These take the widest step of K, which ends past a head here. Ahead of them come
+    # those with the steps that divide a head.
+    surface.narrow_steps_of_heads(state)
+    narrow = _seeds_of_the_search(state)
+    surface.widen_steps_of_heads(state)
+    return [*narrow, *(seed for seed in seeds if seed not in narrow)]
+
+
+def _seeds_of_the_search(state: CuteTcgen05Config) -> list[Config]:
     seeds = _autotune_seed_configs(state)
     if not state.prologue_active and surface.prologue_precopy_enabled(state):
         # The existing seeds may all split K and require TMA. Also
@@ -10053,6 +10066,60 @@ def streamed_operand_seed_configs(
         if policies:
             seeds.append(Config.from_dict({**seed.config, **policies}))
     return seeds
+
+
+def wide_step_seed_configs(
+    state: CuteTcgen05Config, configs: list[Config]
+) -> list[Config]:
+    """``configs``, the seeds of a K loop over heads, and behind them the same tiles with
+    the steps of K that end past a head, which only now are open to the search
+    (``surface.widen_steps_of_heads``). Each has the deepest ring of its step that fits.
+
+    For heads of 160 elements, ``block_sizes=[64, 64, 32]`` with 12 stages has the twins
+    ``[64, 64, 64]`` with 11 and ``[64, 64, 128]`` with 5."""
+    if not surface.widen_steps_of_heads(state):
+        return configs
+    twins: list[Config] = []
+    for seed in configs:
+        values = dict(seed.config)
+        view = facts._matmul_config_view(state, values)
+        if view is None or values.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA:
+            continue
+        # (The view has a block for an axis of a fixed size, too. The config has none.)
+        blocks, m, n, k = view
+        tunable = cast("list[object]", values["block_sizes"])
+        bm, bn, bk = blocks[m], blocks[n], blocks[k]
+        if (
+            type(bm) is not int
+            or type(bn) is not int
+            or type(bk) is not int
+            or k >= len(tunable)
+            or (values.get(TCGEN05_SPLIT_K_CONFIG_KEY) or 1) != 1
+        ):
+            continue
+        cluster_m, cluster_n, c_stages = (
+            cast("int", values.get(key, default))
+            for key, default in (
+                ("tcgen05_cluster_m", 1),
+                ("tcgen05_cluster_n", 1),
+                ("tcgen05_c_stages", 2),
+            )
+        )
+        while (bk := 2 * bk) <= state.widest_step:
+            stages = smem.max_ab_stages_that_fit(
+                state,
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                cluster_m=cluster_m,
+                cluster_n=cluster_n,
+                c_stages=c_stages,
+            )
+            if stages >= 2:
+                sizes = [*tunable[:k], bk, *tunable[k + 1 :]]
+                twin = {**values, "block_sizes": sizes, "tcgen05_ab_stages": stages}
+                twins.append(Config.from_dict(twin))
+    return [*configs, *(twin for twin in twins if twin not in configs)]
 
 
 def whole_tile_ring_shift(

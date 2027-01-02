@@ -377,10 +377,10 @@ def _rows_together(
 
 
 def _largest(state: CuteTcgen05Config, axis: int) -> int | None:
-    """The size at which the search stops along ``axis`` (M, N or K), where that is less
+    """The size at which the seeds stop along ``axis`` (M, N or K), where that is less
     than the product has: 64 columns for some batches
-    (``search_plan.tcgen05_one_row_tile_batched_narrow_n``), 32 steps of K where the
-    kernel loops over heads of 96 elements (``cute_mma.hier_k_max_bk``)."""
+    (``search_plan.tcgen05_one_row_tile_batched_narrow_n``), 32 elements of K where the
+    kernel loops over heads of 96 (``cute_mma.hier_k_steps``)."""
     axes = facts._matmul_axis_specs(state)
     extents = state.matmul_compile_time_static_extents
     assert axes is not None and extents is not None

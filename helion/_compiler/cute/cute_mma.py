@@ -46,6 +46,7 @@ from torch.fx.node import Node
 from torch.utils._sympy.functions import FloorDiv
 
 from ... import exc
+from ..._utils import cdiv
 from ...language import _tracing_ops
 from ...language._decorators import is_api_func
 from ...runtime.cute.arg_signature import tensor_map_describes
@@ -6417,50 +6418,51 @@ class _MmaOutputStoreAnalysis:
     store_transposed: bool = False
 
 
-def hier_k_max_bk(
-    k_in: int, dtype: torch.dtype, *, mma_k: int, max_search_k: int
-) -> int:
-    """Largest valid tcgen05 ``block_k`` for a hierarchical-K contraction with
-    inner extent ``k_in`` and operand ``dtype``.
+def _hier_k_step_supported(k_in: int, dtype: torch.dtype, bk: int) -> bool:
+    """Whether a K loop over ``k_in`` elements, one for each ``k_out``, can take steps of
+    ``bk``: they divide ``k_in`` (one nested ``(k_in, k_out)`` TMA mode), or TMA fills the
+    end of the last one with zeros (a mode for each of the two, for 16-bit operands whose
+    heads have whole steps of the MMA, 16 elements), which may be up to half of what the
+    loop multiplies.
 
-    When ``k_in`` has an exact power-of-two divisor ``>= 32`` (or is not a
-    16-bit dtype with ``k_in & -k_in == 16``), ``block_k`` stays on the
-    unpadded nested ``(k_in, k_out)`` mode up to ``k_in & -k_in``.
-    Otherwise (e.g. bf16/fp16 ``D=80`` where ``k_in & -k_in == 16``), allow
-    padded inner-K up to ``max_search_k`` while ``ceil(k_in / bk) * bk <= 2 * k_in``.
-    """
-    exact_bk = k_in & -k_in
-    if (
+    TMA reads whole lines of 128 bytes. In steps of 32 a loop over heads of 96 bf16
+    elements asks for each line twice. Tiles of 128 x 64 for 1024 x 1024 outputs and 12
+    such heads take 8.9 us on GB300 then, and 7.0 in steps of 128."""
+    return k_in % bk == 0 or (
         dtype in (torch.float16, torch.bfloat16)
-        and exact_bk == 16
-        and exact_bk >= mma_k
-    ):
-        max_bk = exact_bk
-        bk_cand = mma_k
-        while bk_cand <= max_search_k:
-            if ((k_in + bk_cand - 1) // bk_cand) * bk_cand <= 2 * k_in:
-                max_bk = max(max_bk, bk_cand)
-            bk_cand *= 2
-        return max_bk
-    return exact_bk
+        and bk >= 16
+        and k_in % 16 == 0
+        and cdiv(k_in, bk) * bk <= 2 * k_in
+    )
+
+
+def hier_k_steps(
+    k_in: int, dtype: torch.dtype, *, mma_k: int, max_search_k: int
+) -> tuple[int, int]:
+    """The largest ``block_k`` of a hierarchical-K contraction with the inner extent
+    ``k_in`` for the default config, and for a search (``_hier_k_step_supported``).
+
+    The default's divides ``k_in``, unless an MMA takes no more than that: 64 for a head
+    of 80 bf16 elements, but 32 for one of 96, whose tiles were chosen for such steps."""
+    whole = k_in & -k_in
+    widest = max(
+        (
+            bk
+            for bk in (mma_k << i for i in range((max_search_k // mma_k).bit_length()))
+            if _hier_k_step_supported(k_in, dtype, bk)
+        ),
+        default=whole,
+    )
+    return (widest if whole == mma_k else min(whole, max_search_k)), widest
 
 
 def _hier_k_bk_supported(analysis: _MmaOperandAnalysis, bk: int) -> bool:
-    """Whether ``bk`` is valid for a hierarchical-K contraction: either it
-    divides ``k_in`` cleanly (nested ``(k_in, k_out)`` TMA mode), or ``k_in``
-    is a 16-bit operand with ``k_in & -k_in == 16`` and
-    ``ceil(k_in / bk) * bk <= 2 * k_in`` (separate ``(k_in, k_out)`` TMA
-    modes with hardware OOB zero-fill)."""
+    """Whether the K loop of a hierarchical-K contraction can take steps of ``bk``."""
     k_in = analysis.hier_k_inner_size
-    if k_in is None or bk <= 0:
-        return False
-    if k_in % bk == 0:
-        return True
     return (
-        analysis.lhs.mma_dtype in (torch.float16, torch.bfloat16)
-        and (k_in & -k_in) == 16
-        and bk >= 16
-        and ((k_in + bk - 1) // bk) * bk <= 2 * k_in
+        k_in is not None
+        and bk > 0
+        and _hier_k_step_supported(k_in, analysis.lhs.mma_dtype, bk)
     )
 
 
