@@ -195,6 +195,68 @@ def test_default_provider_keeps_versioned_key_and_cache_hit(inputs):
     run.assert_not_called()
 
 
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+def test_cached_winner_obeys_its_own_filter(inputs, order, monkeypatch):
+    bound, args = inputs
+
+    def cache(block):
+        monkeypatch.setattr(
+            bound.settings,
+            "autotune_config_filter",
+            lambda config: config if config.block_sizes == [block] else None,
+        )
+        return _cache(FiniteSearch(bound, args, _configs()))
+
+    for block in order:
+        winner = helion.Config(block_sizes=[block])
+        entry = cache(block)
+        with patch.object(entry, "_run_autotune_trials", return_value=winner) as run:
+            assert entry.autotune() == winner
+            run.assert_called_once()
+    for block in order:
+        entry = cache(block)
+        with patch.object(entry, "_run_autotune_trials") as run:
+            assert entry.autotune().block_sizes == [block]
+            run.assert_not_called()
+
+
+def test_default_accuracy_never_takes_an_unchecked_winner(inputs, monkeypatch):
+    bound, args = inputs
+
+    def cache(check):
+        monkeypatch.setattr(bound.settings, "autotune_accuracy_check", check)
+        return _cache(FiniteSearch(bound, args, _configs()))
+
+    for enabled in (False, True):
+        winner = _configs()[int(enabled)]
+        entry = cache(enabled)
+        with patch.object(entry, "_run_autotune_trials", return_value=winner) as run:
+            assert entry.autotune() == winner
+            run.assert_called_once()
+    for enabled in (True, False):
+        assert cache(enabled).get() == _configs()[int(enabled)]
+
+
+def test_opaque_callback_gets_one_search_only(inputs, monkeypatch):
+    bound, args = inputs
+    opaque = object()
+    monkeypatch.setattr(
+        bound.settings, "autotune_config_filter", lambda c: c if opaque else None
+    )
+    searches = [FiniteSearch(bound, args, _configs()) for _ in range(2)]
+    for search in searches:
+        _check_no_cache_io(_cache(search))
+
+    def key(search, explicit):
+        return _search_policy_hash(
+            search, cute_flash_search_enabled=False, explicit_aot=explicit
+        )
+
+    for explicit in (False, True):
+        assert key(searches[0], explicit) == key(searches[0], explicit)
+        assert key(searches[0], explicit) != key(searches[1], explicit)
+
+
 @pytest.mark.parametrize("flash", [False, True])
 def test_explicit_aot_policy_is_stable_without_enabling_winner_cache(
     inputs, flash, monkeypatch

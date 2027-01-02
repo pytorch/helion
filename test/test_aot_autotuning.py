@@ -11,8 +11,10 @@ import ast
 import builtins
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import copy
 import csv
 from dataclasses import dataclass
+import enum
 from functools import partial
 import importlib.util
 import inspect
@@ -23,6 +25,7 @@ import py_compile
 import runpy
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -42,19 +45,31 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 import helion
 from helion import exc
+from helion._compat import supports_torch_compile_fusion
+from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler._dynamo.config_digest import CONFIGS_AND_SETTINGS
+from helion._compiler._dynamo.config_digest import captured_selection
+from helion._compiler._dynamo.config_digest import configs_and_settings
+from helion._compiler._dynamo.config_digest import is_for_one_compile
+from helion._compiler._dynamo.variables import infer_output_spec
 from helion._compiler.autotuner_heuristics.common import matches_hardware
 from helion._compiler.backend_registry import get_backend
 from helion._compiler.cute.autotune.config_keys import GRID_INIT_KEY
 from helion._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
 from helion._hardware import HardwareInfo
 from helion._hardware import get_hardware_info
+from helion._process_state import own_settings
+from helion._process_state import temporary_cache_directory
+from helion._process_state import variable_here
 from helion._testing import PRETUNED_KERNELS_DIR
 from helion._testing import cpu_render_target
+from helion._testing import import_example
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import patch_target_facts
 from helion._testing import skipIfRefEager
+from helion._testing import skipUnlessBackends
 from helion._testing.aot_export_scenarios import HELD_A
 from helion._testing.aot_export_scenarios import HELD_B
 from helion._testing.aot_export_scenarios import INELIGIBLE
@@ -68,9 +83,12 @@ from helion._testing.aot_export_scenarios import import_after_rewrite
 from helion._testing.aot_export_scenarios import run_export_scenario
 from helion._testing.aot_export_scenarios import scenario_names
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import load_generated_module
+from helion._testing.cute_flash import memoized_flash_fragments
 from helion._testing.held_overrides import hold_block_sizes
 from helion._testing.triton_codegen import interpret_triton_kernel
+from helion._testing.triton_codegen import use_triton_cpu_interpreter
 from helion.autotuner import BooleanFragment
 from helion.autotuner import EnumFragment
 import helion.autotuner.aot_cache as aot_cache_module
@@ -86,9 +104,12 @@ from helion.autotuner.aot_compile import generate_standalone_file
 from helion.autotuner.aot_kernel import HeuristicKeyFunction
 from helion.autotuner.aot_kernel import aot_key
 from helion.autotuner.aot_kernel import extract_shape_features
+from helion.autotuner.aot_structural_policy import attach_model_policy
 from helion.autotuner.aot_structural_policy import policy_path
 from helion.autotuner.base_cache import AutotuneCacheBase
 from helion.autotuner.base_search import BaseSearch
+from helion.autotuner.benchmark_provider import _SEARCHED_CASES
+from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import _ArgumentsLeftBinding
 from helion.autotuner.benchmark_provider import _require_arguments_stay
@@ -99,6 +120,8 @@ from helion.autotuner.heuristic_generator import PerformanceTarget
 from helion.autotuner.heuristic_generator import ShapeConfigData
 from helion.autotuner.heuristic_generator import compute_validity_partitions
 from helion.autotuner.heuristic_generator import select_config_subset
+from helion.autotuner.llm_seeded_lfbo import LLMSeededSearch
+from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 import helion.language as hl
 from helion.runtime.config import Config
@@ -593,17 +616,20 @@ class TestShapeKey:
         )
 
         with patch(
-            "helion.autotuner.local_cache._search_policy_hash",
-            return_value="full-v1",
+            "helion.autotuner.local_cache._search_policy",
+            return_value=SimpleNamespace(winner="full-v1", measurement="ordinary"),
         ) as policy_hash:
             key = cache._create_shape_key()
 
         assert key.search_policy_hash == "full-v1"
+        cache.shape_key = key
+        assert cache._measurement_key.search_policy_hash == "ordinary"
         specialization_key.assert_called_once_with(())
         policy_hash.assert_called_once_with(
             cache.autotuner,
             cute_flash_search_enabled=True,
             explicit_aot=True,
+            freeze_measurement_callbacks=cache._freeze_measurement_callbacks,
         )
 
     def test_uncacheable_policy_still_uses_aot_evaluate_selection(self) -> None:
@@ -1366,11 +1392,13 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
 
     kernel_api = SimpleNamespace(
         name="demo",
+        _key_fn=None,
         normalize_args=normalize_args,
         specialization_key=lambda args: tuple(args),
     )
     bound_kernel = SimpleNamespace(
         kernel=kernel_api,
+        _captured_heuristic=None,
         # Static shapes, whatever HELION_STATIC_SHAPES says: the cache then
         # reads no guard fact of the compile environment, and this stub's
         # holds the one switch that the cache sets for every binding.
@@ -3363,6 +3391,649 @@ def _lookup_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def _add_tunable(x: torch.Tensor) -> torch.Tensor:
+    f = hl.register_tunable("f", EnumFragment((2, 3)))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.numel()):
+        out[tile] = x[tile] + f
+    return out
+
+
+def _compiled_aot_result():
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._functorch.aot_autograd import make_boxed_func
+    from torch._inductor.codecache import PyCodeCache
+    from torch._inductor.codecache import compiled_fx_graph_hash
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    from helion._compiler._inductor.template_buffer import _bind_kernel_for_lowering
+    from helion._compiler._inductor.template_buffer import render_inductor_ast
+    from helion._compiler._inductor.template_buffer import unparse
+    from helion.autotuner.callbacks import callback_policy
+    from helion.autotuner.local_cache import _search_policy_hash
+
+    keys = []
+
+    def compile_graph(gm, inputs):
+        # Inductor's CPU scheduler accepts C++ templates only. Hash the
+        # real FX graph, then run its Helion template via the interpreter.
+        keys.append(compiled_fx_graph_hash(gm, inputs, {}, [])[0])
+        (spec,) = [
+            n.kwargs["output_spec"] for n in gm.graph.nodes if "output_spec" in n.kwargs
+        ]
+        with _disable_current_modes():
+            bound = _bind_kernel_for_lowering(kernel, (x,), output_spec=spec)
+            config = bound.env.backend.autotune(bound, (x,), force=False)
+            root = render_inductor_ast(bound, config, symbolic_input_layouts=False)
+            module = PyCodeCache.load(unparse(root, output_origin_lines=False))
+        return make_boxed_func(lambda arg: (module._add_tunable(arg),))
+
+    with pytest.MonkeyPatch.context() as monkeypatch, cpu_render_target():
+        _lookup_hardware(monkeypatch)
+        use_triton_cpu_interpreter(monkeypatch)
+        kernel = helion.aot_kernel(
+            _add_tunable,
+            static_shapes=True,
+            autotune_effort="quick",
+            force_autotune=False,
+        )
+        x = torch.arange(16.0)
+        run = torch.compile(
+            lambda x: kernel(x),
+            backend=aot_autograd(fw_compiler=compile_graph),
+            fullgraph=True,
+            dynamic=False,
+        )
+        result = run(x).tolist()
+        for n in (2, 4):
+            search = BaseSearch(kernel.bind((x,)), (x,))
+            search.settings.autotune_config_filter = lambda c, n=n: (
+                c if c["num_warps"] == n else None
+            )
+            keys.append(_search_policy_hash(search, cute_flash_search_enabled=False))
+
+        class Mode(enum.Enum):
+            POINTER = "pointer"
+            DESCRIPTOR = "tensor_descriptor"
+            BLOCK = "block_pointer"
+
+        for kind in (set, frozenset):
+            names = kind(mode.value for mode in Mode)
+            modes = kind(Mode)
+
+            def keep(config, names=names, modes=modes):
+                return (
+                    config
+                    if config["mode"] in names or config["mode"] in modes
+                    else None
+                )
+
+            policy, snapshot = callback_policy(keep, capture=True)
+            assert policy is not None and policy == callback_policy(snapshot)[0]
+            keys.append(policy)
+        return result, keys
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("requires a compiler binding")
+@pytest.mark.skipif(
+    not supports_torch_compile_fusion(), reason="requires Helion kernel capture"
+)
+@pytest.mark.slow  # compare Inductor graph keys and interpreted outputs in fresh processes
+def test_edited_aot_model_in_a_new_process(tmp_path: Path):
+    env = {
+        **os.environ,
+        "HELION_AOT_MODE": "evaluate",
+        "HELION_AOT_DATA_DIR": str(tmp_path),
+        "TORCHINDUCTOR_CACHE_DIR": str(tmp_path / "inductor"),
+        "TORCHINDUCTOR_COMPILE_THREADS": "1",
+    }
+    program = "import json\nfrom test.test_aot_autotuning import _compiled_aot_result\nprint(json.dumps(_compiled_aot_result()))"
+    runs = []
+    for i, f in enumerate((2, 2, 3)):
+        # The same deployment can move between installations. A change
+        # in the selected bytes, even at one path, must invalidate it.
+        directory = tmp_path if i == 0 else tmp_path / "relocated"
+        directory.mkdir(exist_ok=True)
+        env["PYTHONHASHSEED"] = str((1, 7, 13)[i])
+        env["HELION_AOT_DATA_DIR"] = str(directory)
+        model = directory / "heuristic__add_tunable.py"
+        model.write_text(
+            f"def autotune__add_tunable(x): return {{'block_sizes': [16], 'f': {f}}}\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", program],
+            env=env,
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        values, keys = json.loads(result.stdout.splitlines()[-1])
+        assert values == (torch.arange(16.0) + f).tolist()
+        runs.append(keys)
+    assert runs[0] == runs[1]
+    (old, two, four, *sets), (new, again_two, again_four, *again_sets) = runs[1:]
+    assert old != new
+    assert two != four
+    assert (two, four) == (again_two, again_four)
+    assert sets == again_sets and sets[0] != sets[1]
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("requires a compiler binding")
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(), reason="needs template lowering"
+)
+@pytest.mark.parametrize(
+    "construction",
+    [
+        "decorator",
+        "setting",
+        "indexed",
+        pytest.param("structural", marks=skipUnlessBackends(["cute"])),
+    ],
+)
+def test_graph_lowers_the_captured_heuristic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, construction: str
+) -> None:
+    from helion._compiler._inductor.template_buffer import _bind_kernel_for_lowering
+
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HELION_SKIP_CACHE", raising=False)
+    args = (torch.arange(16.0),)
+    policy = CuteStructuralPolicy() if construction == "structural" else None
+    path = policy_path(tmp_path / "heuristic__add_tunable.py", policy)
+
+    def make_kernel():
+        options = {
+            "autotune_effort": "quick",
+            "force_autotune": False,
+            "static_shapes": True,
+        }
+        if construction == "indexed":
+            return helion.kernel(
+                _add_tunable, autotuner_fn=AOTAutotuneCache[LFBOTreeSearch], **options
+            )
+        if construction == "setting":
+            return helion.kernel(
+                _add_tunable, autotune_cache="AOTAutotuneCache", **options
+            )
+        if policy is not None:
+            options["backend"] = "cute"
+        return helion.aot_kernel(_add_tunable, cute_structural_policy=policy, **options)
+
+    def model(f):
+        config = Config(f=f, block_sizes=[16])
+        code = (
+            "def key__add_tunable(*args): return 0\n"
+            f"def autotune__add_tunable(*args): return {dict(config)!r}\n"
+        )
+        return attach_model_policy(code, {"_add_tunable": [config]}, policy).encode()
+
+    def selected(kernel, spec):
+        bound = _bind_kernel_for_lowering(kernel, args, output_spec=spec)
+        assert not bound._cache_managed
+        return bound.env.backend.autotune(bound, args, force=False)["f"]
+
+    with (
+        cpu_render_target(),
+        patch.dict(aot_cache_module._heuristic_file_cache, clear=True),
+    ):
+        path.write_bytes(model(2))
+        kernel = make_kernel()
+        if construction == "indexed":
+            # Keep an eager selection on this very binding while the
+            # compiled calls see different revisions of the file.
+            warm = kernel.bind(args)
+            old = AOTAutotuneCache(BaseSearch(warm, args)).get()
+            assert old is not None and old["f"] == 2
+            warm._config_in_place = old, False
+        first = infer_output_spec(kernel, args)
+        assert not is_for_one_compile(first)
+        assert first == infer_output_spec(make_kernel(), args)
+        _rewrite_under_bytecode(path, model(3))
+        other = kernel if construction == "indexed" else make_kernel()
+        second = infer_output_spec(other, args)
+        assert second[CONFIGS_AND_SETTINGS] != first[CONFIGS_AND_SETTINGS]
+        if construction == "setting":
+            eager = AOTAutotuneCache(BaseSearch(other.bind(args), args))
+            assert eager.autotune()["f"] == 3
+        if construction == "decorator":
+            # Standalone compile mode re-reads the original path even
+            # when an earlier evaluate call pinned the key and bytes.
+            with patch.dict(os.environ, {"HELION_AOT_MODE": "compile"}):
+                export = infer_output_spec(kernel, args)
+        # Lower in the opposite order, with no file left to read. An
+        # edited heuristic must never answer under the previous digest.
+        path.unlink()
+        assert selected(other, second) == 3
+        assert selected(kernel, first) == 2
+        if construction == "indexed":
+            assert warm._config is old
+        if construction == "setting":
+            # A late lowering cannot roll back the model cached by path.
+            assert eager.autotune()["f"] == 3
+        if construction == "decorator":
+            with patch.object(AOTAutotuneCache, "_maybe_run_compile") as publish:
+                assert selected(kernel, export) == 3
+                assert publish.call_args.kwargs["snapshot"] == (path, model(3))
+            # The plain eager key and its selector stay paired too.
+            for current, expected in ((other, 3), (kernel, 2)):
+                cache = AOTAutotuneCache(BaseSearch(current.bind(args), args))
+                assert cache.autotune()["f"] == expected
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("requires a compiler binding")
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(), reason="needs template lowering"
+)
+def test_graph_distinguishes_pinned_directory_and_user_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from helion._compiler._inductor.template_buffer import _bind_kernel_for_lowering
+
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    args = (torch.arange(16.0),)
+
+    def make_kernel(offset):
+        return helion.aot_kernel(
+            _add_tunable,
+            key=lambda x: offset,
+            autotune_effort="quick",
+            force_autotune=False,
+        )
+
+    def directory(f):
+        directory = tmp_path / str(f)
+        directory.mkdir()
+        monkeypatch.setenv("HELION_AOT_DATA_DIR", str(directory))
+        (directory / "heuristic__add_tunable.py").write_text(
+            "def key__add_tunable(n): return n\n"
+            f"def autotune__add_tunable(n): return {{'block_sizes': [16], 'f': {f} - n}}\n"
+        )
+
+    def capture(kernel):
+        spec = infer_output_spec(kernel, args)
+        assert not is_for_one_compile(spec)
+        bound = _bind_kernel_for_lowering(kernel, args, output_spec=spec)
+        config = AOTAutotuneCache(BaseSearch(bound, args)).get()
+        assert config is not None
+        return spec[CONFIGS_AND_SETTINGS], config["f"]
+
+    with cpu_render_target():
+        directory(2)
+        warm = make_kernel(0)
+        eager = warm.bind(args)
+        old = AOTAutotuneCache(BaseSearch(eager, args)).get()
+        assert old is not None and old["f"] == 2
+        eager._config_in_place = old, False
+        directory(3)
+        first, second, third = (
+            capture(warm),
+            capture(make_kernel(0)),
+            capture(make_kernel(1)),
+        )
+        assert (first[1], second[1], third[1]) == (2, 3, 2)
+        assert len({first[0], second[0], third[0]}) == 3
+
+
+@onlyBackends(["triton", "cute"])
+def test_evaluate_graph_tracks_model_location_only_when_observable(
+    tmp_path, monkeypatch
+):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.delenv("HELION_SKIP_CACHE", raising=False)
+
+    def digest(folder, selector):
+        directory = tmp_path / folder
+        directory.mkdir()
+        if selector is not None:
+            (directory / "heuristic__add_tunable.py").write_text(
+                f"def autotune__add_tunable(x): return {{'f': {selector}}}\n"
+            )
+        monkeypatch.setenv("HELION_HEURISTIC_DIR", str(directory))
+        monkeypatch.setenv("HELION_AOT_DATA_DIR", str(directory))
+        kernel = helion.kernel(
+            _add_tunable,
+            autotune_cache="AOTAutotuneCache",
+            autotune_effort="quick",
+            force_autotune=False,
+        )
+        return configs_and_settings(kernel)
+
+    missing = digest("empty", None)
+    assert missing == digest("also-empty", None)
+    generated = digest("one", "3")
+    assert generated == digest("two", "3") != missing
+    path_dependent = "2 if '/old/' in __file__ else 3"
+    assert digest("old", path_dependent) != digest("new", path_dependent)
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("variable", ["HELION_AOT_DATA_DIR", "HELION_HEURISTIC_DIR"])
+def test_evaluate_graph_tracks_environment_reads_by_key_and_selector(
+    tmp_path, monkeypatch, variable
+):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.delenv("HELION_SKIP_CACHE", raising=False)
+
+    def read_directory():
+        return int(os.environ[variable][-1])
+
+    def digest(n, *, user_key, selector):
+        directory = tmp_path / str(n)
+        directory.mkdir(exist_ok=True)
+        monkeypatch.setenv(variable, str(directory))
+        (directory / "heuristic__add_tunable.py").write_text(
+            ("import os\n" if "os." in selector else "")
+            + f"def autotune__add_tunable(n): return {{'f': {selector}}}\n"
+        )
+        kernel = helion.aot_kernel(
+            _add_tunable, key=user_key, autotune_effort="quick", force_autotune=False
+        )
+        digest = configs_and_settings(kernel)
+        assert not is_for_one_compile({CONFIGS_AND_SETTINGS: digest})
+        return digest
+
+    if variable == "HELION_HEURISTIC_DIR":
+        monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+
+    def key(x):
+        return read_directory()
+
+    assert digest(2, user_key=key, selector="n") != digest(
+        3, user_key=key, selector="n"
+    )
+
+    def indirect_key(x):
+        return int(aot_cache_module.get_aot_data_dir().name)
+
+    assert digest(2, user_key=indirect_key, selector="n") != digest(
+        3, user_key=indirect_key, selector="n"
+    )
+    for selector in (
+        "int(__import__('helion.autotuner.aot_cache', fromlist=['']).get_aot_data_dir().name)",
+        f"int(os.getenv('{variable}')[-1])",
+        f"int(os.environ['{variable}'][-1])",
+    ):
+        assert digest(2, user_key=None, selector=selector) != digest(
+            3, user_key=None, selector=selector
+        )
+    assert digest(2, user_key=None, selector="3") == digest(
+        3, user_key=None, selector="3"
+    )
+
+
+_KEY_OFFSET = 0
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("requires a compiler binding")
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(), reason="needs template lowering"
+)
+def test_delayed_lowering_uses_the_captured_key_and_model(tmp_path, monkeypatch):
+    from helion._compiler._inductor.template_buffer import _bind_kernel_for_lowering
+
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.delenv("HELION_AOT_DATA_DIR", raising=False)
+    monkeypatch.delenv("HELION_HEURISTIC_DIR", raising=False)
+    args = (torch.arange(16.0),)
+    offset = [0]
+
+    def key(x):
+        def nested():
+            return _KEY_OFFSET + offset[0]
+
+        return nested()
+
+    class Opaque:
+        def __call__(self, x):
+            return 0
+
+    def kernel(fn):
+        return helion.aot_kernel(
+            _add_tunable, key=fn, autotune_effort="quick", force_autotune=False
+        )
+
+    def select(kernel, spec):
+        bound = _bind_kernel_for_lowering(kernel, args, output_spec=spec)
+        cache = AOTAutotuneCache(BaseSearch(bound, args))
+        return bound._base_spec_key[-1], cache.get()["f"]
+
+    with cpu_render_target():
+        for i in range(2):
+            cwd = tmp_path / str(i)
+            directory = cwd / ".helion_aot"
+            directory.mkdir(parents=True)
+            monkeypatch.chdir(cwd)
+            path = directory / "heuristic__add_tunable.py"
+            path.write_text(
+                "def key__add_tunable(n): return n\n"
+                "def autotune__add_tunable(n): return {'block_sizes': [16], 'f': 3 - n}\n"
+            )
+            current = kernel(key)
+            spec = infer_output_spec(current, args)
+            assert not is_for_one_compile(spec)
+            if i == 0:
+                warm = spec
+                monkeypatch.setenv("HELION_DISALLOW_AUTOTUNING", "1")
+            else:
+                assert spec == warm
+        monkeypatch.delenv("HELION_DISALLOW_AUTOTUNING")
+        # The key can also change *after* the isolated bind. The template
+        # must have a private owner to refresh just before code generation.
+        bound = _bind_kernel_for_lowering(current, args, output_spec=spec)
+        selection = captured_selection(current, spec)
+        assert selection is not None and bound.kernel is not current
+        offset[0] = 1
+        selection.refresh_callbacks(bound.kernel)
+        assert AOTAutotuneCache(BaseSearch(bound, args)).get()["f"] == 3
+        assert current._aot_user_key(*args) == 1
+        offset[0] = 0
+        opaque = kernel(Opaque())
+        once = infer_output_spec(opaque, args)
+        assert is_for_one_compile(once)
+        monkeypatch.setitem(globals(), "_KEY_OFFSET", 1)
+        later = infer_output_spec(current, args)
+        assert spec[CONFIGS_AND_SETTINGS] != later[CONFIGS_AND_SETTINGS]
+        offset[0] = 10
+        path.unlink()
+        assert select(current, spec) == (0, 3)
+        assert select(current, later) == (1, 2)
+        assert select(opaque, once) == (0, 3)
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("requires a compiler binding")
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(), reason="needs template lowering"
+)
+def test_graph_selection_is_independent_of_a_warm_filtered_binding():
+    from helion._compiler._inductor.template_buffer import _bind_kernel_for_lowering
+
+    args = (torch.arange(16.0),)
+    choice = [2]
+    configs = [Config(f=f, block_sizes=[16]) for f in (2, 3)]
+    kernel = helion.kernel(
+        _add_tunable,
+        static_shapes=True,
+        configs=configs,
+        autotune_effort="quick",
+        force_autotune=False,
+        autotune_config_filter=lambda c: c if c["f"] == choice[0] else None,
+        autotune_benchmark_fn=lambda *args: [float(choice[0])],
+    )
+    with cpu_render_target():
+        eager = kernel.bind(args)
+        with patch.object(eager, "compile_config", return_value=lambda x: x + 2):
+            eager._install_config(configs[0])
+        original = eager._config
+        assert original is not None and original["f"] == 2
+        choice[0] = 3
+        spec = infer_output_spec(kernel, args)
+        assert not is_for_one_compile(spec)
+        choice[0] = 2
+        assert infer_output_spec(kernel, args) != spec
+        bound = _bind_kernel_for_lowering(kernel, args, output_spec=spec)
+        assert not bound._cache_managed and bound._config is None
+        assert bound._fresh_selection_key is None
+        search = FiniteSearch(bound, args, configs)
+        with patch.object(search, "_backend_admits", return_value=True):
+            assert search._apply_config_filter(configs)[0] == [configs[1]]
+        assert bound.settings.autotune_benchmark_fn([]) == [3.0]
+        assert kernel.settings.autotune_benchmark_fn([]) == [2.0]
+        assert eager._config is original
+        kernel.settings.autotune_config_filter = None
+        kernel.settings.autotune_benchmark_fn = None
+        neither = infer_output_spec(kernel, args)
+        assert neither != spec
+        fresh = _bind_kernel_for_lowering(kernel, args, output_spec=neither)
+        assert fresh._config is None and not fresh._cache_managed
+        kernel.settings.autotune_config_filter = lambda c: None
+        delayed = _bind_kernel_for_lowering(kernel, args, output_spec=neither)
+        assert delayed.settings.autotune_config_filter is None
+        assert eager._config is original
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("requires a compiler binding")
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(), reason="needs template lowering"
+)
+def test_lowering_runs_unchanged_callbacks_on_application_state(
+    tmp_path, monkeypatch, caplog
+):
+    from helion._compiler._inductor.template_buffer import _bind_kernel_for_lowering
+
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HELION_SKIP_CACHE", raising=False)
+    args = (torch.arange(16.0),)
+    calls = []
+    readings = {}
+    count = 0
+
+    def admit(c):
+        nonlocal count
+        count += 1
+        calls.append(c["f"])
+        return c
+
+    def timer(fns):
+        readings[count] = list(calls)
+        return [1.0] * len(fns)
+
+    def key(x):
+        calls.append("key")
+        return 2
+
+    opaque = object()
+
+    def unused(c):
+        return c if opaque else None
+
+    with cpu_render_target():
+        configs = [Config(f=f, block_sizes=[16]) for f in (2, 3)]
+        kernel = helion.kernel(
+            _add_tunable,
+            configs=configs,
+            autotune_config_filter=admit,
+            autotune_benchmark_fn=timer,
+            autotune_effort="quick",
+            force_autotune=False,
+        )
+        spec = infer_output_spec(kernel, args)
+        assert not is_for_one_compile(spec)
+        bound = _bind_kernel_for_lowering(kernel, args, output_spec=spec)
+        assert (
+            FiniteSearch(bound, args, configs)._apply_config_filter(configs)[0]
+            == configs
+        )
+        assert bound.settings.autotune_benchmark_fn([]) == []
+        assert count == 2 and calls == [2, 3] and readings == {2: [2, 3]}
+        # A second template can already be bound when the first one
+        # runs its filter. Recheck the inputs at code generation.
+        selection = captured_selection(kernel, spec)
+        assert selection is not None
+        selection.refresh_callbacks(bound.kernel)
+        bound.settings.autotune_config_filter(configs[1])
+        assert count == 2 and calls == [2, 3]
+        # The second lowering of the old graph still gets the original
+        # state, so its writes cannot overwrite the application's.
+        delayed = _bind_kernel_for_lowering(kernel, args, output_spec=spec)
+        delayed.settings.autotune_config_filter(configs[0])
+        assert count == 2 and calls == [2, 3]
+
+        (tmp_path / "heuristic__add_tunable.py").write_text(
+            "def key__add_tunable(n): return n\n"
+            "def autotune__add_tunable(n): return {'f': n, 'block_sizes': [16]}\n"
+        )
+        aot = helion.aot_kernel(
+            _add_tunable,
+            key=key,
+            autotune_config_filter=unused,
+            autotune_effort="quick",
+            force_autotune=False,
+        )
+        spec = infer_output_spec(aot, args)
+        assert not is_for_one_compile(spec)
+        before = len(calls)
+        bound = _bind_kernel_for_lowering(aot, args, output_spec=spec)
+        assert len(calls) > before
+        before = len(calls)
+        with patch.object(
+            AOTAutotuneCache, "_create_shape_key", side_effect=AssertionError
+        ):
+            cache = AOTAutotuneCache(BaseSearch(bound, args))
+            assert cache.get()["f"] == 2
+        assert calls[before:] == ["key"]
+        assert "Cannot fingerprint" not in caplog.text
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("requires a compiler binding")
+def test_pinned_eager_key_does_not_replace_the_module_cached_by_path(
+    tmp_path, monkeypatch
+):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    args = (torch.arange(16.0),)
+    model = tmp_path / "heuristic__add_tunable.py"
+
+    def write(f):
+        model.write_text(
+            "def key__add_tunable(x): return 0\n"
+            f"def autotune__add_tunable(x): return {{'block_sizes': [16], 'f': {f}}}\n"
+        )
+
+    with (
+        cpu_render_target(),
+        patch.dict(AOTAutotuneCache._heuristic_modules, clear=True),
+    ):
+        write(2)
+        pinned = helion.aot_kernel(_add_tunable).bind(args)
+        write(3)
+        plain = helion.kernel(_add_tunable, autotune_cache="AOTAutotuneCache")
+
+        def by_path():
+            return AOTAutotuneCache(BaseSearch(plain.bind(args), args)).get()["f"]
+
+        assert by_path() == 3
+        assert AOTAutotuneCache(BaseSearch(pinned, args)).get()["f"] == 2
+        assert by_path() == 3
+
+
 @pytest.mark.parametrize("apart", ["data directory", "working directory", "kernel"])
 @pytest.mark.parametrize("order", [(16, 64, 16), (64, 16, 64)])
 def test_a_cache_selects_from_the_heuristic_of_its_kernel_and_data_directory(
@@ -4588,6 +5259,575 @@ def _explicit_aot_pointwise(x):
 
 class _ExplicitAOTProvider(LocalBenchmarkProvider):
     pass
+
+
+@onlyBackends(["triton", "cute"])
+def test_collected_winners_are_private_to_the_filter_and_timer(monkeypatch, tmp_path):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HELION_AOT_MODE", "collect")
+    args = (torch.arange(16.0),)
+
+    def cache(block, scale):
+        kernel = helion.aot_kernel(
+            _explicit_aot_pointwise.fn,
+            autotune_config_filter=lambda c: c if c.block_sizes == [block] else None,
+            autotune_benchmark_fn=lambda *args: [scale],
+        )
+        return AOTAutotuneCache(BaseSearch(cpu_bind(kernel, args), args))
+
+    with cpu_render_target():
+        for block, scale in ((8, 1), (16, 1), (8, 2)):
+            entry = cache(block, scale)
+            assert entry.get() is None
+            entry._add_tuned_config(
+                entry.kernel.kernel.name, Config(block_sizes=[block]), entry.shape_key
+            )
+            entry._save_tuned_configs()
+        for block, scale in ((8, 2), (8, 1), (16, 1)):
+            assert cache(block, scale).get() == Config(block_sizes=[block])
+
+
+def _aot_timings(configs, **kwargs):
+    return [BenchmarkResult(c, lambda: None, 1.0, "ok", 0.0) for c in configs]
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("force", [False, True])
+def test_measurement_shares_proposals_after_callback_side_effects(
+    monkeypatch, tmp_path, force
+):
+    _check_measurement_after_callback_side_effects(
+        monkeypatch, tmp_path, cpu_bind, force
+    )
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("requires a compiler binding")
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(), reason="needs template lowering"
+)
+def test_lowered_measurement_shares_proposals_after_callback_side_effects(
+    monkeypatch, tmp_path
+):
+    from helion._compiler._inductor.template_buffer import _bind_kernel_for_lowering
+
+    def lower(kernel, args):
+        spec = infer_output_spec(kernel, args)
+        return _bind_kernel_for_lowering(kernel, args, output_spec=spec)
+
+    _check_measurement_after_callback_side_effects(monkeypatch, tmp_path, lower, False)
+
+
+def _check_measurement_after_callback_side_effects(monkeypatch, tmp_path, bind, force):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    choices = [Config(block_sizes=[n]) for n in (8, 16)]
+    shapes = [(torch.arange(n),) for n in (32, 64)]
+
+    def make_kernel(calls=0, readings=()):
+        readings = list(readings)
+
+        def admit(c):
+            nonlocal calls
+            calls += 1
+            return c
+
+        def timer(fns, **kwargs):
+            readings.append(len(fns))
+            return [1.0] * len(fns)
+
+        return helion.aot_kernel(
+            _explicit_aot_pointwise.fn,
+            static_shapes=True,
+            autotune_effort="quick",
+            autotune_config_filter=admit,
+            autotune_benchmark_fn=timer,
+        )
+
+    def cache(kernel, args):
+        return AOTAutotuneCache(FiniteSearch(bind(kernel, args), args, choices))
+
+    with cpu_render_target():
+        monkeypatch.setenv("HELION_AOT_MODE", "collect")
+        kernel = make_kernel()
+        for args, choice in zip(shapes, choices, strict=True):
+            entry = cache(kernel, args)
+            (winner,), _indices = entry.autotuner._apply_config_filter([choice])
+            entry.autotuner.settings.autotune_benchmark_fn([lambda: None], repeat=1)
+            entry._add_tuned_config(kernel.name, winner, entry.shape_key)
+            entry._save_tuned_configs()
+        # Winner reuse still requires the exact state before search.
+        assert cache(kernel, shapes[0]).get() is None
+        assert cache(make_kernel(), shapes[0]).get() == choices[0]
+        # An independent sweep can start at the state the measure process
+        # will be in after its first two calls. Keep its proposals separate.
+        other = cache(make_kernel(calls=2), shapes[0])
+        other._add_tuned_config(kernel.name, Config(block_sizes=[4]), other.shape_key)
+        other._save_tuned_configs()
+
+        # The exact state before the second search may also be the start
+        # of another sweep. Both a hit and a forced search there must keep
+        # the proposals available to both sweeps.
+        overlap = cache(make_kernel(1, [1]), shapes[1])
+        if force:
+            overlap._add_tuned_config(kernel.name, choices[1], overlap.shape_key)
+            overlap._save_tuned_configs()
+        else:
+            assert overlap._get_usable_config() == choices[1]
+        reloaded = cache(make_kernel(1, [1]), shapes[1])
+        assert reloaded._get_all_configs_for_kernel(kernel.name) == [choices[1]]
+
+        # Start with fresh callbacks as in a separate measure process.
+        # Measuring the first shape also changes the filter's counter.
+        monkeypatch.setenv("HELION_AOT_MODE", "measure")
+        kernel = make_kernel()
+        for args in shapes:
+            entry = cache(kernel, args)
+            entry.autotuner.benchmark_provider = Mock(benchmark=_aot_timings)
+            with patch.object(entry.autotuner, "_prepare"):
+                assert entry.measure_all_configs() == [(c, 1.0) for c in choices]
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("requires a compiler binding")
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(), reason="needs template lowering"
+)
+def test_delayed_lowering_keeps_its_measurement_sweep(monkeypatch, tmp_path):
+    from helion._compiler._inductor.template_buffer import _bind_kernel_for_lowering
+
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "collect")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    args = (torch.arange(32),)
+
+    def timer(readings):
+        def record(fns, **kwargs):
+            readings.append(len(fns))
+            return [1.0] * len(fns)
+
+        return record
+
+    kernel = helion.aot_kernel(
+        _explicit_aot_pointwise.fn,
+        static_shapes=True,
+        autotune_effort="quick",
+        autotune_benchmark_fn=timer([]),
+    )
+
+    def policy(spec, *, refresh=False):
+        bound = _bind_kernel_for_lowering(kernel, args, output_spec=spec)
+        if refresh:
+            # Another template ran between binding and code generation.
+            kernel.settings.autotune_benchmark_fn([])
+            selection = captured_selection(kernel, spec)
+            assert selection is not None
+            selection.refresh_callbacks(bound.kernel)
+        return AOTAutotuneCache(BaseSearch(bound, args))._policy
+
+    with cpu_render_target():
+        first = policy(infer_output_spec(kernel, args))
+        kernel.settings.autotune_benchmark_fn([])
+        pending = infer_output_spec(kernel, args)
+        refreshed = policy(pending, refresh=True)
+        kernel.settings.autotune_benchmark_fn = timer([2])
+        other = policy(infer_output_spec(kernel, args))
+        delayed = policy(pending)
+        assert refreshed == delayed
+        assert delayed.winner != first.winner
+        assert delayed.measurement == first.measurement != other.measurement
+        # Executing the old graph must leave the new sweep intact.
+        kernel.settings.autotune_benchmark_fn([])
+        eager = AOTAutotuneCache(BaseSearch(cpu_bind(kernel, args), args))
+        assert eager._policy.measurement == other.measurement
+
+        # A fresh callback can reproduce a graph digest from mid-sweep.
+        readings = [0]
+        kernel.settings.autotune_benchmark_fn = timer(readings)
+        again = infer_output_spec(kernel, args)
+        assert again == pending
+        # The first lowering can be on a copy of the graph.
+        initial = policy(copy.deepcopy(again))
+        assert initial.measurement == delayed.winner
+        assert policy(pending) == delayed
+
+        # Capture two equal graphs before lowering either. Replacing the
+        # timer or switching the tuning file starts a new sweep.
+        for change in ("timer", "file"):
+            kernel.settings.autotune_benchmark_fn([lambda: None])
+            queued = infer_output_spec(kernel, args)
+            if change == "timer":
+                readings = readings.copy()
+                kernel.settings.autotune_benchmark_fn = timer(readings)
+            else:
+                with monkeypatch.context() as other_dir:
+                    other_dir.setenv("HELION_AOT_DATA_DIR", str(tmp_path / "other"))
+                    policy(infer_output_spec(kernel, args))
+            fresh = infer_output_spec(kernel, args)
+            assert queued == fresh
+            old = _bind_kernel_for_lowering(kernel, args, output_spec=queued)
+            entry = AOTAutotuneCache(BaseSearch(old, args))
+            assert entry._policy.measurement == initial.measurement
+            before = readings.copy()
+            old.settings.autotune_benchmark_fn([])
+            assert readings == before
+            initial = policy(fresh)
+            assert initial.measurement == entry._policy.winner
+
+
+@onlyBackends(["triton", "cute"])
+def test_hybrid_records_proposals_before_the_filter_rewrites_them(
+    monkeypatch, tmp_path
+):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    args = (torch.arange(32.0),)
+
+    def admit(c):
+        if c.block_sizes[0] in (8, 16):
+            c.block_sizes[0] = 32
+            return c
+        return None
+
+    def cache():
+        kernel = helion.aot_kernel(
+            _explicit_aot_pointwise.fn, autotune_config_filter=admit
+        )
+        search = LLMSeededSearch(
+            cpu_bind(kernel, args),
+            args,
+            llm_max_rounds=0,
+            second_stage_algorithm="FiniteSearch",
+            second_stage_kwargs={
+                "configs": [Config(block_sizes=[n]) for n in (8, 16)],
+                "benchmark_provider_cls": Mock(
+                    return_value=Mock(benchmark=_aot_timings)
+                ),
+            },
+        )
+        return AOTAutotuneCache(search)
+
+    with cpu_render_target():
+        monkeypatch.setenv("HELION_AOT_MODE", "collect")
+        entry = cache()
+        entry.autotuner._autotune_metrics = AutotuneMetrics()
+        winner = entry.autotuner._autotune()
+        assert winner.block_sizes == [32]
+        with patch.object(entry.kernel, "compile_config", return_value=lambda x: x + 1):
+            entry.put(winner)
+        monkeypatch.setenv("HELION_AOT_MODE", "measure")
+        measured = cache()
+        proposals = measured._get_all_configs_for_kernel(measured.kernel.kernel.name)
+        assert [c.block_sizes for c in proposals] == [[8], [16]]
+        measured.autotuner.benchmark_provider = Mock(benchmark=_aot_timings)
+        with patch.object(measured.autotuner, "_prepare"):
+            assert measured.measure_all_configs() == [(winner, 1.0)]
+
+
+@onlyBackends(["triton"])
+def test_backfill_replays_only_original_proposals(monkeypatch, tmp_path):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "collect")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HELION_SKIP_CACHE", raising=False)
+
+    def make(factor):
+        def multiply(config):
+            config.block_sizes[0] *= factor
+            return config
+
+        return helion.aot_kernel(
+            _explicit_aot_pointwise.fn,
+            static_shapes=True,
+            autotune_config_filter=multiply,
+        )
+
+    kernel = make(2)
+
+    def cache(n, owner=kernel):
+        args = (torch.arange(n),)
+        return AOTAutotuneCache(BaseSearch(cpu_bind(owner, args), args))
+
+    def collect(entry, size):
+        (winner,), _ = entry.autotuner._apply_config_filter(
+            [Config(block_sizes=[size])]
+        )
+        with patch.object(entry.kernel, "compile_config", return_value=lambda x: x + 1):
+            entry.put(winner)
+        return winner
+
+    with cpu_render_target():
+        # The same winner in another sweep provides no input for this one.
+        left = cache(32)
+        other = collect(cache(64, make(4)), 4)
+        left._save_for_left_search(other)
+        assert cache(32).get() is None
+
+        winner = collect(cache(64), 8)
+        assert winner == other
+        left._save_for_left_search(winner)
+        saved = cache(32).get()
+        assert saved is not None and saved.block_sizes == [16]
+        monkeypatch.setenv("HELION_AOT_MODE", "measure")
+        measured = cache(32)
+        proposals = measured._get_all_configs_for_kernel(kernel.name)
+        assert [c.block_sizes for c in proposals] == [[8]]
+        measured.autotuner.benchmark_provider = Mock(benchmark=_aot_timings)
+        with patch.object(measured.autotuner, "_prepare"):
+            assert measured.measure_all_configs() == [(winner, 1.0)]
+
+
+@onlyBackends(["triton"])
+def test_measurement_filter_runs_outside_the_search(monkeypatch, tmp_path):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_MODE", "measure")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    args = (torch.arange(32),)
+    kernel = helion.aot_kernel(
+        _explicit_aot_pointwise.fn,
+        autotune_config_filter=lambda c: c,
+        measure_fn=lambda: iter([args]),
+    )
+    seen = []
+
+    def observe(config):
+        seen.append(
+            (
+                measured.kernel.settings,
+                _SEARCHED_CASES.get(),
+                variable_here("TRITON_CACHE_DIR"),
+            )
+        )
+        return config
+
+    with cpu_render_target():
+        measured = AOTAutotuneCache(BaseSearch(cpu_bind(kernel, args), args))
+        proposal = Config(block_sizes=[8])
+        measured._add_tuned_config(kernel.name, proposal, measured.shape_key)
+        measured.autotuner.benchmark_provider = Mock(benchmark=_aot_timings)
+        outer = Mock(spec=_SearchedCases)
+        with (
+            patch.object(kernel.settings, "autotune_config_filter", observe),
+            patch.object(measured.autotuner, "_prepare"),
+            patch.object(
+                type(measured.kernel), "compile_config", return_value=lambda x: x + 1
+            ),
+            patch("triton.testing.do_bench", return_value=1.0),
+            own_settings(kernel.settings),
+            temporary_cache_directory("TRITON_CACHE_DIR", "helion_aot_") as directory,
+            _searching_for(outer),
+        ):
+            assert measured.measure_all_configs() == [(proposal, 1.0)]
+            measured._run_measure_fn_workflow()
+            assert _SEARCHED_CASES.get() is outer
+            assert measured.kernel.settings is not kernel.settings
+            assert variable_here("TRITON_CACHE_DIR") == directory
+        assert len(seen) == 2
+        for settings, search, cache_directory in seen:
+            assert settings is kernel.settings
+            assert search is cache_directory is None
+
+
+@onlyBackends(["triton", "cute"])
+def test_collected_filter_inputs_preserve_nan_payloads(monkeypatch, tmp_path):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    args = (torch.arange(32.0),)
+    payloads = ["7ff8000000000001", "7ff8000000000002"]
+    # A user dictionary that looks like the float encoding is still a dictionary.
+    tag = {"float64 bits": "user"}
+    proposals = [
+        Config.from_dict({"value": (struct.unpack(">d", bytes.fromhex(bits))[0], tag)})
+        for bits in payloads
+    ]
+    kernel = helion.aot_kernel(
+        _explicit_aot_pointwise.fn,
+        autotune_config_filter=lambda c: Config(block_sizes=[8]),
+    )
+    with cpu_render_target():
+        monkeypatch.setenv("HELION_AOT_MODE", "collect")
+        bound = cpu_bind(kernel, args)
+        entry = AOTAutotuneCache(FiniteSearch(bound, args, proposals))
+        accepted, _indices = entry.autotuner._apply_config_filter(proposals)
+        assert accepted == [Config(block_sizes=[8])] * 2
+        entry._add_tuned_config(kernel.name, accepted[0], entry.shape_key)
+        entry._save_tuned_configs()
+        monkeypatch.setenv("HELION_AOT_MODE", "measure")
+        measured = AOTAutotuneCache(FiniteSearch(bound, args, proposals))
+        restored = measured._get_all_configs_for_kernel(kernel.name)
+        assert [struct.pack(">d", c["value"][0]).hex() for c in restored] == payloads
+        assert all(
+            isinstance(c["value"], tuple) and c["value"][1] == tag for c in restored
+        )
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("opaque", [False, True])
+def test_measurement_checks_policy_and_filters_both_workflows(
+    monkeypatch, tmp_path, opaque
+):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    args = (torch.arange(16.0),)
+
+    def cache(scale, state):
+        # A rejected config, an in-place rewrite and a non-idempotent
+        # filter. The CSV has to say what was measured.
+        def admit(c):
+            if state and c.block_sizes[0] in map(
+                int, os.environ["HELION_TEST_BLOCK"].split(",")
+            ):
+                c.block_sizes[0] = 32
+                return c
+            return None
+
+        kernel = helion.aot_kernel(
+            _explicit_aot_pointwise.fn,
+            autotune_config_filter=admit,
+            autotune_benchmark_fn=lambda *args: [scale],
+            measure_fn=lambda: iter([args]),
+        )
+        configs = [Config(block_sizes=[size]) for size in (8, 16)]
+        return AOTAutotuneCache(FiniteSearch(cpu_bind(kernel, args), args, configs))
+
+    def add(entry, size):
+        entry._add_tuned_config(
+            entry.kernel.kernel.name, Config(block_sizes=[size]), entry.shape_key
+        )
+        entry._save_tuned_configs()
+
+    timed = []
+
+    def benchmark(configs, **kwargs):
+        timed.extend(configs)
+        return _aot_timings(configs)
+
+    with cpu_render_target():
+        monkeypatch.setenv("HELION_AOT_MODE", "collect")
+        monkeypatch.setenv("HELION_TEST_BLOCK", "16")
+        add(cache(2, True), 64)
+        add(cache(1, False), 128)
+        if opaque:
+            # Even an opaque filter must not erase the timer partition.
+            add(cache(2, object()), 256)
+            # An unknown filter accepted this config. Ours must screen it.
+            add(cache(1, object()), 8)
+        entry = cache(1, object() if opaque else True)
+        # Run the real search and collection handoff. Collection stores
+        # [32], which the filter would drop if it saw that as a proposal.
+        entry.autotuner.benchmark_provider = Mock(benchmark=benchmark)
+        expected = Config(block_sizes=[32])
+        with patch.object(entry.kernel, "compile_config", return_value=lambda x: x + 1):
+            winner = entry.autotuner._autotune()
+            # A later proposal produces the same winner, but the
+            # measurement filter can still reject that proposal.
+            monkeypatch.setenv("HELION_TEST_BLOCK", "16,8")
+            entry.autotuner._apply_config_filter([Config(block_sizes=[8])])
+            entry.put(winner)
+        assert timed == [expected]
+        timed.clear()
+        assert entry._tuned_configs[entry.kernel.kernel.name][-1].config == expected
+        if opaque:
+            assert cache(1, object()).get() is None
+        else:
+            assert cache(1, True).get() == expected
+        monkeypatch.setenv("HELION_AOT_MODE", "measure")
+        measured = cache(1, object() if opaque else True)
+        name = measured.kernel.kernel.name
+        proposals = [[8], [16]] if opaque else [[16], [8]]
+        assert [
+            c.block_sizes for c in measured._get_all_configs_for_kernel(name)
+        ] == proposals
+        search = measured.autotuner
+        search.benchmark_provider = Mock()
+        search.benchmark_provider.benchmark = benchmark
+        with (
+            patch.object(search, "_prepare"),
+            patch.object(search, "_backend_admits", return_value=True),
+        ):
+            monkeypatch.setenv("HELION_TEST_BLOCK", "64")
+            assert measured.measure_all_configs() == []
+            assert timed == []
+            monkeypatch.setenv("HELION_TEST_BLOCK", "16")
+            assert measured.measure_all_configs() == [(expected, 1.0)]
+        assert timed == [expected]
+        # Both accepted during the second workflow. Time the one result once.
+        monkeypatch.setenv("HELION_TEST_BLOCK", "16,8")
+        with (
+            patch.object(
+                type(measured.kernel), "compile_config", return_value=lambda *args: None
+            ) as compile_config,
+            patch("triton.testing.do_bench", return_value=1.25),
+        ):
+            measured._run_measure_fn_workflow()
+        compile_config.assert_called_once_with(expected)
+        with measured._measurements_file.open() as rows:
+            assert [json.loads(row["config"]) for row in csv.DictReader(rows)] == [
+                dict(expected)
+            ] * 2
+        assert [
+            c.block_sizes for c in measured._get_all_configs_for_kernel(name)
+        ] == proposals
+
+
+@onlyBackends(["cute"])
+def test_flash_measurement_shares_proposals_across_different_compiler_seeds(
+    monkeypatch, tmp_path
+):
+    _lookup_hardware(monkeypatch)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HELION_AOT_MODE", "collect")
+    shapes = [
+        tuple(torch.empty(1, 2, n, 128, dtype=torch.bfloat16) for _ in range(3))
+        for n in (128, 4096)
+    ]
+    choices = [Config(block_sizes=[1, size, 128]) for size in (64, 128)]
+    with cpu_target(), memoized_flash_fragments():
+        kernel = helion.aot_kernel(
+            import_example("attention").attention_output.fn,
+            static_shapes=True,
+            fast_math=True,
+            measure_fn=lambda: iter(shapes),
+        )
+        entries = []
+        for args, choice in zip(shapes, choices, strict=True):
+            bound = cpu_bind(kernel, args)
+            assert bound.config_spec.cute_flash_search_enabled
+            entry = AOTAutotuneCache(FiniteSearch(bound, args, choices))
+            entry._add_tuned_config(kernel.name, choice, entry.shape_key)
+            entry._save_tuned_configs()
+            entries.append(entry)
+        a, b = entries
+        assert (
+            a.kernel.config_spec.compiler_seed_configs
+            != b.kernel.config_spec.compiler_seed_configs
+        )
+        assert a.shape_key.search_policy_hash != b.shape_key.search_policy_hash
+        for entry in entries:
+            entry._tuned_configs = entry._load_tuned_configs()
+            assert entry._get_all_configs_for_kernel(kernel.name) == choices
+            search = entry.autotuner
+            search.benchmark_provider = Mock()
+            with (
+                patch.object(search, "_prepare"),
+                patch.object(
+                    search, "benchmark", return_value=SimpleNamespace(perf=1.0)
+                ),
+            ):
+                assert entry.measure_all_configs() == [(c, 1.0) for c in choices]
+        with (
+            patch.object(
+                type(a.kernel), "compile_config", return_value=lambda *args: None
+            ) as compile_config,
+            patch("triton.testing.do_bench", return_value=1.25),
+        ):
+            a._run_measure_fn_workflow()
+        assert [call.args[0] for call in compile_config.call_args_list] == choices * 2
+        with a._measurements_file.open() as rows:
+            hashes = [row["shape_hash"] for row in csv.DictReader(rows)]
+        assert len(set(hashes)) == 2
+        assert hashes[:4] == hashes[4:]
 
 
 @onlyBackends(["triton", "cute"])

@@ -2190,9 +2190,9 @@ def test_slotted_fault_is_shared_only_until_the_outer_search_exits(
             raise RuntimeError("stopped")
 
     def stages(**kwargs):
-        hybrid._share_stage_faults(seed)
+        hybrid._share_stage_state(seed)
         seed.autotune()
-        hybrid._share_stage_faults(later)
+        hybrid._share_stage_state(later)
         check_alias(later, 64)
         if run == "hybrid":
             finish()
@@ -2295,7 +2295,7 @@ def test_hybrid_drops_faulted_seed_rows_and_shares_faults() -> None:
     later.seed_training_data = Mock()
     later.set_best_available_seed_configs = Mock()
     hybrid._make_second_stage_search = Mock(return_value=later)
-    hybrid._share_stage_faults(seed_stage)
+    hybrid._share_stage_state(seed_stage)
     bad, good, alias = [helion.Config(block_sizes=[n]) for n in (32, 64, 128)]
     seed_stage._faulted.configs.add(bad)
     seed_stage._faulted.sources.add("bad")

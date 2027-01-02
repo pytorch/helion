@@ -225,8 +225,12 @@ def _aot_device(args: Sequence[object]) -> torch.device | None:
 
 class _KeyModel(NamedTuple):
     key: KeyFunction | None = None
-    path: Path | None = None
+    snapshot: tuple[Path, bytes] | None = None
     target: tuple[str, str] | None = None
+
+    @property
+    def path(self) -> Path | None:
+        return self.snapshot[0] if self.snapshot is not None else None
 
 
 class HeuristicKeyFunction:
@@ -251,7 +255,7 @@ class HeuristicKeyFunction:
     key output values, and this class composes the user key with the heuristic.
     """
 
-    # Class-level cache: (kernel_source_file, kernel_name, heuristic file)
+    # Class-level cache: (kernel_source_file, kernel_name, heuristic file and digest)
     # -> key_fn or None
     _key_fn_cache: ClassVar[dict[tuple[str, ...], KeyFunction | None]] = {}
 
@@ -280,9 +284,9 @@ class HeuristicKeyFunction:
     def _key_fn(self) -> KeyFunction | None:
         return next(iter(self._models.values()), _KeyModel()).key
 
-    def _file_for(self, device: torch.device | None) -> Path | None:
+    def _snapshot_for(self, device: torch.device | None) -> tuple[Path, bytes] | None:
         model = self._models.get(device)
-        return model.path if model is not None else None
+        return model.snapshot if model is not None else None
 
     def _binding_target(self, args: Sequence[object]) -> tuple[str, str] | None:
         """The hardware of the key already evaluated for this binding."""
@@ -333,12 +337,14 @@ class HeuristicKeyFunction:
             )
 
             if heuristic_path is not None:
-                # Kept by the file found: of two kernel objects over one
-                # function, each keys by the heuristic its own lookup found.
+                # A new kernel can see an edit at the same path. Keep the
+                # bytes with the key so delayed selection sees its model.
+                source = heuristic_path.read_bytes()
                 cache_key = (
                     self.kernel_source_file,
                     self.kernel_name,
                     str(heuristic_path),
+                    hashlib.sha256(source).hexdigest(),
                 )
                 if cache_key not in HeuristicKeyFunction._key_fn_cache:
                     # Executed from the file's bytes, as the cache executes
@@ -347,16 +353,16 @@ class HeuristicKeyFunction:
                     # Python keeps for the path may be of a file replaced,
                     # and the key would then be the old heuristic's beside a
                     # config of the new one.
-                    module = load_policy_module(
-                        heuristic_path, heuristic_path.read_bytes()
-                    )
+                    module = load_policy_module(heuristic_path, source)
                     model_configs(module, self.kernel_name, None)
 
                     # Load the key_<kernel> function
                     HeuristicKeyFunction._key_fn_cache[cache_key] = getattr(
                         module, f"key_{self.kernel_name}", None
                     )
-                return _KeyModel(self._key_fn_cache[cache_key], heuristic_path)
+                return _KeyModel(
+                    self._key_fn_cache[cache_key], (heuristic_path, source)
+                )
         except StructuralPolicyError:
             raise
         except Exception:

@@ -59,6 +59,7 @@ from helion._testing.cute_codegen import HostStorage
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion.autotuner.aot_cache import AOTAutotuneCache
+from helion.autotuner.aot_cache import ShapeKey
 from helion.autotuner.aot_cache import TunedConfig
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
@@ -376,12 +377,13 @@ def _aot_measured(bound: BoundKernel, configs: list[helion.Config]) -> list[obje
     cache.autotuner = SimpleNamespace(
         args=(),
         config_spec=bound.config_spec,
-        settings=SimpleNamespace(autotune_precompile=None),
+        settings=SimpleNamespace(autotune_precompile=None, autotune_config_filter=None),
         benchmark_provider=SimpleNamespace(setup=lambda: None, cleanup=lambda: None),
         benchmark=benchmark,
         _prepare=lambda: None,
     )
-    cache.shape_key = SimpleNamespace(stable_hash=lambda: "0" * 8)
+    cache.shape_key = ShapeKey(bound.kernel.name, (), "cpu")
+    cache._policy = SimpleNamespace(measurement="", replay_filter=False)
     with (
         patch.object(cache, "_get_all_configs_for_kernel", return_value=configs),
         patch.object(cache, "_extract_shape_features", return_value={}),

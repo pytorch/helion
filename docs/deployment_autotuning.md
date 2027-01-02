@@ -486,12 +486,21 @@ directory for measurement and training. Avoid mixing in old measurements or
 unchecked runs. Existing `Config` values and deployed heuristics still load,
 but the upgrade does not revalidate them.
 
-Collect mode re-tunes shapes for searches with explicit accuracy
-tolerances, custom baselines or custom checks that the identifier did not name
-before. It re-tunes those with an `autotune_config_filter` or an
-`autotune_benchmark_fn` as well, once: their identifiers say now that there is one.
-They do not say what it does, so collect into an empty data directory after a change
-of such a function. Deployed heuristics keep working.
+AOT collection fingerprints `autotune_config_filter` and `autotune_benchmark_fn`
+together, including their Python code, entire source files when available,
+defaults, closure values and directly read globals. Use the same callbacks and
+settings for collection and measurement. Collection stores each winner and
+the distinct proposals that the filter mapped to it. Both measurement paths
+apply the current filter to those proposals, skip rejected configs and time
+each distinct result once per shape. They can try proposals from other shapes with the same user policy even
+when the compiler supplied different seeds for each shape.
+
+An opaque callback prevents reuse of a collected winner. Restarting collection
+can retune the same shapes and add new entries. Use a separate run directory for
+each measurement and training run. A measurement CSV and the resulting
+heuristic represent one policy per kernel. Regenerate them after changing
+untracked inputs such as files opened by a callback or environment variables
+it reads. See {doc}`api/settings` for callback and prewarming limitations.
 
 Benchmark argument files are private, trusted worker messages. The parent and
 worker must use matching Helion versions for the cell records in new payloads.
@@ -1428,8 +1437,8 @@ times with different `HELION_AOT_MODE` settings:
 1. **`collect`** — for each unique shape, autotune the kernel from
    scratch and record `(kernel, shape, config, timing)` triples in
    `tuned_configs_<hardware_id>.json`.
-2. **`measure`** — replay the benchmark with every config discovered
-   during `collect`, on every shape, and record the resulting timings
+2. **`measure`** — replay the benchmark on every shape with the
+   collected configs admitted by the current policy and record the timings
    in `measurements_<hardware_id>.csv`.  This step is what lets the
    heuristic generator pick a small config subset that performs well
    *across all shapes*, not just on the shape it was originally tuned
@@ -1529,9 +1538,18 @@ Because the file is plain Python, it is easy to inspect, hand-edit, or
 regenerate.  Helion ignores `_helion_aot_*.py` for ruff and pyrefly so
 they do not need to follow the project's lint rules.
 
-A function that `torch.compile` compiles does not notice a new file: it keeps
-the code of the config that the old one selected. Clear Inductor's cache
-(`TORCHINDUCTOR_CACHE_DIR`) after a change, and start a new process.
+When `torch.compile` captures a call, Helion pins the selected model bytes
+or the absence of a model. Delayed lowering uses that snapshot. The graph
+key includes the model digest and the fingerprint of a user-supplied `key=`.
+In evaluate mode, Helion keeps the directory settings in the graph key
+when a user key or model code could call a helper that reads them.
+Without a user key, a missing model or a simple constant selector can move
+between directories with the same graph key. Keep external inputs stable
+through lowering. A user key with changed Python state runs on a private
+copy of its captured state, as described in {doc}`api/settings`.
+Compile mode also tracks the export location.
+An existing compiled function keeps its selection. To pick up an edited
+model, start a new process. Inductor can keep its cache.
 
 ### Runtime lookup and compute-capability fallback
 
@@ -1559,7 +1577,8 @@ a kernel's cache key and its config come from one file:
 
 An `aot_kernel` uses the device of the call's arguments to choose a
 heuristic. It remembers the AOT mode of its first call and reads the key
-function once per hardware ID and compute capability. Two GPUs of the
+function once per hardware ID and compute capability. In evaluate mode
+it keeps the bytes of a plain model together with that key. Two GPUs of the
 same model share the file even if `HELION_AOT_DATA_DIR` or the working
 directory changes between calls. Distinct hardware targets keep separate
 bindings even when their selectors return the same config index.

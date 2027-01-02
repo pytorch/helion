@@ -2033,80 +2033,44 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Area: every backend, a kernel with a function among its settings:
   `autotune_config_filter`, `autotune_baseline_fn`, `autotune_benchmark_fn`,
   an `autotuner_fn` of its own, or an accuracy check that is no
-  `AccuracyCheck`. Two caches: Inductor's on disk, for a compiled function
+  `AccuracyCheck`. This also covers external inputs to an AOT `key=`
+  function. Two caches: Inductor's on disk, for a compiled function
   that calls the kernel (`helion/_compiler/_dynamo/config_digest.py`), and
   Helion's own, of search results (`helion/autotuner/local_cache.py`).
   Inductor's cache treats every other setting alike that holds a value
   Helion does not know, such as `autotune_seed_configs` in a sequence that
   is no list or tuple.
-- What is wrong: after an edit of the function, or of something that it
-  reads, the caches still answer with what the old one led to. With
-  `autotune_config_filter=lambda config: config if config["num_warps"] == n
-  else None`, one process with `n = 2` and a later one with `n = 4`, the
-  later one still runs two warps. For a searched kernel,
-  an eager call does so by Helion's cache, and a compiled function by
-  Inductor's. With two given configs the eager call takes the right one, and
-  the compiled function does not. Measured on an H100, Triton. Helion's cache
-  notices an edit within the kernel's decorator, whose text is in its key. A
-  CuTe flash search does not use that cache where the kernel has a filter, a
-  benchmark function or an accuracy check of the user's own, and it knows a
-  baseline function by its code, or does not use the cache where it cannot.
+- What is wrong: a baseline, a custom accuracy check or an autotuner can
+  change without changing either key. Both caches fingerprint Python
+  filters and benchmark functions, but cannot see every dependency. For
+  example, with `autotune_config_filter=lambda config: config if
+  config["num_warps"] == n else None`, the original H100 Triton reproducer
+  (two warps in a first process, four in a later one) now keys apart when
+  `n` is an integer global or closure variable. Replace `n` in the lambda
+  with `int(os.environ["WARPS"])`. Changing `WARPS` from 2 to 4 still
+  leaves the same search and graph keys (CPU comparison of the key
+  functions on `main` f3c015dc0 and here). An eager search can reuse the two-warp
+  winner and a compiled function can reuse the two-warp code, including
+  when given two configs (where eager selection runs the filter again).
+  A selector trained on `key=lambda x: int(os.environ["OFFSET"])` has
+  the same limitation (equal graph keys at 0 and 1 on both revisions
+  in the same CPU comparison). The graph pins the heuristic file and
+  the key's Python state. It keeps the AOT directory variables whenever
+  a user key exists or the model is more than a constant selector.
+  Other environment inputs like `OFFSET` still escape the digest.
+  CuTe flash searches skip automatic reuse for custom filters, timers
+  and accuracy checks, and fingerprint a baseline or skip reuse.
 - Since: on `main` when the entry was added.
-- Why deferred: nothing tells whether a Python function has changed. It can
-  read objects, modules, files and variables of the environment. To take each
-  one as changed makes every process compile and search again, and a process
-  that may not search (`HELION_DISALLOW_AUTOTUNING=1`) fails where it finds
-  the code of an earlier one today.
+- Why deferred: describing arbitrary Python dependencies would need a way
+  for callers to declare what the function reads from modules, files and
+  the environment. Helion already declines reuse for opaque filter, timer
+  and AOT key state. Extending that to every function with possible
+  external reads would prevent prewarming for ordinary Python callbacks.
+  A process that cannot search (`HELION_DISALLOW_AUTOTUNING=1` or MAST)
+  can fail on such a graph miss. A restarted AOT collection can tune the
+  same shape again and append a duplicate.
 - Pinned by: `test_an_unknown_setting_counts_by_whether_there_is_one`
   (`test/test_custom_op.py`), for Inductor's cache.
-
-## compiled-function-misses-an-edited-aot-heuristic
-
-- Area: every backend, a kernel that takes its config from a heuristic file
-  of the AOT cache (`helion.aot_kernel`,
-  `autotune_cache="AOTAutotuneCache"` or
-  `autotuner_fn=AOTAutotuneCache[...]`), called in a function that
-  `torch.compile` compiles. Inductor's cache on disk finds the function by
-  a digest (`helion/_compiler/_dynamo/config_digest.py`), which has the
-  variables that name the file's directory, but neither the file nor a
-  function that the kernel has as `key=`.
-- What is wrong: after an edit of the file, later processes still run the
-  code of the old one. With a kernel that returns `x + f` for a tunable
-  `f`, one process with a heuristic that selects `f = 2` and a later one
-  with `f = 3`, the later one adds 2 in the compiled function and 3 in an
-  eager call. Measured on a B200, Triton and CuTe. Another case by reading.
-  A binding keeps its config, and an `aot_kernel` in evaluate mode the
-  plain heuristic that it read first. Where a process changes
-  `HELION_AOT_DATA_DIR` between an eager call and the compile, the code has
-  the config of the first directory and the digest of the second.
-- Since: on `main` when the entry was added.
-- Why deferred: the digest would have to be that of the contents which the
-  config came from. A process selects a config in an eager call or at the
-  lowering, keeps the module of a plain heuristic, and reads one under a
-  structural policy each time. An edit between the capture and the lowering
-  would put the code of one version under the digest of the other.
-- Pinned by: none.
-
-## two-filters-share-a-search-result
-
-- Area: every backend, Helion's cache of search results
-  (`helion/autotuner/local_cache.py`) and the identifiers of
-  `HELION_AOT_MODE=collect`, for a kernel with an `autotune_config_filter`
-  or an `autotune_benchmark_fn`. A CuTe flash search with one does not use
-  that cache, but it does collect.
-- What is wrong: the key says that there is such a function, but not which.
-  One kernel function wrapped twice, with `autotune_config_filter=lambda
-  config: config if config["num_warps"] == n else None` for an `n` of 2 and
-  of 4, has one entry. The second one runs the two warps that its filter
-  drops, in the same process or in a later one. Measured on an H100, Triton.
-- Since: on `main` when the entry was added.
-- Why deferred: scoped out of the change that listed it, which left what
-  `main` has as well to changes of their own. The key could have the
-  fingerprint of the function (`_python_function_cache_policy`), and its
-  presence where there is none. That fingerprint holds the file of the
-  function, so any edit of the file would tune the kernel again.
-- Pinned by: `test_a_filter_and_a_benchmark_function_have_keys_of_their_own`
-  (`test/test_accuracy_check_cache_banks.py`).
 
 ## float-scalar-rounding-without-libdevice
 

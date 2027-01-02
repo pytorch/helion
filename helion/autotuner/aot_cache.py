@@ -21,6 +21,8 @@ import contextlib
 import copy
 import csv
 from dataclasses import dataclass
+from dataclasses import replace
+from functools import cached_property
 import hashlib
 import importlib
 import inspect
@@ -48,7 +50,12 @@ from .._process_state import outside_of_searches
 from .._process_state import own_settings
 from .._utils import indexing_uses_tensor_descriptor
 from ..runtime.config import Config
+from ..runtime.config import _config_key
 from ..runtime.config import _copy_config_structure
+from ..runtime.config import _from_float_bits
+from ..runtime.config import _with_float_bits
+from ..runtime.config_cache import ConfigCache
+from ..runtime.config_cache import ConfigSet
 from ..runtime.cute.structural_config import config_artifact_json
 from ..runtime.cute.structural_config import decode_structural_policy
 from ..runtime.kernel import _BoolValueKey
@@ -81,23 +88,29 @@ from .base_cache import _requires_uncached_tuning
 from .base_cache import is_search_off
 from .base_search import _code_digest
 from .benchmark_provider import _MultiShapeAutotuneArgs
+from .benchmark_provider import _outside_of_the_search
 from .benchmark_provider import _searching_candidates
 from .benchmark_provider import _searching_for
 from .benchmarking import l2_flush_sweep
+from .callbacks import search_callbacks
 from .kernel_args import ArgsSnapshot
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
     from typing import Callable
 
     from .._hardware import HardwareInfo
     from ..runtime.kernel import BoundKernel
+    from ..runtime.kernel import Kernel
     from ..runtime.structural_policy import StructuralPolicy
     from .aot_structural_export import GuardedCallKey
     from .base_search import BaseSearch
+    from .callbacks import SearchCallbacks
     from .config_fragment import ConfigSpecFragment
+    from .local_cache import _SearchPolicy
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -293,6 +306,45 @@ def clear_heuristic_cache() -> None:
     _heuristic_file_cache.clear()
 
 
+@dataclass(frozen=True)
+class _CapturedHeuristic:
+    """The model an Inductor lowering will select from. A missing file
+    is a selection too, even if one appears by the time the graph runs."""
+
+    mode: AOTMode
+    data_dir: Path
+    model: tuple[Path, bytes] | None
+
+    @classmethod
+    def capture(
+        cls, kernel: Kernel, args: Sequence[object]
+    ) -> _CapturedHeuristic | None:
+        mode = get_aot_mode()
+        if mode in ("collect", "measure"):
+            return None
+        directory = get_aot_data_dir().resolve()
+        device = _aot_device(args)
+        key = kernel._key_fn
+        policy = kernel.cute_structural_policy
+        if policy is None and isinstance(key, HeuristicKeyFunction):
+            # The isolated capture bind has already evaluated the key.
+            # An earlier eager call can have pinned another directory.
+            if (model := key._snapshot_for(device)) is not None:
+                if mode == "compile":
+                    # Standalone export reads the file anew even if the
+                    # first call was in evaluate mode (_compile_snapshot).
+                    model = model[0], model[0].read_bytes()
+                return cls(mode, directory, model)
+        path = find_heuristic_file(
+            kernel.__code__.co_filename,
+            kernel.name,
+            directory,
+            policy=policy,
+            device=device,
+        )
+        return cls(mode, directory, None if path is None else (path, path.read_bytes()))
+
+
 def load_kernel_source_files(
     data_dir: Path,
     hardware_id: str,
@@ -406,6 +458,10 @@ class TunedConfig:
     # [2] = output tensor hashes
     tensor_hashes: list[list[str]] | None = None
     cute_structural_policy: StructuralPolicy | None = None
+    # Optional measurement metadata. Neither field changes the identity
+    # of a collected winner or a deployed model.
+    measurement_policy: str | None = None
+    filter_inputs: tuple[Config, ...] = ()
 
 
 def _configs_text(configs: Sequence[Mapping[str, object]]) -> str:
@@ -413,6 +469,49 @@ def _configs_text(configs: Sequence[Mapping[str, object]]) -> str:
     return json.dumps(
         [dict(config) for config in configs], sort_keys=True, default=repr
     )
+
+
+@dataclass(eq=False)
+class _MeasurementSweep:
+    """Share the first partition across eager bindings and private lowerings.
+
+    Graph selections can retain this without retaining the live callbacks.
+    """
+
+    data_dir: Path
+    _initial: tuple[Path, str] | None = None
+
+    def freeze(self, path: Path, partition: str) -> str:
+        if self._initial is None or self._initial[0] != path:
+            self._initial = path, partition
+        return self._initial[1]
+
+
+@dataclass(frozen=True)
+class _MeasurementCallbacks:
+    callbacks: SearchCallbacks
+    sweep: _MeasurementSweep
+
+    @classmethod
+    def sweep_for(
+        cls, kernel: Kernel, callbacks: SearchCallbacks
+    ) -> _MeasurementSweep | None:
+        if callbacks[0] is None and callbacks[1] is None:
+            kernel._aot_measurement_callbacks = None
+            return None
+        # A pending graph may still need the first partition in the old
+        # directory. Start a new sweep before a different file can reset it.
+        data_dir = get_aot_data_dir().resolve()
+        held = kernel._aot_measurement_callbacks
+        if (
+            held is None
+            or held.callbacks[0] is not callbacks[0]
+            or held.callbacks[1] is not callbacks[1]
+            or held.sweep.data_dir != data_dir
+        ):
+            held = cls(callbacks, _MeasurementSweep(data_dir))
+            kernel._aot_measurement_callbacks = held
+        return held.sweep
 
 
 @dataclass(frozen=True)
@@ -449,6 +548,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
     # cache is read: a kernel reports a selection that its code generation
     # refuses.
     _hits_are_search_results = False
+    _captured_heuristic: _CapturedHeuristic | None = None
 
     # Tracks which AOT modes have been announced to avoid repeated stderr messages.
     # Class-level so announcements happen only once per mode across all instances.
@@ -457,7 +557,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
     # Class-level caches for heuristic lookup (shared across instances)
     # Maps heuristic file path -> loaded module
     _heuristic_modules: ClassVar[dict[Path | tuple[Path, str], Any]] = {}
-    # Held while the module of a plain heuristic is executed for its path
+    # Held while the module of a heuristic is executed
     _heuristic_import_lock: ClassVar[Any] = threading.RLock()
     # Tracks which kernels have shown the "no heuristic" warning (to avoid spam)
     _no_heuristic_warned: ClassVar[set[tuple[str, str]]] = set()
@@ -523,21 +623,10 @@ class AOTAutotuneCache(AutotuneCacheBase):
         autotuner_factory: Callable[[], BaseSearch] | None = None,
     ) -> None:
         super().__init__(autotuner, autotuner_factory=autotuner_factory)
-        if bound_structural_policy(self.kernel) is None:
-            # The actual cache can come from Cache[Search] or direct
-            # construction, independent of the kernel's default cache setting.
-            def require_exportable(search: BaseSearch) -> BaseSearch:
-                search._requires_unversioned_aot_export = True
-                return search
-
-            require_exportable(autotuner)
-            if autotuner_factory is not None:
-                self._autotuner_factory = lambda: require_exportable(
-                    autotuner_factory()
-                )
         if not isinstance(self.args, _MultiShapeAutotuneArgs):
             self.args = self.kernel.kernel.normalize_args(*self.args)
-        self.mode = get_aot_mode()
+        captured = self.kernel._captured_heuristic
+        self.mode = get_aot_mode() if captured is None else captured.mode
         anchor = (
             self.args.cases[0][1]
             if isinstance(self.args, _MultiShapeAutotuneArgs)
@@ -553,10 +642,30 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 for _, case in self.args.cases[1:]:
                     _check_training_target(_aot_device(case))
         self.hardware_id = _hardware_for(self._model_device).hardware_id
-        self.data_dir = get_aot_data_dir()
+        self.data_dir = get_aot_data_dir() if captured is None else captured.data_dir
+        self._captured_heuristic = captured
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._tuned_configs: dict[str, list[TunedConfig]] = self._load_tuned_configs()
-        self.shape_key = self._create_shape_key()
+        filter_inputs: ConfigCache[ConfigSet] | None = None
+        if self.mode in ("collect", "measure"):
+            # Freeze the policy and specialization before a search changes
+            # callback state. Evaluation never uses the search callbacks.
+            self.shape_key = self._create_shape_key()
+            if self.mode == "collect" and self._policy.replay_filter:
+                filter_inputs = ConfigCache()
+        self._filter_inputs = filter_inputs
+        unversioned = bound_structural_policy(self.kernel) is None
+        if unversioned or filter_inputs is not None:
+            # The cache may be supplied independently of Settings. All
+            # best-of-K trials share the same collection bookkeeping.
+            def prepare_search(search: BaseSearch) -> BaseSearch:
+                search._requires_unversioned_aot_export = unversioned
+                search._aot_filter_inputs = filter_inputs
+                return search
+
+            prepare_search(autotuner)
+            if autotuner_factory is not None:
+                self._autotuner_factory = lambda: prepare_search(autotuner_factory())
         self._verbose = is_aot_verbose()
 
         # Look up optional collect_fn/measure_fn from the Kernel object
@@ -583,6 +692,50 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     def _should_report_cache_hit(self) -> bool:
         return self.mode not in ("evaluate", "compile") or self._verbose
+
+    @cached_property
+    def shape_key(self) -> ShapeKey:
+        return self._create_shape_key()
+
+    @cached_property
+    def _policy(self) -> _SearchPolicy:
+        from .local_cache import _search_policy
+
+        return _search_policy(
+            self.autotuner,
+            cute_flash_search_enabled=self.kernel.config_spec.cute_flash_search_enabled,
+            explicit_aot=True,
+            freeze_measurement_callbacks=self._freeze_measurement_callbacks,
+        )
+
+    def _freeze_measurement_callbacks(self, partition: str) -> str:
+        """Group proposals by the callbacks as the sweep first saw them.
+
+        Each shape constructs its own cache. A filter counting calls or a
+        timer recording readings changes the next shape's winner key, but
+        the measure process starts with the original callbacks. It applies
+        the live filter to every proposal before timing it.
+        """
+        if self.mode not in ("collect", "measure"):
+            return partition
+        sweep = _MeasurementCallbacks.sweep_for(
+            self.kernel.kernel, search_callbacks(self.autotuner.settings)
+        )
+        if sweep is None:
+            return partition
+        return sweep.freeze(self._configs_file.resolve(), partition)
+
+    @cached_property
+    def _measurement_key(self) -> ShapeKey:
+        return replace(self.shape_key, search_policy_hash=self._policy.measurement)
+
+    def _measurement_policy_for(self, key: ShapeKey) -> str | None:
+        if (
+            key.search_policy_hash == self._policy.winner
+            and self._policy.measurement != self._policy.winner
+        ):
+            return self._policy.measurement
+        return None
 
     def _search_policy_allows_cache_io(self) -> bool:
         # Evaluate/compile/disabled select an AOT heuristic or default config;
@@ -643,6 +796,16 @@ class AOTAutotuneCache(AutotuneCacheBase):
                             shape_features=cfg.get("shape_features"),
                             tensor_hashes=cfg.get("tensor_hashes"),
                             cute_structural_policy=policy,
+                            measurement_policy=cfg.get("measurement_policy"),
+                            filter_inputs=tuple(
+                                Config.from_dict(
+                                    {
+                                        k: _deserialize_value(_from_float_bits(v))
+                                        for k, v in proposal.items()
+                                    }
+                                )
+                                for proposal in cfg.get("filter_inputs", ())
+                            ),
                         )
                     )
             return result
@@ -664,6 +827,26 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     "kernel_source_file": cfg.kernel_source_file,
                     "shape_features": cfg.shape_features,
                     "tensor_hashes": cfg.tensor_hashes,
+                    **(
+                        {"measurement_policy": cfg.measurement_policy}
+                        if cfg.measurement_policy is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            # JSON's NaN token would collapse distinct proposals.
+                            # Keep the tuple and type tags inside the float codec.
+                            "filter_inputs": [
+                                {
+                                    k: _with_float_bits(_serialize_value(v))
+                                    for k, v in proposal.items()
+                                }
+                                for proposal in cfg.filter_inputs
+                            ]
+                        }
+                        if cfg.filter_inputs
+                        else {}
+                    ),
                     **(
                         {"cute_structural_policy": cfg.cute_structural_policy.to_dict()}
                         if cfg.cute_structural_policy is not None
@@ -691,13 +874,21 @@ class AOTAutotuneCache(AutotuneCacheBase):
         shape_hash = shape_key.stable_hash()
         config_dict = dict(config)
         policy = bound_structural_policy(self.kernel)
+        measurement = self._measurement_policy_for(shape_key)
+        filter_inputs = (
+            tuple(self._filter_inputs.get(config, ()))
+            if self._filter_inputs is not None
+            else ()
+        )
 
-        # Check if this exact config already exists for this shape
+        # A winner can belong to several sweeps. Merge proposals only
+        # within the sweep that produced them.
         for existing in self._tuned_configs[kernel_name]:
             if (
                 existing.shape_key.stable_hash() == shape_hash
                 and dict(existing.config) == config_dict
                 and existing.cute_structural_policy == policy
+                and existing.measurement_policy == measurement
             ):
                 # Update if we have better timing
                 if timing_ms is not None:
@@ -709,6 +900,10 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     existing.shape_features = shape_features
                 if tensor_hashes is not None:
                     existing.tensor_hashes = tensor_hashes
+                if filter_inputs:
+                    existing.filter_inputs = tuple(
+                        ConfigSet((*existing.filter_inputs, *filter_inputs))
+                    )
                 return
 
         self._tuned_configs[kernel_name].append(
@@ -720,30 +915,46 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 shape_features=shape_features,
                 tensor_hashes=tensor_hashes,
                 cute_structural_policy=policy,
+                measurement_policy=measurement,
+                filter_inputs=filter_inputs,
             )
         )
 
-    def _get_all_configs_for_kernel(self, kernel_name: str) -> list[Config]:
-        """Get all unique configs observed for a kernel."""
+    def _measurement_rows(self, kernel_name: str) -> Iterator[TunedConfig]:
+        """Winners that share this measurement sweep and structural policy."""
         if kernel_name not in self._tuned_configs:
-            return []
-        seen: set[str] = set()
-        result: list[Config] = []
+            return
         policy = bound_structural_policy(self.kernel)
+        measurement = self._policy.measurement
+        legacy = {measurement}
+        if not self._policy.has_callbacks:
+            # A legacy flash record lacks the projection. Its full policy
+            # is sufficient only without callbacks. A counter advancing
+            # during measurement can match another sweep's initial state.
+            legacy.add(self._policy.winner)
         for tc in self._tuned_configs[kernel_name]:
-            if tc.cute_structural_policy != policy or (
-                policy is None and not self._legacy_slot_is_exportable(tc.config)
+            if tc.measurement_policy is not None:
+                if tc.measurement_policy != measurement:
+                    continue
+            elif tc.shape_key.search_policy_hash not in legacy:
+                continue
+            if tc.cute_structural_policy == policy:
+                yield tc
+
+    def _get_all_configs_for_kernel(self, kernel_name: str) -> list[Config]:
+        """Get the unique configs collected under this measurement policy."""
+        proposals = ConfigSet()
+        for tc in self._measurement_rows(kernel_name):
+            if (
+                tc.cute_structural_policy is None
+                and not self._legacy_slot_is_exportable(tc.config)
             ):
                 continue
-            config_hash = hashlib.sha256(
-                config_artifact_json(tc.config, tc.cute_structural_policy).encode()
-            ).hexdigest()
-            if config_hash not in seen:
-                seen.add(config_hash)
-                result.append(
-                    copy.deepcopy(tc.config) if policy is not None else tc.config
-                )
-        return result
+            if self._policy.replay_filter and tc.filter_inputs:
+                proposals.update(tc.filter_inputs)
+            else:
+                proposals.add(tc.config)
+        return list(proposals)
 
     def _save_measurement(
         self,
@@ -784,13 +995,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     def _create_shape_key(self) -> ShapeKey:
         """Create a shape key for the current kernel invocation."""
-        from .local_cache import _search_policy_hash
-
-        search_policy_hash = _search_policy_hash(
-            self.autotuner,
-            cute_flash_search_enabled=self.kernel.config_spec.cute_flash_search_enabled,
-            explicit_aot=True,
-        )
+        search_policy_hash = self._policy.winner
         return ShapeKey(
             kernel_name=self.kernel.kernel.name,
             specialization_key=self.kernel.kernel.specialization_key(self.args),
@@ -819,24 +1024,51 @@ class AOTAutotuneCache(AutotuneCacheBase):
         # Use single source of truth from aot_kernel module
         return extract_shape_features(args)
 
+    def _collected_for_shape(self) -> Iterator[TunedConfig]:
+        shape_hash = self.shape_key.stable_hash()
+        policy = bound_structural_policy(self.kernel)
+        for tc in self._tuned_configs.get(self.kernel.kernel.name, []):
+            if (
+                tc.cute_structural_policy == policy
+                and tc.shape_key.stable_hash() == shape_hash
+            ):
+                yield tc
+
+    def _record_measurement_hit(self, config: Config) -> None:
+        # Two sweeps can reach the same callback state after starting
+        # at different ones. Reuse the exact winner and its proposals
+        # without taking them away from the other sweep.
+        measurement = self._measurement_policy_for(self.shape_key)
+        key = _config_key(config)
+        hit = None
+        for tc in self._collected_for_shape():
+            if _config_key(tc.config) != key:
+                continue
+            if tc.measurement_policy == measurement:
+                return
+            if hit is None:
+                hit = tc
+        if hit is not None:
+            self._tuned_configs[self.kernel.kernel.name].append(
+                replace(hit, measurement_policy=measurement)
+            )
+            self._save_tuned_configs()
+
     def _get_usable_config(self) -> Config | None:
         # In evaluate/compile mode get() selects a heuristic or a default.
         # A missing compiler capability must never turn that into search.
-        # The collect mode screens its own entries in get().
-        return self.get()
+        config = self.get()
+        if self.mode == "collect" and config is not None and self._policy.has_callbacks:
+            self._record_measurement_hit(config)
+        return config
 
     def get(self) -> Config | None:
         """Get a cached config based on current mode."""
         if self.mode == "collect":
-            # In collect mode, check if we already have a config for this exact shape
             kernel_name = self.kernel.kernel.name
-            configs = self._tuned_configs.get(kernel_name, [])
-            for tc in configs:
+            for tc in self._collected_for_shape():
                 if (
-                    tc.shape_key.stable_hash() == self.shape_key.stable_hash()
-                    and tc.cute_structural_policy
-                    == bound_structural_policy(self.kernel)
-                    and self._can_reuse(tc.config)
+                    self._can_reuse(tc.config)
                     # Not a config that only the caller may name here, nor
                     # one that an earlier version tuned and the backend
                     # refuses now (``_refused``): the shape is tuned instead.
@@ -855,8 +1087,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
             # In measure mode, we don't use cache - we measure all configs
             return None
 
+        captured = self._captured_heuristic
         if self.mode == "compile":
-            snapshot = self._compile_snapshot()
+            snapshot = self._compile_snapshot() if captured is None else captured.model
             config = None
             if snapshot is not None:
                 config = self._get_heuristic_config(self.args, snapshot=snapshot)
@@ -1117,11 +1350,26 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 f"shape={self.shape_key.stable_hash()}"
             )
 
-    def _put_unlaunched(self, config: Config) -> None:
+    def _put_unlaunched(self, config: Config, *, original: Config) -> None:
         if self.mode != "collect":
             return
         # (The cache of another binding has written the file since.)
         self._tuned_configs = self._load_tuned_configs()
+        if self._filter_inputs is not None:
+            # The following binding filtered the winner. This binding can
+            # have left during its baseline, before it saw any proposals.
+            # An alias without inputs would replay the filter on its output.
+            # Match the original (possibly sparse) winner. Normalizing other
+            # shapes here could merge distinct filter outputs.
+            inputs = ConfigSet(self._filter_inputs.get(original, ()))
+            key = _config_key(original)
+            for row in self._measurement_rows(self.kernel.kernel.name):
+                if row.filter_inputs and _config_key(row.config) == key:
+                    inputs.update(row.filter_inputs)
+            if not inputs:
+                # There is no proposal in this sweep to back the alias.
+                return
+            self._filter_inputs[config] = inputs
         self._add_tuned_config(
             kernel_name=self.kernel.kernel.name,
             config=config,
@@ -1149,6 +1397,34 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 # (``_prepare`` seeded the global RNG: the caller's stream
                 # goes on as after a search)
                 self.autotuner._restore_caller_random_state()
+
+    def _measurement_candidate(
+        self, bound: BoundKernel, config: Config
+    ) -> Config | None:
+        """The config a selector could return on this binding.
+
+        Collection stores the result of the filter, which may reject
+        its own output. Even a known filter can read external inputs.
+        Reapply it to a fresh copy of the proposal for each measurement.
+        """
+        spec = bound.config_spec
+        if spec.backend.config_is_left_to_the_caller(spec, config):
+            return None
+        admit = bound.settings.autotune_config_filter
+        if not self._policy.replay_filter or admit is None:
+            return config
+        with outside_of_searches(), _outside_of_the_search():
+            candidate = admit(copy.deepcopy(config))
+        if (
+            candidate is None
+            or spec.backend.config_is_left_to_the_caller(spec, candidate)
+            or (
+                bound_structural_policy(bound) is None
+                and not self._legacy_slot_is_exportable(candidate)
+            )
+        ):
+            return None
+        return candidate
 
     def _measure_all_configs(self) -> list[tuple[Config, float]]:
         args = self.autotuner.args
@@ -1179,20 +1455,23 @@ class AOTAutotuneCache(AutotuneCacheBase):
         benchmark_provider = self.autotuner.benchmark_provider
         try:
             benchmark_provider.setup()
-            for i, config in enumerate(all_configs):
-                if not self._tuner_may_apply(config):
-                    # Collected on another shape of the kernel, and left to
-                    # the caller on this one: not measured here, so no
-                    # heuristic learns it for this shape.
-                    continue
+            measured = ConfigSet()
+            for i, stored in enumerate(all_configs):
                 try:
-                    # Collected tuning data: no search under the kernel's
-                    # overrides need have written it, so the config is timed
-                    # as the kernel compiles it. The measurement stays under
-                    # the stored config, which a heuristic selects by.
-                    result = self.autotuner.benchmark(
-                        self.kernel._unsearched_config(config)
-                    )
+                    config = self._measurement_candidate(self.kernel, stored)
+                    if config is None or config in measured:
+                        continue
+                    measured.add(config)
+                    compiled = self.kernel._unsearched_config(config)
+                    if self.autotuner.settings.autotune_config_filter is None:
+                        result = self.autotuner.benchmark(compiled)
+                    else:
+                        result = self.autotuner._benchmark_batch(
+                            [compiled],
+                            desc="Benchmarking",
+                            raise_if_no_viable_config=True,
+                            apply_user_filter=False,
+                        )[0]
                     timing = result.perf
                     if timing < float("inf"):
                         results.append((config, timing))
@@ -1200,7 +1479,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                         # Save measurement
                         self._save_measurement(
                             kernel_name=kernel_name,
-                            shape_key=self.shape_key,
+                            shape_key=self._measurement_key,
                             config=config,
                             timing_ms=timing,
                             shape_features=shape_features,
@@ -1226,7 +1505,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     if len(tb_lines) > 4:
                         print(f"  Traceback: ...{tb_lines[-3]}", file=sys.stderr)
                         print(f"             {tb_lines[-2]}", file=sys.stderr)
-                    log.debug(f"Failed to benchmark config {config}: {e}\n{tb}")
+                    log.debug(f"Failed to benchmark config {stored}: {e}\n{tb}")
         finally:
             # Restore settings
             self.autotuner.settings.autotune_precompile = old_precompile
@@ -1257,8 +1536,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
         key_fn = kernel._key_fn
         device = self._model_device
         if policy is None and isinstance(key_fn, HeuristicKeyFunction):
-            if (path := key_fn._file_for(device)) is not None:
-                return path
+            if (model := key_fn._snapshot_for(device)) is not None:
+                return model[0]
         return find_heuristic_file(
             kernel.__code__.co_filename,
             kernel_name=kernel.name,
@@ -1282,14 +1561,27 @@ class AOTAutotuneCache(AutotuneCacheBase):
         Args:
             args: Optional arguments to use. If None, uses self.args.
             snapshot: The heuristic file and its bytes as the caller read
-                them. The module is cached by their digest. Without a
-                snapshot, a kernel under a structural policy
-                reads the file here, and a kernel without a policy selects
-                from the module kept for the path.
+                them. A graph capture or a plain heuristic key can supply
+                these as well. Otherwise a structural model is read here
+                and a plain model uses the module kept for the path.
 
         For CUDA/ROCm, if heuristics for the current compute capability aren't found,
         we try older compatible architectures (e.g., sm80 heuristics on sm90 hardware).
         """
+        keep_for_path = self._captured_heuristic is None
+        if snapshot is None:
+            if self._captured_heuristic is not None:
+                snapshot = self._captured_heuristic.model
+                if snapshot is None:
+                    self._warn_missing_heuristic()
+                    return None
+            else:
+                # A plain eager key stays paired with its own source too,
+                # even after a new kernel has loaded another version.
+                key = self.kernel.kernel._key_fn
+                if isinstance(key, HeuristicKeyFunction):
+                    snapshot = key._snapshot_for(self._model_device)
+                    keep_for_path = snapshot is None
         heuristic_file = (
             self._find_heuristic_file() if snapshot is None else snapshot[0]
         )
@@ -1309,7 +1601,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
         if source is None and policy is not None:
             source = heuristic_file.read_bytes()
         try:
-            module = self._load_heuristic_module(heuristic_file, policy, source)
+            module = self._load_heuristic_module(
+                heuristic_file,
+                policy,
+                source,
+                keep_for_path=keep_for_path,
+            )
             model_configs(module, kernel_name, policy, required=False)
 
             # Call autotune_<kernel>(*args) to get the config
@@ -1354,7 +1651,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     @classmethod
     def _load_heuristic_module(
-        cls, path: Path, policy: StructuralPolicy | None, source: bytes | None = None
+        cls,
+        path: Path,
+        policy: StructuralPolicy | None,
+        source: bytes | None = None,
+        *,
+        keep_for_path: bool = True,
     ) -> types.ModuleType:
         """The module of the heuristic file ``path``, executed from bytes
         read from the file (``load_policy_module``), never from the bytecode
@@ -1364,26 +1666,25 @@ class AOTAutotuneCache(AutotuneCacheBase):
         gets the module executed from those bytes and kept by their digest,
         and so does a policy-bearing heuristic, whose file is read here. A
         plain heuristic without ``source`` is the module kept for its path:
-        the last one executed for it, or one executed here, once, from the
-        bytes the file then holds. ``clear_caches`` drops both kinds of
-        module."""
+        the last one executed with ``keep_for_path``, or one executed here,
+        once, from the bytes the file then holds. ``clear_caches`` drops both
+        kinds of module."""
         key: Path | tuple[Path, str] = path
         if source is not None or policy is not None:
             if source is None:
                 source = path.read_bytes()
             key = (path, hashlib.sha256(source).hexdigest())
-            if key not in cls._heuristic_modules:
-                module = load_policy_module(path, source)
-                cls._heuristic_modules[key] = module
-                cls._heuristic_modules[path] = module
-            return cls._heuristic_modules[key]
-        # One module per path, also where two threads get here at once.
+        # Execute a model once, also where two threads get here at once.
         with cls._heuristic_import_lock:
             if key not in cls._heuristic_modules:
-                module = load_policy_module(path, path.read_bytes())
+                module = load_policy_module(
+                    path, path.read_bytes() if source is None else source
+                )
                 cls._heuristic_modules[key] = module
-                # Retain the public diagnostic view of the last module at a path.
-                cls._heuristic_modules[path] = module
+                # A delayed lowering may execute an older snapshot. It
+                # must not change what eager calls find by path alone.
+                if keep_for_path:
+                    cls._heuristic_modules[path] = module
             return cls._heuristic_modules[key]
 
     def _compile_snapshot(self) -> tuple[Path, bytes] | None:
@@ -1423,7 +1724,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 return
         heuristic_file, model_source = snapshot
         policy = bound_structural_policy(self.kernel)
-        module = self._load_heuristic_module(heuristic_file, policy, model_source)
+        module = self._load_heuristic_module(
+            heuristic_file,
+            policy,
+            model_source,
+            keep_for_path=self._captured_heuristic is None,
+        )
         records = model_configs(module, kernel_name, policy)
 
         # -- extract selected configs ---------------------------------------
@@ -2298,23 +2604,18 @@ class AOTAutotuneCache(AutotuneCacheBase):
             )
             count = i + 1
             spec_key = self.kernel.kernel.specialization_key(input_args)
-            shape_key = ShapeKey(
-                kernel_name=kernel_name,
-                specialization_key=spec_key,
-                hardware_id=self.hardware_id,
-            )
+            shape_key = replace(self._measurement_key, specialization_key=spec_key)
             shape_features = self._extract_shape_features(input_args)
 
-            for config in all_configs:
+            measured = ConfigSet()
+            for stored in all_configs:
                 try:
                     bound = self.kernel.kernel.bind(input_args)
-                    spec = bound.config_spec
-                    if spec.backend.config_is_left_to_the_caller(spec, config):
-                        # As ``measure_all_configs``: not measured here.
+                    config = self._measurement_candidate(bound, stored)
+                    if config is None or config in measured:
                         continue
+                    measured.add(config)
                     self._hold_to_exported_code(bound, input_args)
-                    # Timed as this binding compiles it, and saved under the
-                    # stored config (``measure_all_configs``).
                     compiled = bound._unsearched_config(config)
                     with _searching_candidates():
                         fn = bound.compile_config(compiled)
@@ -2333,7 +2634,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                         pending=pending,
                     )
                 except Exception as e:
-                    log.debug(f"Failed to measure config {config}: {e}")
+                    log.debug(f"Failed to measure config {stored}: {e}")
 
         self._append_measurements(pending)
         print(

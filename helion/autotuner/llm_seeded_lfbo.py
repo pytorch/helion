@@ -460,7 +460,7 @@ class LLMSeededSearch(BaseSearch):
             f"with {self.llm_configs_per_round} configs/round"
         )
         llm_search = self._make_llm_search()
-        self._share_stage_faults(llm_search)
+        self._share_stage_state(llm_search)
         # Its config seeds stage 2, which times it again and simplifies what
         # it selects itself. (A config stage 2 does not time comes back from
         # the hybrid as this stage measured it.)
@@ -479,7 +479,11 @@ class LLMSeededSearch(BaseSearch):
         llm_wall_time = time.perf_counter() - llm_start
         return llm_search, llm_seed_config, llm_wall_time
 
-    def _share_stage_faults(self, stage: BaseSearch) -> None:
+    def _share_stage_state(self, stage: BaseSearch) -> None:
+        # Either stage can supply the winner saved by the outer AOT cache.
+        # Apply its export checks and retain the inputs to the user's filter.
+        stage._requires_unversioned_aot_export = self._requires_unversioned_aot_export
+        stage._aot_filter_inputs = self._aot_filter_inputs
         # The hybrid's own provider may compare the stages' winners.
         # Keep it and the stage providers on the same fault record.
         if self._faulted is None:
@@ -505,7 +509,7 @@ class LLMSeededSearch(BaseSearch):
             )
         )
         second_stage_search = self._make_second_stage_search(seeded=seeded)
-        self._share_stage_faults(second_stage_search)
+        self._share_stage_state(second_stage_search)
         if llm_seed_config is not None:
             self._inject_seed_into_second_stage(
                 second_stage_search, llm_seed_config, llm_search

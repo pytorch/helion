@@ -738,12 +738,34 @@ See :class:`helion.autotuner.LocalAutotuneCache` for details on cache keys and b
    ``(fns: list[Callable[[], object]], *, repeat: int, desc: str | None = None) -> list[float]``.
    If ``None`` (default), uses the built-in benchmark function.
    Pass a replacement callable via ``@helion.kernel(..., autotune_benchmark_fn=...)`` at definition time.
-   The winners of searches with such a function, or with an ``autotune_config_filter``, get
-   autotune cache keys of their own. The key does not say which function it is. After a
-   change of one, tune the kernel again with ``kernel.autotune(args)``, and collect AOT
-   shapes again into an empty data directory. The key holds the source of the kernel's
-   function, so one function wrapped into two kernels with different filters has one entry
-   for both: give each kernel a function with a name of its own.
+   Helion fingerprints the filter and timer together for search results, AOT collection
+   and compiled graphs. It includes Python code, the SHA-256 of each available source
+   file in full, defaults, closure values, directly read globals (including nested
+   functions) and shared containers. A module read directly contributes its name,
+   version and file digest when available. Editing an unrelated line in the same
+   file can therefore cause another search and compile.
+
+   Prefer Python functions over callable objects or bound methods. Use simple values
+   such as integers, lists, tuples or Helion configs for their state. Sets of strings
+   or enum members work for membership tests. Use a tuple when order matters, since
+   set iteration order can change across processes. Unsupported state, such as a
+   captured tensor or logger, prevents reuse. A resumed AOT collection can tune a
+   shape again and add another record. A process with ``HELION_DISALLOW_AUTOTUNING=1``
+   can fail on a graph miss. Use a fixed config for that deployment if the callback
+   cannot be described.
+
+   During lowering, ``torch.compile`` uses your filter and timer together if their
+   state still matches graph capture. For example, a timer can append readings to
+   a list you supplied. If the state changed before selection, lowering uses a
+   private copy of the captured state. Writes to copied containers, closure
+   variables and globals then stay in the copy. The same rule applies to an AOT
+   ``key=`` function. A cache hit can skip callbacks entirely. Changes to a list
+   or counter that a callback reads can also cause a miss on the next search.
+
+   Keep callbacks deterministic. Helion cannot track arbitrary inputs such as the
+   contents of a file a callback opens, environment variables it reads or changes
+   to a module attribute in memory. After changing one of those inputs, invalidate
+   the graph and retune the kernel as described in the exceptions documentation.
 ```
 
 Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default; on the CuTe backend at ``quick`` effort the default is ``"HeuristicSearch"`` with the budget of ``full`` effort, see {doc}`autotuner`), ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"HeuristicSearch"``, and ``"RandomSearch"``.
