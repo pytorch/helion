@@ -34,7 +34,7 @@ grep for it.
 | `selection/` | top-k, row top-k, radix select |
 | `computed_fragment.py`, `fragment_*.py`, `register_layout.py` | CTA-local fragment programs |
 | `device/`, `*_runtime.py`, `*_helpers.py` | device helpers traced into kernels (`ptx.py` primitive rows, `sync.py`, the family runtimes) |
-| `runtime_hooks.py`, `launch_shape.py`, `standalone.py` | the host-side hooks, the structural launch-shape check, the standalone exporter |
+| `runtime_hooks.py`, `launch_shape.py`, `reduction_threads.py`, `standalone.py` | the host-side hooks, the structural launch-shape check, the check of the threads that a reduction combines, the standalone exporter |
 | `target_facts.py`, `_codegen_modules.py` | the target model and the per-CTA SMEM probes, the op-handler modules registered through `@_decorators.codegen(op, "cute")` |
 | `smem_footprint.py` | the shared memory a rendered kernel allocates (its reduce helpers' buffers and unrolled copies included), the per-block check, the `cute_pdl_spread` pad's input |
 | `pdl_release.py`, `pdl_defer_wait.py`, `passes/pdl.py` | where a `cute_pdl` kernel waits and releases its dependents; `cute_pdl_defer_wait`: a wait-mode argument and a second wait ahead of the first written tensor, with the contract the launcher's capture guard reads (`helion/runtime/cute/capture_pdl*.py`); `cute_pdl_detach`: the contract's `detach` and `plain` (a kernel of loads and stores alone), by which a captured launch leaves the launches it is independent of: it is captured on a side stream and its edges are moved before the capturing stream depends on it (`CaptureGuard.detach_plan`, `capture_pdl_cuda.finish_detached_launch`) |
@@ -142,7 +142,9 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
 6. **Host launch** -- `transform_launch_grid`, `build_launcher_args`,
    `output_only_names`, and `launcher_keyword_args`, which still recovers the
    SIMT launch block from the rendered kernel text; `launch_shape.py` compares
-   the structural launch shape with it in check mode (`check_launch_shape`).
+   the structural launch shape with it in check mode (`check_launch_shape`), and
+   `reduction_threads.py` makes room in shared memory for each group of threads that
+   sums, and refuses a block in which a sum adds up other threads than codegen gave it.
 7. **Runtime hooks** (`helion/runtime/kernel.py`) -- `structural_policy_type`,
    `on_bind`, `host_structural_facts`, `before_codegen`, `after_codegen`,
    `after_compile` forward to `runtime_hooks.py` (`plan_bound_kernel`,

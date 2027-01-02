@@ -170,6 +170,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 )
     from ..nested_lane_reductions import normalize_nested_lane_reductions
     from ..nested_lane_reductions import resolve_pruned_lane_owners
+    from ..reduction_threads import note_warp_reductions
 
     lane_rename_groups = {
         name: aliases[0]
@@ -206,6 +207,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             uniform_names=lane_uniform_names,
             rename_groups=lane_rename_groups,
         )
+        note_warp_reductions(codegen.device_function.body, fn.cute_state.lanes)
         codegen.device_function.body = sink_lane_loops_into_uniform_branches(
             list(codegen.device_function.body),
             uniform_names=lane_uniform_names,

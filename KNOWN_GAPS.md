@@ -413,9 +413,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 
   With `v` of 300 x 64 all 8 threads of the row's axis add: `out` holds
   eight times `w` at the default config, in all of 20 launches on a B200.
-  A sum in tiles beside such a row adds up threads that are no neighbours.
-  With `v` of 4,096 x 32, over 98% of the values of `q` are wrong here at the
-  default config, in all of 20 launches on a B200:
+  A sum in tiles beside such a row takes neighbours for one group that are
+  none. With `v` of 4,096 x 32 this kernel is refused for that at its default
+  config (`reduction_threads.py`), and it would not have to be:
 
   ```python
   block = hl.register_block_size(256)
@@ -427,6 +427,28 @@ inputs with two seeds, six element layouts and three loop layouts.
   for i, j in hl.tile([4, 256], block_size=[None, block]):
       x[i, j] = x[i, j] + 1
   ```
+
+  The launch can also be wider than the row. Here a row has 4 threads along axis
+  0, and the range makes it `block=(64, 4, 4)`. Nothing keeps the other 60
+  threads from the row. Threads 4 to 7 add up its columns 4 to 67, so four of the
+  next row's, and store that sum to `y[i]`, too. In the last row they read past
+  the end of `x`:
+
+  ```python
+  block = hl.register_block_size(512)
+  for i in hl.tile(x.size(0)):
+      y[i] = x[i, :].sum(-1)
+  for i, j in hl.tile([2, 512], block_size=[None, block]):
+      u[i, j] = u[i, j] + 1
+  for i in hl.tile(2):
+      c = hl.arange(512)
+      v[i, c] = v[i, c] + 1
+  ```
+
+  With `x` of 300 x 64 at least 165 of the 300 sums were wrong at the default
+  config, in each of 60 launches on a B200. With
+  `y[i, :] = x[i, :] - x[i, :].sum(-1, keepdim=True)` in the first loop, 60
+  values are also stored past the end of `y`.
 
   And at `block_sizes=[4, 1, 4]` this kernel is launched with one of the 16
   threads of a row, and never writes 120 of the 136 elements of `y`:
@@ -447,7 +469,11 @@ inputs with two seeds, six element layouts and three loop layouts.
   refused 16 that are right today, three of them default configs. There a free
   range had to move to an axis of its own, and then another loop's threads
   shared the axis of a sum. That needs a rule for the axes of ranges first,
-  and a commit of its own.
+  and a commit of its own. To refuse each launch that is wider than a row's sum
+  would cost kernels that are right. Behind the loop with the range,
+  `y[i, :] = x[i, :] - x[i, :].sum(-1, keepdim=True)` has a mask that keeps the
+  other threads from storing. 12 configs of such a kernel were right in 20
+  launches each on a B200.
 - Pinned by: none.
 
 ## cute-load-behind-per-lane-atomics-reads-early-lanes
@@ -3312,6 +3338,48 @@ inputs with two seeds, six element layouts and three loop layouts.
   dimension changes thread placement in working kernels too.
 - Pinned by: none.
 
+## cute-range-takes-the-bound-of-another-branch
+
+- Area: CuTe backend, loads and stores along a free `hl.arange`
+  (`cute/emitters/memory_access.py`, the lookup in `synthetic_arange_axes`).
+- What is wrong: ranges in two branches share a thread axis, and the launch
+  gives it the threads of the longer one. An access asks whether its thread is
+  inside its range, but takes the first range that was lowered for this
+  dimension and size of the tensor, whatever its length. With `x` of 32 x 32,
+  `a` and `b` of 8 x 32 and `total` of 8:
+
+  ```python
+  for i in hl.grid(8):
+      total[i] = (x[i, hl.arange(32)] * 2).sum(-1)
+      if i < 4:
+          c = hl.arange(4)
+          a[i, c] = x[i, c] + 1
+      else:
+          d = hl.arange(8)
+          b[i, d] = x[i, d] + 1
+  ```
+
+  At the default config both stores ask for `thread_idx()[1] < 4`, and 16
+  elements of `b` keep their old value. Ranges of 2 and 4 elements lose 8, those
+  of 8 and 16 lose 32, and with 8 and 4 the second store writes 16 elements too
+  many. All were wrong in 20 of 20 launches on a B200, with static and dynamic
+  shapes. Without the sum they are right, and so are ranges of 4 and 32.
+
+  The loads of a sum in a later phase can get such a bound, too. Then the
+  threads past it add zeros, and store that to the place of the sum. In
+  `_sums_whose_loads_test_the_other_axis` of
+  `test/test_cute_launch_thread_coverage.py`, half of the threads do so if its
+  first loop has `hl.arange(2)` and `hl.arange(4)` in two branches instead of
+  `columns`. Which store comes last decides. That sum was right in 40 of 40
+  launches on a B200, while the store of the longer range lost 16 elements in
+  each.
+- Since: on `main` when this entry was added.
+- Why deferred: the repair changes the code of programs that work. An access
+  has to find its ranges from its index backwards, through tables, branches and
+  loops. A draft of that changes the code of one in seven configs of random
+  kernels, so it needs measurements of its own.
+- Pinned by: none.
+
 ## cute-free-ranges-met-through-a-value-on-two-thread-axes
 
 - Area: CuTe backend, thread axis of free `hl.arange` nodes outside the
@@ -3714,6 +3782,40 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: none. `test_opaque_helper_dot`
   (`test/test_cute_fragment_reduced_rows.py`) holds a product of two such
   views, which is right.
+
+## merged-partial-tile-beside-blocks-of-one-counts-past-its-end
+
+- Area: Triton, CuTe and Pallas, a reduction over tiles that a reshape merges,
+  if one of them is a partial tile and the blocks of the others are 1 (the masks
+  of `_mask_to` in the `tracing_ops.py` of each backend).
+- What is wrong: the merged dim gets no mask, so the elements past the end of
+  the partial tile count. Reference mode leaves them out:
+
+  ```python
+  for i in hl.grid(16):
+      total = hl.zeros([], dtype=torch.float32)
+      for a, b in hl.tile([6, 1], block_size=[8, 1]):
+          total = total + (x[i, a, b] + 1).reshape(-1).sum(-1)
+      out[i] = total
+  ```
+
+  For `x` of ones this is 12 in reference mode, and 14 on Triton and CuTe in
+  20 of 20 launches on a B200, without `block_size` as well. Pallas counts the
+  whole block in its interpreter, too. A `mean` divides by 8 instead of 6. A
+  load past the end gives 0, so a sum of plain loads is right, but their product
+  is 0. With `.sum(-1).sum(-1)` the elements are left out.
+
+  With wider blocks beside the partial tile it is a rule that a merged dim
+  counts whole blocks (`_Fold` in `helion/runtime/ref_mode.py`), which reference
+  mode follows, too. Of 744 cases with two or three tiles, run in Triton's
+  interpreter, in a model of CuTe's threads and in reference mode, only the 183
+  with blocks of 1 beside the partial tile differ in a sum, `amax` or `mean`,
+  but for the means of `mean-and-var-beside-a-padded-factory-tensor-divide-by-its-padded-size`.
+- Since: on `main` when this entry was added.
+- Why deferred: the repair also changes kernels that are right today. A tile of
+  dynamic size gets the mask even if it is full at run time, on Triton as well as
+  on CuTe, and that has to be timed on both. It gets a commit of its own.
+- Pinned by: none.
 
 ## padded-static-extent-typed-as-its-lane-count
 

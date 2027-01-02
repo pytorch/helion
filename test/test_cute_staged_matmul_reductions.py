@@ -28,6 +28,7 @@ from helion._compiler.cute.lane_loops.markers import _lane_reduce_marker_expr
 from helion._compiler.cute.lane_loops.split import _validate_owned_lane_carry_schedule
 from helion._compiler.cute.lane_loops.split import split_lane_loop_reductions
 from helion._compiler.cute.scalar_recipe import PURE_DECODE_HELPERS
+from helion._compiler.cute.state import CuteLaneState
 from helion._testing import EXAMPLES_DIR
 from helion._testing import import_path
 
@@ -377,7 +378,12 @@ def test_product_marker_preserves_physical_group_and_serial_owner(
         lambda cg: (axes, {7: axis} if axis is not None else {}),
     )
     expression = matmul_fallback._emit_cute_owned_product_sum(
-        SimpleNamespace(max_thread_block_dims=tuple(axes.values())),
+        SimpleNamespace(
+            max_thread_block_dims=tuple(axes.values()),
+            device_function=SimpleNamespace(
+                cute_state=SimpleNamespace(lanes=CuteLaneState())
+            ),
+        ),
         "contribution",
         value_dtype=torch.float32,
         loop_state=SimpleNamespace(block_thread_axes={}),

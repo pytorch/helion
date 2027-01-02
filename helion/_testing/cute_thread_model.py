@@ -416,7 +416,12 @@ def execute_thread_program(
         "_cute_checked_block_dims": checked_thread_block_dims,
         "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
         "cutlass": SimpleNamespace(
-            Int32=int, Int64=int, Float32=float, Boolean=bool, range_constexpr=range
+            Int32=int,
+            Int64=int,
+            Float32=float,
+            BFloat16=float,
+            Boolean=bool,
+            range_constexpr=range,
         ),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(

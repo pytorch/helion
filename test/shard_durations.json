@@ -293,6 +293,7 @@
  "test/test_cute_matmul_lane_k_consumers.py": 3.6,
  "test/test_cute_memory_order_tiles.py": 35.4,
  "test/test_cute_merged_flat_packets_cuda.py": 15.3,
+ "test/test_cute_merged_tile_reductions.py": 5.2,
  "test/test_cute_mixed_tile_order.py": 14.8,
  "test/test_cute_mma_batch_scalars.py": 60.6,
  "test/test_cute_mma_dag.py": 227.5,

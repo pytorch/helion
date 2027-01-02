@@ -19,11 +19,11 @@ _SERIAL_MAX_WARPS = 8
 
 def use_serial_block_reduce(pre: int, group_span: int, group_count: int) -> bool:
     """Whether ``_cute_grouped_reduce_shared_two_stage`` takes the serial
-    form: one group of 2 to 8 warps spanning the whole CTA."""
-    # group_count == 1 with pre == 1 means ONE group spanning the whole
-    # CTA at every current emitter (they all size group_count as
-    # num_threads // group_span); the serial body's warp indexing relies
-    # on that invariant.
+    form: one group of 2 to 8 warps."""
+    # With one group each warp finds its place by its lane alone.  The launch
+    # can have more threads with the same lanes, along an axis of another
+    # loop, if they hold the same values (``reduction_threads.py``): then
+    # warps that share a place store the same partial.
     return (
         pre == 1
         and group_count == 1

@@ -148,10 +148,17 @@ def shared_columns_elements(
     return group_count * per_group
 
 
+def fits_a_warp_butterfly(group_span: int) -> bool:
+    """Whether a warp's shuffles combine a group of ``group_span`` threads.  They pair
+    threads at offsets ``group_span // 2``, ..., 1.  With a span of 6 these are 3 and 1, and
+    lane 1 never meets lane 4, which can hold an element of the same sum."""
+    return group_span <= 32 and group_span & (group_span - 1) == 0
+
+
 def runtime_lane_expr(index_type: str) -> str:
-    """The flattened CTA thread id of ``index_type`` (``cutlass.Int32`` or
-    ``cutlass.Int64``) from the runtime block dims: the lane a cross-warp
-    shared reduce is keyed on before the launch shape is final."""
+    """The flattened CTA thread id of ``index_type`` (``cutlass.Int32``, or the type
+    of the kernel's ``index_dtype``) from the runtime block dims: the lane a
+    cross-warp shared reduce is keyed on before the launch shape is final."""
     tid = [f"{index_type}(cute.arch.thread_idx()[{axis}])" for axis in range(3)]
     bdim = [f"{index_type}(cute.arch.block_dim()[{axis}])" for axis in range(2)]
     return (
@@ -161,7 +168,12 @@ def runtime_lane_expr(index_type: str) -> str:
 
 _RUNTIME_LANES = {
     ast.dump(ast.parse(runtime_lane_expr(index_type), mode="eval").body): index_type
-    for index_type in ("cutlass.Int32", "cutlass.Int64")
+    for index_type in (
+        "cutlass.Int32",
+        "cutlass.Int64",
+        "cutlass.Uint32",
+        "cutlass.Uint64",
+    )
 }
 
 

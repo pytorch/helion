@@ -2219,7 +2219,9 @@ class ReductionLowering(InductorLowering):
                 state, self.block_index
             )
 
-        env.backend.validate_reduction_input(strategy.block_index, repr_input)
+        env.backend.validate_reduction_input(
+            state, strategy.block_index, repr_input, dims[0]
+        )
         if (emitter := strategy.emitter) is not None:
             emitter.record_reduction(state)
         from .reduction_strategy import PersistentReductionStrategy

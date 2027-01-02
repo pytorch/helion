@@ -850,6 +850,14 @@ def test_fold_site_key_ignores_the_input() -> None:
     )
     direct = "cute.arch.warp_reduction_max(v_1, op=_cute_nan_max, threads_in_group=32)"
     assert fold_site_key(direct) == fold_site_key(direct.replace("v_1", "acc"))
+    # The launch settles how many groups there are (``size_shared_reductions``).
+    tree = "_cute_grouped_reduce_shared_tree(v_1, 'sum', cutlass.Float32(0), a, b, c, pre=1, group_span=3, num_threads=12, group_count=4)"
+    assert fold_site_key(tree) == fold_site_key(
+        tree.replace("num_threads=12, group_count=4", "num_threads=24, group_count=8")
+    )
+    assert fold_site_key(tree) != fold_site_key(
+        tree.replace("group_span=3", "group_span=6")
+    )
     with pytest.raises(exc.BackendUnsupported, match="not a reduce call"):
         fold_site_key("v_1")
 
