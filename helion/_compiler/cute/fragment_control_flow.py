@@ -8,6 +8,7 @@ fragments, data-dependent ``while`` loops over register-resident state and
 from __future__ import annotations
 
 import ast
+import math
 from typing import Literal
 from typing import cast
 
@@ -57,6 +58,15 @@ class FragmentControlFlow(FragmentContext):
             # An implicit integer truth test must evaluate the Python value at
             # its proved width before deciding whether to execute the branch.
             return self.value_scalar(value) if predicate else self.scalar(value)
+        if math.prod(value.shape) != 1:
+            # ``for _ in hl.grid(ids[c]):`` has a length for each element of the tile, and
+            # the fragment is computed in one loop for all.  (With the registers of the
+            # threads as its storage; any other root is no fragment then.)
+            raise exc.BackendUnsupported(
+                "cute",
+                "a loop in a computed fragment whose length differs between the "
+                "elements of a tile",
+            )
         if not self.referenced_buffers((value,)):
             return self.scalar(value)
         if (name := snapshots.get(id(value))) is None:

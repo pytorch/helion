@@ -51,6 +51,8 @@ from typing import NamedTuple
 
 import torch
 
+from helion._compiler.cute.thread_budget import checked_thread_block_dims
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -400,6 +402,7 @@ def execute_thread_program(
         "torch": torch,
         "operator": operator,
         "_cute_python_mod": operator.mod,
+        "_cute_checked_block_dims": checked_thread_block_dims,
         "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
         "cutlass": SimpleNamespace(
             Int32=int, Int64=int, Float32=float, Boolean=bool, range_constexpr=range

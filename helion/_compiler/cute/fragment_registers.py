@@ -51,6 +51,7 @@ from ...language import view_ops
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import FixedBlockSizeSource
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..device_ir import reachable_graphs
@@ -234,6 +235,20 @@ def register_layout_supported(
     )
 
 
+def _elements(env: CompileEnvironment, block: int) -> object:
+    """How many elements a block has that no option of the config gives a width: a whole
+    axis all of them, where that is static, and a tile of ``hl.tile(n, block_size=2)``
+    two.  One of ``hl.tile(n, block_size=2 * size)`` with a tunable ``size`` counts as the
+    ``n`` of its loop, an estimate."""
+    info = env.block_sizes[block]
+    source = info.block_size_source
+    if isinstance(source, FixedBlockSizeSource):
+        width = env.specialize_expr(sympy.sympify(source.value))
+        if width.is_number or info.size is None:
+            return width
+    return info.numel
+
+
 def reduced_values(env: CompileEnvironment, graphs: list[GraphInfo]) -> ReducedValues:
     """The values that a root reduces: the bytes along the axes that no option of the
     config gives a width, and the blocks that are the other axes."""
@@ -253,12 +268,8 @@ def reduced_values(env: CompileEnvironment, graphs: list[GraphInfo]) -> ReducedV
                     if block in tiles:
                         blocks.append(block)
                         continue
-                    # (A whole axis has the size of its block, where that is static.)
-                    expression = env.specialize_expr(
-                        sympy.sympify(
-                            extent if block is None else env.block_sizes[block].numel
-                        )
-                    )
+                    size_of_axis = extent if block is None else _elements(env, block)
+                    expression = env.specialize_expr(sympy.sympify(size_of_axis))
                     size *= int(expression) if expression.is_number else 1
                 values[size, tuple(blocks)] = None
     return tuple(values)
