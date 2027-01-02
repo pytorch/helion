@@ -2126,6 +2126,14 @@ without the option, in a module whose calls no binding dispatches (a graph of
 `autotune_config_overrides`, and where a loop alone would not be the loop of the kernel:
 with tunables, a block size that two loops or the host function read, an `if` or a part of
 an allocation ahead of the loops, or dependent phases.
+A pointwise loop over some of the axes, or over axes in another order than the memory, can be
+launched in the same way in another form: over tiles of all axes, those that are next to each
+other in memory last (`memory_order_tiles.py`), if every tile computes the same.  A kernel
+with this loop alone has one config in `cute_loop_configs` then.  It starts from it on SM100
+and SM103, for 8,192 elements or more, unless the model takes the packets along whole rows
+that the loop as written starts from for about as fast (`pointwise_cost.starts_over_all_axes`).
+A search can tune both forms.  In a kernel of several loops each has the form that it would
+start from alone, and no other.
 
 ### 3.4 Where composition is not yet complete
 

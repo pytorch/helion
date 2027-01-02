@@ -29,8 +29,10 @@ from ....exc import InvalidConfig
 from ...per_thread_planning import demote_auto_thread_axes
 from ...per_thread_planning import shrink_auto_thread_counts
 from ..companion_config import PACKET_BYTES
+from ..loop_launch_config import outside_the_kernel
 from ..reduction_lanes import WARP_THREADS
 from ..state import cute_env_state
+from .heuristics.cute_launch_bounds import POINTWISE_DEFAULT_CAPABILITIES
 from .heuristics.cute_launch_bounds import POINTWISE_DEFAULT_ELEMENTS
 from .heuristics.cute_launch_bounds import tile_is_modelled
 
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
     from ....autotuner.config_spec import ConfigSpec
     from ....autotuner.config_spec import MemoryOpFact
     from ....runtime.config import Config
+    from ....runtime.kernel import BoundKernel
     from ...compile_environment import CompileEnvironment
     from ...device_ir import DeviceIR
 
@@ -62,7 +65,7 @@ _CACHED_BYTES = 48 << 20
 # The bytes of such tensors that arrive in a microsecond, those that the cache keeps too.
 _MEMORY_BYTES = 9.7e6
 # The model is right to about 10% for half of the launches, and orders those of one kernel
-# better than that.  It has to promise this much for another tile.
+# better than that.  It has to promise this much for another tile, or for tiles of all axes.
 _GAIN = 1.05
 # What the seeds that it can judge set.  It knows no staged loads, no clusters, and no
 # launch ahead of the end of the kernel before.
@@ -372,7 +375,7 @@ def unsearched_pointwise_default(
 ) -> Config | None:
     """The seed of a pointwise loop over several axes that the model takes for the fastest,
     or None where it does not promise enough or where another tile may compute something
-    else (``CutePointwiseVecHeuristic._tiles_are_free``)."""
+    else (``CutePointwiseVecHeuristic.tiles_are_free``)."""
     spec = env.config_spec
     if not (tile_is_modelled(env) and cute_env_state(env).pointwise_tiles_are_free):
         return None
@@ -404,3 +407,46 @@ def unsearched_pointwise_default(
     if times[0] < _GAIN * best:
         return None
     return configs[times.index(best)]
+
+
+def starts_over_all_axes(
+    bound: BoundKernel[Any], tiled: BoundKernel[Any], config: dict[str, object]
+) -> bool:
+    """Whether a pointwise loop that nobody tunes runs over tiles of all axes, as the kernel
+    ``tiled`` with ``config`` (``memory_order_tiles.py``), and not as it is written.
+
+    Loops that start from the reference tile take less than a quarter of the time so, 85
+    random ones on average.  The seeds of packets along whole rows are good defaults
+    (``CutePointwiseVecHeuristic``): a loop that starts from one leaves it where the model
+    takes the other form for faster.  On GB300 these are 89 of 111 loops (63 random ones, and
+    three sums and multiples of rows at 16 sizes each), which run 1.22 times as fast on
+    average; 8 of them take over 5% longer."""
+    env = bound.env
+    spec = env.config_spec
+    axes = _axes(env)
+    if (
+        spec.target_device_capability not in POINTWISE_DEFAULT_CAPABILITIES
+        or axes is None
+        or math.prod(axes.extents) < POINTWISE_DEFAULT_ELEMENTS
+    ):
+        return False
+    if (
+        spec.compiler_default_config is None
+        or not cute_env_state(env).pointwise_tile_is_default
+    ):
+        return True
+    written = spec.default_config()
+    times = []
+    for kernel, default in ((bound, written), (tiled, type(written).from_dict(config))):
+        with outside_the_kernel(), kernel.env:
+            axes = _axes(kernel.env)
+            assert kernel.host_function is not None
+            if (
+                axes is None
+                or (accesses := _accesses(kernel.host_function.device_ir, axes)) is None
+            ):
+                return False
+            times.append(
+                launch_microseconds(kernel.config_spec, default, axes, accesses)
+            )
+    return times[0] >= _GAIN * times[1]
