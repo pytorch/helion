@@ -24,11 +24,13 @@ import ast
 import importlib.util
 import inspect
 import textwrap
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from benchmarks.cute.matmul_sweep import _group_rows
 import pytest
 import torch
+from torch._inductor.codecache import PyCodeCache
 
 from test._cute_grouped_gemm_split_sizes import _selected_config
 from test.cute_population_contracts import tcgen05_mma_support
@@ -36,8 +38,19 @@ from test.test_cute_shared_rhs_grouped import _plans
 
 import helion
 from helion._compiler.cute.cute_mma import analyze_tcgen05_grouped_worklist
+from helion._compiler.cute.grouped_row_union import CONFIG_KEY
+from helion._compiler.cute.grouped_row_union import PAIRED_CLC
+from helion._compiler.cute.grouped_row_union import ArangeRows
+from helion._compiler.cute.grouped_row_union import GroupedRowUnionPlan
+from helion._compiler.cute.grouped_row_union import carrier_schedule
+from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import import_example
+from helion._testing.cute_codegen import compile_reference
+from helion._testing.cute_codegen import reference_host_function
+from helion._testing.cute_codegen import run_cpu_reference
+from helion._testing.cute_device_layout import device_layout_table
+from helion._testing.cute_structural_kernels import _offset_mm
 
 _examples_grouped_gemm = import_example("grouped_gemm")
 grouped_gemm_jagged = _examples_grouped_gemm.grouped_gemm_jagged
@@ -50,8 +63,6 @@ if TYPE_CHECKING:
 
     from helion.runtime.kernel import BoundKernel
 
-# Every test binds on the modelled B200 (``_cpu_only``) and reads the host
-# function or the rendered source; none needs a GPU.
 pytestmark = pytest.mark.cpu_only
 
 
@@ -64,7 +75,10 @@ NARROW = (64, 64, 64, 3)
 
 
 @pytest.fixture(autouse=True)
-def _cpu_only() -> Generator[None, None, None]:
+def _cpu_only(request: pytest.FixtureRequest) -> Generator[None, None, None]:
+    if request.node.get_closest_marker("cuda"):
+        yield
+        return
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
     with cpu_render_target(mma_support=tcgen05_mma_support()):
@@ -415,17 +429,9 @@ _PRELUDE_COUNT = (
     ("                num_n_tiles = (N + BLOCK_N - 1) // BLOCK_N\n", ""),
 )
 
-# (replacements, source, offsets dtype, index dtype, rewritten): the rewrite
-# clamps a group's start and extent in the offsets' type, which differs from
-# the source for offsets wider than the row indices (KNOWN_GAPS.md,
-# cute-segmented-matmul-clamps-wide-offsets). The worklist's rows are an
-# ``hl.arange``, of the kernel's index type: int64 offsets are wider under
-# int32, and int32 offsets under int16, where CuTe still counts a tile in
-# int32. The strided worklist is rewritten all the same; the forms beyond it
-# (the example's stepped grid, L2 order, ``group_m`` tunable and prelude
-# counts; ``helion.cdiv``; a count in the prelude) keep the generic lowering
-# there. ``index_dtype`` is given so that HELION_INDEX_DTYPE does not decide
-# which kernel a case binds.
+# (replacements, source, offsets dtype, index dtype, rewritten).
+# The strided form retains its arange width through the rewrite. Extended
+# schedules and cdiv preludes still require offsets no wider than the rows.
 _WIDTH_CASES = {
     "example_wide_offsets": ((), "example", torch.int64, torch.int32, False),
     "example_wide_rows": ((), "example", torch.int64, torch.int64, True),
@@ -523,3 +529,431 @@ def test_offsets_wider_than_the_row_indices(case: str, tmp_path: Path) -> None:
         NARROW,
         index_dtype=index_dtype,
     )
+
+
+def _strided_kernel(
+    registration: str = "BLOCK_M = hl.register_block_size(32, 128)",
+) -> Callable[..., torch.Tensor]:
+    # One worker lets reference mode run the original schedule on a CPU.
+    source = _STRIDED_SOURCE.replace("helion.runtime.get_num_sm(A_packed.device)", "1")
+    source = source.replace("BLOCK_M = hl.register_block_size(32, 128)", registration)
+    return PyCodeCache.load(
+        "import torch\nimport helion\nimport helion.language as hl\n" + source
+    ).grouped_gemm_jagged_persistent
+
+
+@pytest.mark.parametrize(
+    "index,layout",
+    [
+        (torch.int16, torch.int32),
+        (torch.int32, torch.int64),
+        (torch.uint16, torch.int32),
+        (torch.uint16, torch.int64),
+    ],
+)
+def test_strided_wide_offsets_use_arange_width(
+    index: torch.dtype, layout: torch.dtype
+) -> None:
+    fn = _strided_kernel()
+    a = torch.ones((64, 64), dtype=torch.bfloat16)
+    b = torch.eye(64, dtype=a.dtype)
+    wide = -(1 << (8 * index.itemsize))
+    offsets = torch.tensor([wide, wide + 1], dtype=layout)
+    args = (a, b, offsets)
+    bound = _bind(fn, args, index_dtype=index, cute_segmented_matmul_tiling=True)
+    definition = reference_host_function(bound)
+    rewritten = compile_reference(bound, definition, "<normalized strided kernel>")
+    source = bound.to_code(_selected_config(64, source_m_tile=32))
+    assert "'shared_rhs': True" in source
+    if index is torch.uint16:
+        # CPU PyTorch has no mixed scalar + uint16 implementation. Check
+        # the sign bit without running hundreds of tiles of the source.
+        offsets.copy_(offsets.new_tensor([0, 32769]))
+        assert device_layout_table(source, "group_offsets", offsets) == [(0, 64)]
+        torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), a)
+    for begin, end, first, length in (
+        (0, 1, 0, 1),
+        (wide, wide + 1, 0, 1),
+        (wide - 4, wide + 2, 0, 2),
+        (-wide + 5, -wide + 17, 5, 12),
+        (wide + 4, wide + 4, 4, 0),
+        (wide + 61, wide + 80, 61, 3),
+    ):
+        offsets.copy_(offsets.new_tensor([begin, end]))
+        expected = torch.zeros_like(a)
+        expected[first : first + length] = 1
+        if index.is_signed:
+            torch.testing.assert_close(run_cpu_reference(bound, fn, args), expected)
+        torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), expected)
+        assert device_layout_table(source, "group_offsets", offsets) == [
+            (first, length)
+        ]
+
+
+def test_strided_uint8_rows_wrap_at_the_arange_width() -> None:
+    # uint8 is small enough to exercise the high bit in the source on
+    # CPU, but cannot index the inputs of a tcgen05 GEMM.
+    fn = _strided_kernel()
+    a = torch.ones((12, 12), dtype=torch.bfloat16)
+    offsets = torch.tensor([0, 1], dtype=torch.int32)
+    args = (a, torch.eye(12, dtype=a.dtype), offsets)
+    bound = _bind(fn, args, index_dtype=torch.uint8, cute_segmented_matmul_tiling=True)
+    rewritten = compile_reference(bound, reference_host_function(bound), "<uint8>")
+    assert isinstance(_root_loop(bound).target, ast.Tuple)
+    for begin, end in ((-256, -255), (261, 265), (0, 129), (255, 257)):
+        offsets.copy_(offsets.new_tensor([begin, end]))
+        torch.testing.assert_close(
+            run_cpu_reference(bound, rewritten, args),
+            run_cpu_reference(bound, fn, args),
+        )
+
+
+def test_strided_unsigned_padding_keeps_both_intervals() -> None:
+    # A bind that ends exactly at the wrap boundary can still use a single
+    # interval. The next bind needs a different mask even with dynamic sizes.
+    fn = _strided_kernel()
+    kernel = helion.kernel(
+        fn,
+        backend="cute",
+        static_shapes=False,
+        autotune_effort="none",
+        index_dtype=torch.uint8,
+        cute_segmented_matmul_tiling=True,
+    )
+    a = torch.arange(1, 255, dtype=torch.bfloat16)[:, None]
+    b = torch.ones((1, 1), dtype=a.dtype)
+    offsets = torch.tensor([128, 129], dtype=torch.int32)
+    safe = kernel.bind((a[:129], b, offsets))
+    assert safe.config_spec.tcgen05.search_enabled
+    saved = safe.config_spec.default_config()
+    args = a, b, offsets
+    bound = kernel.bind(args)
+    assert bound is not safe
+    assert isinstance(_root_loop(bound).target, ast.Tuple)
+    rewritten = compile_reference(bound, reference_host_function(bound), "<padding>")
+    for begin, end, prefix in (
+        (128, 129, 0),
+        (129, 130, 1),
+        (130, 254, 2),
+        (250, 251, 122),
+        (250, 250, 0),
+        (2, 250, 2),
+    ):
+        offsets.copy_(offsets.new_tensor([begin, end]))
+        expected = torch.zeros_like(a)
+        expected[:prefix] = a[:prefix]
+        expected[begin:end] = a[begin:end]
+        torch.testing.assert_close(run_cpu_reference(bound, fn, args), expected)
+        torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), expected)
+    # Leaving the original worker loop intact fails the barrier check.
+    # Keep the old default, including the inert batch raster, renderable.
+    for cfg in (
+        bound.config_spec.default_config(),
+        saved,
+        helion.Config(block_sizes=[32, 32, 32]),
+    ):
+        assert "cutlass.Uint8(" in bound.to_code(cfg)
+
+
+def test_strided_unsigned_padding_uses_the_source_registration() -> None:
+    fn = _strided_kernel(
+        "width = 32\n    BLOCK_M = hl.register_block_size(width)\n    width = 128"
+    )
+    a = torch.ones((254, 1), dtype=torch.bfloat16)
+    args = a, torch.ones((1, 1), dtype=a.dtype), torch.tensor([240, 241])
+    bound = _bind(fn, args, index_dtype=torch.uint8, cute_segmented_matmul_tiling=True)
+    rewritten = compile_reference(bound, reference_host_function(bound), "<rebound>")
+    expected = torch.zeros_like(a)
+    expected[:16] = 1
+    expected[240] = 1
+    torch.testing.assert_close(run_cpu_reference(bound, fn, args), expected)
+    torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), expected)
+
+
+def test_strided_uint16_padding() -> None:
+    # CPU PyTorch cannot add the scalar start to a uint16 arange. The
+    # 128 lanes start at 65410, skip 65534 and 65535, then store 0 and 1.
+    a = torch.ones((65534, 1), dtype=torch.bfloat16)
+    args = a, torch.ones((1, 1), dtype=a.dtype), torch.tensor([65410, 65534])
+    bound = _bind(
+        _strided_kernel(),
+        args,
+        index_dtype=torch.uint16,
+        cute_segmented_matmul_tiling=True,
+    )
+    rewritten = compile_reference(bound, reference_host_function(bound), "<uint16>")
+    expected = torch.zeros_like(a)
+    expected[:2] = 1
+    expected[65410:] = 1
+    torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), expected)
+    assert "cutlass.Uint16(" in bound.to_code(bound.config_spec.default_config())
+
+
+@pytest.mark.parametrize("width", ["A_packed.size(0) // 2", "65536"])
+def test_strided_unsigned_single_interval_keeps_the_worklist(width: str) -> None:
+    fn = _strided_kernel(f"BLOCK_M = hl.register_block_size(32, {width})")
+    a = torch.ones((64, 64), dtype=torch.bfloat16)
+    offsets = torch.tensor([50, 52], dtype=torch.int32)
+    args = a, torch.eye(64, dtype=a.dtype), offsets
+    bound = _bind(fn, args, index_dtype=torch.uint16, cute_segmented_matmul_tiling=True)
+    rewritten = compile_reference(bound, reference_host_function(bound), "<interval>")
+    source = bound.to_code(_selected_config(64, source_m_tile=32))
+    assert "'shared_rhs': True" in source
+    # A complete turn visits every row below the end, even if the
+    # unpadded interval has only two rows. Empty groups still do nothing.
+    for begin, end in ((50, 52), (52, 52), (54, 52)):
+        offsets.copy_(offsets.new_tensor([begin, end]))
+        first = 0 if width == "65536" and begin < end else min(begin, end)
+        expected = torch.zeros_like(a)
+        expected[first:end] = 1
+        torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), expected)
+        assert device_layout_table(source, "group_offsets", offsets) == [
+            (first, end - first)
+        ]
+
+
+def test_strided_wrapping_keeps_saved_grouped_configs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # This source fits a real worklist's operands but its padding can
+    # leave a hole at row 49. A table with one interval cannot encode it.
+    fn = _strided_kernel("BLOCK_M = hl.register_block_size(32, 65535)")
+    a = torch.ones((64, 64), dtype=torch.bfloat16)
+    offsets = torch.tensor([50, 52], dtype=torch.int32)
+    args = a, torch.eye(64, dtype=a.dtype), offsets
+    bound = _bind(fn, args, index_dtype=torch.uint16, cute_segmented_matmul_tiling=True)
+    rewritten = compile_reference(bound, reference_host_function(bound), "<partial>")
+    expected = torch.zeros_like(a)
+    expected[:49] = 1
+    expected[50:52] = 1
+    torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), expected)
+    code = bound.to_code(_selected_config(64, source_m_tile=32))
+    assert "cutlass.Uint16(" in code
+    assert "'shared_rhs': True" not in code
+    assert "Unsigned arange padding can wrap" in caplog.text
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_normalized_uint32_worklist_admission(strided: bool) -> None:
+    """The worklist cannot represent the masks for the wider offsets."""
+    fn = _strided_kernel() if strided else _offset_mm
+    a = torch.empty((128, 128), dtype=torch.bfloat16)
+    for layout in (torch.int32, torch.int64):
+        bound = _bind(
+            fn,
+            (a, torch.empty_like(a), torch.tensor([0, 1], dtype=layout)),
+            index_dtype=torch.uint32,
+            cute_segmented_matmul_tiling=True,
+            ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+        )
+        assert isinstance(_root_loop(bound).target, ast.Tuple)
+        assert bound.config_spec.tcgen05.search_enabled == (layout is torch.int32)
+        config = _selected_config(64, source_m_tile=32)
+        if layout is torch.int64:
+            with pytest.raises(helion.exc.InvalidConfig, match="tcgen05_cluster_m"):
+                bound.to_code(config)
+        else:
+            with pytest.raises(
+                helion.exc.BackendUnsupported, match="segment scalar scaffold"
+            ):
+                bound.to_code(config)
+        assert "'shared_rhs': True" not in bound.to_code(
+            helion.Config(block_sizes=[32, 32, 32])
+        )
+
+
+@pytest.mark.parametrize("index", [torch.uint8, torch.uint16, torch.uint32])
+def test_nested_unsigned_tile_clips_after_narrowing(index: torch.dtype) -> None:
+    # CuTe uses signed int32 tiles for uint8 and uint16, and unsigned
+    # tiles for uint32. All three add the start at a width of 32 bits.
+    k = 1 if index is torch.uint8 else 64
+    a = torch.arange(1, 129, dtype=torch.bfloat16)[:, None].expand(-1, k).contiguous()
+    offsets = torch.tensor([-50, 10])
+    args = a, torch.eye(k, dtype=a.dtype), offsets
+    bound = _bind(
+        _offset_mm,
+        args,
+        index_dtype=index,
+        cute_segmented_matmul_tiling=True,
+        ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+    )
+    assert isinstance(_root_loop(bound).target, ast.Tuple)
+    rewritten = compile_reference(bound, reference_host_function(bound), "<nested>")
+    width = 2**32
+    for start, end, first, stop in (
+        (-50, 10, 0, 10),
+        (-50, -10, 0, 0),
+        (129, 131, 0, 0),
+        (20, 15, 0, 0),
+        (65539, 65541, 0, 0),
+        (-width, 1 - width, 0, 1),
+        (width + 125, width + 140, 125, 128),
+        (5, width + 8, 5, 8),
+    ):
+        offsets.copy_(offsets.new_tensor([start, end]))
+        expected = torch.zeros_like(a)
+        expected[first:stop] = a[first:stop]
+        torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), expected)
+    # The narrowed count is -3 for signed tiles. A uint32 tile instead
+    # reaches both sides of zero and misses only rows 1 through 3.
+    offsets.copy_(offsets.new_tensor([4, width + 1]))
+    expected = torch.zeros_like(a)
+    if index is torch.uint32:
+        expected.copy_(a)
+        expected[1:4] = 0
+        code = bound.to_code(helion.Config(block_sizes=[32, 32, 32]))
+        # A generic store may check only its local lane. Its address must
+        # use the bounded physical row even for a start far beyond M.
+        assert "out.iterator + cutlass.Uint32(indices_1) *" in code
+    torch.testing.assert_close(run_cpu_reference(bound, rewritten, args), expected)
+
+
+@pytest.mark.parametrize("layout", [torch.int32, torch.int64])
+def test_strided_unsigned_tile_mask_never_receives_a_negative_limit(
+    layout: torch.dtype,
+) -> None:
+    fn = _strided_kernel()
+    a = torch.ones((128, 128), dtype=torch.bfloat16)
+    offsets = torch.tensor([129, 131], dtype=layout)
+    args = (a, torch.eye(128, dtype=a.dtype), offsets)
+    with cpu_render_target(mma_support=tcgen05_mma_support(), matmul_num_sm=148):
+        bound = _bind(
+            fn, args, index_dtype=torch.uint32, cute_segmented_matmul_tiling=True
+        )
+        if layout is torch.int32:
+            # Unlike the tcgen05 device table, the register-MMA path
+            # supports this pairing. Keep it through the added clamp.
+            assert "wm_start_0 =" in bound.to_code(_warp_row_union_config())
+    definition = reference_host_function(bound)
+    # RefTile.index is signed on CPU. Inspect the limit before its
+    # conversion to a Uint32 in the device comparison.
+    loop = next(stmt for stmt in definition.body if isinstance(stmt, ast.For))
+    position, limit = next(
+        (i, stmt.targets[0])
+        for i, stmt in enumerate(loop.body)
+        if isinstance(stmt, ast.Assign)
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == "_helion_segment_limit"
+    )
+    loop.body[position + 1 :] = [ast.Return(ast.Name(limit.id, ast.Load()))]
+    read_limit = compile_reference(bound, definition, "<unsigned row limit>")
+    assert run_cpu_reference(bound, read_limit, args) == 0
+    if layout is torch.int64:
+        offsets.copy_(offsets.new_tensor([-(2**32), 1 - 2**32]))
+        assert run_cpu_reference(bound, read_limit, args) == 1
+        offsets.copy_(offsets.new_tensor([0, 2**31 + 1]))
+        assert run_cpu_reference(bound, read_limit, args) == 128
+    assert "cutlass.Uint32(" in bound.to_code(helion.Config(block_sizes=[32, 32, 32]))
+
+
+def _warp_row_union_config() -> helion.Config:
+    return helion.Config(
+        block_sizes=[32, 32, 64], cute_matmul_family="warp_mma", cute_warp_mma_warps=4
+    )
+
+
+@pytest.mark.parametrize(
+    "index,width", [(torch.int16, 128), (torch.uint16, 128), (torch.uint16, 65536)]
+)
+def test_strided_row_unions_narrow_the_end_after_subtraction(
+    index: torch.dtype,
+    width: int,
+) -> None:
+    """Run the interval arithmetic of the three renderers on CPU. The
+    cooperative profile's minimum B alone exceeds the int16 input limit,
+    so exercise that renderer directly with its paired schedule.
+    """
+    offsets = torch.tensor([-65536, -65535], dtype=torch.int32)
+    with cpu_render_target(mma_support=tcgen05_mma_support(), matmul_num_sm=148):
+        bound = _bind(
+            _strided_kernel(f"BLOCK_M = hl.register_block_size(32, {width})"),
+            (
+                torch.empty((128, 128), dtype=torch.bfloat16),
+                torch.empty((128, 64), dtype=torch.bfloat16),
+                offsets,
+            ),
+            index_dtype=index,
+            cute_segmented_matmul_tiling=True,
+        )
+        warp = bound.to_code(_warp_row_union_config())
+        union = bound.to_code(
+            helion.Config.from_dict(
+                {**carrier_schedule(), CONFIG_KEY: True, "block_sizes": [128, 64, 128]}
+            )
+        )
+    paired = GroupedRowUnionPlan(
+        1,
+        128,
+        256,
+        512,
+        0,
+        1,
+        2,
+        "group_offsets",
+        "u",
+        schedule=PAIRED_CLC,
+        arange_rows=ArangeRows(
+            "cutlass.Int16" if index.is_signed else "cutlass.Uint16",
+            width if width == 65536 else None,
+        ),
+    ).cooperative_setup(warp="warp", lane="lane")
+    for code, prefix, first, last in (
+        (warp, "wm_", "wm_ext_0", "wm_end_0"),
+        (union, "row_union_", "row_union_extent", "row_union_length"),
+        (paired, "u_coop_", "u_coop_extent", "u_coop_end"),
+    ):
+        lines = [line.strip() for line in code.splitlines()]
+        start = next(
+            i for i, line in enumerate(lines) if line.startswith(first + " = ")
+        )
+        end = next(i for i, line in enumerate(lines) if line.startswith(last + " = "))
+        arithmetic = compile("\n".join(lines[start : end + 1]), "<row union>", "exec")
+        for base, limit, expected in (
+            (*offsets, (0, 1)),
+            (-65540, -65534, (0, 2)),
+            (65541, 65553, (0 if width == 65536 else 5, 17)),
+            (65541, 65531, (0, 0) if index.is_signed else (128, 128)),
+            (0, 32769, (0, 0 if index.is_signed else 128)),
+        ):
+            scope = {
+                "cutlass": SimpleNamespace(
+                    Int32=int,
+                    Int16=lambda x: (int(x) + 32768) % 65536 - 32768,
+                    Uint16=lambda x: int(x) % 65536,
+                ),
+                "wm_off_0": int(base),
+                "wm_off_1": int(limit),
+                prefix + "raw_start": int(base),
+                prefix + "raw_end": int(limit),
+            }
+            exec(arithmetic, scope)
+            if prefix == "wm_":
+                actual = scope["wm_start_0"], scope["wm_end_0"]
+            else:
+                begin = scope[prefix + "start"]
+                actual = begin, begin + scope[prefix + "length"]
+            assert actual == expected
+
+
+@pytest.mark.cuda
+def test_strided_wide_offsets_on_device() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family TCGEN05 required")
+    a = torch.ones((64, 64), device=DEVICE, dtype=torch.bfloat16)
+    b = torch.eye(64, device=DEVICE, dtype=a.dtype)
+    offsets = torch.tensor([-65536, -65535], device=DEVICE, dtype=torch.int32)
+    args = (a, b, offsets)
+    bound = _bind(
+        _strided_kernel(),
+        args,
+        index_dtype=torch.int16,
+        cute_segmented_matmul_tiling=True,
+    )
+    config = _selected_config(64, source_m_tile=32)
+    assert "'shared_rhs': True" in bound.to_code(config)
+    expected = torch.zeros_like(a)
+    expected[0] = 1
+    torch.testing.assert_close(bound.compile_config(config)(*args), expected)
+    warp = _warp_row_union_config()
+    assert "wm_start_0 =" in bound.to_code(warp)
+    torch.testing.assert_close(bound.compile_config(warp)(*args), expected)

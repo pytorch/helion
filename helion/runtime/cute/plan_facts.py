@@ -512,7 +512,7 @@ def tcgen05_static_tensor_maps(
     if kind == "tcgen05_ab_tma":
         # The views of ``emit_ab_tma``: the MMA's A as (M, K[, L]) and its B
         # as (N, K[, L]), each staged along K or along the other axis of its
-        # matrix.  An A that the kernel copies with cp.async has no map.
+        # matrix. A side copied by the epilogue warps has no map.
         lhs_view = _plan_order(plan, "lhs_tma_order") or (0, 1)
         rhs_view = _plan_order(plan, "rhs_tma_order") or (
             (1, 2, 0) if plan.get("rhs_rank3_grouped_nt") else (1, 0)
@@ -523,10 +523,9 @@ def tcgen05_static_tensor_maps(
             prologue_side == "A"
             and prologue_raw_mode in ("ldg", "row_gather", "tma_shifted")
         )
-        skip_b = prologue_side == "B" and prologue_raw_mode in (
-            "ldg",
-            "row_gather",
-            "tma_shifted",
+        skip_b = bool(plan.get("b_cp_async")) or (
+            prologue_side == "B"
+            and prologue_raw_mode in ("ldg", "row_gather", "tma_shifted")
         )
         operands = (
             *(

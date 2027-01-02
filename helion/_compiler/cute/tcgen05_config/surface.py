@@ -12,6 +12,7 @@ it is part of the surface identity.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -68,6 +69,7 @@ from ..split_k_workspace_config import workspace_search_fields
 from ..strategies import ROLE_LOCAL_MONOLITHIC_DEFAULT_WARP_SPEC
 from ..strategies import TCGEN05_BATCH_RASTER_CHOICES
 from ..strategies import TCGEN05_BATCH_RASTER_CONFIG_KEY
+from ..strategies import TCGEN05_BATCH_RASTER_DEFAULT
 from ..strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ..strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from ..strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -1226,6 +1228,37 @@ def _is_grouped_mailbox_clc_admitted(
 def prepare_normalization(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    if state.unsigned_segment_fallback is not None and not state.search_enabled:
+        # The old default carried the batch raster even when it ran the
+        # generic kernel. It has no effect on that kernel.
+        if config.get(TCGEN05_BATCH_RASTER_CONFIG_KEY) == TCGEN05_BATCH_RASTER_DEFAULT:
+            config.pop(TCGEN05_BATCH_RASTER_CONFIG_KEY)
+        if state.unsigned_segment_fallback == "grouped" and (
+            config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+            or config.get(GROUPED_ROW_UNION_KEY) is True
+            or config.get(WARP_MMA_FAMILY_KEY) == MATMUL_FAMILY_WARP_MMA
+        ):
+            # A saved grouped schedule can have come from the old one-
+            # interval rewrite, e.g. uint16 rows with a 65535-lane source
+            # block. Preserve its tile sizes and grid for the generic loop.
+            if not fix_invalid:
+                logging.getLogger(__name__).warning(
+                    "Unsigned arange padding can wrap. Using the generic "
+                    "segmented GEMM because a grouped schedule cannot "
+                    "represent two row intervals per group."
+                )
+            for key in CUTE_TCGEN05_OPTION_KEYS.intersection(config):
+                config.pop(key)
+            for key in (
+                WARP_MMA_FAMILY_KEY,
+                WARP_MMA_WARPS_KEY,
+                WARP_MMA_STAGES_KEY,
+                WARP_MMA_K_SPLIT_KEY,
+                WARP_MMA_AUX_LOAD_KEY,
+            ):
+                config.pop(key, None)
+
     # Grouped worklists enumerate device-provided tiles in a persistent
     # worker. A sampled flat grid has no worker body: codegen refuses it
     # (``persistent_pid``). The sample keeps its worklist and MMA choices

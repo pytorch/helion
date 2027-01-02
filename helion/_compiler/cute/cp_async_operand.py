@@ -209,6 +209,7 @@ class Tcgen05CpAsyncAPlan:
     dtype_str: str
     batch_index: str | None = None
     block_k: int = TCGEN05_CP_ASYNC_A_BLOCK_K
+    shifted_root: bool = False
 
     @property
     def full_barriers(self) -> str:
@@ -303,7 +304,9 @@ class Tcgen05CpAsyncAPlan:
         ]
         for sub, smem in enumerate(self.smem_as):
             tile_index = (
-                f"{self.m_offset} // cutlass.Int32({tile_m}) + cutlass.Int32({sub})"
+                str(sub)
+                if self.shifted_root
+                else f"{self.m_offset} // cutlass.Int32({tile_m}) + cutlass.Int32({sub})"
             )
             for cls, (row, nbytes) in enumerate(self._classes()):
                 elems = nbytes // 2
@@ -373,6 +376,10 @@ class Tcgen05CpAsyncAPlan:
         a single matrix, moved by the batch index times the batch stride for
         a batched A (in 64 bits: the offset of the last matrix may pass
         2**31 elements)."""
+        if self.shifted_root:
+            # The plain GEMM proof preserves the base alignment. Address
+            # the subtiles from this tile's actual first row.
+            return f"({self.a_tensor}.iterator + cutlass.Int64({self.m_offset}))"
         if self.batch_index is None or not self.layout.batch_stride:
             return f"{self.a_tensor}.iterator"
         return (

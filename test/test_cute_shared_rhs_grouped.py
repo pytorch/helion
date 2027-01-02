@@ -425,17 +425,8 @@ def test_normalization_preserves_offsets_empty_groups_and_untouched_rows(
     torch.testing.assert_close(_run_reference(bound, args), expected, atol=0, rtol=0)
 
 
-def test_rewrite_clamps_a_wide_start_that_the_source_narrows() -> None:
-    """The source adds a group's start to the indices of its row tile, in the
-    indices' type: under 32-bit row indices a 64-bit start meets them as its
-    low 32 bits.  With the offsets below the first group is one row, row 0,
-    and reference mode stores it.  The normalization clamps the start and
-    the extent in the offsets' type before either meets a row index, so the
-    function it writes stores no row, and every CuTe config of the kernel
-    compiles that function (KNOWN_GAPS.md,
-    cute-segmented-matmul-clamps-wide-offsets).  For offsets inside the row
-    indices' type the two name the same rows
-    (``test_normalization_preserves_offsets_empty_groups_and_untouched_rows``)."""
+def test_rewrite_narrows_a_wide_start_before_clipping() -> None:
+    """Both the source and the normalized tile loop visit row zero."""
     dtype = torch.bfloat16
     generator = torch.Generator().manual_seed(691)
     a = torch.randint(-7, 8, (37, 16), generator=generator).to(dtype) / 8
@@ -463,7 +454,46 @@ def test_rewrite_clamps_a_wide_start_that_the_source_narrows() -> None:
     assert isinstance(source, torch.Tensor)
     torch.testing.assert_close(source, by_source, atol=0, rtol=0)
     rewritten = _run_reference(bound, args)
-    torch.testing.assert_close(rewritten, torch.zeros_like(by_source), atol=0, rtol=0)
+    torch.testing.assert_close(rewritten, source, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_generic_segment_mask_bounds_the_shifted_row(dtype: torch.dtype) -> None:
+    """The store may have only its local-row predicate. Execute the
+    normalized scalar prelude at a crossing and a very large start."""
+    a, b, offsets = _inputs()
+    offsets = offsets.to(dtype)
+    bound = _bind_int32(_offset_mm, (a, b, offsets))
+    root = next(
+        node
+        for node in reference_host_function(bound).body
+        if isinstance(node, ast.For)
+    )
+    local = torch.arange(8, dtype=torch.int32)
+    first = next(
+        i
+        for i, node in enumerate(root.body)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "start"
+    )
+    end = next(
+        i
+        for i, node in enumerate(root.body)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "acc"
+    )
+    prelude = compile(
+        ast.Module(body=root.body[first:end], type_ignores=[]), "<segment mask>", "exec"
+    )
+    for begin, length in ((638, 2), (2**31 - 6, 0)):
+        offsets[:2] = torch.tensor([begin, begin + 7]).to(dtype)
+        ns: dict[str, Any] = {
+            "a": a,
+            "offsets": offsets,
+            "group": 0,
+            "torch": torch,
+            "row": SimpleNamespace(index=local),
+        }
+        exec(prelude, ns)
+        assert torch.equal(ns["_helion_segment_valid"], local < length)
 
 
 @pytest.mark.parametrize(
@@ -510,15 +540,8 @@ def test_normalization_rejects_unproven_programs(before: str, after: str) -> Non
 def test_prelude_cdiv_is_rewritten_where_offsets_are_no_wider_than_rows(
     index_dtype: torch.dtype, offsets_dtype: torch.dtype, rewritten: bool
 ) -> None:
-    """A prelude that calls ``helion.cdiv`` compiles through the generic
-    lowering unless the normalization takes it, so the normalization takes
-    it only where its clamps name the rows the source names: not for int64
-    offsets under 32-bit row indices (KNOWN_GAPS.md,
-    cute-segmented-matmul-clamps-wide-offsets, which
-    ``test_rewrite_clamps_a_wide_start_that_the_source_narrows`` pins for a
-    prelude without the call).  The rows of this shape are a tile's index,
-    which CuTe counts in int32 under ``index_dtype=torch.int16``, so int32
-    offsets are no wider than they are there."""
+    """Keep the prelude admission boundary. CuTe tile indices are at
+    least int32 even when the kernel's index type is narrower."""
     source = inspect.getsource(_offset_mm)
     before = "    groups = offsets.size(0) - 1\n"
     assert source.count(before) == 1
@@ -1108,19 +1131,11 @@ def _serial_offset_initializer(tree: ast.Module) -> ast.Module:
 def test_emitted_device_metadata_preserves_clipped_signed_ranges(
     offset_dtype: torch.dtype,
 ) -> None:
-    """The worklist's table for the function that the segmented-matmul
-    normalization writes: the clamps of a group's start and extent in the
-    offsets' type, then the narrowing to the row indices' type.  That is the
-    rewritten function's result, which every config of the kernel compiles,
-    and not in every case the source's: the source's 64-bit start meets
-    32-bit row indices as its low 32 bits, with no clamp in front (KNOWN_GAPS.md,
-    cute-segmented-matmul-clamps-wide-offsets;
-    ``test_rewrite_clamps_a_wide_start_that_the_source_narrows`` holds the two
-    results side by side)."""
+    """The table matches the signed ranges of the original nested tiles."""
     a, b, offsets = _inputs()
     args = (a, b, offsets.to(offset_dtype))
     with _target():
-        bound = _bind(_offset_mm, args)
+        bound = _bind_int32(_offset_mm, args)
         source = bound.to_code(_selected_config(64))
     statements = _offset_initializer_statements(ast.parse(source))
 
@@ -1138,12 +1153,17 @@ def test_emitted_device_metadata_preserves_clipped_signed_ranges(
         [limits.min, -1, 640, limits.max, 0],
         [31, limits.min + 8, limits.max, limits.max, 0],
     ]
-    # The entry's offsets: the source's first group is row 0, and the table
-    # holds no row of it.
+    # These negative entries name a single nonnegative row.
     wide = -(2**32)
     entry_routing = [wide, wide + 1, wide + 1, wide + 1, wide + 1]
     if offset_dtype == torch.int64:
-        routings.append(entry_routing)
+        routings.extend(
+            [
+                entry_routing,
+                [wide - 4, wide + 3, wide + 3, wide + 10, wide + 5],
+                [-wide + 19, -wide + 20, -wide + 20, -wide + 20, -wide + 20],
+            ]
+        )
     for routing in routings:
         values = torch.tensor(routing, dtype=offset_dtype)
         starts = torch.zeros(4, dtype=torch.int32)
@@ -1161,30 +1181,20 @@ def test_emitted_device_metadata_preserves_clipped_signed_ranges(
             "tcgen05_grouped_problem_sizes": sizes,
         }
         _run_offset_initializer(statements, namespace)
-        # Subtraction has the input integer dtype. The segment loop's rows in
-        # front of row 0 are dropped by the rewritten function's clamps of the
-        # start and the length in that dtype, and the clamped values meet its
-        # row indices in the indices' type, where 64-bit values narrow; the
-        # row loop visits 640 rows. Python's wider sum below enumerates the
-        # logical signed range without overflowing its endpoint.
+        # Difference in the layout type, loop and start in the
+        # row type. Count the source indices that lie inside the tensor.
         row_dtype = bound.env.index_dtype
-        raw_starts = values[:-1]
-        lengths = (values[1:] - raw_starts).clamp_min(0)
-        row_starts = raw_starts.clamp_min(0).to(row_dtype).tolist()
-        row_lengths = (
-            (lengths + raw_starts.clamp_max(0)).clamp_min(0).to(row_dtype).tolist()
-        )
+        row_starts = values[:-1].to(row_dtype).tolist()
+        row_lengths = (values[1:] - values[:-1]).clamp_min(0).to(row_dtype).tolist()
         for group, (start, length) in enumerate(
             zip(row_starts, row_lengths, strict=True)
         ):
             first = min(max(start, 0), 640)
-            count = sum(
-                start <= row < start + min(max(length, 0), 640) for row in range(640)
-            )
+            count = sum(start <= row < start + length for row in range(640))
             assert int(starts[group]) == first
             assert sizes[group].tolist() == [352, count, 128, 1]
         if routing is entry_routing:
-            assert sizes[0].tolist() == [352, 0, 128, 1]
+            assert sizes[0].tolist() == [352, 1, 128, 1]
 
 
 def _kernel_function(tree: ast.Module) -> ast.FunctionDef:
@@ -2007,6 +2017,15 @@ def test_shared_rhs_device_offsets_and_graph_replay(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = bound(*args)
+    if offset_dtype == torch.int64 and bound.env.index_dtype == torch.int32:
+        wide = -(2**32)
+        offsets.copy_(
+            offsets.new_tensor([wide, wide + 1, wide + 1, wide + 1, wide + 1])
+        )
+        graph.replay()
+        torch.testing.assert_close(
+            captured, expected([0, 1, 1, 1, 1]), rtol=3e-2, atol=3e-2
+        )
     for routing in (
         [5, 171, 171, 9, 287],  # Empty, overlapping, and uncovered intervals.
         [-50, 363, 380, 380, 400],  # Negative prefix and an extent larger than M.

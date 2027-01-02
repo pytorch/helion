@@ -37,12 +37,10 @@ root is not the root's, and a second loop over a registered block of the
 root says nothing about the root's extent.  Such kernels keep their
 schedules.
 
-The pipeline of a plain GEMM is not guarded here.  The last CPU rows hold
-what it does today with a contraction under a branch the device decides: a
-persistent schedule does not compile it (KNOWN_GAPS.md,
-cute-persistent-tcgen05-contraction-under-an-if), and the flat pipeline
-takes the row tile of a root that starts elsewhere by its index
-(cute-tcgen05-gemm-misaddresses-offset-roots).
+The flat and persistent GEMM pipelines preserve both origins in their operand,
+auxiliary and destination coordinates. A persistent schedule still refuses a
+contraction under a branch the device decides (KNOWN_GAPS.md,
+cute-persistent-tcgen05-contraction-under-an-if).
 """
 
 from __future__ import annotations
@@ -53,7 +51,9 @@ import functools
 import importlib
 import re
 import sys
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -61,13 +61,17 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
+from helion._testing.cute_aux import aux_config
+from helion._testing.cute_aux import cpu_codegen as aux_cpu_codegen
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import require_cute_codegen
 from helion._testing.cute_codegen import tcgen05_mma_support
 import helion.language as hl
+from helion.runtime.cute.plan_facts import tcgen05_static_tensor_maps
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from helion.runtime.kernel import BoundKernel
 
@@ -977,14 +981,17 @@ def _plain_under_a_branch(
 
 @helion.kernel(backend="cute", static_shapes=True)
 def _plain_from_row_one(
-    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    start: hl.constexpr = 1,  # pyrefly: ignore[bad-function-definition]
 ) -> torch.Tensor:
     """``_plain_under_a_branch`` over a root of ``a``'s row count that starts
-    at row 1.  The root names rows ``[1, m + 1)``; the branch keeps the
+    at row 1 by default. The root names rows ``[start, m + start)``. The branch keeps the
     contraction and the store of a tile inside the operands."""
     m, k = a.shape
     n = b.shape[1]
-    for tile_m, tile_n in hl.tile([1, 0], [m + 1, n]):
+    for tile_m, tile_n in hl.tile([start, 0], [m + start, n]):
         if tile_m.begin + 256 <= m:
             acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
             for tile_k in hl.tile(k):
@@ -1036,32 +1043,589 @@ def test_persistent_pipeline_does_not_compile_a_contraction_under_a_branch() -> 
     assert "tile_offset_0 = pid_0 * _BLOCK_SIZE_0\n" in code
 
 
-def test_plain_pipeline_from_row_one_takes_a_row_tile_by_its_index() -> None:
-    """KNOWN_GAPS.md, cute-tcgen05-gemm-misaddresses-offset-roots.  This
-    module's change guards the grouped schedules; a plain GEMM's pipeline is
-    as it was.  Over a root from row 1, under a config that names block
-    sizes, it renders inside the branch with the root's offset from the
-    begin and takes the row tile by its index, the offset divided by the
-    tile, for the operand's TMA box and for the store: row 0's tile for the
-    tile that starts at row 1.  This row holds that render until a fix
-    changes it."""
+@pytest.mark.parametrize(
+    "blocks", [(16, 16, 16), (32, 32, 32), (64, 64, 64), (128, 128, 64), (128, 256, 64)]
+)
+def test_plain_pipeline_keeps_the_row_origin(blocks: tuple[int, int, int]) -> None:
     require_cute_codegen()
-    args = _plain_args()
     with cpu_render_target(mma_support=tcgen05_mma_support()):
-        bound = _plain_from_row_one._bind_isolated(args)
-        spec = bound.config_spec
-        code = bound.to_code(_PLAIN_BLOCKS)
-    assert spec.tcgen05.search_enabled
+        bound = _plain_from_row_one._bind_isolated(_plain_args())
+        assert bound.config_spec.tcgen05.search_enabled
+        code = bound.to_code(helion.Config(block_sizes=list(blocks)))
     assert "begin_0 = 1\n" in code
     assert "tile_offset_0 = begin_0 + pid_0 * _BLOCK_SIZE_0\n" in code
+    assert "cute.domain_offset((cutlass.Int32(tile_offset_0), 0), tma_tensor_a)" in code
+    assert "cute.domain_offset((cutlass.Int32(tile_offset_1), 0), tma_tensor_b)" in code
     assert (
-        "cute.local_tile(tma_tensor_a, (128, 64), "
-        "(_helion_tc_pro.floordiv_nonneg(tile_offset_0, 128), None))"
-    ) in code
+        "cute.domain_offset((cutlass.Int32(tile_offset_0), cutlass.Int32(tile_offset_1)), "
+        "tcgen05_tma_store_tensor)" in code
+    )
+    assert "floordiv_nonneg(tile_offset_0" not in code
+    assert "tile_offset_0 // cutlass.Int32" not in code
+
+
+@pytest.mark.parametrize("mode", ["simt", "tma"])
+def test_shifted_producer_reads_the_residual_at_the_store(mode: str) -> None:
+    require_cute_codegen()
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def shifted(a, b, out, residual):
+        m, k = a.shape
+        n = b.size(1)
+        for tm, tn in hl.tile([8, 0], [m + 8, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+            out[tm, tn] = (acc + residual[tm, tn]).to(out.dtype)
+        return out
+
+    # The last box crosses the operand boundary. Check the coordinates
+    # of the full and fringe epilogues without launching the kernel.
+    args = tuple(
+        torch.empty(shape, dtype=torch.bfloat16)
+        for shape in ((4096, 256), (256, 2048), (4096, 2048), (4096, 2048))
+    )
+    config = aux_config(
+        block_sizes=[128, 128, 64],
+        tcgen05_aux_load_mode=mode,
+        tcgen05_warp_spec_c_input_warps=1,
+    )
+    with aux_cpu_codegen():
+        code = shifted._bind_isolated(args).to_code(config)
+    assert "tcgen05_aux_pipeline" not in code
+    assert "tile_offset_0 // cutlass.Int32(" not in code
+    assert "cute.gemm(" in code
     assert (
-        "cute.local_tile(tcgen05_tma_store_tensor, (128, 128), "
-        "(tile_offset_0 // cutlass.Int32(128), tile_offset_1 // cutlass.Int32(128)))"
-    ) in code
+        code.count("cute.domain_offset((tile_offset_0, tile_offset_1), residual)") == 2
+    )
+
+
+def test_persistent_pipeline_keeps_the_row_origin_in_each_role() -> None:
+    """Render only. The planner requires a root spanning A's row count,
+    so the last TMA box extends eight rows beyond the tensor. Use more
+    tiles than CTA pairs to exercise the partitions inside the work loops.
+    """
+    require_cute_codegen()
+    from helion._testing.cute_epilogue import b200_render_target
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def shifted(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        m, k = a.shape
+        n = b.size(1)
+        for tm, tn in hl.tile([8, 0], [m + 8, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+            out[tm, tn] = acc.to(out.dtype)
+        return out
+
+    args = (
+        torch.empty((4096, 256), dtype=torch.bfloat16),
+        torch.empty((256, 2048), dtype=torch.bfloat16),
+        torch.empty((4096, 2048), dtype=torch.bfloat16),
+    )
+    with b200_render_target():
+        bound = shifted._bind_isolated(args)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert _plan(code, "tcgen05_ab_tma")["cluster_m"] == 2
+    assert "begin_0 = 8\n" in code
+    roles = [
+        ast.unparse(loop)
+        for loop in ast.walk(ast.parse(code))
+        if isinstance(loop, ast.While)
+    ]
+    origin = "tile_offset_0 = begin_0 + pid_0 * _BLOCK_SIZE_0"
+    assert any(
+        origin in role
+        and "cute.domain_offset((cutlass.Int32(tile_offset_0), 0), tma_tensor_a)"
+        in role
+        and "tma_partition(tma_atom_a," in role
+        for role in roles
+    )
+    assert any(
+        origin in role
+        and "cute.domain_offset((cutlass.Int32(tile_offset_0), cutlass.Int32(tile_offset_1)), "
+        "tcgen05_tma_store_tensor)"
+        in role
+        for role in roles
+    )
+
+
+@pytest.mark.parametrize("start,order", [(1, [0, 1]), (8, [0, 1]), (8, [1, 0])])
+def test_shifted_paired_cp_async_a(
+    start: int, order: list[int], tmp_path: Path
+) -> None:
+    """The even pitch admits cp.async but prevents a TensorMap for A.
+    Row 8 preserves all the copy widths. Row 1 would misalign even pairs.
+    With N first the single N tile's PID is reduced modulo one. CuTe
+    fails to lower that dynamic zero on the identity tensor.
+    """
+    require_cute_codegen()
+    from helion._testing.cute_epilogue import b200_render_target
+    from helion._testing.cute_offline import compile_offline
+
+    with b200_render_target():
+        args = (
+            torch.empty((512, 1026), dtype=torch.bfloat16).T,
+            torch.empty((512, 128), dtype=torch.bfloat16),
+            torch.empty((1026, 128), dtype=torch.bfloat16),
+            start,
+        )
+        bound = _plain_from_row_one._bind_isolated(args)
+        assert bound.config_spec.tcgen05.cp_async_a_provable == (start == 8)
+        code = bound.to_code(
+            helion.Config(
+                block_sizes=[256, 128, 64], tcgen05_acc_stages=2, loop_orders=[order]
+            )
+        )
+    if start == 8:
+        assert "(a.iterator + cutlass.Int64(tile_offset_0)).toint()" in code
+        assert "tcgen05_cpa_1_0_g =" in code
+        assert "tile_offset_0 // cutlass.Int32(128)" not in code
+        assert (
+            "cute.domain_offset((tile_offset_0 + cutlass.Int32(_tcgen05_msub) * "
+            "cutlass.Int32(128), 0), cute.make_identity_tensor(" in code
+        )
+        assert (
+            "cp.async.cg.shared.global"
+            in compile_offline(bound, args, code, tmp_path).ptx
+        )
+    else:
+        assert "tcgen05_cpa_a" not in code
+        assert "indices_0 = tile_offset_0 +" in code
+        assert "for lane_2 in range(64)" in code
+
+
+def test_shifted_fixed_n_keeps_the_row_for_the_staged_reduction(tmp_path: Path) -> None:
+    require_cute_codegen()
+    from helion._compiler.cute.cute_mma import _grouped_root_starts_at_zero
+    from helion._compiler.cute.cute_mma import _identity_tile_origin
+    from helion._testing.cute_offline import compile_offline
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def row_sum(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        m, k = a.shape
+        for tm in hl.tile(1, m + 1):
+            if tm.begin + 256 <= m:
+                acc = hl.zeros([tm, b.size(1)], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, a[tm, tk], b[tk, :])
+                out[tm] = torch.sum(acc, dim=1)
+        return out
+
+    args = (
+        torch.empty((512, 256), dtype=torch.bfloat16),
+        torch.empty((256, 64), dtype=torch.bfloat16),
+        torch.empty(512),
+    )
+    with _device_inputs():
+        bound = row_sum._bind_isolated(args)
+        code = bound.to_code(helion.Config(block_sizes=[128, 64]))
+    assert "cute.domain_offset((cutlass.Int32(tile_offset_0), 0), tma_tensor_a)" in code
+    assert (
+        "tcgen05_st_cC = cute.domain_offset((tile_offset_0, 0), "
+        "cute.make_identity_tensor((128, 64)))" in code
+    )
+    assert "out[tcgen05_st_row]" in code
+    assert "cp.async.bulk.tensor" in compile_offline(bound, args, code, tmp_path).ptx
+
+    # A reduction over M can leave an alias of the shifted root as
+    # block_sizes[-1]. The absent N axis must never inherit its begin.
+    with bound.env as env, bound.host_function:
+        ir = bound.host_function.device_ir
+        (m_axis,) = ir.grid_block_ids[0]
+        reduction = env.allocate_reduction_dimension(env.block_sizes[m_axis].var)
+        assert env.canonical_block_id(reduction.block_id) == m_axis
+        assert _grouped_root_starts_at_zero(env, ir, (-1,))
+        assert _identity_tile_origin(-1, 512, "0") == "0"
+
+
+@pytest.mark.parametrize("start", [1, 8])
+def test_shifted_staged_epilogue_checks_the_store_packet(start: int) -> None:
+    """K-major B takes TMA at either column. Only column 8 aligns the
+    staged normalization's output, including its descriptor prefetch.
+    """
+    require_cute_codegen()
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def normalize(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        out: torch.Tensor,
+        scale: torch.Tensor,
+        first: hl.constexpr,
+    ) -> torch.Tensor:
+        m, k = a.shape
+        n = b.size(1)
+        for tm, tn in hl.tile([0, first], [m, n + first], block_size=[None, 128]):
+            if tn.begin + 256 <= n:
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+                v = acc.to(a.dtype).float()
+                inv = torch.rsqrt(torch.mean(v * v, -1, keepdim=True) + 1.0e-5)
+                out[tm, tn] = (v * inv * scale[None, tn].float()).to(out.dtype)
+        return out
+
+    with _device_inputs():
+        a, b, out = _plain_args()
+        args = (a, b.T.contiguous().T, out, torch.empty(N, dtype=a.dtype), start)
+        code = normalize._bind_isolated(args).to_code(
+            helion.Config(block_sizes=[128, 64])
+        )
+    assert "tcgen05_st_cC = cute.domain_offset((tile_offset_0, tile_offset_1)," in code
+    assert "scale[cutlass.select_((tcgen05_st_sub_c" in code
+    if start == 1:
+        assert "out[tcgen05_st_sub_c[_st_d][0], tcgen05_st_sub_c[_st_d][1]]" in code
+        assert "'tcgen05_d_tma'" not in code
+        assert "prefetch_descriptor(tcgen05_tma_store_atom)" not in code
+    else:
+        assert "cutlass.Int32(tile_offset_1)), tcgen05_tma_store_tensor)" in code
+        assert "prefetch_descriptor(tcgen05_tma_store_atom)" in code
+
+
+def test_shifted_dual_b_keeps_both_products_at_the_source_rows() -> None:
+    require_cute_codegen()
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def pair(
+        a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = a.shape
+        for tm, tn in hl.tile([1, 0], [m + 1, b.size(1)]):
+            if tm.begin + 256 <= m:
+                x = hl.zeros([tm, tn], dtype=torch.float32)
+                y = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    lhs = a[tm, tk]
+                    x = torch.addmm(x, lhs, b[tk, tn])
+                    y = torch.addmm(y, lhs, c[tk, tn])
+                out[tm, tn] = (x * y).to(out.dtype)
+        return out
+
+    with _device_inputs():
+        a, b, out = _plain_args()
+        code = pair._bind_isolated((a, b, torch.empty_like(b), out)).to_code(
+            _PLAIN_BLOCKS
+        )
+    assert "floordiv_nonneg(tile_offset_0" not in code
+    assert "indices_0 = tile_offset_0 +" in code
+    assert "for lane_2 in range(64)" in code
+    assert "b.iterator" in code and "c.iterator" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _plain_from_column(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, start: hl.constexpr
+) -> torch.Tensor:
+    m, k = a.shape
+    n = b.size(1)
+    for tm, tn in hl.tile([0, start], [m, n + start]):
+        if tn.begin + 256 <= n:
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+            out[tm, tn] = acc.to(out.dtype)
+    return out
+
+
+def test_shifted_column_paired_cp_async_a(tmp_path: Path) -> None:
+    """A single 256-row tile still has two distinct 128-row halves.
+    Pad the output pitch to require the predicated store and its coordinates.
+    """
+    require_cute_codegen()
+    from helion._testing.cute_epilogue import b200_render_target
+    from helion._testing.cute_offline import compile_offline
+
+    args = (
+        torch.empty((512, 258), dtype=torch.bfloat16).T[:256],
+        torch.empty((512, 512), dtype=torch.bfloat16),
+        torch.empty((256, 514), dtype=torch.bfloat16)[:, :512],
+        8,
+    )
+    with b200_render_target():
+        bound = _plain_from_column._bind_isolated(args)
+        code = bound.to_code(
+            helion.Config(block_sizes=[256, 128, 64], tcgen05_acc_stages=2)
+        )
+    assert "tcgen05_cpa_1_0_g =" in code
+    assert (
+        "cute.domain_offset((0 + cutlass.Int32(_tcgen05_msub) * "
+        "cutlass.Int32(128), tile_offset_1), cute.make_identity_tensor(" in code
+    )
+    assert (
+        "cp.async.cg.shared.global" in compile_offline(bound, args, code, tmp_path).ptx
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _shifted_aux(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+    residual: torch.Tensor,
+    bias: torch.Tensor,
+    start: hl.constexpr,
+) -> torch.Tensor:
+    m, k = a.shape
+    n = b.size(1)
+    for tm, tn in hl.tile([0, start], [m, n + start]):
+        if tn.begin + 256 <= n:
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+            out[tm, tn] = (acc + residual[tm, tn] + bias[tn]).to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    "start,mode", [(1, "simt"), (8, "simt"), (8, "epi_tma"), (4, "epi_tma")]
+)
+def test_shifted_auxiliary_tiles(start: int, mode: str, tmp_path: Path) -> None:
+    """The staged residual and its prefetch use the same coordinates as
+    the direct reads. At column 4 only the fp32 destination is aligned.
+    """
+    require_cute_codegen()
+    with _device_inputs():
+        a, b, residual = _plain_args()
+        if start == 4:
+            b = b.T.contiguous().T
+        if mode == "epi_tma" and start == 8:
+            # A single M tile folds its PID to zero. A dynamic zero on
+            # the identity tensor fails during offline CuTe lowering.
+            a, residual = a[:128], residual[:128]
+        out = torch.empty_like(residual, dtype=torch.float32 if start == 4 else a.dtype)
+        args = (a, b, out, residual, torch.empty(N, dtype=a.dtype), start)
+        config = helion.Config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode=mode)
+        if mode == "simt" and start == 8:
+            config.config["tcgen05_aux_load_placement"] = "pre_acc_wait"
+        bound = _shifted_aux._bind_isolated(args)
+        code = bound.to_code(config)
+    assert "cute.gemm(" in code
+    assert (
+        "cute.domain_offset((tile_offset_0, tile_offset_1), tcgen05_aux_view2d_1)"
+        in code
+    )
+    assert "cute.domain_offset((tile_offset_0, tile_offset_1), residual)" in code
+    assert "tile_offset_1 // cutlass.Int32(128)" not in code
+    if mode == "epi_tma" and start == 8:
+        from helion._testing.cute_offline import compile_offline
+
+        assert (
+            "cute.domain_offset((cutlass.Int32(tile_offset_0), cutlass.Int32(tile_offset_1)), "
+            "tcgen05_aux_tma_tensor_0)" in code
+        )
+        assert "cute.copy(tcgen05_aux_tma_atom_0," in code
+        assert (
+            "cute.domain_offset((0, tile_offset_1), cute.make_identity_tensor(" in code
+        )
+        assert (
+            "cp.async.bulk.tensor" in compile_offline(bound, args, code, tmp_path).ptx
+        )
+    else:
+        assert "tcgen05_aux_tma_tensor_0" not in code
+    if start == 4:
+        assert "tcgen05_tma_store_tensor" in code
+
+
+@pytest.mark.parametrize("start", [1, 8])
+def test_plain_pipeline_keeps_the_column_origin(start: int) -> None:
+    require_cute_codegen()
+    with cpu_render_target(mma_support=tcgen05_mma_support()):
+        bound = _plain_from_column._bind_isolated((*_plain_args(), start))
+        code = bound.to_code(_PLAIN_BLOCKS)
+    assert "cute.gemm(" in code
+    if start == 8:
+        assert (
+            "cute.domain_offset((cutlass.Int32(tile_offset_1), 0), tma_tensor_b)"
+            in code
+        )
+        assert "cutlass.Int32(tile_offset_1)), tcgen05_tma_store_tensor)" in code
+        assert "copy_shifted_operand" not in code
+    else:
+        plan = _plan(code, "tcgen05_ab_tma")
+        assert plan["kernel_args"] == ["tma_atom_a", "tma_tensor_a"]
+        (descriptor,) = tcgen05_static_tensor_maps(plan)
+        assert descriptor.index == plan["lhs_idx"]
+        assert "tma_atom_b" not in code
+        assert "copy_shifted_operand(b, sB_mma," in code
+        assert (
+            "cutlass.Int64(tile_offset_1), cutlass.Int64(tile_offset_2), 512, 128, 64, 512, 1)"
+            in code
+        )
+        assert "tcgen05_scalar_smem_mbar" not in code
+        assert "cute.domain_offset((tile_offset_0, tile_offset_1), out)" in code
+        assert (
+            "cute.domain_offset((tile_offset_0, tile_offset_1), cute.make_identity_tensor("
+            in code
+        )
+        assert "pred=tcgen05_edge_pred" in code
+        assert "store_packet" in code
+        assert "assumed_align=min(out.iterator.alignment, 16)" not in code
+
+
+def test_shifted_column_loads_aligned_packets_before_signaling_the_stage(
+    tmp_path: Path,
+) -> None:
+    """The warp producers join the TMA transaction on the same barrier.
+    Use the last half of a packet, past a whole packet, on padded rows.
+    """
+    require_cute_codegen()
+    from helion._testing.cute_offline import compile_offline
+
+    with _device_inputs():
+        a, b, out = _plain_args()
+        b = torch.empty_strided(b.shape, (N + 8, 1), dtype=b.dtype)
+        args = (a, b, out, 15)
+        bound = _plain_from_column._bind_isolated(args)
+        code = bound.to_code(_PLAIN_BLOCKS)
+    assert (
+        "cutlass.Int64(tile_offset_1), cutlass.Int64(tile_offset_2), 512, 128, 64, 520, 7)"
+        in code
+    )
+    assert (
+        "tcgen05_ab_pipeline_producer_group = cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, 5)"
+        in code
+    )
+    assert (
+        "tcgen05_ab_pipeline_tx_count = cute.size_in_bytes(cutlass.BFloat16, sA_tma_layout) + 0"
+        in code
+    )
+    ptx = compile_offline(bound, args, code, tmp_path).ptx
+    assert "cp.async.bulk.tensor" in ptx
+    assert re.search(r"ld\.global\.(?:v4\.b32|v2\.b64)", ptx)
+    store = re.search(r"st\.shared\.(?:v4\.b32|v2\.b64)", ptx)
+    assert store is not None
+    fence = ptx.index("fence.proxy.async.shared", store.end())
+    assert "mbarrier.arrive.shared" in ptx[fence:]
+
+
+def test_shifted_m_contiguous_a_keeps_the_b_descriptor() -> None:
+    require_cute_codegen()
+    with _device_inputs():
+        a, b, out = _plain_args()
+        bound = _plain_from_row_one._bind_isolated((a.T.contiguous().T, b, out))
+        code = bound.to_code(_PLAIN_BLOCKS)
+    plan = _plan(code, "tcgen05_ab_tma")
+    assert plan["kernel_args"] == ["tma_atom_b", "tma_tensor_b"]
+    (descriptor,) = tcgen05_static_tensor_maps(plan)
+    assert descriptor.index == plan["rhs_idx"]
+    assert "tma_atom_a" not in code
+    assert "copy_shifted_operand(a, sA_mma," in code
+    assert (
+        "cutlass.Int64(tile_offset_0), cutlass.Int64(tile_offset_2), 1024, 128, 64, 1024, 1)"
+        in code
+    )
+    assert "cute.copy(tma_atom_b," in code
+
+
+def test_shifted_column_does_not_read_the_outputs_last_column() -> None:
+    """The two live N tiles read b[:, 1:257] and write out[:, 1:257].
+    Only the unused halfword of the first packet, b[:, 0], aliases the
+    output at out[:256, 256]. Another CTA can already be storing it.
+    """
+    require_cute_codegen()
+    with _device_inputs():
+        a = torch.empty((ROWS, 256), dtype=torch.bfloat16)
+        storage = torch.empty((ROWS, 2 * N), dtype=a.dtype)
+        b = storage[:256, 256 : 256 + N]
+        out = storage[:, :N]
+        bound = _plain_from_column._bind_isolated((a, b, out, 1))
+        code = bound.to_code(_PLAIN_BLOCKS)
+    assert "copy_shifted_operand" not in code
+    assert "_gn = tile_offset_1 + _row" in code
+    assert "b[_gk, _gn]" in code
+
+
+@pytest.mark.parametrize(
+    "start,narrow_dtype", [(4, torch.bfloat16), (8, torch.int8), (8, torch.bfloat16)]
+)
+def test_shifted_column_requires_alignment_of_both_stores(
+    start: int, narrow_dtype: torch.dtype
+) -> None:
+    """The first output is always aligned. Only the last case can use
+    TMA for both outputs, even though the inputs use TMA from column 8.
+    """
+    require_cute_codegen()
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def two_stores(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        wide: torch.Tensor,
+        narrow: torch.Tensor,
+        first: hl.constexpr,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = a.shape
+        n = b.size(1)
+        for tm, tn in hl.tile([0, first], [m, n + first]):
+            if tn.begin + 256 <= n:
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+                wide[tm, tn] = acc
+                narrow[tm, tn] = acc.to(narrow.dtype)
+        return wide, narrow
+
+    with _device_inputs():
+        a, b, out = _plain_args()
+        bound = two_stores._bind_isolated(
+            (a, b, out.float(), out.to(narrow_dtype), start)
+        )
+        code = bound.to_code(_PLAIN_BLOCKS)
+    assert ("copy_shifted_operand(b," in code) == (start == 4)
+    if start * narrow_dtype.itemsize % 16:
+        assert not bound.config_spec.tcgen05.matmul_operands_tma_provable
+        assert "tcgen05_d_tma" not in code
+        assert code.count("pred=tcgen05_edge_pred") == 2
+    else:
+        assert code.count("'kind': 'tcgen05_d_tma'") == 2
+
+
+def test_shifted_column_keeps_scalar_staging_without_a_descriptor() -> None:
+    """A narrow B tile and an export without a TensorMap launcher both
+    keep the shifted scalar producer. Exporting must not affect later renders.
+    """
+    require_cute_codegen()
+    with (
+        _device_inputs(),
+        patch(
+            "torch.cuda.get_device_properties",
+            return_value=SimpleNamespace(multi_processor_count=148),
+        ),
+    ):
+        bound = _plain_from_column._bind_isolated((*_plain_args(), 1))
+        narrow = bound.to_code(helion.Config(block_sizes=[128, 32, 64]))
+        standalone = bound.to_code(
+            _PLAIN_BLOCKS, options=helion.OutputCodeOptions(allow_helion_deps=False)
+        )
+        normal = bound.to_code(_PLAIN_BLOCKS)
+    for code in (narrow, standalone):
+        assert "_gn = tile_offset_1 + _row" in code
+        assert "tma_atom_b" not in code
+        assert "tcgen05_scalar_smem_mbar" in code
+    assert "copy_shifted_operand(b, sB_mma," in normal
+
+
+def test_unaligned_column_avoids_the_two_cta_scalar_producer() -> None:
+    """The scalar loaders cover a one-CTA tile. If a config asks for a
+    pair, the generic loop must keep all its K lanes."""
+    require_cute_codegen()
+    with cpu_render_target(mma_support=tcgen05_mma_support()):
+        bound = _plain_from_column._bind_isolated((*_plain_args(), 1))
+        assert not bound.config_spec.tcgen05.matmul_inputs_tma_provable
+        default = bound.to_code(bound.config_spec.default_config())
+        pair = bound.to_code(
+            helion.Config(
+                block_sizes=[256, 256, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+            )
+        )
+    assert "CtaGroup.TWO" not in default
+    assert "CtaGroup.TWO" not in pair
+    assert "for lane_2 in range(64)" in pair
+    assert "indices_1 = tile_offset_1 +" in pair
 
 
 def _launch(kernel: helion.Kernel, *args: object) -> None:
@@ -1075,6 +1639,67 @@ def _launch(kernel: helion.Kernel, *args: object) -> None:
 # The timeout's thread method ends a test whose main thread is blocked in the
 # driver, which the signal method (the default of a plain pytest run) cannot.
 _DEVICE_TIMEOUT = 120
+
+
+@pytest.mark.cuda
+@pytest.mark.timeout(_DEVICE_TIMEOUT, method="thread")
+@pytest.mark.parametrize(
+    "axis,start,m_contiguous",
+    [
+        (0, 1, False),
+        (0, 1, True),
+        (1, 1, False),
+        (1, 4, False),
+        (1, 8, False),
+        (1, 15, False),
+    ],
+    ids=["0-1", "0-1-m-contiguous", "1-1", "1-4", "1-8", "1-15-padded"],
+)
+def test_plain_offset_root_on_device(axis: int, start: int, m_contiguous: bool) -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    # One nonzero per row makes every expected product exact.
+    a = torch.zeros((ROWS, 256), dtype=torch.bfloat16, device=DEVICE)
+    rows = torch.arange(ROWS, device=DEVICE)
+    a[rows, rows % 256] = 1
+    b = torch.randint(1, 40, (256, N), device=DEVICE).bfloat16()
+    if m_contiguous:
+        a = a.T.contiguous().T
+    if start == 15:
+        b = torch.nn.functional.pad(b, (0, 8))[:, :N]
+    out = torch.full((ROWS, N), -3.0, dtype=a.dtype, device=DEVICE)
+    expected = out.clone()
+    live = [slice(None), slice(None)]
+    live[axis] = slice(start, start + out.size(axis) - 256)
+    expected[tuple(live)] = (a @ b)[tuple(live)]
+    kernel = _plain_from_row_one if axis == 0 else _plain_from_column
+    args = (a, b, out) if axis == 0 else (a, b, out, start)
+    bound = kernel.bind(args)
+    bound.compile_config(_PLAIN_BLOCKS)(*args)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.timeout(_DEVICE_TIMEOUT, method="thread")
+@pytest.mark.parametrize("start,mode", [(1, "simt"), (8, "epi_tma")])
+def test_shifted_auxiliary_on_device(start: int, mode: str) -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("requires Blackwell datacenter tensor cores")
+    # Both auxiliary inputs change every column. The first two tiles
+    # compute small exact integers. All other columns keep their sentinel.
+    a = torch.eye(128, dtype=torch.bfloat16, device=DEVICE)
+    b = torch.ones((128, N), dtype=a.dtype, device=DEVICE)
+    columns = torch.arange(N, device=DEVICE)
+    bias = (columns % 7).to(a.dtype)
+    residual = ((columns % 11) + (columns[:128, None] % 3)).to(a.dtype)
+    out = torch.full_like(residual, -3.0)
+    expected = out.clone()
+    live = slice(start, start + 256)
+    expected[:, live] = 1 + residual[:, live] + bias[live]
+    args = (a, b, out, residual, bias, start)
+    config = helion.Config(block_sizes=[128, 128, 64], tcgen05_aux_load_mode=mode)
+    _shifted_aux.bind(args).compile_config(config)(*args)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @pytest.mark.cuda

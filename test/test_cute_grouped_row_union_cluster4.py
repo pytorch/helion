@@ -601,7 +601,17 @@ def test_actual_producer_all_ranks_and_ring_wrap(k):
             ),
             "tile_offset_1": (rank // 2) * 80,
             "tile_offset_2": 0,
-            "symnode_0": k,
+            # The compiler can name the row limit before it names K.
+            # Run with the actual integer constants of the device code.
+            **{
+                stmt.targets[0].id: stmt.value.value
+                for stmt in device.body
+                if isinstance(stmt, ast.Assign)
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id.startswith("symnode_")
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, int)
+            },
             "_BLOCK_SIZE_3": 64,
             "tcgen05_ab_pipeline": pipeline,
             "tcgen05_ab_producer_state": state,

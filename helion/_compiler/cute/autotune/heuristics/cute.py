@@ -14969,13 +14969,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         spec._cute_tcgen05_config.grouped_worklist_index_reach_proven = (
             analysis.index_reach_proven
         )
-        # A worklist over a table of records whose store has the mask of its
-        # loads stores zero into rows that the source does not store, at
-        # every N,M depth it had: normalization gives it no depth beyond
-        # them. (Nothing else that is added here reaches such a kernel: the
-        # seeds below and the guarded output ask a device layout.)
-        spec._cute_tcgen05_config.grouped_worklist_stores_unloaded_rows = (
-            analysis.stores_unloaded_rows
+        # Keep the ring depths validated for predicated tails.
+        spec._cute_tcgen05_config.grouped_worklist_store_uses_load_mask = (
+            analysis.store_uses_load_mask
         )
         added = (
             analysis.owns_every_write and env.settings.static_shapes and not keeps_plan
@@ -15914,7 +15910,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                     analysis.index_reach_proven
                     and analysis.owns_every_write
                     and env.settings.static_shapes
-                    and not analysis.stores_unloaded_rows
+                    and not analysis.store_uses_load_mask
                 ),
                 mn_full_allocation_supported=analysis.mn_full_allocation_supported,
                 device_mn_swizzle_supported=(

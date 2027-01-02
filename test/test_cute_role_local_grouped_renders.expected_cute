@@ -39,11 +39,14 @@ def _helion_grouped_gemm_jagged(group_offsets, A_packed, B, out, tcgen05_grouped
     pass
     pass
     pass
-    v_12 = cutlass.Int32(0)
-    v_13 = cutlass.Int32(0)
-    v_14 = cutlass.Boolean(0)
+    pass
+    pass
+    pass
+    v_15 = cutlass.Int32(0)
+    v_16 = cutlass.Int32(0)
+    v_17 = cutlass.Boolean(0)
     acc = cutlass.Float32(0.0)
-    symnode_0 = 128
+    symnode_1 = 128
     tcgen05_grouped_problem_sizes_smem_ptr = cute.arch.alloc_smem(cutlass.Int32, 16, alignment=16)
     tcgen05_grouped_problem_sizes = cute.make_tensor(tcgen05_grouped_problem_sizes_smem_ptr, cute.make_layout((4, 4), stride=(4, 1)))
     tcgen05_grouped_starts_smem_ptr = cute.arch.alloc_smem(cutlass.Int32, 4, alignment=16)
@@ -254,7 +257,7 @@ def _helion_grouped_gemm_jagged(group_offsets, A_packed, B, out, tcgen05_grouped
             gB_tma_part = tma_thr_mma.partition_B(gB_tma)
             tma_sA, tma_gA = cute.nvgpu.cpasync.tma_partition(tma_atom_a, 0, tma_cta_layout, cute.group_modes(sA, 0, cute.rank(sA) - 1), cute.group_modes(gA_tma_part, 0, cute.rank(gA_tma_part) - 1))
             tma_sB, tma_gB = cute.nvgpu.cpasync.tma_partition(tma_atom_b, 0, tma_cta_layout, cute.group_modes(sB, 0, cute.rank(sB) - 1), cute.group_modes(gB_tma_part, 0, cute.rank(gB_tma_part) - 1))
-            for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(cutlass.Int32(symnode_0)), cutlass.Int32(_BLOCK_SIZE_3)):
+            for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(cutlass.Int32(symnode_1)), cutlass.Int32(_BLOCK_SIZE_3)):
                 tcgen05_tma_k_tile = _helion_tc_pro.floordiv_nonneg(tile_offset_3, 64)
                 tcgen05_tma_full_tile = tcgen05_grouped_cta_tile_idx_m * cutlass.Int32(32) < tcgen05_grouped_problem_m and tcgen05_grouped_cta_tile_idx_n * cutlass.Int32(128) < tcgen05_grouped_problem_n and (tile_offset_3 < cutlass.Int32(128))
                 tcgen05_ab_producer_try_token = cutlass.Boolean(0)
@@ -289,7 +292,7 @@ def _helion_grouped_gemm_jagged(group_offsets, A_packed, B, out, tcgen05_grouped
             acc_frag = tcgen05_exec_acc_frag_base[None, None, None, tcgen05_acc_producer_state.index]
             tcgen05_acc_pipeline.producer_acquire(tcgen05_acc_producer_state)
             tiled_mma.set(cute.nvgpu.tcgen05.Field.ACCUMULATE, False)
-            for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(cutlass.Int32(symnode_0)), cutlass.Int32(_BLOCK_SIZE_3)):
+            for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(cutlass.Int32(symnode_1)), cutlass.Int32(_BLOCK_SIZE_3)):
                 mma_stage = tcgen05_ab_consumer_state.index
                 sA_mma = sA[None, None, None, mma_stage]
                 sB_mma = sB[None, None, None, mma_stage]
@@ -547,11 +550,14 @@ def _helion_grouped_gemm_jagged(group_offsets, A_packed, B, out, tcgen05_grouped
     pass
     pass
     pass
-    v_12 = cutlass.Int32(0)
-    v_13 = cutlass.Int32(0)
-    v_14 = cutlass.Boolean(0)
+    pass
+    pass
+    pass
+    v_15 = cutlass.Int32(0)
+    v_16 = cutlass.Int32(0)
+    v_17 = cutlass.Boolean(0)
     acc = cutlass.Float32(0.0)
-    symnode_0 = 128
+    symnode_1 = 128
     tcgen05_grouped_problem_sizes_smem_ptr = cute.arch.alloc_smem(cutlass.Int32, 16, alignment=16)
     tcgen05_grouped_problem_sizes = cute.make_tensor(tcgen05_grouped_problem_sizes_smem_ptr, cute.make_layout((4, 4), stride=(4, 1)))
     tcgen05_grouped_starts_smem_ptr = cute.arch.alloc_smem(cutlass.Int32, 4, alignment=16)
@@ -785,7 +791,7 @@ def _helion_grouped_gemm_jagged(group_offsets, A_packed, B, out, tcgen05_grouped
             gB_tma_part = tma_thr_mma.partition_B(gB_tma)
             tma_sA, tma_gA = cute.nvgpu.cpasync.tma_partition(tma_atom_a, 0, tma_cta_layout, cute.group_modes(sA, 0, cute.rank(sA) - 1), cute.group_modes(gA_tma_part, 0, cute.rank(gA_tma_part) - 1))
             tma_sB, tma_gB = cute.nvgpu.cpasync.tma_partition(tma_atom_b, 0, tma_cta_layout, cute.group_modes(sB, 0, cute.rank(sB) - 1), cute.group_modes(gB_tma_part, 0, cute.rank(gB_tma_part) - 1))
-            for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(cutlass.Int32(symnode_0)), cutlass.Int32(_BLOCK_SIZE_3)):
+            for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(cutlass.Int32(symnode_1)), cutlass.Int32(_BLOCK_SIZE_3)):
                 tcgen05_tma_k_tile = _helion_tc_pro.floordiv_nonneg(tile_offset_3, 64)
                 tcgen05_tma_full_tile = tcgen05_grouped_cta_tile_idx_m * cutlass.Int32(32) < tcgen05_grouped_problem_m and tcgen05_grouped_cta_tile_idx_n * cutlass.Int32(128) < tcgen05_grouped_problem_n and (tile_offset_3 < cutlass.Int32(128))
                 tcgen05_ab_producer_try_token = cutlass.Boolean(0)
@@ -844,7 +850,7 @@ def _helion_grouped_gemm_jagged(group_offsets, A_packed, B, out, tcgen05_grouped
             acc_frag = tcgen05_exec_acc_frag_base[None, None, None, tcgen05_acc_producer_state.index]
             tcgen05_acc_pipeline.producer_acquire(tcgen05_acc_producer_state)
             tiled_mma.set(cute.nvgpu.tcgen05.Field.ACCUMULATE, False)
-            for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(cutlass.Int32(symnode_0)), cutlass.Int32(_BLOCK_SIZE_3)):
+            for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(cutlass.Int32(symnode_1)), cutlass.Int32(_BLOCK_SIZE_3)):
                 mma_stage = tcgen05_ab_consumer_state.index
                 sA_mma = sA[None, None, None, mma_stage]
                 sB_mma = sB[None, None, None, mma_stage]

@@ -278,8 +278,8 @@ def test_a_view_of_an_operand_beside_the_copy_of_the_other(dtype: torch.dtype) -
 def test_a_view_in_other_loops_keeps_its_program(
     fn: Callable[..., torch.Tensor], dtype: torch.dtype
 ) -> None:
-    """The copy of ``w`` kept such a product from the pipeline, which would compute other
-    rows of the first one (``CuteTcgen05Config.plain_loops``)."""
+    """Keep the existing lowering beside the copy of ``w`` outside
+    ``CuteTcgen05Config.plain_loops``."""
     x, w = torch.empty(1024, 2, 512), torch.empty(512, 513)
     for config in (None, helion.Config(block_sizes=[128, 128, 32])):
         bound, code = _bound(fn, dtype, x, w, config=config)
@@ -305,9 +305,8 @@ def test_fp32_batches_load_the_columns_of_a() -> None:
 def test_fp32_products_that_the_pipeline_gets_wrong_stay_off_it(
     fn: Callable[..., torch.Tensor], config: helion.Config | None
 ) -> None:
-    """It drops the start of a loop inside a tile, and has no persistent schedule under
-    an ``if`` (KNOWN_GAPS.md, cute-tcgen05-gemm-misaddresses-offset-roots and
-    cute-persistent-tcgen05-contraction-under-an-if)."""
+    """Column-major A keeps its existing lowering for shifted M or K loops
+    and under an ``if`` (``CuteTcgen05Config.plain_loops``)."""
     # (1001 columns are no whole packets, but nothing would load a copy.)
     for m in (1024, 1001):
         x, w = torch.empty(512, m), torch.empty(512, 256)

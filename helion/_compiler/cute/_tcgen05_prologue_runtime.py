@@ -219,6 +219,77 @@ def mod_nonneg(
     )
 
 
+@cute.jit
+def copy_shifted_operand(
+    tensor: cute.Tensor,
+    smem: cute.Tensor,
+    pipeline: PipelineTmaUmma,
+    state: cutlass.pipeline.PipelineState,
+    tid: cutlass.Int32,
+    start: cutlass.Int64,
+    k_offset: cutlass.Int64,
+    extent: cutlass.Constexpr[int],
+    width: cutlass.Constexpr[int],
+    depth: cutlass.Constexpr[int],
+    k_stride: cutlass.Constexpr[int],
+    residue: cutlass.Constexpr[int],
+) -> None:
+    """Fill an MN-major stage alongside the other operand's TMA load.
+
+    Each lane owns eight contiguous halves of several K rows. Each group
+    straddles two aligned packets. Load both before waiting for the stage
+    and take the requested halves in registers. A packet is wholly inside
+    or outside the matrix since its extent is a multiple of eight.
+    """
+    dtype = tensor.element_type
+    atom = cute.make_copy_atom(
+        cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=128
+    )
+    lanes = width // 8
+    step = 128 // lanes
+    count = depth // step
+    mn = (tid & (lanes - 1)) * 8
+    k = tid >> (lanes.bit_length() - 1)
+    base = start - residue + mn
+    raw = cute.make_rmem_tensor((8, 2, count), dtype)
+    for part in cutlass.range_constexpr(2):
+        col = base + 8 * part
+        if col >= 0 and col < extent:
+            offset = (k_offset + k) * k_stride + col
+            ptr = tensor.iterator + cute.assume(offset, divby=8)
+            src = cute.make_tensor(
+                ptr, cute.make_layout((8, count), stride=(1, k_stride * step))
+            )
+            cute.copy(atom, src, raw[None, part, None])
+        else:
+            raw[None, part, None].fill(dtype(0))
+
+    pipeline.sync_object_empty.wait(state.index, state.phase)
+    # The MMA stage's first mode is the (MN, K) atom. Each packet lies
+    # within the atom and the swizzle leaves its low four byte bits alone.
+    atom_mn = cute.size(smem, mode=[0, 0])
+    atom_k = cute.size(smem, mode=[0, 1])
+    for i in cutlass.range_constexpr(count):
+        vals = cute.make_rmem_tensor((8,), dtype)
+        for j in cutlass.range_constexpr(8):
+            vals[j] = raw[(j + residue) % 8, (j + residue) // 8, i]
+        row = k + i * step
+        coord = (
+            (mod_nonneg(mn, atom_mn), mod_nonneg(row, atom_k)),
+            floordiv_nonneg(mn, atom_mn),
+            floordiv_nonneg(row, atom_k),
+        )
+        idx = cute.crd2idx(coord, smem.layout)
+        dst = cute.make_tensor(
+            smem.iterator + cute.assume(idx, divby=8), cute.make_layout(8)
+        )
+        cute.copy(atom, vals, dst)
+    cute.arch.fence_view_async_shared()
+    cute.arch.sync_warp()
+    if cute.arch.lane_idx() == 0:
+        cute.arch.mbarrier_arrive(pipeline.producer_get_barrier(state))
+
+
 def _uninitialized_mbarrier_array(
     barrier_storage: cute.Pointer,
     num_stages: int,

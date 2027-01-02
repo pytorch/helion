@@ -358,9 +358,7 @@ def _analyzed_specialized_mma_plan(
     mma_impl = _choose_mma_impl(
         candidate.operands.lhs.mma_dtype,
         # the cp.async-A kernel's 256-row tile runs 128-row subtiles
-        bm=_tcgen05_cp_async_a_mma_bm(
-            env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
-        ),
+        bm=_tcgen05_cp_async_a_mma_bm(env, config, candidate, bm=bm),
         bn=2 * bn
         if (candidate.dual_b is not None and not candidate.operands.swapped)
         else bn,

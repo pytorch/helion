@@ -158,6 +158,7 @@ from .grouped_row_union import LEGACY_BLOCK_N as LEGACY_ROW_UNION_BLOCK_N
 from .grouped_row_union import LEGACY_BLOCKS as LEGACY_ROW_UNION_BLOCKS
 from .grouped_row_union import PAIRED_CLC
 from .grouped_row_union import TRANSPOSED
+from .grouped_row_union import ArangeRows
 from .grouped_row_union import GroupedRowUnionPlan
 from .grouped_row_union import RowUnionSchedule
 from .grouped_row_union import index_domain as row_union_index_domain
@@ -233,6 +234,7 @@ from .tcgen05.knobs import Tcgen05Knobs
 from .tcgen05.knobs import cluster_m_knob
 from .tcgen05.knobs import cluster_n_knob
 from .tcgen05.knobs import epi_subtile_n_knob
+from .tcgen05.knobs import epi_warps_knob
 from .tcgen05.knobs import int_knob
 from .tcgen05.knobs import launch_epi_warp_groups_knob
 from .tcgen05.merged_phase_sync import MERGED_SYNC_PLAN_KIND
@@ -858,6 +860,8 @@ class _Rank3RhsPackedSplitInfo:
     layout_kind: Literal["split_sizes", "offsets"]
     clipped_negative_start: bool = False
     offsets_implicit_zero: bool = False
+    narrow_tile_range: bool = False
+    arange_rows: ArangeRows | None = None
 
 
 @dataclass(frozen=True)
@@ -1243,11 +1247,9 @@ class Tcgen05GroupedWorklistAnalysis:
     # path runs once a thread. It refuses a store that reads per-element
     # tile coordinates or a print of a per-element load.
     owns_every_write: bool = True
-    # True for a worklist over a table of records whose store has the mask of
-    # its loads (``_worklist_stores_unloaded_rows``): it stores zero into the
-    # rows between the rows that a record loads and its extent, which the
-    # source does not store. Such a bind keeps the N,M rings it had.
-    stores_unloaded_rows: bool = False
+    # A record with one mask needs predicated stores on its partial tiles.
+    # Keep the ring depths validated for this form.
+    store_uses_load_mask: bool = False
     # The worklist's rows are placed through a table
     # (``grouped_row_placement``): its lanes store them, which only the M,N
     # orientation renders, without an output ring or an output TensorMap.
@@ -2269,20 +2271,12 @@ def _grouped_worklist_owns_every_write(
     )
 
 
-def _worklist_stores_unloaded_rows(proof: _Rank3RhsGroupedProof) -> bool:
-    """Whether a worklist of the proof stores rows that its source does not:
-    a worklist over a table of records (one without a device layout) whose
-    store has the mask of its loads.
+def _worklist_store_uses_load_mask(proof: _Rank3RhsGroupedProof) -> bool:
+    """Whether a record's store shares its load mask.
 
-    Such a worklist stores a record's tiles whole: zero into the rows between
-    the rows that the record loads and its extent (KNOWN_GAPS.md,
-    ``cute-segment-worklist-zero-fills-unloaded-rows``). A store with a mask
-    of its own takes its extent from the table
-    (``uses_scheduler_store_extent``) and stores its rows alone. The kernel
-    keeps the worklist configs it had: a ring past
-    ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES`` asks this fact, at
-    bind time for what normalization admits and again for the config that is
-    compiled."""
+    The scheduled extent can include padding. Only a separate store mask
+    names that padding as part of the destination.
+    """
     return (
         proof.is_worklist
         and proof.packed_split is None
@@ -3454,6 +3448,17 @@ def host_function_matmul_operands_tma_provable(
                 candidate = analyze_cute_mma_node(node, device_ir=device_ir)
                 if candidate is None:
                     continue
+                origin = _plain_gemm_origin(candidate, device_ir)
+                if origin is not None and (
+                    not origin.inputs_aligned
+                    or (
+                        outputs
+                        and not origin.stores_aligned(
+                            _trace_mma_to_store_dtypes(node, device_ir.graphs)
+                        )
+                    )
+                ):
+                    return False
                 for side_name, operand in (
                     ("A", candidate.operands.lhs),
                     ("B", candidate.operands.rhs),
@@ -3541,9 +3546,11 @@ def host_function_cp_async_a_layouts(
                 if candidate is None:
                     continue
                 lhs, rhs = candidate.operands.lhs, candidate.operands.rhs
+                origin = _plain_gemm_origin(candidate, device_ir)
                 layout = (
                     None
                     if lhs.matrix_major != "col"
+                    or (origin is not None and not origin.cp_async_a_aligned)
                     or _tcgen05_tma_operand_is_aligned(env, lhs)
                     or not _tcgen05_tma_operand_is_aligned(env, rhs)
                     else tcgen05_cp_async_a_operand_layout(env, lhs.source_fake)
@@ -4387,11 +4394,187 @@ def _rank3_rhs_packed_implicit_zero_start_load(
     return None
 
 
+class _SegmentRange(NamedTuple):
+    start: Node
+    extent: Node
+    clipped: bool = False
+    narrow_tile_range: bool = False
+    arange_rows: ArangeRows | None = None
+
+
+def _segment_range(
+    cg: GenerateAST, scaffold: _Rank3RhsLhsScaffold, m_size: int | torch.SymInt | None
+) -> _SegmentRange | None:
+    """Recover the offsets before the clamps in normalize_segmented_matmuls.
+
+    A cast of just one operand, a cast of a different width, or an end
+    unrelated to the subtraction cannot use the typed table initializer.
+    """
+    start = _zero_clamp_input(cg, scaffold.row_offset, minimum=True)
+    if start is None:
+        return _SegmentRange(scaffold.row_offset, scaffold.valid_extent)
+
+    def cast_input(value: Node | None, dtype: torch.dtype) -> Node | None:
+        if (
+            value is not None
+            and value.target is torch.ops.prims.convert_element_type.default
+            and len(value.args) == 2
+            and value.args[1] is dtype
+            and not value.kwargs
+            and isinstance(value.args[0], Node)
+        ):
+            return value.args[0]
+        return None
+
+    length = scaffold.valid_extent
+    capped = length.target is torch.ops.aten.minimum.default
+    if capped:
+        # The normalized kernels cap their masks by the
+        # remaining rows. Verify the exact source dimension, never a hint.
+        if (
+            m_size is None
+            or len(length.args) != 2
+            or length.kwargs
+            or not all(isinstance(arg, Node) for arg in length.args)
+        ):
+            return None
+        length, remaining = cast("tuple[Node, Node]", length.args)
+        if not scaffold.row_index.meta["val"].dtype.is_signed:
+            # The mask compares against an unsigned tile index. Require
+            # the nonnegative cap emitted by the normalization.
+            nonnegative = _zero_clamp_input(cg, remaining, minimum=True)
+            if nonnegative is None:
+                return None
+            remaining = nonnegative
+        if (
+            remaining.target is not torch.ops.aten.sub.Tensor
+            or len(remaining.args) != 2
+            or remaining.kwargs
+        ):
+            return None
+        origin = remaining.args[1]
+        if origin is not scaffold.row_offset:
+            narrow_length = cast_input(length, torch.int64)
+            if not (
+                isinstance(origin, Node)
+                and narrow_length is not None
+                and narrow_length.meta["val"].dtype is torch.int32
+                and scaffold.row_offset.meta["val"].dtype is torch.int32
+                and scaffold.row_index.meta["val"].dtype is torch.int64
+                and cast_input(origin, torch.int64) is scaffold.row_offset
+            ):
+                return None
+            length = narrow_length
+        size = remaining.args[0]
+        if isinstance(size, Node):
+            size = size.meta.get("val")
+        if not isinstance(
+            size, int | torch.SymInt
+        ) or not CompileEnvironment.current().known_equal(size, m_size):
+            return None
+    clipped = _zero_clamp_input(cg, length, minimum=True)
+    if (
+        clipped is None
+        or clipped.target not in (operator.add, torch.ops.aten.add.Tensor)
+        or len(clipped.args) != 2
+        or clipped.kwargs
+        or not all(isinstance(arg, Node) for arg in clipped.args)
+    ):
+        return None
+    positive_extent, negative_start = cast("tuple[Node, Node]", clipped.args)
+    extent = _zero_clamp_input(cg, positive_extent, minimum=True)
+    if (
+        extent is None
+        or _zero_clamp_input(cg, negative_start, minimum=False) is not start
+    ):
+        return None
+
+    if not capped:
+        return _SegmentRange(start, extent, clipped=True)
+    rows = scaffold.row_index.meta["val"].dtype
+    if _is_unmasked_load(start):
+        # A cap evaluated in a wider type can wrap when it reaches the
+        # mask. Only the explicit conversions below prove that case.
+        if start.meta["val"].dtype.itemsize > rows.itemsize:
+            return None
+        return _SegmentRange(start, extent, clipped=True)
+    if (origin := cast_input(start, rows)) is not None:
+        # tile loop: start.to(rows), max(count, 0).to(rows)
+        positive = cast_input(extent, rows)
+        if positive is None or rows is not torch.int32:
+            return None
+        count = _zero_clamp_input(cg, positive, minimum=True)
+        if count is None or count.meta["val"].dtype is not torch.int64:
+            return None
+        return _SegmentRange(origin, count, clipped=True, narrow_tile_range=True)
+    if start.target is torch.ops.aten.sub.Tensor:
+        # strided grid: max(end.to(arange).to(layout), 0) - max(count, 0)
+        env = CompileEnvironment.current()
+        dtype = env.index_dtype
+        layout = extent.meta["val"].dtype
+        count = extent
+        span = None
+        if extent.target is torch.ops.aten.mul.Tensor:
+            # One source block spans the whole unsigned range. Require
+            # exactly clamp_max(clamp_min(end - start, 0), 1) * width.
+            span = 1 << (8 * dtype.itemsize)
+            if (
+                dtype not in (torch.uint8, torch.uint16)
+                or len(extent.args) != 2
+                or extent.kwargs
+                or type(extent.args[1]) is not int
+                or extent.args[1] != span
+                or not isinstance(one := extent.args[0], Node)
+                or one.target is not torch.ops.aten.clamp_max.default
+                or len(one.args) != 2
+                or one.kwargs
+                or type(one.args[1]) is not int
+                or one.args[1] != 1
+                or not isinstance(one.args[0], Node)
+            ):
+                return None
+            count = _zero_clamp_input(cg, one.args[0], minimum=True)
+            if count is None or count.meta["val"].dtype is not layout:
+                return None
+        # The worklist reads signed row tiles (worklist_schedule_reads_layout).
+        # Uint8 and Uint16 aranges use Int32 tiles. Uint32 keeps its own
+        # tile type and needs the generic lowering for a wider layout.
+        if (
+            rows is not torch.int32
+            or dtype.itemsize >= layout.itemsize
+            or rows is not env.backend.tile_index_dtype(dtype)
+            or len(start.args) != 2
+            or start.kwargs
+            or not all(isinstance(arg, Node) for arg in start.args)
+            or count.target is not torch.ops.aten.sub.Tensor
+            or len(count.args) != 2
+            or count.kwargs
+            or not all(isinstance(arg, Node) for arg in count.args)
+        ):
+            return None
+        end, origin = cast("tuple[Node, Node]", count.args)
+        stop, positive = cast("tuple[Node, Node]", start.args)
+        widened = _zero_clamp_input(cg, stop, minimum=True)
+        if (
+            cast_input(cast_input(widened, layout), dtype) is not end
+            or _zero_clamp_input(cg, positive, minimum=True) is not extent
+        ):
+            return None
+        return _SegmentRange(
+            origin,
+            count,
+            clipped=True,
+            arange_rows=ArangeRows(env.backend.dtype_str(dtype), span),
+        )
+    return None
+
+
 def _rank3_rhs_packed_offsets_lhs_info(
     cg: GenerateAST,
     lhs_scaffold: _Rank3RhsLhsScaffold,
     *,
     group_index: Node,
+    m_size: int | torch.SymInt | None,
     group_count: int,
 ) -> tuple[_Rank3RhsWorklistLhsInfo, _Rank3RhsPackedSplitInfo] | None:
     """Match ``offsets[g] + local_m`` with extent ``offsets[g+1]-offsets[g]``,
@@ -4399,9 +4582,10 @@ def _rank3_rhs_packed_offsets_lhs_info(
     import operator
 
     row_offset = lhs_scaffold.row_offset
-    raw_start = _zero_clamp_input(cg, row_offset, minimum=True)
-    clipped_negative_start = raw_start is not None
-    start_expr = raw_start if raw_start is not None else row_offset
+    interval = _segment_range(cg, lhs_scaffold, m_size)
+    if interval is None:
+        return None
+    start_expr, extent = interval.start, interval.extent
     offsets_implicit_zero = False
     start_loaded = _rank3_rhs_packed_split_load(
         cg,
@@ -4421,29 +4605,6 @@ def _rank3_rhs_packed_offsets_lhs_info(
         offsets, start_load = implicit_loaded
         offsets_implicit_zero = True
 
-    extent = lhs_scaffold.valid_extent
-    if clipped_negative_start:
-        clipped = _zero_clamp_input(cg, extent, minimum=True)
-        if (
-            clipped is None
-            or clipped.op != "call_function"
-            or clipped.target not in (operator.add, torch.ops.aten.add.Tensor)
-            or len(clipped.args) != 2
-            or clipped.kwargs
-            or not all(isinstance(arg, Node) for arg in clipped.args)
-        ):
-            return None
-        positive_extent, negative_start = cast("tuple[Node, Node]", clipped.args)
-        extent_input = _zero_clamp_input(cg, positive_extent, minimum=True)
-        offset_input = _zero_clamp_input(cg, negative_start, minimum=False)
-        expected_start_node = (
-            _trace_to_outer_graph_arg(cg, start_expr)
-            if offsets_implicit_zero
-            else start_load
-        )
-        if extent_input is None or offset_input is not expected_start_node:
-            return None
-        extent = extent_input
     if (
         extent.op != "call_function"
         or extent.target not in (operator.sub, torch.ops.aten.sub.Tensor)
@@ -4533,8 +4694,10 @@ def _rank3_rhs_packed_offsets_lhs_info(
         _Rank3RhsPackedSplitInfo(
             layout_tensor=offsets,
             layout_kind="offsets",
-            clipped_negative_start=clipped_negative_start,
+            clipped_negative_start=interval.clipped,
             offsets_implicit_zero=offsets_implicit_zero,
+            narrow_tile_range=interval.narrow_tile_range,
+            arange_rows=interval.arange_rows,
         ),
     )
 
@@ -4620,6 +4783,9 @@ def _rank3_rhs_packed_split_lhs_info(
         lhs_scaffold,
         group_index=packed_group.group_index,
         group_count=group_count,
+        m_size=expected_m_extent
+        if rhs_info.rhs_shared_group_count is not None
+        else None,
     )
     if offsets_lhs is not None:
         return offsets_lhs
@@ -5329,10 +5495,10 @@ def _with_shared_rhs_group(
         )
         if scaffold is None:
             continue
-        raw_start = _zero_clamp_input(cg, scaffold.row_offset, minimum=True)
-        loaded = _rank3_rhs_packed_split_load(
-            cg, raw_start if raw_start is not None else scaffold.row_offset
-        )
+        interval = _segment_range(cg, scaffold, lhs.logical_fake.shape[0])
+        if interval is None:
+            continue
+        loaded = _rank3_rhs_packed_split_load(cg, interval.start)
         if loaded is None:
             continue
         offsets, start = loaded
@@ -5354,7 +5520,11 @@ def _with_shared_rhs_group(
             continue
         if (
             _rank3_rhs_packed_offsets_lhs_info(
-                cg, scaffold, group_index=group.group_index, group_count=groups
+                cg,
+                scaffold,
+                group_index=group.group_index,
+                group_count=groups,
+                m_size=lhs.logical_fake.shape[0],
             )
             is None
         ):
@@ -8543,8 +8713,12 @@ def _grouped_root_starts_at_zero(
     block: a begin of its own says nothing about where the root starts.
     """
     canonical = env.canonical_block_id
+    # A fixed-width RHS can have no N grid axis. Its -1 sentinel would
+    # otherwise select the last allocated block in canonical_block_id.
     wanted = {
-        canonical(block_id) for block_id in root_block_ids if block_id is not None
+        canonical(block_id)
+        for block_id in root_block_ids
+        if block_id is not None and block_id >= 0
     }
     return all(
         axis.canonical_origin
@@ -8555,14 +8729,13 @@ def _grouped_root_starts_at_zero(
     )
 
 
-def _grouped_root_end(
-    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+def _matrix_root_bound(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int, *, begin: bool = False
 ) -> int | torch.SymInt | None:
-    """The end the kernel's one root loop spells for its axis over
+    """The begin or end the kernel's one root loop spells for its axis over
     ``block_id``.
 
-    The root starts at zero (``_grouped_root_starts_at_zero``), so its extent
-    on an axis is the end its ``hl.tile`` call spells.
+    On grouped roots proved to start at zero, the end is also the extent.
     ``BlockSizeInfo.size`` is not the loop's own: every loop over a block
     registered with ``hl.register_block_size`` shares it, and it holds
     nothing once a second loop runs the block over another extent.
@@ -8570,6 +8743,8 @@ def _grouped_root_end(
     An end that the source spells by an integer of a module is a symbol:
     the checks read it as it is and as that integer (``_end_readings``).
     """
+    if block_id < 0:  # Fixed-width RHS without an N grid axis.
+        return None
     if len(device_ir.root_nodes) != 1 or len(device_ir.grid_block_ids) != 1:
         return None
     call = device_ir.root_nodes[0].iter
@@ -8584,24 +8759,45 @@ def _grouped_root_end(
     only_end = len(call.args) == 1 or (
         isinstance(call.args[1], ast.Constant) and call.args[1].value is None
     )
-    end_info = cast("ExtendedAST", call.args[0 if only_end else 1])._type_info
-    if end_info is None:
+    if begin and only_end:
+        return 0
+    bound_info = cast(
+        "ExtendedAST", call.args[0 if only_end or begin else 1]
+    )._type_info
+    if bound_info is None:
         return None
-    ends = end_info.proxy()
-    if not isinstance(ends, list | tuple):
-        ends = [ends]
+    bounds = bound_info.proxy()
+    if not isinstance(bounds, list | tuple):
+        bounds = [bounds]
     root_block_ids = device_ir.grid_block_ids[0]
-    if len(ends) != len(root_block_ids):
+    if len(bounds) != len(root_block_ids):
         return None
     canonical = env.canonical_block_id
     own = [
-        end
-        for axis, end in zip(root_block_ids, ends, strict=True)
+        value
+        for axis, value in zip(root_block_ids, bounds, strict=True)
         if canonical(axis) == canonical(block_id)
     ]
     if len(own) != 1 or not isinstance(own[0], int | torch.SymInt):
         return None
     return own[0]
+
+
+def _identity_tile_origin(block_id: int, width: int, offset: str) -> str:
+    """Keep a single tile's constant coordinate static on the identity tensor.
+
+    CuTe can fold a dynamic PID modulo one into a constant during lowering.
+    A dynamic zero in ``domain_offset`` of the partitioned identity tensor
+    then fails an MLIR pass. Use the literal only for a proven single tile
+    of this root, never for a small allocation on a larger grid.
+    """
+    env = CompileEnvironment.current()
+    ir = HostFunction.current().device_ir
+    begin = _matrix_root_bound(env, ir, block_id, begin=True)
+    end = _matrix_root_bound(env, ir, block_id)
+    if type(begin) is int and type(end) is int and 0 < end - begin <= width:
+        return str(begin)
+    return offset
 
 
 def _end_readings(
@@ -8640,14 +8836,14 @@ def _grouped_root_extent_is(
     expected: int | torch.SymInt,
 ) -> bool:
     """Whether the kernel's one root loop runs its axis over ``block_id`` to
-    exactly ``expected`` (``_grouped_root_end``).
+    exactly ``expected`` (``_matrix_root_bound``).
 
     A grouped schedule takes its extents from its operands and its metadata:
     the root's work, row and column ranges have to be those extents, or the
     schedule runs work the source leaves out (records behind the root's
     last, columns behind its N range).
     """
-    end = _grouped_root_end(env, device_ir, block_id)
+    end = _matrix_root_bound(env, device_ir, block_id)
     return end is not None and any(
         env.known_equal(reading, expected) for reading in _end_readings(env, end)
     )
@@ -8680,10 +8876,10 @@ def _grouped_root_extent_covers(
     extent: int | torch.SymInt,
 ) -> bool:
     """Whether the kernel's one root loop runs its axis over ``block_id`` to
-    ``extent`` or behind it (``_grouped_root_end``): the extent itself, a
+    ``extent`` or behind it (``_matrix_root_bound``): the extent itself, a
     larger constant, or the extent rounded up to a tile
     (``((rows + 255) // 256) * 256``), which dynamic shapes leave symbolic."""
-    end = _grouped_root_end(env, device_ir, block_id)
+    end = _matrix_root_bound(env, device_ir, block_id)
     if end is None:
         return False
     extent_expr = _to_sympy(extent)
@@ -8700,7 +8896,7 @@ def _grouped_root_runs_one_named_tile(
     env: CompileEnvironment, device_ir: DeviceIR, block_id: int
 ) -> bool:
     """Whether the kernel's one root loop runs its axis over ``block_id``
-    over one tile of the block's largest size (``_grouped_root_end``): the
+    over one tile of the block's largest size (``_matrix_root_bound``): the
     upper bound its registration records, or its literal size.
 
     ``hl.register_block_size`` records the size the kernel passes rounded up
@@ -8720,7 +8916,7 @@ def _grouped_root_runs_one_named_tile(
     symbol, and the range is the value that the trace took for it, which is
     what the registration read (``_end_readings``).
     """
-    end = _grouped_root_end(env, device_ir, block_id)
+    end = _matrix_root_bound(env, device_ir, block_id)
     if end is not None:
         end = _end_readings(env, end)[-1]
     block_id = env.canonical_block_id(block_id)
@@ -9816,6 +10012,143 @@ def _stores_a_batch_off_its_begin(
     )
 
 
+class _PlainGemmOrigin(NamedTuple):
+    a_residue: int | None
+    b_residue: int | None
+    contiguous_output_begin: int | None
+    m_begin: int | None
+
+    @property
+    def inputs_aligned(self) -> bool:
+        return self.a_residue == self.b_residue == 0
+
+    @property
+    def cp_async_a_aligned(self) -> bool:
+        # The copy widths depend on A's row-start residues and the
+        # predicate only checks the upper bound. B still uses TMA.
+        return self.inputs_aligned and self.m_begin is not None and self.m_begin >= 0
+
+    def stores_aligned(self, dtypes: frozenset[torch.dtype] | None) -> bool:
+        # The widest output sizes the epilogue tile, but each descriptor
+        # stores its own packets. Column 4 aligns fp32 and misaligns bf16.
+        begin = self.contiguous_output_begin
+        if begin is None:
+            return False
+        if not dtypes:
+            return begin % 16 == 0
+        return all(begin * dtype.itemsize % 16 == 0 for dtype in dtypes)
+
+
+def _plain_gemm_origin(
+    candidate: _CuteMmaNode, device_ir: DeviceIR | None
+) -> _PlainGemmOrigin | None:
+    """A shifted plain GEMM's TMA box alignment, in the MMA frame.
+
+    The search, lane suppression and pipeline must agree on whether
+    the operand producers can use TensorMaps. Each non-contiguous axis
+    already has a stride divisible by 16 bytes. For the other axis prove
+    alignment from the root's own begin, never from a size hint.
+    """
+    operands = candidate.operands
+    if (
+        not _active_noncanonical_block_ids(device_ir)
+        or operands.has_leading_passthrough
+        or operands.rhs.rhs_is_grouped
+        or operands.prologue is not None
+        or operands.has_hier_k
+        or candidate.member_chains
+        or candidate.dual_b is not None
+        or candidate.k_parts is not None
+    ):
+        return None
+    ir = device_ir if device_ir is not None else HostFunction.current().device_ir
+    env = CompileEnvironment.current()
+    m, n = operands.m_block_id, operands.n_block_id
+    if _grouped_root_starts_at_zero(env, ir, (m, n)):
+        return None
+
+    def begin(axis: int) -> int | None:
+        offset = _matrix_root_bound(env, ir, axis, begin=True)
+        return offset if type(offset) is int else None
+
+    # A fixed-width RHS has either no N grid axis or one indexing
+    # interleaved pairs / heads. Its descriptor indexes individual columns.
+    m_begin, n_begin = begin(m), begin(n) if n >= 0 else 0
+    fixed = operands.rhs.rhs_fixed_n
+    if fixed is not None and n >= 0 and n_begin is not None:
+        n_begin *= 2 if fixed.tiled_n_block_id is not None else fixed.width
+    if m_begin == n_begin == 0:
+        return None
+
+    def residue(offset: int | None) -> int | None:
+        packet = 16 // operands.lhs.mma_dtype.itemsize
+        return None if offset is None else offset % packet
+
+    return _PlainGemmOrigin(
+        0 if operands.lhs.matrix_major == "row" else residue(m_begin),
+        0 if operands.rhs.matrix_major == "col" else residue(n_begin),
+        m_begin if candidate.output_column_major else n_begin,
+        m_begin,
+    )
+
+
+class _ShiftedOperand(NamedTuple):
+    """A single MN-contiguous operand copied by the epilogue warps."""
+
+    side: Literal["A", "B"]
+    residue: int
+    k_stride: int
+
+
+def _shifted_operand(
+    cg: GenerateAST,
+    env: CompileEnvironment,
+    origin: _PlainGemmOrigin,
+    analysis: _MmaOperandAnalysis,
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+) -> _ShiftedOperand | None:
+    """Each lane reads two adjacent aligned packets and takes eight halves
+    starting at the root's residue. Whole K tiles let one bounds check cover
+    all of a lane's reads along K. The shifted last M or N tile can still
+    need zero fill, even when the tensor consists of whole tiles. The
+    unused parts of the two packets can be outside the requested tile.
+    Only widen a read on storage this kernel cannot write, with the
+    strides and base alignment the binding saw.
+    """
+    a, b = origin.a_residue, origin.b_residue
+    if a and b == 0:
+        side: Literal["A", "B"] = "A"
+        operand, axis, tile, shift = analysis.lhs, 0, bm, a
+    elif b and a == 0:
+        side = "B"
+        operand, axis, tile, shift = analysis.rhs, 1, bn, b
+    else:
+        return None
+    tensor = operand.logical_fake
+    if (
+        tensor.dtype not in (torch.bfloat16, torch.float16)
+        or operand.source_fake.ndim != 2
+        or not all(isinstance(x, int) for x in (*tensor.shape, *tensor.stride()))
+        or tensor.stride(axis) != 1
+        or tensor.stride(1 - axis) % 8
+        # 8, 16 or 32 lanes per row. The four warps cover 16, 8 or 4
+        # rows per pass, each of which divides a 16-deep K block.
+        or tile not in (64, 128, 256)
+        or bk % 16
+        # Bound the live packets to 16 pairs per lane.
+        or tile * bk > 128 * 8 * 16
+        or not _mma_tiles_are_static_full(analysis, bm=bm, bn=bn, bk=bk)
+        or not cute_memory_ops.cute_tensor_base_is_aligned(env, operand.source_fake, 16)
+        or not cute_memory_ops.picks_rows_in_packets(cg, operand.source_fake)
+    ):
+        return None
+    cute_memory_ops.note_proven_packet()
+    return _ShiftedOperand(side, shift, int(tensor.stride(1 - axis)))
+
+
 def analyze_cute_mma_node(
     node: Node,
     *,
@@ -10411,6 +10744,19 @@ def analyze_cute_mma_node(
     tcgen05 = env.config_spec.tcgen05
     graph_list = list(device_ir.graphs) if device_ir is not None else list(graphs or ())
     if (
+        (dual_b is not None or member_chains or operands.has_hier_k)
+        and _active_noncanonical_block_ids(device_ir)
+        and not _grouped_root_starts_at_zero(
+            env,
+            device_ir if device_ir is not None else HostFunction.current().device_ir,
+            (operands.m_block_id, operands.n_block_id),
+        )
+    ):
+        # The stacked member and dual-B descriptors and the hierarchical
+        # K views have their own tile-indexed partitions. Keep the source
+        # loops, including every K lane, for a shifted root.
+        return None
+    if (
         dual_b is not None
         and dual_b.shared_rhs
         and isinstance(operands.lhs.matrix_rows, int)
@@ -10454,7 +10800,9 @@ def analyze_cute_mma_node(
                 and _tcgen05_tma_operand_is_aligned(env, operands.rhs)
             ):
                 return None
-    if full_row_store or node.name == tcgen05.swap_ab_option_node:
+    origin = _plain_gemm_origin(candidate, device_ir)
+    unaligned_root = origin is not None and not origin.inputs_aligned
+    if full_row_store or node.name == tcgen05.swap_ab_option_node or unaligned_root:
         active_config = config
         if active_config is None:
             from ..device_function import DeviceFunction
@@ -10464,6 +10812,30 @@ def analyze_cute_mma_node(
                 active_config = DeviceFunction.current().config
             except NoCurrentFunction:
                 active_config = None
+        if (
+            unaligned_root
+            and active_config is not None
+            and knobs._tcgen05_mma_impl_allowed()
+            and tcgen05_supports_input_dtype(
+                get_cute_mma_support(), operands.lhs.mma_dtype
+            )
+            # The exact fp32 SIMT kernel stages its own operands. It
+            # never reads these TMA boxes and predicates both bounds.
+            and not (
+                operands.lhs.mma_dtype == torch.float32
+                and simt_mma_requested(active_config)
+                and not cute_fp32_dot_uses_tf32()
+            )
+            and (
+                _is_persistent_pid_config(active_config)
+                or operands.requires_pure_tma_tcgen05
+                or fixed_n is not None
+                or operands.lhs.mma_dtype not in (torch.float16, torch.bfloat16)
+            )
+        ):
+            # Only the flat one-CTA half-precision path can stage a full
+            # MMA tile with these producers. Retain all K lanes elsewhere.
+            return None
         if full_row_store and active_config is not None:
             # Keep sums[i] = sum(acc, 1) with the scalar dot when a 64-row
             # CTA needs lane ownership. Otherwise the staged reduction crosses
@@ -10473,7 +10845,11 @@ def analyze_cute_mma_node(
             )
             if tiles is not None and tiles[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M:
                 return None
-        elif active_config is not None and active_config.get(SWAP_AB_KEY) is True:
+        elif (
+            node.name == tcgen05.swap_ab_option_node
+            and active_config is not None
+            and active_config.get(SWAP_AB_KEY) is True
+        ):
             if not (
                 _tcgen05_swap_ab_pair_admissible(candidate, node, graph_list)
                 or (
@@ -11209,10 +11585,13 @@ def worklist_schedule_reads_layout(
       plan holds (``_grouped_row_union_metadata``).
 
     It takes no other cast: none of a device layout under unsigned row
-    indices, and none for a host worklist. Every tcgen05 worklist config of
-    a kernel whose layout the schedule does not read is refused when it is
-    compiled, and the kernel is planned as a worklist all the same
-    (KNOWN_GAPS.md, ``grouped-worklist-refused-by-its-layout-type``).
+    indices, and none for a host worklist. Where the grouped proof
+    succeeds, every tcgen05 worklist config over such a layout is refused
+    when compiled (KNOWN_GAPS.md, ``grouped-worklist-refused-by-its-layout-type``).
+    Normalized int64 offsets with uint32 row indices get no worklist.
+    The nested tile and any partially wrapping arange mask physical
+    rows by modular distance. Other strided aranges need casts outside
+    the ``_segment_range`` proof.
 
     A layout that is neither int32 nor int64 is read under no row indices,
     its own type among them: the grouped proofs take a layout of those two
@@ -13169,7 +13548,7 @@ def analyze_tcgen05_grouped_worklist(
                         )
                     ),
                     owns_every_write=owns_every_write,
-                    stores_unloaded_rows=_worklist_stores_unloaded_rows(proof),
+                    store_uses_load_mask=_worklist_store_uses_load_mask(proof),
                     full_coverage_supported=_grouped_full_coverage_semantics(
                         cast("GenerateAST", graph_view), node, proof
                     ),
@@ -14236,8 +14615,7 @@ def prepare_cute_collective_lane_loop_suppression(
                     bm=_tcgen05_cp_async_a_mma_bm(
                         env,
                         cg.device_function.config,
-                        lhs_operand,
-                        rhs_operand,
+                        candidate,
                         bm=bm,
                     ),
                     bn=effective_bn,
@@ -14730,8 +15108,8 @@ class _InitialPrefetchTmaArgs:
 
     The initial prefetch warms stages ``0..ab_stage_count-1`` of the AB
     pipeline at the start of each tile. Only valid on the tcgen05 TMA
-    path, which requires both A and B to be TMA-loaded, so both
-    ``cute.copy`` emissions are always present.
+    path. A side copied by the epilogue warps (cp.async A or a shifted
+    operand) omits its TMA copy.
 
     All ``str`` fields name a Python identifier or expression in the
     generated code; every name is guaranteed bound at the call site.
@@ -14779,11 +15157,9 @@ class _InitialPrefetchTmaArgs:
     tma_gB2: str = ""
     tma_sB2: str = ""
     a_producer_predicate: str | None = None
-    # The epilogue warps copy A with ``cp.async`` (``cp_async_operand``):
-    # no A TMA copy.
+    # A side copied by the epilogue or grouped producer warps (cp.async
+    # or register-to-shared) has no TMA copy.
     cp_async_a: bool = False
-    # Grouped worklist producer warps copy physical B (N,M orientation) with
-    # ``cp.async``: no B TMA copy.
     cp_async_b: bool = False
     # Grouped worklist ``tile::gather4`` copy source replacing physical A or B.
     gather4_a_src_fn: Callable[[str], str] | None = None
@@ -15337,16 +15713,14 @@ def _build_kloop_pipeline_producer_if(
 ) -> ast.stmt:
     """Per-K-iter TMA producer ``if`` for the pipelined branch.
 
-    The pipelined branch is only entered when both A and B are TMA-
-    loaded (``tcgen05_use_tma_pipeline = use_tma_a and use_tma_b``), so
-    both ``cute.copy`` emissions must be present; assert that invariant
-    rather than silently dropping a side.
+    Both operands participate in the pipeline. A side with its own
+    producer warps omits the TMA copy and signals its stage separately.
 
     Role-local grouped producers load the current tile because their loop
     starts at tile 0; other producers issue lookahead copies after warmup.
     """
     assert args.use_tma_a and args.use_tma_b, (
-        "pipelined branch requires both A and B to be TMA-loaded"
+        "pipelined branch requires both A and B producers"
     )
     k_offset = (
         args.tma_k_tile
@@ -17949,14 +18323,14 @@ def _tcgen05_cp_async_a_config_ok(env: CompileEnvironment, config: Config) -> bo
 def _tcgen05_cp_async_a_mma_bm(
     env: CompileEnvironment,
     config: Config,
-    lhs_operand: _MmaOperandInfo,
-    rhs_operand: _MmaOperandInfo,
+    candidate: _CuteMmaNode,
     *,
     bm: int,
 ) -> int:
     """The MMA's M for a ``bm``-row tile: 128 for the cp.async-A kernel's
     256-row tile (two 128-row CtaGroup.ONE subtiles, ``tcgen05_mma_bm`` in
     ``_emit_mma_pipeline``), ``bm`` otherwise."""
+    lhs_operand, rhs_operand = candidate.operands.lhs, candidate.operands.rhs
     if (
         bm == 2 * TCGEN05_ONE_CTA_MAX_BLOCK_M
         # the producer's own gate in ``_emit_mma_pipeline``
@@ -17965,6 +18339,10 @@ def _tcgen05_cp_async_a_mma_bm(
         and not _tcgen05_tma_operand_is_aligned(env, lhs_operand)
         and _tcgen05_tma_operand_is_aligned(env, rhs_operand)
         and _tcgen05_cp_async_a_config_ok(env, config)
+        and (
+            (origin := _plain_gemm_origin(candidate, None)) is None
+            or origin.cp_async_a_aligned
+        )
         and tcgen05_cp_async_a_operand_layout(env, lhs_operand.source_fake) is not None
     ):
         return TCGEN05_ONE_CTA_MAX_BLOCK_M
@@ -20485,6 +20863,8 @@ def _emit_tcgen05_device_segments_setup(
     k_size: int,
     layout_dtype: torch.dtype,
     row_dtype: torch.dtype,
+    narrow_tile_range: bool = False,
+    arange_rows: ArangeRows | None = None,
     keep_all_rows: bool = False,
 ) -> None:
     """Materialize clipped source intervals from a compact device layout.
@@ -20503,15 +20883,20 @@ def _emit_tcgen05_device_segments_setup(
     * split sizes: each size is narrowed, and the running start after each
       addition (the source's sum in the layout's type, narrowed, is the sum
       of the narrowed sizes that wraps at the narrow type);
-    * a clamped start (``clipped_negative_start``): the source clamps start
+    * normalized tile loops narrow the start and positive range before
+      clipping. A strided worklist compares its arange to the narrowed end,
+      while retaining the original count for scheduling. A source block
+      spanning the entire unsigned type visits every row below that end
+      for each positive count.
+    * a hand-written clamped start: the source clamps start
       and size in the layout's type before they meet the indices, so the
       clamped values are narrowed, and a narrowed start may again lie in
       front of row 0 or behind the last row: its rows are clipped like those
       of an unclamped start.
 
-    Narrowed values are sign-extended back to the layout's type, in which the
-    clipping statements stay as they are.  Row indices no narrower than the
-    layout narrow nothing: a group's start and size are the layout's values.
+    Narrowed values are extended back to the layout's type according to
+    their signedness. Where the row indices are no narrower than the layout,
+    a group's start and size are the layout's values.
     Under row indices wider than the layout (an int32 layout under int64
     ones) the source's difference of two offsets and its running sum of
     split sizes still wrap in the layout's type, and the source adds a row
@@ -20544,7 +20929,8 @@ def _emit_tcgen05_device_segments_setup(
     layout_int_type = (
         "cutlass.Int64" if layout_dtype is torch.int64 else "cutlass.Int32"
     )
-    # Only 32-bit row indices under a 64-bit layout narrow anything.
+    # The normalized arange can use a still narrower integer (arange_rows).
+    # The row tile itself is at least 32 bits wide.
     narrow = row_dtype.itemsize < layout_dtype.itemsize
     # Only 64-bit row indices over a 32-bit layout widen anything: a group's
     # end (``group_end``).
@@ -20570,7 +20956,12 @@ def _emit_tcgen05_device_segments_setup(
         raw_start = None
         raw_extent = None
     raw_end = df.new_var("tcgen05_grouped_raw_end")
-    if narrow and grouped.clipped_negative_start:
+    if (
+        narrow
+        and grouped.clipped_negative_start
+        and not narrow_tile_range
+        and arange_rows is None
+    ):
         source_start = df.new_var("tcgen05_grouped_source_start")
         source_extent = df.new_var("tcgen05_grouped_source_extent")
     else:
@@ -20756,6 +21147,23 @@ def _emit_tcgen05_device_segments_setup(
                         f"    {raw_end} = {_layout_entry(next_layout_load)}",
                         f"    {raw_extent} = max({difference}, {layout_int_type}(0))",
                     ]
+                )
+            # Normalize the two typed starts *after* the layout subtraction,
+            # before dropping negative rows. The strided form compares its
+            # narrow arange with the end, not with the count.
+            if narrow_tile_range:
+                setup_lines.extend(
+                    [
+                        f"    {raw_start} = {at_rows(raw_start)}",
+                        f"    {raw_extent} = max({at_rows(raw_extent)}, {layout_int_type}(0))",
+                    ]
+                )
+            elif arange_rows is not None:
+                setup_lines.extend(
+                    f"    {line}"
+                    for line in arange_rows.interval(
+                        raw_start, raw_end, raw_extent, layout_int_type
+                    )
                 )
             if source_start is not None and source_extent is not None:
                 # The source's clamped start and size where they meet the row
@@ -21171,6 +21579,9 @@ class Tcgen05PipelinePlan:
     k_total_size: int
     device_loop: DeviceLoopState
     k_loop_begin_expr: str
+    shifted_root: bool
+    contiguous_output_begin: int | None
+    shifted_operand: _ShiftedOperand | None
     m_offset_var: str
     n_offset_var: str
     m_block_id: int
@@ -21398,6 +21809,21 @@ class Tcgen05PipelinePlan:
         ):
             return self.acc_dtype_str
         return self.epi_elem_dtype_str
+
+    @property
+    def warp_copied_operand(self) -> Literal["A", "B"] | None:
+        """The side whose producers use cp.async or register-to-shared
+        copies. Omit both its descriptor and its transaction bytes."""
+        if self.shifted_operand is not None:
+            return self.shifted_operand.side
+        if self.tcgen05_cp_async_a:
+            return "A"
+        if self.grouped_a_producer_kind in (
+            TCGEN05_GROUPED_A_PRODUCER_CPASYNC,
+            TCGEN05_GROUPED_A_PRODUCER_LDST,
+        ):
+            return "B" if self.tcgen05_nm_orientation else "A"
+        return None
 
     @property
     def tcgen05_subtile_count(self) -> int:
@@ -23290,9 +23716,11 @@ def plan_tcgen05_pipeline(
     # `BackendUnsupported` if the runtime D-tensor is wider than the matmul
     # plan's assumption.
     epi_elem_dtype: torch.dtype | None = None
+    store_dtypes = None
     if fx_node is not None:
+        store_dtypes = _trace_mma_to_store_dtypes(fx_node, cg.codegen_graphs)
         epi_elem_dtype = _tcgen05_epilogue_tile_dtype(
-            _trace_mma_to_store_dtypes(fx_node, cg.codegen_graphs),
+            store_dtypes,
             input_dtype,
             TCGEN05_STORE_DTYPES,
         )
@@ -23320,6 +23748,13 @@ def plan_tcgen05_pipeline(
         and lhs_fake.ndim == 2
         and rhs_fake.ndim == 2
         and not (analysis is not None and analysis.has_leading_passthrough)
+    )
+    # A nonzero begin can fall inside a tile. Check the origin before
+    # selecting the cp.async producer and its paired 128-row subtiles.
+    root_origin = (
+        _plain_gemm_origin(candidate, cg.host_function.device_ir)
+        if plain_gemm and candidate is not None
+        else None
     )
     # A batched GEMM over rank-3 A and B whose batch axis is the grid's
     # leading passthrough axis (``bmm``): its matrices are plain GEMMs.
@@ -23358,6 +23793,7 @@ def plan_tcgen05_pipeline(
         if (
             (plain_gemm or batched_gemm)
             and _lhs_major == "col"
+            and (root_origin is None or root_origin.cp_async_a_aligned)
             and tcgen05_use_tma_b
             # the producer runs whole tiles or the flat-edge TMA path; without
             # the path an unstaged A keeps the scalar producers
@@ -23674,7 +24110,9 @@ def plan_tcgen05_pipeline(
                     )
                 )
             groups, row_m, row_n, row_k = metadata
+            assert rhs_rank3_grouped_proof.packed_split is not None
             row_union_plan = GroupedRowUnionPlan(
+                arange_rows=rhs_rank3_grouped_proof.packed_split.arange_rows,
                 guarded_output=rhs_rank3_grouped_proof.sink_guarded_at_launch,
                 groups=groups,
                 m=row_m,
@@ -24127,6 +24565,35 @@ def plan_tcgen05_pipeline(
             or physical_schedule(cg.device_function.config) is not None
         ),
     )
+    shifted_operand = None
+    if root_origin is not None and not root_origin.inputs_aligned:
+        k_loop = device_loop.block_id_to_info[k_block_id]
+        # The other operand still needs a TensorMap. Keep the descriptor-free
+        # scalar path for standalone exports, whose launcher cannot build one.
+        if (
+            mma_impl == "tcgen05"
+            and analysis is not None
+            and env.per_call_facts_enforced
+            and tcgen05_use_tma_pipeline
+            and tcgen05_cp_async_a_layout is None
+            and _flat_one_cta_tcgen05_config(df.config)
+            and _grid_cta_thread_count(cg) >= 128
+            and epi_warps_knob(df.config) == 4
+            and knobs.int_or(knobs.epi_warp_groups, 1) == 1
+            and knobs.int_or(knobs.split_k, 1) == 1
+            and bm == tcgen05_mma_bm
+            and bn == tcgen05_mma_bn
+            # Keep the narrow K-major B case below off TMA too.
+            and bn >= 16
+            and _static_int(k_loop.begin_expr) == 0
+            and _static_int(k_loop.end_expr) == k_total_size
+        ):
+            shifted_operand = _shifted_operand(
+                cg, env, root_origin, analysis, bm=bm, bn=bn, bk=bk
+            )
+        if shifted_operand is None:
+            tcgen05_use_tma_a = tcgen05_use_tma_b = False
+            tcgen05_use_tma = tcgen05_use_tma_pipeline = False
     if (
         analysis is not None
         and analysis.requires_pure_tma_tcgen05
@@ -26170,7 +26637,14 @@ def plan_tcgen05_pipeline(
     tcgen05_staged_thread_store = (
         staged is not None
         and staged.has_tile_store
-        and not staged_store_extents(env, staged, tcgen05_mma_bn).tma_columns
+        and not staged_store_extents(
+            env,
+            staged,
+            tcgen05_mma_bn,
+            column_begin=(
+                root_origin.contiguous_output_begin if root_origin is not None else 0
+            ),
+        ).tma_columns
     )
     tcgen05_skinny_tma_store_ok = False
     if (
@@ -26217,6 +26691,7 @@ def plan_tcgen05_pipeline(
     tcgen05_use_tma_store_epilogue = (
         mma_impl == "tcgen05"
         and not tcgen05_sinks_only_value
+        and (root_origin is None or root_origin.stores_aligned(store_dtypes))
         and (row_union_plan is None or row_profile is not None)
         and tcgen05_use_tma_pipeline
         and not prefer_simt_narrow_store
@@ -27479,10 +27954,7 @@ def plan_tcgen05_pipeline(
                 # no TensorMap addresses is refused by what is known of
                 # it, where its store is compiled.)
                 deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
-            elif _worklist_stores_unloaded_rows(rhs_rank3_grouped_proof):
-                # (the worklist of such a kernel stores zero into rows that
-                # the source does not store, at every depth it had: it is
-                # given no depth beyond them)
+            elif _worklist_store_uses_load_mask(rhs_rank3_grouped_proof):
                 deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
             if deep_ring_mismatch is not None:
                 return refused(
@@ -28795,6 +29267,11 @@ def plan_tcgen05_pipeline(
         k_total_size=k_total_size,
         device_loop=device_loop,
         k_loop_begin_expr=k_loop_begin_expr,
+        shifted_root=root_origin is not None,
+        contiguous_output_begin=(
+            root_origin.contiguous_output_begin if root_origin is not None else None
+        ),
+        shifted_operand=shifted_operand,
         m_offset_var=m_offset_var,
         n_offset_var=n_offset_var,
         m_block_id=m_block_id,
@@ -29966,22 +30443,17 @@ def _ab_tma_wrapper_plan(
         "m_size": plan.m_size,
         "n_size": plan.n_size,
         "k_total_size": plan.k_total_size,
-        # The cp.async A copies need no A descriptor.
         "kernel_args": (
-            [tma_atom_b, tma_tensor_b]
-            if plan.tcgen05_cp_async_a
-            else (
-                [
-                    tma_atom_a,
-                    tma_tensor_a,
-                    tma_atom_b,
-                    tma_tensor_b,
-                    tma_atom_b2,
-                    tma_tensor_b2,
-                ]
-                if plan.tcgen05_dual_b and plan.tcgen05_is_two_cta
-                else [tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b]
-            )
+            [
+                tma_atom_a,
+                tma_tensor_a,
+                tma_atom_b,
+                tma_tensor_b,
+                tma_atom_b2,
+                tma_tensor_b2,
+            ]
+            if plan.tcgen05_dual_b and plan.tcgen05_is_two_cta
+            else [tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b]
         ),
     }
     if plan.tcgen05_dual_b and plan.tcgen05_is_two_cta:
@@ -30004,25 +30476,15 @@ def _ab_tma_wrapper_plan(
         }
     if plan.tcgen05_grouped_dual_b:
         ab_tma_plan["grouped_dual_b"] = True
-    grouped_cpasync_a = (
-        plan.grouped_a_producer_kind
-        in (TCGEN05_GROUPED_A_PRODUCER_CPASYNC, TCGEN05_GROUPED_A_PRODUCER_LDST)
-        and not plan.tcgen05_nm_orientation
-    )
-    grouped_cpasync_b = (
-        plan.grouped_a_producer_kind
-        in (TCGEN05_GROUPED_A_PRODUCER_CPASYNC, TCGEN05_GROUPED_A_PRODUCER_LDST)
-        and plan.tcgen05_nm_orientation
-    )
     grouped_gather4_operand = (
         "b"
         if plan.grouped_a_producer_kind == TCGEN05_GROUPED_A_PRODUCER_GATHER4
         else None
     )
-    if plan.tcgen05_cp_async_a or grouped_cpasync_a:
+    if plan.warp_copied_operand == "A":
         ab_tma_plan["a_cp_async"] = True
         ab_tma_plan["kernel_args"] = [tma_atom_b, tma_tensor_b]
-    elif grouped_cpasync_b:
+    elif plan.warp_copied_operand == "B":
         ab_tma_plan["b_cp_async"] = True
         ab_tma_plan["kernel_args"] = [tma_atom_a, tma_tensor_a]
     if (
@@ -30630,6 +31092,7 @@ def _emit_mma_pipeline(
     lp_block_id = plan.lp_block_id
     tcgen05_partial_output_tma_store = plan.tcgen05_partial_output_tma_store
     tcgen05_tma_store_full_tiles_only = plan.tcgen05_tma_store_full_tiles_only
+    issue_epi_tma = plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
     tcgen05_l2_swizzle_size_value = plan.tcgen05_l2_swizzle_size_value
 
     # === outer_prefix: MMA setup + shared memory alloc + accumulator init ===
@@ -30664,6 +31127,8 @@ def _emit_mma_pipeline(
             k_size=plan.k_total_size,
             layout_dtype=plan.rhs_rank3_grouped_proof.packed_split.layout_tensor.dtype,
             row_dtype=worklist_lhs.row_index.meta["val"].dtype,
+            narrow_tile_range=plan.rhs_rank3_grouped_proof.packed_split.narrow_tile_range,
+            arange_rows=plan.rhs_rank3_grouped_proof.packed_split.arange_rows,
             keep_all_rows=keep_group_rows,
         )
     emitted = Tcgen05EmittedKernel(prefix=prefix)
@@ -31896,8 +32361,13 @@ def _emit_mma_pipeline(
             and not plan.tcgen05_use_tma_store_epilogue
             and not plan.tcgen05_static_output_tiles
         )
+        # The C-input producer uses whole tile numbers. With a shifted
+        # origin it would round down the residual's address and could
+        # advance the ring on a fringe tile the consumer reads directly.
+        # Keep those reads in the epilogue, at its exact coordinates.
         allow_c_input_aux = not (
-            plan.tcgen05_member_count > 1
+            plan.shifted_root
+            or plan.tcgen05_member_count > 1
             or (plan.analysis is not None and plan.analysis.swapped)
             or ring_has_partial_tiles
         )
@@ -31909,6 +32379,19 @@ def _emit_mma_pipeline(
         epi_tma_aux_tensor_descriptors_value = tuple(
             d for d in aux_tensor_descriptors_value if d.stages_through_epi_tma_ring
         )
+        # The D box may be aligned while a narrower residual at the same
+        # column is not. Keep the requested ring only when every shifted
+        # box is aligned. Otherwise the epilogue can read it directly.
+        if plan.shifted_root and issue_epi_tma:
+            begin = plan.contiguous_output_begin
+            issue_epi_tma = (
+                plan.tcgen05_use_tma_store_epilogue
+                and begin is not None
+                and all(
+                    begin * desc.host_tensor_val.element_size() % 16 == 0
+                    for desc in epi_tma_aux_tensor_descriptors_value
+                )
+            )
         # The SMEM rings carry the epilogue's staged operands of one store.
         aux_ring_staged_one_store = bool(
             c_input_aux_tensor_descriptors_value
@@ -31985,7 +32468,7 @@ def _emit_mma_pipeline(
                 # (``dense_aligned_n_plan``'s row stage); every other operand
                 # rides the ring.
                 or (
-                    plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+                    issue_epi_tma
                     and epi_tma_ring_staged_one_store
                     and all(
                         d.stages_through_epi_tma_ring
@@ -32078,6 +32561,19 @@ def _emit_mma_pipeline(
                 )
         if plan.row_profile is not None:
             tcgen05_tma_store_full_tiles_only = True
+        if (
+            plan.shifted_root
+            and plan.tcgen05_use_tma_store_epilogue
+            and any(
+                not (issue_epi_tma and desc.stages_through_epi_tma_ring)
+                for desc in aux_tensor_descriptors_value
+            )
+        ):
+            # Divisible matrix sizes do not guarantee full tiles after a
+            # shift. TMA clips its own loads. A direct or hoisted auxiliary
+            # read needs the predicated epilogue on the fringe.
+            tcgen05_tma_store_full_tiles_only = True
+            tcgen05_partial_output_tma_store = False
         # Promoted row-vector epilogues (a 16-bit bias / scale row staged as
         # FP32 by the store lowering, see ``memory_ops``) keep the FP32 row,
         # the FP32 accumulator subtile and the packed output live at once; at
@@ -34855,8 +35351,11 @@ def _emit_mma_pipeline(
                 tcgen05_matmul_plan.c_input_aux_tensor_descriptors
             )
             all_aux_tensor_descriptors = tcgen05_matmul_plan.aux_tensor_descriptors
+            # Shifted roots use direct auxiliary reads even with a
+            # saved producer-warp TMA config (see allow_c_input_aux).
             tcgen05_aux_tma_requested = (
-                plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_TMA
+                not plan.shifted_root
+                and plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_TMA
             )
             aux_single_store_value = one_store_reads(c_input_aux_tensor_descriptors)
             # Workstream A Stage 5 (cycle 94, the merge): the aux residual load
@@ -35056,7 +35555,7 @@ def _emit_mma_pipeline(
                         ),
                     )
                 )
-        if plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA:
+        if issue_epi_tma:
             # ``tcgen05_aux_load_mode="epi_tma"``: the exact-shape auxiliary
             # tiles take the same per-subtile SMEM rings as the ``tma``
             # producer-warp path, but the epilogue warps issue the bulk loads
@@ -35492,10 +35991,10 @@ def _emit_mma_pipeline(
                 f"cutlass.Int32({predicate_n_tile}) "
                 f"< {plan.tcgen05_grouped_problem_n} "
             )
-        if plan.tcgen05_flat_edge_tma:
-            # Every flat CTA owns a tile inside the grid; TMA zero-fills the
-            # partial A/B stripes and the SIMT edge epilogue predicates the
-            # aux loads and stores.
+        if plan.tcgen05_flat_edge_tma or plan.shifted_root:
+            # The descriptor zero-fills partial stripes. A shifted last
+            # tile can cross the operand boundary even when the allocation
+            # divides evenly. The consumer still needs its producer.
             return None
         if plan.tcgen05_role_local_double_edge_tma:
             # The role-local double-edge path lets TMA handle both partial AB
@@ -36277,6 +36776,8 @@ def _emit_mma_pipeline(
     grouped_cpasync_a = False
     grouped_cpasync_b = False
     grouped_gather4_b = False
+    skip_tma_a_partition = plan.warp_copied_operand == "A"
+    copy_b_without_tma = plan.warp_copied_operand == "B"
     grouped_gather4_b_src_fn: Callable[[str], str] | None = None
     grouped_a_coop = False
     grouped_cpasync_a_decoupled = False
@@ -36318,8 +36819,7 @@ def _emit_mma_pipeline(
         grouped_gather4_b = (
             plan.grouped_a_producer_kind == TCGEN05_GROUPED_A_PRODUCER_GATHER4
         )
-        skip_tma_a_partition = plan.tcgen05_cp_async_a or grouped_cpasync_a
-        skip_tma_b_partition = grouped_cpasync_b or grouped_gather4_b
+        skip_tma_b_partition = copy_b_without_tma or grouped_gather4_b
         if plan.tcgen05_use_tma:
             # Applied for every tcgen05 TMA path even though only the role-local
             # path strictly needs it: TMA wrapper plans consume the original
@@ -36637,14 +37137,10 @@ def _emit_mma_pipeline(
                         )
             ab_kernel_args = (
                 [tma_atom_b, tma_tensor_b]
-                if (
-                    plan.tcgen05_cp_async_a
-                    or grouped_cpasync_a
-                    or (prologue_side == "A" and prologue_no_tma)
-                )
+                if (skip_tma_a_partition or (prologue_side == "A" and prologue_no_tma))
                 else (
                     [tma_atom_a, tma_tensor_a]
-                    if grouped_cpasync_b or (prologue_side == "B" and prologue_no_tma)
+                    if copy_b_without_tma or (prologue_side == "B" and prologue_no_tma)
                     else (
                         [
                             tma_atom_a,
@@ -36977,11 +37473,7 @@ def _emit_mma_pipeline(
                 k_parts_a_atoms
                 if k_parts_match is not None
                 else ()
-                if (
-                    plan.tcgen05_cp_async_a
-                    or grouped_cpasync_a
-                    or (prologue_side == "A" and prologue_no_tma)
-                )
+                if (skip_tma_a_partition or (prologue_side == "A" and prologue_no_tma))
                 else tcgen05_members.tma_atoms
                 if tcgen05_members is not None and member_varies_a
                 else (tma_atom_a, *a_kvec_tma_atoms)
@@ -36990,7 +37482,7 @@ def _emit_mma_pipeline(
                 k_parts_b_atoms
                 if k_parts_match is not None
                 else ()
-                if grouped_cpasync_b or (prologue_side == "B" and prologue_no_tma)
+                if copy_b_without_tma or (prologue_side == "B" and prologue_no_tma)
                 else tcgen05_members.tma_atoms
                 if tcgen05_members is not None and not member_varies_a
                 else (tma_atom_b, tma_atom_b2)
@@ -37874,6 +38366,17 @@ def _emit_mma_pipeline(
                     f"cute.domain_offset({grouped_row_shift_origin}, {tma_tensor_b})"
                 )
                 tma_tensor_b_row_shift = f" + {grouped_tensormap_row_shift}"
+            if plan.shifted_root:
+                gmem_a_tma_tensor = f"cute.domain_offset((cutlass.Int32({plan.m_offset_var}), 0), {tma_tensor_a})"
+                if plan.n_block_id >= 0:
+                    n_origin = f"cutlass.Int32({plan.n_offset_var})"
+                    if (fixed := plan.rhs_operand.rhs_fixed_n) is not None:
+                        n_origin += f" * {2 if fixed.tiled_n_block_id is not None else fixed.width}"
+                    gmem_b_tma_tensor = (
+                        f"cute.domain_offset(({n_origin}, 0), {tma_tensor_b})"
+                    )
+                a_tile_index_expr = b_tile_index_expr = "0"
+                a_tile_coord = b_tile_coord = "(0, None)"
             if plan.tcgen05_runtime_n_specialization and plan.tcgen05_is_two_cta:
                 assert plan.tcgen05_grouped_valid_m is not None
                 assert tma_runtime_mma_n is not None
@@ -38036,13 +38539,15 @@ def _emit_mma_pipeline(
             a2_tile_coord: str | None = None
             if plan.tcgen05_m_subtile_count > 1 and not skip_tma_a_partition:
                 a2_tile_coord = (
-                    f"({floordiv_nonneg_expr(df, plan.m_offset_var, plan.tcgen05_mma_bm)}"
+                    "(1, None)"
+                    if plan.shifted_root
+                    else f"({floordiv_nonneg_expr(df, plan.m_offset_var, plan.tcgen05_mma_bm)}"
                     " + cutlass.Int32(1), None)"
                 )
                 if k_parts_match is None:
                     emitted.per_tile_stmt(
                         f"{gmem_a2_tma} = cute.local_tile("
-                        f"{tma_tensor_a}, {gmem_a_tma_tiler}, "
+                        f"{gmem_a_tma_tensor}, {gmem_a_tma_tiler}, "
                         f"{a2_tile_coord})",
                         tma_load=plan.tcgen05_use_role_local_tma_producer,
                     )
@@ -39180,6 +39685,10 @@ def _emit_mma_pipeline(
                 )
                 else 0
             )
+            if plan.shifted_operand is not None:
+                # One arrival per warp after its register-to-shared stores.
+                assert tcgen05_epi_warp_count_value == 4
+                ab_producer_count += tcgen05_epi_warp_count_value
             prefix.append(
                 statement_from_string(
                     f"{tma_pipeline_producer_group} = cutlass.pipeline.CooperativeGroup("
@@ -39209,8 +39718,8 @@ def _emit_mma_pipeline(
                 prefix.append(
                     statement_from_string(
                         f"{tma_pipeline_tx_count} = "
-                        f"({'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_a_layout + ')' + (' * ' + str(tcgen05_a_stage_copies) if tcgen05_a_stage_copies > 1 else '') if plan.tcgen05_use_tma_a and not plan.tcgen05_cp_async_a and not grouped_cpasync_a and prologue_side not in ('A', 'AB') else '0'} + "
-                        f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' + (' * ' + str(plan.tcgen05_n_subtile_count) if plan.tcgen05_n_subtile_count > 1 else '') if plan.tcgen05_use_tma_b and not grouped_cpasync_b and not grouped_gather4_b and prologue_side not in ('B', 'AB') else '0'})"
+                        f"({'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_a_layout + ')' + (' * ' + str(tcgen05_a_stage_copies) if tcgen05_a_stage_copies > 1 else '') if plan.tcgen05_use_tma_a and not skip_tma_a_partition and prologue_side not in ('A', 'AB') else '0'} + "
+                        f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' + (' * ' + str(plan.tcgen05_n_subtile_count) if plan.tcgen05_n_subtile_count > 1 else '') if plan.tcgen05_use_tma_b and not skip_tma_b_partition and prologue_side not in ('B', 'AB') else '0'})"
                         + (
                             f" * cute.size({plan.tiled_mma}.thr_id.shape)"
                             if plan.tcgen05_is_two_cta
@@ -39968,6 +40477,7 @@ def _emit_mma_pipeline(
                 tcgen05_cpa_plan = Tcgen05CpAsyncAPlan(
                     layout=plan.tcgen05_cp_async_a_layout,
                     a_tensor=plan.lhs_arg_name,
+                    shifted_root=plan.shifted_root,
                     smem_as=(
                         (smem_a, smem_a2)
                         if plan.tcgen05_m_subtile_count > 1
@@ -40118,8 +40628,8 @@ def _emit_mma_pipeline(
                             )
                             else ""
                         ),
-                        cp_async_a=plan.tcgen05_cp_async_a or grouped_cpasync_a,
-                        cp_async_b=grouped_cpasync_b,
+                        cp_async_a=skip_tma_a_partition,
+                        cp_async_b=copy_b_without_tma,
                         gather4_b_src_fn=grouped_gather4_b_src_fn,
                         member_b=_tcgen05_member_copies(
                             None if member_varies_a else tcgen05_members
@@ -40947,13 +41457,46 @@ def _emit_mma_pipeline(
                 f"and _gm < cutlass.Int32({plan.m_size}) "
                 f"and _gk < cutlass.Int32({plan.k_total_size})"
             )
+        if plan.shifted_root:
+            scalar_load_a_guard = f"0 <= _gm and {scalar_load_a_guard}"
+        # A shifted contiguous axis can leave a TMA box unaligned.
+        # Stage on the four epilogue warps before their output work.
+        # Adjacent lanes read adjacent halfwords. Unroll a group of
+        # copies to keep several loads in flight per thread.
+        shifted_copy = (
+            plan.mma_impl == "tcgen05"
+            and plan.shifted_root
+            and not plan.tcgen05_use_tma
+        )
+        if shifted_copy:
+            assert warp_idx is not None and lane_idx is not None
+            load_thread_count = 128
+            load_guard = f"{warp_idx} < cutlass.Int32(4)"
+            mma_copy_linear = f"{warp_idx} * cutlass.Int32(32) + {lane_idx}"
+
+        def copy_loop(rows: int) -> str:
+            if shifted_copy:
+                trips = (rows * plan.bk + load_thread_count - 1) // load_thread_count
+                return f"cutlass.range({trips}, unroll={min(16, trips)})"
+            return f"range(({rows * plan.bk} + {load_thread_count} - 1) // {load_thread_count})"
+
+        def copy_coordinates(rows: int, contiguous_rows: bool) -> str:
+            if shifted_copy and contiguous_rows:
+                return (
+                    f"            _row = _flat % cutlass.Int32({rows})\n"
+                    f"            _col = _flat // cutlass.Int32({rows})\n"
+                )
+            return (
+                f"            _row = _flat // cutlass.Int32({plan.bk})\n"
+                f"            _col = _flat % cutlass.Int32({plan.bk})\n"
+            )
+
         scalar_load_a = statement_from_string(
             f"if {load_guard}:\n"
-            f"    for _load_i in range(({plan.bm * plan.bk} + {load_thread_count} - 1) // {load_thread_count}):\n"
+            f"    for _load_i in {copy_loop(plan.bm)}:\n"
             f"        _flat = {mma_copy_linear} + cutlass.Int32(_load_i) * cutlass.Int32({load_thread_count})\n"
             f"        if _flat < cutlass.Int32({plan.bm * plan.bk}):\n"
-            f"            _row = _flat // cutlass.Int32({plan.bk})\n"
-            f"            _col = _flat % cutlass.Int32({plan.bk})\n"
+            f"{copy_coordinates(plan.bm, plan.lhs_operand.matrix_major == 'col')}"
             f"{scalar_load_a_row_setup}"
             f"            _gk = {plan.k_offset_var} + _col\n"
             f"            {smem_a_store} = ("
@@ -40963,19 +41506,86 @@ def _emit_mma_pipeline(
         )
         scalar_load_b = statement_from_string(
             f"if {load_guard}:\n"
-            f"    for _load_i in range(({plan.bn * plan.bk} + {load_thread_count} - 1) // {load_thread_count}):\n"
+            f"    for _load_i in {copy_loop(plan.bn)}:\n"
             f"        _flat = {mma_copy_linear} + cutlass.Int32(_load_i) * cutlass.Int32({load_thread_count})\n"
             f"        if _flat < cutlass.Int32({plan.bn * plan.bk}):\n"
-            f"            _row = _flat // cutlass.Int32({plan.bk})\n"
-            f"            _col = _flat % cutlass.Int32({plan.bk})\n"
+            f"{copy_coordinates(plan.bn, plan.rhs_operand.matrix_major == 'row')}"
             f"            _gn = {_b_row_offset(plan)} + _row\n"
             f"            _gk = {plan.k_offset_var} + _col\n"
             f"            {smem_b_store} = ("
             f"{plan.rhs_gmem_access('_gk', '_gn')} "
-            f"if _gn < cutlass.Int32({plan.n_size}) "
+            f"if {'0 <= _gn and ' if plan.shifted_root else ''}_gn < cutlass.Int32({plan.n_size}) "
             f"and _gk < cutlass.Int32({plan.k_total_size}) "
             f"else {plan.input_dtype_str}(0.0))"
         )
+        if shifted_copy:
+
+            def stage_shifted(
+                rows: int,
+                off: str,
+                end: object,
+                index: str,
+                access: str,
+                target: str,
+                contiguous: bool,
+                fallback: ast.stmt,
+            ) -> ast.stmt:
+                elements = rows * plan.bk
+                if elements % load_thread_count:
+                    return fallback
+                trips = elements // load_thread_count
+                group = min(16, trips)
+                if trips % group:
+                    return fallback
+                k = plan.k_offset_var
+                reg = df.new_var("shifted_values")
+                setup = (
+                    f"_flat = {mma_copy_linear} + (_base + cutlass.Int32(_i)) * cutlass.Int32({load_thread_count})\n"
+                    + textwrap.dedent(copy_coordinates(rows, contiguous))
+                )
+                glob = setup + f"{index} = {off} + _row\n_gk = {k} + _col\n"
+                guard = (
+                    f"0 <= {index} and {index} < cutlass.Int32({end}) "
+                    f"and 0 <= _gk and _gk < cutlass.Int32({plan.k_total_size})"
+                )
+                return statement_from_string(
+                    f"if {load_guard}:\n"
+                    f"    {reg} = cute.make_rmem_tensor(({group},), {plan.input_dtype_str})\n"
+                    f"    for _base in cutlass.range(0, {trips}, {group}, unroll=1):\n"
+                    f"        if 0 <= {off} and {off} <= cutlass.Int32({end}) - {rows} and 0 <= {k} and {k} <= cutlass.Int32({plan.k_total_size}) - {plan.bk}:\n"
+                    f"            for _i in cutlass.range_constexpr({group}):\n"
+                    + textwrap.indent(glob + f"{reg}[_i] = {access}\n", " " * 16)
+                    + "        else:\n"
+                    f"            for _i in cutlass.range_constexpr({group}):\n"
+                    + textwrap.indent(
+                        glob
+                        + f"{reg}[_i] = {access} if {guard} else {plan.input_dtype_str}(0.0)\n",
+                        " " * 16,
+                    )
+                    + f"        for _i in cutlass.range_constexpr({group}):\n"
+                    + textwrap.indent(setup + f"{target} = {reg}[_i]\n", " " * 12)
+                )
+
+            scalar_load_a = stage_shifted(
+                plan.bm,
+                plan.m_offset_var,
+                plan.m_size,
+                "_gm",
+                plan.lhs_gmem_access("_gm", "_gk"),
+                smem_a_store,
+                plan.lhs_operand.matrix_major == "col",
+                scalar_load_a,
+            )
+            scalar_load_b = stage_shifted(
+                plan.bn,
+                _b_row_offset(plan),
+                plan.n_size,
+                "_gn",
+                plan.rhs_gmem_access("_gk", "_gn"),
+                smem_b_store,
+                plan.rhs_operand.matrix_major == "row",
+                scalar_load_b,
+            )
         scalar_smem_sync = None
         if (
             plan.mma_impl == "tcgen05"
@@ -41037,8 +41647,8 @@ def _emit_mma_pipeline(
                     tcgen05_members if member_varies_a else None
                 ),
                 member_select=_tcgen05_member_select(df, plan),
-                cp_async_a=tcgen05_cpa_plan is not None or grouped_cpasync_a,
-                cp_async_b=grouped_cpasync_b,
+                cp_async_a=skip_tma_a_partition,
+                cp_async_b=copy_b_without_tma,
                 gather4_b_src_fn=grouped_gather4_b_src_fn,
                 cp_async_a_wait=(
                     tcgen05_cpa_plan.consumer_wait_line(tma_consumer_state)
@@ -42032,7 +42642,7 @@ def _emit_mma_pipeline(
                             emitted.per_tile.extend(p_coop_fwd_stmts)
                             emitted.prologue_coop_fwd_role.extend(p_coop_fwd_stmts)
                 else:
-                    if plan.tcgen05_flat_edge_tma:
+                    if plan.tcgen05_flat_edge_tma or plan.shifted_root:
                         # Ragged flat tiles: the next stage exists whenever
                         # its K offset is inside K (TMA zero-fills the rest).
                         next_full_tile_src = _tcgen05_tma_tile_predicate(
@@ -42077,6 +42687,37 @@ def _emit_mma_pipeline(
                             tma_kloop_args
                         )
                         cg.add_statement(pipeline_producer_stmt)
+                        if (shift := plan.shifted_operand) is not None:
+                            # Epi warps advance their own producer state in
+                            # the shared K loop, independently of the TMA
+                            # warp's warmup and lookahead.
+                            assert epi_active is not None and epi_tidx is not None
+                            if shift.side == "A":
+                                tensor, stage = plan.lhs_arg_name, smem_a_mma
+                                start, extent, tile = (
+                                    plan.m_offset_var,
+                                    plan.m_size,
+                                    plan.bm,
+                                )
+                            else:
+                                tensor, stage = plan.rhs_arg_name, smem_b_mma
+                                start, extent, tile = (
+                                    plan.n_offset_var,
+                                    plan.n_size,
+                                    plan.bn,
+                                )
+                            cg.add_statement(
+                                statement_from_string(
+                                    f"if {epi_active}:\n"
+                                    f"    {prologue_runtime(df)}.copy_shifted_operand("
+                                    f"{tensor}, {stage}, {tma_pipeline}, {tma_producer_state}, "
+                                    f"{epi_tidx}, cutlass.Int64({start}), cutlass.Int64({plan.k_offset_var}), "
+                                    f"{extent}, {tile}, {plan.bk}, {shift.k_stride}, {shift.residue})\n"
+                                    + emit_pipeline_advance(
+                                        tma_producer_state, indent="    "
+                                    )
+                                )
+                            )
                         if tcgen05_cpa_plan is not None:
                             # The epilogue warps refill the stage the MMA
                             # releases with A's k-block ``ab_stages`` ahead.
@@ -42701,10 +43342,11 @@ def _emit_mma_pipeline(
         # never reads them, and the full tile after it would read those as its
         # own.
         tcgen05_epi_tma_cross_tile = (
-            plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            issue_epi_tma
             and plan.tcgen05_subtile_count == 1
             and plan.tcgen05_static_output_tiles
             and not tcgen05_partial_output_tma_store
+            and not tcgen05_tma_store_full_tiles_only
             and not tcgen05_last_tile_staging
             and plan.tcgen05_use_role_local_epi
             and plan.tcgen05_pid_is_persistent
@@ -42872,10 +43514,16 @@ def _emit_mma_pipeline(
                 explicit_epi_tile_m=tcgen05_explicit_epi_tile_m,
                 explicit_epi_tile_n=tcgen05_explicit_epi_tile_n,
                 explicit_d_store_box_n=tcgen05_explicit_d_store_box_n,
+                shifted_root=plan.shifted_root,
+                contiguous_output_begin=plan.contiguous_output_begin,
                 segment_store_m_offset=segment_store_m_offset,
                 segment_store_start=segment_store_start,
                 segment_store_actual_m=segment_store_actual_m,
                 segment_store_valid_m_bound=segment_store_valid_m_bound,
+                segment_store_uses_load_mask=(
+                    plan.rhs_rank3_grouped_proof is not None
+                    and _worklist_store_uses_load_mask(plan.rhs_rank3_grouped_proof)
+                ),
                 segment_store_node=segment_store_node,
                 segment_store_row_index=segment_store_row_index,
                 segment_store_valid_m=segment_store_valid_m,

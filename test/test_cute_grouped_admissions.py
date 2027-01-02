@@ -2258,21 +2258,9 @@ def test_ring_beside_a_statement_is_refused_where_it_is_compiled(model: str) -> 
 
 @pytest.mark.parametrize("model", MODELS)
 def test_ring_over_a_store_under_the_loads_mask_is_refused(model: str) -> None:
-    """A worklist over a table of records whose store has the mask of its
-    loads stores zero into the rows between the rows that a record loads
-    and its extent, at every N,M depth it had (KNOWN_GAPS.md,
-    ``cute-segment-worklist-zero-fills-unloaded-rows``). It is given no
-    depth beyond them: normalization refuses the ring past seven stages by
-    the bind's fact, a config that reaches the planner without that fact
-    meets the same refusal there, from the graphs, and no seed and no
-    default of the bind carries such a ring. Nothing else that is added
-    reaches such a kernel: the reopened row tile, the M,N worklists,
-    ``retire_idle``, the guarded output and the flat warp fields each ask a
-    layout that the device reads. Seven stages compile as before. A store
-    with a mask of its own takes its extent from the table and stores its
-    rows alone: the bind of
-    ``test_host_worklist_keeps_its_default_into_a_view_of_a_host_selection``
-    has no such fact, and takes the ring there."""
+    """Preserve the seven-stage cap for records sharing the load mask,
+    both at normalization and at codegen. A separate store mask still
+    admits the deeper ring."""
     ring = helion.Config.from_dict(dict(ADMISSIONS["host ring"]))
     with _model(model):
         bound = _bind(
@@ -2283,7 +2271,7 @@ def test_ring_over_a_store_under_the_loads_mask_is_refused(model: str) -> None:
         )
         spec = bound.config_spec
         state = spec.tcgen05
-        assert state.grouped_worklist_stores_unloaded_rows
+        assert state.grouped_worklist_store_uses_load_mask
         assert state.grouped_worklist_owns_every_write
         assert state.grouped_worklist_index_reach_proven
         assert not state.grouped_device_worklist_supported
@@ -2298,7 +2286,7 @@ def test_ring_over_a_store_under_the_loads_mask_is_refused(model: str) -> None:
         with pytest.raises(InvalidConfig, match=REFUSALS["masked"][1]):
             spec.normalize(ring)
         with (
-            patch.object(state, "grouped_worklist_stores_unloaded_rows", False),
+            patch.object(state, "grouped_worklist_store_uses_load_mask", False),
             pytest.raises(BackendUnsupported, match=REFUSALS["masked"][1]),
         ):
             bound.to_code(spec.normalized_config(ring))
@@ -2308,7 +2296,7 @@ def test_ring_over_a_store_under_the_loads_mask_is_refused(model: str) -> None:
         )
         assert _is_worklist(bound.to_code(spec.normalized_config(seven)))
         own_mask = _bound("host worklist", model)
-        assert not own_mask.config_spec.tcgen05.grouped_worklist_stores_unloaded_rows
+        assert not own_mask.config_spec.tcgen05.grouped_worklist_store_uses_load_mask
 
 
 @pytest.mark.parametrize("model", MODELS)

@@ -296,9 +296,8 @@ def tcgen05_shape_rejected(
         # on. GB300, bf16, M x N x K, us, before any search:
         #     1 x 32 x 4096   498 -> 6.15      8 x 8 x 80   12.0 -> 1.7
         # Where the epilogue reduces the tile, or beside other products, it only pays for
-        # longer rows and for many matrices. The pipeline takes a tile by its index, so that
-        # a loop that starts elsewhere keeps the lowering that it had (KNOWN_GAPS.md,
-        # cute-tcgen05-gemm-misaddresses-offset-roots).
+        # longer rows and for many matrices. The short-row heuristic for a
+        # single product applies only to zero-based loops.
         rows_rejected = m < 1 or (
             m < 64
             and (
@@ -1917,12 +1916,11 @@ def tcgen05_tf32_layout_supported(lhs: str | None, rhs: str | None) -> bool:
 
     or a split K that needs the TMA pipeline.
 
-    A kernel with a loop that starts behind 0, or with an ``if``, loads no A by columns
-    (``CuteTcgen05Config.plain_loops``).  The pipeline would drop the start
-    of the loop inside a tile, and has no persistent schedule under the ``if``
-    (KNOWN_GAPS.md, cute-tcgen05-gemm-misaddresses-offset-roots and
-    cute-persistent-tcgen05-contraction-under-an-if).  The lowering that computed
-    these products before TMA loaded their A handles both."""
+    Keep the existing lowering for column-major A outside
+    ``CuteTcgen05Config.plain_loops``.  The offset support for plain GEMMs
+    does not establish that every loop starts at zero, including the K loop.
+    A contraction under an ``if`` still has no persistent schedule
+    (KNOWN_GAPS.md, cute-persistent-tcgen05-contraction-under-an-if)."""
     return rhs in ("row", "col") and (
         lhs == "row"
         or (

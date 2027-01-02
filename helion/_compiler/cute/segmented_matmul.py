@@ -10,7 +10,9 @@ Two source shapes reach that segment tile space:
 * the per-group tile loop: ``for g in hl.grid(G)`` loading the group's start
   and end offsets, and under ``if M_g != 0`` a ``for tile_m, tile_n in
   hl.tile([M_g, N])`` with the contraction over ``lhs[start + tile_m.index,
-  tile_k]`` and the store to the same rows;
+  tile_k]`` and the store to the same rows. With uint32 tile indices
+  and int64 offsets the narrowed interval can wrap through zero. Mask
+  physical rows by their unsigned distance from the group's start.
 * the hand-rolled persistent worklist (TritonBench's variant): ``for w in
   hl.grid(num_sms)`` around that group loop, whose branch counts the group's
   ``BLOCK_M x BLOCK_N`` tiles, walks them either with ``for t in
@@ -29,6 +31,11 @@ Two source shapes reach that segment tile space:
   (the two ``register_block_size`` tiles, any positive ``group_m`` tunable,
   and tile-count helpers derived from them — the grouped scheduler brings its
   own tiles), and emits the same segment tile space as for the first shape.
+  An unsigned arange can wrap in the padding and visit additional rows
+  near zero. A block spanning the entire type visits every row below
+  the narrowed end. A partial wrap can require two intervals. In that
+  case keep the source's row block maximum (the reference-mode width)
+  and mask physical rows in the normalized loop.
   Of these, only the strided grid in the row- or column-fastest order, with
   its tile counts written out by ``//`` in the loop, is rewritten whatever
   the width of the offsets; the other forms are where the offsets are no
@@ -40,6 +47,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 
 import torch
@@ -48,9 +56,12 @@ from ... import language as hl
 from ... import runtime
 from ..._utils import cdiv
 from ..ast_extension import ExtendedAST
+from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import _symint_free_symbols
 from ._ast_pass_utils import name_assignment
+from .fragment_reshape import _applied
 from .full_slice_matmul import _bound_names
 from .full_slice_matmul import _global_reference
 from .full_slice_matmul import _global_value
@@ -246,6 +257,7 @@ class _SegmentedMatmul:
     column_tile: str
     contraction_tile: str
     start: str
+    end: str
     extent: str
     lhs: str
     rhs: str
@@ -256,14 +268,12 @@ class _SegmentedMatmul:
     reduction: ast.For
     lhs_load: ast.Subscript
     store_value: ast.expr
-    # Prelude statements the rewrite deletes: the worklist shape's block-size
-    # registrations, which only its schedule indexed with.
+    # Prelude statements used only by the original schedule.
     removed: tuple[ast.stmt, ...] = ()
-    # ``arange_rows``: the source adds a group's start to an ``hl.arange``
-    # (the worklist) where the per-group tile loop adds it to a tile's index.
-    # ``extended``: a worklist in a form other than the strided one. Both
-    # are read by ``_admits_offsets_width``.
-    arange_rows: bool = False
+    # The registered row block in the worklist's ``hl.arange(BLOCK_M)``.
+    # A per-group tile loop instead adds the start to a tile's index.
+    arange_block: str | None = None
+    # A worklist in a form other than the strided one.
     extended: bool = False
 
 
@@ -275,6 +285,7 @@ class _Segments:
 
     group: str
     start: str
+    end: str
     extent: str
     offsets: str
     prefix: tuple[ast.stmt, ...]
@@ -356,7 +367,9 @@ def _match_segments(
         and prefix_names.index(end) < prefix_names.index(extent)
     ):
         return None
-    return _Segments(group, start, extent, offsets, tuple(grid.body[:-1]), condition)
+    return _Segments(
+        group, start, end, extent, offsets, tuple(grid.body[:-1]), condition
+    )
 
 
 def _operands_admit(
@@ -535,6 +548,7 @@ def _match(
         column,
         contraction,
         start,
+        segments.end,
         extent,
         lhs,
         rhs,
@@ -1100,6 +1114,7 @@ def _match_worklist(
         column_tile,
         contraction,
         segments.start,
+        segments.end,
         segments.extent,
         lhs,
         rhs,
@@ -1111,7 +1126,7 @@ def _match_worklist(
         cast("ast.Subscript", lhs_statement.value),
         convert,
         removed,
-        arange_rows=True,
+        arange_block=block_m,
         # Beyond the strided worklist: a stepped grid, the L2-grouped order,
         # ``helion.cdiv`` or ``torch.clamp`` in the schedule, or a prelude
         # statement of the schedule other than a block-size registration (a
@@ -1125,37 +1140,23 @@ def _match_worklist(
     )
 
 
+def _source_row_dtype(matched: _SegmentedMatmul) -> torch.dtype:
+    env = CompileEnvironment.current()
+    if matched.arange_block is not None:
+        return env.index_dtype
+    return env.backend.tile_index_dtype(env.index_dtype)
+
+
 def _admits_offsets_width(
     host: HostFunction,
     matched: _SegmentedMatmul,
     prelude: list[ast.stmt],
     local_names: set[str],
 ) -> bool:
-    """Whether ``matched`` is rewritten at the width of its offsets.
-
-    ``normalize_segmented_matmuls`` clamps a group's start and extent in the
-    offsets' type. The source adds a start to row indices in the indices'
-    type, so offsets wider than the row indices meet them as their low bits,
-    where the clamps drop the rows of a start that is negative in the wider
-    type (KNOWN_GAPS.md, ``cute-segmented-matmul-clamps-wide-offsets``). The
-    row indices are a tile's index for the per-group tile loop, of the
-    backend's tile index type (at least 32 bits on CuTe), and an
-    ``hl.arange`` for the worklist, of the kernel's index type: int64
-    offsets are wider than either under a 32-bit index type, and int32
-    offsets are wider than the worklist's rows under ``index_dtype`` int16
-    or int8. That gap is of the per-group tile loop and of the strided
-    worklist. The worklist's other forms (``_SegmentedMatmul.extended``) and
-    a prelude that calls ``helion.cdiv`` are rewritten only where the
-    offsets are no wider than the row indices: elsewhere they keep the
-    generic lowering, which narrows as the source does."""
-    env = CompileEnvironment.current()
+    """Keep the existing admission boundary for extended schedules and cdiv."""
     offsets = host.params.arguments[matched.offsets]
     assert isinstance(offsets, torch.Tensor)
-    rows = (
-        env.index_dtype
-        if matched.arange_rows
-        else env.backend.tile_index_dtype(env.index_dtype)
-    )
+    rows = _source_row_dtype(matched)
     if offsets.dtype.itemsize <= rows.itemsize:
         return True
     return not (
@@ -1167,6 +1168,70 @@ def _admits_offsets_width(
             for node in ast.walk(statement)
         )
     )
+
+
+def _arange_padding(
+    host: HostFunction,
+    matched: _SegmentedMatmul,
+    aliases: dict[str, ast.expr],
+    local_names: set[str],
+) -> Literal["none", "partial", "full"]:
+    """Which extra rows can pass the source's mask after unsigned wrap?
+
+    The last unpadded lane of a nonempty group visits the narrowed end
+    minus one (unless that end is zero and no row passes). Thus for an
+    in-bounds source the end is at most the height of the input. At most
+    BLOCK_M - 1 more lanes follow. Both the height and the block fit a
+    signed 64-bit size, so they cannot wrap a uint64 arange.
+    """
+    rows = _source_row_dtype(matched)
+    if matched.arange_block is None or rows.is_signed or rows is torch.uint64:
+        return "none"
+    registration = aliases.get(matched.arange_block)
+    if not isinstance(registration, ast.Call) or not registration.args:
+        return "partial"
+    env = CompileEnvironment.current()
+    inputs = {
+        name: arg
+        for name, arg in host.params.arguments.items()
+        if isinstance(arg, torch.Tensor)
+    }
+
+    def size(value: int | torch.SymInt) -> int | None:
+        if isinstance(value, torch.SymInt):
+            if not value.node.has_hint():
+                return None
+            # A different input size may need a different mask on the next
+            # bind. Key it as the grouped planner does for its static sizes.
+            env.specialized_vars.update(_symint_free_symbols(value))
+        return env.size_hint(value)
+
+    def bound(node: ast.expr) -> int | None:
+        node = _resolve(node, aliases)
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.BinOp):
+            return _applied(node.op, bound(node.left), bound(node.right))
+        dim = _tensor_dimension(node, set(inputs))
+        if dim is not None and dim[1] is not None:
+            return size(inputs[dim[0]].size(dim[1]))
+        value = (
+            host.constexpr_args[node.id]
+            if isinstance(node, ast.Name) and node.id in host.constexpr_args
+            else _global_value(node, host, local_names)
+        )
+        return value if type(value) is int else None
+
+    maximum = bound(registration.args[-1])
+    width = 1 << (8 * rows.itemsize)
+    if maximum is not None and maximum >= width and rows.itemsize < 4:
+        # Every nonempty group visits the entire range at least once.
+        # For uint8 and uint16 its length fits either signed layout.
+        return "full"
+    height = size(inputs[matched.lhs].size(0))
+    if maximum is not None and height is not None and height + maximum - 1 <= width:
+        return "none"
+    return "partial"
 
 
 def normalize_segmented_matmuls(host: HostFunction) -> bool:
@@ -1265,8 +1330,6 @@ def normalize_segmented_matmuls(host: HostFunction) -> bool:
         ):
             return False
         group_tile = fresh("_helion_segment_group")
-        clipped_start = fresh("_helion_segment_start")
-        clipped_extent = fresh("_helion_segment_extent")
         row_index = fresh("_helion_segment_row")
         valid = fresh("_helion_segment_valid")
         replacement = statement_from_string(
@@ -1279,28 +1342,178 @@ def normalize_segmented_matmuls(host: HostFunction) -> bool:
             tile=tile,
         )
         assert isinstance(replacement, ast.For)
-        start_statement = statement_from_string(
-            f"{clipped_start} = {{clamp_min}}({matched.start}, 0)",
-            clamp_min=clamp_min,
-        )
-        # Drop the negative-index prefix before limiting local M to A.size(0).
-        # Clamp the original signed extent first, preserving its integer
-        # subtraction and empty-range semantics even when that subtraction
-        # wraps. The remaining addition combines nonnegative and nonpositive
-        # values, so it cannot overflow.
-        extent_statement = statement_from_string(
-            f"{clipped_extent} = {{clamp_min}}("
-            f"{{clamp_min}}({matched.extent}, 0) + "
-            f"{{clamp_max}}({matched.start}, 0), 0)",
-            clamp_min=clamp_min,
-            clamp_max=clamp_max,
-        )
-        row_statement = statement_from_string(
-            f"{row_index} = {clipped_start} + {matched.row_tile}.index"
-        )
-        mask_statement = statement_from_string(
-            f"{valid} = {matched.row_tile}.index < {clipped_extent}"
-        )
+        offsets = host.params.arguments[matched.offsets]
+        assert isinstance(offsets, torch.Tensor)
+        rows = _source_row_dtype(matched)
+        padding = _arange_padding(host, matched, aliases, local_names)
+        if padding == "partial":
+            # The index type caps lhs.numel(). With ordinary source
+            # blocks a wrap requires K <= 1. Keep the singleton axes the
+            # grouped plan would have specialized for its generic kernel.
+            for name in (matched.lhs, matched.rhs):
+                size = cast("torch.Tensor", host.params.arguments[name]).size(1)
+                if (
+                    isinstance(size, torch.SymInt)
+                    and size.node.has_hint()
+                    and env.size_hint(size) == 1
+                ):
+                    env.is_singleton_size(size)
+        block = matched.arange_block
+        uint32_from_int64 = rows is torch.uint32 and offsets.dtype is torch.int64
+        if padding == "partial" or (block is None and uint32_from_int64):
+            row_type = _global_reference(rows, host, local_names)
+            wide = (
+                expr_from_string(f"{matched.offsets}.dtype")
+                if block is None
+                else _global_reference(torch.int64, host, local_names)
+            )
+            if row_type is None or wide is None:
+                return False
+            # Visit each physical row once. Its unsigned distance from the
+            # start is the first source lane that names it. Widen both
+            # residues before subtracting and comparing in signed arithmetic.
+            distance = fresh("_helion_segment_distance")
+            row_statements = [
+                statement_from_string(f"{row_index} = {matched.row_tile}.index"),
+                statement_from_string(
+                    f"{distance} = ({row_index}.to({{wide}}) - {matched.start}.to({{rows}})"
+                    ".to({wide})).to({rows}).to({wide})",
+                    wide=wide,
+                    rows=row_type,
+                ),
+            ]
+            if block is None:
+                # A nested tile visits exactly the narrowed nonnegative
+                # count. Clipping by M - start in uint32 would itself wrap
+                # for a start beyond M and authorize out-of-bounds stores.
+                row_statements.append(
+                    statement_from_string(
+                        f"{valid} = {distance} < {{clamp_min}}({matched.extent}, 0)"
+                        ".to({rows}).to({wide})",
+                        clamp_min=clamp_min,
+                        rows=row_type,
+                        wide=wide,
+                    )
+                )
+            else:
+                # An arange also visits the last tile's padding, subject
+                # to the comparison with the narrowed end.
+                count = fresh("_helion_segment_tiles")
+                row_statements.extend(
+                    [
+                        statement_from_string(
+                            f"{count} = ({{clamp_min}}({matched.extent}, 0) + {block} - 1) // {block}",
+                            clamp_min=clamp_min,
+                        ),
+                        statement_from_string(
+                            f"{valid} = ({row_index}.to({{wide}}) < {matched.end}.to({{rows}}).to({{wide}}))"
+                            f" & ({distance} < {count}.to({{wide}}) * {block})",
+                            wide=wide,
+                            rows=row_type,
+                        ),
+                    ]
+                )
+        else:
+            clipped_start = fresh("_helion_segment_start")
+            clipped_extent = fresh("_helion_segment_extent")
+            start = matched.start
+            extent = matched.extent
+            conversions: list[ast.stmt] = []
+            if offsets.dtype.itemsize > rows.itemsize:
+                row_type = _global_reference(rows, host, local_names)
+                if row_type is None:
+                    return False
+                start = fresh("_helion_segment_origin")
+                if matched.arange_block is not None:
+                    if padding == "full":
+                        extent = fresh("_helion_segment_span")
+                        conversions.append(
+                            statement_from_string(
+                                f"{extent} = {{clamp_max}}({{clamp_min}}({matched.extent}, 0), 1)"
+                                f" * {1 << (8 * rows.itemsize)}",
+                                clamp_min=clamp_min,
+                                clamp_max=clamp_max,
+                            )
+                        )
+                    # The strided schedule counts tiles in the offsets' type,
+                    # but compares its row vector with the *narrowed end*.
+                    # The unpadded rows below that end form one interval.
+                    # Clamp before subtracting to avoid signed underflow.
+                    conversions.append(
+                        statement_from_string(
+                            f"{start} = {{clamp_min}}({matched.end}.to({{rows}}).to("
+                            f"{matched.offsets}.dtype), 0) - {{clamp_min}}({extent}, 0)",
+                            rows=row_type,
+                            clamp_min=clamp_min,
+                        )
+                    )
+                else:
+                    # A nested tile loop takes its range and adds its start
+                    # in the tile index type. Subtract in the original type
+                    # and keep an empty group empty before narrowing the range.
+                    extent = fresh("_helion_segment_count")
+                    conversions.extend(
+                        [
+                            statement_from_string(
+                                f"{start} = {matched.start}.to({{rows}})", rows=row_type
+                            ),
+                            statement_from_string(
+                                f"{extent} = {{clamp_min}}({matched.extent}, 0).to({{rows}})",
+                                clamp_min=clamp_min,
+                                rows=row_type,
+                            ),
+                        ]
+                    )
+            start_statement = statement_from_string(
+                f"{clipped_start} = {{clamp_min}}({start}, 0)",
+                clamp_min=clamp_min,
+            )
+            # Drop the negative-index prefix before limiting local M to A.size(0).
+            # The sum of nonnegative and nonpositive values cannot overflow.
+            extent_statement = statement_from_string(
+                f"{clipped_extent} = {{clamp_min}}("
+                f"{{clamp_min}}({extent}, 0) + "
+                f"{{clamp_max}}({start}, 0), 0)",
+                clamp_min=clamp_min,
+                clamp_max=clamp_max,
+            )
+            # The generic store may only check the local row. Bound its
+            # length before adding the origin, which could otherwise wrap a
+            # signed index or carry the store beyond the last output row.
+            minimum = _global_reference(torch.minimum, host, local_names)
+            if minimum is None:
+                return False
+            limit = fresh("_helion_segment_limit")
+            remaining_start = clipped_start
+            remaining_extent = clipped_extent
+            if rows is torch.int64 and offsets.dtype is torch.int32:
+                # The row count can be wider than the offsets.
+                remaining_start += f".to({matched.row_tile}.index.dtype)"
+                remaining_extent += f".to({matched.row_tile}.index.dtype)"
+            remaining = f"{matched.lhs}.size(0) - {remaining_start}"
+            if not env.backend.tile_index_dtype(env.index_dtype).is_signed:
+                # A negative limit would become a large unsigned value in
+                # the comparison and authorize stores past the allocation.
+                remaining = f"{{clamp_min}}({remaining}, 0)"
+            bound_statement = statement_from_string(
+                f"{limit} = {{minimum}}({remaining_extent}, {remaining})",
+                minimum=minimum,
+                clamp_min=clamp_min,
+            )
+            row_statement = statement_from_string(
+                f"{row_index} = {clipped_start} + {matched.row_tile}.index"
+            )
+            mask_statement = statement_from_string(
+                f"{valid} = {matched.row_tile}.index < {limit}"
+            )
+            row_statements = [
+                *conversions,
+                start_statement,
+                extent_statement,
+                bound_statement,
+                row_statement,
+                mask_statement,
+            ]
         load_statement = statement_from_string(
             f"_ = {{load}}({matched.lhs}, [{row_index}, {matched.contraction_tile}], "
             f"extra_mask={valid}[:, None])",
@@ -1322,15 +1535,34 @@ def normalize_segmented_matmuls(host: HostFunction) -> bool:
         replacement.body = [
             replacement.body[0],
             *matched.prefix,
-            start_statement,
-            extent_statement,
-            row_statement,
-            mask_statement,
+            *row_statements,
             matched.initialize,
             matched.reduction,
             finish,
         ]
+    # These forms previously advertised the grouped search surface.
+    # Uint32 worklists and unit-K contractions could not run it, but
+    # their saved generic configs can still carry its inert defaults.
+    if padding == "partial" or uint32_from_int64:
+        lhs = cast("torch.Tensor", host.params.arguments[matched.lhs])
+        env.config_spec.tcgen05.unsigned_segment_fallback = (
+            "grouped"
+            if rows is torch.uint16 and not env.known_equal(lhs.size(1), 1)
+            else "generic"
+        )
     host.body[host.body.index(root)] = replacement
-    for statement in matched.removed:
-        host.body.remove(statement)
+    # Preserve the original binding point even if a name used by the
+    # registration is later rebound. Only its maximum determines padding.
+    needed = {matched.arange_block} if padding == "partial" else set()
+    for statement in reversed(matched.removed):
+        assigned = name_assignment(statement)
+        assert assigned is not None
+        name, value = assigned
+        if name not in needed:
+            host.body.remove(statement)
+            continue
+        if name in registered:
+            assert isinstance(statement, ast.Assign) and isinstance(value, ast.Call)
+            value = statement.value = value.args[-1]
+        needed.update(_names(value, ast.Load))
     return True

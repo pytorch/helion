@@ -143,18 +143,6 @@ def _dag_used_leaves(
     return used
 
 
-def _or_first(index: str, size: int) -> str:
-    """``index``, or 0 past the end: ``bias[select_(row < 4301, row, 0)]``.
-
-    The two values of a select have one type. With HELION_INDEX_DTYPE=int64 a row is an
-    Int64, but an Int32 if one tile has all rows, so both convert."""
-    integer = CompileEnvironment.current().index_type()
-    return (
-        f"cutlass.select_({index} < cutlass.Int32({size}), "
-        f"{integer}({index}), {integer}(0))"
-    )
-
-
 def _emit_aux_leaf_loads(
     state: CodegenState,
     plan: Tcgen05StagedEpilogue,
@@ -165,6 +153,7 @@ def _emit_aux_leaf_loads(
     is_lanes: bool,
     row_guard_needed: bool,
     col_guard_needed: bool,
+    shifted_root: bool,
     m_size: int,
     n_size: int,
     prelude_lines: list[str],
@@ -181,6 +170,17 @@ def _emit_aux_leaf_loads(
     coordinates are exact across 1-CTA, 2-CTA, ``thread``, ``warp_pair``,
     and ``lanes`` ownership without hand-rolled index arithmetic.
     """
+
+    def _or_first(index: str, size: int) -> str:
+        """Use element zero for a lane outside the operand. Both arms of
+        the select need the same type even if a one-tile axis folds to Int32.
+        """
+        integer = CompileEnvironment.current().index_type()
+        valid = f"{index} < cutlass.Int32({size})"
+        if shifted_root:
+            valid = f"({valid}) & ({index} >= 0)"
+        return f"cutlass.select_({valid}, {integer}({index}), {integer}(0))"
+
     df = state.device_function
     c_tile = (
         (epi_tile_n // 2 if paired_even_odd else epi_tile_n) if epi_tile_n > 0 else 0
@@ -545,8 +545,10 @@ def codegen_tcgen05_staged_epilogue(
         and bn > logical_full_n
         and bn % logical_full_n == 0
     )
-    row_guard_needed = (plan.m_size % bm) != 0
-    col_guard_needed = False if is_head_pair else ((logical_full_n % bn) != 0)
+    row_guard_needed = value.shifted_root or (plan.m_size % bm) != 0
+    col_guard_needed = not is_head_pair and (
+        (value.shifted_root and plan.n_block_id is not None) or logical_full_n % bn != 0
+    )
     if (
         plan.head_block_id is not None
         and plan.head_dim_in_output == 0
@@ -663,7 +665,12 @@ def codegen_tcgen05_staged_epilogue(
     if tile_store is not None:
         d_name = df.tensor_arg(tile_store.tensor).name
         df.placeholder_args.add(d_name)
-        store_m, store_n, tma_n, different_size = staged_store_extents(env, plan, bn)
+        store_m, store_n, tma_n, different_size = staged_store_extents(
+            env,
+            plan,
+            bn,
+            column_begin=value.contiguous_output_begin if value.shifted_root else 0,
+        )
     use_tma = tma_n > 0
     if use_tma:
         assert tile_store is not None
@@ -919,12 +926,26 @@ def codegen_tcgen05_staged_epilogue(
         if (plan.paired_even_odd and plan.n_block_id is not None)
         else f"(({n_off}) // cutlass.Int32({bn}))"
     )
+    row_origin = m_off
+    col_origin = "0" if plan.n_block_id is None else n_off
+    if value.shifted_root:
+        from ..cute_mma import _identity_tile_origin
+
+        row_origin = _identity_tile_origin(plan.m_block_id, bm, m_off)
+        if plan.n_block_id is not None:
+            width = bn // 2 if plan.paired_even_odd else bn
+            col_origin = _identity_tile_origin(plan.n_block_id, width, n_off)
+    if plan.paired_even_odd and plan.n_block_id is not None:
+        col_origin = f"({col_origin}) * 2"
+    coordinates = (
+        f"cute.domain_offset(({row_origin}, {col_origin}), cute.make_identity_tensor(({bm}, {bn})))"
+        if value.shifted_root
+        else f"cute.local_tile(cute.make_identity_tensor(({plan.m_size}, {logical_full_n})), "
+        f"({bm}, {bn}), (({m_off}) // cutlass.Int32({bm}), {n_tile_coord_expr}))"
+    )
     body_lines: list[str] = [
         f"{ttr_tacc} = cute.group_modes({ttr_tacc_base}[(None, None, None, None, None, {acc_state}.index)], 3, cute.rank({ttr_tacc_base}) - 1)",
-        (
-            f"{c_id} = cute.local_tile(cute.make_identity_tensor(({plan.m_size}, {logical_full_n})), "
-            f"({bm}, {bn}), (({m_off}) // cutlass.Int32({bm}), {n_tile_coord_expr}))"
-        ),
+        f"{c_id} = {coordinates}",
         f"{tc_id} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout({value.thr_mma}.partition_C({c_id}))",
         f"{ttr_cc} = {thr_t2r}.partition_D(cute.flat_divide({tc_id}, {epi_tile_expr}))",
         f"{ttr_cc} = cute.group_modes({ttr_cc}, 3, cute.rank({ttr_cc}))",
@@ -938,7 +959,21 @@ def codegen_tcgen05_staged_epilogue(
         bsg_gd = df.new_var("tcgen05_st_bSG_gD")
         c_buf = df.new_var("tcgen05_st_c_buf")
         store_m_tile = f"({m_off} // cutlass.Int32({bm}))"
-        if plan.head_block_id is not None and d_flat_head_dim0:
+        if value.shifted_root:
+            store_row, store_col = m_off, col_origin
+            if plan.head_block_id is not None:
+                if d_flat_head_dim0:
+                    store_row = f"({h_off}) * {plan.m_size} + ({m_off})"
+                else:
+                    store_col = f"({h_off}) * {full_n}"
+            elif plan.stores_packed_pairs:
+                store_col = f"({col_origin}) // cutlass.Int32(2)"
+            tma_d_tensor = (
+                f"cute.domain_offset((cutlass.Int32({store_row}), "
+                f"cutlass.Int32({store_col})), {tma_d_tensor})"
+            )
+            store_m_tile = store_n_tile = "0"
+        elif plan.head_block_id is not None and d_flat_head_dim0:
             store_n_tile = "cutlass.Int32(0)"
             store_m_tile = (
                 f"({h_off} * cutlass.Int32({plan.m_size // bm}) + {store_m_tile})"
@@ -990,6 +1025,7 @@ def codegen_tcgen05_staged_epilogue(
         is_lanes=(ownership == "lanes"),
         row_guard_needed=row_guard_needed,
         col_guard_needed=col_guard_needed,
+        shifted_root=value.shifted_root,
         m_size=plan.m_size,
         n_size=plan.n_size,
         prelude_lines=prelude_lines,
@@ -1042,6 +1078,8 @@ def codegen_tcgen05_staged_epilogue(
                     f"{stored} = cute.recast_tensor({ttr_rout}, cutlass.Uint8)"
                 )
             guard = f"cute.elem_less({coord}, ({store_m}, {store_n}))"
+            if value.shifted_root:
+                guard += f" and {coord}[0] >= 0 and {coord}[1] >= 0"
             if tma_n:
                 guard += f" and {coord}[1] >= cutlass.Int32({tma_n})"
             else:
@@ -1054,7 +1092,7 @@ def codegen_tcgen05_staged_epilogue(
                 f"        {d_name}[{coord}[0], {coord}[1]] = {stored}[_st_d]"
             )
             tile_n = bn // 2 if plan.stores_packed_pairs else bn
-            if tma_n and logical_full_n > bn:
+            if tma_n and logical_full_n > bn and not value.shifted_root:
                 direct = (
                     f"if {n_tile_coord_expr} == cutlass.Int32({tma_n // tile_n}):\n"
                     + textwrap.indent(direct, "    ")
@@ -1770,6 +1808,8 @@ def codegen_tcgen05_staged_epilogue(
         # hands its half-row partials to warp w, which combines them (including
         # rescaled online-LSE) and broadcasts back when Stage 2 re-reads TMEM.
         store_row_guard = f"{row_var} < cutlass.Int32({plan.m_size})"
+        if value.shifted_root:
+            store_row_guard = f"cutlass.Int32(0) <= {row_var} and {store_row_guard}"
         if ownership == "warp_pair":
             assert exchange
             wp_slot = df.new_var("tcgen05_st_wp_slot")

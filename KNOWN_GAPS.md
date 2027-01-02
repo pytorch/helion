@@ -6409,30 +6409,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   the entry's first kernel with the condition on the tile's position, from
   row 0, bound without a device: the same two.
 
-## cute-tcgen05-gemm-misaddresses-offset-roots
-
-- Area: CuTe tcgen05 pipeline of a plain GEMM on tcgen05 targets, under a
-  config that names block sizes and leaves the PID type at its `flat` default.
-- What is wrong: The pipeline takes a matrix tile by its index, the root
-  offset divided by the tile size, which drops a root's begin inside a
-  tile. With `hl.tile([1, 0], [m + 1, n])`, the contraction under
-  `if tile_m.begin + 256 <= m`, BF16 1024 x 512 with depth 256 and
-  `Config(block_sizes=[128, 128, 64])`, a GB300 launch wrote rows
-  [0, 768) where the source names [1, 769). Renders read on a CPU for
-  B200 and GB300 show the same index under [16, 16, 16], [32, 32, 32],
-  [64, 64, 64] and [128, 256, 64]. [256, 256, 64] renders the generic
-  lowering, which uses the offset. Default and seed configs are
-  persistent and are refused first
-  (cute-persistent-tcgen05-contraction-under-an-if).
-- Since: on `main` at `a157afaba` when the entry was added.
-- Why deferred: A fix changes plain GEMM code generation in the MMA
-  analysis, planner and search surface, config by config, and needs
-  device launches. Handing the contraction no MMA node also removes the
-  universal MMA staging, which addresses a row by the root's offset.
-- Pinned by: `test_plain_pipeline_from_row_one_takes_a_row_tile_by_its_index`
-  in `test/test_cute_grouped_root_origin.py`: the render. No test launches
-  this kernel.
-
 ## cute-worklist-table-written-past-its-version-counter
 
 - Area: the CuTe backend's grouped tcgen05 worklist for a host worklist (a
@@ -7728,55 +7704,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_cute_role_local_renders.py` (the render order of both
   shapes).
 
-## cute-segmented-matmul-clamps-wide-offsets
-
-- Area: CuTe segmented-matmul normalization
-  (`segmented_matmul.normalize_segmented_matmuls`, under
-  `cute_segmented_matmul_tiling=True`, off by default), offsets wider than
-  row indices.
-- What is wrong: the source narrows a start to the row index type, but
-  the rewrite clamps start and extent in the offsets' type first.
-
-  ```python
-  for group in hl.grid(offsets.size(0) - 1):
-      start = offsets[group]
-      end = offsets[group + 1]
-      count = end - start
-      if count != 0:
-          for row, column in hl.tile([count, n]):
-              acc = hl.zeros([row, column], dtype=torch.float32)
-              for reduction in hl.tile(k):
-                  x = a[start + row.index, reduction]
-                  acc = torch.addmm(acc, x, b[reduction, column])
-              out[start + row.index, column] = acc.to(out.dtype)
-  ```
-
-  With int64 offsets `[-2**32, -2**32 + 1, -2**32 + 1, -2**32 + 1,
-  -2**32 + 1]` the source stores row 0 in reference mode. The rewritten
-  function clamps the extent to `max(1 - 2**32, 0)` and stores no row on a
-  CPU, and the device worklist's table holds none. The strided persistent
-  worklist fails the same way on a B200 under `index_dtype=torch.int16`
-  with int32 offsets `[-65536, -65535]` over 64 by 64 operands. It stores
-  no row, and the generic lowering stores row 0. Other worklist forms and
-  preludes calling `helion.cdiv` are not rewritten for such offsets.
-- Since: on `main` when this entry was added.
-- Why deferred: the device worklist proves its layout by matching the two
-  clamps on the offsets' loads
-  (`cute_mma._rank3_rhs_packed_offsets_lhs_info`), so a cast before the
-  clamp leaves no grouped plan (tried). A fix reaches that proof and
-  changes generated code for every rewritten int64-offset kernel.
-- Pinned by: `test_rewrite_clamps_a_wide_start_that_the_source_narrows`
-  (the source and the rewritten function in reference mode on a CPU, side
-  by side) and
-  `test_emitted_device_metadata_preserves_clipped_signed_ranges` (the
-  worklist's table for the rewritten clamps), both in
-  `test/test_cute_shared_rhs_grouped.py`. The forms that are not rewritten
-  for such offsets, beside the strided worklist that is:
-  `test_offsets_wider_than_the_row_indices` in
-  `test/test_cute_grouped_persistent_admission.py` and
-  `test_prelude_cdiv_is_rewritten_where_offsets_are_no_wider_than_rows` in
-  `test/test_cute_shared_rhs_grouped.py`.
-
 ## index-type-chosen-from-element-count
 
 - Area: kernel index type selection and strided address arithmetic, CuTe
@@ -7855,8 +7782,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   either width under unsigned row indices (`index_dtype=torch.uint32` or
   `torch.uint64`), and int32 ones under signed 64-bit row indices, which a
   kernel has by its `index_dtype` or because an input has more than
-  2**31 - 1 elements, where one of four conditions fails. The schedule
-  reads such a layout where four things hold. One is the kernel's: the
+  2**31 - 1 elements, where one of four conditions fails. Exclude
+  segmented-matmul normalization of int64 offsets under uint32 indices.
+  The schedule reads an int32 layout under int64 indices where four
+  things hold. One is the kernel's: the
   worklist stores into a tensor that the kernel allocates and that is
   proved apart from the bind's inputs, from the product's two operands
   and from the layout (a kernel that writes the storage of its
@@ -7881,6 +7810,16 @@ inputs with two seeds, six element layouts and three loop layouts.
   `_offsets_into` are refused first by the packed B TensorMap check.
   `_host_one_mask` is also refused under plain block sizes. Caller-named
   plain configs otherwise render the generic lowering.
+  With `cute_segmented_matmul_tiling=True`, the normalized per-group
+  tile loop and strided arange with int64 offsets under uint32 indices
+  instead use the generic lowering. A tile's range can wrap through
+  zero, so its mask tests the unsigned distance of each physical row
+  from the start. An arange with potentially wrapping padding can
+  need the same test. Otherwise its casts fail the interval proof
+  in `_segment_range`. Neither is planned as a worklist. Naming a worklist
+  config with `tcgen05_cluster_m=2` raises `InvalidConfig`. The refusal
+  above still applies to worklists planned with int32 offsets under
+  uint32 indices and to hand-written worklists of mismatched types.
 - Since: on `main` when the entry was added.
 - Why deferred: teaching `_owned_scalar_statement_expr_rewrite_plan` the
   other casts lets kernels reach unlisted defects that must be cured
@@ -7899,97 +7838,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   (each of that cast's conditions off, alone, and the refusal that the
   kernel keeps), and
   `test_a_one_mask_host_worklist_is_refused_under_plain_block_sizes_too`.
-
-## cute-segment-worklist-zero-fills-unloaded-rows
-
-- Area: CuTe tcgen05 segment-metadata worklist under
-  `tcgen05_grouped_mode="worklist_nm"`, for a store under the load's mask
-  and a record that loads fewer rows than its extent. Host-built and
-  device-read tables alike.
-- What is wrong: the worklist stores 0.0 into the rows between a
-  record's rows to load and its extent, which the source does not store.
-
-  ```python
-  import torch
-  import helion
-  import helion.language as hl
-
-  @helion.kernel(
-      backend="cute", static_shapes=True, autotune_effort="none"
-  )
-  def contract(a, weights, records, out):
-      rows, columns = a.size(0), weights.size(1)
-      bm = hl.register_block_size(256)
-      bn = hl.register_block_size(128)
-      bk = hl.register_block_size(64)
-      for work, tm, tn in hl.tile(
-          [records.size(0), rows, columns], block_size=[1, bm, bn]
-      ):
-          w = work.begin
-          group = records[w, 0]
-          start = records[w, 1]
-          local = tm.index
-          row = start + local
-          loaded = local < records[w, 2]
-          acc = hl.zeros([tm, tn], dtype=torch.float32)
-          for tk in hl.tile(a.size(1), block_size=bk):
-              x = hl.load(a, [row, tk], extra_mask=loaded[:, None])
-              acc = torch.addmm(acc, x, weights[group, tn, tk].T)
-          hl.store(
-              out, [row, tn], acc.to(out.dtype), extra_mask=loaded[:, None]
-          )
-      return out
-
-  # One 1 a row of `a`, small integer weights: a product is one weight.
-  bf16 = torch.bfloat16
-  index = torch.arange(256, device="cuda")
-  a = torch.zeros([256, 128], dtype=bf16, device="cuda")
-  a[index, (7 * index + 3) % 128] = 1
-  g = torch.arange(4, device="cuda")[:, None, None]
-  n = torch.arange(256, device="cuda")[None, :, None]
-  k = torch.arange(128, device="cuda")[None, None, :]
-  weights = (8 * (g + 1) + (n + 3 * k) % 7).to(bf16)
-  table = [
-      [2, 0, 64, 64], [0, 64, 48, 64], [3, 128, 32, 64], [1, 192, 64, 64]
-  ]
-  records = torch.tensor(table, dtype=torch.int32, device="cuda")
-  out = torch.full([256, 256], -3.0, dtype=bf16, device="cuda")
-
-  source = out.clone()
-  for which, first, load, _extent in table:
-      kept = slice(first, first + load)
-      product = a[kept].float() @ weights[which].float().T
-      source[kept] = product.to(bf16)
-
-  differ = contract(a, weights, records, out) != source
-  wrong_rows = differ.any(dim=1).nonzero().flatten().tolist()
-  print(int(differ.sum()), wrong_rows, out[differ].unique().tolist())
-  ```
-
-  On a GB300 the default config and the other compiler seed each
-  overwrite 12,288 elements that should stay -3.0, in rows 112 to 127
-  and 160 to 191 of all 256 columns, also with int64 records and
-  `index_dtype=torch.int64` (4 of 4 runs). `block_sizes=[16, 16, 16]` without
-  a worklist is correct (2 of
-  2). That is measured where the destination is one map of the whole
-  output. For a map per record (96 or 192 columns, caller-named worklist
-  config) the same `cute.where` select is read from generated code and
-  was not run.
-- Since: reproduced on `main` at `a157afaba`, on a GB300.
-- Why deferred: the fix changes the store epilogue
-  (`_codegen_cute_store_tcgen05_tile`) and the timing of every N,M
-  worklist with this mask, which needs device runs to judge. A launch
-  refusal or declining the worklist cannot target only the wrong calls
-  and stops ones that are right.
-- Pinned by: on a CPU, in `test/test_cute_grouped_index_width.py`, over
-  the kernel and the table above,
-  `test_a_one_mask_host_worklist_stores_zero_beyond_the_loaded_rows` (the
-  select of the loaded rows and the one store of the whole tile in the
-  code of the bind's default, where the destination is one map of the
-  whole output) and
-  `test_a_one_mask_host_worklist_stores_zero_through_a_records_own_map`
-  (the same over 96 columns under a worklist config that a caller names,
-  where each record has its map). No test launches it.
+  `test/test_cute_grouped_persistent_admission.py::test_normalized_uint32_worklist_admission`
+  compares the two offsets widths for both normalized loops.
 
 ## to-code-specializes-sizes-for-later-configs
 

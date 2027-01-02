@@ -229,6 +229,7 @@
  "test/test_cute_grouped_moe_unpadded_offs.py": 12.2,
  "test/test_cute_grouped_output_guard.py": 11.0,
  "test/test_cute_grouped_paired_clc.py": 5.8,
+ "test/test_cute_grouped_persistent_admission.py": 3.1,
  "test/test_cute_grouped_pointwise_epilogue.py": 51.1,
  "test/test_cute_grouped_pointwise_prologue.py": 37.2,
  "test/test_cute_grouped_prefix_adaptive_n_codegen.py": 18.5,
