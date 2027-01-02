@@ -5788,35 +5788,89 @@ def _added_rows(
         ws[tile_s, :] = part
 
 
+def _centered_rows_into_a_table(
+    x: torch.Tensor, idx: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    ws = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            centered = row - row.sum(-1, keepdim=True)
+            hl.atomic_add(table, [idx[tile_s, tile_r], slice(None)], centered)
+            part = part + row.sum(1)
+        ws[tile_s, :] = part
+    return ws.sum(0)
+
+
 def test_the_default_tile_with_another_sum_is_no_first_seed() -> None:
     """Where the splits are summed behind the loop, each config has a sibling that does it
     in the kernel. That of the default is the first seed of these rows, and is passed over
-    for the one in which a thread adds up the atomic adds of 64 rows."""
-
-    def added_rows(
-        x: torch.Tensor, idx: torch.Tensor, table: torch.Tensor
-    ) -> torch.Tensor:
-        ws = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
-        for tile_s in hl.tile(x.size(0)):
-            part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
-            for tile_r in hl.tile(x.size(1)):
-                row = x[tile_s, tile_r, :]
-                centered = row - row.sum(-1, keepdim=True)
-                hl.atomic_add(table, [idx[tile_s, tile_r], slice(None)], centered)
-                part = part + row.sum(1)
-            ws[tile_s, :] = part
-        return ws.sum(0)
-
+    for one with more threads for a row. In that one a thread also adds up the atomic adds of
+    64 rows, whose sum may be out of range where the element of ``table`` is not: that is
+    left to a search."""
     index = torch.zeros(200, 32, dtype=torch.int64)
     args = torch.empty(200, 32, 101), index, torch.empty(64, 101)
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
-        bound = _kernel(added_rows).bind(args)
+        bound = _kernel(_centered_rows_into_a_table).bind(args)
         config = bound._unsearched_default_config()
     spec = bound.config_spec
     sibling, slots = spec.compiler_seed_configs
     assert sibling == _with_sum(spec.default_config().config, "epilogue")
-    assert slots.config["cute_atomic_add_slots"] > 0
-    assert config == spec.promoted_config(slots)
+    assert slots.cute_atomic_add_slots > 0
+    one_by_one = {**spec.promoted_config(slots).config, "cute_atomic_add_slots": 0}
+    assert config == spec.normalized_config(one_by_one)
+
+
+def _centered_sums_beside_a_table(
+    x: torch.Tensor, idx: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    ws = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            centered = row - row.sum(-1, keepdim=True)
+            added = centered.to(table.dtype)
+            hl.atomic_add(table, [idx[tile_s, tile_r], slice(None)], added)
+            part = part + centered.sum(1)
+        ws[tile_s, :] = part
+    return ws.sum(0)
+
+
+def test_adds_in_bf16_take_the_tile_of_the_slots() -> None:
+    """They get no block of one row, and the default has no code for a carried sum of what
+    the row sum goes into."""
+    index = torch.zeros(200, 32, dtype=torch.int64)
+    args = torch.empty(200, 32, 101), index, torch.empty(64, 101, dtype=torch.bfloat16)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(_centered_sums_beside_a_table).bind(args)
+        spec = bound.config_spec
+        with pytest.raises(exc.BackendUnsupported, match="partial reduction"):
+            bound.to_code(spec.default_config())
+        config = bound._unsearched_default_config()
+        assert "atomic_add" in bound.to_code(config)
+    (slots,) = (
+        seed for seed in spec.compiler_seed_configs if seed.cute_atomic_add_slots
+    )
+    assert not config.cute_atomic_add_slots
+    assert config.block_sizes == slots.block_sizes
+    assert config.num_threads == spec.promoted_config(slots).num_threads
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_without_a_search_atomic_adds_keep_the_range_of_the_table() -> None:
+    """Two rows add 2e38 each to elements that hold -3e38."""
+    x = torch.zeros(200, 32, 101, device=DEVICE)
+    x[0, 0, 1] = x[0, 4, 2] = -2e38
+    index = torch.zeros(200, 32, dtype=torch.int64, device=DEVICE)
+    table = torch.full((64, 101), -3e38, device=DEVICE)
+    expected = table.clone()
+    expected[0] = 1e38
+    expected[0, 1:3] = -1e38
+    _kernel(_centered_rows_into_a_table)(x, index, table)
+    torch.testing.assert_close(table, expected)
 
 
 @pytest.mark.parametrize(
