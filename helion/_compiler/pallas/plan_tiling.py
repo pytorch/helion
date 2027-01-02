@@ -1,11 +1,16 @@
-"""Tiling analysis pass for the Pallas backend.
+"""Choose Pallas transfer windows and bounds for each indexed dimension.
 
-Analyzes indexing expressions to determine which tensor dimensions can be tiled.
-Sets 'dim_tilings' metadata on tensors based on indexing constraints.
+A zero-based prefix can use the ordinary BlockSpec or loop DMA whenever
+the operand covers it. Replay that comparison on host arguments at dispatch.
+When the stop comes from device data, keep the bounds in the program.
+The transfer can still select a clamped grid or DMA block and trim a
+writeback. Only the operation knows whether missing lanes mean an empty slice,
+a repeated edge value, or a masked access.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from dataclasses import field
 import operator
@@ -39,6 +44,9 @@ class TilePattern(IndexingPattern):
     """Vanilla tile pattern - translates to ':' when tiled."""
 
     block_id: int
+    # A transfer can still select a single block even if the access
+    # needs clipping in the body (grid panels and ragged DMA).
+    signed_window: TileIndexWithOffsetPattern | None = None
 
 
 @dataclass
@@ -47,6 +55,255 @@ class TileIndexWithOffsetPattern(IndexingPattern):
 
     block_id: int
     offset: int | torch.SymInt | object
+    may_wrap: bool
+    as_slice: bool = False
+    # An unshifted window can still be addressed by its clamped block
+    # number. The body uses the absolute coordinate to mask its lanes.
+    block_aligned: bool = False
+
+    def needs_bounds(self, env: CompileEnvironment, size: int | torch.SymInt) -> bool:
+        """Can any live coordinate fall outside this particular operand?"""
+        from ..compile_environment import _to_sympy
+        from ..tile_strategy import LoopDimInfo
+        from .host_views import HostViews
+
+        if self.may_wrap or not isinstance(self.offset, (int, torch.SymInt)):
+            return True
+        length = env.block_sizes[self.block_id].size
+        if not isinstance(length, (int, torch.SymInt)):
+            return True
+        if (
+            isinstance(self.offset, int)
+            and self.offset == 0
+            and env.dispatch_guards_enforced
+            and env.per_call_facts_enforced
+            and (
+                key := HostViews.current().tile_bounds.get(
+                    (self.block_id, _to_sympy(size))
+                )
+            )
+            is not None
+            and env.runtime_input_specialization_matches_bound(key, (True, (0,)))
+        ):
+            return False
+        for begin, _ in env.loop_starts.get(self.block_id, ((0, 1),)):
+            if not isinstance(begin, (int, torch.SymInt)):
+                return True
+            origin = begin + self.offset
+            if (
+                isinstance(origin, int)
+                and isinstance(length, int)
+                and isinstance(size, int)
+            ):
+                if origin + length > size:
+                    return True
+                continue
+            end = _upper_tile_edge(env, sympy.Add(_to_sympy(length), _to_sympy(origin)))
+            if env.per_call_facts_enforced and LoopDimInfo(
+                end_expr=end
+            ).is_end_matching_keyed(size):
+                continue
+            if not env.known_nonnegative(
+                sympy.Add(_to_sympy(size), sympy.Mul(-1, end))
+            ):
+                return True
+        return False
+
+
+def _register_tile_bound(
+    env: CompileEnvironment, bid: int, size: int | torch.SymInt
+) -> None:
+    from torch._dynamo.source import LocalSource
+    from torch._dynamo.source import TensorProperty
+    from torch._dynamo.source import TensorPropertySource
+    from torch._inductor.codegen.wrapper import pexpr
+
+    from ..compile_environment import RuntimeInputSpecialization
+    from ..compile_environment import _is_supported_tensor_input_source
+    from ..compile_environment import _to_sympy
+    from ..runtime_tensor_guards import _canonical_metadata_guard_factory
+    from ..runtime_tensor_guards import _CanonicalLayoutClassifier
+    from ..tile_strategy import LoopDimInfo
+    from .host_views import HostViews
+
+    block = env.block_sizes[bid]
+    if not isinstance(block.size, (int, torch.SymInt)) or shifted_tile(env, bid):
+        return
+    capacity = _to_sympy(size)
+    # A known empty operand cannot supply a nonempty prefix. There is
+    # no fast path to select, and adding a guard for this shape alone
+    # would evict existing bindings when a derived extent reaches zero.
+    if capacity.is_zero:
+        return
+    keys = HostViews.current().tile_bounds
+    if block.numel == capacity or (bid, capacity) in keys:
+        return
+    # Matching symbolic dimensions already key the binding on equality.
+    # Do not add another dispatch check to ordinary elementwise kernels.
+    if LoopDimInfo(end_expr=block.numel).is_end_matching_keyed(size):
+        return
+    excess = sympy.Add(block.numel, sympy.Mul(-1, capacity))
+    if not excess.free_symbols or env.known_nonnegative(-excess):
+        return
+    sources = []
+    replacements = {}
+    for symbol in sorted(excess.free_symbols, key=str):
+        if not isinstance(symbol, sympy.Symbol):
+            return
+        origins = env.shape_env.var_to_sources.get(symbol)
+        if not origins:
+            return
+        source = origins[0]
+        if isinstance(source, TensorPropertySource):
+            if (
+                source.prop is not TensorProperty.SIZE
+                or not _is_supported_tensor_input_source(source.base)
+            ):
+                return
+        elif (
+            not isinstance(source, LocalSource)
+            or type(env.runtime_arg_values_by_name.get(source.local_name)) is not int
+        ):
+            return
+        replacements[symbol] = sympy.Symbol(f"v{len(sources)}", integer=True)
+        sources.append(source)
+    # Reuse the exportable metadata evaluator. Its zero class means all
+    # live coordinates fit, its one class needs bounds. Never specialize
+    # the actual extent or read the contents of a tensor argument.
+    expr = pexpr(excess.xreplace(replacements), simplify=False)
+    code = (f"min(1, max(0, {expr}))",)
+    try:
+        classifier = _CanonicalLayoutClassifier(False, code, len(sources))
+    except ValueError:
+        # Only arithmetic supported by structural dispatch can be replayed.
+        return
+    identity = ("pallas_tile_fits", tuple(map(repr, sources)), code)
+    key = repr(identity)
+    env.register_runtime_input_specialization(
+        key,
+        RuntimeInputSpecialization(
+            sources=tuple(sources),
+            classifier_identity=identity,
+            classifier=classifier,
+            prepared_guard_factory=_canonical_metadata_guard_factory(
+                env, tuple(sources), False
+            ),
+            reusable_tensor_properties=frozenset(("int_value",)),
+            optional_in_schema=True,
+        ),
+    )
+    keys[bid, capacity] = key
+
+
+def register_tile_bounds(graphs: list[GraphInfo]) -> None:
+    """Keep BlockSpecs and DMA for runtime prefixes of larger operands.
+
+    Compare only host metadata. An end loaded from a tensor needs the
+    in-kernel bounds path, including after mutation on a cached launch.
+    """
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from ..compile_environment import CompileEnvironment
+    from ..indexing_strategy import REPLACED_TILE_INDEX_META
+    from .host_views import HostViews
+
+    env = CompileEnvironment.current()
+    windows = HostViews.current().grid_windows
+    targets = ATOMIC_OPS | {memory_ops.load, memory_ops.store}
+    for info in graphs:
+        for node in info.graph.nodes:
+            if node.op != "call_function" or node.target not in targets:
+                continue
+            arg, indices = node.args[:2]
+            assert isinstance(arg, torch.fx.Node) and isinstance(indices, (list, tuple))
+            tensor = arg.meta["val"]
+            dim = -1
+            for pos, index in enumerate(indices):
+                if index is None:
+                    continue
+                dim += 1
+                if (
+                    isinstance(index, torch.fx.Node)
+                    and isinstance(value := index.meta.get("val"), torch.SymInt)
+                    and (bid := env.get_block_id(value)) is not None
+                    and bid in env.loop_starts
+                    and bid not in env.config_spec.literal_root_grid_steps
+                ):
+                    size = tensor.size(dim)
+                    length = env.block_sizes[bid].size
+                    if isinstance(length, (int, torch.SymInt)) and env.known_equal(
+                        length, size
+                    ):
+                        continue
+                    if (
+                        node.target is memory_ops.load
+                        and pos not in node.meta.get(REPLACED_TILE_INDEX_META, {})
+                        and env.known_equal(size, 1)
+                    ):
+                        continue
+                    _register_tile_bound(env, bid, size)
+                    if bid in env.config_spec.grid_block_ids:
+                        windows.setdefault(bid, []).append(size)
+
+
+def _upper_tile_edge(env: CompileEnvironment, end: sympy.Expr) -> sympy.Expr:
+    """Bound an affine window by its enclosing tile loop.
+
+    Preserve streaming for both tile(outer.begin, outer.end) and
+    chunked loads such as x[inner.index + outer.begin * chunk_size].
+    """
+    from ..compile_environment import _to_sympy
+    from ..indexing_strategy import _symbol_origin
+    from ..variable_origin import TileBeginOrigin
+    from ..variable_origin import TileEndOrigin
+
+    for symbol in sorted(end.free_symbols, key=str):
+        origin = _symbol_origin(symbol)
+        if not isinstance(origin, (TileBeginOrigin, TileEndOrigin)):
+            continue
+        bid = origin.block_id
+        starts = env.loop_starts.get(bid, ())
+        length = env.block_sizes[bid].size
+        if (
+            len(starts) != 1
+            or not isinstance(begin := starts[0][0], (int, torch.SymInt))
+            or not isinstance(length, (int, torch.SymInt))
+        ):
+            continue
+        factor = end.coeff(symbol)
+        if not isinstance(factor, sympy.Integer) or factor <= 0:
+            continue
+        rest = sympy.Add(end, sympy.Mul(-factor, symbol))
+        if symbol in rest.free_symbols:
+            continue
+        limit = sympy.Add(
+            _to_sympy(begin),
+            _to_sympy(length),
+            -int(isinstance(origin, TileBeginOrigin)),
+        )
+        end = sympy.Add(rest, sympy.Mul(factor, limit))
+    return end
+
+
+def _may_wrap(env: CompileEnvironment, block_id: int, offset: object) -> bool:
+    """Check the first absolute coordinate of each loop using this block."""
+    from ..indexing_strategy import _may_be_negative
+
+    if isinstance(offset, torch.SymInt):
+        offset = offset._sympy_()
+    if not isinstance(offset, (int, sympy.Expr)):
+        return True
+    for begin, _ in env.loop_starts.get(block_id, ((0, 1),)):
+        if isinstance(begin, torch.SymInt):
+            begin = begin._sympy_()
+        if isinstance(begin, int) and isinstance(offset, int):
+            if begin + offset < 0:
+                return True
+        elif not isinstance(begin, (int, sympy.Expr)) or _may_be_negative(
+            sympy.Add(begin, offset), frozenset({block_id})
+        ):
+            return True
+    return False
 
 
 @dataclass
@@ -124,6 +381,7 @@ class DimensionTiling:
 
     can_tile: bool = True
     block_ids: list[int] = field(default_factory=list)
+    clamp_block: bool = field(default=False, compare=False)
 
 
 REMOTE_SRC_INDEXING_PATTERNS = "pallas_remote_src_indexing_patterns"
@@ -138,14 +396,95 @@ def plan_tiling(
 ) -> None:
     graph_lookup = {graph_info.graph_id: graph_info for graph_info in graphs}
     # DeviceIR imports the runtime while backend modules are initialized.
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import control_flow_parent_entries
     from ..device_ir import control_flow_parent_ids
+    from ..device_ir import device_loop_bounds
 
     parent_ids = control_flow_parent_ids(graphs)
+    parents = {
+        gid: call for gid, (call, _) in control_flow_parent_entries(graphs).items()
+    }
+    # Only loops with *both* endpoints on device use ragged DMA or
+    # ordered carry. The access can be several loops below its tile.
+    ragged = {
+        info.graph_id: {
+            bid
+            for bid in info.block_ids
+            if (bounds := device_loop_bounds(info, parents, bid)) is not None
+            and all(isinstance(b, torch.Tensor) for b in bounds)
+        }
+        for info in graphs
+        if isinstance(info, ForLoopGraphInfo)
+    }
     for graph_info in graphs:
-        local_access_keys = _collect_local_access_keys_with_ancestors(
-            graph_info, graph_lookup, parent_ids
+        local_access_keys, ragged_axes = _collect_access_context(
+            graph_info, graph_lookup, parent_ids, ragged
         )
-        _analyze_indexing_expressions(graph_info, config, local_access_keys)
+        _analyze_indexing_expressions(
+            graph_info, config, local_access_keys, ragged_axes
+        )
+
+
+def order_output_windows(
+    outputs: list[torch.Tensor], tile_strategy: TileStrategyDispatch
+) -> None:
+    """Keep every output panel's updates consecutive whenever possible.
+
+    The axes used by each output BlockSpec must be a prefix of the grid
+    order. When those sets are nested, sorting by the number of outputs
+    using each axis puts every such prefix first. A constant panel imposes
+    no constraint. Keep the configured order within ties. For conflicting
+    prefixes the launcher synchronizes only the panels actually revisited.
+    """
+    from ..compile_environment import CompileEnvironment
+    from ..device_function import DeviceFunction
+    from ..device_function import PallasMemorySpace
+    from ..host_function import HostFunction
+    from ..tile_strategy import NDTileStrategy
+
+    env = CompileEnvironment.current()
+    if env.compact_worklist_plan is not None:
+        return
+    fn = DeviceFunction.current()
+    for bids in HostFunction.current().device_ir.grid_block_ids:
+        # Preserve the configured order of hl.grid loops unless sorting
+        # can keep scalar prefetch on its direct launch path. The ordinary
+        # launcher already synchronizes revisited panels.
+        if len(bids) < 2 or (
+            bids[0] in env.config_spec.literal_root_grid_steps
+            and not fn.pallas_grid_scalar_indices
+        ):
+            continue
+        strategy = tile_strategy.block_id_to_strategy.get(tuple(bids))
+        if not isinstance(strategy, NDTileStrategy):
+            continue
+        uses: Counter[int] = Counter()
+        for tensor in outputs:
+            tid = id(tensor)
+            if (
+                fn.pallas_memory_space.get(tid) is PallasMemorySpace.HBM
+                or fn.pallas_internal_scratch_name(tensor) is not None
+            ):
+                continue
+            axes = {
+                index.block_id
+                for index in fn.pallas_grid_scalar_indices.get(tid, {}).values()
+            }
+            for dim, tiling in enumerate(fn.pallas_tensor_dim_tilings[tid]):
+                if not tiling.can_tile or not tiling.block_ids:
+                    continue
+                (bid,) = tiling.block_ids
+                if bid not in bids:
+                    continue
+                width = fn.resolved_block_size(bid)
+                size = tensor.shape[dim]
+                if isinstance(width, int) and (
+                    not isinstance(size, int) or size > width
+                ):
+                    axes.add(bid)
+            uses.update(axes)
+        strategy.loop_order = sorted(strategy.loop_order, key=lambda i: -uses[bids[i]])
 
 
 def plan_grid_scalar_indices(
@@ -363,12 +702,13 @@ def _collect_local_access_keys(graph: torch.fx.Graph) -> set[str | int]:
     return local_access_keys
 
 
-def _collect_local_access_keys_with_ancestors(
+def _collect_access_context(
     graph_info: GraphInfo,
     graph_lookup: dict[int, GraphInfo],
     parent_ids: dict[int, int],
-) -> set[str | int]:
-    """Find local accesses visible to one nested control-flow graph.
+    ragged: dict[int, set[int]],
+) -> tuple[set[str | int], set[int]]:
+    """Find local accesses and ragged tiles visible to a nested graph.
 
     A child loop may communicate through a tensor initialized by its parent, so
     parent accesses keep that tensor in the resident VMEM view. Accesses in a
@@ -376,33 +716,41 @@ def _collect_local_access_keys_with_ancestors(
     survives between control-flow regions.
     """
     result: set[str | int] = set()
+    axes: set[int] = set()
     current = graph_info
     visited: set[int] = set()
     while current.graph_id not in visited:
         visited.add(current.graph_id)
         result.update(_collect_local_access_keys(current.graph))
+        axes.update(ragged.get(current.graph_id, ()))
         parent_id = parent_ids.get(current.graph_id)
         if parent_id is None:
             break
         current = graph_lookup[parent_id]
-    return result
+    return result, axes
 
 
 def _analyze_indexing_expressions(
-    graph_info: GraphInfo, config: Config, local_access_keys: set[str | int]
+    graph_info: GraphInfo,
+    config: Config,
+    local_access_keys: set[str | int],
+    ragged_axes: set[int],
 ) -> None:
     from ...language import distributed_ops
     from ...language import memory_ops
     from ...language.atomic_ops import ATOMIC_OPS
+    from .slice_lengths import reset_slice_lengths
 
     indexing_targets = ATOMIC_OPS | {memory_ops.load, memory_ops.store}
     for node in graph_info.graph.nodes:
+        reset_slice_lengths(node)
+        node.meta.pop("pallas_merge_axes", None)
         if node.op != "call_function":
             continue
         if node.target is distributed_ops.make_async_remote_copy:
             _analyze_remote_copy(node, config, local_access_keys)
         elif node.target in indexing_targets:
-            _analyze_indexing(node, config)
+            _analyze_indexing(node, config, ragged_axes)
 
 
 def _analyze_remote_copy(
@@ -487,7 +835,9 @@ def _analyze_remote_operand(
         )
 
 
-def _analyze_indexing(node: torch.fx.Node, config: Config) -> None:
+def _analyze_indexing(
+    node: torch.fx.Node, config: Config, ragged_axes: set[int]
+) -> None:
     tensor_arg = node.args[0]
     subscript = node.args[1]
 
@@ -507,7 +857,7 @@ def _analyze_indexing(node: torch.fx.Node, config: Config) -> None:
 
     # Store indexing patterns directly on the memory operation node
     indexing_patterns = _analyze_subscript_patterns(
-        tensor_val, list(subscript), dim_tilings, node, config
+        tensor_val, list(subscript), dim_tilings, node, config, ragged_axes
     )
     from .memory_access import MEMORY_ACCESS_META
     from .memory_access import build_memory_access
@@ -559,24 +909,90 @@ def _analyze_indexing(node: torch.fx.Node, config: Config) -> None:
             device_fn.pallas_memory_space[tid] = PallasMemorySpace.VMEM
 
 
+def _tile_is_slice(node: torch.fx.Node) -> bool:
+    """A subscript or atomic takes t as a slice. The memory functions
+    hl.load and hl.store instead expand it into explicit coordinates.
+    """
+    from ...language.memory_ops import load
+    from ...language.memory_ops import store
+    from ..indexing_strategy import SUBSCRIPT_ASSIGNMENT_META
+    from ..indexing_strategy import SUBSCRIPT_LOAD_META
+
+    if node.target is load:
+        return node.meta.get(SUBSCRIPT_LOAD_META, False)
+    if node.target is store:
+        return node.meta.get(SUBSCRIPT_ASSIGNMENT_META, False)
+    return True
+
+
 def _analyze_subscript_patterns(
     tensor: torch.Tensor,
     subscript: list[object],
     dim_tilings: list[DimensionTiling],
     node: torch.fx.Node,
     config: Config,
+    ragged_axes: set[int] | None = None,
 ) -> list[IndexingPattern]:
     """Analyze subscript patterns and create indexing pattern metadata."""
+    from ...language.memory_ops import load
+    from ...language.memory_ops import store
     from ..compile_environment import CompileEnvironment
+    from ..indexing_strategy import REPLACED_TILE_INDEX_META
 
     env = CompileEnvironment.current()
     patterns = _detect_subscript_patterns(tensor, subscript, node, config)
     tensor_dim = 0  # Track which tensor dimension we're indexing
-    for pattern in patterns:
+    for position, pattern in enumerate(patterns):
         if isinstance(pattern, NonePattern):
             continue
         # Update dim_tilings based on the detected pattern
         _update_tiling_decision(tensor, pattern, tensor_dim, dim_tilings, env, config)
+        # Resolve broadcasts in the tiling pass first. Earlier, during
+        # binding, a size != 1 observation would not key code reuse.
+        if isinstance(pattern, TilePattern):
+            bid = pattern.block_id
+            size = tensor.shape[tensor_dim]
+            may_wrap = shifted_tile(env, bid) and _may_wrap(env, bid, 0)
+            window = TileIndexWithOffsetPattern(bid, 0, may_wrap)
+            # hl.jagged_tile uses a different end for each parent
+            # lane. Its mask cannot be replaced by a scalar length.
+            if not env.is_jagged_tile(bid) and window.needs_bounds(env, size):
+                # Only a bare tile load broadcasts a singleton. A
+                # coordinate tensor still indexes the physical axis.
+                explicit = position in node.meta.get(REPLACED_TILE_INDEX_META, {})
+                if not (
+                    node.target is load
+                    and not explicit
+                    and broadcast_tile(env, bid, tensor.shape[tensor_dim])
+                ):
+                    window.as_slice = not explicit and _tile_is_slice(node)
+                    # The DMA schedulers can trim a zero-based store
+                    # to the operand even with a device-loaded stop.
+                    # canonicalize_jagged_bounds can move a start from
+                    # the index into the loop after loop_starts was
+                    # recorded. The actual DMA then uses ragged bounds.
+                    ragged = ragged_axes is not None and bid in ragged_axes
+                    window.block_aligned = (
+                        not ragged
+                        and not shifted_tile(env, bid)
+                        and (
+                            bid in env.config_spec.grid_block_ids
+                            or node.target is load
+                            or (
+                                node.target is store
+                                and config.get("pallas_loop_type")
+                                in ("fori_loop", "emit_pipeline")
+                            )
+                        )
+                        and dim_tilings[tensor_dim].can_tile
+                        and not env.known_equal(size, 0)
+                    )
+                    dim_tilings[tensor_dim].clamp_block |= window.block_aligned
+                    if window.block_aligned or ragged:
+                        pattern.signed_window = window
+                    else:
+                        dim_tilings[tensor_dim].can_tile = False
+                        patterns[position] = window
         tensor_dim += 1
     return patterns
 
@@ -893,7 +1309,9 @@ def _detect_indexing_pattern(
     config: Config | None = None,
 ) -> IndexingPattern:
     """Detect the specific indexing pattern for a subscript element."""
+    from ...language import tile_index
     from ..indexing_strategy import _get_tile_with_offset_info
+    from ..indexing_strategy import subscript_tile_info
     from ..variable_origin import GridOrigin
 
     if isinstance(idx, torch.fx.Node):
@@ -911,8 +1329,36 @@ def _detect_indexing_pattern(
         tile_with_offset = _get_tile_with_offset_info(idx_val, node, subscript_index)
         if tile_with_offset is not None:
             return TileIndexWithOffsetPattern(
-                block_id=tile_with_offset.block_id, offset=tile_with_offset.offset
+                block_id=tile_with_offset.block_id,
+                offset=tile_with_offset.offset,
+                may_wrap=_may_wrap(
+                    env, tile_with_offset.block_id, tile_with_offset.offset
+                ),
             )
+
+        # The common pass recognizes addition. Keep subtraction on the
+        # same contiguous path instead of treating it as a table gather.
+        # A bare tile.index also survives in the index of an atomic.
+        base, delta = idx, 0
+        if idx.target in (operator.sub, torch.ops.aten.sub.Tensor) and not idx.kwargs:
+            source, distance = idx.args
+            if isinstance(distance, torch.fx.Node):
+                distance = distance.meta.get("val")
+            if isinstance(source, torch.fx.Node) and isinstance(
+                distance, (int, torch.SymInt)
+            ):
+                base, delta = source, -distance
+        if base.target is tile_index or (
+            base is not idx and "tile_with_offset" in base.meta
+        ):
+            info = subscript_tile_info(
+                env, base.args[0] if base.target is tile_index else base
+            )
+            if info is not None:
+                offset = info.offset + delta
+                return TileIndexWithOffsetPattern(
+                    info.block_id, offset, _may_wrap(env, info.block_id, offset)
+                )
 
         # Check for TileBeginWithOffset pattern (t.begin, t.end-1)
         tile_begin_with_offset = _maybe_get_tile_begin_with_offset_info(idx_val)
@@ -944,6 +1390,14 @@ def _detect_indexing_pattern(
         return ArbitraryIndexPattern(idx)
 
     if isinstance(idx, slice):
+        # x[:x.size(d)] is also a full slice. The FX size node cannot
+        # serve as a static JAX stop, especially on a padded ref.
+        if (
+            isinstance(idx.stop, torch.fx.Node)
+            and isinstance(stop := idx.stop.meta.get("val"), (int, torch.SymInt))
+            and env.known_equal(stop, tensor.shape[tensor_dim])
+        ):
+            idx = slice(idx.start, None, idx.step)
         if not _is_supported_slice(idx):
             raise exc.BackendUnsupported("pallas", f"slice expr {idx!r}")
         return ArbitrarySlicePattern(idx)
@@ -990,6 +1444,21 @@ def root_grid_origin(
     return None
 
 
+def shifted_tile(env: CompileEnvironment, bid: int) -> bool:
+    """A tile whose absolute origin is missing from a pid * block window."""
+    return bid not in env.config_spec.literal_root_grid_steps and any(
+        not isinstance(begin, int) or begin != 0
+        for begin, _ in env.loop_starts.get(bid, ())
+    )
+
+
+def broadcast_tile(env: CompileEnvironment, bid: int, size: int | torch.SymInt) -> bool:
+    """A singleton indexed by a tile that may reach beyond element zero."""
+    return env.known_equal(size, 1) and (
+        shifted_tile(env, bid) or not env.covers_tiles(size, bid)
+    )
+
+
 def _update_tiling_decision(
     tensor: torch.Tensor,
     pattern: IndexingPattern,
@@ -1015,15 +1484,29 @@ def _update_tiling_decision(
 
     if isinstance(pattern, TilePattern):
         _try_set_tiling_block_id(pattern.block_id)
+        # A dynamic binding must distinguish a broadcast operand from
+        # one indexed at each successive tile offset, including for DMA.
+        env.resolve_broadcast_dim(tensor.shape[tensor_dim], pattern.block_id)
+        # A root BlockSpec selects pid * block. A shifted tile instead
+        # indexes the resident ref at its absolute offset, with the same
+        # padding as an inner-loop dynamic slice.
+        if shifted_tile(env, pattern.block_id) or broadcast_tile(
+            env, pattern.block_id, tensor.shape[tensor_dim]
+        ):
+            _disallow_tiling()
 
     elif isinstance(pattern, TileIndexWithOffsetPattern):
+        # Record potential padding even though the offset rules out a
+        # BlockSpec. A full slice of this axis needs its original extent.
+        _try_set_tiling_block_id(pattern.block_id)
         _disallow_tiling()
 
     elif isinstance(pattern, TileBeginWithOffsetPattern):
         _try_set_tiling_block_id(pattern.block_id)
         # check bounds
         if (
-            root_grid_origin(env, pattern.block_id) is None
+            shifted_tile(env, pattern.block_id)
+            or root_grid_origin(env, pattern.block_id) is None
             or not isinstance(pattern.offset, int)
             or pattern.offset < 0
         ):

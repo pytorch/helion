@@ -24,6 +24,8 @@ from helion._compiler.device_ir import ForLoopGraphInfo
 from helion._compiler.device_ir import IfGraphInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._compiler.device_ir import iter_loop_graph_nodes
+from helion._compiler.pallas.host_views import HostViews
+from helion._compiler.pallas.integer_operands import IntegerOperands
 from helion._compiler.per_thread_planning import _graph_used_block_ids
 from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_codegen import cpu_bind
@@ -93,10 +95,7 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertEqual(
                     backend.canonicalizes_reduction_loop_blocks(), name == "cute"
                 )
-                # A TPU's argmax returned the last of equal maxima.
-                self.assertEqual(
-                    backend.argreduce_returns_first_extremum, name != "pallas"
-                )
+                self.assertTrue(backend.argreduce_returns_first_extremum)
                 self.assertFalse(backend.prefers_wall_clock_bench())
                 triton_barriers = codegen_name == "triton" and name != "tileir"
                 self.assertEqual(backend.uses_triton_compiler, name == "triton")
@@ -212,10 +211,10 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertEqual(profile.large_gemm_guidance, name != "cute")
 
     def test_transform_launch_grid_default_is_identity(self) -> None:
-        grid = object()
+        grid = ast.Tuple(elts=[ast.Constant(1)], ctx=ast.Load())
         # Triton's reads the device function's strategies for a split
         # reduction (``reduction_split.py``); there is none here.
-        fn = SimpleNamespace(tile_strategy=SimpleNamespace(strategies=[]))
+        fn = SimpleNamespace(tile_strategy=SimpleNamespace(strategies=[]), arguments=[])
         for name, backend in _backends().items():
             if name != "cute":
                 self.assertIs(backend.transform_launch_grid(fn, grid), grid)
@@ -279,7 +278,14 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertIsNone(backend.finish_while_loop_body(arg, outputs, {}))
                 self.assertEqual(outputs, [arg])
                 if name == "pallas":
-                    # pallas reads the kernel's name (it refuses a kernel
+                    # Both Pallas finalizers read the launch's integer
+                    # conversions and checks. Neither adds anything for
+                    # an empty state.
+                    ctx.device_function.backend_state = backend.new_device_state(arg)
+                    codegen.device_function.backend_state = (
+                        ctx.device_function.backend_state
+                    )
+                    # Pallas reads the kernel's name (it refuses a kernel
                     # named like a helper its code calls) and leaves a kernel
                     # of an ordinary name as it is
                     kernel = ast.parse("def _helion_k():\n    pass").body[0]
@@ -327,12 +333,18 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertEqual(backend.synthetic_thread_axis_sizes(arg), {})
                 self.assertFalse(backend.consume_root_lane_loop_suppression(arg))
                 self.assertFalse(backend.roots_fissioned(arg))
-                self.assertIsNone(backend.new_env_state())
                 self.assertIsNone(backend.new_codegen_state())
-                # Metal's holds the storage pairs its launch checks, none yet.
-                self.assertEqual(
-                    backend.new_device_state(arg), {} if name == "metal" else None
-                )
+                # Pallas tracks views per binding and integers per launch.
+                if name == "pallas":
+                    self.assertEqual(backend.new_env_state(), HostViews())
+                    self.assertEqual(
+                        ctx.device_function.backend_state, IntegerOperands()
+                    )
+                else:
+                    self.assertIsNone(backend.new_env_state())
+                    self.assertEqual(
+                        backend.new_device_state(arg), {} if name == "metal" else None
+                    )
                 surface = backend.config_spec_extension()
                 self.assertIsNone(surface.explain_unavailable_key("block_sizes", arg))
                 self.assertIsNone(

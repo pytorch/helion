@@ -17,28 +17,245 @@ from helion.runtime.pallas.launcher import _pallas_fp16_projection_layout
 from helion.runtime.pallas.launcher import _pallas_grid_covers_output
 from helion.runtime.pallas.launcher import _pallas_grid_repeats_panel
 from helion.runtime.pallas.launcher import _pallas_invoke_and_return_fast
+from helion.runtime.pallas.launcher import _pallas_jax_call
+from helion.runtime.pallas.launcher import _pallas_scalar_prefetch_grid_dims
 from helion.runtime.pallas.launcher import default_pallas_launcher
 
 pytestmark = pytest.mark.cpu_only
 META_DEVICE = torch.device("meta")
 
 
-@onlyBackends(["pallas"])
-def test_fp16_projection_mosaic_signature(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise both an output-only gather and an in-place scatter on CPU."""
-    import jax
+def _use_mosaic_lowering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Trace the TPU lowering on CPU, without executing a TPU kernel."""
     from jax._src.pallas.mosaic.tpu_info import registry
     from jax.experimental.pallas import tpu as pltpu
-    import jax.numpy as jnp
 
     from helion.runtime.pallas import launcher
 
-    # Trace the actual TPU lowering. The interpreter permits FP16 arguments
-    # that Mosaic rejects even if every VMEM load uses an integer view.
     monkeypatch.setenv("HELION_PALLAS_INTERPRET", "0")
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setitem(registry, "cpu", lambda: info)
     monkeypatch.setattr(launcher, "_CACHED_VMEM_LIMIT_BYTES", None)
+
+
+@onlyBackends(["pallas"])
+def test_shared_view_of_interleaved_owner() -> None:
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        pallas_interpret=True,
+        config=helion.Config(block_sizes=[]),
+    )
+    def update(x):
+        tail = x[2:]
+        for _ in hl.grid(1):
+            x[0, :] = 1
+            tail[0, :] = 2
+        return x
+
+    # Physical offsets 4 and 7 are row two. A greedy division by
+    # stride three maps them to the middle row of the contiguous copy.
+    storage = torch.zeros(8)
+    x = storage.as_strided((3, 2), (2, 3))
+    expected = x.new_tensor([[1, 1], [0, 0], [2, 2]])
+    torch.testing.assert_close(update(x), expected)
+    torch.testing.assert_close(storage, x.new_tensor([1, 0, 0, 1, 2, 0, 0, 2]))
+
+
+def _expanded_row(x: torch.Tensor) -> torch.Tensor:
+    expanded = x.expand(2, 128)
+    for _ in hl.grid(1):
+        x[0, :] = 1.0
+        expanded[1, :] = 2.0
+        expanded[0, :] = expanded[1, :] + 1.0
+    return x
+
+
+def _scalar_store_on_shared_owner(x: torch.Tensor) -> torch.Tensor:
+    matrix = x.view(2, 128)
+    for _ in hl.grid(1):
+        x[0] = 1.0
+        matrix[1, :] = x[0] + 1.0
+    return x
+
+
+def _overlapping_outputs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.full_like(x, -73)
+    return out[1:4], out[:2]
+
+
+def _write_overlapping_outputs(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    tail, head = _overlapping_outputs(x)
+    for _ in hl.grid(1):
+        head[1, :] = 1
+        tail[1, :] = tail[0, :] + 1
+        head[0, :] = 3
+    return tail, head
+
+
+@onlyBackends(["pallas"])
+def test_overlapping_outputs_returned_by_a_helper() -> None:
+    import jax
+    import jax.numpy as jnp
+
+    update = helion.kernel(
+        _write_overlapping_outputs,
+        backend="pallas",
+        static_shapes=False,
+        pallas_interpret=True,
+        config=helion.Config(block_sizes=[]),
+    )
+    x = torch.zeros(8, 128)
+    expected = torch.tensor([3, 1, 2, -73], dtype=x.dtype)[:, None].expand(4, 128)
+    refs = expected[1:], expected[:2]
+    torch.testing.assert_close(update(x), refs)
+    results = jax.jit(update.jax_fn)(jnp.zeros(x.shape, dtype=jnp.float32))
+    for result, ref in zip(results, refs, strict=True):
+        assert result.tolist() == ref.tolist()
+
+
+@onlyBackends(["pallas"])
+def test_unpacked_views_keep_large_local_allocations_out_of_vmem(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import jax
+    import jax.numpy as jnp
+
+    _use_mosaic_lowering(monkeypatch)
+
+    def write_chunks(x):
+        left, right = torch.full_like(x, -73).chunk(2)
+        for t in hl.tile(x.size(0) // 2, block_size=8):
+            left[t, :] = x[t, :]
+            right[t, :] = x[t, :] + 1
+        return left, right
+
+    # Disjoint chunks can stream independently. The overlapping views
+    # share just the four rows they cover, even on a much larger allocation.
+    x = jax.ShapeDtypeStruct((131072, 128), jnp.float32)
+    for fn in (write_chunks, _write_overlapping_outputs):
+        update = helion.kernel(
+            fn,
+            backend="pallas",
+            static_shapes=False,
+            config=helion.Config(block_sizes=[]),
+        )
+        trace = jax.jit(update.jax_fn).trace(x)
+        lowered = trace.lower(lowering_platforms=("tpu",))
+        assert "@tpu_custom_call(" in lowered.as_text()
+
+
+@onlyBackends(["pallas"])
+def test_shared_view_preserves_scalar_and_expanded_writes() -> None:
+    for fn, shape in (
+        (_expanded_row, (1, 128)),
+        (_scalar_store_on_shared_owner, (256,)),
+    ):
+        update = helion.kernel(
+            fn,
+            backend="pallas",
+            static_shapes=True,
+            pallas_interpret=True,
+            config=helion.Config(block_sizes=[]),
+        )
+        x = torch.full(shape, -73.0)
+        expected = x.clone()
+        if fn is _expanded_row:
+            expected.fill_(3)
+        else:
+            expected[0] = 1
+            expected[128:] = 2
+        torch.testing.assert_close(update(x), expected)
+        torch.testing.assert_close(x, expected)
+
+
+@onlyBackends(["pallas"])
+def test_signed_windows_and_shared_views_lower_to_mosaic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import jax
+    import jax.numpy as jnp
+
+    _use_mosaic_lowering(monkeypatch)
+
+    @helion.kernel(
+        backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+    )
+    def shift(x):
+        for t in hl.tile(8, block_size=8):
+            hl.atomic_add(x, [t.index + (-3)], 1.0)
+        return x
+
+    @helion.kernel(
+        backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+    )
+    def siblings(x):
+        buf = torch.full_like(x, -73)
+        left = buf[:2]
+        right = buf[1:].view(torch.int32)
+        for _ in hl.grid(1):
+            left[1, :] = 1.0
+            right[1, :] = right[0, :] + 8388608
+        return buf
+
+    @helion.kernel(
+        backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+    )
+    def wider(x):
+        words = x[0, :4].view(torch.int32)
+        for _ in hl.grid(1):
+            x[1, :] = 1
+            words[0] = 0
+        return x
+
+    @helion.kernel(
+        backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+    )
+    def strided(x):
+        columns = x[:, ::2]
+        for t in hl.tile(2, block_size=1):
+            x[2, :] = 1.0
+            columns[t, :] = columns[t, :] + 2.0
+        return x
+
+    @helion.kernel(
+        backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+    )
+    def signed(x):
+        out = torch.full_like(x, -73)
+        for t in hl.tile(-2, 2, block_size=4):
+            out[t] = x[t] + 1.0
+            out[t.index + 2] = x[t.index - 1]
+        return out
+
+    make_kernel = helion.kernel(
+        backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+    )
+    for kernel, shape, dtype in (
+        (shift, (5,), jnp.float32),
+        (signed, (5,), jnp.float32),
+        (make_kernel(_expanded_row), (1, 128), jnp.float32),
+        (make_kernel(_scalar_store_on_shared_owner), (256,), jnp.float32),
+        (siblings, (3, 128), jnp.float32),
+        (wider, (2, 5), jnp.int8),
+        (strided, (3, 128), jnp.float32),
+    ):
+        x = jax.ShapeDtypeStruct(shape, dtype)
+        trace = jax.jit(kernel.jax_fn).trace(x)
+        lowered = trace.lower(lowering_platforms=("tpu",))
+        assert lowered.out_info == x
+        assert "@tpu_custom_call(" in lowered.as_text()
+
+
+@onlyBackends(["pallas"])
+def test_fp16_projection_mosaic_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise both an output-only gather and an in-place scatter on CPU."""
+    import jax
+    import jax.numpy as jnp
+
+    # The interpreter permits FP16 arguments that Mosaic rejects even
+    # if every VMEM load uses an integer view.
+    _use_mosaic_lowering(monkeypatch)
 
     @helion.kernel(
         backend="pallas",
@@ -680,3 +897,267 @@ def test_wrapped_panel_collisions_keep_distinct_windows_streaming() -> None:
     assert _pallas_grid_repeats_panel((4,), (4,), ((1,), (coord,)))
     assert not _pallas_grid_repeats_panel((4,), (5,), ((1,), (coord,)))
     assert not _pallas_grid_repeats_panel((4,), (4, 5), ((1, 1), (coord, coord)))
+
+
+@onlyBackends(["pallas"])
+def test_shared_panels_only_need_sync_after_visiting_another_block() -> None:
+    assert _pallas_grid_repeats_panel((3, 4), (32,), ((8,), (1,)))
+    assert not _pallas_grid_repeats_panel((4, 3), (32,), ((8,), (0,)))
+    assert not _pallas_grid_repeats_panel((1, 4), (32,), ((8,), (1,)))
+    assert not _pallas_grid_repeats_panel((3, 1), (32,), ((8,), (1,)))
+    assert not _pallas_grid_repeats_panel((3, 4), (32,), ((None,), (None,)))
+    # An indirect coordinate can return to an earlier panel unless a
+    # second coordinate distinguishes every step of the same axis.
+    assert _pallas_grid_repeats_panel((4,), (4,), ((1,), (("scalar", 0, 0),)))
+    assert not _pallas_grid_repeats_panel((4,), (4, 4), ((1, 1), (("scalar", 0, 0), 0)))
+
+
+@onlyBackends(["pallas"])
+@pytest.mark.parametrize("spec", ["block", "scratch", "full"])
+def test_smem_status_after_non_tensor_layout_lowers_to_mosaic(
+    monkeypatch: pytest.MonkeyPatch, spec: str
+) -> None:
+    import jax
+    import jax.numpy as jnp
+
+    _use_mosaic_lowering(monkeypatch)
+
+    # A checked launch appends the status after the view layout. Both
+    # the initial scalar copy and the store require SMEM on Mosaic.
+    def write(layout, status, *scratch):
+        status[0] = jnp.int32(layout[0])
+
+    def launch(status):
+        return _pallas_jax_call(
+            write,
+            (2,),
+            ((1,), status),
+            output_indices=[1],
+            inplace_indices=[1],
+            block_spec_info=None if spec == "full" else [((None,), (None,))],
+            scratch_shapes=[((1,), "jnp.int32", "smem")] if spec == "scratch" else None,
+            hbm_arg_indices=None,
+            smem_arg_indices=[1],
+            collective_id=None,
+            interpret=False,
+        )[0]
+
+    status = jax.ShapeDtypeStruct((1,), jnp.int32)
+    lowered = jax.jit(launch).trace(status).lower(lowering_platforms=("tpu",))
+    assert lowered.out_info == status
+    assert "@tpu_custom_call(" in lowered.as_text()
+
+
+@onlyBackends(["pallas"])
+def test_scalar_prefetch_preserves_conditional_overflow_status() -> None:
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        pallas_interpret=True,
+        config=helion.Config(block_sizes=[], pallas_loop_type="unroll"),
+    )
+    def copy(x, ids, flags, n: int, m: int):
+        out = torch.empty_like(x)
+        for i in hl.grid(4):
+            out[i, :, :] = x[ids[i], :, :]
+            if flags[i] > 0:
+                out[i, :, :] = n * m
+        return out
+
+    x = torch.arange(4 * 8 * 128, dtype=torch.int32).reshape(4, 8, 128)
+    ids = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
+    flags = torch.zeros_like(ids)
+    args = (x, ids, flags, 70000, 70000)
+    assert "_grid_scalar_prefetch_arg_indices=" in copy.bind(args).to_code()
+    expected = x[ids]
+    torch.testing.assert_close(copy(*args), expected)
+    # The error must survive later programs that skip the store.
+    flags[0] = 1
+    with pytest.raises(RuntimeError, match="without overflow"):
+        copy(*args)
+    expected[0] = 77
+    torch.testing.assert_close(copy(x, ids, flags, 7, 11), expected)
+
+
+@onlyBackends(["pallas"])
+def test_scalar_prefetch_parallel_axes_form_an_independent_prefix() -> None:
+    grid = (4, 4, 4)
+    # Axis 1 drives an indirect input. Axis 2 cannot be parallel even
+    # with all three coordinates represented in the output.
+    table = ((1,), (("scalar", 0, 1),))
+    full = ((1, 1, 1), (0, 1, 2))
+    assert _pallas_scalar_prefetch_grid_dims(grid, [table, full], [1]) == (
+        "parallel",
+        "arbitrary",
+        "arbitrary",
+    )
+    # Sharing an output across programs also requires ordered updates.
+    assert _pallas_scalar_prefetch_grid_dims(grid, [table, full, None], [1, 2]) == (
+        "arbitrary",
+        "arbitrary",
+        "arbitrary",
+    )
+
+
+@onlyBackends(["pallas"])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_scalar_prefetch_keeps_updates_to_each_grid_panel_together(
+    conflict: bool,
+) -> None:
+    from jax.experimental.pallas import tpu as pltpu
+
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        pallas_interpret=True,
+        config=helion.Config(
+            block_sizes=[], pallas_loop_type="unroll", loop_orders=[[0, 1]]
+        ),
+    )
+    def copy(x, ids, conflict: hl.constexpr):
+        out = torch.empty((2, 2, 4, 8, 128), device=x.device, dtype=x.dtype)
+        other = torch.empty_like(out)
+        for i, j in hl.grid([4, 4]):
+            value = x[ids[i], j, :, :]
+            out[i // 2, i % 2, j, :, :] = value
+            if conflict:
+                other[j // 2, j % 2, i, :, :] = value + 1
+        return (out, other) if conflict else out
+
+    x = torch.arange(4 * 4 * 8 * 128, dtype=torch.float32).reshape(4, 4, 8, 128)
+    ids = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
+    args = (x, ids, conflict)
+    code = copy.bind(args).to_code()
+    assert "_grid_scalar_prefetch_arg_indices=" in code
+    if not conflict:
+        assert "((None, None, 1, None, None), (None, None, 0, None, None))" in code
+    # The ordinary CPU interpreter accepts revisited output panels.
+    # TPU interpretation checks both the grid semantics and revisits.
+    with pltpu.force_tpu_interpret_mode():
+        result = copy(*args)
+    selected = x[ids]
+    expected = selected.reshape(2, 2, 4, 8, 128)
+    if conflict:
+        transposed = (selected.transpose(0, 1) + 1).reshape_as(expected)
+        torch.testing.assert_close(result, (expected, transposed))
+    else:
+        torch.testing.assert_close(result, expected)
+
+
+@onlyBackends(["pallas"])
+def test_clamped_read_after_store_streams_large_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import jax
+    from jax.experimental.pallas import tpu as pltpu
+    import jax.numpy as jnp
+
+    _use_mosaic_lowering(monkeypatch)
+
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[], pallas_loop_type="emit_pipeline"),
+    )
+    def update(short, seen, lengths):
+        for b in hl.grid(1):
+            for t in hl.tile(lengths[b], block_size=8):
+                short[t.index, :, :] = 2.0
+                seen[t, :, :] = short[t.index, :, :]
+        return seen
+
+    # Simulate the native DMA schedule, including its zero-length store.
+    run = jax.jit(update.jax_fn)
+    with pltpu.force_tpu_interpret_mode():
+        result = run(
+            jnp.zeros((8, 8, 128), jnp.float32),
+            jnp.zeros((16, 8, 128), jnp.float32),
+            jnp.array([16], jnp.int32),
+        )
+        assert bool(jnp.all(result == 2))
+
+    # A resident copy of either operand would exceed the VMEM budget.
+    short = jax.ShapeDtypeStruct((65536, 8, 128), jnp.float32)
+    seen = jax.ShapeDtypeStruct((131072, 8, 128), jnp.float32)
+    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
+    lowered = run.trace(short, seen, lengths).lower(lowering_platforms=("tpu",))
+    assert lowered.out_info == seen
+    assert "@tpu_custom_call(" in lowered.as_text()
+
+
+@onlyBackends(["pallas"])
+def test_ordered_dma_shares_sliced_input_with_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import jax
+    import jax.numpy as jnp
+
+    _use_mosaic_lowering(monkeypatch)
+
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[], pallas_loop_type="emit_pipeline"),
+    )
+    def update(short, seen, other, x):
+        for _ in hl.grid(1):
+            for t in hl.tile(x.size(0), block_size=8):
+                other[t, :, :] = x[t, :, :128]
+            for t in hl.tile(x.size(0), block_size=8):
+                short[t.index, :, :] = 2.0
+                seen[t, :, :] = short[t.index, :, :] + x[t, :, 128:256]
+        return seen, other
+
+    # Only the second loop needs ordered copies. Both loops must stream
+    # x through the same HBM argument, even though they read different halves.
+    short = jax.ShapeDtypeStruct((65536, 8, 128), jnp.float32)
+    seen = jax.ShapeDtypeStruct((131072, 8, 128), jnp.float32)
+    x = jax.ShapeDtypeStruct((131072, 8, 256), jnp.float32)
+    trace = jax.jit(update.jax_fn).trace(short, seen, seen, x)
+    lowered = trace.lower(lowering_platforms=("tpu",))
+    assert lowered.out_info == (seen, seen)
+    assert "@tpu_custom_call(" in lowered.as_text()
+
+
+@onlyBackends(["pallas"])
+@pytest.mark.parametrize("mode", ["fori_loop", "emit_pipeline"])
+def test_device_stop_writeback_fits_in_one_tile(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    import jax
+    import jax.numpy as jnp
+
+    _use_mosaic_lowering(monkeypatch)
+
+    @helion.kernel(
+        backend="pallas",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[], pallas_loop_type=mode),
+    )
+    def update(out, lengths):
+        for b in hl.grid(lengths.size(0)):
+            for t in hl.tile(lengths[b], block_size=8):
+                out[b, t, :, :] = 1.0
+        return out
+
+    # A resident batch of this abstract input exceeds the VMEM budget.
+    # The native transfer can clip the leading dimension without padding.
+    out = jax.ShapeDtypeStruct((2, 65536, 8, 128), jnp.float32)
+    lengths = jax.ShapeDtypeStruct((2,), jnp.int32)
+    code = update.bind(
+        (
+            torch.empty(out.shape, device=META_DEVICE),
+            torch.empty(lengths.shape, dtype=torch.int32, device=META_DEVICE),
+        )
+    ).to_code()
+    writeback = next(
+        line
+        for line in code.splitlines()
+        if "_copy_out =" in line or "out_specs=" in line
+    )
+    assert "jnp.clip(jnp.minimum(load, 65536) -" in writeback
+    assert "_ds_pad_dims" not in code
+    trace = jax.jit(update.jax_fn).trace(out, lengths)
+    lowered = trace.lower(lowering_platforms=("tpu",))
+    assert lowered.out_info == out
+    assert "@tpu_custom_call(" in lowered.as_text()

@@ -1558,9 +1558,11 @@ class TestCuteLowerings(unittest.TestCase):
         return SimpleNamespace(
             env={inp: ast.Name(id="x", ctx=ast.Load())},
             cg=SimpleNamespace(
+                # Keep lifted expressions inline for the AST assertions.
+                lift=lambda expr, **kwargs: expr,
                 device_function=SimpleNamespace(
                     tile_strategy=_FakeArgreduceTileStrategy()
-                )
+                ),
             ),
         )
 

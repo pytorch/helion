@@ -19,6 +19,8 @@ from helion._compiler.host_function import HostFunction
 from helion._compiler.pallas.dma import DmaTransfer
 from helion._compiler.pallas.dma import allocate_dma_resources
 from helion._compiler.pallas.dma import async_copy_statements
+from helion._compiler.pallas.plan_tiling import TileIndexWithOffsetPattern
+from helion._compiler.pallas.plan_tiling import TilePattern
 from helion._compiler.pallas.plan_tiling import pattern_value_dims
 from helion._compiler.pallas.printer import rounding_stays_a_float
 from helion._compiler.pallas.tensorcore_plan import PROJECTION_DTYPE_META
@@ -26,11 +28,13 @@ from helion._compiler.pallas.vmem_scalar_load import classify_vmem_scalar_load
 from helion._compiler.pallas.vmem_scalar_load import emit_vmem_scalar_load
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
     from typing import NoReturn
 
+    import jax
     from torch.fx.node import Node
 
     from helion._compiler.aten_lowering import LoweringContext
@@ -63,9 +67,85 @@ def projection_ref(state: CodegenState, tensor: torch.Tensor, name: str) -> str:
     # Bitcast before indexing. A bitcast of the loaded value would still
     # require Mosaic to issue an FP16 vector load.
     dtype = _memory_dtype(state, tensor)
-    if dtype == tensor.dtype:
-        return name
-    return f"{name}.bitcast({CompileEnvironment.current().backend.dtype_str(dtype)})"
+    if dtype != tensor.dtype:
+        name = (
+            f"{name}.bitcast({CompileEnvironment.current().backend.dtype_str(dtype)})"
+        )
+    return offset_ref(state, tensor, name)
+
+
+def _static_extent(tensor: torch.Tensor, dim: int) -> str:
+    """The logical size before padding, once per axis in the JAX trace."""
+    from ..device_function import DeviceFunction
+
+    size = tensor.shape[dim]
+    if isinstance(size, int):
+        return str(size)
+    device = DeviceFunction.current()
+    arg = device.tensor_arg(tensor)
+    extents = device.backend_codegen_state.setdefault("pallas_static_extents", {})
+    key = (arg.name, dim)
+    if key not in extents:
+        name = device.new_var(f"{arg.name}_extent_{dim}")
+        device.constexpr_arg(name, f"{arg.host_str()}.size({dim})")
+        extents[key] = name
+    return extents[key]
+
+
+def _bounded_panel(
+    state: CodegenState,
+    pattern: TileIndexWithOffsetPattern,
+    dim: int,
+    staged: bool,
+) -> bool:
+    """Does this access address a single panel selected by the transfer?"""
+    return pattern.block_aligned and (
+        staged
+        or (
+            pattern.block_id in CompileEnvironment.current().config_spec.grid_block_ids
+            and _can_tile_dimension(state, dim)
+        )
+    )
+
+
+def offset_ref(state: CodegenState, tensor: torch.Tensor, name: str) -> str:
+    """Explicit coordinates need the bounds rules of the operation."""
+    from ...language.atomic_ops import atomic_add
+    from ...language.memory_ops import load
+    from .plan_tiling import NonePattern
+
+    node = state.fx_node
+    assert node is not None
+    dim = 0
+    for pattern in _get_indexing_patterns(state, tensor):
+        if isinstance(pattern, NonePattern):
+            continue
+        if (
+            isinstance(pattern, TileIndexWithOffsetPattern)
+            and not pattern.as_slice
+            and pattern.needs_bounds(CompileEnvironment.current(), tensor.size(dim))
+        ):
+            extent = (
+                _static_extent(tensor, dim)
+                if tensor in HostFunction.current().tensor_to_origin
+                else scalar_extent(tensor, name, dim)
+            )
+            if node.target is atomic_add and pattern.may_wrap:
+                mode = "wrap"
+            elif node.target is load and node.args[2] is not None:
+                mode = "mask"
+            else:
+                mode = "clamp"
+            panel = (
+                ", panel=True"
+                if _bounded_panel(
+                    state, pattern, dim, _tensor_routed_to_dma_scratch(state, tensor)
+                )
+                else ""
+            )
+            name = f"_PallasOffsetRef({name}, {dim}, {extent}, {mode!r}{panel})"
+        dim += 1
+    return name
 
 
 def _load_route(
@@ -84,7 +164,7 @@ def _load_route(
     state.device_function.device_load_index += 1
     state.device_function.device_memory_op_index += 1
     assert state.fx_node is not None
-    patterns = list(state.fx_node.meta.get("indexing_patterns") or ())
+    patterns = _get_indexing_patterns(state, tensor)
     return arg_name, active_name, patterns
 
 
@@ -711,6 +791,33 @@ def index_tensor_mask_terms(
     return terms
 
 
+def _slice_mask(
+    state: CodegenState,
+    bid: int,
+    axis: int,
+    rank: int,
+    skipped: int,
+    dtype: str | None = None,
+) -> str:
+    """Select only the live prefix after clipping a tile's slice."""
+    from .slice_lengths import SLICE_LENGTHS
+
+    assert state.fx_node is not None
+    length = state.fx_node.meta[SLICE_LENGTHS][axis + skipped]
+    width = state.device_function.resolved_block_size(bid)
+    expand = ", ".join(":" if i == axis else "None" for i in range(rank))
+    if dtype is not None:
+        # Like _tile_mask_term, cast before expanding the load mask.
+        # Mosaic cannot reshape a vector of predicates.
+        mask = state.codegen.lift(
+            expr_from_string(f"jnp.arange({width}, dtype=jnp.int32) < {length}"),
+            dce=True,
+            prefix="mask",
+        )
+        return f"({mask.id}.astype({dtype})[{expand}])"
+    return f"(jnp.arange({width}, dtype=jnp.int32)[{expand}] < {length})"
+
+
 def _load_mask_expr(
     state: CodegenState,
     subscript: list[object],
@@ -743,7 +850,7 @@ def _load_mask_expr(
     """
     from helion._compiler.pallas.ordered_carry import unowned_rows_never_stored
     from helion._compiler.pallas.plan_tiling import TensorIndexPattern
-    from helion._compiler.pallas.plan_tiling import TilePattern
+    from helion._compiler.pallas.plan_tiling import broadcast_tile
 
     assert state.fx_node is not None
     output_val = state.fx_node.meta.get("val")
@@ -775,21 +882,40 @@ def _load_mask_expr(
     out_dim = 0
     tensor_dim = 0
 
+    skipped = 0
     for idx, pattern in zip(subscript, indexing_patterns, strict=True):
         if idx is None:
             out_dim += int(unit_axes)
+            skipped += int(not unit_axes)
             continue
 
-        if isinstance(pattern, TilePattern):
+        if isinstance(pattern, TileIndexWithOffsetPattern) and pattern.as_slice:
+            if pattern.block_id not in deferred:
+                mask_exprs.append(
+                    _slice_mask(
+                        state,
+                        pattern.block_id,
+                        out_dim,
+                        len(output_sizes),
+                        skipped,
+                        dtype_str,
+                    )
+                )
+        elif isinstance(pattern, (TilePattern, TileIndexWithOffsetPattern)):
             block_id = pattern.block_id
-            # Skip masking for size-1 (broadcast) dims: a single element is
-            # always valid, and applying a block-sized mask would broadcast
-            # the dim from 1 to block_size, causing shape mismatches.
+            # A clamped singleton has no block-sized axis to mask. A
+            # broadcast or offset window does, and a reduction must
+            # count only the live copies in a partial tile.
             dim_size = tensor.shape[tensor_dim]
             if (
                 block_id not in deferred
-                and (not isinstance(dim_size, int) or dim_size > 1)
-                and _tile_needs_mask(state, block_id, tensor, tensor_dim)
+                and (
+                    not isinstance(dim_size, int)
+                    or dim_size > 1
+                    or isinstance(pattern, TileIndexWithOffsetPattern)
+                    or broadcast_tile(CompileEnvironment.current(), block_id, dim_size)
+                )
+                and _tile_needs_mask(state, pattern, tensor, tensor_dim)
                 and not unowned_rows_never_stored(state, block_id)
                 and not (
                     skip_flattened_tiles and _tile_of_a_flattened_loop(state, block_id)
@@ -883,7 +1009,6 @@ def decline_paired_tile_index_store(
     from collections import Counter
 
     from helion import exc
-    from helion._compiler.pallas.plan_tiling import TilePattern
 
     patterns = _get_indexing_patterns(state, tensor)
     times = Counter(
@@ -949,7 +1074,6 @@ def _clamped_dims(
     replace one table axis with several index axes in the value.
     """
     from helion._compiler.compile_environment import CompileEnvironment
-    from helion._compiler.pallas.plan_tiling import TilePattern
 
     assert state.fx_node is not None
     patterns = state.fx_node.meta.get("indexing_patterns")
@@ -965,11 +1089,16 @@ def _clamped_dims(
             continue
 
         clamp = None
-        if isinstance(pattern, TilePattern) and index_parts[tensor_dim] == ":":
+        if isinstance(pattern, TilePattern) and index_parts[tensor_dim] in (":", ":1"):
             block_size = env.block_sizes[pattern.block_id].from_config(state.config)
             dim_size = tensor.shape[tensor_dim]
             if isinstance(block_size, int):
-                if isinstance(dim_size, torch.SymInt):
+                if index_parts[tensor_dim] == ":1":
+                    # A one-lane prefix can also be a store. Clamp
+                    # both its value and its predicate to the selected
+                    # lane, independent of any padding on this ref.
+                    clamp = (1, block_size)
+                elif isinstance(dim_size, torch.SymInt):
                     if ref_name is not None:
                         clamp = (f"{ref_name}.shape[{tensor_dim}]", block_size)
                 elif dim_size < block_size:
@@ -1164,8 +1293,177 @@ def broadcast_value_for_store(
     ):
         # Pallas ref assignment requires an exact shape. Broadcast to the
         # logical tile before slicing it to a clamped output ref.
-        shape = state.device_function.tile_strategy.shape_str(target_shape)
+        # The flattened launch combines PIDs, but its Pallas refs keep
+        # each axis. Resolve those widths before shape_str compacts them.
+        sizes = list(target_shape)
+        for dim, size in enumerate(sizes):
+            bid = env.resolve_block_id(size)
+            if bid is not None and _tile_of_a_flattened_loop(state, bid):
+                width = state.device_function.resolved_block_size(bid)
+                if isinstance(width, int):
+                    sizes[dim] = width
+        shape = state.device_function.tile_strategy.shape_str(sizes)
         value = expr_from_string(f"jnp.broadcast_to({{value}}, {shape})", value=value)
+    return value
+
+
+def store_statement(
+    state: CodegenState, tensor: torch.Tensor, name: str, index: str, value: ast.AST
+) -> ast.stmt:
+    """Emit the write half of a store or atomic, including shared VMEM refs."""
+    from ..device_function import PallasMemorySpace
+    from .host_views import HostViews
+    from .host_views import shared_outputs
+    from .plan_tiling import NonePattern
+
+    fn = state.device_function
+    groups = shared_outputs(fn)
+    if (
+        groups
+        and tensor.ndim
+        and all(
+            isinstance(p, NonePattern) or pattern_value_dims(p) == 0
+            for p in _get_indexing_patterns(state, tensor)
+        )
+    ):
+        storage = id(tensor.untyped_storage())
+        group = groups.get(HostViews.current().runtime_reshapes.get(storage, storage))
+        if (
+            group
+            and fn.pallas_memory_space[id(group.base.fake_value)]
+            == PallasMemorySpace.VMEM
+        ):
+            extent = _static_extent(tensor, tensor.ndim - 1)
+            return statement_from_string(
+                f"_PallasView.store_scalar({name}, ({index},), {extent}, {{value}})",
+                value=value,
+            )
+    return statement_from_string(f"{name}[{index}] = {{value}}", value=value)
+
+
+def merge_partial_store(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    parts: list[str],
+    name: str,
+    idx_str: str,
+    value: ast.AST,
+    *,
+    previous: str | None = None,
+) -> ast.AST:
+    """Keep live destination elements past a tile loop's logical end.
+
+    Build the mask in the ref assignment's layout, after dropping inserted
+    unit axes and clamping the tile to the actual ref. A full-dimension
+    tile's only excess lanes land in padding and need no merge.
+    """
+
+    from ...language.atomic_ops import atomic_add
+
+    env = CompileEnvironment.current()
+    if env.compact_worklist_plan is not None:
+        return value
+    assert state.fx_node is not None
+    staged = _tensor_routed_to_dma_scratch(state, tensor)
+    merge_axes = state.fx_node.meta.get("pallas_merge_axes", ())
+    patterns = _get_indexing_patterns(state, tensor)
+    rank = sum(
+        pattern_value_dims(p)
+        for p, idx in zip(patterns, subscript, strict=True)
+        if idx is not None
+    )
+    masks = []
+    repeats = []
+    dim = axis = skipped = 0
+    for pattern, idx in zip(patterns, subscript, strict=True):
+        if idx is None:
+            skipped += 1
+            continue
+        # Every lane of an expanded axis addresses the same word. Fold
+        # all updates before writing through the view's inverse map.
+        expanded = (
+            previous is not None
+            and pattern_value_dims(pattern) == 1
+            and env.known_equal(tensor.stride(dim), 0)
+            and not env.known_equal(tensor.size(dim), 1)
+        )
+        if expanded:
+            repeats.append(f"({axis}, None)")
+        if isinstance(pattern, TileIndexWithOffsetPattern) and pattern.as_slice:
+            if not staged or pattern.block_id in merge_axes:
+                masks.append(_slice_mask(state, pattern.block_id, axis, rank, skipped))
+        elif isinstance(pattern, (TilePattern, TileIndexWithOffsetPattern)):
+            bid = pattern.block_id
+            if (
+                expanded
+                and state.fx_node.target is not atomic_add
+                and isinstance(pattern, TileIndexWithOffsetPattern)
+            ):
+                # A dropped lane must not feed an update to the next
+                # lane. Its returned value is still the clamped read.
+                coord = state.codegen.index_var(bid)
+                offset = state.device_function.literal_expr(pattern.offset)
+                size = _static_extent(tensor, dim)
+                expand = ", ".join(":" if i == axis else "None" for i in range(rank))
+                index = f"({coord} + {offset})[{expand}]"
+                masks.append(f"(({index} >= 0) & ({index} < {size}))")
+            elif (
+                not expanded
+                and state.fx_node.target is atomic_add
+                and isinstance(pattern, TileIndexWithOffsetPattern)
+                and pattern.may_wrap
+            ):
+                width = state.device_function.resolved_block_size(bid)
+                extent = tensor.shape[dim]
+                if isinstance(width, int) and (
+                    not isinstance(extent, int) or width > extent
+                ):
+                    repeats.append(f"({axis}, {_static_extent(tensor, dim)})")
+            mask = state.codegen.mask_var(bid)
+            if (
+                mask is not None
+                and not env.is_jagged_tile(bid)
+                and (
+                    bid in merge_axes
+                    if staged
+                    else expanded or _tile_needs_mask(state, pattern, tensor, dim)
+                )
+            ):
+                expand = ", ".join(":" if i == axis else "None" for i in range(rank))
+                masks.append(f"{mask}[{expand}]")
+        axis += pattern_value_dims(pattern)
+        dim += 1
+    if not masks and not repeats:
+        return value
+    old = previous if previous is not None else f"{name}[{idx_str}]"
+    if masks:
+        predicate = sliced_value_for_store(
+            state,
+            tensor,
+            list(subscript),
+            parts,
+            expr_from_string(" & ".join(masks)),
+            ref_name=name,
+        )
+        value = expr_from_string(
+            f"jnp.where({{predicate}}, {{value}}, {old})",
+            predicate=predicate,
+            value=value,
+        )
+    if repeats:
+        assert previous is not None
+        # Feed each update into the next, including the atomic's
+        # returned value and any partial-tile mask.
+        result = state.device_function.new_var("_updated")
+        state.codegen.add_statement(
+            statement_from_string(
+                f"{previous}, {result} = _PallasOffsetRef.combine("
+                f"{old}, lambda {previous}: {{value}}, ({', '.join(repeats)},))",
+                value=value,
+            )
+        )
+        return expr_from_string(result)
     return value
 
 
@@ -1234,6 +1532,36 @@ def _padded_value_for_load(
     if _find_dma_scratch_loop(state, name)[0] is not None:
         return value
 
+    from .plan_tiling import broadcast_tile
+
+    # A direct store needs the full shape even when no pointwise
+    # operator expands the singleton.
+    env = CompileEnvironment.current()
+    axis = dim = 0
+    for pattern, index in zip(
+        _get_indexing_patterns(state, tensor), subscript, strict=True
+    ):
+        if index is None:
+            continue
+        if isinstance(pattern, TilePattern) and broadcast_tile(
+            env, pattern.block_id, tensor.shape[dim]
+        ):
+            # Flattening shares a block-size variable (the product) but
+            # Pallas values keep a separate dimension for each tile.
+            size = state.device_function.resolved_block_size(pattern.block_id)
+            width = (
+                size
+                if isinstance(size, int)
+                else state.device_function.block_size_var(pattern.block_id)
+            )
+            if width is not None:
+                source = state.codegen.lift(value, dce=True, prefix="singleton")
+                value = expr_from_string(
+                    f"jnp.broadcast_to({source.id}, {source.id}.shape[:{axis}] + ({width},) + {source.id}.shape[{axis + 1}:])"
+                )
+        dim += 1
+        axis += pattern_value_dims(pattern)
+
     clamps = _clamped_dims(state, tensor, subscript, index_parts, ref_name)
     pads = []
     for clamp in clamps:
@@ -1259,17 +1587,22 @@ def _padded_value_for_load(
 
 def _tile_needs_mask(
     state: CodegenState,
-    block_id: int,
+    pattern: TilePattern | TileIndexWithOffsetPattern,
     tensor: torch.Tensor,
     tensor_dim: int,
 ) -> bool:
-    """Return True when a TilePattern dimension needs load-time masking.
+    """Whether a masked tile can have inactive lanes inside the tensor.
 
     A mask is needed when the tile loop's iteration range does not cover the
     full tensor dimension — i.e. the loop end differs from the tensor's
     symbolic size at *tensor_dim*.  This includes data-dependent bounds and
     constexpr sub-ranges.
     """
+    # An offset (possibly supplied at runtime) can shift a partial tile
+    # back into live storage even when the loop ends at the tensor size.
+    if isinstance(pattern, TileIndexWithOffsetPattern):
+        return True
+    block_id = pattern.block_id
     loops = state.codegen.active_device_loops.get(block_id)
     if not loops:
         return False
@@ -1277,9 +1610,13 @@ def _tile_needs_mask(
     if info is None:
         return False
     dim_size = tensor.shape[tensor_dim]
-    if not info.is_end_matching(dim_size):
+    if not info.is_end_matching_keyed(dim_size):
         return True
-    return info.begin_expr is not None and info.begin_expr != 0
+    return (
+        info.begin_expr != 0
+        if info.begin_expr is not None
+        else info.begin_var_name not in (None, "0")
+    )
 
 
 def _can_tile_dimension(state: CodegenState, tensor_dim: int) -> bool:
@@ -1393,7 +1730,60 @@ def index_parts(
             if state.fx_node is not None
             else ()
         )
-        if tensor_dim in grid_scalar_dims:
+        if isinstance(pattern, TileIndexWithOffsetPattern) and pattern.as_slice:
+            from ...language.memory_ops import _record_pad_info
+            from .slice_lengths import record_slice_length
+            from .slice_lengths import slice_bounds
+
+            assert state.fx_node is not None
+            bid = pattern.block_id
+            width = state.device_function.resolved_block_size(bid)
+            assert isinstance(width, int)
+            # RefTile is slice(begin, min(begin + width, end)). Each
+            # bound counts from the logical end independently. In
+            # particular [-2:0] is empty even on a full-width tile.
+            extent = (
+                _static_extent(tensor, tensor_dim)
+                if tensor in HostFunction.current().tensor_to_origin
+                else scalar_extent(tensor, tensor_name, tensor_dim)
+            )
+            end = state.codegen.lift(
+                expr_from_string(state.codegen.tile_end_expr(bid)),
+                dce=True,
+                prefix="tile_end",
+            )
+            if pattern.block_aligned:
+                start = state.codegen.offset_var(bid)
+                stop = f"jnp.minimum({end.id}, {extent})"
+            else:
+                start, stop = slice_bounds(
+                    state.codegen,
+                    state.codegen.offset_var(bid),
+                    end.id,
+                    extent,
+                )
+            count = record_slice_length(
+                state.codegen, state.fx_node, out_pos, start, stop
+            )
+            if in_pipeline or _bounded_panel(state, pattern, tensor_dim, in_pipeline):
+                # The DMA has selected the physical window. The load's
+                # mask and its consumers still need the live length.
+                index_code = ":"
+            else:
+                _record_pad_info(
+                    state,
+                    tensor,
+                    tensor_dim,
+                    bid,
+                    0 if pattern.block_aligned else width - 1,
+                )
+                origin = state.codegen.lift(
+                    expr_from_string(f"jnp.where({count} > 0, {start}, 0)"),
+                    dce=True,
+                    prefix="slice_start",
+                )
+                index_code = f"pl.ds({origin.id}, {width})"
+        elif tensor_dim in grid_scalar_dims:
             # The BlockSpec index map has already selected this panel.
             index_code = "0"
         else:
@@ -1430,6 +1820,19 @@ def _get_indexing_patterns(state: CodegenState, tensor: torch.Tensor) -> list[ob
     assert hasattr(state.fx_node, "meta")
     patterns = state.fx_node.meta.get("indexing_patterns")
     assert patterns is not None, f"No indexing patterns found for node {state.fx_node}"
+    # An aligned row window and a compact worklist use their own
+    # coordinates and masks instead of a direct slice.
+    if any(isinstance(p, TilePattern) and p.signed_window for p in patterns) and (
+        CompileEnvironment.current().compact_worklist_plan is None
+    ):
+        return [
+            p.signed_window
+            if isinstance(p, TilePattern)
+            and p.signed_window is not None
+            and p.block_id not in state.device_function.aligned_tiles
+            else p
+            for p in patterns
+        ]
     return patterns
 
 
@@ -1490,8 +1893,6 @@ def _generated_index_code(
     from helion._compiler.pallas.plan_tiling import ContiguousRangeIndexPattern
     from helion._compiler.pallas.plan_tiling import TensorIndexPattern
     from helion._compiler.pallas.plan_tiling import TileBeginWithOffsetPattern
-    from helion._compiler.pallas.plan_tiling import TileIndexWithOffsetPattern
-    from helion._compiler.pallas.plan_tiling import TilePattern
 
     if isinstance(pattern, TilePattern):
         return _tile_pattern_code(
@@ -1598,7 +1999,6 @@ def _tile_pattern_code(
     pipeline_block_ids: set[int],
     raw_hbm_ref: bool,
 ) -> str:
-    from helion._compiler.pallas.plan_tiling import TilePattern
     from helion._compiler.tile_strategy import DeviceLoopState
     from helion._compiler.tile_strategy import EmitPipelineLoopState
     from helion._compiler.tile_strategy import ForiLoopState
@@ -1606,6 +2006,17 @@ def _tile_pattern_code(
     assert isinstance(pattern, TilePattern)
 
     block_id = pattern.block_id
+
+    # A singleton dimension is a broadcast, even if the tile starts
+    # inside another operand. Do not pad it or apply the tile offset.
+    from .plan_tiling import broadcast_tile
+
+    env = CompileEnvironment.current()
+    if not raw_hbm_ref and broadcast_tile(env, block_id, tensor.size(tensor_dim)):
+        # A second, explicit coordinate access can require host padding.
+        # Broadcast only the logical singleton, even if that access is
+        # emitted later in the kernel.
+        return ":1"
 
     # Raw HBM refs have no surrounding BlockSpec to apply the grid tile.
     # Address the global HBM slice explicitly instead of using the local ':'.
@@ -1647,13 +2058,27 @@ def _tile_index_with_offset_pattern_code(
     in_pipeline: bool,
     pipeline_block_ids: set[int],
 ) -> str:
-    from helion._compiler.pallas.plan_tiling import TileIndexWithOffsetPattern
 
     assert isinstance(pattern, TileIndexWithOffsetPattern)
 
     block_id = pattern.block_id
-    offset_str = state.device_function.literal_expr(pattern.offset)
-    return _ds_expr(state, block_id, offset_str, tensor=tensor, tensor_dim=tensor_dim)
+    if _bounded_panel(state, pattern, tensor_dim, in_pipeline):
+        # The ref is one clamped panel. Pass the *logical* coordinates
+        # to the wrapper without requesting padding of the whole array.
+        width = state.device_function.resolved_block_size(block_id)
+        return f"pl.ds({state.codegen.offset_var(block_id)}, {width})"
+    # An expanded axis writes through the first lane of its window.
+    # Padding keeps that lane at the first live coordinate even when
+    # an offset window straddles the upper edge.
+    expanded = CompileEnvironment.current().known_equal(tensor.stride(tensor_dim), 0)
+    return _ds_expr(
+        state,
+        block_id,
+        pattern.offset,
+        tensor=tensor,
+        tensor_dim=tensor_dim,
+        may_wrap=pattern.may_wrap or expanded,
+    )
 
 
 def _tile_begin_with_offset_pattern_code(
@@ -1733,24 +2158,32 @@ def _slice_code(
 
     assert isinstance(pattern, ArbitrarySlicePattern)
     assert isinstance(idx, slice)
+    if pattern.slice.stop is None:
+        idx = slice(idx.start, None, idx.step)
 
-    if idx != slice(None):
-        # Bounded contiguous slice on an untiled dim: static slice into the
-        # full-width block.
-        start = (
-            "" if idx.start is None else state.device_function.literal_expr(idx.start)
-        )
-        stop = "" if idx.stop is None else state.device_function.literal_expr(idx.stop)
-        return f"{start}:{stop}"
+    size = tensor.shape[tensor_dim]
+    if idx == slice(None):
+        block_id = CompileEnvironment.current().resolve_block_id(size)
+        if block_id is not None:
+            loops = state.codegen.active_device_loops.get(block_id)
+            if loops and any(isinstance(loop, DeviceLoopState) for loop in loops):
+                return _ds_expr(state, block_id, tensor=tensor, tensor_dim=tensor_dim)
 
-    env = CompileEnvironment.current()
-    block_id = env.resolve_block_id(tensor.shape[tensor_dim])
-    if block_id is not None:
-        loops = state.codegen.active_device_loops.get(block_id)
-        if loops and any(isinstance(loop, DeviceLoopState) for loop in loops):
-            return _ds_expr(state, block_id, tensor=tensor, tensor_dim=tensor_dim)
-
-    return ":"
+    device = state.device_function
+    start = "" if idx.start is None else device.literal_expr(idx.start)
+    stop = "" if idx.stop is None else device.literal_expr(idx.stop)
+    # A later access can request padding too, so consult the whole
+    # axis plan, independent of the order of the loads and stores.
+    tilings = device.pallas_tensor_dim_tilings.get(id(tensor))
+    if (
+        idx.stop is None
+        and tilings
+        and tilings[tensor_dim].block_ids
+        and not tilings[tensor_dim].can_tile
+        and tensor in HostFunction.current().tensor_to_origin
+    ):
+        stop = _static_extent(tensor, tensor_dim)
+    return f"{start}:{stop}"
 
 
 def _is_compact_aligned_load(
@@ -1808,10 +2241,11 @@ def _is_ordered_aligned_load(
 def _ds_expr(
     state: CodegenState,
     block_id: int,
-    tile_offset: str = "",
+    tile_offset: object = None,
     *,
     tensor: torch.Tensor | None = None,
     tensor_dim: int | None = None,
+    may_wrap: bool = False,
 ) -> str:
     """Return a ``pl.ds(offset, block_size)`` expression for *block_id*, offset by *tile_offset*.
 
@@ -1819,8 +2253,8 @@ def _ds_expr(
     ``pallas_pad_info`` so the launcher can zero-pad non-divisible dims.
     """
     offset = state.codegen.offset_var(block_id)
-    if tile_offset:
-        offset = f"{offset} + {tile_offset}"
+    if tile_offset is not None:
+        offset = f"{offset} + {state.device_function.literal_expr(tile_offset)}"
     block_size = state.device_function.block_size_var(block_id)
     if block_size is None:
         return ":"
@@ -1828,11 +2262,11 @@ def _ds_expr(
     # launcher slices it to one tile at tile_start, so Pallas
     # double-buffers it across work items).  The body therefore reads the whole
     # sliced block at local offset 0, not the absolute tile_start.
-    if not tile_offset and _is_compact_aligned_load(state, block_id, tensor):
+    if tile_offset is None and _is_compact_aligned_load(state, block_id, tensor):
         return f"pl.ds(0, {block_size})"
     # Resident ordered operand: C-row window at range_start, so read
     # at the LOCAL offset within the window (absolute offset - range_start).
-    if not tile_offset and _is_ordered_aligned_load(state, block_id, tensor):
+    if tile_offset is None and _is_ordered_aligned_load(state, block_id, tensor):
         from helion._compiler.compile_environment import CompileEnvironment
         from helion._compiler.pallas.compact_worklist import metadata_ref_for_field
 
@@ -1848,11 +2282,25 @@ def _ds_expr(
         from helion.language.memory_ops import _record_pad_info
 
         extra_pad = _loop_begin_extra_pad(block_id, state)
+        if tile_offset is not None and (
+            may_wrap or state.codegen.mask_var(block_id) is not None
+        ):
+            # A masked final window must still fit in full. Otherwise
+            # dynamic_slice clamps its *start*, moving even live lanes.
+            width = state.device_function.resolved_block_size(block_id)
+            if isinstance(width, int):
+                extra_pad = (
+                    int(tile_offset) % width
+                    if not may_wrap
+                    and not extra_pad
+                    and isinstance(tile_offset, (int, sympy.Integer))
+                    else width - 1
+                )
         _record_pad_info(state, tensor, tensor_dim, block_id, extra_pad)
 
         # Skip when tile_offset is set (e.g. offset + 64) — the shift
         # means the full expression may not be a multiple of block_size.
-        if not tile_offset:
+        if tile_offset is None:
             alignment = _loop_offset_alignment(block_id, state)
             if alignment is not None:
                 # Workaround for JAX <= 0.10.0 where AssumeMultipleOp
@@ -2041,3 +2489,221 @@ def grid_memory_op_dma_binding(state: CodegenState) -> DmaResources | None:
     if node is None:
         return None
     return state.device_function.pallas_grid_dma_bindings.get(node)
+
+
+def _pallas_shift(value: jax.Array, shift: int | jax.Array, axis: int) -> jax.Array:
+    """Shift a window. The caller discards the lanes shifted in.
+
+    A traced jnp.roll emits dynamic_slice, which Mosaic cannot lower.
+    Rotate a physically tiled vector, as for scalar VMEM loads. With
+    padding, left shifts must count from the padded end.
+    """
+    from jax.experimental.pallas import tpu as pltpu
+    import jax.numpy as jnp
+
+    if value.shape[axis] <= 1:
+        return value
+    if isinstance(shift, int):
+        if shift % value.shape[axis] == 0:
+            return value
+        return jnp.roll(value, shift, axis)
+    dtype = value.dtype
+    if dtype == jnp.bool_:
+        value = value.astype(jnp.int32)
+    vector = value.ndim == 1
+    if vector:
+        value = value[None, :]
+        axis += 1
+    shape = value.shape
+    pads = [(0, 0)] * value.ndim
+    sublanes = 8 * max(1, 4 // value.dtype.itemsize)
+    if vector or axis == value.ndim - 2:
+        pads[-2] = (0, -shape[-2] % sublanes)
+    if axis == value.ndim - 1:
+        pads[-1] = (0, -shape[-1] % 128)
+    padded = jnp.pad(value, pads)
+    rotated = pltpu.roll(padded, shift % padded.shape[axis], axis)
+    result = rotated[tuple(slice(n) for n in shape)]
+    return (result[0] if vector else result).astype(dtype)
+
+
+class _PallasOffsetRef:
+    """Address a tensor of consecutive coordinates with static-width windows.
+
+    In device loops an out-of-range lane reads the edge element (zero
+    under an explicit load mask) and never stores. Only atomic_add takes
+    eager tensor indices, which can visit the same word twice.
+    """
+
+    def __init__(
+        self, ref: jax.ref.Ref, dim: int, extent: int, mode: str, *, panel: bool = False
+    ) -> None:
+        self.ref = ref
+        self.dim = dim
+        self.extent = extent
+        self.mode = mode
+        self.panel = panel
+        self.shape = ref.shape
+
+    def __getitem__(self, key: object) -> jax.Array:
+        result = self._access(key, None)
+        assert result is not None
+        return result
+
+    def __setitem__(self, key: object, value: jax.Array) -> None:
+        self._access(key, value)
+
+    @staticmethod
+    def combine(
+        old: jax.Array,
+        update: Callable[[jax.Array], jax.Array],
+        axes: tuple[tuple[int, int | None], ...],
+    ) -> tuple[jax.Array, jax.Array]:
+        """Fold repeated lanes in row-major order before the single write.
+
+        On an expanded axis (extent None) every lane repeats. Otherwise
+        a valid index is in [-extent, extent), so a second occurrence is
+        exactly extent lanes after its first. A masked update returns its
+        input, preserving the earlier write even in an oversized tile.
+        """
+        from jax import lax
+        import jax.numpy as jnp
+
+        if not axes:
+            return old, update(old)
+        (axis, extent), *rest = axes
+        width = old.shape[axis]
+        if width == 1 or (extent is not None and width <= extent):
+            return _PallasOffsetRef.combine(old, update, tuple(rest))
+        shape = [1] * old.ndim
+        shape[axis] = width
+        lanes = jnp.arange(width).reshape(shape)
+        if extent is None:
+            first_lane = (slice(None),) * axis + (slice(1),)
+
+            def step(
+                i: jax.Array, carry: tuple[jax.Array, jax.Array]
+            ) -> tuple[jax.Array, jax.Array]:
+                previous, current = carry
+                before, after = _PallasOffsetRef.combine(current, update, tuple(rest))
+                result = _pallas_shift(after, -i, axis)[first_lane]
+                return jnp.where(lanes == i, before, previous), jnp.broadcast_to(
+                    result, old.shape
+                )
+
+            return lax.fori_loop(0, width, step, (old, old))
+        before, first = _PallasOffsetRef.combine(old, update, tuple(rest))
+        later, second = _PallasOffsetRef.combine(
+            _pallas_shift(first, extent, axis), update, tuple(rest)
+        )
+        return (
+            jnp.where(lanes < extent, before, later),
+            jnp.where(
+                lanes < width - extent, _pallas_shift(second, -extent, axis), first
+            ),
+        )
+
+    def _access(self, key: object, value: jax.Array | None) -> jax.Array | None:
+        from jax import lax
+        from jax.experimental import pallas as pl
+        import jax.numpy as jnp
+
+        index = key if isinstance(key, tuple) else (key,)
+        window = index[self.dim]
+        assert isinstance(window, pl.Slice)
+        start, width = window.start, window.size
+        axis = sum(isinstance(p, (slice, pl.Slice)) for p in index[: self.dim])
+
+        if self.panel:
+            # A BlockSpec clamps *whole* blocks. The final physical
+            # block holds the last word even for programs beyond it.
+            target = (*index[: self.dim], slice(None), *index[self.dim + 1 :])
+            data = self.ref[target]
+            shape = [1] * data.ndim
+            shape[axis] = width
+            valid = jnp.arange(width).reshape(shape) < self.extent - start
+            prefix = (slice(None),) * axis
+            if value is not None:
+                live = (*prefix, slice(data.shape[axis]))
+                self.ref[target] = jnp.where(valid[live], value[live], data)
+                return None
+            if data.shape[axis] < width:
+                pads = [(0, 0)] * data.ndim
+                pads[axis] = (0, width - data.shape[axis])
+                data = jnp.pad(data, pads)
+            if self.mode == "mask":
+                return jnp.where(valid, data, 0)
+            last = (self.extent - 1) % width
+            return jnp.where(valid, data, data[(*prefix, slice(last, last + 1))])
+
+        def direct() -> jax.Array | None:
+            if value is None:
+                return self.ref[index]
+            self.ref[index] = value
+            return None
+
+        def at(offset: int | jax.Array) -> tuple[object, ...]:
+            return (
+                *index[: self.dim],
+                pl.ds(offset, width),
+                *index[self.dim + 1 :],
+            )
+
+        def clipped() -> jax.Array | None:
+            # Clamp the *physical* window, then align it with the
+            # requested coordinates. An unmasked offset can overrun
+            # even an unpadded, exactly block-sized DMA buffer.
+            limit = min(self.extent - 1, self.shape[self.dim] - width)
+            origin = jnp.clip(start, 0, limit)
+            target = at(origin)
+            data = self.ref[target]
+            shape = [1] * data.ndim
+            shape[axis] = width
+            lanes = jnp.arange(width).reshape(shape)
+            shift = jnp.clip(start - origin, -width, width)
+            if value is not None:
+                keep = (lanes >= shift) & (lanes < width + shift)
+                keep &= lanes < self.extent - origin
+                self.ref[target] = jnp.where(
+                    keep, _pallas_shift(value, shift, axis), data
+                )
+                return None
+            aligned = _pallas_shift(data, -shift, axis)
+            left, right = start < -lanes, start >= self.extent - lanes
+            if self.mode == "mask":
+                return jnp.where(left | right, 0, aligned)
+            first = (slice(None),) * axis + (slice(1),)
+            edge = self.extent - limit
+            last = self.ref[at(limit)][(slice(None),) * axis + (slice(edge - 1, edge),)]
+            return jnp.where(left, data[first], jnp.where(right, last, aligned))
+
+        def wrapped() -> jax.Array | None:
+            tail = at(self.extent + start)
+            head = at(0)
+            last = self.ref[tail]
+            shape = [1] * last.ndim
+            shape[axis] = width
+            lanes = jnp.arange(width).reshape(shape)
+            if value is None:
+                return jnp.where(
+                    lanes < -start, last, _pallas_shift(self.ref[head], -start, axis)
+                )
+            self.ref[tail] = jnp.where(lanes < -start, value, last)
+            # For an oversized tile the two windows overlap. Re-read the
+            # prefix after writing the suffix and never restore the suffix
+            # from an inactive lane of the prefix.
+            count = jnp.minimum(width, self.extent) + start
+            self.ref[head] = jnp.where(
+                lanes < count, _pallas_shift(value, start, axis), self.ref[head]
+            )
+            return None
+
+        # Unrolled iterations use literal slice starts. Tracing the
+        # unused branch can construct an invalid static slice.
+        if self.mode == "wrap":
+            if isinstance(start, int):
+                return wrapped() if start < 0 else direct()
+            return lax.cond(start < 0, wrapped, direct)
+        if isinstance(start, int) and isinstance(self.extent, int):
+            return direct() if 0 <= start <= self.extent - width else clipped()
+        return lax.cond((start >= 0) & (start <= self.extent - width), direct, clipped)

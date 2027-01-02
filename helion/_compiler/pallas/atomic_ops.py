@@ -53,11 +53,16 @@ def _pallas_atomic_load_prev(
 
     host_function = HostFunction.current()
     if target not in host_function.tensor_to_origin:
-        raise exc.AtomicOnDeviceTensor("pallas atomic")
+        raise exc.AtomicOnDeviceTensor(
+            "pallas atomic_cas"
+            if state.fx_node is not None and state.fx_node.target is atomic_cas
+            else "pallas atomic"
+        )
 
     name = pallas_codegen.vmem_name(
         state, state.device_function.pallas_tensor_ref_name(target)
     )
+    name = pallas_codegen.offset_ref(state, target, name)
     index_str, _ = pallas_codegen.index_str(state, index, target)
 
     prev_var = state.device_function.new_var("_prev", dce=True)
@@ -150,6 +155,7 @@ def _clamp_atomic_value(
     one exception).
     """
     from . import codegen as pallas_codegen
+    from .integer_operands import memory_value
 
     target = state.proxy_arg(0)
     index = state.proxy_arg(1)
@@ -157,6 +163,7 @@ def _clamp_atomic_value(
     assert isinstance(index, (list, tuple))
     value_arg = state.proxy_arg(value_index)
     value_ast = _to_ast_values([state.ast_args[value_index]])[0]
+    value_ast = memory_value(state, value_index, value_ast)
     if isinstance(value_arg, torch.Tensor):
         value_ast = _tensor_operand_in_target_dtype(
             target, value_ast, value_arg, summed=summed
@@ -183,8 +190,10 @@ def _clamp_atomic_value(
     )
 
 
-def _pallas_atomic_result(state: CodegenState, prev_var: str, ref_name: str) -> ast.AST:
-    """Expose the previous value with the same shape as an ordinary load.
+def _pallas_atomic_store(
+    state: CodegenState, ref_name: str, index_str: str, prev_var: str, value: ast.AST
+) -> ast.AST:
+    """Write live lanes and return the previous value as an ordinary load.
 
     Keep the short previous value for the RMW itself; only its returned value
     needs padding to compose with block-shaped expressions.
@@ -196,10 +205,20 @@ def _pallas_atomic_result(state: CodegenState, prev_var: str, ref_name: str) -> 
     assert isinstance(target, torch.Tensor)
     assert isinstance(index, (list, tuple))
     parts, none_dims = pallas_codegen.index_parts(state, list(index), target)
+    # Atomic targets always stay on their original reference, even in
+    # a pipelined loop. The read above already supplies the merge value.
+    value = pallas_codegen.merge_partial_store(
+        state, target, index, parts, ref_name, index_str, value, previous=prev_var
+    )
+    state.codegen.add_statement(
+        pallas_codegen.store_statement(state, target, ref_name, index_str, value)
+    )
     padded = pallas_codegen._padded_value_for_load(
         state, target, list(index), parts, expr_from_string(prev_var), ref_name=ref_name
     )
-    return pallas_codegen.with_unit_axes(padded, none_dims)
+    return pallas_codegen._expanded_and_masked(
+        state, list(index), target, padded, none_dims
+    )
 
 
 def _combination(
@@ -268,10 +287,9 @@ def _pallas_atomic_combined(
         target = state.proxy_arg(0)
         assert isinstance(target, torch.Tensor)
         combined = backend.cast_expr(combined, backend.dtype_str(target.dtype))
-    state.codegen.add_statement(
-        statement_from_string(f"{name}[{index_str}] = {combined}", value=value_ast)
+    return _pallas_atomic_store(
+        state, name, index_str, prev_var, expr_from_string(combined, value=value_ast)
     )
-    return _pallas_atomic_result(state, prev_var, name)
 
 
 @_decorators.codegen(atomic_add, "pallas")
@@ -300,20 +318,16 @@ def _(state: CodegenState) -> ast.AST:
         state, "{prev} + {value}", prev_var, widen=not stays_a_float
     )
     cast = backend.cast_expr(total, target_dtype)
-    state.codegen.add_statement(
-        statement_from_string(f"{name}[{index_str}] = {cast}", value=value_ast)
+    return _pallas_atomic_store(
+        state, name, index_str, prev_var, expr_from_string(cast, value=value_ast)
     )
-    return _pallas_atomic_result(state, prev_var, name)
 
 
 @_decorators.codegen(atomic_xchg, "pallas")
 def _(state: CodegenState) -> ast.AST:
     name, index_str, prev_var = _pallas_atomic_load_prev(state)
     value_ast = _clamp_atomic_value(state, 2, name, stored=True)
-    state.codegen.add_statement(
-        statement_from_string(f"{name}[{index_str}] = {{value}}", value=value_ast)
-    )
-    return _pallas_atomic_result(state, prev_var, name)
+    return _pallas_atomic_store(state, name, index_str, prev_var, value_ast)
 
 
 @_decorators.codegen(atomic_and, "pallas")
@@ -343,34 +357,12 @@ def _(state: CodegenState) -> ast.AST:
 
 @_decorators.codegen(atomic_cas, "pallas")
 def _(state: CodegenState) -> ast.AST:
-    from . import codegen as pallas_codegen
-
-    target = state.proxy_arg(0)
-    index = state.proxy_arg(1)
-    assert isinstance(target, torch.Tensor)
-    assert isinstance(index, (list, tuple))
-
-    host_function = HostFunction.current()
-    if target not in host_function.tensor_to_origin:
-        raise exc.AtomicOnDeviceTensor("pallas atomic_cas")
-
-    name = pallas_codegen.vmem_name(
-        state, state.device_function.pallas_tensor_ref_name(target)
-    )
-    index_str, _ = pallas_codegen.index_str(state, index, target)
-
-    prev_var = state.device_function.new_var("_prev", dce=True)
-    state.codegen.add_statement(
-        statement_from_string(f"{prev_var} = {name}[{index_str}]")
-    )
-
+    name, index_str, prev_var = _pallas_atomic_load_prev(state)
     exp_ast = _clamp_atomic_value(state, 2, name, compared=True)
     val_ast = _clamp_atomic_value(state, 3, name)
-    state.codegen.add_statement(
-        statement_from_string(
-            f"{name}[{index_str}] = jnp.where({prev_var} == {{exp}}, {{val}}, {prev_var})",
-            exp=exp_ast,
-            val=val_ast,
-        )
+    value = expr_from_string(
+        f"jnp.where({prev_var} == {{exp}}, {{val}}, {prev_var})",
+        exp=exp_ast,
+        val=val_ast,
     )
-    return _pallas_atomic_result(state, prev_var, name)
+    return _pallas_atomic_store(state, name, index_str, prev_var, value)

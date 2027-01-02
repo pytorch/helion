@@ -2123,32 +2123,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   variant and the smaller cancelling constant on Pallas. None for the
   plain grid, large cancelling constant or quotient.
 
-## pallas-root-loop-bound-of-one-element
-
-- Area: Pallas backend, launch of a kernel whose root loop bound is a
-  tensor of one dim and one element. Measured under `pallas-interpret`
-  only, no TPU ran.
-- What is wrong: the kernel compiles and its launch raises.
-
-  ```python
-  for tile in hl.tile(end):      # end = torch.tensor([3], dtype=torch.int32)
-      out[tile] = x[tile] + 1    # x and out of 64 elements
-  ```
-
-  The call raises `ValueError: Grid must consist of Python integers and
-  JAX Arrays: (<class 'torch.Tensor'>,)`. The host function evaluates
-  the device's read of the bound over the torch tensor, so the block
-  count is a tensor. With a bound of 0 the kernel launches and equals
-  eager. Triton and CuTe compile the kernel.
-- Since: on `main` when this entry was added.
-- Why deferred: a compile-time refusal would refuse the empty loop that
-  works. An integer read of the bound for the host makes the launch
-  reach `pallas-tile-loop-over-part-of-a-dim`, turning an error into a
-  wrong result, and judging both takes a TPU.
-- Pinned by: `test/test_pallas_tensor_loop_bound.py`, under Pallas's
-  interpreter: the launch error of the bound of one element, and the
-  empty loop that launches.
-
 ## store-value-of-a-tiles-block-over-a-whole-dim
 
 - Area: Triton, CuTe, Metal and Pallas. An assignment, `hl.store`,
@@ -3924,50 +3898,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   -32768 for it, holds the three int16 cells above to eager's number or
   to this entry's.
 
-## pallas-tpu-argreduce-returns-the-last-of-equal-extrema
-
-- Area: `torch.argmax` and `torch.argmin` over a dim in Pallas kernels on
-  a TPU, `PallasBackend.argreduce_result_expr` (`jnp.argmax` or
-  `jnp.argmin`). Not under `pallas-interpret`.
-- What is wrong: CI's Pallas TPU job (JAX 0.12.1, libtpu 0.0.53.2)
-  measured the first repro, in an earlier version that compiled it, at
-  `block_size=8` on the 16 x 28 float32 input from `extremum_rows()` in
-  `helion/_testing/max_min_dim_kernels.py`, with NaNs replaced by 7.0.
-
-  ```python
-  value, index = torch.max(x[tile_n, :], dim=-1)
-  ```
-
-  Rows with a repeated maximum gave the last position of the maximum
-  where eager returns the first, and a row of all -inf gave index 127,
-  outside the row. Rows without ties were eager's. `pallas-interpret`
-  returned eager's results. The second repro renders the same
-  `jnp.argmax(load, axis=1)`.
-
-  ```python
-  out[tile_n] = torch.argmax(x[tile_n, :], dim=-1).to(torch.int32)
-  ```
-
-  It is eager's under `pallas-interpret`. Argmin and rows with NaN were
-  not run on a TPU.
-- Since: on `main` when this entry was added, by its code: the argreduce
-  is the same `jnp.argmax`/`jnp.argmin` there. It was not run there on a
-  TPU (no TPU was at hand, and upstream's Pallas argreduce test,
-  `test_argmin_reduction`, takes random rows without ties); the entry
-  was recorded on the maintainer's decision without that run.
-- Why deferred: a first-index form changes the generated code and timing
-  of every Pallas argreduce. Only a TPU can judge it, since
-  `pallas-interpret` already returns eager's indices.
-- Pinned by: `test/test_pallas.py`,
-  `test_tpu_argmax_returns_the_last_of_equal_maxima`, on a TPU only:
-  the plain argmax above (`pallas_argmax_reduction`) on these rows, each
-  row that repeats its maximum held to the last position of the maximum
-  (127 for the row of -inf, the measured index) and each other row to
-  eager's index; its message gives the kernel's and eager's indices of
-  the rows that differ. Under `pallas-interpret`,
-  `test_argmax_reduction_returns_the_first_of_equal_maxima` holds the
-  same kernel on these rows to eager's indices.
-
 ## integer-operation-with-an-unsigned-index-is-typed-unsigned
 
 - Area: Triton, `index_dtype=torch.uint32` and `torch.uint64`, integer
@@ -5062,61 +4992,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   function's builtins.
 - Pinned by: none.
 
-## pallas-jax-local-output-writeback-needs-an-adapter
-
-- Area: Pallas JAX output writeback and ordinary Torch output allocation
-  for an initialized local tensor that is returned or rebound.
-- What is wrong: The kernel below returns `[17, 17, 17, -73]` for an
-  int32 input on the ordinary Torch entry. With a JAX int32 input its
-  `jax_fn` raises an assertion at the launcher's in-place output
-  writeback, because the fresh `y` is a plain Torch tensor without an
-  adapter.
-
-  ```python
-  @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[]))
-  def write_three(x):
-      y = torch.full((4,), -73, dtype=x.dtype, device=x.device)
-      for t in hl.tile(3, block_size=1):
-          y[t] = 17
-      return y
-  ```
-
-  A fully written `y: torch.Tensor = torch.empty(...)` raises the same
-  assertion on static and dynamic JAX bindings, while the unannotated
-  form passes. Separately, the unannotated `y = torch.empty(...)` then
-  `y = torch.full((4,), -73, ...)` loses the final `-73` on static and
-  dynamic Torch and JAX.
-- Since: reproduced on `main` at `03d1bdecc` using CPU Mosaic.
-- Why deferred: The JAX host wrapper needs an owner for the initialized
-  array whose identity survives writes, returned views and later
-  launches, and the existing adapter tracks caller arguments. A trial
-  that admitted annotated assignments fixed both JAX bindings but lost a
-  correct suffix word on six normal Torch bindings.
-- Pinned by: `test/test_pallas.py::TestPallasJaxFn::test_jax_fn_rebinds_inplace_output`
-  covers the working caller-owned case. The four-word fresh factory above
-  and both annotated factory spellings were checked separately.
-
-## pallas-consecutive-root-grids-branch-in-python
-
-- Area: Pallas program dispatch for two consecutive top-level loops.
-- What is wrong: A width-128 tile loop adds one to a 256-element int32
-  input, then a second width-128 tile loop adds two to a 128-element
-  input. The generated program branches in Python on
-  `pl.program_id(0) < 2`, and all three loop modes raise
-  `TracerBoolConversionError` during JAX tracing. A second independent
-  root with a stepped child, such as `hl.grid(0, 12, step=4)`, fails the
-  same way, while each single root returns the expected words alone.
-- Since: reproduced on main `dc131531b` in the Pallas CPU interpreter.
-  On `03d1bdecc`, a literal four-row root and a second root using
-  `hl.grid(0, 12, step=4)` raised the same tracer error. Each single
-  root returned the expected words independently on CPU Mosaic.
-- Why deferred: Root dispatch also controls each operand's window.
-  Replacing the branch by two `pl.when` guards still adds one twice to
-  each of the 256 words of the first input, since both inputs get
-  whole-array BlockSpecs. A fix needs branch-local root coordinates and
-  transfers, or separately ordered launches.
-- Pinned by: none.
-
 ## pallas-ordered-carry-needs-contiguous-groups-in-row-order
 
 - Area: Pallas `pallas_loop_type="fori_loop"`, the ordered carry of a
@@ -5166,203 +5041,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   fixes the first form and breaks two kernels that are right today.
   Fixing out-of-order groups is a redesign of the carry.
 - Pinned by: none.
-
-## pallas-tile-loop-over-part-of-a-dim
-
-- Area: Pallas backend, all loop types (root grid, `fori_loop`,
-  `emit_pipeline`), an `hl.tile` loop over part of a dim that its tile
-  indexes. Measured under `pallas-interpret`, TPU status not known.
-- What is wrong: a wrong result without an error.
-
-  ```python
-  for t in hl.tile(5):       # x and out of 12 elements, out zeros
-      out[t] = x[t] + 1.0
-  ```
-
-  writes `out[5:8]` as well at a block size of 4, and `out[5:12]` at a
-  block size of 128. The load is 0 past the loop's end, and the store
-  writes its whole block (`out[pl.ds(offset_0, _BLOCK_SIZE_0)] = v_1`,
-  `out[:] = v_1[:12]`), so the elements between the loop's end and the
-  block's end get what the statement computes from 0. The same store
-  written `hl.store(out, [t], x[t] + 1.0, extra_mask=True)`, which
-  upstream main at 9252655f2 refuses, compiles at the commit that adds
-  this entry as the plain store, with the same elements wrong (3 of 12 at
-  a block size of 4, 7 of 12 at 128). Under a flattened loop
-  (`flatten_loops`) a gather is not selected by the loop's mask
-  (`codegen._tile_of_a_flattened_loop`):
-  `out[:, a, b] = x[hl.arange(2), a, b]` under `hl.tile([8, n])`, blocks
-  of 8 and 128, x and out of (2, 8, 128), called with n = 100, writes x
-  into columns 100 to 127 (448 of 2,048 elements), on upstream main at
-  9252655f2 as here.
-
-  ```python
-  for t in hl.tile(b, e):    # two int arguments, called with 2 and 6
-      out[t] = x[t] + 1.0
-  ```
-
-  reads and writes elements 0 to 3 in place of 2 to 5, and writes the
-  rest of the block as above. Where a BlockSpec tiles the dim, or one
-  block covers it, the tile is addressed as `:`, which is the block that
-  starts at 0 or at `pid * block`: the loop's begin reaches the tile's
-  mask only.
-
-  On upstream main at a2f18c2d0. One loop, 78 cells (the bounds two int
-  arguments, one int argument, numbers, a size less 2, 2 to a size; the
-  default block size, 4 and 128; static and dynamic shapes): 60 are
-  wrong, and the 18 that are right are a loop over the whole dim and an
-  `hl.grid`. `hl.tile(2, 6)` at a block size of 4 is right: the range is
-  a whole number of blocks, addressed with `pl.ds`. Nested loops, 36
-  cells with such a loop as the inner or the outer one, under the three
-  loop types: 26 are wrong and 10 raise an error of JAX about a shape. A
-  load alone (a sum over the tile) is right when the loop begins at 0,
-  and wrong when it does not and the dim is addressed as `:`
-  (`hl.tile(b, e)` called with 2 and 7 sums elements 0 to 4).
-
-  A zero-based inner `emit_pipeline` loop can store a prefix of
-  whole blocks with fixed-size transfers. In
-  `test/test_pallas_load_store.py::TestPallasVmemScalarLoad::test_pipeline_under_negative_root_grid`,
-  two blocks of 16 update the first 32 of 40 rows and the last eight
-  stay intact. A partial final block within a longer output still needs
-  a dynamic transfer size, which JAX's CPU interpreter cannot trace.
-- Since: on `main` when this entry was added.
-- Why deferred: The fix redesigns tiling. A tile must be addressed by
-  its loop's begin, which takes the dim out of BlockSpec tiling, and
-  stores must merge under the tile's mask. That changes generated code
-  of working kernels, and its padding and DMA order need a TPU.
-- Pinned by: none.
-
-## pallas-output-block-revisited-after-other-blocks
-
-- Area: Pallas BlockSpec of a written tensor
-  (`PallasBackend._compute_block_spec_info`,
-  `_pallas_build_block_specs`) whose block index ignores a multi-step
-  grid dim behind a faster one. Measured under `pallas-interpret` and
-  in CI on a TPU v7x.
-- What is wrong: a wrong result without an error.
-
-  ```python
-  for tile_bh, tile_m in hl.tile([batch * heads, rows], block_size=[1, None]):
-      b = tile_bh.begin // heads
-      h = tile_bh.begin % heads
-      out[b, h, tile_m, :] = x[tile_bh.begin, tile_m, :]
-  ```
-
-  With `x` of (8, 256, 128), `out` of (2, 4, 256, 128) and a block size
-  of 64, `out` is blocked by the row tile alone (`_block_spec_info`
-  `((None, None, 64, None), (None, None, 1, None))`) and the grid (8, 4)
-  runs the row tile fastest. Each program writes back its whole block,
-  the 64 rows of every head, so the rows of the other heads get what the
-  buffer held: 14 of the 32 (head, 64-row) tiles are wrong, rows 0 to 127
-  of heads 0 to 6, on upstream main at fd96941c2. The same with `out`
-  given to the kernel (an in-place output). Right: the same kernel with
-  the row tile slowest (`loop_orders=[[1, 0]]`, or the tile written
-  `hl.tile([rows, batch * heads], block_size=[None, 1])`), where
-  consecutive programs share a block that no program comes back to; and
-  a kernel whose every program writes its whole block
-  (`out[:, :, tile_m, :] = x4[:, :, tile_m, :] + 1.0` under the first
-  grid), which comes back to each block and rewrites it whole. In CI a
-  TPU v7x (the job test-tpu-py3.12-pytorch-nightly-pallas-tpu) ran the
-  root form of examples/fp8_attention.py, which stores
-  `out[b, h, tile_m, :]` under
-  `hl.tile([batch_heads, seq_len], block_size=[1, None])`, and failed
-  test_fp8_attention with 3676 of 131072 elements outside its tolerance.
-  JAX's TPU interpreter (`pltpu.InterpretParams`) refuses such an output
-  block as one that the grid revisits.
-
-  In the suite, under `pallas-interpret` (`test/test_pallas*.py` and
-  `test/test_examples.py`), two kernels have such an output.
-  `helion_flex_attention_kernel` stores its (B, H, M) `lse` one head per
-  grid step in a block of every head (`((1, None, 128), (0, None, 2))`
-  under the grid (2, 4, 2)): test_flex_attention and
-  test_flex_attention_block_mask, which check the attention output, pass,
-  and test_flex_attention_block_mask_lse, which checks the `lse`, is an
-  expected failure on Pallas for this reason. The `out` of
-  `helion_mamba2_chunk_scan_kernel` is blocked by the batch alone under
-  the grid (8, 1, 1, 2, 4), and test_mamba2_chunk_scan passes there.
-- Since: on `main` when this entry was added.
-- Why deferred: The launcher sees the BlockSpec, not each program's
-  stores, so a refusal would reject kernels that rewrite their whole
-  block and are right. Changing grid order, BlockSpecs or aliasing
-  alters VMEM use and timing of working kernels, which only a TPU can
-  judge.
-- Pinned by: test/test_examples.py::TestExamples::test_flex_attention_block_mask_lse,
-  an expected failure on Pallas. examples/fp8_attention.py keeps its loop
-  form on the Pallas backend (`_fp8_attention_kernel_pallas`), whose
-  output is one block that no program leaves.
-
-## pallas-slice-shorter-than-its-traced-range
-
-- Area: Pallas backend, every loop type, a slice with a device-computed
-  bound (`x[b:b + n]`) where Python's slice is shorter than `n`.
-  Measured under `pallas-interpret`, no TPU run.
-- What is wrong: Silent wrong result. The range keeps its traced length
-  `n`, and `gather._rows_of_index` gives positions past Python's stop no
-  row, so they load 0 and store nothing.
-
-  ```python
-  for p in hl.grid(1):  # x and out of 6 elements
-      b = p - 7
-      out[hl.arange(b + 1, b + 3)] = x[b : b + 2]
-  ```
-
-  `x[-7:-5]` is `x[0:1]`, which eager broadcasts into rows 0 and 1 of
-  `out`. Here the range loads `[x[0], 0]` and row 1 gets 0. A max or a
-  mean over such a slice also takes the 0. In a table of 146 such
-  cells, 136 are wrong.
-- Since: on `main` when this entry was added: the kernel above and the
-  table's 136 cells are wrong on main d69cfe6b5.
-- Why deferred: Python's length is a run-time value and the trace holds
-  one length. No fill value fits every reader, since a broadcast wants
-  the element, a sum wants 0 and a max wants the dtype's smallest value.
-  A fix needs a run-time mask that reductions and broadcasts honor, and
-  a refusal would reject slices that are right.
-- Pinned by: `test_a_clipped_slice_keeps_its_traced_length` of
-  test/test_pallas_gather_tile_mask.py, which holds the kernel's 0 in row
-  1 under the three loop types.
-
-## pallas-int-argument-arithmetic-wraps-at-32-bits
-
-- Area: Pallas backend, every loop type, sums and products of a
-  kernel's int arguments in device code, computed in int32. Measured
-  under `pallas-interpret`, no TPU run.
-- What is wrong: a wrong result without an error where such a sum or
-  product passes int32 and a tensor takes it.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] + n * m
-  ```
-
-  With a float32 `x` of ones, `n = 50000` and `m = 100000` every element
-  is 705032704.0 where eager gives 5000000000.0: the product modulo
-  2**32. `70000 * 70000` gives 605032704.0 for 4899999744.0, and
-  `x[tile] + (n + m)` with `n = m = 2000000000` gives -294967296.0 for
-  4000000000.0. Into an int32 tensor `out[tile] = n * m` stores 605032704
-  for `70000 * 70000`, where eager's assignment raises. Measured under
-  `pallas-interpret` on main at 9f249f95a, with static and with dynamic
-  shapes; nothing ran on a TPU.
-
-  The numbers themselves are refused where int32 does not hold them: the
-  call raises for an int argument of 2**31 or more ("value cannot be
-  converted to type int32 without overflow") and for an int64 tensor
-  ("Pallas/TPU does not support torch.int64 tensors"). The gap is the
-  arithmetic of arguments that each fit.
-
-  A plain store of such an expression into a float tensor,
-  `out[tile] = n * m`, raised on main when the kernel was launched
-  (``Invalid dtype for `swap` ``) and compiles since a store converts a
-  scalar to the tensor's dtype: it is right while the result fits int32
-  and has the wrapped number past it, as the form above has. So has the
-  store written `hl.store(out, [tile], n * m, extra_mask=True)`, which
-  upstream main at 9252655f2 refuses (8 of 8 elements wrong for
-  `50000 * 100000`, as the plain store here).
-- Since: on `main` when this entry was added.
-- Why deferred: JAX computes on 32-bit integers by default. Python's
-  result needs `jax_enable_x64`, which changes every other number, or a
-  wider form of each int argument. A refusal cannot see run-time values
-  and would reject arithmetic that fits.
-- Pinned by: `test_int_argument_arithmetic_wraps_at_32_bits` of
-  test/test_pallas.py, which holds the wrapped number of both forms.
 
 ## device-and-or-computes-both-operands
 
@@ -5724,6 +5402,15 @@ inputs with two seeds, six element layouts and three loop layouts.
   CuTe's ragged-K grouped GEMM also evaluates the wrapped flat subscript
   of this group, with per-element bounds. Its device regression compares
   the resulting NaNs to eager and to the ordinary lowering.
+
+  The Pallas table-gather gap below excludes contiguous tile offsets.
+  For example, the interpreter agrees with reference mode on the
+  four-element `tile.index + 1` case above. See
+  `test/test_pallas_tensor_loop_bound.py::test_signed_index_load_store_and_atomic_bounds`.
+  This also excludes a bare `tile.index` under a tensor-valued stop.
+  For a stop of eight and four input words the second four-lane tile
+  reads the last word four times, or zeros under an explicit mask. See
+  `test_tensor_stop_clips_each_operand_independently` in the same module.
 
   Under Pallas's one-hot lowering an element of an index tensor reads
   and writes no memory outside the tensor. One in `[-size, 0)` counts

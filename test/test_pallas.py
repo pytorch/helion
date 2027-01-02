@@ -16,6 +16,7 @@ import unittest
 import weakref
 
 import torch
+from torch import reshape
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 from torch.testing._internal.common_utils import parametrize
 from torch.utils._sympy.functions import CeilToInt
@@ -4733,27 +4734,212 @@ class TestPallas(TestCase):
         torch.testing.assert_close(b, torch.full_like(small, 44))
         torch.testing.assert_close(w, torch.full_like(small, 9))
 
-    def test_int_argument_arithmetic_wraps_at_32_bits(self) -> None:
-        # KNOWN_GAPS.md, pallas-int-argument-arithmetic-wraps-at-32-bits: an
-        # int argument is an int32 in device code, so a product of two that
-        # passes int32 wraps before a tensor takes it.  This holds the wrong
-        # number of both forms: eager has 5000000000.
-        @helion.kernel(backend="pallas", static_shapes=True)
-        def wrapped(x: torch.Tensor, n: int, m: int):
+    @parametrize("static_shapes", (True, False))
+    @parametrize("loop_type", ("unroll", "fori_loop", "emit_pipeline"))
+    def test_int_argument_arithmetic(self, static_shapes: bool, loop_type: str) -> None:
+        @helion.kernel(
+            backend="pallas",
+            static_shapes=static_shapes,
+            config=helion.Config(block_sizes=[128], pallas_loop_type=loop_type),
+        )
+        def compute(x: torch.Tensor, n: int, m: int):
             added = torch.empty_like(x)
             stored = torch.empty_like(x)
+            masked = torch.empty_like(x)
+            summed = torch.empty_like(x)
             for tile in hl.tile(x.size(0)):
                 added[tile] = x[tile] + n * m
                 stored[tile] = n * m
-            return added, stored
+                hl.store(masked, [tile], n * m, extra_mask=True)
+                summed[tile] = x[tile] + (n + m)
+            return added, stored, masked, summed
 
-        x = torch.zeros(8, device=DEVICE, dtype=torch.float32)
-        _, (added, stored) = code_and_output(
-            wrapped, (x, 50000, 100000), block_sizes=[8]
+        x = torch.ones(128, device=DEVICE, dtype=torch.float32)
+        for n, m in (
+            (50000, 100000),
+            (70000, 70000),
+            (2000000000, 2000000000),
+            (-50000, 100000),
+            (7, 11),
+        ):
+            added, stored, masked, summed = compute(x, n, m)
+            torch.testing.assert_close(added, x + n * m, rtol=0, atol=0)
+            torch.testing.assert_close(
+                stored, torch.full_like(x, n * m), rtol=0, atol=0
+            )
+            torch.testing.assert_close(masked, stored, rtol=0, atol=0)
+            torch.testing.assert_close(summed, x + (n + m), rtol=0, atol=0)
+
+    def test_int_argument_product_rounds_once(self) -> None:
+        @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[128]))
+        def add(x: torch.Tensor, n: int, m: int):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + (n * m + 1)
+            return out
+
+        x = torch.zeros(128, device=DEVICE)
+        # Just past a midpoint that rounds down after conversion to double.
+        n, m = 2**30, 2**30 + 64
+        expected = torch.full_like(x, n * m + 1)
+        torch.testing.assert_close(add(x, n, m), expected, rtol=0, atol=0)
+
+    def test_int_argument_fill_operands(self) -> None:
+        @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[]))
+        def fill(x: torch.Tensor, n: int, m: int):
+            first = torch.empty_like(x)
+            second = torch.empty_like(x)
+            for t in hl.tile(128, block_size=128):
+                first[t] = hl.full([t], n * m, dtype=torch.float32)
+                second[t] = torch.full(
+                    [128], n * m, dtype=torch.float32, device=x.device
+                )
+            return first, second
+
+        x = torch.zeros(128, device=DEVICE)
+        for n, m in ((50000, 100000), (70000, 70000), (7, 11)):
+            expected = torch.full_like(x, n * m)
+            torch.testing.assert_close(
+                fill(x, n, m), (expected, expected), rtol=0, atol=0
+            )
+
+    def test_int_argument_conversion_in_empty_loop(self) -> None:
+        @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[]))
+        def assign(x: torch.Tensor, end: int, n: int, m: int, k: int):
+            for t in hl.tile(end, block_size=128):
+                x[t] = n * m * k
+            return x
+
+        x = torch.ones(128, device=DEVICE)
+        n = 2**22
+        torch.testing.assert_close(assign(x, 0, n, n, n), torch.ones_like(x))
+        with self.assertRaisesRegex(ValueError, "Overflow"):
+            assign(x, 128, n, n, n)
+        torch.testing.assert_close(assign(x, 128, 3, 5, 7), torch.full_like(x, 105))
+
+    def test_int_argument_boolean_conversion(self) -> None:
+        @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[]))
+        def assign(out, n: int, m: int):
+            first = torch.empty_like(out)
+            second = torch.empty_like(out)
+            for t in hl.tile(128, block_size=128):
+                out[t] = n * m
+                first[t] = hl.full([t], n * m, dtype=torch.bool)
+                second[t] = torch.full(
+                    [128], n * m, dtype=torch.bool, device=out.device
+                )
+            return out, first, second
+
+        x = torch.empty(128, device=DEVICE, dtype=torch.bool)
+        for n in (65536, 0, -65536):
+            expected = torch.full_like(x, n * 65536)
+            torch.testing.assert_close(assign(x, n, 65536), (expected,) * 3)
+
+    def test_int_argument_conversion_keeps_the_index(self) -> None:
+        @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[]))
+        def assign(flags, values, n: int, m: int):
+            for _ in hl.grid(1):
+                v = n * m
+                flags[v] = v
+                hl.atomic_add(values, [v], v)
+            return flags, values
+
+        values = torch.zeros(128, device=DEVICE)
+        expected = torch.arange(128, device=DEVICE) == 6
+        torch.testing.assert_close(
+            assign(values.bool(), values, 2, 3), (expected, expected.float() * 6)
         )
-        self.assertEqual(50000 * 100000 % 2**32, 705032704)
-        torch.testing.assert_close(added, torch.full_like(x, 705032704.0))
-        torch.testing.assert_close(stored, torch.full_like(x, 705032704.0))
+
+    def test_int_argument_atomic_operands(self) -> None:
+        @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[]))
+        def update(x, cas, ints, n: int, m: int):
+            for t in hl.tile(128, block_size=128):
+                hl.atomic_add(x, [t], n * m)
+                hl.atomic_cas(cas, [t], n * m, n * m + 65536)
+                hl.atomic_xchg(ints, [t], n * m)
+            return x, cas, ints
+
+        x = torch.zeros(128, device=DEVICE)
+        for n, m in ((50000, 100000), (-70000, 70000), (7, 11)):
+            product = torch.full_like(x, n * m)
+            # Integer atomic operands wrap through int64 in reference mode.
+            wrapped = torch.full([128], n * m, dtype=torch.int64).int().to(DEVICE)
+            torch.testing.assert_close(
+                update(x.clone(), product.clone(), x.int(), n, m),
+                (product, torch.full_like(x, n * m + 65536), wrapped),
+                rtol=0,
+                atol=0,
+            )
+
+    @parametrize("loop_type", ("fori_loop", "emit_pipeline"))
+    def test_int_argument_overflow_preserves_dma_output(self, loop_type: str) -> None:
+        @helion.kernel(
+            backend="pallas",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[], pallas_loop_type=loop_type),
+        )
+        def assign(out, n: int, m: int):
+            for _ in hl.grid(1):
+                for t in hl.tile(256, block_size=128):
+                    out[t] = n * m
+            return out
+
+        initial = torch.full([256], -73, device=DEVICE, dtype=torch.int32)
+        out = initial.clone()
+        self.assertIn("_hbm_arg_indices", assign.bind((out, 7, 11)).to_code())
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            assign(out, 70000, 70000)
+        torch.testing.assert_close(out, initial)
+        torch.testing.assert_close(assign(out, 7, 11), torch.full_like(out, 77))
+
+    def test_int_argument_store_in_device_branch(self) -> None:
+        import jax
+        import jax.numpy as jnp
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def assign(x, flags, n: int, m: int):
+            for t in hl.tile(256, block_size=128):
+                if flags[t.begin] > 0:
+                    x[t] = n * m
+            return x
+
+        x = torch.zeros(256, device=DEVICE, dtype=torch.int32)
+        flags = torch.zeros_like(x)
+        torch.testing.assert_close(assign(x, flags, 70000, 70000), torch.zeros_like(x))
+        flags[128] = 1
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            assign(x, flags, 70000, 70000)
+        torch.testing.assert_close(x, torch.zeros_like(x))
+        torch.testing.assert_close(
+            assign(x, flags, 7, 11), torch.arange(256, device=DEVICE).ge(128).int() * 77
+        )
+        call = jax.jit(assign.jax_fn, static_argnums=(2, 3))
+        values = jnp.full(256, -73, dtype=jnp.int32)
+        skipped = jnp.zeros_like(values)
+        self.assertEqual(call(values, skipped, 70000, 70000).tolist(), values.tolist())
+        taken = skipped.at[128].set(1)
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            assign.jax_fn(values, taken, 70000, 70000)
+        if is_pallas_interpret():
+            # The CPU callback error is synchronous at block_until_ready.
+            with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                jax.block_until_ready(call(values, taken, 70000, 70000))
+        self.assertEqual(call(values, taken, 7, 11).tolist(), [-73] * 128 + [77] * 128)
+
+    def test_int_argument_store_overflow(self) -> None:
+        @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[128]))
+        def assign(x: torch.Tensor, n: int, m: int, end: int):
+            for tile in hl.tile(end):
+                x[tile] = n * m
+            return x
+
+        x = torch.zeros(128, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(assign(x, 7, 11, 128), torch.full_like(x, 77))
+        torch.testing.assert_close(assign(x, 70000, 70000, 0), torch.full_like(x, 77))
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            assign(x, 70000, 70000, 128)
 
     def test_an_atomic_takes_a_scalar_in_the_tensor_s_dtype(self) -> None:
         # The new value of an exchange goes into the ref as a store's value
@@ -6088,91 +6274,68 @@ class TestPallas(TestCase):
     def test_argmin_reduction(self) -> None:
         x = torch.randn(32, 64, device=DEVICE, dtype=torch.float32)
         code, result = code_and_output(pallas_argmin_reduction, (x,), block_size=16)
-        self.assertIn("jnp.argmin", code)
+        self.assertNotIn("jnp.argmin", code)
         torch.testing.assert_close(result, torch.argmin(x, dim=-1).to(torch.int32))
 
-    @skipIfPallasTpu(
-        "a TPU returns the last of equal maxima: KNOWN_GAPS.md, "
-        "pallas-tpu-argreduce-returns-the-last-of-equal-extrema"
-    )
     def test_argmax_reduction_returns_the_first_of_equal_maxima(self) -> None:
-        """Under pallas-interpret ``torch.argmax`` of rows that repeat their
-        maximum returns eager's index, the first of the equal maxima; on a
-        TPU see ``test_tpu_argmax_returns_the_last_of_equal_maxima``."""
+        # Native Mosaic reduce_index returned the last tie and 127 for
+        # the 28-wide row of -inf. Keep the exact CI input on both paths.
         x = extremum_rows()
         x = torch.where(x.isnan(), 7.0, x)
         code, result = code_and_output(
             pallas_argmax_reduction, (x.to(DEVICE),), block_size=8
         )
-        self.assertIn("jnp.argmax", code)
+        self.assertNotIn("jnp.argmax", code)
+        self.assertIn("jnp.min(", code)
         torch.testing.assert_close(result.cpu(), torch.argmax(x, -1).to(torch.int32))
 
-    @skipIfPallasInterpret(
-        "pins a TPU's argmax: KNOWN_GAPS.md, "
-        "pallas-tpu-argreduce-returns-the-last-of-equal-extrema"
-    )
-    def test_tpu_argmax_returns_the_last_of_equal_maxima(self) -> None:
-        """KNOWN_GAPS.md, pallas-tpu-argreduce-returns-the-last-of-equal-extrema:
-        on a TPU, ``torch.argmax`` of a row that repeats its maximum returned
-        the last position of the maximum, where eager returns the first, and
-        in a row of 28 -inf the index 127.  On the rows that CI's TPU job
-        measured, each row that repeats its maximum is held to that result
-        alone and each row whose maximum is unique to eager's index, so that
-        a pass confirms the entry.  A failure means that the entry is out of
-        date; its message gives the kernel's and eager's indices."""
+    def test_argreduce_nan_and_infinity_ties(self) -> None:
         x = extremum_rows()
-        # Rows that hold a NaN were not run on a TPU.
-        x = torch.where(x.isnan(), 7.0, x)
-        _, result = code_and_output(
-            pallas_argmax_reduction, (x.to(DEVICE),), block_size=8
-        )
-        result = result.cpu()
-        eager = torch.argmax(x, -1).to(torch.int32)
-        at_maximum = x == x.amax(-1, keepdim=True)
-        positions = torch.arange(x.size(1), dtype=torch.int32)
-        last = torch.where(at_maximum, positions, -1).amax(-1)
-        # The row of 28 -inf: 127, outside the row, is the index that CI's
-        # TPU job measured, not derived; the kernel's 16 x 28 block does not
-        # give it.
-        last[(x == -math.inf).all(-1)] = 127
-        expected = torch.where(at_maximum.sum(-1) > 1, last, eager)
-        rows = (result != expected).nonzero().flatten().tolist()
-        self.assertEqual(
-            rows,
-            [],
-            f"rows {rows}: the kernel's indices {result[rows].tolist()}, "
-            f"eager's {eager[rows].tolist()}, the entry's "
-            f"{expected[rows].tolist()}",
-        )
+        x[-1].fill_(math.inf)
+        for kernel, op in (
+            (pallas_argmax_reduction, torch.argmax),
+            (pallas_argmin_reduction, torch.argmin),
+        ):
+            _, result = code_and_output(kernel, (x.to(DEVICE),), block_size=8)
+            torch.testing.assert_close(result.cpu(), op(x, -1).to(torch.int32))
 
     def test_max_dim_reduction(self) -> None:
-        """``torch.max`` over a dim of more than one element is refused, on a
-        TPU as under pallas-interpret: its index would be ``jnp.argmax``,
-        which on a TPU returned the last of equal maxima
-        (``PallasBackend.argreduce_returns_first_extremum``).  So is one that
-        another operation's decomposition takes."""
-        refusal = re.escape(
-            "Backend 'pallas' does not support: torch.max/torch.min over a "
-            "dim of more than one element, since its argmax/argmin can "
-            "return the last of equal extrema where eager returns the first"
+        x = extremum_rows()
+        _, (values, indices) = code_and_output(
+            pallas_max_dim, (x.to(DEVICE),), block_size=8
         )
-        x = extremum_rows().to(DEVICE)
-        with self.assertRaisesRegex(helion.exc.BackendUnsupported, refusal):
-            code_and_output(pallas_max_dim, (x,), block_size=8)
-        with (
-            mean_decomposed_through_max(),
-            self.assertRaisesRegex(helion.exc.BackendUnsupported, refusal),
-        ):
-            code_and_output(pallas_row_mean, (x,), block_size=8)
+        expected, positions = x.max(-1)
+        torch.testing.assert_close(values.cpu(), expected, equal_nan=True)
+        torch.testing.assert_close(values.cpu().signbit()[4:6], expected.signbit()[4:6])
+        torch.testing.assert_close(indices.cpu(), positions.int())
+        with mean_decomposed_through_max():
+            _, maximum = code_and_output(pallas_row_mean, (x.to(DEVICE),), block_size=8)
+        torch.testing.assert_close(maximum.cpu(), expected, equal_nan=True)
+
+    def test_min_dim_reduction(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def minimum(x):
+            values = torch.empty(x.size(0), device=x.device, dtype=x.dtype)
+            indices = torch.empty_like(values, dtype=torch.int32)
+            for t in hl.tile(x.size(0)):
+                v, i = torch.min(x[t, :], dim=-1)
+                values[t] = v
+                indices[t] = i.to(torch.int32)
+            return values, indices
+
+        x = extremum_rows()
+        _, (values, indices) = code_and_output(minimum, (x.to(DEVICE),), block_size=8)
+        expected, positions = x.min(-1)
+        torch.testing.assert_close(values.cpu(), expected, equal_nan=True)
+        torch.testing.assert_close(values.cpu().signbit()[6:8], expected.signbit()[6:8])
+        torch.testing.assert_close(indices.cpu(), positions.int())
 
     def test_discarded_max_dim_compiles(self) -> None:
-        """``torch.max`` and ``torch.min`` over a dim whose results are unused
-        go with the dead code: the refusal is for those that device code
-        keeps, and the kernel compiles, as it did before the pair was
-        decomposed."""
+        """Unused max/min pairs should emit no index reduction."""
         x = torch.randn(32, 64, device=DEVICE, dtype=torch.float32)
         code, result = code_and_output(pallas_discarded_max_dim, (x,), block_size=16)
         self.assertNotIn("jnp.argm", code)
+        self.assertNotIn("jnp.min(", code)
         torch.testing.assert_close(result, torch.amax(x, dim=-1))
 
     def test_tile_begin_end(self) -> None:
@@ -7442,6 +7605,63 @@ class TestPallas(TestCase):
         torch.testing.assert_close(out, x - x.mean(dim=-1, keepdim=True))
 
     @parametrize("loop_type", ("fori_loop", "unroll", "emit_pipeline"))
+    def test_consecutive_root_grids(self, loop_type: str) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def independent(x: torch.Tensor, y: torch.Tensor):
+            for t in hl.tile(x.size(0), block_size=128):
+                x[t] += 1
+            for t in hl.tile(y.size(0), block_size=128):
+                y[t] += 2
+            return x, y
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def stepped(x: torch.Tensor, y: torch.Tensor):
+            for i in hl.grid(4):
+                x[i, :] += 1
+            for i in hl.grid(2):
+                for j in hl.grid(0, 12, step=4):
+                    y[i, j, :, :] += 2
+            return x, y
+
+        x = torch.arange(256, device=DEVICE, dtype=torch.int32)
+        y = x[:128].clone()
+        code, (a, b) = code_and_output(
+            independent, (x.clone(), y.clone()), pallas_loop_type=loop_type
+        )
+        self.assertEqual(code.count("_launcher("), 2)
+        torch.testing.assert_close(a, x + 1)
+        torch.testing.assert_close(b, y + 2)
+
+        x = y.repeat(4, 1)
+        y = y.repeat(2, 12, 8, 1)
+        _, (a, b) = code_and_output(
+            stepped, (x.clone(), y.clone()), pallas_loop_type=loop_type
+        )
+        torch.testing.assert_close(a, x + 1)
+        y[:, ::4] += 2
+        torch.testing.assert_close(b, y)
+
+    def test_consecutive_root_scan(self) -> None:
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def scan(x, y):
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0), block_size=8):
+                out[t, :] = torch.cumsum(x[t, :], dim=-1)
+            for t in hl.tile(y.size(0), block_size=128):
+                y[t] += 1
+            return out, y
+
+        x = torch.ones(16, 128, device=DEVICE)
+        y = torch.zeros(128, device=DEVICE)
+        torch.testing.assert_close(scan(x, y), (x.cumsum(-1), torch.ones_like(y)))
+        with self.assertRaisesRegex(NotImplementedError, "single Pallas launch"):
+            scan.bind((x, y)).to_code(
+                options=helion.OutputCodeOptions(allow_helion_deps=False, jax_fn=True)
+            )
+
+    @parametrize("loop_type", ("fori_loop", "unroll", "emit_pipeline"))
     def test_stepped_grid_inside_a_root_loop(self, loop_type: str) -> None:
         """A grid with steps inside a root loop visits the elements its steps
         name, whether it stores at each of them or carries a value past its
@@ -8205,10 +8425,6 @@ class TestPallas(TestCase):
         self.assertEqual(code.count("((2,), None, 'dma_semaphore')"), 2)
         torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
 
-    @xfailIfPallasInterpret(
-        "emit_pipeline closure-reading an outer BlockSpec ref is unsupported "
-        "in JAX Pallas interpret mode"
-    )
     def test_pipeline_tensor_with_scalar_access(self) -> None:
         """A pipeline tensor with scalar access should keep HBM, not be overridden to SMEM."""
         args = (
@@ -8906,7 +9122,6 @@ class TestPallas(TestCase):
         expected = x.permute(0, 2, 1)
         torch.testing.assert_close(result, expected)
 
-    @xfailIfPallasInterpret("numerical mismatch in JAX interpret mode")
     def test_tile_index_with_symbolic_offset(self) -> None:
         """tile.index + tile.begin * constant should codegen valid variable names.
 
@@ -8928,7 +9143,6 @@ class TestPallas(TestCase):
         # pl.multiple_of hint should NOT be applied to offset expressions
         self.assertNotIn("pl.multiple_of(", code)
 
-    @xfailIfPallasInterpret("numerical mismatch in JAX interpret mode")
     def test_tile_index_with_symbolic_offset_emit_pipeline(self) -> None:
         """Same kernel under pallas_loop_type='emit_pipeline'.
 
@@ -9152,7 +9366,6 @@ class TestPallas(TestCase):
         result = fn(x, y)
         torch.testing.assert_close(result, torch.concat((x[:64], y[64:])))
 
-    @xfailIfPallas("Pallas backend not correctly handling tile index with offset")
     def test_tensor_access_tile_index_offset_2d(self) -> None:
         @helion.kernel(backend="pallas", static_shapes=True)
         def fn(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -9407,6 +9620,31 @@ class TestPallas(TestCase):
         )
         torch.testing.assert_close(result, args[0] + args[1])
 
+    @parametrize("loop_type", ("fori_loop", "emit_pipeline"))
+    def test_inner_loop_scalar_carry(self, loop_type: str) -> None:
+        @helion.kernel(
+            backend="pallas",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[8], h=0.25, pallas_loop_type=loop_type),
+        )
+        def loop(x, s: float):
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for t in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment((0.25, 0.5)))
+                a = s * 1.0
+                total = x[t]
+                for i in hl.grid(2):
+                    out[i, t] = x[t] * ((a + h) - h)
+                    total = total + x[t] * a
+                    a = a + h
+                out[2, t] = total + a
+            return out
+
+        x = torch.ones(8, dtype=torch.float32, device=DEVICE)
+        torch.testing.assert_close(
+            loop(x, 1.5), torch.stack((x * 1.5, x * 1.75, x * 6.25))
+        )
+
     def test_fori_loop_multidim_partial_tile(self) -> None:
         """A nested partial tile primes the inner axis inside the outer loop."""
         args = (
@@ -9588,7 +9826,14 @@ class TestPallas(TestCase):
         )
         self.assertIn("pltpu.emit_pipeline", code)
         self.assertIn("pl.BlockSpec((1, pl.BoundedSlice", code)
-        self.assertIn("lambda _j: (1, pl.ds(start + _j * _BLOCK_SIZE_1", code)
+        # Preserve the literal owner and transfer a full block. Negative
+        # starts count from the 48 logical rows, before DMA padding.
+        row = "start + _j * _BLOCK_SIZE_1"
+        self.assertIn(
+            "lambda _j: (1, pl.ds(jnp.minimum(jnp.maximum("
+            f"jnp.where({row} < 0, {row} + 48, {row}), 0), 48 - 1), _BLOCK_SIZE_1)",
+            code,
+        )
         self.assertIn("pipeline_mode=pl.Buffered", code)
         self.assertIn("_hbm_arg_indices=[1]", code)
         self.assertNotIn("pltpu.make_async_copy", code)
@@ -9723,9 +9968,6 @@ class TestPallas(TestCase):
                 self.assertIn(marker, code)
                 self.assertIn("(0, 0, 128, 0)", code)
 
-    @xfailIfPallasInterpret(
-        "JAX interpret cannot trace dynamic shapes (TypeError: JitTracer ~int32[])"
-    )
     def test_emit_pipeline_per_tensor_pipelined_mixed(self) -> None:
         """An emit_pipeline body can mix pipelined and non-pipelined tensors.
 
@@ -9733,17 +9975,35 @@ class TestPallas(TestCase):
         BlockSpecs, while unaligned ones stay on the outer pallas_call
         BlockSpec and are closure-read from the body via ``pl.ds``.
         """
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def from_zero(x, r):
+            out = torch.empty_like(x)
+            for _ in hl.grid(1):
+                for mb in hl.tile(x.size(0)):
+                    out[mb, :] = x[mb, :] * r[mb, :]
+            return out
+
         x = torch.randn(64, 128, device=DEVICE, dtype=torch.float32)
         r = torch.randn(64, 1, device=DEVICE, dtype=torch.float32)
-        code, result = code_and_output(
-            pallas_row_scale_mul,
-            (x, r),
-            block_sizes=[8],
-            pallas_loop_type="emit_pipeline",
-        )
-        self.assertIn("pltpu.emit_pipeline", code)
-        self.assertIn("pl.ds(", code)
-        torch.testing.assert_close(result, x * r)
+        # The interpreter keeps shifted operands resident. Also exercise
+        # a mixed transfer with several buffered windows and a resident ref.
+        for kernel, rows in (
+            (pallas_row_scale_mul, 64),
+            (from_zero, 8),
+            (from_zero, 64),
+        ):
+            code, result = code_and_output(
+                kernel,
+                (x[:rows], r[:rows]),
+                block_sizes=[8],
+                pallas_loop_type="emit_pipeline",
+            )
+            self.assertIn("pltpu.emit_pipeline", code)
+            self.assertIn("pl.ds(", code)
+            if kernel is from_zero:
+                self.assertIn("pl.Buffered(", code)
+            torch.testing.assert_close(result, x[:rows] * r[:rows])
 
     def test_no_pipeline_outer_inner_shared_dim(self) -> None:
         """Don't pipeline a tensor whose dim is shared between outer and inner tiles.
@@ -10652,19 +10912,12 @@ class TestPallas(TestCase):
         _code2, result2 = code_and_output(sum_with_dynamic_offset, (data, offsets))
         torch.testing.assert_close(result2, ref, rtol=1e-3, atol=1e-3)
 
-    @xfailIfPallasInterpret(
-        "emit_pipeline now includes tile.begin via a dynamic pl.ds BlockSpec, "
-        "but JAX's Pallas interpret mode does not support dynamic pl.ds / "
-        "pl.BoundedSlice (concrete-shape requirement). Expected to pass on real "
-        "TPU; xfail only under interpret."
-    )
     def test_non_zero_tile_begin_emit_pipeline(self) -> None:
         """Same kernel as ``test_non_zero_tile_begin`` but pinned to emit_pipeline.
 
         The non-zero ``tile.begin`` is now carried by a dynamic ``pl.ds``
-        BlockSpec index_map, so this produces correct results on TPU. It still
-        xfails under JAX Pallas interpret, which cannot execute dynamic
-        ``pl.ds`` / ``pl.BoundedSlice`` BlockSpecs.
+        BlockSpec index_map on TPU. The interpreter slices the resident
+        array at the same offset.
         """
         sum_with_constant_offset, _ = self._non_zero_tile_begin_kernels()
         N, A, B = 128, 8, 256
@@ -12425,6 +12678,7 @@ _JAXFN_LIFTED_CONST = 0.5
 
 
 @skipUnlessPallas("JAX/Pallas TPU not available")
+@instantiate_parametrized_tests
 class TestPallasJaxFn(TestCase):
     """End-to-end tests for the ``Kernel.jax_fn`` pure-JAX export path.
 
@@ -12635,6 +12889,521 @@ class TestPallasJaxFn(TestCase):
         ref = float(jnp.sum(ref_out))
         self.assertAlmostEqual(result, ref, places=2)
 
+    @parametrize("static_shapes", (True, False))
+    def test_jax_fn_local_output_writeback(self, static_shapes: bool) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas",
+            static_shapes=static_shapes,
+            config=helion.Config(block_sizes=[]),
+        )
+        def write_three(x: torch.Tensor):
+            y = torch.full((4,), -73, dtype=x.dtype, device=x.device)
+            view = y.reshape(2, 2)
+            z = torch.empty((4,), dtype=x.dtype, device=x.device)
+            z = torch.full((4,), -73, dtype=x.dtype, device=x.device)
+            annotated: torch.Tensor = torch.empty((3,), dtype=x.dtype, device=x.device)
+            initialized: torch.Tensor = torch.full_like(x, -73)
+            for t in hl.tile(3, block_size=1):
+                y[t] = 17
+                z[t] = 17
+                annotated[t] = 17
+                initialized[t] = 17
+            return view, z, annotated, initialized, y[:3], view.T
+
+        x = torch.ones(4, device=DEVICE, dtype=torch.int32)
+        expected = torch.tensor([17, 17, 17, -73], dtype=x.dtype)
+        for result in write_three(x):
+            torch.testing.assert_close(
+                result.cpu().flatten(), expected[: result.numel()]
+            )
+        a = jnp.ones(4, dtype=jnp.int32)
+        for call in (write_three.jax_fn, jax.jit(write_three.jax_fn)):
+            for result in call(a):
+                self.assertEqual(
+                    result.flatten().tolist(), expected[: result.size].tolist()
+                )
+
+    def test_jax_fn_chunks_of_unnamed_local_output(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            left, right = torch.full_like(x, -73).chunk(2, dim=0)
+            for _ in hl.grid(1):
+                left[1, :] = x[0, :]
+                right[0, :] = left[1, :] + 1
+            return left, right
+
+        compiled = jax.jit(update.jax_fn)
+        for rows in (4, 5):
+            x = torch.arange(rows * 128, device=DEVICE, dtype=torch.int32).reshape(
+                rows, 128
+            )
+            expected = torch.full_like(x, -73).chunk(2, dim=0)
+            expected[0][1] = x[0]
+            expected[1][0] = x[0] + 1
+            torch.testing.assert_close(update(x), expected)
+            for call in (update.jax_fn, compiled):
+                result = call(jnp.asarray(x.cpu().numpy()))
+                for actual, ref in zip(result, expected, strict=True):
+                    self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_transposed_local_output_across_grids(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            y = torch.full((128, 8), -73, dtype=x.dtype, device=x.device)
+            source = y.T
+            dest = y.t()
+            # Only the strides distinguish the square's last two axes.
+            # The leading singleton axes have identical sizes and strides.
+            square = y[None, None, :8, :]
+            out = torch.empty_like(source)
+            for _ in hl.grid(1):
+                dest[1, :] = x[0, :]
+            for _ in hl.grid(1):
+                out[:, :] = source[:, :] + 1
+            return (
+                y,
+                torch.t(y),
+                out,
+                y.swapdims(0, -1),
+                torch.swapaxes(input=square, axis0=-2, axis1=-1),
+            )
+
+        x = torch.arange(8 * 128, device=DEVICE, dtype=torch.int32).reshape(8, 128)
+        y = torch.full_like(x.T, -73)
+        y[:, 1] = x[0]
+        expected = (y, y.T, y.T + 1, y.T, y[:8].T[None, None])
+        torch.testing.assert_close(update(x), expected)
+        for call in (update.jax_fn, jax.jit(update.jax_fn)):
+            result = call(jnp.asarray(x.cpu().numpy()))
+            for actual, ref in zip(result, expected, strict=True):
+                self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_permuted_local_output_across_grids(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            y = torch.full_like(x, -73)
+            view = y.permute(1, -1, 0)
+            source = torch.transpose(y, 0, 1)
+            out = torch.empty_like(source)
+            for _ in hl.grid(1):
+                view[:, :, 1] = x[0, :, :]
+            for _ in hl.grid(1):
+                out[:, :, :] = source[:, :, :] + 1
+            return y, y.transpose(0, 1), out, y.mT, torch.moveaxis(y, 0, -1)
+
+        x = torch.arange(3 * 8 * 128, device=DEVICE, dtype=torch.int32).reshape(
+            3, 8, 128
+        )
+        y = torch.full_like(x, -73)
+        y[1] = x[0]
+        expected = (
+            y,
+            y.transpose(0, 1),
+            y.transpose(0, 1) + 1,
+            y.mT,
+            y.permute(1, 2, 0),
+        )
+        torch.testing.assert_close(update(x), expected)
+        for call in (update.jax_fn, jax.jit(update.jax_fn)):
+            result = call(jnp.asarray(x.cpu().numpy()))
+            for actual, ref in zip(result, expected, strict=True):
+                self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_preserves_views_and_reshape_copies(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def write(x):
+            y = torch.full_like(x, -1)
+            z = torch.empty_like(x)
+            saved = y[:, :2].reshape(-1)
+            live = y[::2, :].view(4, 128)
+            alias = z.reshape(2, -1)
+            for t in hl.tile(8, block_size=8):
+                y[t, :] = x[t, :] + 1
+                z[t, :] = x[t, :] + 2
+            return saved, live, alias
+
+        x = torch.arange(1024, device=DEVICE, dtype=torch.float32).reshape(8, 128)
+        expected = (
+            torch.full_like(x[:, :2], -1).flatten(),
+            x[::2] + 1,
+            x.reshape(2, -1) + 2,
+        )
+        torch.testing.assert_close(write(x), expected)
+        for call in (write.jax_fn, jax.jit(write.jax_fn)):
+            actual = call(jnp.arange(1024, dtype=jnp.float32).reshape(8, 128))
+            for result, ref in zip(actual, expected, strict=True):
+                self.assertEqual(result.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_dtype_views_share_writes_in_both_directions(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def update(x, y):
+            live = x.view(torch.int32)
+            words = y.view(torch.int32)
+            for t in hl.tile(128, block_size=128):
+                x[t] += 1.0
+                words[t] = 1065353216
+            return live, x.view(torch.int16), y
+
+        x = torch.zeros(128, device=DEVICE)
+        ones = torch.ones_like(x)
+        expected = (ones.view(torch.int32), ones.view(torch.int16), ones)
+        torch.testing.assert_close(update(x.clone(), x.clone()), expected)
+        for call in (update.jax_fn, jax.jit(update.jax_fn)):
+            a = jnp.zeros(128, dtype=jnp.float32)
+            actual = call(a, a)
+            for result, ref in zip(actual, expected, strict=True):
+                self.assertEqual(result.dtype, jnp.dtype(ref.cpu().numpy().dtype))
+                self.assertEqual(result.tolist(), ref.cpu().tolist())
+
+    @parametrize("static_shapes", [True, False])
+    def test_jax_fn_base_and_dtype_view_share_one_output(
+        self, static_shapes: bool
+    ) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas",
+            static_shapes=static_shapes,
+            config=helion.Config(block_sizes=[]),
+        )
+        def update(x):
+            words = x.view(torch.int32)
+            for _ in hl.grid(1):
+                x[0, :] = 1.0
+                words[1, :] = 1073741824
+                x[2, :] = x[1, :] + 3.0
+                # Restoring the original bits is a write too.
+                words[2, :] = 0
+                x[3, :] = x[1, :] + x[2, :]
+            return x, words
+
+        x = torch.zeros(4, 128, device=DEVICE)
+        expected = x.clone()
+        expected[0] = 1
+        expected[1] = expected[3] = 2
+        refs = (expected, expected.view(torch.int32))
+        torch.testing.assert_close(update(x), refs)
+        torch.testing.assert_close(x, expected)
+        for call in (update.jax_fn, jax.jit(update.jax_fn)):
+            result = call(jnp.zeros(x.shape, dtype=jnp.float32))
+            for actual, ref in zip(result, refs, strict=True):
+                self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_overlapping_siblings_of_local_output(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            out = torch.full_like(x, -73)
+            left = out[:2]
+            right = out[1:].view(torch.int32)
+            for _ in hl.grid(1):
+                left[1, :] = 1.0
+                right[1, :] = right[0, :] + 8388608
+            return out
+
+        x = torch.zeros(3, 128, device=DEVICE)
+        expected = torch.full_like(x, -73)
+        expected[1] = 1
+        expected[2] = 2
+        torch.testing.assert_close(update(x), expected)
+        for call in (update.jax_fn, jax.jit(update.jax_fn)):
+            actual = call(jnp.zeros(x.shape, dtype=jnp.float32))
+            self.assertEqual(actual.tolist(), expected.cpu().tolist())
+
+    def test_jax_fn_siblings_survive_rebinding_the_allocation(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            buf = torch.full_like(x, -73)
+            left = buf[:2]
+            right = buf[2:]
+            buf = x
+            for _ in hl.grid(1):
+                left[0, :] = 1.0
+                right[0, :] = 2.0
+            return left, right
+
+        x = torch.zeros(4, 128, device=DEVICE)
+        expected = torch.full_like(x, -73)
+        expected[0] = 1
+        expected[2] = 2
+        refs = (expected[:2], expected[2:])
+        torch.testing.assert_close(update(x), refs)
+        torch.testing.assert_close(x, torch.zeros_like(x))
+        for call in (update.jax_fn, jax.jit(update.jax_fn)):
+            result = call(jnp.zeros(x.shape, dtype=jnp.float32))
+            for actual, ref in zip(result, refs, strict=True):
+                self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_saves_unpacked_allocation_before_rebinding(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            buf, other = torch.full_like(x, -73), x
+            left = buf[:2]
+            right = buf[2:]
+            buf = other
+            for _ in hl.grid(1):
+                left[0, :] = 1.0
+                right[0, :] = 2.0
+            return left, right, buf
+
+        x = torch.zeros(4, 128, device=DEVICE)
+        expected = torch.full_like(x, -73)
+        expected[0] = 1
+        expected[2] = 2
+        refs = expected[:2], expected[2:], torch.zeros_like(x)
+        torch.testing.assert_close(update(x), refs)
+        result = jax.jit(update.jax_fn)(jnp.zeros(x.shape, dtype=jnp.float32))
+        for actual, ref in zip(result, refs, strict=True):
+            self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_saves_starred_allocation_before_rebinding(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            first, *buffers, other = x, x, (torch.full_like(x, -73), x), x
+            left = buffers[1][0][:2]
+            right = buffers[1][0][2:]
+            buffers = [first, other]
+            for _ in hl.grid(1):
+                left[0, :] = 1.0
+                right[0, :] = 2.0
+            return left, right, buffers[0]
+
+        x = torch.zeros(4, 128, device=DEVICE)
+        expected = torch.full_like(x, -73)
+        expected[0] = 1
+        expected[2] = 2
+        refs = expected[:2], expected[2:], torch.zeros_like(x)
+        torch.testing.assert_close(update(x), refs)
+        result = jax.jit(update.jax_fn)(jnp.zeros(x.shape, dtype=jnp.float32))
+        for actual, ref in zip(result, refs, strict=True):
+            self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_writes_through_an_expanded_view(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            rows = x.expand(2, 128)
+            previous = torch.empty_like(rows)
+            for _ in hl.grid(1):
+                rows[1, :] = 2.0
+            for t in hl.tile(2, block_size=4):
+                previous[t, :] = hl.atomic_add(rows, [t, slice(None)], 1.0)
+            return x, rows, previous
+
+        x = torch.zeros(1, 128, device=DEVICE)
+        # Both live lanes address the same storage. The second sees
+        # the first's update and the two padding lanes do nothing.
+        expected = torch.full_like(x, 4)
+        old = torch.cat((torch.full_like(x, 2), torch.full_like(x, 3)))
+        refs = expected, expected.expand(2, 128), old
+        torch.testing.assert_close(update(x), refs)
+        torch.testing.assert_close(x, expected)
+        result = jax.jit(update.jax_fn)(jnp.zeros(x.shape, dtype=jnp.float32))
+        for actual, ref in zip(result, refs, strict=True):
+            self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_selected_expanded_rows_write_back_to_owner(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            rows = x.expand(2, 256)
+            row = rows[1]
+            words = rows.view(torch.int32)
+            odd = words[0, 1::2]
+            # Neither selection has a zero stride. Each launch sees
+            # just that selection, and the other row must stay live.
+            for _ in hl.grid(1):
+                row[:] = 2.0
+            for _ in hl.grid(1):
+                odd[:] = 1065353216
+            return x, rows, row
+
+        x = torch.zeros(1, 256, device=DEVICE)
+        expected = torch.full_like(x, 2)
+        expected[:, 1::2] = 1
+        refs = expected, expected.expand(2, 256), expected[0]
+        torch.testing.assert_close(update(x), refs)
+        for call in (update.jax_fn, jax.jit(update.jax_fn)):
+            result = call(jnp.zeros(x.shape, dtype=jnp.float32))
+            for actual, ref in zip(result, refs, strict=True):
+                self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_jax_fn_saves_input_before_rebinding_across_grids(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            left = x[:2]
+            right = x[2:]
+            x = torch.full_like(x, -73)
+            for _ in hl.grid(1):
+                left[0, :] = 1.0
+                right[0, :] = 2.0
+            for _ in hl.grid(1):
+                left[1, :] = right[0, :] + 1
+            return left.flatten(), right, x
+
+        x = torch.zeros(4, 128, device=DEVICE)
+        expected = x.clone()
+        expected[0] = 1
+        expected[1] = 3
+        expected[2] = 2
+        refs = expected[:2].flatten(), expected[2:], torch.full_like(x, -73)
+        torch.testing.assert_close(update(x), refs)
+        torch.testing.assert_close(x, expected)
+        result = jax.jit(update.jax_fn)(jnp.zeros(x.shape, dtype=jnp.float32))
+        for actual, ref in zip(result, refs, strict=True):
+            self.assertEqual(actual.tolist(), ref.cpu().tolist())
+
+    def test_writable_reshape_switches_between_view_and_copy(self) -> None:
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            flat = x.reshape(-1)
+            for _ in hl.grid(1):
+                x[1, :] = 1.0
+                flat[0] = 2.0
+            return x, flat
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def imported(x):
+            flat = reshape(x, (-1,))
+            for _ in hl.grid(1):
+                x[1, :] = 1.0
+                flat[0] = 2.0
+            return x, flat
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def saved_method(x):
+            method = x.reshape
+            flat = method(-1)
+            for _ in hl.grid(1):
+                x[1, :] = 1.0
+                flat[0] = 2.0
+            return x, flat
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def saved_function(x):
+            function = reshape
+            flat = function(x, (-1,))
+            for _ in hl.grid(1):
+                x[1, :] = 1.0
+                flat[0] = 2.0
+            return x, flat
+
+        base = torch.zeros(3, 128, device=DEVICE)
+        transposed = torch.zeros(128, 3, device=DEVICE).T
+        for kernel in (update, imported, saved_method, saved_function):
+            first, second = (
+                (transposed, base) if kernel is saved_method else (base, transposed)
+            )
+            for sample in (first, second, first):
+                expected = sample.clone()
+                flat = expected.reshape(-1)
+                expected[1] = 1
+                flat[0] = 2
+                torch.testing.assert_close(kernel(sample.clone()), (expected, flat))
+
+    def test_jax_fn_wider_word_view_of_prefix(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def update(x):
+            # Only the selected prefix has a whole number of int32 words.
+            words = x[0, :4].view(torch.int32)
+            for _ in hl.grid(1):
+                x[1, :] = 1
+                words[0] = 0
+            return x
+
+        x = torch.full((2, 5), 3, dtype=torch.int8, device=DEVICE)
+        expected = x.clone()
+        expected[1] = 1
+        expected[0, :4] = 0
+        torch.testing.assert_close(update(x), expected)
+        actual = jax.jit(update.jax_fn)(jnp.full(x.shape, 3, dtype=jnp.int8))
+        self.assertEqual(actual.tolist(), expected.cpu().tolist())
+
+    @skipIfPallasTpu("One-element tensor bounds tested under the interpreter")
+    def test_jax_tensor_grid_needs_concrete_bound(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=True, config=helion.Config(block_sizes=[])
+        )
+        def update(x, end):
+            for t in hl.tile(end, block_size=128):
+                x[t] += 1
+            return x
+
+        args = (
+            torch.zeros(256, device=DEVICE),
+            torch.tensor([3], device=DEVICE, dtype=torch.int32),
+        )
+        with self.assertRaisesRegex(NotImplementedError, "tensor-valued root"):
+            update.bind(args).to_code(
+                options=helion.OutputCodeOptions(allow_helion_deps=False, jax_fn=True)
+            )
+        x = jnp.zeros(256, dtype=jnp.float32)
+        end = jnp.array([3], dtype=jnp.int32)
+        self.assertEqual(update.jax_fn(x, end).tolist(), [1] * 3 + [0] * 253)
+        with self.assertRaisesRegex(NotImplementedError, "concrete root loop bound"):
+            jax.jit(update.jax_fn)(x, end)
+
     def test_jax_fn_rebinds_inplace_output(self) -> None:
         """A mutated input must surface as a new JAX value after launch."""
         jax, jnp = self._import_jax()
@@ -12653,6 +13422,31 @@ class TestPallasJaxFn(TestCase):
         x = jnp.zeros((128, 128), dtype=jnp.float32)
         result = jax.block_until_ready(f(x))
         self.assertTrue(bool(jnp.all(result == 1.0)))
+
+    def test_jax_fn_consecutive_writes(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def update(x: torch.Tensor, n: int):
+            out = torch.full_like(x, -1)
+            for t in hl.tile(n, block_size=128):
+                out[t] = x[t] + 1
+            for t in hl.tile(x.size(0), block_size=128):
+                out[t] += 2
+            return out
+
+        x = torch.arange(256, device=DEVICE, dtype=torch.int32)
+        call = jax.jit(update.jax_fn, static_argnums=(1,))
+        for n in (128, 0, 256):
+            expected = torch.ones_like(x)
+            expected[:n] = x[:n] + 3
+            torch.testing.assert_close(update(x, n), expected)
+            self.assertEqual(
+                call(jnp.arange(256, dtype=jnp.int32), n).tolist(),
+                expected.cpu().tolist(),
+            )
 
     def test_jax_fn_rebinds_reshaped_output_to_base(self) -> None:
         """A launch through an output view must update the returned base."""
@@ -12730,6 +13524,33 @@ class TestPallasJaxFn(TestCase):
             x = jnp.arange(sample.numel(), dtype=jnp.float32).reshape(sample.shape)
             out = jax.block_until_ready(jax.jit(module.update)(x))
             self.assertTrue(bool(jnp.all(out == x.at[1::2].add(1))))
+
+    def test_jax_standalone_rechecks_a_dynamic_prefix(self) -> None:
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas", static_shapes=False, config=helion.Config(block_sizes=[])
+        )
+        def copy(x, out):
+            for t in hl.tile(out.size(0), block_size=128):
+                out[t] = x[t.index]
+            return out
+
+        # An ordinary cached launch knows the prefix fits. The exported
+        # function can be called at other sizes without Helion dispatch.
+        args = (
+            torch.arange(512, device=DEVICE, dtype=torch.float32),
+            torch.zeros(384, device=DEVICE),
+        )
+        bound = copy.bind(args)
+        torch.testing.assert_close(copy(*args), args[0][:384])
+        code = bound.to_code(
+            options=helion.OutputCodeOptions(allow_helion_deps=False, jax_fn=True)
+        )
+        with self._standalone_module(code) as module:
+            x = jnp.arange(135, dtype=jnp.float32)
+            out = jax.jit(module.copy)(x, jnp.zeros(384, dtype=x.dtype))
+            self.assertTrue(bool(jnp.all(out == jnp.minimum(jnp.arange(384), 134))))
 
     def test_jax_standalone_captures_inplace_scratch_and_output_only(self) -> None:
         """Metadata capture mirrors the launcher's output-only return contract."""

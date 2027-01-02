@@ -17,8 +17,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import sympy
 import torch
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
+from helion._compat import shape_env_size_hint
 from helion._compiler.ast_extension import expr_from_string
 
 if TYPE_CHECKING:
@@ -74,20 +77,34 @@ def _is_32bit(dtype: torch.dtype) -> bool:
 def _resident_extent(state: CodegenState, tensor: torch.Tensor, dim: int) -> int:
     """Return the extent of one dimension in the kernel's resident VMEM window."""
     from helion._compiler.compile_environment import CompileEnvironment
+    from helion._compiler.pallas.plan_tiling import shifted_tile
 
+    env = CompileEnvironment.current()
+    tiling = state.device_function.pallas_tensor_dim_tilings[id(tensor)][dim]
     dim_size = tensor.shape[dim]
+    if isinstance(dim_size, torch.SymInt) and any(
+        shifted_tile(env, bid) for bid in tiling.block_ids
+    ):
+        # A shifted tile.begin indexes the full resident axis. The roll
+        # and pad below need its logical size before launcher padding.
+        # Specialize just that extent and guard reuse of this binding.
+        expr = env.specialize_expr(env.shape_env.simplify(dim_size._sympy_()))
+        if isinstance(expr, sympy.Integer):
+            dim_size = int(expr)
+        elif (
+            isinstance(expr, sympy.Symbol)
+            and not free_unbacked_symbols(expr)
+            and env.shape_env.var_to_sources.get(expr)
+        ):
+            dim_size = int(shape_env_size_hint(env.shape_env, expr))
+            env.keyed_size_equalities.add((expr, sympy.Integer(dim_size)))
     if not isinstance(dim_size, int):
         raise NotImplementedError(
             "Pallas VMEM scalar load requires a static resident extent"
         )
 
-    tiling = state.device_function.pallas_tensor_dim_tilings[id(tensor)][dim]
     if tiling.can_tile and len(tiling.block_ids) == 1:
-        block_size = (
-            CompileEnvironment.current()
-            .block_sizes[tiling.block_ids[0]]
-            .from_config(state.config)
-        )
+        block_size = env.block_sizes[tiling.block_ids[0]].from_config(state.config)
         if not isinstance(block_size, int):
             raise NotImplementedError(
                 "Pallas VMEM scalar load requires a static block size"
@@ -147,6 +164,10 @@ def classify_vmem_scalar_load(
         if _is_scalar_index_pattern(patterns[d])
     ]
     if not scalar_dims:
+        return None
+    if _is_32bit(tensor.dtype) and all(index_parts[d].isdigit() for d in scalar_dims):
+        # A literal extract needs no roll, even when sharing a VMEM
+        # window with a vector store through another host view.
         return None
     extents = {d: _resident_extent(state, tensor, d) for d in scalar_dims}
     static_indices = {d: _static_index(index_parts[d], extents[d]) for d in scalar_dims}

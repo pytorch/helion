@@ -9035,7 +9035,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 # The module's own launcher validates the arguments' metadata
                 # and holds no cache key.
                 self.env.without_per_call_facts()
-                if dependency_free
+                if dependency_free or jax_fn
                 else contextlib.nullcontext(),
                 measure("BoundKernel.generate_ast"),
                 # an export is called by whoever loads it

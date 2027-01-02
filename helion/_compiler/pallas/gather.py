@@ -323,7 +323,8 @@ def emit_gather(
     # selects no row.
     p = plan.block_dim
     size, extent = _projection_sizes(state, tensor, name, plan.table_dim)
-    rows = _rows_of_index(state, plan.indirect_pos, idx_name, extent)
+    axis = p + sum(index is None for index in subscript[: plan.indirect_pos])
+    rows = _rows_of_index(state, plan.indirect_pos, idx_name, extent, load_axis=axis)
 
     none_positions = [
         position for position, index in enumerate(subscript) if index is None
@@ -397,7 +398,14 @@ def emit_gather(
     return pallas_codegen.with_unit_axes(result, value_none_dims)
 
 
-def _rows_of_index(state: CodegenState, position: int, idx_name: str, size: str) -> str:
+def _rows_of_index(
+    state: CodegenState,
+    position: int,
+    idx_name: str,
+    size: str,
+    *,
+    load_axis: int | None = None,
+) -> str:
     """The rows that the index at ``position`` of the subscript names in a
     dim of ``size``.  An index tensor's element below zero counts from the
     end, as ``tensor[index]`` counts it.  A slice's range (``x[a:b]`` with a
@@ -405,14 +413,9 @@ def _rows_of_index(state: CodegenState, position: int, idx_name: str, size: str)
     ``hl.arange(a, b)`` and marks with ``a`` and ``b``) names the rows of
     Python's slice: the bounds count from the end each on its own and are
     clipped to the dim, and the positions past the stop name no row (-1),
-    so that a range that crosses zero, ``x[-1:0]``, is empty.  The range
-    keeps its traced length ``b - a``: where Python's slice is shorter (a
-    bound clipped, or a range that crosses zero), the positions past its
-    stop load 0 and store nothing.  A store through the same positions and
-    a sum over the slice's dim get Python's result; a reader that sees the
-    positions past the stop does not: a store of the slice, or of a value
-    computed from it, into other positions, and a max or a mean over the
-    slice's dim (KNOWN_GAPS.md, pallas-slice-shorter-than-its-traced-range)."""
+    so that a range that crosses zero, ``x[-1:0]``, is empty. Carry the
+    live length to consumers so they can broadcast a singleton or
+    reduce the valid rows. Clip destination slices independently."""
     index = f"{idx_name}[...]"
     assert state.fx_node is not None
     entries = state.fx_node.args[1]
@@ -422,16 +425,18 @@ def _rows_of_index(state: CodegenState, position: int, idx_name: str, size: str)
     if bounds is None:
         expr = f"jnp.where({index} < 0, {index} + {size}, {index})"
     else:
+        from .slice_lengths import record_slice_length
+        from .slice_lengths import slice_bounds
+
         lo, hi = (
             str(bound) if isinstance(bound, int) else state.sympy_expr(bound._sympy_())
             for bound in bounds
         )
-        start, stop = (
-            f"jnp.clip(jnp.where(({b}) < 0, ({b}) + {size}, ({b})), 0, {size})"
-            for b in (lo, hi)
-        )
+        start, stop = slice_bounds(state.codegen, lo, hi, size)
         rows = f"({index} - ({lo}) + {start})"
         expr = f"jnp.where({rows} < {stop}, {rows}, -1)"
+        if load_axis is not None:
+            record_slice_length(state.codegen, state.fx_node, load_axis, start, stop)
     return state.codegen.lift(expr_from_string(expr), dce=True, prefix="row").id
 
 

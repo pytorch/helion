@@ -492,8 +492,8 @@ class SyncRole:
 class ScratchArg:
     """A scratch memory buffer allocated in device memory (e.g., VMEM on TPU).
 
-    scratch_type can be "vmem" (default) or "dma_semaphore" for Pallas
-    scratch.
+    Pallas uses "vmem" (default) for vectors, "smem" for scalar loop
+    state and "dma_semaphore" for transfers.
     """
 
     name: str

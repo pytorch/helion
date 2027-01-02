@@ -122,17 +122,14 @@ def fp8_attention_kernel(
 # %%
 # The Pallas backend takes the loop form below: one program per batch*head,
 # which walks its query tiles in a device loop and keeps the whole output in
-# VMEM.  Over the root above, Pallas blocks ``out`` by the query tile alone
-# (``b`` and ``h``, computed from ``tile_bh.begin``, leave the batch and head
-# dims whole), so the programs of all heads share each output block, and
-# each one's write-back of the whole block carries stale rows over the other
-# heads' (a TPU pipeline does not support coming back to an output block
-# once a program has left it; KNOWN_GAPS.md,
-# pallas-output-block-revisited-after-other-blocks).
+# VMEM.  The root form above blocks ``out`` by the query tile alone because
+# ``b`` and ``h`` are computed from ``tile_bh.begin``. Pallas now runs all
+# heads of a query tile consecutively to keep that block live. Keep the
+# existing loop form here so each program reuses a single head's K and V.
 @helion.kernel(
     # Known collapse: the query tiles under ``hl.grid`` run one after another
-    # in each batch*head's program.  Pallas needs this form (above); the
-    # other backends take the root of ``fp8_attention_kernel``.
+    # in each batch*head's program. The other backends take the root of
+    # ``fp8_attention_kernel``.
     ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     static_shapes=True,
 )
