@@ -452,6 +452,22 @@ def _needs_an_element_of_a_tile(
     return False
 
 
+def _adds_the_only_row(device_ir: DeviceIR, node: torch.fx.Node) -> bool:
+    """Whether the epilogue of this matmul reads the row ``bias[0, tile_n]`` of a
+    ``(1, N)`` tensor. (``stats[0, tile_m][:, None]`` is a column.)"""
+    from .aux_tensor import analyze_tcgen05_matmul_store_chains
+    from .cute_fx_walk import reads_the_only_row
+
+    stores = analyze_tcgen05_matmul_store_chains(
+        device_ir.graphs, node, prove_aux_only_reorder=False
+    )
+    return any(
+        load.broadcast_axis == 0 and reads_the_only_row(load.load_node)
+        for _, chain in stores or ()
+        for load in chain.auxiliary_tensor_loads
+    )
+
+
 def _cute_tcgen05_epilogue_operands(
     device_ir: DeviceIR, node: torch.fx.Node
 ) -> Literal["none", "vectors", "other"]:
@@ -1490,6 +1506,22 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             and not _roots_depend_on_one_another(device_ir)
         )
         if one_launch and len(mma_candidates) == 1:
+            mma_candidates.clear()
+        # Nor does a product under an ``if`` of the device that adds the bias
+        # b[0, tile_n]. Its default tile would be one of a persistent CTA, which does
+        # not compile there (KNOWN_GAPS.md,
+        # cute-persistent-tcgen05-contraction-under-an-if).
+        from .cute_mma import _config_picks_the_side
+        from .loop_nesting import k_loop_branches
+
+        if any(
+            any(
+                not _config_picks_the_side(branch)
+                for branch in k_loop_branches(device_ir.graphs, node.graph)
+            )
+            and _adds_the_only_row(device_ir, node)
+            for _, _, _, node in mma_candidates
+        ):
             mma_candidates.clear()
         gemm_body = one_gemm_body()
         if cast_candidates and not gemm_body:
