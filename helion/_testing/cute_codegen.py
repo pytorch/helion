@@ -74,7 +74,9 @@ if TYPE_CHECKING:
 
 def tcgen05_mma_support() -> SimpleNamespace:
     """Fresh legacy tcgen05 support record, without supported_impls or FP8."""
-    return SimpleNamespace(universal=True, warp_f16bf16=True, tcgen05_f16bf16=True)
+    return SimpleNamespace(
+        universal=True, warp_f16bf16=True, tcgen05_f16bf16=True, tcgen05_tf32=False
+    )
 
 
 def warp_only_mma_support() -> SimpleNamespace:

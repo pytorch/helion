@@ -513,11 +513,12 @@ def test_k_major_rows_stage_through_a_copy_kernel_into_the_k_wide_view() -> None
     assert f"_launcher({kernel}, (" in paired
     (plan,) = (p for p in wrapper_plans(paired) if p["kind"] == "tcgen05_ab_tma")
     assert plan["k_total_size"] == 197
-    # An M-major operand that is copied by rows is not the copy kernel's
-    # (the elements of a row are over 16 bytes apart): the runtime's copy
-    # re-lays it out K-major, with the extents of the binding
+    # Rows whose elements are over 16 bytes apart are not the copy kernel's: the
+    # runtime's copy packs them, with the extents of the binding
     # (``lower_host_staging_copies``).
-    wide = _bind(residual_gemm, *_x_transposed_args(1018, 640))
+    _, b, residual = _x_transposed_args(1018, 640)
+    a = torch.empty((1018, 512, 16), dtype=torch.bfloat16, device=CPU_DEVICE)[..., 0]
+    wide = _bind(residual_gemm, a, b, residual)
     wide_code = wide.to_code(wide.config_spec.default_config())
     assert "    a = _cute_padded_rows(a, 64, (1018, 512))[:, :512]\n" in wide_code
     assert "constant_pad_nd" not in wide_code
@@ -642,18 +643,16 @@ def test_a_small_operand_stays_if_its_copy_cannot_help() -> None:
     with patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=True)):
         bound = _bind(_ordinary_gemm, a, b, dot_precision="tf32")
         assert [text[0] for text in _staging_statements(bound)] == ["a", "b"]
-        # No TF32 pipeline loads the columns of a, so the copy transposes them.
         columns = torch.empty((1026, 33), device=CPU_DEVICE).T
         bound = _bind(_ordinary_gemm, columns, b, dot_precision="tf32")
         assert _staging_statements(bound)[0] == (
-            "a = torch.constant_pad_nd(a, [0, 30])[:, :1026]"
+            "a = torch.constant_pad_nd(a.mT, [0, 31])[:, :33].mT"
         )
-        # Aligned columns would stay columns.
+        # Two small operands leave the copies to the config.
         columns = torch.empty((1026, 40), device=CPU_DEVICE).T
         b = torch.empty((1026, 130), device=CPU_DEVICE)
-        assert not _staging_statements(
-            _bind(_ordinary_gemm, columns, b, dot_precision="tf32")
-        )
+        bound = _bind(_ordinary_gemm, columns, b, dot_precision="tf32")
+        assert not _staging_statements(bound, precopies=("b",))
     # The large operand is written, so it keeps its rows of 2004 bytes.
     a = torch.empty((8, 50, 514), dtype=torch.bfloat16, device=CPU_DEVICE)
     b = torch.empty((8, 514, 1002), dtype=a.dtype, device=CPU_DEVICE)
@@ -940,10 +939,10 @@ def test_an_unversioned_aot_bundle_keeps_the_constant_pad() -> None:
 
 
 def test_a_batched_operand_is_copied_with_its_bound_extents() -> None:
-    # (rank 3: the block of pad columns has the batch's leading extents; an
-    # M-major batch, which the copy kernel does not take)
-    args = _batched_m_major_args(8, 196, 64, 196, batch_stride=38420)
-    bound = _bind(bmm_into, *args)
+    # (rank 3: the block of pad columns has the batch's leading extents; the
+    # elements of a row lie 32 bytes apart, which the copy kernel does not take)
+    a = torch.empty((8, 196, 196, 16), dtype=torch.bfloat16, device=CPU_DEVICE)[..., 0]
+    bound = _bind(bmm_into, a, *_batched_m_major_args(8, 196, 64, 196)[1:])
     assert _staging_statements(bound) == [
         "a = torch.constant_pad_nd(a, [0, 60])[:, :, :196]"
     ]
@@ -1794,7 +1793,7 @@ def _x_transposed_args(m: int, n: int) -> tuple[torch.Tensor, ...]:
 def test_narrow_gemm_copies_an_m_major_a_with_cp_async() -> None:
     # 2036-byte K rows: no TensorMap can address A. Up to N=256 the epilogue
     # warps copy it with cp.async in the kernel instead of the host staging a
-    # transposing copy:
+    # copy of it:
     #     cute.copy(tcgen05_cpa_0_0_tc, tcgen05_cpa_0_0_g[None, None, None, k],
     #               tcgen05_cpa_0_0_s[None, None, None, tcgen05_cpa_state.index],
     #               pred=tcgen05_cpa_0_0_p)
@@ -1964,7 +1963,7 @@ def test_batched_a_off_a_16_byte_matrix_stride_is_staged() -> None:
     args = _batched_m_major_args(8, 196, 64, 196, batch_stride=38420)
     bound = _bind(bmm_into, *args)
     assert _staging_statements(bound) == [
-        "a = torch.constant_pad_nd(a, [0, 60])[:, :, :196]"
+        "a = torch.constant_pad_nd(a.mT, [0, 60])[:, :, :196].mT"
     ]
     assert not bound.config_spec.tcgen05.cp_async_a_provable
 
@@ -2062,7 +2061,7 @@ def test_cp_async_a_needs_a_16_byte_aligned_bound_base() -> None:
     _, b, residual = _x_transposed_args(1018, 128)
     bound = _bind(residual_gemm, x[:, 1:1019].T, b, residual)
     assert _staging_statements(bound) == [
-        "a = torch.constant_pad_nd(a, [0, 64])[:, :512]"
+        "a = torch.constant_pad_nd(a.mT, [0, 6])[:, :1018].mT"
     ]
     assert not bound.config_spec.tcgen05.cp_async_a_provable
 
@@ -2101,7 +2100,7 @@ def test_cp_async_a_needs_the_flat_edge_tma_path() -> None:
         residual_gemm, *_x_transposed_args(1018, 128), cute_flat_edge_tma=False
     )
     assert _staging_statements(bound) == [
-        "a = torch.constant_pad_nd(a, [0, 64])[:, :512]"
+        "a = torch.constant_pad_nd(a.mT, [0, 6])[:, :1018].mT"
     ]
     assert not bound.config_spec.tcgen05.cp_async_a_provable
     bound.to_code(bound.config_spec.default_config())
@@ -2144,7 +2143,7 @@ def test_small_unstaged_a_keeps_scalar_producers_without_flat_edge_tma() -> None
     b = torch.empty((192, 128), dtype=torch.bfloat16, device=CPU_DEVICE)
     residual = torch.empty((1018, 128), dtype=torch.float32, device=CPU_DEVICE)
     bound = _bind(residual_gemm, x.T, b, residual, cute_flat_edge_tma=False)
-    assert _staging_statements(bound) == []
+    assert _staging_statements(bound, precopies=("a",)) == []
     # the 256-row tile too: the MMA plan's prediction agrees with codegen
     for block_m in (128, 256):
         config = helion.Config(
@@ -2153,6 +2152,7 @@ def test_small_unstaged_a_keeps_scalar_producers_without_flat_edge_tma() -> None
                 "block_sizes": [block_m, 128, 64],
                 "pid_type": "flat",
                 "tcgen05_acc_stages": 2,
+                "tcgen05_prologue_precopy": False,
             }
         )
         assert "cp_async_mbarrier_arrive_noinc" not in bound.to_code(config)
@@ -2208,9 +2208,10 @@ def test_device_without_tcgen05_keeps_staging_an_m_major_a() -> None:
 def test_wide_gemm_keeps_staging_an_m_major_a() -> None:
     # Five 128-wide tile columns each read A: the staged copy pays for itself.
     bound = _bind(residual_gemm, *_x_transposed_args(1018, 640))
-    # The host relays A out K-major (the staging pass's row-major copy).
+    # The copy keeps the order of A. One that transposes it takes longer than it
+    # gains: 12.8 us untuned on GB300 for 1001 x 1000 x 1000, and 8.7 in order.
     assert _staging_statements(bound) == [
-        "a = torch.constant_pad_nd(a, [0, 64])[:, :512]"
+        "a = torch.constant_pad_nd(a.mT, [0, 6])[:, :1018].mT"
     ]
     assert not bound.config_spec.tcgen05.cp_async_a_provable
 

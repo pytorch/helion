@@ -345,11 +345,13 @@ def test_transposed_operands_and_fp32() -> None:
     assert _sum(bound) == "acc = hl.dot(x[k, i].mT, w[j, k].mT, acc=acc)"
     x, w, out = _matrices(512, 200, 256, torch.float32)
     assert _sum(_bind(_added, x, w, out)) == _SUM
-    # No tensor-core program loads the columns of an FP32 left operand, and none
-    # computes in FP32.
-    bound = _bind(_transposed, x.T.contiguous(), w.T.contiguous(), out)
-    assert "acc=acc" not in _sum(bound)
+    # (also by the columns of both) No tensor core computes in FP32.
+    turned = x.T.contiguous(), w.T.contiguous(), out
+    assert _sum(_bind(_transposed, *turned)) == (
+        "acc = hl.dot(x[k, i].mT, w[j, k].mT, acc=acc)"
+    )
     assert "acc=acc" not in _sum(_bind(_added, x, w, out, dot_precision="ieee"))
+    assert "acc=acc" not in _sum(_bind(_transposed, *turned, dot_precision="ieee"))
 
 
 def _stored(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:

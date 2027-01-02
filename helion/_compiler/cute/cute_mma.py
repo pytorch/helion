@@ -18975,10 +18975,10 @@ def _batched_tf32_tma_operands(
 ) -> bool:
     """Whether a batched fp32 GEMM gets an operand analysis, which only the
     tcgen05 MMA consumes (as tf32). The search planner sees the candidates:
-    rank-3 A and B (``bmm``), a row-major A (the layout
+    rank-3 A and B (``bmm``), row- or column-major both (the layouts
     ``_tcgen05_fp32_lowering_blocked`` takes), both operands loaded through
-    TMA (``batched_ab_tma_provable``: an fp32 operand only under tf32 dots, a
-    row- or column-major B, both layouts proved TensorMap-aligned), whose
+    TMA (``batched_ab_tma_provable``: an fp32 operand only under tf32 dots,
+    both layouts proved TensorMap-aligned), whose
     descriptors recast them to TFloat32 (``tcgen05_ab_tma``), the tf32 MMA in
     the device's record, and static extents ``tcgen05_shape_rejected`` keeps.
     Once the search is planned (``search_planned``), the GEMM it took
@@ -19002,6 +19002,7 @@ def _batched_tf32_tma_operands(
     # module
     from .cute_warp_mma_gemm import _static_int
     from .tcgen05.search_plan import tcgen05_shape_rejected
+    from .tcgen05.search_plan import tcgen05_tf32_layout_supported
 
     state = env.config_spec.tcgen05
     if state.search_planned and not (
@@ -19023,7 +19024,7 @@ def _batched_tf32_tma_operands(
     if not (
         lhs.source_fake.ndim == 3
         and rhs.source_fake.ndim == 3
-        and lhs.matrix_major == "row"
+        and tcgen05_tf32_layout_supported(lhs.matrix_major, rhs.matrix_major)
         and tcgen05_supports_input_dtype(get_cute_mma_support(), torch.float32)
     ):
         return False

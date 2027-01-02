@@ -1885,12 +1885,27 @@ class _CuteTcgen05SearchPlanningResult:
 
 
 def tcgen05_tf32_layout_supported(lhs: str | None, rhs: str | None) -> bool:
-    # The TMA AB pipeline recasts Float32 to TFloat32 with K-major A.
-    # For an M-major A, e.g. a.T @ b.T, search the other MMA paths.
-    # Narrowing to tcgen05 would emit only scalar
-    #     dot_acc = dot_acc + dot_product_0
-    # or reject a split-K choice that needs the TMA pipeline.
-    return lhs == "row" and rhs in ("row", "col")
+    """Whether TMA loads both operands of an fp32 product for the tensor cores, which
+    take the rows and the columns of either.  Nothing else loads them as TFloat32: the
+    tiles of other operands would hold loops over single elements,
+
+        dot_acc = dot_acc + dot_product_0
+
+    or a split K that needs the TMA pipeline.
+
+    A kernel with a loop that starts behind 0, or with an ``if``, loads no A by columns
+    (``CuteTcgen05Config.plain_loops``).  The pipeline would drop the start
+    of the loop inside a tile, and has no persistent schedule under the ``if``
+    (KNOWN_GAPS.md, cute-tcgen05-gemm-misaddresses-offset-roots and
+    cute-persistent-tcgen05-contraction-under-an-if).  The lowering that computed
+    these products before TMA loaded their A handles both."""
+    return rhs in ("row", "col") and (
+        lhs == "row"
+        or (
+            lhs == "col"
+            and CompileEnvironment.current().config_spec.tcgen05.plain_loops
+        )
+    )
 
 
 def _plan_cute_tcgen05_search_candidate(

@@ -34,8 +34,9 @@ each staging statement has one lowering:
   rows have a small positive last-axis stride (at most 16 bytes between
   consecutive elements along the inner axis, so each 32-byte L2 sector
   serves at least two elements: strides 1..8 at 16 bits), or run along the
-  axis before it (``w.mT``, copied as ``w`` unless it is a large A or shares
-  its left operand with a right operand stored or copied by rows), with
+  axis before it (``w.mT``, copied as ``w`` unless it is a large A that no
+  tcgen05 program loads, or shares its left operand with a right operand
+  stored or copied by rows), with
   offsets that fit Int32 (``_admitted_staged_copy``), is copied
   by a small kernel emitted into the same module
   (``lower_host_staged_copies``): the host allocates the padded rows
@@ -323,9 +324,28 @@ def _tcgen05_multiplies(dtype: torch.dtype) -> bool:
     )
 
 
-def _pair_is_staged(
-    a: torch.Tensor, b: torch.Tensor, *, copies_a: bool, alone: bool
-) -> bool:
+def _tcgen05_computes(a: torch.Tensor, b: torch.Tensor, *, alone: bool) -> bool:
+    """Whether a tcgen05 program computes ``a @ b``, two matrices, if TMA loads both."""
+    from .tcgen05.search_plan import tcgen05_shape_rejected
+
+    return (
+        # (``w[offsets]`` with a matrix of offsets is an operand, too.)
+        a.ndim == b.ndim == 2
+        and a.dtype == b.dtype
+        and _tcgen05_mma_impl_allowed()
+        and _tcgen05_multiplies(a.dtype)
+        and not tcgen05_shape_rejected(
+            a.size(0),
+            b.size(1),
+            a.size(1),
+            a.dtype,
+            tf32=a.dtype == torch.float32,
+            alone=alone,
+        )
+    )
+
+
+def _pair_is_staged(a: torch.Tensor, b: torch.Tensor, *, alone: bool) -> bool:
     """``stages_in_pairs`` for the GEMM of ``a`` and ``b``."""
     tf32 = a.dtype == torch.float32 and mma_support.cute_fp32_dot_uses_tf32()
     support = mma_support.get_cute_mma_support()
@@ -333,9 +353,6 @@ def _pair_is_staged(
         support.tcgen05_tf32 if tf32 else support.tcgen05_f16bf16
     ):
         # No tcgen05 MMA would load the copy. It would only add a launch.
-        return False
-    if tf32 and a.stride(-1) != 1 and not copies_a:
-        # No TF32 pipeline loads the columns of a.
         return False
     return a.dtype == b.dtype and stages_in_pairs(
         max(a.numel(), b.numel()),
@@ -545,29 +562,45 @@ def _matmul_operand_roots(
     return matmuls
 
 
-def _transposed_weight(
+def _transposed_operands(
     host: HostFunction, local_names: set[str], tensors: dict[str, torch.Tensor]
-) -> str | None:
-    """The argument ``w`` of a kernel whose only product is ``x[m, k] @ w[n, k].T``,
-    with the rows of ``w`` along K, as the weight of a ``Linear`` has them."""
-    rights = []
-    for node in ast.walk(ast.Module(body=host.body, type_ignores=[])):
+) -> tuple[str | None, str | None]:
+    """The arguments that the only product of a kernel reads transposed, as its left and
+    as its right operand: ``x`` of ``x[k, m].T @ w[k, n]``, and ``w`` of
+    ``x[m, k] @ w[n, k].T``, which has its rows along K as the weight of a ``Linear``."""
+    module = ast.Module(body=host.body, type_ignores=[])
+    aliases = _tile_read_aliases(module)
+    products: list[list[ast.AST]] = []
+    for node in ast.walk(module):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.MatMult):
-            rights.append(node.right)
-        elif isinstance(node, ast.Call):
-            rights += _matmul_operands(node, host, local_names)[1:2]
-    if (
-        len(rights) == 1
-        and isinstance(right := rights[0], ast.Attribute)
-        and right.attr in ("T", "mT")
-        and isinstance(right.value, ast.Subscript)
-        and _plain_tile_subscript(right.value)
-        and (name := _root_name(right.value, {})) in tensors
-        and tensors[name].ndim == 2
-        and tensors[name].stride(1) == 1
-    ):
+            products.append([node.left, node.right])
+        elif isinstance(node, ast.Call) and (
+            operands := _matmul_operands(node, host, local_names)
+        ):
+            products.append(operands)
+
+    def transposed(operand: ast.AST) -> str | None:
+        if not (isinstance(operand, ast.Attribute) and operand.attr in ("T", "mT")):
+            return None
+        tile = operand.value
+        if not (
+            isinstance(tile, ast.Subscript)
+            or (isinstance(tile, ast.Name) and tile.id in aliases)
+        ):
+            return None
+        name = _root_name(tile, aliases)
+        if (
+            name not in tensors
+            or tensors[name].ndim != 2
+            or tensors[name].stride(1) != 1
+        ):
+            return None
         return name
-    return None
+
+    if len(products) != 1 or len(products[0]) != 2:
+        return None, None
+    left, right = products[0]
+    return transposed(left), transposed(right)
 
 
 def _matmul_operand_names(matmuls: list[list[str | None]]) -> set[str]:
@@ -592,6 +625,38 @@ def _device_loop_nodes(
             for statement in node.body:
                 inside.update(id(child) for child in ast.walk(statement))
     return inside
+
+
+def _has_plain_loops(host: HostFunction, local_names: set[str]) -> bool:
+    """``CuteTcgen05Config.plain_loops`` of the source: whether every device loop starts at
+    0 in steps of one, and none has an ``if``."""
+    from ..device_ir import _root_loop_has_canonical_task_origin
+
+    module = ast.Module(body=host.body, type_ignores=[])
+    inside = _device_loop_nodes(module, host, local_names)
+    for node in ast.walk(module):
+        if isinstance(node, ast.If) and id(node) in inside:
+            return False
+        if isinstance(node, ast.For) and isinstance(node.iter, ast.Call):
+            func, target = node.iter.func, node.target
+            loop = _global_value(func, host, local_names)
+            if (
+                loop in (hl.tile, hl.grid)
+                # A ``range`` of the device is a grid. (One ahead of it is the host's.)
+                or id(node) in inside
+                and (
+                    loop is range
+                    or isinstance(func, ast.Name)
+                    and func.id == "range"
+                    and loop is None
+                )
+            ) and not _root_loop_has_canonical_task_origin(
+                node.iter,
+                len(target.elts) if isinstance(target, (ast.List, ast.Tuple)) else 1,
+                supports_step=loop is not hl.tile,
+            ):
+                return False
+    return True
 
 
 def _uses_are_benign(
@@ -818,7 +883,7 @@ def _cp_async_lhs_names(
     re-proves (``tcgen05_cp_async_a_operand_layout``); the fake tensor's
     storage offset is always zero. Beside a B operand that needs no staging
     and is at most ``CP_ASYNC_MAX_N`` wide:
-    staging re-lays out all of A through a transposing copy, which a narrow
+    staging copies all of A, which a narrow
     GEMM reads only once or twice. A batched GEMM (A and B both rank 3)
     qualifies the same way: bf16 ``bmm(a, b)`` with ``a`` [768, 196, 196]
     strides (38464, 1, 196) (392-byte K rows) beside ``b`` [768, 196, 64]
@@ -1466,8 +1531,8 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     matmuls = _matmul_operand_roots(host, local_names)
     # The tensors as the products read them.
     factors = tensors
-    weight = _transposed_weight(host, local_names, tensors)
-    if weight is not None and len(matmuls) == 1:
+    flipped, weight = _transposed_operands(host, local_names, tensors)
+    if weight is not None:
         matmuls[0][1] = weight
         factors = {**tensors, weight: tensors[weight].mT}
     for name in _device_filling_fp32_operands(env, matmuls, factors, pads):
@@ -1475,6 +1540,25 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     if not pads:
         return False
     operands = _matmul_operand_names(matmuls)
+    columns = _has_plain_loops(host, local_names)
+
+    def loads_columns(lhs: str) -> bool:
+        """Whether the tcgen05 pipeline of ``lhs @ b`` can load the columns of ``lhs``."""
+        return columns or tensors[lhs].dtype != torch.float32
+
+    # (A left operand that the loop transposes: for the tensor cores alone.)
+    turned = (
+        flipped is not None
+        and loads_columns(flipped)
+        and (right := matmuls[0][1]) in tensors
+        and _tcgen05_computes(
+            tensors[flipped].mT,
+            factors[right],
+            alone=not _uses_a_matmul_itself(host, local_names),
+        )
+    )
+    if turned:
+        operands.add(flipped)
     # For example, a[tile_y, tile_x] + b[tile_y, tile_x] needs no staging
     # even with odd row strides. Avoid walking the whole AST per argument.
     candidates = [name for name in pads if name in operands]
@@ -1482,6 +1566,9 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         return False
     cp_async = _cp_async_lhs_names(env, host, matmuls, factors, pads)
     tma_shifted = _tma_shifted_lhs_names(env, host, matmuls, factors, pads)
+    if turned:
+        # (The producers above load an A with its rows along K.)
+        matmuls[0][0] = flipped
     benign_by_name = {
         name: _uses_are_benign(host, name, local_names) for name in tensors
     }
@@ -1558,9 +1645,15 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         for pair in matmuls
         if len(names := [name for name in pair if name in tensors]) == 2
         and all(name in stageable or name not in pads for name in names)
+        and (
+            # (A copy of a can have its rows along K.)
+            names[0] in pads
+            or tensors[names[0]].stride(-1) == 1
+            or loads_columns(names[0])
+        )
         and _pair_is_staged(
-            *(factors[name] for name in names),
-            copies_a=names[0] in pads,
+            tensors[names[0]].mT if turned else factors[names[0]],
+            factors[names[1]],
             alone=not multiplied_by_threads,
         )
     ]
@@ -1595,12 +1688,14 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         and operands.intersection(pads) == set(stageable)
         and _tunable_mma(host, matmuls, precopy=True)
         and _single_gemm_launch(host, local_names, operands)
-        # Staging M-contiguous A can select a different MMA layout.
-        # Leave that transpose before kernel planning.
         and (lhs := matmuls[0][0]) is not None
         and lhs in tensors
         and tensors[lhs].ndim == 2
-        and tensors[lhs].stride(1) == 1
+        # (The copy keeps the axis of A that is contiguous.)
+        and (
+            tensors[lhs].stride(1) == 1
+            or (tensors[lhs].stride(0) == 1 and loads_columns(lhs))
+        )
         and all(
             name is not None
             and name in tensors
@@ -1656,6 +1751,15 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         and not any(name in names for names in paired)
     }
     cute_env_state(env).torch_copied_operands = frozenset(torch_copied)
+    on_tcgen05 = set() if off_tcgen05 else {name for names in paired for name in names}
+
+    def keeps_columns(name: str) -> bool:
+        """Whether a copy of ``name`` by columns serves the products it is in. Other MMAs
+        than that of tcgen05 load a large A faster by rows."""
+        return name not in left or (
+            loads_columns(name) and (name in on_tcgen05 or name not in eager)
+        )
+
     # The copy of x.mT keeps its order, for one pass over the rows of x.
     by_columns = {
         name
@@ -1664,11 +1768,7 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
         and tensors[name].stride(-1) * tensors[name].element_size()
         > _STAGE_COPY_MAX_INNER_STRIDE_BYTES
         and name not in torch_copied
-        # A large A is faster to load by rows, and no TF32 pipeline can load
-        # its columns.
-        and not (
-            name in left and (name in eager or tensors[name].dtype == torch.float32)
-        )
+        and keeps_columns(name)
     }
     groups = [
         {pair[1] for pair in matmuls if len(pair) == 2 and pair[0] == lhs}

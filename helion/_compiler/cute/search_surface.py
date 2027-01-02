@@ -782,6 +782,12 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     env = CompileEnvironment.current()
     env_state = cute_env_state(env)
     register_lane_vector_width_specs(config_spec)
+    from ..device_ir import IfGraphInfo
+
+    config_spec.tcgen05.plain_loops = (
+        not device_ir.noncanonical_task_origin_block_ids
+        and not any(isinstance(graph, IfGraphInfo) for graph in device_ir.graphs)
+    )
     from .analysis.indexed_row_phases import indexed_row_phases
     from .analysis.routed_row_schema import register_row_schema
     from .cached_gathers import has_loaded_index_gathers
@@ -1502,8 +1508,6 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         # flat one-CTA tile alone (KNOWN_GAPS.md,
         # cute-persistent-tcgen05-contraction-under-an-if): the planner's
         # newer persistent-only admissions skip it.
-        from ..device_ir import IfGraphInfo
-
         side_store_if_gids = {
             gid
             for candidate, _lhs, _rhs, _node in mma_candidates
@@ -1880,10 +1884,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         # rules those out. Planning it here leaves no valid pid type.
         # Of several products in one launch, planning may keep one.
         #
-        # x @ w + y.T @ v in TF32 is one launch. TMA cannot load y.T, so only the
-        # first product has a plan. Its default of eight parts of K was refused
-        # for the second: "tcgen05_split_k=8 requires the flat one-CTA tcgen05 TMA
-        # pipeline over a plain rank-2 GEMM".
+        # out[i, j] = x @ w and other[i, j] = y[:, ::2] @ v in TF32, which both sum over a
+        # loop of their own, are one launch. TMA cannot load y[:, ::2], so only the first
+        # product has a plan. Code generation refused its default for the second: "load
+        # reads per-element tile coordinates beside a collective matmul".
         elif (
             single_analysis
             and not (

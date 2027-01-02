@@ -574,6 +574,7 @@
  "test/test_cute_topk_integer_keys.py": 9.8,
  "test/test_cute_traced_slice_bounds.py": 2.1,
  "test/test_cute_transposed_column_seed_cuda.py": 1.5,
+ "test/test_cute_transposed_left_operands.py": 30.5,
  "test/test_cute_transposed_store_seeds.py": 9.5,
  "test/test_cute_typed_packet_stores.py": 6.5,
  "test/test_cute_uneven_tiles.py": 11.0,

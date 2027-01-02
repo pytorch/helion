@@ -115,12 +115,13 @@ def _gemm_of_functions(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> N
 
 
 @helion.kernel(backend="cute", static_shapes=True, dot_precision="tf32")
-def _sum_of_gemms(
+def _two_gemms(
     x: torch.Tensor,
     y: torch.Tensor,
     z: torch.Tensor,
     w: torch.Tensor,
     out: torch.Tensor,
+    other: torch.Tensor,
 ) -> None:
     for tile_m, tile_n in hl.tile(out.shape):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
@@ -129,7 +130,8 @@ def _sum_of_gemms(
         acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(z.size(1)):
             acc1 = torch.addmm(acc1, z[tile_m, tile_k], w[tile_k, tile_n])
-        out[tile_m, tile_n] = acc + acc1 * 0.5
+        out[tile_m, tile_n] = acc
+        other[tile_m, tile_n] = acc1
 
 
 @helion.kernel(backend="cute", static_shapes=True, dot_precision="tf32")
@@ -156,6 +158,11 @@ def _k128_gemm(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
         for tile_k in hl.tile(k, block_size=block_k):
             acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
         out[tile_m, tile_n] = acc.to(out.dtype)
+
+
+def _with_gaps(m: int, k: int) -> torch.Tensor:
+    """An m x k matrix without an axis whose elements lie next to each other."""
+    return torch.empty(k, m, 2)[..., 0].T
 
 
 _KERNELS = {"gemm": _gemm, "k64": _k64_gemm, "k128": _k128_gemm}
@@ -201,13 +208,27 @@ def _pair_seeds(bound: BoundKernel) -> list[dict[str, object]]:
 
 @onlyBackends(["cute"])
 class TestCuteTcgen05Tf32Seeds(TestCase):
-    def test_tf32_m_major_a_keeps_collective_mma(self) -> None:
-        # x.T @ y needs a different search from x @ y. TF32 TMA
-        # cannot take x.T as A, even when its rows are aligned.
+    def test_tf32_loads_the_columns_of_a(self) -> None:
+        # TMA has the columns of both operands of x.T @ y for the tensor cores.
         x = torch.empty(384, 384).T
         out = torch.empty_like(x.T)
         with _gb300():
             for y in (torch.empty_like(x), torch.empty_like(out)):
+                with self.subTest(stride=y.stride()):
+                    bound = _gemm._bind_isolated((x, y, out))
+                    self.assertTrue(bound.config_spec.tcgen05.search_enabled)
+                    code = bound.to_code(bound.config_spec.default_config())
+                    self.assertIn("tma_atom_a", code)
+                    self.assertIn("TFloat32", code)
+
+    def test_tf32_operands_with_gaps_keep_collective_mma(self) -> None:
+        # No axis of x is contiguous, so TMA cannot load it, and the copy to
+        # padded rows would be one more launch for so few elements. The search
+        # is another one than that of x.T @ y.
+        x = _with_gaps(384, 384)
+        out = torch.empty(384, 384)
+        with _gb300():
+            for y in (torch.empty_like(out).T, torch.empty_like(out)):
                 with self.subTest(stride=y.stride()):
                     bound = _gemm._bind_isolated((x, y, out))
                     spec = bound.config_spec
@@ -219,7 +240,7 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
                     )
                     self.assertIn("cute.gemm(", bound.to_code(seed))
 
-    def test_tf32_m_major_a_default_uses_the_mma(self) -> None:
+    def test_tf32_operands_with_gaps_start_from_the_mma(self) -> None:
         # The first copied tile, 64 x 32, is the default where its grid
         # reaches each of the 152 SMs. The default on 128 x 1440 (90 tiles)
         # stays in 16-row tiles without tensor cores, which fill them. A K
@@ -232,13 +253,16 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
                 (_k128_gemm, 1024, 512, False),
             ):
                 with self.subTest(kernel=kernel.name, m=m, n=n):
-                    x, y = torch.empty(512, m).T, torch.empty(512, n)
+                    x, y = _with_gaps(m, 128), torch.empty(128, n)
                     bound = kernel._bind_isolated((x, y, torch.empty(m, n)))
                     code = bound.to_code(bound.config_spec.default_config())
                     (self.assertIn if mma else self.assertNotIn)("cute.gemm(", code)
             # Without TF32 the copied tile would have no MMA either.
-            x, y = torch.empty(512, 1024).T, torch.empty(512, 1024)
-            args = x, y, torch.empty(1024, 1024)
+            args = (
+                _with_gaps(1024, 128),
+                torch.empty(128, 1024),
+                torch.empty(1024, 1024),
+            )
             exact = helion.kernel(
                 _gemm.fn, backend="cute", static_shapes=True, dot_precision="ieee"
             )
@@ -247,17 +271,18 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
                 default = spec.seeds.compiler_default_config
                 self.assertEqual(default is not None, promoted)
 
-    def test_a_sum_with_an_m_major_a_compiles_untuned(self) -> None:
-        # TMA loads x but not z.T. A default for x @ y alone split K into eight
-        # parts, which code generation refused for z.T @ w. The larger grid
-        # copies the operands of both for the MMA of one warp.
+    def test_two_gemms_with_gaps_in_one_a_compile_untuned(self) -> None:
+        # TMA loads x but not the other left operand. Code generation refused a default
+        # for x @ y alone because of the second product. The larger grid copies the
+        # operands of both for the MMA of one warp.
         y = torch.empty(1024, 2048).T
-        for m, k, mma in ((36, 2048, False), (1024, 512, True)):
-            x, columns = torch.empty(m, k), torch.empty(k, m).T
-            for a, b in ((x, columns), (columns, x)):
+        for m, k, mma in ((36, 2048, False), (1024, 128, True)):
+            x, gaps = torch.empty(m, k), _with_gaps(m, k)
+            for a, b in ((x, gaps), (gaps, x)):
                 with self.subTest(m=m, first=a.stride()), _gb300():
-                    args = a, y[:k], b, y[:k].clone(), torch.empty(m, 1024)
-                    bound = _sum_of_gemms._bind_isolated(args)
+                    out, other = torch.empty(m, 1024), torch.empty(m, 1024)
+                    args = a, y[:k], b, y[:k].clone(), out, other
+                    bound = _two_gemms._bind_isolated(args)
                     self.assertFalse(bound.config_spec.tcgen05.search_enabled)
                     code = bound.to_code(bound.config_spec.default_config())
                     (self.assertIn if mma else self.assertNotIn)("cute.gemm(", code)
@@ -268,24 +293,26 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
         # stage its operands across that:
         #     collective MMA: unclassified effects in the row-loop region
         #     collective MMA: enclosing control flow is not provably CTA-uniform
-        args = torch.empty(512, 1024).T, torch.empty(512, 1024), torch.empty(1024, 1024)
+        y, out = torch.empty(128, 1024), torch.empty(1024, 1024)
         for kernel in (_gemm_minus_tile_sum, _gemm_read_back, _gemm_then_scale):
             with self.subTest(kernel=kernel.name), _gb300():
-                bound = kernel._bind_isolated(args)
+                bound = kernel._bind_isolated((_with_gaps(1024, 128), y, out))
                 spec = bound.config_spec
                 seed = spec.compiler_seed_configs[0]
                 self.assertTrue(seed.get("cute_collective_mma"))
                 self.assertIsNone(spec.seeds.compiler_default_config)
                 bound.to_code(spec.default_config())
-            # TMA loads the rows of this a. But the tcgen05 pipeline has no store
-            # for an FP32 product less the sum of its tile, nor for one read back.
-            with self.subTest(kernel=kernel.name, rows="contiguous"), _gb300():
-                bound = kernel._bind_isolated((torch.empty(1024, 512), *args[1:]))
-                spec = bound.config_spec
-                in_phases = kernel is _gemm_then_scale
-                self.assertEqual(spec.tcgen05.search_enabled, in_phases)
-                code = bound.to_code(spec.default_config())
-                self.assertEqual("tma_atom_a" in code, in_phases)
+            # TMA loads these operands. But the tcgen05 pipeline has no store for
+            # an FP32 product less the sum of its tile, nor for one read back.
+            for x in (torch.empty(1024, 128), torch.empty(128, 1024).T):
+                with self.subTest(kernel=kernel.name, stride=x.stride()), _gb300():
+                    bound = kernel._bind_isolated((x, y, out))
+                    spec = bound.config_spec
+                    self.assertEqual(
+                        spec.tcgen05.search_enabled, kernel is _gemm_then_scale
+                    )
+                    code = bound.to_code(spec.default_config())
+                    self.assertEqual("tma_atom_a" in code, kernel is _gemm_then_scale)
 
     def test_untuned_product_of_functions_compiles(self) -> None:
         # The collective MMA evaluates the functions around the product in

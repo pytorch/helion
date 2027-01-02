@@ -13728,9 +13728,7 @@ class TestCuteBackend(TestCase):
         configs correctly on the other lowerings: a K-major B narrower than 32
         columns and not a multiple of 16, batched or shared by the batches
         under an M-major A (its 8-column stages need 64-byte k-blocks: N=24
-        raised at the default config), and fp32 operands under an M-major A
-        (the search's scalar lowering read one k per K tile: relative error
-        0.97 at 4 x 512x512x512)."""
+        raised at the default config)."""
 
         def half(*shape: int) -> torch.Tensor:
             return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
@@ -13741,13 +13739,6 @@ class TestCuteBackend(TestCase):
             (cute_batched_baddbmm_tcgen05, (x, half(2, 8, 32).transpose(-1, -2))),
             (cute_batched_baddbmm_tcgen05, (x, half(2, 24, 32).transpose(-1, -2))),
             (cute_mixed_rank_batched_dot_tcgen05, (m_major_x, half(8, 32).T)),
-            (
-                cute_batched_baddbmm_tcgen05,
-                (
-                    torch.randn(4, 512, 512, device=DEVICE).transpose(-1, -2),
-                    torch.randn(4, 512, 512, device=DEVICE),
-                ),
-            ),
         )
         for kernel, args in cases:
             with self.subTest(
@@ -13769,27 +13760,27 @@ class TestCuteBackend(TestCase):
                 )
 
     def test_batched_tf32_takes_the_tcgen05_search_with_the_tf32_mma(self) -> None:
-        """fp32 operands under a row-major A, which TMA loads, take the
-        tcgen05 search as tf32 (the default dot precision) on a device with
+        """fp32 operands, of which TMA loads the rows or the columns of A, take
+        the tcgen05 search as tf32 (the default dot precision) on a device with
         the tcgen05 tf32 MMA, and keep the other lowerings without it; their
         default config runs correctly either way (4 x 512x512x512, where the
         search's scalar lowering once read one k per K tile: relative error
         0.97)."""
-        args = (
-            torch.randn(4, 512, 512, device=DEVICE),
-            torch.randn(4, 512, 512, device=DEVICE),
-        )
-        cute_batched_baddbmm_tcgen05.reset()
-        bound = cute_batched_baddbmm_tcgen05.bind(args)
-        self.assertEqual(
-            bound.config_spec.tcgen05.search_enabled,
-            mma_support.tcgen05_supports_input_dtype(
-                get_cute_mma_support(), torch.float32
-            ),
-        )
-        out = bound.compile_config(bound.config_spec.default_config())(*args)
-        torch.cuda.synchronize()
-        torch.testing.assert_close(out, torch.bmm(*args), atol=1e-1, rtol=1e-2)
+        x = torch.randn(4, 512, 512, device=DEVICE)
+        y = torch.randn(4, 512, 512, device=DEVICE)
+        for a in (x, x.transpose(-1, -2)):
+            with self.subTest(lhs_stride=a.stride()):
+                cute_batched_baddbmm_tcgen05.reset()
+                bound = cute_batched_baddbmm_tcgen05.bind((a, y))
+                self.assertEqual(
+                    bound.config_spec.tcgen05.search_enabled,
+                    mma_support.tcgen05_supports_input_dtype(
+                        get_cute_mma_support(), torch.float32
+                    ),
+                )
+                out = bound.compile_config(bound.config_spec.default_config())(a, y)
+                torch.cuda.synchronize()
+                torch.testing.assert_close(out, torch.bmm(a, y), atol=1e-1, rtol=1e-2)
 
     def test_mixed_rank_batched_dot_uses_tcgen05(self) -> None:
         support = get_cute_mma_support()

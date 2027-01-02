@@ -472,9 +472,11 @@ def _wants_tensor_cores(a: torch.Tensor, b: torch.Tensor) -> bool:
         supported = (
             support.tcgen05_tf32
             and mma_support.cute_fp32_dot_uses_tf32()
-            # (No TF32 program loads the columns of a.)
-            and a.stride(-1) == 1
-            and _tf32_program_is_faster(a.size(-2), b.size(-1), a.size(-1))
+            and (
+                # (A thread of a plain loop loads a line of a for each element of K.)
+                a.stride(-1) != 1
+                or _tf32_program_is_faster(a.size(-2), b.size(-1), a.size(-1))
+            )
         )
     else:
         supported = support.tcgen05_f16bf16 and a.dtype in (
