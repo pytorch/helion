@@ -2207,6 +2207,30 @@ class TestReductions(RefEagerTestBase, TestCase):
         torch.testing.assert_close(s, x.sum(-1), rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(out, bias[:, None].expand(16, 64))
 
+    @skipIfPallas("Pallas does not support broadcasting on store")
+    @skipIfMetal("Metal stores no 0-d value over a rolled row")
+    def test_scalar_store_looped_reduction(self):
+        @helion.kernel(autotune_effort="none")
+        def sum_and_fill(
+            x: torch.Tensor, value: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m, n = x.size()
+            s = torch.empty([m], dtype=x.dtype, device=x.device)
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tile_m in hl.tile(m):
+                v = value[()]
+                s[tile_m] = torch.sum(v * x[tile_m, :], dim=-1)
+                out[tile_m, :] = v
+            return s, out
+
+        x = torch.randn(17, 33, device=DEVICE)
+        value = torch.tensor(3.0, device=DEVICE)
+        _, (s, out) = code_and_output(
+            sum_and_fill, (x, value), block_size=16, reduction_loop=16
+        )
+        torch.testing.assert_close(s, 3 * x.sum(-1), rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(out, value.expand(17, 33))
+
     @onlyBackends(["triton"])
     @skipIfRefEager("asserts generated Triton source, which ref eager does not emit")
     def test_fused_looped_reductions_share_one_load(self):

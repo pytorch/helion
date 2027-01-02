@@ -1951,7 +1951,7 @@ def _store_slice_loops(
                 # active. Reuse the reduction's threads for the inner slice
                 # as for a single slice without an active coordinate.
                 replica = _cute_make_rolled_replica(
-                    state, size, indexed | slices.keys()
+                    state, size, indexed | slices.keys(), whole_lanes=True
                 )
                 if replica is not None:
                     lane = _cute_active_index_var(state, replica)
