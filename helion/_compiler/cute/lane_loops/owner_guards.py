@@ -774,6 +774,8 @@ def _guard_loop_stores(
     marker_dependencies: list[tuple[_LaneReduceMarker, set[str]]],
     thread_axis_names: Mapping[str, frozenset[int]],
     scalar_definitions: Mapping[str, ast.AST],
+    *,
+    lane_varying: bool = False,
 ) -> ast.AST | None:
     """``loop``, a reduction-consume statement, with the owner guard on each of its
     stores that needs one, where it is a loop with stores inside; None for any other
@@ -793,6 +795,16 @@ def _guard_loop_stores(
     A barrier in the nest is refused, but for one that only the last round of the barrier
     pass asks for (``_Round.OUTER``), which refuses nothing.  Each thread comes to that one:
     the pass places none where some may not."""
+    # A store's private slice loop can vary by reduction lane. Its
+    # assignments compute only the operands of that one store.
+    if not isinstance(loop, ast.For):
+        return None
+    if lane_varying and (
+        len(loop.body) == 1 or not getattr(loop, HELION_STORE_SLICE_LOOP_ATTR, False)
+    ):
+        return None
+    if not _memory_write_calls(loop):
+        return None
     collected: dict[str, set[int]] = {}
 
     def walk(
@@ -880,8 +892,6 @@ def _guard_loop_stores(
                 collected[cast("ast.Name", stmt.targets[0]).id] = set()
         return result
 
-    if not isinstance(loop, ast.For) or not _memory_write_calls(loop):
-        return None
     walked = walk([loop], dict(thread_axis_names), dict(scalar_definitions), set())
     return None if walked is None else walked[0]
 

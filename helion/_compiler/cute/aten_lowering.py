@@ -69,7 +69,6 @@ from .iota_utils import cute_free_arange_indexed_dim_key
 from .iota_utils import cute_free_arange_lanes
 from .iota_utils import cute_free_arange_memory_index_positions
 from .iota_utils import cute_iota_has_atomic_tensor_index_only_users
-from .iota_utils import cute_iota_is_free_memory_index
 from .iota_utils import cute_padded_range_reduction_block
 from .iota_utils import cute_range_reaches_rolled_reduction
 from .iota_utils import cute_range_tile
@@ -934,6 +933,11 @@ def _cute_compacted_tile_begin_lane_expr(
     match = cute_free_arange_compacted_tile_begin_factor(source_node, cg)
     if match is None:
         return None
+    # A packed slice copied to an explicit offset range has a lane of
+    # its own. Only use the tile quotient when the other end of the
+    # copy does not already give the index a free coordinate.
+    if cute_free_arange_lanes(cg).shares_range(source_node):
+        return None
     block_id, factor = match
     local_coord = _get_block_local_coord(cg, block_id)
     if local_coord is None:
@@ -994,9 +998,8 @@ def _cute_refuse_ranges_of_one_broadcast_dim(source_node: Node) -> None:
     along the dim, or varies along it with this range alone (``rows +
     offsets[cols]`` beside ``cols``), is none.  Neither is one that another
     range reaches only through a value (``offsets[hl.arange(4)]``,
-    ``torch.abs``): that range is placed by its own uses, on this range's
-    axis or on another, which this access does not show (KNOWN_GAPS.md,
-    cute-free-ranges-met-through-a-value-on-two-thread-axes).
+    ``torch.abs``): FreeArangeLanes can join those positions through the
+    value without assigning two index entries to the same synthetic key.
     """
     env = CompileEnvironment.current()
     for access, position in cute_free_arange_memory_index_positions(source_node):
@@ -1051,47 +1054,45 @@ def _cute_free_arange_axis_expr(
     start: object,
     step: object,
 ) -> str | None:
-    """Map a free/unbound ``hl.arange`` index dim onto a synthetic thread axis.
+    """Place a free ``hl.arange`` on a stored tile or a synthetic thread axis.
 
-    Returns the per-thread coordinate expression (``thread_idx()[axis]``) when
-    ``source_node`` is an iota that flows into a load/store index but is bound
-    to no tile/reduction/grid axis. Returns ``None`` otherwise so the caller
-    keeps its existing (raising) behavior — this keeps the synthetic-axis path
-    a strict no-op for every already-supported arange.
+    An index can reach memory through any member of its positional
+    class, including a value computed in another graph. Where the class
+    has no memory position, retain the direct index lookup.
     """
+    from .cute_reshape import _get_block_local_coord
+
     if not isinstance(length_hint, int) or length_hint <= 0:
         return None
-    if not cute_iota_is_free_memory_index(source_node, cg):
-        return None
-    _cute_refuse_ranges_of_one_broadcast_dim(source_node)
     # The synthetic axis is keyed by the arange dim's positional lane class
     # (``FreeArangeLanes``): the dims that meet in the kernel's values share
     # one axis whatever their start and step, so a value loaded on a lane is
     # stored back at the same position (``out[t, hl.arange(2, 7)] =
     # x[t, hl.arange(1, 6)]``), while the dims of one value stay distinct.
-    root = cute_free_arange_lanes(cg).root(source_node)
-    if root is not None:
-        key: tuple[object, ...] = (root, length_hint)
-    else:
-        # Outside the modeled ops, the key is the size of the tensor dimension
-        # this arange indexes: the load and store ``hl.arange(k)`` over a
-        # K-sized axis share one axis, while a cartesian ``row``/``col`` pair
-        # addressing differently-sized dims gets distinct axes.
-        # ``length``/``start``/``step`` round out the key so two distinct arange
-        # dims that happen to index equal-sized dims still separate.
+    lanes = cute_free_arange_lanes(cg)
+    root = lanes.root(source_node)
+    key: tuple[object, ...] | None = (root, length_hint) if root is not None else None
+    claim = key
+    if root is None or lanes.indexes_matrix_operand(source_node):
+        # Keep the scalar matmul fallback's conservative check on two
+        # operand loads with the same indexed dimension. Their positions
+        # alone do not prove the fallback can rematerialize both operands.
+        # Outside the model this is also the key for axis allocation.
         dim_key = cute_free_arange_indexed_dim_key(source_node, cg)
-        if dim_key is None:
-            return None
-        key = (
-            dim_key,
-            length_hint,
-            _arange_endpoint_key(start),
-            _arange_endpoint_key(step),
-        )
-    # Two distinct hl.arange() dims can still land on one axis: the dim-size
-    # key is taken from the arange's *first* memory-op user (``rows``/``cols``
-    # both loaded from equal-sized dims).  Within a single load/store that would
-    # address only the diagonal: refuse it rather than silently drop lanes.
+        if dim_key is not None:
+            claim = (
+                dim_key,
+                length_hint,
+                _arange_endpoint_key(start),
+                _arange_endpoint_key(step),
+            )
+            if key is None:
+                key = claim
+    if key is None:
+        return None
+    _cute_refuse_ranges_of_one_broadcast_dim(source_node)
+    # The first-use key can collide for the rows and columns of one
+    # store, reading or writing only its diagonal.
     # One arange reaching two index dims of a single access is the same
     # collapse: Helion indexes two tensor entries as a cartesian tile, so
     # ``x[r.unsqueeze(1), r.unsqueeze(0)]`` and ``x[r + 1, r + 2]`` both need a
@@ -1101,7 +1102,7 @@ def _cute_free_arange_axis_expr(
     for access, position in cute_free_arange_memory_index_positions(source_node):
         if (
             access in claimed
-            or positions.setdefault((access, key), position) != position
+            or positions.setdefault((access, claim), position) != position
         ):
             raise exc.BackendUnsupported(
                 "cute",
@@ -1109,7 +1110,19 @@ def _cute_free_arange_axis_expr(
                 "the SIMT lowering addresses one lane coordinate per thread axis",
             )
         claimed.add(access)
-    return allocate_arange_coord(cg, key, length_hint)
+    block = (
+        lanes.stored_grid_axis(cg, source_node, length_hint)
+        if root is not None
+        else None
+    )
+    coord = _get_block_local_coord(cg, block) if block is not None else None
+    if coord is None:
+        coord = allocate_arange_coord(cg, key, length_hint)
+    if coord is not None:
+        # Use the whole position, including any serial lane. A sibling
+        # branch can require more threads than this range has elements.
+        lanes.record_coordinate(cg, source_node, None, f"({coord}) < {length_hint}")
+    return coord
 
 
 def _arange_endpoint_key(value: object) -> object:
@@ -1213,12 +1226,15 @@ def _cute_iota_expr(
     dtype_arg: object = None,
 ) -> object:
     from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import statements_that_rebind
     from ..generate_ast import GenerateAST
+    from ..host_function import HostFunction
     from ..reduction_strategy import LoopedReductionStrategy
     from ..tile_strategy import _stepped_grid_block
     from .cute_reshape import _get_block_local_coord
     from .cute_reshape import _get_dim_local_coord
     from .cute_reshape import _grid_local_coord_expr
+    from .cute_reshape import _resolve_dim_block_id
     from .cute_reshape import _resolve_tile_extent
 
     assert isinstance(ctx.cg, GenerateAST)
@@ -1234,13 +1250,36 @@ def _cute_iota_expr(
     if isinstance(length_arg, (int, torch.SymInt)):
         length_hint = _resolve_tile_extent(length_arg, env, cg.device_function.config)
 
-    def wrap(coord: str) -> ast.AST:
+    def wrap(coord: str, block: int | None = None) -> ast.AST:
+        if (
+            block is not None
+            and env.block_sizes[block].reduction
+            and isinstance(length_arg, int)
+            and length_arg > 1
+        ):
+            # Keep the position before applying start, step or arithmetic.
+            # In particular an index that counts backwards cannot be bounded
+            # by an upper bound on the resulting address.
+            if source_node in cute_codegen_state(cg).padded_range_blocks:
+                bound = f"{env.index_type()}({coord}) < {length_arg}"
+                # A branch or loop may update the range. Give it its
+                # own variable so it cannot overwrite the index used by
+                # the length mask and the stack selector.
+                if HostFunction.current().compiler_state.updates_in_place or any(
+                    statements_that_rebind(source_node, cg.get_graph)
+                ):
+                    coord = f"cutlass.Int32({coord})"
+            elif cg.active_device_loops.get(block):
+                bound = None
+            else:
+                bound = f"({coord}) < {length_arg}"
+            cute_free_arange_lanes(cg).record_coordinate(cg, source_node, block, bound)
         return _wrap_iota_coord_expr(ctx, coord, start, step, dtype, length_hint)
 
     if (rolled := rolled_reduction_iota_index(ctx, source_node)) is not None:
         # The thread's position in the whole reduction dim; its block-local
         # coordinate would restart the range at every chunk.
-        return wrap(rolled)
+        return wrap(rolled, env.resolve_block_id(source_node.meta["val"].size(0)))
 
     if isinstance(length_arg, int) and length_arg == 1:
         # A one-element range (``hl.arange(1)``, the literal broadcast
@@ -1434,25 +1473,65 @@ def _cute_iota_expr(
                 # Check the whole carried range before trying the grid by
                 # size. A row tile can have that same size by coincidence,
                 # and is the right axis for a range the reduction never reads.
-                return wrap(coord)
-            if (
-                block_id is None
-                and cute_free_arange_lanes(cg).root(source_node) is not None
-                and (
-                    synthetic := _cute_free_arange_axis_expr(
-                        cg, source_node, length_hint, start, step
-                    )
-                )
-                is not None
-            ):
-                # The range's dims meet no tile axis in the kernel's values
-                # (FreeArangeLanes): an active axis whose block size matches or
-                # is a multiple of its length is another dim of those values
-                # (``x[tile_m, hl.arange(4)]``), so it takes its own lane.
-                return wrap(synthetic)
+                return wrap(coord, block_id)
+            if block_id is None or isinstance(length_arg, int):
+                lanes = cute_free_arange_lanes(cg)
+                if (
+                    (owner := lanes.block(source_node, 0)) is not None
+                    and owner != block_id
+                    and env.block_sizes[owner].reduction
+                    and (coord := _get_block_local_coord(cg, owner)) is not None
+                ):
+                    # A symbolic slice binds the range through the access
+                    # position that consumes its values.
+                    return wrap(coord, owner)
+                # A length computed from a block size can be an FX
+                # expression. Its tensor still names the owning block.
+                # It only needs another axis beside that very block.
+                if block_id is None:
+                    block_id = env.get_block_id(fake_val.shape[0])
+                if (
+                    block_id is None or lanes.beside(source_node, block_id)
+                ) and lanes.root(source_node) is not None:
+                    if (
+                        block_id is None
+                        and isinstance(length_arg, int)
+                        and (
+                            idle := lanes.unused_grid_axis(cg, source_node, length_arg)
+                        )
+                        is not None
+                        and (coord := _get_block_local_coord(cg, idle)) is not None
+                    ):
+                        lanes.record_coordinate(
+                            cg, source_node, None, f"({coord}) < {length_arg}"
+                        )
+                        return wrap(coord)
+                    # Reuse the lanes of a persistent padded reduction
+                    # when no other axis of this access needs them. An
+                    # extra thread axis would repeat each store once per
+                    # reduction lane.
+                    if (
+                        block_id is None
+                        and isinstance(length_hint, int)
+                        and (
+                            padded := lanes.padded_block(
+                                cg, source_node, 0, length_hint
+                            )
+                        )
+                        is not None
+                        and cg.active_device_loops.get(padded)
+                    ):
+                        cute_codegen_state(cg).padded_range_blocks[source_node] = padded
+                        return wrap(cg.index_var(padded), padded)
+                    if (
+                        synthetic := _cute_free_arange_axis_expr(
+                            cg, source_node, length_hint, start, step
+                        )
+                    ) is not None:
+                        return wrap(synthetic)
             local_coord = _get_dim_local_coord(cg, fake_val, 0)
             if local_coord != "cutlass.Int32(0)":
-                return wrap(local_coord)
+                return wrap(local_coord, _resolve_dim_block_id(cg, fake_val, 0))
             if block_id is None:
                 block_id = env.resolve_block_id(fake_val.shape[0])
             if block_id is None and isinstance(fake_val.shape[0], torch.SymInt):
@@ -1588,7 +1667,7 @@ def _cute_iota_expr(
                 "cute",
                 f"hl.arange() axis block_id={block_id} is not active in this scope",
             )
-    return wrap(expr)
+    return wrap(expr, block_id)
 
 
 @iota_lowering.register_codegen("cute")

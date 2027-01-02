@@ -877,6 +877,7 @@ class _FakeGenerateAST:
         }
         self.current_grid_state = current_grid_state
         self.backend_state = CuteCodegenState()
+        self.codegen_graphs: list[GraphInfo] = []
         self.statements: list[ast.AST] = []
 
     def add_statement(self, stmt: ast.AST) -> None:

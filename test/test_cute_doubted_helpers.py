@@ -1,11 +1,12 @@
 """FP32 ``torch.fmax`` and ``torch.fmin`` and the exact GELU beside a row's sum on CuTe.
 
-Generated code calls a pure helper for each.  A kernel that indexes by a static size is
-refused where only that purity gets it through the split of a lane loop
-(``CuteRegeneration.run``): its row's sum would add what lies past the row."""
+The split may rely on a helper's purity when the range or the sum masks
+the lanes past a static row. Unproven indices still need a separate check
+in CuteRegeneration.run."""
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -14,11 +15,11 @@ import torch
 from torch.nn.functional import gelu
 
 import helion
-from helion import exc
 from helion._compiler.cute.kernel_generators import CuteRegeneration
 from helion._testing import cpu_render_target
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -168,18 +169,49 @@ def _on_the_row(bound: BoundKernel, threads: int, lanes: int) -> dict[str, objec
         ("stored", "fmin"),
     ],
 )
-def test_a_row_at_an_index_of_static_size_declines(at: str, function: str) -> None:
-    with pytest.raises(exc.BackendUnsupported, match="cannot drop a partial store"):
-        _render_beside_a_sum(at, function)
+def test_a_row_at_a_static_index_keeps_its_mask(at: str, function: str) -> None:
+    code = _render_beside_a_sum(at, function)
+    assert "sum_1_lane_acc" in code
+    if at == "stored":
+        assert re.search(r"if mask_1 and mask_0:\s+\(flat\.iterator", code), code
+    elif at == "one address":
+        assert "cutlass.Float32(v) if mask_0 and mask_1 else" in code
+    else:
+        loads = [line for line in code.splitlines() if "flat.iterator" in line]
+        assert loads and all("mask_1" in line for line in loads), code
+
+
+def test_static_row_and_column_sums_exclude_padding() -> None:
+    # Strided outputs keep the stores scalar. The row still needs two
+    # passes on 32 threads, with just two live columns in the second.
+    x = torch.empty(_SPLITS, _ROWS, _WIDTH)
+    flat = torch.arange(_SPLITS * _ROWS * _APART, dtype=x.dtype) % 11 - 5
+    out = torch.empty(*x.shape, 2)[..., 1]
+    partial = torch.empty(_SPLITS, _WIDTH, 2)[..., 1]
+    args = x, flat, out, partial, "rising", "fmax"
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_beside_a_sum, args)
+        config = _on_the_row(bound, 32, 1)
+        config["block_sizes"] = [4, 1]
+        code = bound.to_code(helion.Config(**config))  # type: ignore[arg-type]
+    assert "sum_1_lane_acc" in code
+    execute_thread_program(code, args)
+    v = flat.view(_SPLITS, _ROWS, _APART)[:, :, :_WIDTH]
+    torch.testing.assert_close(out, v - v.sum(-1, keepdim=True))
+    torch.testing.assert_close(partial, _applied("fmax", v).sum(1))
 
 
 @pytest.mark.parametrize("function", ["fmax", "gelu"])
-def test_a_function_of_the_sum_behind_a_guard_declines(function: str) -> None:
+def test_a_function_of_the_sum_behind_a_guard_keeps_the_rows_mask(
+    function: str,
+) -> None:
     args = torch.empty(7 * _APART), torch.ones(1), torch.empty(7), function
     with cpu_render_target():
         bound = cpu_bind(_on_a_sum_behind_a_guard, args)
-        with pytest.raises(exc.BackendUnsupported, match="cannot move between passes"):
-            bound.to_code(helion.Config(**_on_the_row(bound, 32, 2)))  # type: ignore[arg-type]
+        code = bound.to_code(helion.Config(**_on_the_row(bound, 32, 2)))  # type: ignore[arg-type]
+    assert "mask_1 =" in code and "< 48" in code
+    assert ".load() if mask_1 and mask_0" in code
+    assert "warp_reduction_sum(sum_1_lane_acc" in code
 
 
 @pytest.mark.parametrize("function", ["fmax", "gelu"])

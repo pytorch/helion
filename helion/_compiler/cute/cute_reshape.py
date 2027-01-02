@@ -64,10 +64,12 @@ from .emitters.memory_access import _cute_tile_position_blocks
 from .handler_ops import promoted_stack_operands
 from .indexing import CuteShapeChainView
 from .indexing import is_cute_shape_chain_target
+from .iota_utils import cute_free_arange_lanes
 from .literal_dims import check_literal_slot_dims
 from .scalar_lowering import scalar_lowering_context
 from .split_exchange import emitted_definitions
 from .split_exchange import tile_thread_limits
+from .synthetic_axes import allocate_arange_coord
 from .tile_packing import refuse_packed_staging
 
 if TYPE_CHECKING:
@@ -1154,12 +1156,54 @@ def _resolve_shape_chain_expr(
     return resolved if isinstance(resolved, ast.AST) else None
 
 
-def _current_flat_index_for_value(ctx: LoweringContext, value: torch.Tensor) -> str:
+def _shape_chain_coord(
+    cg: GenerateAST,
+    node: Node | None,
+    value: torch.Tensor,
+    dim: int,
+    *,
+    strict: bool = False,
+) -> str:
+    # The inserted dim of a stack has a literal length. Take its
+    # position from the consuming store, even if the enclosing tile is
+    # just as long. The stack may be emitted before the store's iota.
+    size = value.shape[dim]
+    env = CompileEnvironment.current()
+    if (
+        node is not None
+        and isinstance(size, int)
+        and size > 1
+        and node.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.stack.default
+        )
+        and (lanes := cute_free_arange_lanes(cg)).is_stack_dim(node, dim)
+    ):
+        if (block := lanes.block(node, dim)) is not None:
+            if (coord := _get_block_local_coord(cg, block)) is not None:
+                return coord
+        elif (root := lanes.root(node, dim)) is not None:
+            block = env.resolve_block_id(size)
+            if block is None:
+                block = lanes.padded_block(cg, node, dim, size)
+            if (
+                block is not None
+                and not lanes.beside(node, block, dim)
+                and cg.active_device_loops.get(block)
+            ):
+                return cg.index_var(block)
+            if (coord := allocate_arange_coord(cg, (root, size), size)) is not None:
+                return coord
+    return _get_dim_local_coord(cg, value, dim, strict=strict)
+
+
+def _current_flat_index_for_value(
+    ctx: LoweringContext, value: torch.Tensor, node: Node | None = None
+) -> str:
     cg = cast("GenerateAST", ctx.cg)
     env = CompileEnvironment.current()
     config = cg.device_function.config
     shape = _get_tile_shape(value, env, config)
-    coords = [_get_dim_local_coord(cg, value, i) for i in range(len(shape))]
+    coords = [_shape_chain_coord(cg, node, value, i) for i in range(len(shape))]
     return _flat_index_from_coords(coords, shape)
 
 
@@ -1172,7 +1216,7 @@ def resolve_cute_shape_chain_value(
         resolved = ctx.env.get(node)
         return resolved if isinstance(resolved, ast.AST) else None
     return _resolve_shape_chain_expr(
-        ctx, node, _current_flat_index_for_value(ctx, value)
+        ctx, node, _current_flat_index_for_value(ctx, value, node)
     )
 
 
@@ -1868,7 +1912,7 @@ def codegen_cute_reshape(ctx: LoweringContext, node: Node) -> object:
         return CuteShapeChainView(node)
     if isinstance(source_node, Node):
         output_coords = [
-            _get_dim_local_coord(ctx.cg, output_val, i)
+            _shape_chain_coord(ctx.cg, node, output_val, i)
             for i in range(len(output_shape))
         ]
         output_flat = _flat_index_from_coords(output_coords, output_shape)
@@ -2004,7 +2048,7 @@ def codegen_cute_permute(ctx: LoweringContext, node: Node) -> object:
             output_val, CompileEnvironment.current(), ctx.cg.device_function.config
         )
         output_coords = [
-            _get_dim_local_coord(ctx.cg, output_val, i, strict=True)
+            _shape_chain_coord(ctx.cg, node, output_val, i, strict=True)
             for i in range(len(output_shape))
         ]
         output_flat = _flat_index_from_coords(output_coords, output_shape)

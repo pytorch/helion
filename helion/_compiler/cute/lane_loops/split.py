@@ -1948,16 +1948,13 @@ def _split_one_lane_loop(
             continue
         # A consumer that is a loop with stores of its own, the sweep of a row
         # rolled into chunks, guards each of them (``_guard_loop_stores``).
-        nest = (
-            None
-            if i in varying_indices
-            else _guard_loop_stores(
-                s,
-                markers,
-                marker_dependencies,
-                thread_axes_before.get(id(s), thread_axis_names),
-                scalar_defs_before.get(id(s), {}),
-            )
+        nest = _guard_loop_stores(
+            s,
+            markers,
+            marker_dependencies,
+            thread_axes_before.get(id(s), thread_axis_names),
+            scalar_defs_before.get(id(s), {}),
+            lane_varying=i in varying_indices,
         )
         # Thread-private carry hand-backs (``next.append(v)``) from
         # ``_lane_carry_nest`` that read a lane reduction stay in the consume
@@ -3450,48 +3447,53 @@ def _appends_to_own_list(stmt: ast.AST, definitions: Mapping[str, ast.AST]) -> b
     return False
 
 
-def _indexes_by_a_static_size() -> bool:
-    """Whether an index tensor of the kernel has a dim whose size is no block's::
+def _has_unproven_static_index() -> bool:
+    """Keep lane splitting conservative on static index dims without a mask.
 
-        for r in hl.tile(rows):
-            at = r.index[None, :, None] + rows * s.index[:, None, None]
-            v = flat[hl.arange(96) + 128 * at]  # [s, r, 96]
-            z = v - v.sum(-1, keepdim=True)
-            out[s, r, :] = z - z.sum(-1, keepdim=True)
-            acc = acc + z.sum(1)
-
-    A row can run on more lanes than it has elements.  An access finds the mask that
-    leaves the others out by the sizes in its index: a slice has the size of the sum's
-    block, but the 96 is a plain number here.  With 32 threads of 8 lanes::
-
-        v = (flat.iterator + v_5 * ...).load() if v_5 < 1920 else Float32(0)
-        sum_1_lane_acc = sum_1_lane_acc + v
-
-    The sum has no mask of its own, since a load gives 0 past a row, and adds what lies
-    there.  A store can write there (``KNOWN_GAPS.md``,
-    ``cute-row-at-an-index-of-static-size-without-its-mask``).
-
-    The number of lanes would not tell the rows that fill them: where no slice has the
-    row's length, ``hl.full([100], 1)`` is a row of 128 for the sum too."""
+    A row of a tile at an explicit range takes the mask of its reduction
+    block. A load of a replicated address instead keeps the reduction's
+    own mask. Neither proof applies to an entirely static shape, which may
+    already have lost its logical size to power-of-two padding.
+    """
     from ....language.atomic_ops import ATOMIC_OPS
     from ....language.memory_ops import load
     from ....language.memory_ops import store
+    from ..aten_lowering import _cute_ranges_along
+    from ..memory_ops import _cute_constant_along
 
     try:
         graphs = HostFunction.current().device_ir.graphs
     except NoCurrentFunction:
-        # Statements without a kernel: nothing shows that they have none.
         return True
     env = CompileEnvironment.current()
+
+    def proven(node: torch.fx.Node, index: torch.fx.Node, value: torch.Tensor) -> bool:
+        for dim, size in enumerate(value.shape):
+            if env.get_block_id(size) is not None or env.known_equal(size, 1):
+                continue
+            if not (
+                isinstance(size, int)
+                and env.resolve_block_id(size) is not None
+                and any(env.get_block_id(n) is not None for n in value.shape)
+            ):
+                return False
+            if node.target is load and _cute_constant_along(index, dim):
+                continue
+            if not any(
+                isinstance(source.args[0], int) and source.args[0] == size
+                for source in _cute_ranges_along(index, dim)
+            ):
+                return False
+        return True
+
     return any(
-        env.get_block_id(size) is None and not env.known_equal(size, 1)
+        not proven(node, index, value)
         for info in graphs
         for node in info.graph.nodes
         if node.target in (load, store) or node.target in ATOMIC_OPS
         for index in cast("Sequence[object]", node.args[1])
         if isinstance(index, torch.fx.Node)
         and isinstance(value := index.meta["val"], torch.Tensor)
-        for size in value.shape
     )
 
 
@@ -3671,7 +3673,7 @@ def _split_dependent_lane_reductions(
         if _appends_to_own_list(stmt, scalar_defs_before.get(id(stmt), {}))
         and _lane_carry_slice(body, index, markers, rename_groups) is not None
     }
-    if hand_backs and _indexes_by_a_static_size():
+    if hand_backs and _has_unproven_static_index():
         # No thread owns these calls below then, and the config is refused.
         hand_backs = set()
     varying_indices = {
@@ -3704,7 +3706,7 @@ def _split_dependent_lane_reductions(
             thread_axes_before.get(id(stmt), thread_axis_names),
             scalar_defs_before.get(id(stmt), {}),
         )
-        nest = None if lane_varying_stmt else _guard_loop_stores(stmt, *facts)
+        nest = _guard_loop_stores(stmt, *facts, lane_varying=lane_varying_stmt)
         cloned = (
             deep_clone(nest)
             if nest is not None

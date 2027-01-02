@@ -27,6 +27,7 @@ from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_fragment_simulator import simulate_independent_fragment
+from helion._testing.cute_thread_model import execute_thread_program
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 
@@ -921,3 +922,175 @@ def test_affine_store_positions_take_the_coordinate_type(
                 helion.Config(block_sizes=block_sizes)
             )
         assert _AFFINE_COORDINATE.findall(code) == [expected] * count, index_dtype
+
+
+def _range_to_slice(w: torch.Tensor) -> torch.Tensor:
+    second = torch.empty_like(w)
+    for tile in hl.tile(w.size(0)):
+        second[tile, :] = w[tile, hl.arange(2)] * 2
+    return second
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_range_load_uses_the_store_slice_coordinate(static: bool) -> None:
+    w = torch.arange(1.0, 7.0).view(3, 2)
+    kernel = helion.kernel(_range_to_slice, backend="cute", static_shapes=static)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (w,))
+        for block in (1, 4):
+            code = bound.to_code(helion.Config(block_sizes=[block]))
+            for reverse in (False, True):
+                result, writes, _ = execute_thread_program(
+                    code, (w,), reverse_ctas=reverse
+                )
+                torch.testing.assert_close(result, w * 2)
+                assert len(writes) == w.numel() and all(
+                    len(v) == 1 for v in writes.values()
+                )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_range_to_symbolic_slice_cuda() -> None:
+    w = torch.arange(1.0, 7.0, device=CUDA_DEVICE).view(3, 2)
+    kernel = helion.kernel(
+        _range_to_slice,
+        backend="cute",
+        static_shapes=False,
+        config=helion.Config(block_sizes=[1]),
+    )
+    torch.testing.assert_close(kernel(w), w * 2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_at_static_index(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    out = torch.empty([7], dtype=x.dtype, device=x.device)
+    for i in hl.tile(7):
+        base = 64 * i.index[:, None]
+        if form == "reverse":
+            v = x[47 - hl.arange(48).view(1, 48) + base]
+            out[i] = (v * 2).mean(-1)
+        elif form == "fill":
+            out[i] = x[hl.full([i, 6], 2, dtype=torch.int32)].sum(-1)
+        elif form == "permuted":
+            index = hl.full([6, i], 2, dtype=torch.int32).permute(1, 0)
+            out[i] = x[index].sum(-1)
+        elif form == "conditional":
+            index = hl.full([i, 6], 2, dtype=torch.int32)
+            if x[0] > 0:
+                index = index + 1
+            out[i] = x[index].sum(-1)
+        elif form == "expand":
+            v = x[base.expand(i.block_size, 48)]
+            out[i] = (v * v).sum(-1)
+        else:
+            out[i] = x[hl.arange(48) + base].sum(-1)
+    return out
+
+
+@pytest.mark.parametrize(
+    "form", ["forward", "reverse", "fill", "permuted", "conditional", "expand"]
+)
+def test_static_index_masks_the_row(form: str) -> None:
+    # Reverse would read before x on the first row if any padding lane ran.
+    x = torch.arange(1.0, 449.0)
+    args = (x, form)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_sum_at_static_index, args)
+        code = bound.to_code(bound.config_spec.default_config())
+        result = execute_thread_program(code, args).result
+        rows = x.view(7, 64)
+        expected = {
+            "forward": rows[:, :48].sum(-1),
+            "reverse": (rows[:, :48] * 2).mean(-1),
+            "fill": x[2].expand(7) * 6,
+            "permuted": x[2].expand(7) * 6,
+            "conditional": x[3].expand(7) * 6,
+            "expand": rows[:, 0].square() * 48,
+        }[form]
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        if form == "expand":
+            code = bound.to_code(helion.Config(block_sizes=[1], reduction_loops=[32]))
+            assert "for roffset_" in code
+            torch.testing.assert_close(
+                execute_thread_program(code, args).result, expected
+            )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_at_loaded_index(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([7], dtype=x.dtype, device=x.device)
+    for i in hl.tile(7):
+        at = 47 - hl.arange(48) + 64 * i.index[:, None]
+        out[i] = x[index[at]].sum(-1)
+    return out
+
+
+def test_row_mask_reaches_the_load_at_a_loaded_index() -> None:
+    # The first gather gives zero on padded lanes, but x[0] is nonzero.
+    x = torch.arange(1.0, 449.0)
+    args = (x, torch.arange(448, dtype=torch.int32))
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        code = cpu_bind(_sum_at_loaded_index, args).to_code(
+            helion.Config(block_sizes=[4])
+        )
+    actual = execute_thread_program(code, args).result
+    torch.testing.assert_close(actual, x.view(7, 64)[:, :48].sum(-1))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_after_index_loop(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for rows in hl.tile(x.size(0)):
+        acc = hl.zeros([rows, 12], dtype=x.dtype)
+        for offset in hl.grid(2):
+            acc = acc + x[rows, hl.arange(12) + offset]
+        out[rows] = acc.sum(-1)
+    return out
+
+
+def test_range_load_is_masked_before_the_reduction_loop() -> None:
+    x = torch.arange(1.0, 449.0).view(7, 64)
+    with cpu_render_target():
+        code = cpu_bind(_sum_after_index_loop, (x,)).to_code(
+            helion.Config(block_sizes=[8], num_threads=[8, 16], reduction_loops=[16])
+        )
+    assert code.index(".load()") < code.index("for roffset_")
+    actual = execute_thread_program(code, (x,)).result
+    torch.testing.assert_close(actual, (x[:, :12] + x[:, 1:13]).sum(-1))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_columns_first(x: torch.Tensor, flat: torch.Tensor) -> None:
+    splits, rows, width = x.shape
+    for i in hl.tile(splits):
+        for j in hl.tile(rows):
+            row = j.index[None, None, :] + rows * i.index[None, :, None]
+            at = splits * rows * hl.arange(width).unsqueeze(1).unsqueeze(2) + row
+            flat[at] = x[i, j, :].permute(2, 0, 1)
+
+
+def test_static_index_before_a_partial_tile_of_the_same_extent() -> None:
+    x = torch.arange(34 * 3 * 34, dtype=torch.float32).view(34, 3, 34)
+    buf = torch.full((64 * 3 * 34 + 2,), -1.0)
+    args = x, buf[1 : 1 + x.numel()]
+    with cpu_render_target():
+        code = cpu_bind(_store_columns_first, args).to_code(
+            helion.Config(block_sizes=[4, 1])
+        )
+    run = execute_thread_program(code, args)
+    expected = torch.full_like(buf, -1)
+    expected[1 : 1 + x.numel()] = x.permute(2, 0, 1).flatten()
+    torch.testing.assert_close(buf, expected)
+    assert len(run.stored) == x.numel() and all(
+        len(v) == 1 for v in run.stored.values()
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sum_at_static_index_cuda() -> None:
+    x = torch.arange(1.0, 449.0, device=CUDA_DEVICE)
+    torch.testing.assert_close(
+        _sum_at_static_index(x, "forward"), x.view(7, 64)[:, :48].sum(-1)
+    )

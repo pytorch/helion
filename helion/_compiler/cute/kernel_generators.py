@@ -44,7 +44,7 @@ from .lane_loops.barriers import LaterBarriersRefused
 from .lane_loops.barriers import MasksBesideDimsRefused
 from .lane_loops.row_copies import LanesTurned
 from .lane_loops.row_copies import ScanViewsUnplaced
-from .lane_loops.split import _indexes_by_a_static_size
+from .lane_loops.split import _has_unproven_static_index
 from .loop_launch_config import CONFIGS_KEY as LOOP_CONFIGS_KEY
 from .loop_launch_config import one_launch_config
 from .packet_scans import PacketScanRefused
@@ -701,21 +701,10 @@ class CuteRegeneration(RetryPolicy):
     ) -> ast.Module:
         """``generate()``, but refused where only the purity of torch.fmax, torch.fmin
         or the exact GELU (``DOUBTED_HELPERS``) gets a kernel through that indexes by a
-        static size.
+        static size whose padding is not known to be masked. The split
+        of a lane loop could otherwise let a sum add what lies past a row.
 
-        The split of a lane loop would let such a row's sum add what lies past the row
-        (``KNOWN_GAPS.md``, ``cute-row-at-an-index-of-static-size-without-its-mask``).
-        With 34 values on 32 threads of 2 lanes::
-
-            v = flat[hl.arange(34) + 64 * row]
-            out[s, r, :] = v - v.sum(-1, keepdim=True)
-            acc = acc + torch.fmax(v, 0.5 * v).sum(1)
-
-            for lane in range_constexpr(2):
-                v = (flat.iterator + thread_idx()[0] * 2 + lane + ...).load()
-                sum_1_lane_acc = sum_1_lane_acc + v
-
-        It refuses this loop if the call of the helper has unknown effects for it.  So
+        The split refuses a loop if the call of the helper has unknown effects for it.  So
         the kernel is generated that way first, only to see if it is refused.  The code
         is that of a second generation, in which the helpers are pure, since the first
         one can place a store otherwise and be wrong for it.  Without a proof that asks
@@ -724,7 +713,7 @@ class CuteRegeneration(RetryPolicy):
             # A part of a kernel that is judged as a whole.
             return self._run_without_refused_packets(generate)
         with func:
-            if not _indexes_by_a_static_size():
+            if not _has_unproven_static_index():
                 return self._run_without_refused_packets(generate)
         doubt = HelperDoubt()
         token = HELPER_DOUBT.set(doubt)

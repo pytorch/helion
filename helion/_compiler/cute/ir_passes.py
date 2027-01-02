@@ -315,6 +315,58 @@ def canonicalize_traced_graphs_pass(
         promote_cute_root_graph_host_tensors(device_ir.graphs, promotions)
 
 
+def keep_invariant_row_masks_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Require a lane bound before inferring zeros past a static row.
+
+    A load from a replicated address can precede the reduction loop.
+    Keep the reduction's mask unless the index has its own range along
+    that dim. This covers a fill even across a branch or loop, where
+    local inspection of the load cannot prove that it is uniform.
+    """
+    from ...language.memory_ops import load
+    from ..node_masking import LaneReads
+    from ..node_masking import skip_copies
+    from .aten_lowering import _cute_ranges_along
+
+    env = CompileEnvironment.current()
+    reads: LaneReads | None = None
+
+    def has_range(entry: torch.fx.Node, dim: int) -> bool:
+        # A loop-invariant index can be computed outside the loop that
+        # loads through it. A carry, in contrast, may hold a fill on the
+        # next iteration even when its initial value contains a range.
+        nonlocal reads
+        source = skip_copies(entry)
+        while isinstance(source, torch.fx.Node) and source.op == "placeholder":
+            if reads is None:
+                reads = LaneReads(device_ir.graphs)
+            inputs = reads.read_inputs(source, while_condition_updates=True)
+            if len(inputs) != 1:
+                return False
+            source = skip_copies(inputs[0])
+        return isinstance(source, torch.fx.Node) and bool(
+            _cute_ranges_along(source, dim)
+        )
+
+    for info in device_ir.graphs:
+        for node in info.graph.find_nodes(op="call_function", target=load):
+            index = node.args[1]
+            assert isinstance(index, (list, tuple))
+            if any(
+                isinstance(size, int)
+                and size > 1
+                and env.resolve_block_id(size) is not None
+                and not has_range(entry, dim)
+                for entry in index
+                if isinstance(entry, torch.fx.Node)
+                and isinstance(value := entry.meta.get("val"), torch.Tensor)
+                for dim, size in enumerate(value.shape)
+            ):
+                node.meta["masked_value"] = None
+
+
 def multiply_int8_exactly_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
@@ -1188,7 +1240,10 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
         select_random_stream_pass,
     ),
     DeviceIRStage.BEFORE_GRAPH_LOWERINGS: (canonicalize_traced_graphs_pass,),
-    DeviceIRStage.AFTER_GRAPH_LOWERINGS: (multiply_int8_exactly_pass,),
+    DeviceIRStage.AFTER_GRAPH_LOWERINGS: (
+        multiply_int8_exactly_pass,
+        keep_invariant_row_masks_pass,
+    ),
     DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING: (
         key_host_values_pass,
         promote_partitioned_outputs_pass,

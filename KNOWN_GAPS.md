@@ -250,6 +250,36 @@ inputs with two seeds, six element layouts and three loop layouts.
   range compile to, in
   `test/test_cute_selection_network.py::test_topk_store_keeps_its_code_where_no_thread_has_an_unplaced_flag`.
 
+## cute-runtime-square-outgrows-the-tile
+
+- Area: CuTe, two equal slices and a width computed on the host
+  with `static_shapes=False`.
+- What is wrong: Bind at `x.shape == (2, 3)`, then run the same
+  generated wrapper at `(2, 6)`. In the CPU thread model only 36 of
+  72 elements are written. The two squares should contain 4 and 2.
+
+  ```python
+  w = max(x.shape, (1, 2))[1]
+  values = x.new_ones((w,))
+  out = x.new_zeros((2, w, w))
+  for a, b in hl.tile([2, w], block_size=[1, 4]):
+      if a.id == b.id:
+          out[a, :, :] = values[b].sum()
+  ```
+
+- Since: Reproduced on main at `003ebefee` and `5419b83c6`.
+- Why deferred: The sampled width does not bound later calls.
+  With a tile of 8, `out[a, :, :] = values[a, :, b]` for a tensor of
+  the output shape works at 3 and 6. Guarding the sampled bucket of
+  4 rejects 6. Refusing the borrowed tile gives a shape mismatch
+  at 3. Even guarding the tile width of 8 rejects a valid call at 9
+  when a device flag skips that assignment. The compiler needs to
+  separate broadcasts from tiled values and masks through views
+  and pointer-table rewrites, allocate independent coordinates for
+  the former and check the latter where the assignment runs. A
+  thread partition also needs to survive reduction owner selection.
+- Pinned by: none.
+
 ## cute-top-1-into-memory-that-another-access-may-touch
 
 - Area: CuTe backend, a `torch.topk` with `k = 1` whose output is stored into
@@ -290,15 +320,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   another tile whose index is loaded or has a scalar behind it, as in
   `out[row, order[column]] = value` and `out[row, column, 0] = value`.) A
   store through a stack tensor has no guard for that lane, and the others
-  store 0. In all other kernels every column is filled, unless the store goes
-  wrong with any value, also with a number, as with static shapes beside an
-  `hl.arange` and a slice of its length
-  (cute-free-range-matched-to-a-tile-by-size). One such form has no entry of
-  its own: an index that is loaded over a slice has the lanes of another slice
-  of its length. So
-  `hl.store(out, [slice(None), row.index[:, None], cols[:]], value)`, with as
-  many planes in `out` as elements in `cols`, stores `out[i, row, cols[i]]`
-  only. With `x`, `y` and `out` of 16 x 8, on an H100 at the default config:
+  store 0. This example uses 16 × 8 tensors for `x`, `y` and `out` on an
+  H100 at the default config.
 
   ```python
   for row in hl.tile(x.size(0)):
@@ -646,33 +669,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   and the stores of other threads
   (`cute-static-shapes-leave-overlapping-arguments-unordered`). A fix needs call
   checks like `_standalone_validate_aliases`.
-- Pinned by: none.
-
-## cute-free-range-load-stored-along-a-symbolic-slice
-
-- Area: CuTe thread axis of a free `hl.arange` (`_cute_iota_expr`),
-  whose loaded value is stored along a full slice of symbolic size.
-- What is wrong: With symbolic shapes the range gets another thread axis
-  than the store's slice, which renders as `thread_idx()[0]`. With `w`
-  and `second` of 3 x 2, 3 of 6 elements differ from eager.
-
-  ```python
-  for tile in hl.tile(w.size(0)):
-      second[tile, :] = w[tile, hl.arange(2)] * 2
-  ```
-
-  For `w = [[1, 2], [3, 4], [5, 6]]` eager gives
-  `[[2, 4], [6, 8], [10, 12]]`. At `block_sizes=[1]` two threads race
-  with unequal values. A CPU thread model gives
-  `[[4, 4], [8, 8], [12, 12]]` and a B200 gave
-  `[[2, 2], [6, 6], [10, 10]]` in each of 20 launches. At the default
-  block size of 4 there is no race, and both the model and a B200 give
-  `[[2, 2], [6, 6], [12, 12]]`. Static shapes are right at both configs.
-- Since: on `main` when this entry was added.
-- Why deferred: A range's lane is chosen where it is lowered, before the
-  store is known. Extending `FreeArangeLanes` moves free ranges of
-  working kernels to other thread axes, which needs device timing
-  measurements.
 - Pinned by: none.
 
 ## refused-cached-winner-outside-bound-autotune
@@ -3187,57 +3183,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test/test_cute_fragment_reduced_rows.py::test_the_squared_deviations_of_twelve_lanes`
   holds the computed fragment, which is right).
 
-## cute-free-range-matched-to-a-tile-by-size
-
-- Area: CuTe placement of a free `hl.arange` without a dedicated lane.
-- What is wrong: `_cute_iota_expr` matches by size or divisibility.
-  An unrelated tile or slice then shares the range's coordinate, so
-  writes land on a diagonal. The following results come from running
-  rendered code thread by thread on CPU at a2f18c2d0.
-
-  ```python
-  for tile in hl.tile(src.size(0)):
-      value = src[tile, 0][:, None].expand(tile.block_size, 4)
-      hl.store(out, [idx[tile], 1, hl.arange(4)], value)
-  ```
-
-  With 16 rows, 48 of 64 writes are wrong for blocks of 4, 8 or 16.
-  Blocks of 1 or 2 and a full slice in place of the range work.
-
-  ```python
-  for tile in hl.tile(m):
-      index = rows[tile]
-      fill = hl.full([tile], 3.0, dtype=w.dtype)
-      value = fill[:, None].expand(index.size(0), 4)
-      hl.store(out, [index, tile.index, hl.arange(4)], value)
-  ```
-
-  For 10 rows and the same three failing block sizes, 108, 204 and 300
-  elements differ from a loop over the tile.
-
-  ```python
-  for tile in hl.tile(m):
-      index = rows[tile]
-      fill = hl.full([tile], 3.0, dtype=data.dtype)
-      value = fill[:, None, None].expand(index.size(0), 3, 1)
-      hl.store(out, [index, tile.index, slice(None), hl.arange(3)], value)
-  ```
-
-  With a three-element slice and a three-element range, even a block of
-  1 misses 66 of 2,178 elements on the 11 × 22 × 3 × 3 output.
-
-  ```python
-  hl.store(out, [idx[tile], tile.begin, hl.arange(4)], value)
-  ```
-
-  Using `tile.begin` or `tile.id` in the first store also misplaces the
-  range at blocks of 4, 8 or 16.
-- Since: on `main` when this entry was added.
-- Why deferred: Size cannot establish whether a range runs along the
-  block or across it. Extending `FreeArangeLanes` to follow each value
-  dimension changes thread placement in working kernels too.
-- Pinned by: none.
-
 ## cute-range-takes-the-bound-of-another-branch
 
 - Area: CuTe backend, loads and stores along a free `hl.arange`
@@ -3279,126 +3224,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   loops. A draft of that changes the code of one in seven configs of random
   kernels, so it needs measurements of its own.
 - Pinned by: none.
-
-## cute-free-ranges-met-through-a-value-on-two-thread-axes
-
-- Area: CuTe backend, thread axis of free `hl.arange` nodes outside the
-  lane model (`_cute_iota_expr`, `_cute_free_arange_axis_expr`), at
-  block sizes where a free range gets an axis of its own.
-- What is wrong: A free range gets its axis by the key of its first use
-  as an index (`cute_free_arange_indexed_dim_key`). Two ranges that must
-  share one coordinate do so only when those keys happen to be equal.
-
-  ```python
-  for tile in hl.tile(data.size(0)):
-      rows = hl.arange(8).unsqueeze(1)
-      cols = hl.arange(4)
-      shifted_rows = rows + hl.load(offsets, [hl.arange(4)])
-      value = hl.load(data, [tile, shifted_rows, cols])
-      hl.store(out, [tile, slice(None), cols], value)
-  ```
-
-  With `data` 10 x 9 x 4 and `out` 10 x 8 x 4, the two ranges render as
-  `thread_idx()[2]` and `thread_idx()[1]`, and 160 of 320 elements
-  differ from eager at blocks of 1 and 2. A stored value loaded through
-  another range fails alike when a loop carries it.
-
-  ```python
-  for row in hl.tile(x.size(0)):
-      acc = hl.zeros([3], dtype=x.dtype)
-      for _ in hl.grid(2):
-          acc = acc + src[hl.arange(3)]
-      out3[hl.arange(3), row] = acc[:, None] + x[row, 0][None, :]
-  ```
-
-  With `x` 6 x 4, the load's range renders at `thread_idx()[1]` and the
-  store's at `thread_idx()[2]`, and 12 of 18 elements differ from eager
-  at the default config and at blocks of 1, 2, 4 and 8.
-  `_loaded_row_beside_a_view` at a block of 1 differs in 30 of 800
-  elements. All three are CPU renders run thread by thread, not run on
-  a device.
-- Since: on `main` when this entry was added.
-- Why deferred: Each range's coordinate is decided when it is lowered
-  and recorded nowhere, so a refusal cannot tell these kernels from
-  their right twins. The fix plans the placement of all free ranges of
-  a kernel before any is emitted, which changes axes in kernels that
-  compile today.
-- Pinned by: `test/test_cute_paired_free_ranges.py::
-  test_a_range_that_reaches_the_index_through_a_value_is_no_partner`
-  and `test_an_index_that_varies_with_the_same_range_is_no_partner`
-  hold the right twins of the first kernel, and
-  `test_ranges_that_meet_through_a_value_joined_with_a_fill_share_an_axis`
-  those of the loop-carried one. `test/test_cute_repeated_block_ids.py::
-  test_a_broadcast_store_of_loaded_columns_outside_the_lane_model_is_refused`
-  pins the refusal of `_loaded_row_beside_a_view` above a block of one
-  element. The first kernel, the loop-carried one and the block of 1
-  are pinned by none.
-
-## cute-row-at-an-index-of-static-size-without-its-mask
-
-- Area: CuTe loads and stores of a row at an index tensor in which the row's
-  dim has a static size, with sums and means of the loaded row, and of what is
-  0 where the load is (`v * 2`, `v - w`, `v * w`). Such an index has an
-  `hl.arange` that broadcasts, `view` or `unsqueeze` of one, `hl.full([i, 6], 2)`
-  of a tile `i` and fewer than 16 columns, or one address that `expand` spreads
-  over the row. (A shape of numbers alone is padded as a whole:
-  `padded-static-extent-typed-as-its-lane-count`.) A range in an index of one
-  dim is affected where a sum in chunks (`reduction_loops`) stands behind the
-  loop that loads the row. The default config and searched ones. The code of the
-  staged schedules (`resident_reductions.py`) runs no lane past a row and is
-  right, but a config that names one gets the ordinary code where the row has one
-  element a thread.
-- What is wrong: A row can run on more lanes than it has elements. The sum
-  leaves its own mask out, because a load gives 0 in the lanes past the row.
-  But the load finds the row's mask by the sizes in its index
-  (`_cute_combined_mask`, `helion/_compiler/cute/emitters/memory_access.py`):
-  a slice has the size of the sum's block, a static size is only a number, and
-  a range is looked for behind an index of one dim (`cute_arange_index_source`).
-  So these lanes load what lies at their address, and the sum adds it.
-
-  ```python
-  for i in hl.tile(7):
-      out[i] = x[hl.arange(48) + 64 * i.index[:, None]].sum(-1)
-  ```
-
-  With 448 values `x` = 1, 2, 3, ... the first sum is 2080 for 1176 on a GB300
-  (`main` 18fd45b6e, default config). It is right with `hl.arange(48)[None, :]`,
-  whose dim gets the size of the block, with `.amax(-1)`, and on Triton. The
-  address is checked at its upper end only: where the range is subtracted, the
-  lanes past it can read in front of `x`.
-
-  A store takes the mask of the first block of that length that has one and that
-  no dim before has taken. If the range's dim comes ahead of a tile's as long,
-  whose last part is not full, that is the tile's mask, and the lanes past the row
-  store too:
-
-  ```python
-  at = splits * rows * hl.arange(34).unsqueeze(1).unsqueeze(2) + row
-  flat[at] = t.permute(2, 0, 1)  # t is [s, r, 34], row [1, s, r]
-  ```
-
-  With 34 splits, 4 of them a tile, and rows on 64 threads, 3,060 elements behind
-  `flat` were written on a GB300 (`main` d8314c0eb). The `hl.full` and the sum in
-  chunks were run on a CPU model of the threads only.
-
-  In the ordinary schedule, where a thread holds several columns of a row, a
-  column sum beside sums that depend on each other is refused if a load, store or
-  atomic of the kernel has an index tensor with a dim of static size other than 1
-  (`_indexes_by_a_static_size`, `helion/_compiler/cute/lane_loops/split.py`). So is
-  every loop of such a kernel that gets through the split of a lane loop only because
-  `torch.fmax` and `torch.fmin` of FP32 and the exact GELU are pure
-  (`CuteRegeneration.run`, `helion/_compiler/cute/kernel_generators.py`). With
-  `torch.maximum` in their place it compiles, and its sum can be wrong.
-- Since: present on `main` when listed.
-- Why deferred: A mask by the size alone is not enough. It has to hold for the
-  lanes of a rolled sum, whose loop is not open at the load. An index of one
-  address for all lanes takes none, so that a value that is the same in every
-  thread stays so, and its sum has to keep a mask of its own instead. And a
-  range has to be followed through views and loads. That changes the generated
-  code of loads that are right today, whose times have to be measured.
-- Pinned by: none. `test_dependent_sums_decline_an_index_of_static_size` in
-  `test/test_cute_lane_carry_nest.py` and `test/test_cute_doubted_helpers.py` hold the
-  refusals.
 
 ## one-tiles-index-tensor-at-two-dims-indexes-by-block
 
@@ -6301,9 +6126,12 @@ inputs with two seeds, six element layouts and three loop layouts.
   pointer fallback for an overlapping tile with an invalid native origin.
   CuTe ordinarily checks `index < size` for a vector index or a scalar
   loaded or computed in device code, so a negative element can read or write
-  outside the tensor. (Both bounds are checked where each lane stores the one
-  output of a `torch.topk` into its own column of a tensor. Through a stack
-  tensor only `index < size` is.) When an unsigned word from a pointer-table member or
+  outside the tensor. Both bounds are checked where each lane stores the one
+  output of a `torch.topk` into its own column of a tensor. A plain store
+  also checks both bounds when it loops over a slice because a tensor
+  index takes that slice's lanes, even beside slices of other lengths.
+  Through a stack tensor only `index < size` is checked.
+  When an unsigned word from a pointer-table member or
   a widened integer half of a virtual unbind can change a subsequent
   computation, CuTe checks both bounds of unproved tensor coordinates in
   their logical integer width. A partial tile still checks its active lanes
@@ -6444,11 +6272,14 @@ inputs with two seeds, six element layouts and three loop layouts.
   code, where eager PyTorch raises. It adds a mask or check to every
   indexed load and store of every backend, changing generated code and
   timing.
-- Pinned by: reference mode's side only (no test holds the compiled store),
-  in
+- Pinned by: reference mode's side in
   `test/test_ref_eager.py::TestRefEagerMisc::test_store_leaves_out_index_elements_out_of_range`
   and `test_singleton_tile_load_does_not_expand_explicit_coordinates`
-  in the same class;
+  in the same class. The bounds beside a loaded column index are checked
+  in the CuTe thread model by
+  `test_sliced_column_index_and_plane_have_independent_positions` and
+  `test_loaded_index_is_bounded_beside_unequal_slices` in
+  `test/test_cute_full_slice_store.py`. Other cases include
   the placed worklist's rows in
   `test/test_cute_grouped_row_placement.py::test_placed_rows_are_the_rows_of_the_source`;
   the wrapped flat index in
@@ -12553,28 +12384,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test/test_rolled_reduction_stores.py::test_a_row_that_stays_whole_ignores_its_chunk`,
   `::test_two_rows_stay_as_they_were_with_dynamic_shapes`,
   `::test_a_wider_row_stays_whole_if_its_loop_may_compute_something_else`.
-
-## cute-stack-takes-one-member-beside-as-many-rows
-
-- Area: the CuTe backend's lowering of `torch.stack` (`cute/cute_reshape.py`), for a
-  stack along a row in a tile of as many rows as the stack has members.
-- What is wrong: each column takes the member of its own place. The place is looked
-  up by the length of the stack among all blocks, and the tile has that length too.
-  So no thread is taken for it, and every column gets the first member:
-
-  ```
-  for r in hl.tile(x.size(0)):
-      p[r, :] = torch.stack([x[r, 3], x[r, 2], x[r, 1], x[r, 0]], dim=1)
-  ```
-
-  With 4 x 4 of fp32, 12 of the 16 elements of `p` are wrong at the default config,
-  with 8 members and rows 56 of 64, with 16 of each 240 of 256 (GB300, `main` at
-  c7a9c07a9). With 3 or 32 rows it is right.
-- Since: on `main` when the entry was added.
-- Why deferred: the place in the stack has to follow the row that the store writes,
-  which the lowering of the stack does not see. That needs a coordinate that the two
-  share, as ranges have one.
-- Pinned by: none.
 
 ## tril-counts-rows-from-the-start-of-its-tile
 
