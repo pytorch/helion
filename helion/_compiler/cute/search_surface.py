@@ -1222,6 +1222,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import batched_ab_tma_provable
         from .cute_mma import dual_b_base_aligned_provable
         from .cute_mma import hier_k_max_bk
+        from .cute_mma import operands_tma_provable
         from .cute_mma import tcgen05_fragment_epilogue_search_plan
         from .cute_mma import tcgen05_member_major
         from .cute_mma import tcgen05_member_major_offered
@@ -1627,8 +1628,25 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             candidate: _CuteMmaNode,
             lhs: torch.Tensor,
             rhs: torch.Tensor,
+            node: torch.fx.Node,
             flags: tuple[bool, bool],
         ) -> _CuteTcgen05SearchPlanningResult:
+            alone = (
+                len(mma_candidates) == 1
+                and candidate.staged_epilogue is None
+                and not device_ir.noncanonical_task_origin_block_ids
+            )
+            copied = bool(config_spec.tcgen05.precopies)
+            stored_as_it_is = (
+                alone
+                and not flat_only
+                and not device_if
+                and not candidate.member_chains
+                and candidate.dual_b is None
+                and candidate.operands.prologue is None
+                and _cute_tcgen05_epilogue_operands(device_ir, node) == "none"
+                and _cute_tcgen05_radix_store(device_ir, node) is None
+            )
             return _plan_cute_tcgen05_search_candidate(
                 lhs,
                 rhs,
@@ -1696,11 +1714,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 simt_gemv_b_cast=simt_gemv_prologue_b_cast_facts(candidate.operands),
                 single_row_family=single_row_family,
                 host_layouts_bound=host_layouts_bound,
-                alone=(
-                    len(mma_candidates) == 1
-                    and candidate.staged_epilogue is None
-                    and not device_ir.noncanonical_task_origin_block_ids
-                ),
+                alone=alone,
+                operands_copied=copied,
+                tma_loads=stored_as_it_is
+                and (copied or operands_tma_provable(env, candidate.operands)),
+                stored_as_it_is=stored_as_it_is,
                 allow_small_m_sibling=multi_phase_swapped,
             )
 
@@ -1719,9 +1737,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             mma_candidates[0][0], mma_candidates[0][3], device_ir.graphs
         ):
             plain_plan = (
-                plan_candidate(
-                    *mma_candidates[0][:3], small_n_flags(mma_candidates)
-                ).plan
+                plan_candidate(*mma_candidates[0], small_n_flags(mma_candidates)).plan
                 if gemm_body
                 else None
             )
@@ -1800,7 +1816,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         flags = small_n_flags(mma_candidates)
         search_candidates = []
         planning_results = []
-        for candidate, lhs, rhs, _node in mma_candidates:
+        for candidate, lhs, rhs, node in mma_candidates:
             if candidate.dual_b is not None and not dual_b_base_aligned_provable(
                 env,
                 candidate.dual_b,
@@ -1808,7 +1824,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 rhs0_tensor=candidate.operands.rhs.source_fake,
             ):
                 continue
-            planning_result = plan_candidate(candidate, lhs, rhs, flags)
+            planning_result = plan_candidate(candidate, lhs, rhs, node, flags)
             planning_results.append(planning_result)
             search_plan = planning_result.plan
             if (

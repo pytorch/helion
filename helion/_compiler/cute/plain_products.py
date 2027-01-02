@@ -47,6 +47,8 @@ from .full_slice_matmul import _Prelude
 from .full_slice_matmul import _resolve_extent
 from .full_slice_matmul import _tensor_dimension
 from .online_to_3pass import _ext_copy
+from .tcgen05.search_plan import _tensor_tma_aligned
+from .tcgen05.search_plan import tcgen05_min_n
 from .tcgen05.search_plan import tcgen05_shape_rejected
 from .tcgen05_config.knobs import _tcgen05_mma_impl_allowed
 
@@ -56,12 +58,11 @@ if TYPE_CHECKING:
     from ..host_function import HostFunction
 
 
-def _tf32_program_is_faster(m: int, n: int, k: int) -> bool:
+def _tf32_program_is_faster(m: int, n: int, k: int, *, copies: bool) -> bool:
     """Whether the tensor-core programs compute an FP32 product in less time than plain
-    loops.  They have no tile of fewer than 32 columns, start later, and compute 64 rows
-    at least; a thread of a plain loop adds up K alone, and one element of it after
-    another where K is no multiple of 16.  The best of a search on GB300, in
-    microseconds:
+    loops.  They start later, and compute 64 rows and 32 columns at least; a thread of a
+    plain loop adds up K alone, and one element of it after another where K is no multiple
+    of 16.  The best of a search on GB300, in microseconds:
 
         M x K x N              plain loops    tensor cores
           64 x   64 x   64         1.3             1.8
@@ -83,7 +84,23 @@ def _tf32_program_is_faster(m: int, n: int, k: int) -> bool:
          256 x  200 x  256        11.9             2.3
           33 x  500 x  700        12.3             3.6
          200 x  300 x   40         5.9             3.1
+
+    ``copies``: TMA loads rows of whole 16-byte packets, and needs a copy with longer rows
+    of any other operand.  The plain loops load its elements one by one, and the more of
+    them one after another the longer K is.  Without a search, with plain loops and on the
+    tensor cores:
+
+        M x N                  1000 x 8       64 x 64      256 x 256
+        K = 33                3.1    4.6     2.6    5.1    3.6    5.1
+        K = 50                3.6    4.6     4.1    5.1    5.6    5.1
+        K = 65                4.6    4.6     5.1    5.1    6.2    5.1
+        K = 82                5.1    4.6     5.6    5.1    8.2    5.1
+
+        M x K x N = 64 x 64 x 66             7.2             4.1
+                   32 x 512 x 165           41.6             4.6
     """
+    if copies:
+        return k >= (72 if k % 4 != 0 and m * n < 2**16 else 48) or m * n * k >= 2**24
     return n >= 32 and (
         m * n * k >= 2**24
         or k >= (1024 if m >= 64 else 2048)
@@ -458,37 +475,52 @@ def _is_epilogue(
     )
 
 
-def _wants_tensor_cores(a: torch.Tensor, b: torch.Tensor) -> bool:
+def _wants_tensor_cores(a: torch.Tensor, b: torch.Tensor, *, alone: bool) -> bool:
     """Whether the tcgen05 GEMM programs take the product ``a @ b``, and compute it
-    faster than plain loops."""
+    faster than plain loops.  ``alone``: each element that is stored depends on that
+    element of the product alone, and the kernel leaves its tiles and its steps along K to
+    the compiler.  Otherwise these programs have no tile that is wider than the matrix."""
     if a.dtype != b.dtype or not _tcgen05_mma_impl_allowed():
         return False
-    if a.size(-2) == 1:
+    m, n, k = a.size(-2), b.size(-1), a.size(-1)
+    if m == 1:
         # These programs compute 64 rows. Plain loops share out K instead: BF16
         # 1 x 4096 x 512 takes 4.6 us on GB300, and 5.9 us on the tensor cores.
         return False
+    tf32 = a.dtype == torch.float32
+    narrow = 1 < n < tcgen05_min_n(a.dtype, tf32=tf32)
+    if narrow and not (alone and a.ndim == 2):
+        return False
     support = mma_support.get_cute_mma_support()
-    if tf32 := a.dtype == torch.float32:
+    if tf32:
         supported = (
             support.tcgen05_tf32
             and mma_support.cute_fp32_dot_uses_tf32()
             and (
                 # (A thread of a plain loop loads a line of a for each element of K.)
                 a.stride(-1) != 1
-                or _tf32_program_is_faster(a.size(-2), b.size(-1), a.size(-1))
+                or _tf32_program_is_faster(
+                    m, n, k, copies=not all(map(_tensor_tma_aligned, (a, b)))
+                )
             )
         )
     else:
-        supported = support.tcgen05_f16bf16 and a.dtype in (
-            torch.float16,
-            torch.bfloat16,
+        supported = (
+            support.tcgen05_f16bf16
+            and a.dtype in (torch.float16, torch.bfloat16)
+            # (The programs compute 64 rows and 8 columns in any case. A thread of a
+            # plain loop adds up K alone, and one element after another if it is no
+            # multiple of 16: 64 x 6 takes 2.6 us for K = 256, and 3.6 on the tensor
+            # cores; 32.3 and 4.4 for 8192; 168 x 5 takes 19.0 and 5.0 for 222.)
+            and (not narrow or k >= (100 if k % 16 != 0 else 512))
         )
     return supported and not tcgen05_shape_rejected(
-        a.size(-2),
-        b.size(-1),
-        a.size(-1),
+        m,
+        n,
+        k,
         a.dtype,
         tf32=tf32,
+        small_n_supported=narrow,
         batch=a.size(0) if a.ndim == 3 else None,
     )
 
@@ -610,7 +642,21 @@ def write_product_for_the_mma(host: HostFunction) -> bool:
     in_order = outer[1] == axes
     has_the_form = in_order and product.accumulates and not (a.converted or b.converted)
     dot = _global_reference(hl.dot, host, local_names)
-    if has_the_form or dot is None or not _wants_tensor_cores(a.tensor, b.tensor):
+    # (Each element is stored once, and the statements around the product load nothing.)
+    stores = [
+        isinstance(node.ctx, ast.Store)
+        for item in around
+        for node in ast.walk(item)
+        if isinstance(node, ast.Subscript)
+    ]
+    alone = stores == [True] and not any(
+        _fixes_the_tiles(call) for call in (outer[0], inner[0])
+    )
+    if (
+        has_the_form
+        or dot is None
+        or not _wants_tensor_cores(a.tensor, b.tensor, alone=alone)
+    ):
         return False
     if not in_order:
         extents, target = outer[0].args[0], root.target

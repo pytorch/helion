@@ -2949,9 +2949,10 @@ def test_operands_off_tma_alignment_keep_the_pair_rules_as_written() -> None:
         as_written = _pair_code((a, b, out), 64, tcgen05_ab_stages=6)
         for code in (transposed, as_written):
             assert "tma_atom_a" not in code and "sA_mma[" in code and guard in code
-    # Over tf32 operands no persistent tcgen05 pair lowers at all, either way
-    # round: fp32 8192x32768x16 over a's rows sliced from [8192, 17] (68
-    # bytes apart); over a contiguous a the transposed pair loads both.
+    # Over tf32 operands that TMA cannot load no tcgen05 program is offered at
+    # all, either way round: fp32 8192x32768x16 over a's rows sliced from
+    # [8192, 17] (68 bytes apart); over a contiguous a the transposed pair
+    # loads both.
     support = SimpleNamespace(
         **{**vars(default_cute_mma_support()), "tcgen05_tf32": True}
     )
@@ -2962,7 +2963,7 @@ def test_operands_off_tma_alignment_keep_the_pair_rules_as_written() -> None:
         assert "tma_atom_a" in _pair_code((b.T, a.T, out.T), 16)
         a = torch.randn((8192, 17), dtype=torch.float32)[:, :16]
         for args in ((b.T, a.T, out.T), (a, b, out)):
-            with pytest.raises(BackendUnsupported, match="generic SIMT lowering"):
+            with pytest.raises(InvalidConfig, match="tcgen05-enabled CuTe matmul"):
                 _pair_code(args, 16)
 
     # So the rules that transpose onto the pairs keep such products as
@@ -3063,11 +3064,11 @@ def test_a_small_n_runs_one_zero_filled_tcgen05_tile() -> None:
         code = bound.to_code(helion.Config(block_sizes=[64, 4, 16], pid_type="flat"))
         assert "_BLOCK_SIZE_1 = 4\n_BLOCK_SIZE_2 = 16\n" in code
         assert "cute.gemm(" not in code
-    # A short K is no memory-bound GEMM: the 4-column block stays.
+    # So is it for a short K.
     a, b, out = bf16_mm_args(4, 4096, 64)
     with gb300_target(), forbid_cuda_work():
         bound = plain_mm_into._bind_isolated((b.T, a.T, out.T))
-        assert _search_range(bound, 1) == (4, 4, 4)
+        assert _search_range(bound, 1) == (4, 8, 8)
 
 
 def test_a_small_n_b_off_the_tensormap_rule_is_copied() -> None:
