@@ -100,7 +100,6 @@ from .pdl_release import generic_release_rendered
 from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
 from .reduce_call import DIRECT_COMBINES
-from .reduce_call import GROUPED_SHARED_REDUCES
 from .reduce_call import ReduceScope
 from .reduce_call import int_keyword
 from .reduction_lanes import MAX_VECTOR_ROW_LANES
@@ -519,33 +518,26 @@ def _reject_launch_unfit_for_shared_reductions(
     threads launched ``block=(16, 16, 1)``, 256 threads, for a fold over
     4096 lanes.
     """
+    from .reduction_threads import grouped_reductions
+
     threads = functools.reduce(operator.mul, dims, 1)
-    shared = GROUPED_SHARED_REDUCES | {ReduceScope.SHARED_TREE.value}
-    for statement in statements:
-        for node in ast.walk(statement):
-            if not (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in shared
-            ):
-                continue
-            span = int_keyword(node, "group_span")
-            if span is None or span <= 0:
-                continue
-            if threads % span:
-                raise exc.BackendUnsupported(
-                    "cute",
-                    f"a shared cross-warp reduction folds groups of {span} lanes "
-                    f"but the launch block {tuple(dims)} runs {threads} threads",
-                )
-            groups = int_keyword(node, "group_count")
-            if groups is not None and threads > span * groups:
-                raise exc.BackendUnsupported(
-                    "cute",
-                    f"a shared cross-warp reduction folds {groups} groups of "
-                    f"{span} lanes but the launch block {tuple(dims)} runs "
-                    f"{threads} threads",
-                )
+    for call, name, span in grouped_reductions(statements):
+        if name == ReduceScope.WARP.value:
+            continue
+        if threads % span:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"a shared cross-warp reduction folds groups of {span} lanes "
+                f"but the launch block {tuple(dims)} runs {threads} threads",
+            )
+        groups = int_keyword(call, "group_count")
+        if groups is not None and threads > span * groups:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"a shared cross-warp reduction folds {groups} groups of "
+                f"{span} lanes but the launch block {tuple(dims)} runs "
+                f"{threads} threads",
+            )
 
 
 def _reject_multi_root_reduction_surplus(
@@ -2980,6 +2972,13 @@ class CuteBackend(Backend):
         from .completed_matmul_sum import completed_matmul_sum_input
 
         return completed_matmul_sum_input(ctx, node)
+
+    def validate_reduction_input(
+        self, state: CodegenState, block_index: int, value: torch.Tensor, dim: int
+    ) -> None:
+        from .reduction_emitter import check_merged_tiles_have_their_own_block
+
+        check_merged_tiles_have_their_own_block(state, block_index, value, dim)
 
     def reduction_active_block_id(
         self, state: CodegenState, node: torch.fx.Node, dim: int, size: object
@@ -6923,6 +6922,8 @@ class CuteBackend(Backend):
         from ..reduction_strategy import ReductionStrategy
         from .autotune.config_keys import CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY
         from .autotune.config_keys import _cute_chunk_recurrence_config_is_safe
+        from .reduction_threads import refuse_parted_reductions
+        from .reduction_threads import size_shared_reductions
         from .tcgen05.scheduler_pids import Tcgen05PersistentProgramIDs
 
         device_function = DeviceFunction.current()
@@ -6939,7 +6940,8 @@ class CuteBackend(Backend):
                 final_kernel_text,
             )
         }
-        final_thread_axes.update(device_function.cute_state.lanes.warp_reduction_axes)
+        lanes = device_function.cute_state.lanes
+        final_thread_axes.update(lanes.warp_reduction_axes)
 
         def launcher_args_with_compile_options(block_arg: str) -> list[str]:
             # A body whose shared cross-warp reductions were sized for a
@@ -7364,6 +7366,8 @@ class CuteBackend(Backend):
             # shape expression, so ``symbolic_axes`` declined above.
             check_thread_block_dims(phase_dims, context=str(phase_dims))
             _reject_dropped_root_threads(phase_dims, root_read_axes)
+            size_shared_reductions(device_function, phase_dims, block_size_values)
+            refuse_parted_reductions(device_function, phase_dims, block_size_values)
             check_launch_shape(
                 device_function,
                 phase_dims,
@@ -7610,9 +7614,12 @@ class CuteBackend(Backend):
             #     indices_4 = tile_offset_4 + thread_idx()[0]
             # and left 30 of every 32 columns of its output unwritten.
             _reject_dropped_root_threads(dims, root_read_axes)
-            _reject_launch_unfit_for_matmul_sums(
-                device_function.cute_state.lanes.matmul_sum_threads, dims
-            )
+            _reject_launch_unfit_for_matmul_sums(lanes.matmul_sum_threads, dims)
+            # An axis that an argument sizes has one thread in ``dims``.  The launch has
+            # them too if nothing reads that axis.  If the body reads it,
+            # ``_symbolic_launch_block_arg`` declines one that combines threads.
+            size_shared_reductions(device_function, dims, block_size_values)
+            refuse_parted_reductions(device_function, dims, block_size_values)
         if tcgen05_compact_dims is not None and tuple(dims) != tcgen05_compact_dims:
             # The role launch addresses every warp of the plan's block shape
             # (MMA, TMA, scheduler and C-input warps by linear warp id, the

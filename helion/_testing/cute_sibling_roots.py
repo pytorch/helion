@@ -13,6 +13,9 @@ the same codegen test and ``test/test_cute_matmul_independent_roots.py``.
 ``BATCHED_PRODUCTS`` are batched products in a launch that the tcgen05
 pipeline did not plan, for ``test/test_cute_launch_thread_coverage.py`` and
 ``test/test_cute_matmul_independent_roots.py``.
+``sum_of_zeros_ahead_of_a_range`` sums in shared memory, and the next phase adds
+threads to its launch, for ``test/test_cute_launch_thread_coverage.py`` and
+``test/test_cute_tile_dim_reduction_threads.py``.
 """
 
 from __future__ import annotations
@@ -64,6 +67,24 @@ def row_maxima_beside_a_matmul(
 # The search can ask for the collective matmul in this kernel.
 ROW_MAXIMA_CONFIG = helion.Config(
     block_sizes=[1, 1, 16, 2], reduction_loops=[None], cute_collective_mma=True
+)
+
+
+def sum_of_zeros_ahead_of_a_range(
+    x: torch.Tensor, out: torch.Tensor, y: torch.Tensor, r: torch.Tensor
+) -> None:
+    for i in hl.tile(x.size(0)):
+        out[i] = hl.zeros([i, 512]).sum(-1) + x[i]
+    hl.barrier()
+    for i in hl.tile(y.size(0)):
+        columns = hl.arange(8)
+        y[i, columns] = y[i, columns] + 1
+        r[i] = (y[i, :] * 2).sum(-1)
+
+
+# Codegen has one group of 128 threads when it writes the first sum.
+ONE_GROUP_CONFIG = helion.Config(
+    block_sizes=[1, 1], num_threads=[1, 1, 16, 8], reduction_loops=[16, 16]
 )
 
 

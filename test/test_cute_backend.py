@@ -473,6 +473,28 @@ def cute_shared_tree_reduce_max(inp, out):
 
 
 @cute.kernel
+def cute_shared_tree_sums(inp, out):
+    block = cute.arch.block_idx()[0]
+    row = cutlass.Int32(cute.arch.thread_idx()[0])
+    column = cutlass.Int32(cute.arch.thread_idx()[1])
+    lane = row + column * cutlass.Int32(3)
+    result = _cute_grouped_reduce_shared_tree(
+        inp[block, row, column],
+        "sum",
+        cutlass.Float32(0.0),
+        lane,
+        lane,
+        row,
+        pre=3,
+        group_span=48,
+        num_threads=48,
+        group_count=1,
+    )
+    if column == 0:
+        out[block, row] = result
+
+
+@cute.kernel
 def cute_shared_tree_reduce_min(inp, out):
     lane = cutlass.Int32(cute.arch.thread_idx()[0]) + cutlass.Int32(
         cute.arch.thread_idx()[1]
@@ -12943,6 +12965,16 @@ class TestCuteBackend(TestCase):
                 out = torch.empty_like(expected)
                 default_cute_launcher(kernel, (1,), x, out, block=(3, 16, 1))
                 torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+
+    def test_threads_with_one_lane_do_not_add_to_a_shared_tree_twice(self) -> None:
+        """The launch can have an axis that the tree's lane leaves out, as for an
+        ``hl.arange`` of another loop.  Each thread along it adds up the same values: here
+        16 for each of 3 x 16 lanes.  They read their sum back from shared memory, and a
+        third of the sums were wrong."""
+        x = torch.randint(1, 100, (4096, 3, 16), device=DEVICE).to(torch.float32)
+        out = torch.empty(4096, 3, device=DEVICE)
+        default_cute_launcher(cute_shared_tree_sums, (4096,), x, out, block=(3, 16, 16))
+        self.assertTrue(torch.equal(out, x.sum(2)))
 
     def test_interleaved_shared_reduce_helper(self) -> None:
         """``pre`` siblings interleaved below the reduce axis: the warp form

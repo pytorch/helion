@@ -40,6 +40,7 @@ from functools import partial
 from itertools import chain
 from itertools import starmap
 import logging
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
@@ -66,6 +67,7 @@ from ...language.scan_ops import _associative_scan
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import _symint_expr
 from ..device_function import find_block_size_symbols
 from ..device_function import substitute_configured_block_sizes
 from ..host_function import HostFunction
@@ -123,6 +125,7 @@ from .packet_scans import PacketScanRow
 from .packet_scans import plan_packet_scan
 from .reduce_call import ReduceCall
 from .reduce_call import ReduceScope
+from .reduce_call import fits_a_warp_butterfly
 from .reduce_call import runtime_lane_expr
 from .reduction_coordinates import loads_indexed_packets
 from .reduction_coordinates import reduced_block_ids
@@ -696,13 +699,51 @@ def _merges_tiles(numel: sympy.Expr) -> bool:
     )
 
 
-def _reduces_repeated_value(state: CodegenState, dim: int) -> bool:
-    """Whether the reduced value is proven to be the same along ``dim``."""
+def check_merged_tiles_have_their_own_block(
+    state: CodegenState, block_index: int, value: torch.Tensor, dim: int
+) -> None:
+    """Refuse a reduction over tiles that a reshape merges, if the block ``block_index`` that
+    was found for ``dim`` is not of these tiles.
+
+    Dims of one size share a reduction block.  Here it is that of the row of ``w``, which
+    has 16 threads on axis 0, and the tiles have 2 x 8 threads on axes 1 and 2::
+
+        for a, b in hl.tile([2, 8], block_size=[2, 8]):
+            total = total + x[i, a, b].reshape(-1).sum(-1)
+        ...
+        out[i] = w[i, :].sum(-1)
+
+        cute.arch.warp_reduction_sum(x_i_a_b, threads_in_group=16)
+
+    Under ``block=(16, 2, 8)`` the 16 threads that the first sum adds up hold the same
+    element.  ``x[i, a, b].sum(-1).sum(-1)`` takes the threads of the tiles.  If the tiles
+    hold one value, as ``hl.zeros([a, b])`` does, any 16 threads have them all."""
+    size = value.size(dim)
+    numel = _symint_expr(size) if isinstance(size, torch.SymInt) else None
+    if numel is None or not _merges_tiles(numel):
+        return
+    block = CompileEnvironment.current().block_sizes[block_index]
+    if block.numel != numel and not _reduces_repeated_value(state, dim, merged=True):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a reduction over tiles that a reshape merges, in a kernel with another dim of "
+            f"as many elements ({block.size}), on whose threads the tiles are not. Reduce "
+            "the tiles one at a time: x[a, b].sum(-1).sum(-1)",
+        )
+
+
+def _reduces_repeated_value(
+    state: CodegenState, dim: int, *, merged: bool = False
+) -> bool:
+    """Whether the reduced value is proven to be the same along ``dim``, which can be
+    ``merged`` from several."""
     # The sum of a mean takes its input in a list:
     #     mean_extra = _inductor_lowering_extra([_mask_to])
     #     mean = torch.ops.aten.mean.dim(None, [-1], _extra_args=[mean_extra])
     inputs = [] if state.fx_node is None else state.fx_node.all_input_nodes
-    return len(inputs) == 1 and explicitly_replicated_axis(inputs[0], dim)
+    return len(inputs) == 1 and explicitly_replicated_axis(
+        inputs[0], dim, merged=merged
+    )
 
 
 class CuteReductionEmitter(ReductionEmitter[S]):
@@ -756,6 +797,17 @@ class CuteReductionEmitter(ReductionEmitter[S]):
             state.device_function.cute_state.lanes.warp_reduction_axes.add(
                 strategy._get_thread_axis()
             )
+
+    def record_warp_reduction(self) -> None:
+        strategy = self.strategy
+        threads = strategy._reduction_thread_count()
+        if isinstance(strategy, BlockReductionStrategy):
+            layout = strategy.fn.tile_strategy
+            axis = layout.thread_axis_for_block_id(strategy.block_index)
+        else:
+            axis = strategy._get_thread_axis()
+        if threads <= _CUTE_WARP_REDUCTION_THREADS and axis is not None:
+            strategy.fn.cute_state.lanes.record_warp_reduction(threads, {axis: 1})
 
     def _vector_lane_loop_var(self) -> str | None:
         """The lane variable of the VECTORIZED device lane loop that
@@ -3028,6 +3080,12 @@ class CutePersistentReductionEmitter(
                     raise exc.BackendUnsupported(
                         "cute", "reshape reduction has conflicting physical groups"
                     )
+            if group_params is not None and not fits_a_warp_butterfly(group_params[1]):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"reduction over merged tiles in groups of {group_params[1]} threads, "
+                    "which a warp's shuffles cannot combine",
+                )
             owner_lane = self._lane_reduce_owner(state, reshape_group=group_params)
             broadcast_owner = _reduces_repeated_value(state, dim)
             sibling_params = (
@@ -3038,12 +3096,14 @@ class CutePersistentReductionEmitter(
                 value: str, combine: str, identity: str, index_candidates: bool = False
             ) -> str:
                 if group_params is not None:
+                    # The threads are those of the tiles.  The merged block has none, but
+                    # an entry of ``num_threads``, which can say any other number.
                     group_pre, group_span, group_lane_expr = group_params
                     return _lane_reduce_marker_expr(
                         value,
                         combine,
                         identity,
-                        threads,
+                        group_span // group_pre,
                         group_pre=group_pre,
                         group_span=group_span,
                         group_lane_expr=group_lane_expr,
@@ -3051,6 +3111,9 @@ class CutePersistentReductionEmitter(
                         broadcast_owner=broadcast_owner,
                         index_candidates=index_candidates,
                     )
+                if sibling_params is None or sibling_params[0] == 1:
+                    # (``_finalize_lane_reduce_marker`` drops the lane then.)
+                    self.record_warp_reduction()
                 if sibling_params is not None:
                     (
                         group_pre,
@@ -5007,6 +5070,24 @@ class CuteBlockReductionEmitter(
             if size > 1:
                 logical_axis_sizes.setdefault(axis, size)
 
+        # So do those of an ``hl.arange`` ahead of here, on an axis below the reduced one.
+        # A sum within a warp does not meet those above it.  In shared memory their threads
+        # get places of their own if they hold other values, which the finished kernel shows
+        # (``size_shared_reductions``).  But without phases the launch must not have more
+        # groups than the sum counts here (``_reject_launch_unfit_for_shared_reductions``).
+        ranges = cute_codegen_state(strategy._codegen).synthetic_arange_axis_sizes
+        in_phases = len(HostFunction.current().device_ir.phases) > 1
+        below = {axis: size for axis, size in ranges.items() if axis < reduce_axis}
+        span = math.prod(
+            size
+            for axis, size in {**below, **logical_axis_sizes}.items()
+            if axis <= reduce_axis
+        )
+        only_below = in_phases or fits_a_warp_butterfly(span)
+        for axis, size in (below if only_below else ranges).items():
+            if size > 1:
+                logical_axis_sizes.setdefault(axis, size)
+
         # Every axis the tile is distributed over spans the launch's threads
         # along it: the surplus threads of a sibling narrower than the launch
         # execute this combine holding the identity, and the lane expression
@@ -5024,12 +5105,8 @@ class CuteBlockReductionEmitter(
             pre *= logical_axis_sizes.get(axis, 1)
         reduce_extent = logical_axis_sizes.get(reduce_axis, 1)
         group_span = pre * reduce_extent
-        # A warp's butterfly shuffles at offsets ``group_span // 2``, ..., 1,
-        # which pair the aligned groups of ``group_span`` lanes only when that
-        # is a power of two within a warp: a group of 3 (a literal block size)
-        # would pair its last lane with the next group's first.  Any other
-        # group is combined in shared memory, by the tree that takes any span.
-        warp_group = group_span <= 32 and group_span & (group_span - 1) == 0
+        # Any other group is combined in shared memory, by the tree that takes any span.
+        warp_group = fits_a_warp_butterfly(group_span)
         lane_expr = backend.thread_linear_index_expr(logical_axis_sizes)
         if lane_expr is None:
             debug("skip no lane expr", tuple(fake_input.size()), dim)
@@ -5352,6 +5429,7 @@ class CuteBlockReductionEmitter(
                 "cute_cluster_n > 1 requires the cross-warp grouped reduce path",
             )
         if group_params is None:
+            self.record_warp_reduction()
             return _lane_reduce_marker_expr(
                 input_name,
                 reduction_type,

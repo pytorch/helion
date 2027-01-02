@@ -265,7 +265,7 @@ def _dim_reduction_strategy(
         strategy = state.device_function.tile_strategy.get_reduction_strategy(block_id)
     else:
         strategy = BlockReductionStrategy(state, block_id)
-    env.backend.validate_reduction_input(strategy.block_index, fake_input)
+    env.backend.validate_reduction_input(state, strategy.block_index, fake_input, dim)
     return strategy
 
 

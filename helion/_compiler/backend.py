@@ -1725,8 +1725,11 @@ class Backend(abc.ABC):
         """Materialize the numeric value consumed by a reduction."""
         return name
 
-    def validate_reduction_input(self, block_index: int, value: torch.Tensor) -> None:
-        """Validate a value before lowering its reduction."""
+    def validate_reduction_input(
+        self, state: CodegenState, block_index: int, value: torch.Tensor, dim: int
+    ) -> None:
+        """Validate a value before lowering its reduction ``state.fx_node`` over ``dim``,
+        for which the block ``block_index`` was found."""
         return None
 
     def force_tile_mask(self) -> bool:

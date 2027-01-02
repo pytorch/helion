@@ -34,6 +34,7 @@ import contextlib
 import dataclasses
 import threading
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 from typing import cast
 
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
@@ -42,6 +43,7 @@ from .tcgen05_constants import tcgen05_cluster_split_k
 if TYPE_CHECKING:
     import ast
     from collections.abc import Iterator
+    from collections.abc import Mapping
     from typing import Any
     from typing import Hashable
     import weakref
@@ -1012,6 +1014,14 @@ class UnevenTile:
     extents: tuple[int, ...] = ()
 
 
+class WarpReduction(NamedTuple):
+    """What a plain ``cute.arch.warp_reduction_*(v, threads_in_group=threads)`` combines."""
+
+    threads: int
+    # The launch axes that its threads lie along, and how far apart neighbours on each are.
+    strides: tuple[tuple[int, int], ...]
+
+
 @dataclasses.dataclass
 class CuteLaneState:
     """Lane loops, thread axes and the launch shape (``cute_state.lanes``)."""
@@ -1144,6 +1154,9 @@ class CuteLaneState:
     #     acc = base + warp_reduction_sum(dot_acc, threads_in_group=8)
     # A launch with another width there would add other products.
     matmul_sum_threads: list[tuple[int, int]] = dataclasses.field(default_factory=list)
+    # The threads that a plain ``cute.arch.warp_reduction_*`` combines
+    # (``record_warp_reduction``).  Not for the plans that own their whole launch.
+    warp_reductions: set[WarpReduction] = dataclasses.field(default_factory=set)
     # SIMT reduction-kernel thread-block cluster width (from the
     # ``cute_cluster_n`` config knob, applied by
     # ``PerThreadNDTileStrategy`` when a lane-looped axis is split
@@ -1357,6 +1370,15 @@ class CuteLaneState:
     # The tests that end the blocks without work of each root loop, for the
     # finished program (``idle_blocks.insert_idle_tests``).
     idle_tests: list[IdleTest] = dataclasses.field(default_factory=list)
+
+    def record_warp_reduction(self, threads: int, strides: Mapping[int, int]) -> None:
+        """Note a plain warp reduction for the launcher: the call does not say on which
+        axes its threads are (``reduction_threads.py``)."""
+        if threads > 1:
+            own = sorted(
+                (axis, step) for axis, step in strides.items() if step < threads
+            )
+            self.warp_reductions.add(WarpReduction(threads, tuple(own)))
 
 
 @dataclasses.dataclass

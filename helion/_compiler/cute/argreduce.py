@@ -383,6 +383,8 @@ def codegen_packed_reduction(
         device_loop.outer_suffix.append(
             statement_from_string(f"{accumulator} = {encoded}")
         )
+    if (emitter := strategy.emitter) is not None:
+        emitter.record_warp_reduction()
     maximum = env.backend.reduction_expr(
         accumulator, "max", dim, threads_in_group=threads, dtype=torch.int32
     )

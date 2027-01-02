@@ -31,6 +31,7 @@ from .scalar_recipe import _PureExpression
 from .scalar_recipe import _read_names
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Set as AbstractSet
 
@@ -77,6 +78,23 @@ _PTX_ARITHMETIC = frozenset(
         "xor",
     ]
 )
+# With those that the lane passes do not take, all instructions that compute their result
+# from their operands alone, and not from the other threads of a warp as ``movmatrix``.
+_PTX_OF_OPERANDS = _PTX_ARITHMETIC | {
+    "bfind",
+    "bmsk",
+    "cnot",
+    "copysign",
+    "fns",
+    "lop3",
+    "prmt",
+    "sad",
+    "shf",
+    "slct",
+    "szext",
+    "tanh",
+    "testp",
+}
 _OPERATORS = frozenset(f"operator.{operation}" for operation in _OPERATOR_CALLS)
 
 
@@ -158,7 +176,20 @@ def is_lane_assembly(asm: object, constraints: object, is_pure: object) -> bool:
     return is_pure_scalar_assembly(asm, constraints, is_pure)
 
 
-def is_pure_scalar_assembly(asm: object, constraints: object, is_pure: object) -> bool:
+def computes_from_its_operands(
+    asm: object, constraints: object, is_pure: object
+) -> bool:
+    """Whether threads that give an inline assembly the same operands get the same result: it
+    names no special register, as ``mov.u32 $0, %tid.y;`` does, and no memory."""
+    return is_pure_scalar_assembly(asm, constraints, is_pure, _PTX_OF_OPERANDS)
+
+
+def is_pure_scalar_assembly(
+    asm: object,
+    constraints: object,
+    is_pure: object,
+    instructions: Collection[str] = _PTX_ARITHMETIC,
+) -> bool:
     if not (
         is_pure is True
         and isinstance(asm, str)
@@ -196,7 +227,7 @@ def is_pure_scalar_assembly(asm: object, constraints: object, is_pure: object) -
             ):
                 continue
             return False
-        if instruction.split(maxsplit=1)[0].split(".")[0] not in _PTX_ARITHMETIC:
+        if instruction.split(maxsplit=1)[0].split(".")[0] not in instructions:
             return False
     return True
 

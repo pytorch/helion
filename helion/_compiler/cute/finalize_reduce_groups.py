@@ -12,7 +12,7 @@ shared memory on the full runtime thread id and sizes ``G`` for the
 1024-thread CTA budget.  When the launch shape is proven static the
 over-provisioned count costs the kernel: the helper only takes its cheaper
 serial form (one warp fold, one barrier, every thread sums the per-warp
-partials) for a single group spanning the whole CTA, and the shared stage is
+partials) for a single group of few warps, and the shared stage is
 sized for ``G`` groups.  This pass re-renders each site with ``G`` set to the
 number of groups the launched threads form, ``threads // S``, and reduces the
 runtime lane expression to ``thread_idx()[0]`` when the block is

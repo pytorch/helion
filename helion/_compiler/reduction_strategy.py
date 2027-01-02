@@ -160,6 +160,11 @@ class ReductionEmitter(abc.ABC, Generic[S]):
     def record_axis_branch_path(self, state: CodegenState) -> None:
         """Record the control-flow branch under which the axis is claimed."""
 
+    @abc.abstractmethod
+    def record_warp_reduction(self) -> None:
+        """Record on which axis the threads are that a reduction combines which does not
+        say so itself."""
+
 
 class PersistentReductionEmitter(ReductionEmitter["PersistentReductionStrategy"]):
     """Hooks of a full-extent reduction (``PersistentReductionStrategy``)."""
@@ -694,6 +699,8 @@ class ReductionStrategy(TileStrategy):
                 fake_output,
                 dtype=acc_dtype,
             )
+        if (emitter := self.emitter) is not None:
+            emitter.record_warp_reduction()
         return backend.reduction_expr(
             input_name,
             reduction_type,
@@ -766,6 +773,8 @@ class ReductionStrategy(TileStrategy):
         dtype: torch.dtype | None = None,
     ) -> str:
         env = CompileEnvironment.current()
+        if (emitter := self.emitter) is not None:
+            emitter.record_warp_reduction()
         return env.backend.argreduce_result_expr(
             input_name,
             index_value,

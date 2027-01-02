@@ -476,12 +476,15 @@ def test_finalize_shared_reduce_groups_for_launch_declines_wider_claims() -> Non
     assert sized_for == (128, 1, 1)
 
 
-def test_finalize_shared_reduce_groups_matches_the_int64_lane() -> None:
+@pytest.mark.parametrize("index_type", ["Int64", "Uint32", "Uint64"])
+def test_finalize_shared_reduce_groups_matches_the_lane_of_any_index_type(
+    index_type: str,
+) -> None:
     # ``index_dtype=torch.int64`` spells the runtime lane with cutlass.Int64;
     # the rewrite keeps the index type.
-    source = _EMITTED_REDUCE.replace("cutlass.Int32", "cutlass.Int64")
+    source = _EMITTED_REDUCE.replace("cutlass.Int32", f"cutlass.{index_type}")
     code = _finalize(source, (128, 1, 1))
-    assert "lane = cutlass.Int64(cute.arch.thread_idx()[0])" in code
+    assert f"lane = cutlass.{index_type}(cute.arch.thread_idx()[0])" in code
     assert "group_count=1)" in code
     assert "block_dim()" not in code
 

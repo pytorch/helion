@@ -230,13 +230,19 @@ def fold_site_key(call: ast.Call | str) -> str:
     accumulator or its conversion, a grouped helper's identity is wrapped in
     the dtype the fold reduces in where that is another), so the key leaves
     the first argument out and keeps the identity's own dtype wrapper, the
-    innermost one.
+    innermost one.  It also leaves out how many groups of threads there are,
+    which the launch settles (``size_shared_reductions``).
     """
     node = ast.parse(call if isinstance(call, str) else ast.unparse(call), mode="eval")
     expression = node.body
     if not isinstance(expression, ast.Call) or not expression.args:
         raise _reject(f"{ast.unparse(expression)} is not a reduce call")
     expression.args[0] = ast.Name(id="_", ctx=ast.Load())
+    expression.keywords = [
+        keyword
+        for keyword in expression.keywords
+        if keyword.arg not in ("group_count", "num_threads")
+    ]
     if _reduce_helper(expression) in LANE_FOLD_REDUCES and len(expression.args) >= 3:
         expression.args[2] = _canonical_identity(expression.args[2])
     return ast.unparse(ast.fix_missing_locations(expression))

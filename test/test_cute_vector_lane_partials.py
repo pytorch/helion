@@ -1202,7 +1202,7 @@ for tile_offset_1 in range(cutlass.Int32(0), cutlass.Int32(1024), cutlass.Int32(
 (res.iterator + cutlass.Int32(0)).store(cutlass.Float32(a))
 """
 _GROUPED_REDUCE = (
-    "_cute_grouped_reduce_shared_two_stage(_, 'max', cutlass.Float32(float('-inf')), "
+    "_cute_grouped_reduce_shared_two_stage(v, 'max', cutlass.Float32(float('-inf')), "
     "strided_lane, strided_lane_in_group, strided_lane_mod_pre, pre=1, group_span=128, "
     "group_count=1)"
 )
@@ -1224,7 +1224,7 @@ def _hoist_grouped_row(source: str) -> list[str]:
         body,
         rename_groups={"a_next": "a", "a": "a"},
         reduce_input_dtypes={"v": "cutlass.Float32"},
-        own_block_sites={"lane_1": {(_GROUPED_REDUCE, "v")}},
+        own_block_sites={"lane_1": {fold_site_identity(_GROUPED_REDUCE)}},
         memory=memory,
     )
     text = ast.unparse(ast.Module(body=result, type_ignores=[]))
@@ -3031,7 +3031,7 @@ for tile_offset_1 in range(cutlass.Int32(0), cutlass.Int32(1024), cutlass.Int32(
 (res.iterator + cutlass.Int32(0)).store(cutlass.Float32(a))
 """  # noqa: B950
 _LOADED_INDEX_REDUCE = (
-    "_cute_grouped_reduce_shared_two_stage(_, 'max', cutlass.Float32(float('-inf')), "
+    "_cute_grouped_reduce_shared_two_stage(v, 'max', cutlass.Float32(float('-inf')), "
     "strided_lane, strided_lane_in_group, {operand}, pre=1, group_span=128, "
     "group_count=1)"
 )
@@ -3089,7 +3089,7 @@ def _hoist_loaded_index_row(index: str, operand: str = "k") -> list[str]:
         body,
         rename_groups={"a_next": "a", "a": "a"},
         reduce_input_dtypes={"v": "cutlass.Float32"},
-        own_block_sites={"lane_1": {(site, "v")}},
+        own_block_sites={"lane_1": {fold_site_identity(site)}},
         memory=memory,
     )
     return ast.unparse(ast.Module(body=result, type_ignores=[])).splitlines()
@@ -3388,7 +3388,7 @@ for tile_offset_1 in range(cutlass.Int32(0), cutlass.Int32(256), cutlass.Int32(2
 (res.iterator + cutlass.Int32(0)).store(cutlass.Float32(a))
 """  # noqa: B950
 _MERGED_REDUCE = (
-    "_cute_grouped_reduce_shared_two_stage(_, 'sum', cutlass.Float32(0), strided_lane, "
+    "_cute_grouped_reduce_shared_two_stage(v_0, 'sum', cutlass.Float32(0), strided_lane, "
     "strided_lane_in_group, strided_lane_mod_pre, pre=1, group_span=32, group_count=1)"
 )
 
@@ -3415,7 +3415,7 @@ def _emitted_merged_row(
         body,
         rename_groups=dict(renames),
         reduce_input_dtypes={"v_0": "cutlass.Float32"},
-        own_block_sites={"lane_1": {(_MERGED_REDUCE, "v_0")}},
+        own_block_sites={"lane_1": {fold_site_identity(_MERGED_REDUCE)}},
         memory=MemoryFacts.of(
             body, frozenset(tensors), pairs, frozenset({"res"}), dict(renames)
         ),

@@ -77,8 +77,10 @@ from helion._compiler import tile_strategy
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_sibling_roots import ONE_GROUP_CONFIG
 from helion._testing.cute_sibling_roots import row_sums_beside_a_wider_tile
 from helion._testing.cute_sibling_roots import sibling_config
+from helion._testing.cute_sibling_roots import sum_of_zeros_ahead_of_a_range
 from helion._testing.cute_thread_model import ThreadProgramRun
 from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
@@ -575,6 +577,55 @@ def test_a_sum_over_a_group_of_three_threads_is_combined_in_shared_memory(
         assert stored == [{value} for value in expected.reshape(-1).tolist()], stored
 
 
+def _bytes_with_three_threads_for_k(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), y.size(1)], dtype=torch.int32, device=x.device)
+    for i, j in hl.tile([x.size(0), y.size(1)], block_size=[1, 1]):
+        acc = hl.zeros([i, j], dtype=torch.int32)
+        for k in hl.tile(x.size(1), block_size=3):
+            acc = hl.dot(x[i, k], y[k, j], acc=acc)
+        out[i, j] = acc
+    return out
+
+
+def _bytes_with_two_threads_for_k(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), y.size(1)], dtype=torch.int32, device=x.device)
+    for i, j in hl.tile([x.size(0), y.size(1)], block_size=[3, 1]):
+        acc = hl.zeros([i, j], dtype=torch.int32)
+        for k in hl.tile(x.size(1), block_size=2):
+            acc = hl.dot(x[i, k], y[k, j], acc=acc)
+        out[i, j] = acc
+    return out
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("fn", "group"),
+    [(_bytes_with_three_threads_for_k, 3), (_bytes_with_two_threads_for_k, 6)],
+)
+def test_a_product_of_bytes_is_summed_over_a_group_of_any_size(
+    fn: Callable[..., object], group: int
+) -> None:
+    """The threads of K hold the products of one sum, and with three rows a group is six
+    threads. A warp's shuffles, at offsets of 3 and 1, do not bring the two of a row
+    together: 376 of 576 elements were wrong at the default config, on a B200."""
+    x, y = (
+        torch.randint(-3, 4, (6, 6), generator=torch.Generator().manual_seed(seed)).to(
+            torch.int8
+        )
+        for seed in range(2)
+    )
+    with _cpu_codegen():
+        bound = cpu_bind(_kernel(fn), (x, y))
+        code = bound.to_code(bound.config_spec.default_config())
+    body = _kernel_body(code)
+    assert "_cute_grouped_reduce_shared_tree(" in body, code
+    assert f"group_span={group}," in body, code
+    run = execute_thread_program(code, (x, y))
+    expected = x.to(torch.int32) @ y.to(torch.int32)
+    stored = _stored_values(run, run.result)
+    assert stored == [{value} for value in expected.reshape(-1).tolist()], stored
+
+
 @pytest.mark.cpu_only
 def test_a_lane_loop_group_that_is_no_power_of_two_is_declined() -> None:
     """Three rows on three threads beside a column tile on a lane loop of two threads: the finalize's group of six lanes is declined.  It rendered ``_cute_grouped_reduce_warp(pre=3, group_span=6)``, whose butterfly pairs lanes of other rows; the lane-loop finalize has no shared-memory form for such a group."""
@@ -988,3 +1039,17 @@ def test_a_mean_in_a_masked_loop_without_an_end_variable_is_declined() -> None:
             pytest.raises(exc.BackendUnsupported, match="without an end variable"),
         ):
             bound.to_code(config)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_a_shared_sum_has_places_for_the_groups_of_a_later_range() -> None:
+    # The kernel stopped with an illegal address.  ``test_cute_launch_thread_coverage.py``
+    # checks the code.
+    x = torch.arange(16, device=DEVICE).float()
+    out, r = torch.empty(16, device=DEVICE), torch.empty(4, device=DEVICE)
+    y = torch.zeros(4, 32, device=DEVICE)
+    helion.kernel(
+        sum_of_zeros_ahead_of_a_range, static_shapes=True, config=ONE_GROUP_CONFIG
+    )(x, out, y, r)
+    assert torch.equal(out, x)
+    assert torch.equal(r, torch.full_like(r, 16.0))

@@ -221,6 +221,7 @@ def sequence_reduction_expr(
         linear_thread=linear,
     )
     fn.cute_state.lanes.resident_sequence_regions[id(loop.for_node)] = region
+    fn.cute_state.lanes.record_warp_reduction(min(threads, 32), {axis: 1})
     identity = env.backend.cast_expr(
         constant_repr(default), env.backend.dtype_str(acc_dtype)
     )

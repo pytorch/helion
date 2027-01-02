@@ -26,6 +26,7 @@ from helion import exc
 from helion._compiler.ast_read_writes import binding_targets
 from helion._compiler.cute import companion_config
 from helion._compiler.cute import hoist_warp_reduce
+from helion._compiler.cute.fold_lane_reductions import fold_site_identity
 from helion._compiler.cute.hoist_warp_reduce import hoist_warp_reduce_from_vloop
 from helion._compiler.cute.hoist_warp_reduce import refuse_reductions_left_in_a_kernel
 from helion._compiler.cute.hoist_warp_reduce import (
@@ -1325,7 +1326,9 @@ def _lifted(
         rename_groups=renames,
         reduce_input_dtypes={"v": "cutlass.Float32"},
         own_block_sites=(
-            {"lane_1": {(_REDUCE.format(input="_"), site)}} if recorded else {}
+            {"lane_1": {fold_site_identity(_REDUCE.format(input=site))}}
+            if recorded
+            else {}
         ),
         memory=memory,
         lifted=lifted,
@@ -1524,8 +1527,8 @@ def test_the_loops_of_their_own_record_their_refusals_in_the_kernels_order() -> 
         rename_groups=renames,
         reduce_input_dtypes={"v": "cutlass.Float32", "u": "cutlass.Float32"},
         own_block_sites={
-            "lane_1": {(reduces[0].format(input="_"), "v")},
-            "lane_2": {(reduces[1].format(input="_"), "u")},
+            "lane_1": {fold_site_identity(reduces[0].format(input="v"))},
+            "lane_2": {fold_site_identity(reduces[1].format(input="u"))},
         },
         memory=MemoryFacts.of(
             body,

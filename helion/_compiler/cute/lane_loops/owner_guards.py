@@ -21,6 +21,7 @@ Also the store validators the lane split and the chunk-recurrence hoist share
 from __future__ import annotations
 
 import ast
+import re
 from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import cast
@@ -40,6 +41,7 @@ from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import is_name_assign
 from .._ast_pass_utils import loop_target_names
+from .._ast_pass_utils import names_read
 from .._ast_pass_utils import names_stored_or_deleted
 from ..persistent_branch_vec import PACKET_STORE_BYTES
 from ..reduce_call import ReduceCall
@@ -54,6 +56,8 @@ from .markers import _LaneReduceMarker
 from .markers import is_outer_barrier
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -274,6 +278,28 @@ def _calls_thread_private_value(node: ast.AST) -> bool:
     )
 
 
+# The number of a warp, and a thread's index that is not taken along one axis, as in
+# ``x, _, _ = cute.arch.thread_idx()``.
+_WHOLE_THREAD_INDEX = re.compile(r"warp_idx|thread_idx\(\)(?!\[\d\])")
+
+
+def _calls_opaque_assembly(node: ast.AST) -> bool:
+    """Whether ``node`` calls inline assembly that is not proven to compute its result from
+    its operands alone.  It can read the thread's number (``mov.u32 $0, %tid.y;``)."""
+    from ..pure_lane_packets import computes_from_its_operands
+    from ..pure_lane_packets import inline_asm_operands
+
+    return any(
+        isinstance(call, ast.Call)
+        and call_path_str(call.func) == "_cute_inline_asm_elementwise"
+        and (
+            (operands := inline_asm_operands(call)) is None
+            or not computes_from_its_operands(*operands)
+        )
+        for call in ast.walk(node)
+    )
+
+
 def _update_proven_uniform_names(
     stmt: ast.AST,
     uniform_names: set[str],
@@ -313,11 +339,17 @@ def _update_proven_uniform_names(
 def thread_axes_read_by(
     node: ast.AST,
     thread_axis_names: dict[str, frozenset[int]],
+    all_pass: Callable[[ast.Compare], bool] = lambda test: False,
 ) -> set[int]:
-    """Physical thread axes that can affect an expression or statement."""
+    """Physical thread axes that can affect an expression or statement.  A comparison that
+    ``all_pass``, every thread of the block, has no effect."""
     axes: set[int] = set()
 
     class ThreadAxisVisitor(ast.NodeVisitor):
+        def visit_Compare(self, node: ast.Compare) -> None:
+            if not all_pass(node):
+                self.generic_visit(node)
+
         def visit_Name(self, node: ast.Name) -> None:
             if isinstance(node.ctx, ast.Load):
                 axes.update(thread_axis_names.get(node.id, ()))
@@ -346,6 +378,131 @@ def thread_axes_read_by(
 
     ThreadAxisVisitor().visit(node)
     return axes
+
+
+class _Read(NamedTuple):
+    """What a value depends on: names, and thread axes.  But not on the axes along which a
+    reduction on the way gives all threads one result."""
+
+    names: set[str]
+    axes: set[int]
+    joined: frozenset[int] = frozenset()
+
+
+def thread_axes_behind_inputs(
+    statements: Sequence[ast.AST],
+    renames: Mapping[str, str],
+    wanted: Callable[[ast.Call], bool],
+    all_pass: Callable[[ast.Compare], bool] = lambda test: False,
+    joined_by: Callable[[ast.Call], Iterable[int] | None] = lambda call: None,
+) -> list[tuple[ast.Call, set[int]]]:
+    """The calls ``wanted`` in ``statements``, each with the thread axes that its first
+    argument can depend on, or a branch or a loop around it: through any assignment to a
+    name.  A carried value has one name for each until the final rename, which ``renames``
+    (``DeviceFunction.variable_renames``) knows::
+
+        acc = cutlass.Float32(0.0)
+        for j in range(5):
+            v_0 = acc + load  # ``acc`` in the next iteration, and behind the loop
+
+    ``all_pass``: see ``thread_axes_read_by``.  ``joined_by`` knows along which axes all
+    threads get one result of a reduction.  If it returns None, a call counts for all axes
+    that its arguments read."""
+    # The names that a statement binds, and what it reads.
+    flows: list[tuple[set[str], list[_Read]]] = []
+    calls: list[tuple[ast.Call, list[_Read]]] = []
+    local = {name for statement in statements for name in _bound_names(statement)}
+
+    def one_name(names: Iterable[str]) -> set[str]:
+        return {renames.get(name, name) for name in names}
+
+    def read_by(node: ast.AST, joined: frozenset[int] = frozenset()) -> list[_Read]:
+        inputs: list[_Read] = []
+
+        class TakeReductions(ast.NodeTransformer):
+            def visit_Call(self, node: ast.Call) -> ast.AST:
+                if (axes := joined_by(node)) is None:
+                    return self.generic_visit(node)
+                # The lane that it also gets only says which threads it joins.
+                inputs.extend(read_by(node.args[0], joined.union(axes)))
+                # (A number here could decide a comparison with the result.)
+                return ast.Constant(value=None)
+
+        if any(
+            isinstance(call, ast.Call) and joined_by(call) is not None
+            for call in ast.walk(node)
+        ):
+            node = TakeReductions().visit(deep_clone(node))
+        varies = (
+            _calls_thread_private_value(node)
+            or _calls_opaque_assembly(node)
+            or _WHOLE_THREAD_INDEX.search(ast.unparse(node)) is not None
+        )
+        axes = {0, 1, 2} if varies else thread_axes_read_by(node, {}, all_pass)
+        return [_Read(one_name(names_read(node)), axes, joined), *inputs]
+
+    def written_by(statement: ast.AST) -> set[str]:
+        names = _bound_names(statement)
+        if (append := _list_append(statement)) is not None:
+            names.add(append[0])
+        elif isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            # A helper can fill a fragment or a list that it is given.
+            call = statement.value
+            given = [
+                *call.args,
+                *(keyword.value for keyword in call.keywords),
+                getattr(call.func, "value", None),
+            ]
+            names |= {node.id for node in given if isinstance(node, ast.Name)} & local
+        return one_name(names)
+
+    def collect(node: ast.AST, around: list[_Read]) -> None:
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call) and wanted(call):
+                calls.append((call, read_by(call.args[0]) + around))
+
+    def visit(body: Sequence[ast.AST], around: list[_Read]) -> None:
+        for statement in body:
+            if isinstance(statement, (ast.If, ast.While, ast.For)):
+                loop = isinstance(statement, ast.For)
+                head = statement.iter if loop else statement.test
+                collect(head, around)
+                inside = read_by(head) + around
+                if loop:
+                    # (A generated target may carry no Store context.)
+                    target = (
+                        node.id
+                        for node in ast.walk(statement.target)
+                        if isinstance(node, ast.Name)
+                    )
+                    flows.append((one_name(target), inside))
+                visit(statement.body, inside)
+                visit(statement.orelse, inside)
+                continue
+            flows.append((written_by(statement), read_by(statement) + around))
+            collect(statement, around)
+
+    visit(statements, [])
+    found: dict[str, set[int]] = {}
+
+    def behind(reads: list[_Read]) -> set[int]:
+        return {
+            axis
+            for read in reads
+            for axis in read.axes.union(*(found.get(name, ()) for name in read.names))
+            if axis not in read.joined
+        }
+
+    changed = True
+    while changed:
+        changed = False
+        for bound, reads in flows:
+            for name in bound:
+                before = found.setdefault(name, set())
+                if not behind(reads) <= before:
+                    before |= behind(reads)
+                    changed = True
+    return [(call, behind(reads)) for call, reads in calls]
 
 
 def _grouped_shared_reduce(

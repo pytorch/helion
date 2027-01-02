@@ -364,7 +364,7 @@ def _cute_grouped_reduce_shared_two_stage_body(
     return _smem_read(smem, results_base + lane_mod_pre_var, dtype)
 
 
-# Serial cross-warp combine for whole-CTA groups with few warps: warp
+# Serial cross-warp combine for one group of few warps: warp
 # reduce, lane 0 of each warp writes its partial to SMEM, one sync, then
 # EVERY thread folds the ``warps`` partials itself (under ``owner_fold``,
 # every thread of the owner's warp): a float sum in the
@@ -394,8 +394,7 @@ def _cute_grouped_reduce_shared_serial_body(
     smem_ptr = cute.arch.alloc_smem(dtype, warps)
     smem = cute.make_tensor(smem_ptr, (warps,))
     lane_in_warp = lane_var % 32
-    # Only used for group_count == 1 groups spanning the whole CTA, so
-    # ``lane_var`` is the CTA thread index and ``lane_var // 32`` its warp.
+    # (Only for one group: ``use_serial_block_reduce``.)
     warp = lane_var // 32
     warp_partial = warp_op(input_value, threads_in_group=32)
     if lane_in_warp == 0:
@@ -1035,7 +1034,7 @@ def _cute_grouped_reduce_shared_two_stage(
     owner_fold: bool = False,
 ) -> cute.Numeric:
     # Despite the name (kept for call-site stability) this dispatcher owns
-    # ALL shared-memory cross-warp combines: small whole-CTA groups route
+    # ALL shared-memory cross-warp combines: one group of few warps routes
     # to the cheaper serial form, interleaved groups to the two-barrier
     # interleaved form, everything else to the two-stage form.
     # ``owner_fold``: only the lanes below ``pre`` read the result
@@ -1100,7 +1099,11 @@ def _cute_grouped_reduce_shared_tree_body(
     result_base = num_threads + group_id * pre
 
     for p in cutlass.range_constexpr(pre):
-        smem[lane_var] = input_value if lane_mod_pre_var == p else identity
+        # A thread keeps its sum and stores a copy.  The launch can have more threads with
+        # the same lane and the same value, along an axis of another loop.  If they read
+        # their sum back, one of them would add to what another one has stored.
+        total = input_value if lane_mod_pre_var == p else identity
+        smem[lane_var] = total
         cute.arch.sync_threads()
         stride = 1
         while stride < group_span:
@@ -1108,14 +1111,14 @@ def _cute_grouped_reduce_shared_tree_body(
                 lane_in_group_var % (stride * 2) == 0
                 and lane_in_group_var + stride < group_span
             ):
-                lhs = _smem_read(smem, lane_var, dtype)
-                rhs = _smem_read(smem, group_base + lane_in_group_var + stride, dtype)
-                smem[lane_var] = combine(lhs, rhs)
+                other = _smem_read(smem, group_base + lane_in_group_var + stride, dtype)
+                total = dtype(combine(total, other))
+                smem[lane_var] = total
             cute.arch.sync_threads()
             stride *= 2
 
         if lane_in_group_var == 0:
-            smem[result_base + p] = _smem_read(smem, lane_var, dtype)
+            smem[result_base + p] = total
         cute.arch.sync_threads()
 
     return _smem_read(smem, result_base + lane_mod_pre_var, dtype)

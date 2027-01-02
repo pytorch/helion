@@ -43,6 +43,7 @@ from .matmul_utils import reads_value_of
 from .matmul_utils import strip_new_vars
 from .reduce_call import ReduceCall
 from .reduce_call import ReduceScope
+from .reduce_call import fits_a_warp_butterfly
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
@@ -390,6 +391,12 @@ def _cute_active_thread_layout(
     return axis_sizes, block_axes
 
 
+def _record_plain_warp_sum(cg: CodegenInterface, axis: int, threads: int) -> None:
+    """Note a plain ``cute.arch.warp_reduction_sum`` over the threads of ``axis``."""
+    lanes = cg.device_function.cute_state.lanes
+    lanes.record_warp_reduction(threads, {axis: 1})
+
+
 def _cute_launch_layout_matches(
     cg: CodegenInterface,
     axis_sizes: dict[int, int],
@@ -400,7 +407,7 @@ def _cute_launch_layout_matches(
     """Whether the active thread layout accounts for every launched thread.
 
     The grouped reductions key lanes by their linear thread index.  A warp
-    group (``group_span <= 32``) only needs the axes up to the contraction axis
+    group (``fits_a_warp_butterfly``) only needs the axes up to the contraction axis
     to match the launch block, but the shared-memory stages index partials by
     ``lane // group_span`` over the whole CTA, so any launch axis the layout
     omits (a free ``hl.arange`` row, a wider axis recorded by a sibling loop)
@@ -411,7 +418,7 @@ def _cute_launch_layout_matches(
         return True
     launch = {axis: size for axis, size in enumerate(launch_dims) if size > 1}
     active = {axis: size for axis, size in axis_sizes.items() if size > 1}
-    if group_span > 32:
+    if not fits_a_warp_butterfly(group_span):
         return active == launch
     return all(
         active.get(axis, 1) == launch.get(axis, 1) for axis in range(thread_axis + 1)
@@ -493,15 +500,16 @@ def _emit_cute_grouped_sum_reduction(
     # contraction dim with >32 threads (e.g. head_dim=64 on the QK matmul) must
     # use the shared-memory two-stage reduction instead - otherwise it silently
     # sums only the first 32 of the contraction elements.
-    direct_warp_ok = pre <= 1 and reduce_extent <= 32
-    if direct_warp_ok:
+    if pre <= 1 and fits_a_warp_butterfly(reduce_extent):
+        _record_plain_warp_sum(cg, thread_axis, reduce_extent)
         return backend.reduction_expr(
             input_name, "sum", 0, threads_in_group=reduce_extent, dtype=value_dtype
         )
 
     lane_expr = backend.thread_linear_index_expr(axis_sizes)
     if lane_expr is None:
-        if reduce_extent <= 32:
+        if fits_a_warp_butterfly(reduce_extent):
+            _record_plain_warp_sum(cg, thread_axis, reduce_extent)
             return backend.reduction_expr(
                 input_name,
                 "sum",
@@ -522,7 +530,8 @@ def _emit_cute_grouped_sum_reduction(
     for size in getattr(cg, "max_thread_block_dims", ()):
         actual_threads *= max(size, 1)
     if actual_threads > 0 and num_threads > actual_threads:
-        if reduce_extent <= 32:
+        if fits_a_warp_butterfly(reduce_extent):
+            _record_plain_warp_sum(cg, thread_axis, reduce_extent)
             return backend.reduction_expr(
                 input_name,
                 "sum",
@@ -545,7 +554,7 @@ def _emit_cute_grouped_sum_reduction(
         )
 
     identity_expr = f"{backend.dtype_str(value_dtype)}(0)"
-    if group_span <= 32:
+    if fits_a_warp_butterfly(group_span):
         return ReduceCall(
             scope=ReduceScope.WARP,
             op="sum",
@@ -565,7 +574,7 @@ def _emit_cute_grouped_sum_reduction(
     cg.add_statement(f"{lane_var} = {lane_expr}")
     cg.add_statement(f"{lane_in_group_var} = ({lane_var}) % {group_span}")
     cg.add_statement(f"{lane_mod_pre_var} = ({lane_in_group_var}) % {pre}")
-    # Whole-warp groups reduce in two stages; narrower groups walk the tree,
+    # Whole-warp groups reduce in two stages; other groups walk the tree,
     # whose scratch is sized by the launched thread count.
     two_stage = group_span % 32 == 0
     result_var = cg.device_function.new_var("dot_reduce_result")
@@ -672,7 +681,9 @@ def _cute_lane_reduce_thread_group(
     for axis in range(thread_axis or 0):
         pre *= axis_sizes.get(axis, 1)
     group_span = pre * reduce_extent
-    if reduce_extent <= 1 or (pre <= 1 and reduce_extent <= 32):
+    if reduce_extent <= 1 or (pre <= 1 and fits_a_warp_butterfly(reduce_extent)):
+        if thread_axis is not None and reduce_extent > 1:
+            _record_plain_warp_sum(cg, thread_axis, reduce_extent)
         return reduce_extent, pre, 0, 1, ""
     lane_expr = backend.thread_linear_index_expr(axis_sizes)
     num_threads = 1
@@ -685,7 +696,7 @@ def _cute_lane_reduce_thread_group(
         lane_expr is None
         or num_threads > actual_threads
         or num_threads % group_span
-        or (group_span > 32 and group_span % 32)
+        or not (fits_a_warp_butterfly(group_span) or group_span % 32 == 0)
     ):
         raise exc.BackendUnsupported(
             "cute", f"{subject} has no proved physical thread group"

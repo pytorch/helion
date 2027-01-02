@@ -13,12 +13,14 @@ from ....language.view_ops import subscript
 from ...utils import is_full_slice
 
 
-def explicitly_replicated_axis(node: Node, dim: int) -> bool:
+def explicitly_replicated_axis(node: Node, dim: int, *, merged: bool = False) -> bool:
     """Whether every position of ``dim`` computes the same element.
 
     Follow pointwise operations, permutations and singleton-only views.
     A reshape that redistributes elements across axes cannot prove
-    replication, nor can an unrelated reduction with the same size.
+    replication, nor can an unrelated reduction with the same size.  With
+    ``merged``, a reshape that merges dims into ``dim`` does if each of them
+    is replicated: ``value.expand(a, b).reshape(-1)``.
     """
 
     # Postorder over the FX DAG keeps both work and Python stack depth bounded.
@@ -34,7 +36,7 @@ def explicitly_replicated_axis(node: Node, dim: int) -> bool:
         if finish:
             proofs[key] = all(proofs[source] for source in dependencies.pop(key))
             continue
-        result = _replicated_axis(*key)
+        result = _replicated_axis(*key, merged)
         if isinstance(result, bool):
             proofs[key] = result
             continue
@@ -44,7 +46,9 @@ def explicitly_replicated_axis(node: Node, dim: int) -> bool:
     return proofs[root]
 
 
-def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...]:
+def _replicated_axis(
+    node: Node, dim: int, merged: bool
+) -> bool | tuple[tuple[Node, int], ...]:
     """A terminal proof result or the predecessor proofs it requires."""
     value = node.meta.get("val")
     if (
@@ -138,12 +142,20 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
             for i, size in enumerate(value.shape)
             if not statically_known_true(size == 1)
         ]
-        if dim not in output_axes or not statically_known_true(
+        if dim not in output_axes:
+            return False
+        first = output_axes.index(dim)
+        taken = source_axes[first : first + 1 + len(source_axes) - len(output_axes)]
+        if merged and len(taken) > 1:
+            # Then the dims on either side stay as they are.
+            source_axes = [axis for axis in source_axes if axis not in taken]
+            output_axes.remove(dim)
+        if not statically_known_true(
             sym_eq(
                 [source_value.shape[i] for i in source_axes],
                 [value.shape[i] for i in output_axes],
             )
         ):
             return False
-        return ((source, source_axes[output_axes.index(dim)]),)
+        return tuple((source, axis) for axis in taken)
     return False
