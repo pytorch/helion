@@ -2685,6 +2685,53 @@ def test_batched_aligned_widths_take_flat_edge_partial_tiles() -> None:
     )
 
 
+def test_batched_load_slots_follow_projected_width() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def branch(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+        batch, m, k = a.shape
+        n = b.shape[2]
+        out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
+        for tb, tm, tn in hl.tile((batch, m, n)):
+            acc = hl.zeros([tb, tm, tn], dtype=torch.float32)
+            if tn.block_size > 192:
+                hl.device_print("bias", bias[0])
+            for tk in hl.tile(k):
+                acc = torch.baddbmm(acc, a[tb, tm, tk], b[tb, tk, tn])
+            out[tb, tm, tn] = acc.to(out.dtype)
+        return out
+
+    bound = branch.bind(
+        (
+            torch.empty(16, 512, 1024, dtype=torch.bfloat16),
+            torch.empty(16, 1024, 768, dtype=torch.bfloat16),
+            torch.empty(768),
+        )
+    )
+    spec = bound.config_spec
+    with bound.env:
+        cfg = next(
+            cfg
+            for _, cfg in ConfigGeneration(spec).seed_flat_config_pairs()
+            if cfg.get("tcgen05_tile_n") == 192
+        )
+        assert cfg.block_sizes[2] == 256
+        assert bound.host_function is not None
+        ops = bound.host_function.device_ir.config_memory_op_facts(cfg)
+    assert [(op.tensor_name, op.eviction_index) for op in ops if op.kind == "load"] == [
+        ("a", 0),
+        ("b", 1),
+    ]
+    picked = helion.Config.from_dict(
+        cfg.config | {"load_eviction_policies": ["streaming", "", ""]}
+    )
+    code = bound.to_code(picked)
+    assert any(
+        "cute.copy(tma_atom_a," in line
+        and "cache_policy=_cute_tma_l2_evict_first()" in line
+        for line in code.splitlines()
+    )
+
+
 def test_batched_multicast_pairs_physical_n_tiles() -> None:
     # Four 192-column tiles can share A in pairs, although the 256-column
     # block size in the public config would give only three tiles.

@@ -766,7 +766,7 @@ class _MultiShapeAutotuneArgs:
     cache_tag: str | None
     workload_key: tuple[object, ...]
     reference_latencies: tuple[float, ...] | None = None
-    measurements: dict[str, tuple[tuple[float, ...], float, tuple[str, ...]]] = (
+    measurements: dict[object, tuple[tuple[float, ...], float, tuple[str, ...]]] = (
         dataclasses.field(default_factory=dict)
     )
     defer_selected_log: bool = False
@@ -777,6 +777,24 @@ class _MultiShapeAutotuneArgs:
     batched_reference_cases: tuple[int, ...] = ()
     # The numbers of the cases in the caller's ``arg_sets``, where one was left out.
     arg_set_indices: tuple[int, ...] = ()
+    # Only the slots whose registered ranges differ between bindings.
+    block_bounds: tuple[tuple[int, int, int], ...] = ()
+    forced_fields: frozenset[str] = frozenset()
+
+    def fit_seed(self, spec: ConfigSpec, seed: Config) -> Config | None:
+        if not self.block_bounds:
+            return seed
+        try:
+            return _materialize_multi_shape_config(spec, seed, self)
+        except exc.InvalidConfig:
+            # A failed proposal has no role in the shortlist.
+            return None
+
+    def admits_blocks(self, config: Config) -> bool:
+        return all(
+            low <= config.block_sizes[index] <= high
+            for index, low, high in self.block_bounds
+        )
 
     def name(self, case_index: int) -> str:
         """The case in messages, as the caller of ``Kernel.autotune_multi`` counts."""
@@ -913,7 +931,7 @@ def _format_multi_shape_measurement(
 def _format_selected_multi_shape_measurement(
     args: _MultiShapeAutotuneArgs, config: Config
 ) -> str | None:
-    measurement = args.measurements.get(repr(config))
+    measurement = args.measurements.get(_config_key(config))
     if measurement is None:
         return None
     timings, aggregate, statuses = measurement
@@ -927,10 +945,91 @@ def _format_selected_multi_shape_measurement(
     )
 
 
-def _materialize_multi_shape_config(config_spec: ConfigSpec, config: Config) -> Config:
-    """Normalize a detached config against the anchor shape."""
+def _joint_block_bounds(
+    specs: Sequence[ConfigSpec],
+) -> tuple[tuple[int, int, int], ...]:
+    """Intersect registrations, leaving ordinary shape hints alone.
+
+    The structural check already established the same slot layout.
+    A dimension's extent is a search hint, not a user-specified ceiling.
+    """
+    if len(specs) < 2:
+        return ()
+    bounds = []
+    for index, blocks in enumerate(
+        zip(*(spec.block_sizes for spec in specs), strict=True)
+    ):
+        # Matmul tiles can exceed a registered search range. Hardware
+        # alignment can also raise a binding's effective ceiling.
+        registrations = [
+            None
+            if block.registered_bounds is None
+            or any(
+                block.block_id in (fact.m_block_id, fact.n_block_id, fact.k_block_id)
+                for fact in spec.matmul_facts
+            )
+            else block.registered_bounds
+            for block, spec in zip(blocks, specs, strict=True)
+        ]
+        ceilings = [
+            max(bounds[1], block.min_size)
+            for block, bounds in zip(blocks, registrations, strict=True)
+            if bounds is not None
+        ]
+        # Equal registrations can have different hardware floors, caps
+        # or pins. Only skip the intersection for identical constraints
+        # or when no binding has a non-matmul registration.
+        if not ceilings:
+            continue
+        constraints = {
+            (registration, block.min_size, block.cap_size, block.structural_pin)
+            for block, registration in zip(blocks, registrations, strict=True)
+        }
+        if len(constraints) == 1:
+            continue
+        low = max(block.min_size for block in blocks)
+        high = min(ceilings)
+        for block in blocks:
+            if block.cap_size is not None:
+                high = min(high, block.cap_size)
+            if block.structural_pin is not None:
+                low = max(low, block.structural_pin)
+                high = min(high, block.structural_pin)
+        if low > high:
+            raise exc.InvalidAPIUsage(
+                f"autotune_multi has no common registered range for block_sizes[{index}]"
+            )
+        bounds.append((index, low, high))
+    return tuple(bounds)
+
+
+def _materialize_multi_shape_config(
+    config_spec: ConfigSpec,
+    config: Config,
+    args: _MultiShapeAutotuneArgs | None = None,
+) -> Config:
+    """Normalize a detached proposal, respecting every registered range."""
     result = copy.deepcopy(config)
     config_spec.normalize(result)
+    if args is not None and args.block_bounds:
+        changed = {}
+        for index, low, high in args.block_bounds:
+            size = result.block_sizes[index]
+            if not low <= size <= high:
+                result.block_sizes[index] = min(max(size, low), high)
+                changed[config_spec.block_sizes[index].block_id] = (
+                    size,
+                    result.block_sizes[index],
+                )
+        if changed:
+            config_spec.refit_changed_blocks(
+                result.config, changed, forced_fields=args.forced_fields
+            )
+            config_spec.normalize(result)
+        if not args.admits_blocks(result):
+            raise exc.InvalidConfig(
+                "The normalized blocks are outside their common range"
+            )
     return result
 
 
@@ -939,8 +1038,8 @@ def _has_valid_multi_shape_measurement(
     config_spec: ConfigSpec,
     config: Config,
 ) -> bool:
-    materialized = _materialize_multi_shape_config(config_spec, config)
-    measurement = args.measurements.get(repr(materialized))
+    materialized = _materialize_multi_shape_config(config_spec, config, args)
+    measurement = args.measurements.get(_config_key(materialized))
     return measurement is not None and math.isfinite(measurement[1])
 
 
@@ -7884,8 +7983,8 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         self.args.search_started = True
         self.children: list[LocalBenchmarkProvider] = []
         self._collect_effective_source_repairs = config_spec.cute_flash_search_enabled
-        self._original_configs_by_materialized_key: dict[str, list[Config]] = {}
-        self._anchor_fns_by_materialized_key: dict[str, Callable[..., object]] = {}
+        self._original_configs_by_materialized_key: dict[object, list[Config]] = {}
+        self._anchor_fns_by_materialized_key: dict[object, Callable[..., object]] = {}
         self._effective_source_repairs: MutableMapping[Config, BenchmarkResult] = (
             ConfigCache()
         )
@@ -7926,10 +8025,25 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             child.set_budget_exceeded_fn(_never_exceeded)
 
     def set_compiler_seed_configs(self, configs: Sequence[Config]) -> None:
+        if self.args.block_bounds:
+            configs = [
+                fitted
+                for config in configs
+                if (fitted := self.args.fit_seed(self.config_spec, config)) is not None
+            ]
         for child in self.children:
             child.set_compiler_seed_configs(configs)
 
     def set_config_roles(self, roles: Mapping[Config, str]) -> None:
+        if self.args.block_bounds:
+            fitted: ConfigCache[str] = ConfigCache()
+            for config, role in roles.items():
+                key = self.args.fit_seed(self.config_spec, config)
+                if key is None:
+                    continue
+                if role == "default config" or key not in fitted:
+                    fitted[key] = role
+            roles = fitted
         for child in self.children:
             child.set_config_roles(roles)
 
@@ -8167,7 +8281,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         for config_index, config in enumerate(configs):
             try:
                 materialized.append(
-                    _materialize_multi_shape_config(self.config_spec, config)
+                    _materialize_multi_shape_config(self.config_spec, config, self.args)
                 )
             except exc.InvalidConfig as error:
                 results[config_index] = results[config_index]._replace(
@@ -8182,7 +8296,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 valid_indices.append(config_index)
         if not materialized:
             return results
-        materialized_keys = [repr(config) for config in materialized]
+        materialized_keys = [_config_key(config) for config in materialized]
         executed_configs = [copy.deepcopy(config) for config in materialized]
 
         child_metric_snapshots = [
@@ -8333,6 +8447,8 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             ]
             compile_time = max(compile_times, default=None)
             anchor_fn = row[0].fn
+            if self.args.block_bounds:
+                original = materialized[child_config_index]
             result = BenchmarkResult(
                 config=original,
                 fn=anchor_fn,
@@ -8372,7 +8488,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         """Promote child source repairs once every shape has a finite timing."""
         for case_index, child in enumerate(self.children):
             for materialized, repair in child.take_effective_source_repairs().items():
-                key = repr(materialized)
+                key = _config_key(materialized)
                 measurement = self.args.measurements.get(key)
                 if measurement is None:
                     continue
@@ -8541,8 +8657,10 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         )
 
     def raw_latency(self, config: Config) -> float:
-        materialized = _materialize_multi_shape_config(self.config_spec, config)
-        measurement = self.args.measurements.get(repr(materialized))
+        materialized = _materialize_multi_shape_config(
+            self.config_spec, config, self.args
+        )
+        measurement = self.args.measurements.get(_config_key(materialized))
         if measurement is None:
             return inf
         timings, _, _ = measurement
@@ -8552,7 +8670,9 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         return _has_valid_multi_shape_measurement(self.args, self.config_spec, config)
 
     def log_selected(self, config: Config) -> None:
-        materialized = _materialize_multi_shape_config(self.config_spec, config)
+        materialized = _materialize_multi_shape_config(
+            self.config_spec, config, self.args
+        )
         summary = _format_selected_multi_shape_measurement(self.args, materialized)
         if summary is not None:
             self.log(summary)

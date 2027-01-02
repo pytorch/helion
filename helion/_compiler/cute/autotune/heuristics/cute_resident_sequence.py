@@ -128,7 +128,11 @@ class CuteResidentSequenceHeuristic(AutotunerHeuristic):
             for item in spec.block_sizes
         ):
             return None
-        cache_policies = _cute_reread_cache_policies(spec, columns)
+        # _plan admits only roots and explicit loops. There are no
+        # conditional or rolled graphs to renumber for a seed.
+        cache_policies = _cute_reread_cache_policies(
+            spec, columns, spec.memory_op_facts
+        )
         seeds = []
         for rows, threads in (
             (4, 32),

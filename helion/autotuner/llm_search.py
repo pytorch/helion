@@ -49,6 +49,7 @@ import time
 from typing import TYPE_CHECKING
 
 from .. import exc
+from ..runtime.config import _config_key
 from .base_search import BenchmarkResult
 from .base_search import PopulationBasedSearch
 from .base_search import PopulationMember
@@ -92,7 +93,7 @@ _MAX_STAGNANT_ROUNDS = 2
 class _SearchLoopState:
     """Track dedupe and early-stop state across guided-search rounds."""
 
-    seen_config_keys: set[str]
+    seen_config_keys: set[object]
     prev_best_perf: float = math.inf
     rounds_without_improvement: int = 0
 
@@ -221,7 +222,7 @@ class LLMGuidedSearch(PopulationBasedSearch):
 
         self._messages: list[dict[str, str]] = []
         self._all_benchmark_results: list[BenchmarkResult] = []
-        self._latest_results_by_config_key: dict[str, BenchmarkResult] = {}
+        self._latest_results_by_config_key: dict[object, BenchmarkResult] = {}
         self._llm_call_times: list[float] = []
         self._benchmark_times: list[float] = []
         self._llm_executor: concurrent.futures.ThreadPoolExecutor | None = None
@@ -496,10 +497,9 @@ class LLMGuidedSearch(PopulationBasedSearch):
         finally:
             self.settings.autotune_compile_timeout = original_compile_timeout
 
-    def _config_key(self, cfg: Config) -> str:
+    def _config_key(self, cfg: Config) -> object:
         """Return the stable key used to dedupe configs across rounds."""
-        # Use the normalized repr so identical configs collapse across round boundaries.
-        return repr(cfg)
+        return _config_key(cfg)
 
     def _initialize_prompt_state(self) -> None:
         """Reset prompt state for a fresh guided-search run."""
@@ -561,7 +561,7 @@ class LLMGuidedSearch(PopulationBasedSearch):
         return seed_configs
 
     def _dedupe_new_configs(
-        self, configs: list[Config], seen_config_keys: set[str]
+        self, configs: list[Config], seen_config_keys: set[object]
     ) -> list[Config]:
         """Filter out configs that have already been seen in earlier rounds."""
         # Drop configs that were already benchmarked or queued in prior rounds.

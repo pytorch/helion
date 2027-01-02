@@ -12,6 +12,7 @@ from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ...coalesced_transpose_copy import _TILE_TRANSPOSE_SPEC
 from ...coalesced_transpose_copy import match_coalesced_transpose_copy
+from ...flat_gather_lane import base_aligned_for_seed
 from ...tile_packing import TILES_PER_BLOCK_CHOICES
 from .cute import _seq_config_list
 
@@ -40,12 +41,8 @@ class CuteCoalescedTransposeCopyHeuristic(AutotunerHeuristic):
     def get_seed_config(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
-        match = match_coalesced_transpose_copy(env, device_ir, allow_unbound=True)
-        # Promote to autotune-off default for blocked swizzles (which otherwise
-        # lower as scalar 1B stores); keep tiled 2-D/N-D transpose defaults
-        # unchanged so existing transposed-store schedules remain comparable.
-        if match is None or match.kind != "block_swizzle":
-            return None
+        # Ranking uses the leading candidate of either family. Keep
+        # the single-seed hook consistent with that choice.
         seeds = cls.get_seed_configs(env, device_ir)
         return seeds[0] if seeds else None
 
@@ -57,6 +54,12 @@ class CuteCoalescedTransposeCopyHeuristic(AutotunerHeuristic):
         if match is None:
             return []
         spec = env.config_spec
+        # Both layouts import vector-copy helpers that the unversioned
+        # standalone launcher cannot supply. Rerank without them when
+        # a cache takes ownership of an already bound kernel.
+        spec.seeds_rest_on_addresses = True
+        if spec.unversioned_aot_code:
+            return []
         pdl_choices: tuple[bool, ...] = (
             (True, False) if spec.supports_config_key("cute_pdl") else (False,)
         )
@@ -80,6 +83,24 @@ class CuteCoalescedTransposeCopyHeuristic(AutotunerHeuristic):
             if match.s_bid is not None:
                 nt_map[match.s_bid] = 1
             bs_map = {match.r_bid: match.r_extent}
+            # Literal units have no slot. Register a one only for the
+            # axes the matched copy consumes, never an unrelated block.
+            units = {match.k_bid, match.q_bid, *(b for b, _ in match.batch_bids)}
+            for block in spec.block_sizes:
+                if block.block_id != match.r_bid:
+                    if block.block_id not in units:
+                        return []
+                    bs_map[block.block_id] = 1
+            # The scalar body in this layout can be much slower than
+            # the ordinary default. A bundle without address guards
+            # cannot use a default selected by the example addresses.
+            if not (
+                base_aligned_for_seed(
+                    env, match.src.tensor, min(16, match.src_pack_bytes)
+                )
+                and base_aligned_for_seed(env, match.dst.tensor, 16)
+            ):
+                return []
             for pack in packs[:2]:
                 for pdl in pdl_choices:
                     cand: dict[str, object] = {

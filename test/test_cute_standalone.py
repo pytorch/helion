@@ -465,9 +465,9 @@ def test_nested_runtime_scalar(tmp_path: Path, named_tuple: bool) -> None:
     torch.testing.assert_close(exported._nested(pair(x, 3.0)), x * 3.0)
 
 
-# The smoke test of the Helion-free interpreter; the MMA-DAG and flash
-# attention exports below run the same check on far larger kernels and are the
-# slow tier.
+# Check the export before and after editing its device function. Running
+# both versions in a fresh interpreter puts this test in the slow suite.
+@pytest.mark.slow
 def test_native_source_edit_without_helion(tmp_path: Path) -> None:
     x = torch.randn(128, device=DEVICE)
     bound = _pointwise.bind((x, 2.0))

@@ -343,6 +343,7 @@ def test_trace_records_backend_and_user_filtered_configs(
     log = AutotuningLogger(settings)
     backend_filter = Mock(side_effect=lambda config: config != configs[1])
     search = object.__new__(BaseSearch)
+    search.args = ()
     search.settings = settings
     search.log = log
     search._autotune_metrics = AutotuneMetrics()

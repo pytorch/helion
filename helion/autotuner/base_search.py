@@ -73,6 +73,7 @@ from .benchmark_provider import _benchmark_status_succeeded
 from .benchmark_provider import _clone_args
 from .benchmark_provider import _failures_before_unavailable
 from .benchmark_provider import _FaultedKernels
+from .benchmark_provider import _materialize_multi_shape_config
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _outside_of_the_search
 from .benchmark_provider import _searching_candidates
@@ -770,6 +771,7 @@ class BaseSearch(BaseAutotuner):
     # Only AOT collection with a filter needs the proposal
     # that produced each winner, for revalidation during measurement.
     _aot_filter_inputs: ConfigCache[ConfigSet] | None = None
+    args: Sequence[object] = ()
 
     @classmethod
     def takes(cls, bound_kernel: BoundKernel, args: Sequence[object]) -> bool:
@@ -825,7 +827,7 @@ class BaseSearch(BaseAutotuner):
             args, _MultiShapeAutotuneArgs
         ):
             args = kernel.kernel.normalize_args(*args)
-        self.args: Sequence[object] = args
+        self.args = args
         self.log = AutotuningLogger(self.settings)
         self.best_perf_so_far = inf
         self._benchmark_provider_cls = benchmark_provider_cls
@@ -1430,11 +1432,32 @@ class BaseSearch(BaseAutotuner):
 
             config_filter = record_proposal
         filtered: list[Config | None] = []
+        joint = (
+            self.args
+            if isinstance(self.args, _MultiShapeAutotuneArgs) and self.args.block_bounds
+            else None
+        )
         for config in configs:
+            if joint is not None:
+                # The filter must see the block sizes that would be timed.
+                try:
+                    config = _materialize_multi_shape_config(
+                        self.config_spec, config, joint
+                    )
+                except exc.InvalidConfig:
+                    filtered.append(None)
+                    continue
             candidate: Config | None = config
             if config_filter is not None:
                 with outside_of_searches(), _outside_of_the_search():
                     candidate = config_filter(config)
+                if joint is not None and candidate is not None:
+                    try:
+                        candidate = self.config_spec.normalized_config(candidate)
+                    except exc.InvalidConfig:
+                        candidate = None
+                    if candidate is not None and not joint.admits_blocks(candidate):
+                        candidate = None
             if candidate is not None and not self._backend_admits(candidate):
                 candidate = None
             if (
@@ -4190,8 +4213,18 @@ class PopulationBasedSearch(BaseSearch):
                 seen.add(default_config)
                 pinned_configs.add(default_config)
                 result.append(default_flat)
-        self._pinned_finalist_configs.update(pinned_configs)
-        self._explicit_finalist_configs.update(explicit_configs)
+        if isinstance(self.args, _MultiShapeAutotuneArgs) and self.args.block_bounds:
+            for original, destination in (
+                (pinned_configs, self._pinned_finalist_configs),
+                (explicit_configs, self._explicit_finalist_configs),
+            ):
+                for config in original:
+                    fitted = self.args.fit_seed(self.config_spec, config)
+                    if fitted is not None:
+                        destination.add(fitted)
+        else:
+            self._pinned_finalist_configs.update(pinned_configs)
+            self._explicit_finalist_configs.update(explicit_configs)
         self.log("Starting with seed/default configs")
 
         cached_entries = (
@@ -5912,6 +5945,11 @@ class PopulationBasedSearch(BaseSearch):
         in the shortlist whatever the search read for it."""
         # Snapshot: configs are mutated in place after being added (see
         # _record_best_member_for_config), which would corrupt this set.
+        if isinstance(self.args, _MultiShapeAutotuneArgs) and self.args.block_bounds:
+            fitted = self.args.fit_seed(self.config_spec, config)
+            if fitted is None:
+                return
+            config = fitted
         self._pinned_finalist_configs.add(config)
         if not compiler_seed:
             self._explicit_finalist_configs.add(config)

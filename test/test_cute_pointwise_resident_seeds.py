@@ -92,7 +92,9 @@ def _slots(bound: BoundKernel, tensor: str) -> set[int]:
 def test_small_inputs_get_l2_last_and_the_large_stream_stays_default() -> None:
     bound = _bind(_rope_like, *_rope_args(k_heads=4))
     with bound.env:
-        policies = _resident_input_eviction_policies(bound.env)
+        policies = _resident_input_eviction_policies(
+            bound.env, bound.config_spec.memory_op_facts
+        )
     assert policies is not None
     spec = bound.config_spec
     assert len(policies) == spec.load_eviction_policies.length
@@ -108,7 +110,9 @@ def test_inputs_beyond_a_quarter_of_l2_are_not_kept() -> None:
     # exceeds a quarter of the fallback L2; only the table stays resident.
     bound = _bind(_rope_like, *_rope_args(k_heads=32))
     with bound.env:
-        policies = _resident_input_eviction_policies(bound.env)
+        policies = _resident_input_eviction_policies(
+            bound.env, bound.config_spec.memory_op_facts
+        )
     assert policies is not None
     assert {policies[slot] for slot in _slots(bound, "cos")} == {"l2_last"}
     assert {policies[slot] for slot in _slots(bound, "grad_k_out")} == {""}
@@ -118,7 +122,12 @@ def test_inputs_beyond_a_quarter_of_l2_are_not_kept() -> None:
 def test_equal_streams_have_no_resident_variant() -> None:
     bound = _bind(_two_streams, torch.empty((4096, 4096)), torch.empty((4096, 4096)))
     with bound.env:
-        assert _resident_input_eviction_policies(bound.env) is None
+        assert (
+            _resident_input_eviction_policies(
+                bound.env, bound.config_spec.memory_op_facts
+            )
+            is None
+        )
 
 
 def test_sm107_streamed_binary_default_keeps_the_reference_scalar() -> None:
@@ -175,7 +184,9 @@ def test_persistent_pointwise_seeds_carry_the_resident_and_reversed_siblings() -
     seeds = bound.config_spec.compiler_seed_configs
     assert seeds
     with bound.env:
-        resident = _resident_input_eviction_policies(bound.env)
+        resident = _resident_input_eviction_policies(
+            bound.env, bound.config_spec.memory_op_facts
+        )
     plain = [s for s in seeds if not s.config.get("load_eviction_policies")]
     kept = [s for s in seeds if s.config.get("load_eviction_policies") == resident]
     reversed_order = [s for s in kept if s.config.get("loop_orders") == [[1, 0]]]
@@ -509,3 +520,26 @@ def test_a_row_tile_without_rows_to_share_keeps_the_one_seed(case: str) -> None:
     for seed in paired:
         assert "cute_compiler_pipeline" not in seed.config
         assert _geometry(seed)[0] == (1, 1, 1024)
+
+
+def test_resident_policy_skips_a_pruned_load() -> None:
+    def branchy(x: torch.Tensor, b: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        m, n = x.shape
+        out = torch.empty_like(x)
+        for tm, tn in hl.tile([m, n]):
+            scale = b[tn]
+            if tn.block_size > 2048:
+                scale = scale + s[tn]
+            out[tm, tn] = x[tm, tn] * scale[None, :] + b[tn][None, :]
+        return out
+
+    bound = _bind(
+        branchy, torch.empty(4096, 4096), torch.empty(4096), torch.empty(4096)
+    )
+    policies = [
+        s.get("load_eviction_policies")
+        for s in bound.config_spec.compiler_seed_configs
+        if s.block_sizes == [1, 2048]
+    ]
+    assert ["l2_last", "", "l2_last", ""] in policies
+    assert ["l2_last", "l2_last", "", "l2_last"] not in policies

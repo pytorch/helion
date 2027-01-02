@@ -5,6 +5,7 @@ import functools
 import math
 import os
 from pathlib import Path
+import struct
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from helion._compiler.triton.backend import TritonBackend
 from helion._process_state import temporary_cache_directory
 from helion._process_state import variable_here
 from helion._testing import DEVICE
+from helion._testing import _get_backend
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
@@ -61,6 +63,7 @@ from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.search_surface import BackendSearchSurface
 import helion.language as hl
 from helion.runtime.config import Config
+from helion.runtime.config import _config_key
 from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import Kernel
 from helion.runtime.settings import Settings
@@ -150,6 +153,129 @@ def _make_carrier(
     )
 
 
+@helion.kernel(static_shapes=True)
+def _registered_add_one(
+    x: torch.Tensor, low: hl.constexpr, high: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    block = hl.register_block_size(low, high)
+    for t in hl.tile(x.size(0), block_size=block):
+        out[t] = x[t] + 1
+    return out
+
+
+@onlyBackends(["pallas"])
+@skipIfRefEager("requires a compiler binding")
+def test_joint_block_ranges_include_each_bindings_alignment_floor() -> None:
+    with cpu_render_target():
+        for high in (8, 256):
+            specs = [
+                _registered_add_one.bind((torch.empty(n), 1, high)).config_spec
+                for n in (4096, 8)
+            ]
+            assert [spec.block_sizes[0].min_size for spec in specs] == [128, 8]
+            for order in (specs, specs[::-1]):
+                if high == 8:
+                    with pytest.raises(
+                        exc.InvalidAPIUsage, match="no common registered range"
+                    ):
+                        benchmark_provider_module._joint_block_bounds(order)
+                else:
+                    assert benchmark_provider_module._joint_block_bounds(order) == (
+                        (0, 128, 256),
+                    )
+
+
+@onlyBackends(["triton", "cute", "pallas"])
+@skipIfRefEager("requires a compiler binding")
+def test_joint_block_ranges_constrain_measurement_and_installation() -> None:
+    x = torch.empty(4096)
+    # Pallas raises the minimum of an fp32 vector to 128.
+    scale = 128 if _get_backend() == "pallas" else 1
+    low, high, large = 4 * scale, 8 * scale, 64 * scale
+    wide = (x, 1, large)
+    narrow = (x, low, high)
+    kernel = _registered_add_one
+    runs = []
+
+    def sample(bound, args, **kwargs):
+        assert args.block_bounds == ((0, low, high),)
+        assert args.workload_key[-1] == ("registered_blocks", args.block_bounds)
+        for size, expected in [(large, high), (low, low), (1, low)]:
+            sparse = Config(block_sizes=[size])
+            actual = _materialize_multi_shape_config(bound.config_spec, sparse, args)
+            assert actual.block_sizes == [expected]
+            assert sparse.block_sizes == [size]
+        if _get_backend() == "cute":
+            threaded = _materialize_multi_shape_config(
+                bound.config_spec, Config(block_sizes=[64], num_threads=[32]), args
+            )
+            assert threaded.block_sizes == [8]
+            assert 0 < threaded.num_threads[0] <= 8
+            assert 8 % threaded.num_threads[0] == 0
+            with patch.object(args, "forced_fields", frozenset({"num_threads"})):
+                forced = _materialize_multi_shape_config(
+                    bound.config_spec, Config(block_sizes=[64], num_threads=[8]), args
+                )
+                assert forced.num_threads == [8]
+                # The backend decides divisibility after flattening.
+                wider = _materialize_multi_shape_config(
+                    bound.config_spec, Config(block_sizes=[64], num_threads=[32]), args
+                )
+                assert wider.num_threads == [32]
+        runs.append(args)
+        return Config(block_sizes=[large])
+
+    with (
+        cpu_render_target(),
+        patch(
+            "helion.runtime.kernel._canonicalize_multi_shape_device",
+            return_value=torch.device("cuda", 0),
+        ),
+        patch("helion.runtime.kernel._current_device_index", return_value=0),
+        patch.object(BoundKernel, "compile_config", return_value=lambda *args: None),
+    ):
+        backend = type(kernel.bind(wide).env.backend)
+        if _get_backend() == "pallas":
+            # Even the wider of these registrations is below the TPU
+            # alignment floor. Their effective ranges meet at that floor.
+            specs = [kernel.bind((x, 1, n)).config_spec for n in (8, 64)]
+            assert benchmark_provider_module._joint_block_bounds(specs) == (
+                (0, 128, 128),
+            )
+        with (
+            patch.object(backend, "autotune", side_effect=sample),
+            patch.object(backend, "make_ephemeral_cache", return_value=None),
+            patch.object(backend, "finalize_ephemeral_cache"),
+        ):
+            for name, value in (("block_size", large), ("block_sizes", [large])):
+                with (
+                    patch.object(
+                        kernel.settings, "autotune_config_overrides", {name: value}
+                    ),
+                    pytest.raises(
+                        helion.exc.InvalidAPIUsage, match="outside the common range"
+                    ),
+                ):
+                    kernel.autotune_multi((wide, narrow))
+            for order in ((wide, narrow), (narrow, wide)):
+                winner = kernel.autotune_multi(order)
+                assert winner.block_sizes == [high]
+                for case in order:
+                    installed = kernel.bind(case)._config
+                    assert installed is not None and installed.block_sizes == [high]
+            with pytest.raises(
+                helion.exc.InvalidAPIUsage, match="no common registered range"
+            ):
+                kernel.autotune_multi((narrow, (x, 16 * scale, large)))
+        assert len(runs) == 2
+        # An ordinary render retains the original, wider registration.
+        single = kernel.bind(wide).config_spec.normalized_config(
+            Config(block_sizes=[large])
+        )
+        assert single.block_sizes == [large]
+
+
 class TestMultiShapeConfigMaterialization(unittest.TestCase):
     def test_alias_overlay_is_detached(self) -> None:
         spec = _make_config_spec()
@@ -231,6 +357,7 @@ def _cache_kernel_source(value: object) -> object:
 
 
 class _RuntimeConfigSpec:
+    block_sizes = ()
     search_surface = BackendSearchSurface()
 
     def structural_fingerprint(
@@ -1339,6 +1466,88 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
             self.assertEqual(received[0].block_sizes, [64])
             self.assertIsNot(received[0], configs[0])
 
+    def test_every_child_benchmarks_the_shared_registered_block(self) -> None:
+        cases = [_FakeBoundKernel(_make_config_spec(), [1.0]) for _ in range(2)]
+        provider, _ = self._make_provider(cases)
+        provider.args.block_bounds = ((0, 1, 8),)
+        proposal = Config(block_size=64)
+        (result,) = provider.benchmark([proposal], desc="joint")
+        self.assertEqual(result.perf, 1.0)
+        self.assertEqual(result.config.block_sizes, [8])
+        self.assertTrue(provider.has_valid_measurement(proposal))
+        self.assertTrue(provider.has_valid_measurement(Config(block_sizes=[8])))
+        self.assertEqual(proposal.config, {"block_size": 64})
+        for child in cast("list[_FakeLocalBenchmarkProvider]", provider.children):
+            received, _ = child.benchmark_calls[0]
+            self.assertEqual(received[0].block_sizes, [8])
+
+    def test_joint_config_filter_and_roles_see_fitted_blocks(self) -> None:
+        cases = [_FakeBoundKernel(_make_config_spec(), [1.0]) for _ in range(2)]
+        provider, _ = self._make_provider(cases)
+        provider.args.block_bounds = ((0, 1, 8),)
+        big = Config(block_sizes=[64])
+        small = Config(block_sizes=[8])
+        for child in provider.children:
+            child.set_config_roles = Mock()
+            child.set_compiler_seed_configs = Mock()
+        invalid = Config(block_size=4, block_sizes=[16])
+        provider.set_config_roles(
+            {big: "default config", small: "compiler seed", invalid: "compiler seed"}
+        )
+        provider.set_compiler_seed_configs([invalid, big])
+        normalized = provider.config_spec.normalized_config(small)
+        for child in provider.children:
+            child.set_compiler_seed_configs.assert_called_once_with([normalized])
+            (roles,) = child.set_config_roles.call_args.args
+            self.assertEqual(roles[normalized], "default config")
+        calls = []
+
+        def screen(config):
+            calls.append(config.block_sizes)
+            return config if config.block_sizes[0] >= 16 else None
+
+        search = object.__new__(BaseSearch)
+        search.args = provider.args
+        search.config_spec = provider.config_spec
+        search.settings = Settings(autotune_config_filter=screen)
+        self.assertEqual(
+            search._apply_config_filter([big], record_trace=False), ([], [])
+        )
+        self.assertEqual(calls, [[8]])
+        search.settings.autotune_config_filter = lambda _: big
+        self.assertEqual(
+            search._apply_config_filter([small], record_trace=False), ([], [])
+        )
+
+    def test_a_matmul_does_not_remove_another_bindings_pointwise_limit(self) -> None:
+        first, second = _make_config_spec(), _make_config_spec()
+        first.block_sizes[0].registered_bounds = (1, 64)
+        second.block_sizes[0].registered_bounds = (1, 8)
+        dot = SimpleNamespace(m_block_id=0, n_block_id=1, k_block_id=2)
+        with patch.object(first, "matmul_facts", [dot]):
+            for high in (64, 8):
+                first.block_sizes[0].registered_bounds = (1, high)
+                first.block_sizes[0].allow_overshoot(64)
+                for specs in ((first, second), (second, first)):
+                    self.assertEqual(
+                        benchmark_provider_module._joint_block_bounds(specs),
+                        ((0, 1, 8),),
+                    )
+
+    def test_measurements_distinguish_nan_payloads(self) -> None:
+        spec = _make_config_spec()
+        provider, _ = self._make_provider(
+            [_FakeBoundKernel(spec, [1.0, 3.0])], aggregation="max"
+        )
+        configs = [
+            Config.from_dict({"value": struct.unpack(">d", bytes.fromhex(bits))[0]})
+            for bits in ("7ff8000000000001", "7ff8000000000002")
+        ]
+        self.assertEqual(repr(configs[0]), repr(configs[1]))
+        with patch.object(spec, "normalize", return_value=None):
+            provider.benchmark(configs, desc="joint")
+            self.assertEqual([provider.raw_latency(c) for c in configs], [1.0, 3.0])
+
     def test_deduplicated_child_result_is_successful(self) -> None:
         spec = _make_config_spec()
         provider, _ = self._make_provider(
@@ -1399,7 +1608,9 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
         self.assertEqual(repaired.status, "deduplicated")
         self.assertAlmostEqual(repaired.perf, math.sqrt(2.0))
         self.assertIs(repaired.fn, replacement_fn)
-        timings, objective, statuses = provider.args.measurements[repr(materialized)]
+        timings, objective, statuses = provider.args.measurements[
+            _config_key(materialized)
+        ]
         self.assertEqual(timings, (1.0, 2.0))
         self.assertAlmostEqual(objective, math.sqrt(2.0))
         self.assertEqual(
@@ -1516,6 +1727,7 @@ class TestMultiShapeBenchmarkProvider(unittest.TestCase):
             children.append(child)
         provider = MultiShapeBenchmarkProvider.__new__(MultiShapeBenchmarkProvider)
         provider.children = children
+        provider.args = _make_carrier(())
 
         provider.set_compiler_seed_configs(
             [Config(block_sizes=[64]), Config(block_sizes=[128])]
@@ -2258,6 +2470,22 @@ class TestMultiShapeCacheBoundary(unittest.TestCase):
         cache.put = Mock()  # type: ignore[method-assign]
         return cache
 
+    @patch("helion.autotuner.base_cache.should_skip_cache", return_value=False)
+    def test_backfill_preserves_measured_block_sizes(self, skip_cache: object) -> None:
+        carrier = _make_carrier(((object(), ()), (object(), ())))
+        carrier.block_bounds = ((0, 4, 8),)
+        cache = self._make_cache(carrier)
+        cache.autotuner.config_spec.block_sizes[0].min_size = 4
+        # A split can release a constraint of the old workload. A hit on
+        # its key would shrink 64 to 8. Normalizing on its anchor would
+        # already have raised 2 to an unmeasured block of 4 when saving.
+        cache._save_for_left_search(Config(block_size=64))
+        cache._save_for_left_search(Config(block_sizes=[2]))
+        cache.put.assert_not_called()
+        cache._save_for_left_search(Config(block_size=4))
+        cache.put.assert_called_once()
+        self.assertEqual(cache.put.call_args.args[0].block_sizes, [4])
+
     def test_all_invalid_run_raises_before_cache_put(self) -> None:
         carrier = _make_carrier(((object(), ()),))
         carrier.search_started = True
@@ -2280,7 +2508,7 @@ class TestMultiShapeCacheBoundary(unittest.TestCase):
             cache.autotuner.config_spec,
             Config(block_size=64),
         )
-        carrier.measurements[repr(materialized)] = ((1.0,), 1.0, ("ok",))
+        carrier.measurements[_config_key(materialized)] = ((1.0,), 1.0, ("ok",))
 
         result = cache.autotune(skip_cache=True)
 
@@ -2595,7 +2823,9 @@ class TestMultiShapeAutotuneIntegration(unittest.TestCase):
         materialized = _materialize_multi_shape_config(
             add.bind(arg_sets[0]).config_spec, winner
         )
-        self.assertEqual(objectives[repr(materialized)], min(objectives.values()))
+        self.assertEqual(
+            objectives[_config_key(materialized)], min(objectives.values())
+        )
         for args in arg_sets:
             torch.testing.assert_close(add(*args), args[0] + args[1])
 

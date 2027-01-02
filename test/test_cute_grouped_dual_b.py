@@ -72,12 +72,18 @@ def _grouped_dual_b_geglu(
     wu: torch.Tensor,
     offs: torch.Tensor,
     up_policy: hl.constexpr = None,
+    branch: hl.constexpr = None,
 ) -> torch.Tensor:
     rows, k = x.shape
     groups, n, _ = wg.shape
     out = torch.empty((rows, n), dtype=x.dtype, device=x.device)
     for g_tile, tm, tn in hl.tile([groups, rows, n], block_size=[1, None, None]):
         gi = g_tile.index.sum()
+        if branch == "before":
+            if tn.block_size > 128:
+                hl.device_print("wide", offs[0])
+            else:
+                hl.device_print("narrow", offs[1])
         start = offs[gi]
         end = offs[gi + 1]
         count = end - start
@@ -91,6 +97,11 @@ def _grouped_dual_b_geglu(
             up = hl.load(wu, [gi, tn, tk], eviction_policy=up_policy)
             acc_u = torch.addmm(acc_u, a, up.T)
         val = (F.gelu(acc_g) * acc_u).to(out.dtype)
+        if branch == "after":
+            if tn.block_size > 128:
+                hl.device_print("wide", offs[0])
+            else:
+                hl.device_print("narrow", offs[1])
         hl.store(out, [r, tn], val, extra_mask=valid[:, None])
     return out
 
@@ -345,7 +356,9 @@ def test_two_grouped_weights_keep_their_load_policies(
 
 
 @cache
-def _geglu_cpu_bind() -> tuple[BoundKernel[torch.Tensor], tuple[torch.Tensor, ...]]:
+def _geglu_cpu_bind(
+    branch: str | None = None,
+) -> tuple[BoundKernel[torch.Tensor], tuple[torch.Tensor, ...]]:
     args = (
         torch.empty((1024, 256), dtype=torch.bfloat16),
         torch.empty((4, 256, 256), dtype=torch.bfloat16),
@@ -353,7 +366,7 @@ def _geglu_cpu_bind() -> tuple[BoundKernel[torch.Tensor], tuple[torch.Tensor, ..
         torch.arange(0, 1025, 256, dtype=torch.int32),
     )
     with gb300_target(), forbid_cuda_work():
-        return _grouped_dual_b_geglu._bind_isolated(args), args
+        return _grouped_dual_b_geglu._bind_isolated((*args, None, branch)), args
 
 
 def _hinted_copy_descriptors(code: str) -> set[tuple[str, str]]:
@@ -393,6 +406,26 @@ def test_weight_loaded_after_the_first_addmm_keeps_its_policy(ctas: int) -> None
     }
 
 
+@pytest.mark.parametrize(("branch", "slot"), [("after", 4), ("before", 5)])
+def test_delayed_weight_across_a_folded_branch(branch: str, slot: int) -> None:
+    # The diagnostic prints keep a scalar load in each arm. At 128 columns
+    # only the second arm runs. Its slot shifts even if the weight's does not.
+    bound, _ = _geglu_cpu_bind(branch)
+    with gb300_target(), forbid_cuda_work():
+        cfg = _dual_b_cfg(
+            cluster_m=1, cluster_n=1, source_m=128, mma_n=128, carrier_bm=256
+        )
+        policies = [""] * bound.config_spec.load_eviction_policies.length
+        assert len(policies) == 7
+        policies[slot] = "streaming"
+        cfg.config["load_eviction_policies"] = policies
+        src = bound.to_code(cfg)
+    assert "'grouped_dual_b': True" in src
+    assert _hinted_copy_descriptors(src) == {
+        ("tcgen05_grouped_tensormap_b2_desc_ptr", "_cute_tma_l2_evict_first()")
+    }
+
+
 @pytest.mark.parametrize(
     ("form", "hinted"), [("scalar", True), ("full", True), ("short", False)]
 )
@@ -407,16 +440,9 @@ def test_uniform_policy_does_not_need_the_delayed_weight_position(
         if form == "scalar"
         else ["l2_last"] * (slots if form == "full" else slots - 1)
     )
-    # Model an unknown first slot without changing the fused kernel's operand
-    # eligibility. A uniform policy only needs to know the load owns a slot.
-    with (
-        gb300_target(),
-        forbid_cuda_work(),
-        patch(
-            "helion._compiler.cute.cute_mma._first_config_dependent_eviction_slot",
-            return_value=0,
-        ),
-    ):
+    # The search may not know the slot before choosing the block sizes.
+    # A complete uniform policy must survive that transfer.
+    with gb300_target(), forbid_cuda_work():
         source = bound.to_code(cfg)
         spec = bound.config_spec
         sites = spec.tcgen05.grouped_tma_policy_sites

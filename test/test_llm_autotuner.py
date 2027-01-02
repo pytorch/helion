@@ -42,6 +42,7 @@ from helion.autotuner.logger import AutotuneLogEntry
 from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.metrics import AutotuneMetrics
 import helion.language as hl
+from helion.runtime.config import _config_key
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
@@ -2100,7 +2101,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
         )
         # What the last run's stages and batch left as measurements over
         # several shapes.
-        measurements: dict[str, tuple] = {}
+        measurements: dict[object, tuple] = {}
 
         def run(
             llm_perf: float,
@@ -2143,7 +2144,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                 """As a multi-shape provider records a config it has run."""
                 if shapes:
                     statuses = by_shape or (status,)
-                    search_args.measurements[repr(config)] = (  # type: ignore[union-attr]
+                    search_args.measurements[_config_key(config)] = (  # type: ignore[union-attr]
                         (perf,) * len(statuses),
                         perf,
                         statuses,
@@ -2375,7 +2376,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
             run(0.3, 0.5, timed=False, batch=timeouts, shapes=True),
             (stage_config, 0.5, False),
         )
-        self.assertEqual(measurements[repr(stage_config)], ((0.5,), 0.5, (ok,)))
+        self.assertEqual(measurements[_config_key(stage_config)], ((0.5,), 0.5, (ok,)))
         self.assertEqual(
             run(
                 0.9,
@@ -2386,10 +2387,12 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
             ),
             (llm_config, 0.9, False),
         )
-        self.assertEqual(measurements[repr(llm_config)], ((0.9,), 0.9, (ok,)))
+        self.assertEqual(measurements[_config_key(llm_config)], ((0.9,), 0.9, (ok,)))
         # ... the other config's stays the batch's, and a config that comes
         # back on the batch's reading has the batch's.
-        self.assertEqual(measurements[repr(stage_config)], ((inf,), inf, ("error",)))
+        self.assertEqual(
+            measurements[_config_key(stage_config)], ((inf,), inf, ("error",))
+        )
         self.assertEqual(
             run(
                 0.7,
@@ -2401,7 +2404,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
             ),
             (llm_config, 0.7, False),
         )
-        self.assertEqual(measurements[repr(llm_config)], ((0.7,), 0.7, (ok,)))
+        self.assertEqual(measurements[_config_key(llm_config)], ((0.7,), 0.7, (ok,)))
         # Over two shapes the provider says "timeout" for a config that
         # timed out on one, whatever the other found. A config that a shape
         # rejected is rejected: stage 2's alone, and the LLM stage's comes
@@ -2417,7 +2420,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
             ),
             (llm_config, 0.9, False),
         )
-        self.assertEqual(measurements[repr(llm_config)], ((0.9,), 0.9, (ok,)))
+        self.assertEqual(measurements[_config_key(llm_config)], ((0.9,), 0.9, (ok,)))
         # ... or both, and the search has found no config.
         with self.assertRaises(helion.exc.NoConfigFound):
             run(

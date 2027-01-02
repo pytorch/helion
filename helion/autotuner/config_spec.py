@@ -641,16 +641,17 @@ class MemoryOpFact(NamedTuple):
     """Metadata linking one ``Config.indexing`` slot to its graph memory op, one entry per
     lowering of a load/store in the order code generation lowers them (a ``while`` condition's
     load gets two on a backend that slots each lowering): ``indexing_index`` is the slot for the
-    configs that roll no reduction (a load of a ``tile.index`` value or of a stack tensor, which
-    takes none, has one after the others), and ``DeviceIR.config_memory_op_facts`` gives the
-    facts of any config.
+    configs that roll no reduction and emit both sides of every branch (a load of a
+    ``tile.index`` value or of a stack tensor, which takes none, has one after the others).
+    Use ``DeviceIR.config_memory_op_facts`` for the actual indexing and eviction slots of a
+    config that rolls reductions or folds branches.
     Lets heuristics reason about *which* load/store a slot is, not a bare positional index.
 
     The reduction-fact builders consume the enrichment fields below (all reduction-AGNOSTIC — no
     notion of which axis is "the" reduction; the builders index them by the reduction's ``block_id``).
     """
 
-    indexing_index: int  # slot in Config.indexing of a config that rolls no reduction
+    indexing_index: int  # slot in Config.indexing
     kind: str  # "load" | "store"
     eviction_index: int | None  # slot in Config.load_eviction_policies, else None
     tensor_name: str | None  # host buffer name being accessed, e.g. "x", "weight"
@@ -3239,8 +3240,22 @@ class ConfigSpec:
             if named is not None and named != size:
                 block_sizes[i] = size
                 held[spec.block_id] = named, size
+        return self.refit_changed_blocks(config, held)
+
+    def refit_changed_blocks(
+        self,
+        config: dict[str, Any],
+        held: dict[int, tuple[int, int]],
+        *,
+        forced_fields: frozenset[str] = frozenset(),
+    ) -> bool:
+        # Fit warp specialization and thread counts to changed block sizes.
         specialized = config.get("range_warp_specializes")
-        if held and isinstance(specialized, list):
+        if (
+            held
+            and isinstance(specialized, list)
+            and "range_warp_specializes" not in forced_fields
+        ):
             # Whether a tile can have a warp of its own for the loads through tensor
             # descriptors, only Triton's compiler knows ("PassManager::run failed").
             config["range_warp_specializes"] = [None] * len(specialized)
@@ -3252,6 +3267,10 @@ class ConfigSpec:
             if spec.block_id not in held or type(count) is not int or count <= 0:
                 continue
             named, size = held[spec.block_id]
+            if "num_threads" in forced_fields:
+                # The backend knows which dimensions flatten together.
+                # Their product can be divisible where this block is not.
+                continue
             # 64 elements on 32 threads become 32 elements on 16 threads: a thread that
             # had several keeps two, as a reduction in stages needs a loop over them.
             most = size if count >= named else max(size // 2, 2)

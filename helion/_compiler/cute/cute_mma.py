@@ -14932,40 +14932,31 @@ def _late_grouped_tma_policy(
     df: DeviceFunction, operand: _MmaOperandInfo, policies: list[str] | tuple[str, ...]
 ) -> str:
     """Policy for a second weight whose fused copy is emitted at the first addmm."""
+    from ..device_ir import codegen_memory_op_fact_pairs
+
     persistent = _grouped_tma_policy_slot(operand)
     if persistent is None:
         return ""
-    ir = df.codegen.host_function.device_ir
-    pairs = ir.config_memory_op_fact_pairs(df.config)
-    # Folding can remove slots. If all slots the config can reach carry the
-    # same physical priority, its value is known without locating this load.
-    last = max(
-        (
-            after.eviction_index
-            for _, after in pairs
-            if after.eviction_index is not None
-        ),
-        default=-1,
+    # This operand has not been lowered yet. Use the actual graphs and the
+    # branches selected for this launch, including any shifts *before* it.
+    pairs = codegen_memory_op_fact_pairs(
+        df.codegen.codegen_graphs,
+        df.codegen.host_function.device_ir.root_ids,
+        live_graph_ids=df.tile_strategy._constexpr_live_graph_ids,
     )
-    uniform = uniform_staged_load_policy(policies, last + 1)
-    if uniform is not None:
-        return uniform
-    ambiguous = _first_config_dependent_eviction_slot(ir)
-    if ambiguous is not None and (
-        persistent >= ambiguous
-        or any(before.eviction_index != after.eviction_index for before, after in pairs)
-    ):
-        return ""
     positions = {
         after.eviction_index
         for before, after in pairs
-        if before.eviction_index == persistent
+        if before.eviction_index == persistent and after.eviction_index is not None
     }
+    if not positions:
+        return ""
     if len(positions) == 1:
         (slot,) = positions
-        if slot is not None and slot < len(policies):
-            return policies[slot]
-    return ""
+        return policies[slot] if slot < len(policies) else ""
+    # A uniform policy also works when rolling duplicated the operand.
+    slots = sum(after.eviction_index is not None for _, after in pairs)
+    return uniform_staged_load_policy(policies, slots) or ""
 
 
 def _tma_cache_keywords(

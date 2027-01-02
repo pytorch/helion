@@ -25,6 +25,7 @@ import torch
 import helion
 from helion._compiler.cute.autotune.heuristics import cute_row_stream_retention
 from helion._compiler.cute.autotune.heuristics.cute import CuteReductionTileHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import _seed_memory_op_facts
 from helion._compiler.cute.autotune.heuristics.cute_lane_unrolled_warp_rows import (
     CuteLaneUnrolledWarpRowsHeuristic,
 )
@@ -35,15 +36,13 @@ from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import 
     CuteRowStreamRetentionHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import (
-    _code_load_facts,
-)
-from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import (
     row_stream_retention_seed_configs,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_stream_retention import (
     row_streams,
 )
 from helion._compiler.cute.target_facts import TargetFacts
+from helion._compiler.device_ir import codegen_memory_op_fact_pairs
 from helion._hardware import HardwareInfo
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
@@ -668,10 +667,12 @@ def test_rows_above_one_per_cta_get_the_twins_of_their_row_packet_seeds() -> Non
             config = spec.normalized_config(helion.Config.from_dict(carrier))
             assert [
                 (fact.kind, fact.tensor_name, fact.eviction_index)
-                for fact in _code_load_facts(bound.env, device_ir, config) or ()
+                for fact in _seed_memory_op_facts(device_ir, config) or ()
             ] == [
                 (fact.kind, fact.tensor_name, fact.eviction_index)
-                for fact in device_ir.config_memory_op_facts(config)
+                for _, fact in codegen_memory_op_fact_pairs(
+                    device_ir.config_codegen_graphs(config), device_ir.root_ids
+                )
             ]
 
 
@@ -697,15 +698,21 @@ def test_twins_take_the_slots_of_the_branch_their_block_sizes_take() -> None:
         Counter({("residual", "retained"): 1, ("x", "streamed"): 1}),
         Counter({("residual", "streamed"): 1, ("x", "retained"): 1}),
     ]
-    # With the slots of both branches the same seeds' twins hint the second
+    # Reproduce the old numbering with all graphs, including the untaken
+    # arm. With those slots the same seeds' twins hint the second
     # stream and the broadcast weight.
     seeds = [seed for seed in spec.compiler_seed_configs if seed not in twins]
     with (
         bound.env,
         patch.object(
             cute_row_stream_retention,
-            "_code_load_facts",
-            lambda env, device_ir, config: device_ir.config_memory_op_facts(config),
+            "_seed_memory_op_facts",
+            lambda device_ir, config: [
+                fact
+                for _, fact in codegen_memory_op_fact_pairs(
+                    device_ir.config_codegen_graphs(config), device_ir.root_ids
+                )
+            ],
         ),
     ):
         shifted = row_stream_retention_seed_configs(
@@ -730,7 +737,7 @@ def test_the_code_s_load_facts_follow_the_branch_a_config_takes() -> None:
                 carrier.config | {"block_sizes": [rows], "num_threads": [0, 8]}
             )
         )
-        facts = _code_load_facts(bound.env, bound.host_function.device_ir, config)
+        facts = _seed_memory_op_facts(bound.host_function.device_ir, config)
         return (
             None
             if facts is None

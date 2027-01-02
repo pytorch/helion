@@ -262,7 +262,8 @@ def test_a_pick_that_rolls_a_reduction_is_moved_by_its_own_facts() -> None:
 
 @skipUnlessBackends(["triton", "cute"])
 @skipIfRefEagerMark("ref eager mode binds no config spec")
-def test_a_pick_that_lowers_an_if_has_no_load_moves() -> None:
+@pytest.mark.parametrize("columns", [32, 128])
+def test_a_pick_places_load_moves_after_a_branch(columns: int) -> None:
     if reason := codegen_skip_reason(_get_backend()):
         pytest.skip(reason)
 
@@ -279,43 +280,45 @@ def test_a_pick_that_lowers_an_if_has_no_load_moves() -> None:
             )
         return out
 
-    # 8 MiB of rows; the pick's 32 columns a tile decide the `if`
     x = torch.zeros(2048, 1024)
     with cpu_render_target():
         bound = branchy.bind((x, torch.zeros(1024), torch.zeros(1024)))
         spec = bound.config_spec
         pick = spec.normalized_config(
-            {**spec.autotune_reference_config().config, "block_sizes": [8, 32]}
+            {**spec.autotune_reference_config().config, "block_sizes": [8, columns]}
         )
         hints = polish.bound_hints("branchy", bound, pick)
         assert bound.host_function is not None
         with bound.env:
-            facts = bound.host_function.device_ir.config_memory_op_facts(pick)
-        # the policy where the facts have the rows' load
-        policies = ["", "", "first", ""]
+            pairs = bound.host_function.device_ir.config_memory_op_fact_pairs(pick)
+        loads = [pair for pair in pairs if pair[1].kind == "load"]
+        live = (
+            ["b", "x", "b"]
+            if _get_backend() == "cute" and columns == 32
+            else ["b", "s", "x", "b"]
+        )
+        assert [fact.tensor_name for _, fact in loads] == live
+        slot = live.index("x")
+        original, lowered = loads[slot]
+        assert original.eviction_index == 2
+        assert lowered.eviction_index == slot
+        assert [op.indexing_index for _, op in pairs] == list(range(len(live) + 1))
+        # A saved vector still addresses the same emitted loads. The
+        # third entry of this pick belongs to the second b on CuTe.
+        if slot != original.eviction_index:
+            saved = helion.Config.from_dict(pick.config | {LOAD: ["", "", "first", ""]})
+            loaded = helion.Config.from_json(saved.to_json())
+            assert hinted_loads(
+                bound.to_code(loaded, output_origin_lines=False), "first"
+            ) == ["b"]
+        policies = [""] * spec.load_eviction_policies.length
+        policies[slot] = "first"
         code = bound.to_code(
             spec.normalized_config({**pick.config, LOAD: policies}),
             output_origin_lines=False,
         )
-    assert [
-        (fact.eviction_index, fact.tensor_name) for fact in facts if fact.kind == "load"
-    ] == [(0, "b"), (1, "s"), (2, "x"), (3, "b")]
-    # The facts count the load of the branch the pick never takes. CuTe's
-    # code has no such load, and the policy lands on the load behind the
-    # rows'; Triton's has both branches.
-    assert hinted_loads(code, "first") == (["b"] if _get_backend() == "cute" else ["x"])
-    assert LOAD not in hints.keys and hints.loads == ()
-    assert hints.skipped[LOAD].startswith("the pick lowers an `if`")
-    assert polish.kernel_moves(hints, pick.config) == []
-    # without an `if` the same facts would have given the move
-    assert polish.kernel_hints(
-        "branchy",
-        facts,
-        pick.config,
-        load_slots=4,
-        load_choices=POLICIES,
-        store_choices=None,
-    ).loads == (polish.LargeLoad(2, "x", 8 * MB),)
+    assert hinted_loads(code, "first") == ["x"]
+    assert hints.loads == (polish.LargeLoad(slot, "x", 8 * MB),)
 
 
 def test_a_policy_is_a_move_where_the_search_offers_it() -> None:

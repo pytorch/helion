@@ -199,7 +199,9 @@ class _HandoffSession:
             cases = [kernel for kernel, _ in search.args.cases]
             # Identify each shape's source using the materialized config.
             with contextlib.suppress(exc.InvalidConfig):
-                config = _materialize_multi_shape_config(search.config_spec, config)
+                config = _materialize_multi_shape_config(
+                    search.config_spec, config, search.args
+                )
         source_hash = None
         if valid:
             hashes = []

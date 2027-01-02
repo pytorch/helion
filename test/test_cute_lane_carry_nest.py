@@ -4525,6 +4525,27 @@ def test_the_sums_that_a_seed_runs_decide(
             _assert_renders(bound, seeds[0])
 
 
+def test_a_branch_undefined_at_one_vector_seed_keeps_the_other() -> None:
+    def sums(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        splits, rows, _hidden = x.shape
+        out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+        for s in hl.tile(splits):
+            for r in hl.tile(rows):
+                row = x[s, r, :]
+                if 37 % (r.block_size - 1024) != 0:
+                    out[s, r] = torch.sum(row, dim=-1) * scale[s, r]
+                else:
+                    total = torch.sum(torch.sum(row, dim=-1), dim=1)
+                    out[s, r] = total[:, None] * scale[s, r]
+        return out
+
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(sums).bind(_args("_branched_sums", 4, rows=2048))
+    seeds = _family_seeds(bound, CuteTileVecHeuristic)
+    assert [seed.block_sizes[-1] for seed in seeds] == [2048]
+    _assert_renders(bound, seeds[0])
+
+
 def test_the_threads_that_a_seed_asks_for_count() -> None:
     """A tile of the grid has eight splits here. Four threads take them two by
     two, and a row of eight values still gets eight threads beside them and

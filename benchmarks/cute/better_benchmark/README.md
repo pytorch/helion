@@ -1222,10 +1222,9 @@ What the record says, and what follows from it:
   gains, the polishes that failed, the moves whose outputs differed and
   the moves that did not build or could not be read (Cache-hint polish):
   a polish all of whose moves fail that way ends `unchanged`.
-- A kernel whose pick lowers an `if` gets no load move: its facts count the
-  loads of both branches, and the code may hold one (KNOWN_GAPS.md,
-  cute-if-branch-load-slots). A store policy that the pick's normalization
-  turns back (stores that flush no 16-byte packet) is no move either.
+- Load moves use the slots of the branches the pick lowers. The polish
+  skips a store policy that normalization turns back, as happens for
+  stores that flush no 16-byte packet.
 - The polish adds its wall time to the autotune job: 48 to 262 s in the
   polishes above (one pass where the first accepted nothing, two
   otherwise; a pass has 14 to 34 moves on the ports the polish takes), 250

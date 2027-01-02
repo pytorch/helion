@@ -72,6 +72,7 @@ from helion.autotuner.benchmark_provider import _take_budget_start
 from helion.autotuner.config_spec import ConfigSpec
 import helion.language as hl
 from helion.language.constexpr import ConstExpr
+from helion.runtime.config import _config_key
 from helion.runtime.kernel import _KEPT_LOCKS
 from helion.runtime.kernel import BoundKernel
 from helion.runtime.kernel import Kernel
@@ -4474,9 +4475,10 @@ def _searches_on_cpu(*hows):
                 searches[-1].append((args, bound))
         if multi:
             self.args.search_started = self.args.found_valid_config = True
-            timed = _materialize_multi_shape_config(self.config_spec, config)
+            timed = _materialize_multi_shape_config(self.config_spec, config, self.args)
             of_each = (1.0,) * len(cases)
-            self.args.measurements[repr(timed)] = (of_each, 1.0, of_each)
+            statuses = ("ok",) * len(cases)
+            self.args.measurements[_config_key(timed)] = (of_each, 1.0, statuses)
         return config
 
     device = torch.device("cuda", 0)
@@ -5814,6 +5816,58 @@ def test_multi_shape_configures_the_bindings_that_an_installed_config_makes(
 
 @onlyBackends(["triton"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("both", [True, False])
+def test_multi_shape_a_late_split_narrows_a_registered_range(both):
+    """Installing a cached box gives the longer output a binding with a lower
+    maximum, even if all the requested cases moved off the original binding."""
+
+    @helion.kernel(static_shapes=False, backend="triton")
+    def kernel(x, out):
+        block = hl.register_block_size(1, 364 - out.size(0))
+        for tile in hl.tile(x.size(0), block_size=block):
+            out[tile, :] = x[tile, :] * 2
+
+    x = torch.empty(300, 64)
+    same, longer = (x, torch.empty(300, 64)), (x, torch.empty(356, 64))
+    cases = [same, longer] if both else [longer]
+    searches = []
+
+    def autotune(backend, anchor, args, **options):
+        assert first._run is previous_run
+        assert first._config_in_place is previous_config
+        assert (_BUDGET_START.get() is not None) == bool(searches)
+        searches.append(args)
+        if len(searches) == 1:
+            box = helion.Config(block_sizes=[16], indexing=["tensor_descriptor"] * 2)
+            anchor._selected_from_cache = box
+            return box
+        assert len(searches) == 2
+        return helion.Config(block_sizes=[8], indexing=["pointer"] * 2)
+
+    with (
+        _searches_on_cpu(),
+        patch.object(get_backend_class("triton"), "autotune", autotune),
+    ):
+        first = kernel.bind(same)
+        assert first is kernel.bind(longer)
+        assert first.config_spec.block_sizes[0].registered_bounds == (1, 64)
+        first.set_config(helion.Config(block_sizes=[4], indexing=["pointer"] * 2))
+        previous_run, previous_config = first._run, first._config_in_place
+        winner = kernel.autotune_multi(cases, cache_tag="rows", force=False)
+        second = kernel.bind(longer)
+        assert second is not first
+        assert second.config_spec.block_sizes[0].registered_bounds == (1, 8)
+        before, after = searches
+        assert not before.block_bounds
+        assert after.block_bounds == (((0, 1, 8),) if both else ())
+        assert after.workload_key != before.workload_key
+        assert winner.block_sizes == [8]
+        assert second._config == winner
+        assert first._config == (winner if both else previous_config[0])
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 @pytest.mark.parametrize("refusing", [300, 400])
 def test_multi_shape_falls_back_at_each_binding_that_refuses_the_default(
     refusing, capsys
@@ -6337,7 +6391,8 @@ def test_a_winner_is_saved_for_the_binding_that_its_search_left(
             assert make(BaseSearch(bound, args)).get() is None
         # (The ``put`` of another cache can run the config.)
         with patch.object(AutotuneCacheBase, "put", side_effect=AssertionError):
-            AutotuneCacheBase._put_unlaunched(left, helion.Config(block_sizes=[32]))
+            winner = helion.Config(block_sizes=[32])
+            AutotuneCacheBase._put_unlaunched(left, winner, original=winner)
         # Another binding has saved its config, behind the reads above.
         other_args = (torch.empty(40, 64), torch.empty(40, 64))
         other = make(BaseSearch(kernel.bind(other_args), other_args))

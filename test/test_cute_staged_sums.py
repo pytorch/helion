@@ -456,8 +456,8 @@ def test_the_tensors_lie_where_the_trace_has_them(
 def test_one_search_space_for_every_binding_with_a_transposed_input() -> None:
     # ``autotune_multi`` refuses two bindings of a kernel whose fingerprints
     # differ. (The seeds of a lone row tell ``a`` from ``b`` on their own.) A
-    # binding without a transposed input has another one (KNOWN_GAPS.md,
-    # cute-seed-opens-search-knobs-at-some-extents).
+    # binding without a transposed input still has different seeds. Joint
+    # lane choices are covered by test_multi_shape_lane_choices_follow_both_seed_sets.
     kernel = helion.kernel(
         dot.fn,
         backend="cute",
@@ -1136,3 +1136,123 @@ def test_the_option_needs_static_shapes_and_no_matmul() -> None:
     assert option not in normalized(spec, True)
     with pytest.raises(exc.InvalidConfig, match=f"{option} must be a boolean"):
         normalized(spec, "yes")
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_affine(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for row, col in hl.tile(x.shape):
+        out[row, col] = x[row, col] * weight[col] + bias[col]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _loop_sum(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for z, x in hl.tile(out.size()):
+        acc = hl.zeros([z, x], dtype=torch.float32)
+        for r in hl.tile(a.size(1)):
+            row = a[z, r, x].float() + b[z, r, x].float()
+            acc = acc + torch.sum(row, dim=1)
+        out[z, x] = acc
+
+
+@pytest.mark.parametrize(
+    ("case", "dtype"),
+    [
+        ("pointwise", torch.float32),
+        ("pointwise", torch.bfloat16),
+        ("reduction", torch.bfloat16),
+        ("reduction", torch.float16),
+        ("reduction", torch.float32),
+        ("reduction", torch.float64),
+        ("reduction", torch.int32),
+        ("loop", torch.bfloat16),
+    ],
+)
+def test_multi_shape_lane_choices_follow_both_seed_sets(
+    case: str, dtype: torch.dtype
+) -> None:
+    if case == "pointwise":
+        weight, bias = torch.empty(256, dtype=dtype), torch.empty(256, dtype=dtype)
+        kernel = _row_affine
+        cases = [(torch.empty(n, 256, dtype=dtype), weight, bias) for n in (24, 64)]
+    elif case == "loop":
+        kernel = _loop_sum
+        cases = [
+            (
+                torch.empty(z, 4, 104, dtype=dtype),
+                torch.empty(4, 104, z, dtype=dtype).permute(2, 0, 1),
+                torch.empty(z, 104),
+            )
+            for z in (288, 320)
+        ]
+    else:
+        a, b, out = _args(dtype=dtype)
+        kernel = dot
+        cases = [(a, b.contiguous(), out), (a, b, out)]
+    lane_keys = ("cute_lane_unroll", "cute_vloop_sink", "cute_grid_lane_jam")
+
+    def lane_choices(spec: ConfigSpec) -> dict[str, tuple[object, ...]]:
+        fields = spec._flat_fields()
+        return {name: tuple(fields[name].search_values() or ()) for name in lane_keys}
+
+    captured = []
+
+    def sample(bound: Any, *args: Any, **kwargs: Any) -> helion.Config:
+        spec = bound.config_spec
+        generation = spec.create_config_generation()
+        choices = {}
+        for key in lane_keys:
+            (index,), sequence = generation._key_to_flat_indices[key]
+            assert not sequence
+            choices[key] = tuple(generation.flat_spec[index].search_values())
+        assert choices == lane_choices(spec)
+        captured.append(choices)
+        return spec.default_config()
+
+    with (
+        cpu_render_target(
+            reduction_smem_budget_bytes=232448, fake_device_sm_count=152, num_sm=152
+        ),
+        patch(
+            "helion.runtime.kernel._canonicalize_multi_shape_device",
+            return_value=torch.device("cuda", 0),
+        ),
+        patch("helion.runtime.kernel._current_device_index", return_value=0),
+        patch(
+            "helion.runtime.kernel.BoundKernel.compile_config",
+            return_value=lambda *args: None,
+        ),
+        patch.object(CuteBackend, "autotune", side_effect=sample),
+        patch.object(CuteBackend, "make_ephemeral_cache", return_value=None),
+        patch.object(CuteBackend, "finalize_ephemeral_cache"),
+    ):
+        bindings = [kernel.bind(args) for args in cases]
+        single = [lane_choices(bound.config_spec) for bound in bindings]
+        assert single[0] != single[1]
+        for order in (cases, cases[::-1]):
+            kernel.autotune_multi(order, force=True)
+        assert len(captured) == 2
+        assert captured[0] == captured[1]
+        for key in lane_keys:
+            assert set(captured[0][key]) == set(single[0][key]) | set(single[1][key])
+        assert [lane_choices(bound.config_spec) for bound in bindings] == single
+        specs = [bound.config_spec for bound in bindings]
+        original = [spec.cache_fingerprint_hash() for spec in specs]
+        with (
+            pytest.raises(RuntimeError, match="stop tuning"),
+            specs[0].search_surface.multi_shape_search(specs),
+        ):
+            for index, spec in enumerate(specs):
+                assert lane_choices(spec) == captured[0]
+                if single[index] != captured[0]:
+                    assert spec.cache_fingerprint_hash() != original[index]
+                for key in lane_keys:
+                    for choice in captured[0][key]:
+                        spec.normalized_config(
+                            spec.default_config().config | {key: choice}
+                        )
+            raise RuntimeError("stop tuning")
+        assert [spec.cache_fingerprint_hash() for spec in specs] == original

@@ -15,6 +15,8 @@ from .....runtime.config import Config
 from ....autotuner_heuristics.common import is_canonical_row_reduction
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from .cute import _cute_static_block_extent
+from .cute import _has_branch
+from .cute import _seed_memory_op_facts
 from .cute import _seq_config_list
 
 if TYPE_CHECKING:
@@ -257,18 +259,10 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
         if not isinstance(cluster_domain, EnumFragment):
             return []
         policy_domain = spec.load_eviction_policies.inner.search_values() or ()
-        # The load slots of the seeds' code, which rolls the reduction: rolling
-        # numbers them its own way, whatever the chunk
-        # (``DeviceIR.config_memory_op_facts``).
-        policy_indices = {
-            fact.eviction_index
-            for fact in device_ir.config_memory_op_facts(
-                Config.from_dict({"reduction_loops": [size]})
-            )
-            if fact.kind == "load"
-            and fact.eviction_index is not None
-            and fact.dtype == dtype
-        }
+        # All chunks roll the same loops. Where a branch can change which
+        # loads they contain, use each candidate's actual chunk.
+        conditional = _has_branch(device_ir)
+        policy_indices: set[int] | None = None
         loop_values = {
             reduction._flat_config(spec, lambda fragment, value=value: value)
             for value in reduction._flat_fragment(spec).search_values() or ()
@@ -288,6 +282,20 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
                 )
             ):
                 continue
+            if conditional or policy_indices is None:
+                facts = _seed_memory_op_facts(
+                    device_ir,
+                    Config.from_dict({"block_sizes": [1], "reduction_loops": [chunk]}),
+                )
+                if facts is None:
+                    continue
+                policy_indices = {
+                    fact.eviction_index
+                    for fact in facts
+                    if fact.kind == "load"
+                    and fact.eviction_index is not None
+                    and fact.dtype == dtype
+                }
             for threads in (128, 256):
                 if (
                     threads > max_threads
@@ -472,9 +480,12 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
         ):
             return []
         policies = spec.load_eviction_policies.default()
+        facts = _seed_memory_op_facts(device_ir, Config.from_dict(values))
+        if facts is None:
+            return []
         policy_indices = {
             fact.eviction_index
-            for fact in device_ir.config_memory_op_facts(Config.from_dict(values))
+            for fact in facts
             if fact.kind == "load"
             and fact.eviction_index is not None
             and fact.dtype == dtype

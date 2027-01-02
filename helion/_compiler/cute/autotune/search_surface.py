@@ -10,6 +10,8 @@ to be bound to; the flash and mma_dag families live in ``flash_surface`` and
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import itertools
@@ -10708,6 +10710,14 @@ def reconcile_overridden_num_threads(
         config["num_threads"] = fitted
 
 
+# A compiled seed may fit one row count or stride pattern alone. The
+# choices its presence opens are legal at the other shapes as well.
+_JOINT_LANE_FIELDS = ("cute_vloop_sink", "cute_lane_unroll", "cute_grid_lane_jam")
+_JOINT_CHOICES: contextvars.ContextVar[
+    tuple[Sequence[ConfigSpec], dict[str, tuple[object, ...]]] | None
+] = contextvars.ContextVar("cute_joint_choices", default=None)
+
+
 class CuteSearchSurface(BackendSearchSurface):
     """The CuTe backend's search surface (``CuteBackend.config_spec_extension``).
 
@@ -10780,7 +10790,50 @@ class CuteSearchSurface(BackendSearchSurface):
     def fields(
         self, config_spec: ConfigSpec, *, flash_pipeline_family: str | None = None
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment] | None:
-        return cute_flat_fields(config_spec, flash_pipeline_family)
+        fields = cute_flat_fields(config_spec, flash_pipeline_family)
+        joint = _JOINT_CHOICES.get()
+        if joint is not None and any(spec is config_spec for spec in joint[0]):
+            for key, choices in joint[1].items():
+                field = fields.get(key)
+                if isinstance(field, EnumFragment):
+                    fields[key] = dataclasses.replace(field, search_choices=choices)
+        return fields
+
+    @contextlib.contextmanager
+    def multi_shape_search(self, specs: Sequence[ConfigSpec]) -> Iterator[None]:
+        """Let either layout propose a lane choice legal for all layouts.
+
+        The anchor generates candidates and computes its cache fingerprint
+        within this scope. Keep each binding's seeds and single-shape search
+        unchanged, even across concurrent searches.
+        """
+        joint: dict[str, tuple[object, ...]] = {}
+        if len(specs) > 1:
+            tables = [cute_flat_fields(spec, None) for spec in specs]
+            for key in _JOINT_LANE_FIELDS:
+                fields = [table.get(key) for table in tables]
+                first = fields[0]
+                if not isinstance(first, EnumFragment):
+                    continue
+                offered = set()
+                for field in fields:
+                    if (
+                        not isinstance(field, EnumFragment)
+                        or field.choices != first.choices
+                        or field.coverage_choices is not None
+                    ):
+                        break
+                    offered.update(field.search_values() or ())
+                else:
+                    if any(field != first for field in fields):
+                        joint[key] = tuple(
+                            choice for choice in first.choices if choice in offered
+                        )
+        token = _JOINT_CHOICES.set((specs, joint) if joint else None)
+        try:
+            yield
+        finally:
+            _JOINT_CHOICES.reset(token)
 
     def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
         # Only some bindings can copy an unaligned operand, or have a tensor that

@@ -18,6 +18,7 @@ from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from .cute import CuteStridedReductionHeuristic
 from .cute import _device_num_sm
 from .cute import _load_operands
+from .cute import _seed_memory_op_facts
 from .cute_column_per_sm import _reads_own_base
 from .cute_launch_bounds import MIN_BLOCKS_KEY
 
@@ -280,7 +281,9 @@ class CuteStridedLaunchBoundHeuristic(AutotunerHeuristic):
         if bound is None or bound * threads > cls.BOUND_THREADS:
             return None
         grid_block_ids = {item.block_id for item in spec.block_sizes}
-        facts = device_ir.config_memory_op_facts(normalized)
+        facts = _seed_memory_op_facts(device_ir, normalized)
+        if facts is None:
+            return None
         if not all(
             fact.dtype is not None
             and fact.dtype.itemsize <= cls.VALUE_BYTES

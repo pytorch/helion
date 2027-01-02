@@ -40,9 +40,9 @@ The rule, cell by cell (``s``: the spread in force of the reading's regime,
   at their picks: a load or a store of a tensor of ``MIN_BYTES`` or more
   for which the kernel's search space offers a policy other than the
   pick's. A key that the search space lacks, or whose policy list is not
-  the slots' length, is left out with its reason, and so are the load
-  policies of a kernel whose pick lowers an ``if`` (``bound_hints``: the
-  facts cannot tell which of its loads the code holds).
+  the slots' length, is left out with its reason. For a kernel with an
+  ``if``, ``bound_hints`` counts only the loads in the branches the pick
+  emits.
 - The spread of a regime is the largest absolute gain of
   ``SPREAD_READINGS`` readings of the incumbent against a second capture of
   itself, and at least the timer's resolution; when both are zero the timer
@@ -131,7 +131,6 @@ from benchmarks.cute.better_benchmark import common
 import torch
 
 import helion
-from helion._compiler.device_ir import IfGraphInfo
 from helion.autotuner import cold_windows
 from helion.autotuner.cold_windows import ColdWindows
 from helion.autotuner.config_fragment import EnumFragment
@@ -391,13 +390,8 @@ def bound_hints(name: str, bound: BoundKernel[Any], pick: Config) -> KernelHints
     kernel's search space offers its search (``kernel_hints``,
     ``searched_choices``).
 
-    Those facts count the loads of both branches of an ``if``. Where the
-    pick's block sizes decide the condition, the CuTe lowering emits one
-    branch alone, and every load behind it has an earlier slot in the code
-    than its fact gives it: a policy set by the facts would land on another
-    load (KNOWN_GAPS.md, cute-if-branch-load-slots). The load policies of a
-    kernel whose pick lowers an ``if`` are therefore left out, with that
-    reason; its store policy is one value for the kernel and stays.
+    Load policies use the slots of this pick, including after a
+    branch its block sizes decide at compile time.
 
     A store policy that the pick's normalization does not keep is no move
     either (the CuTe backend resets the policy of a config whose stores
@@ -408,10 +402,6 @@ def bound_hints(name: str, bound: BoundKernel[Any], pick: Config) -> KernelHints
     device_ir = bound.host_function.device_ir
     with bound.env:
         facts = device_ir.config_memory_op_facts(pick)
-        branches = any(
-            isinstance(graph, IfGraphInfo)
-            for graph in device_ir.config_codegen_graphs(pick)
-        )
     load_slots = load_choices = None
     if spec.supports_config_key(LOAD_KEY):
         load_slots = spec.load_eviction_policies.length
@@ -438,12 +428,6 @@ def bound_hints(name: str, bound: BoundKernel[Any], pick: Config) -> KernelHints
         store_choices=kept,
     )
     skipped = dict(hints.skipped)
-    if branches and hints.loads:
-        skipped[LOAD_KEY] = (
-            "the pick lowers an `if`: its facts do not give the slots of the "
-            "loads behind it"
-        )
-        hints = dataclasses.replace(hints, loads=())
     if hints.stores and kept is not None and set(kept) <= {stored}:
         skipped[STORE_KEY] = (
             "the pick's normalization keeps no other store policy: its stores take none"
