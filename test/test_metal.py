@@ -59,6 +59,7 @@ from helion._testing.metal import LAUNCH_KEY_DIMS
 from helion._testing.metal import MPS_PROVES_BUFFERS_APART
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
+from helion._testing.metal import copy_intervals
 from helion._testing.metal import direct_argument
 from helion._testing.metal import explicit_stats
 from helion._testing.metal import flagged_launch_kernel
@@ -11489,6 +11490,17 @@ class TestMetalMaskedLoads(unittest.TestCase):
         self.assertIn("inline auto _helion_masked(", msl)
         self.assertIn("_helion_masked(x[(mask_0 ? indices_0 : 0)], mask_0, 0)", msl)
         torch.testing.assert_close(out, x + y, atol=0, rtol=0)
+
+    def test_wide_lanes_with_narrow_load_offsets(self) -> None:
+        x = torch.randn(2, 7, device=DEVICE)
+        bounds = torch.tensor([[0, 7], [1, 6]], device=DEVICE)
+        out, _, msl = run_with_msl(
+            copy_intervals, (x, bounds), helion.Config(block_sizes=[4], num_threads=[4])
+        )
+        self.assertIn("_helion_masked(x[(mask_1 ? static_cast<uint>(", msl)
+        assert isinstance(out, torch.Tensor)
+        torch.testing.assert_close(out[0], x[0], atol=0, rtol=0)
+        torch.testing.assert_close(out[1, 1:6], x[1, 1:6], atol=0, rtol=0)
 
     def test_keeps_the_unmasked_positions(self) -> None:
         """A masked-off row loads row 0 at its own column: the mask bounds

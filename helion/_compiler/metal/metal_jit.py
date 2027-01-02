@@ -144,6 +144,7 @@ from .msl_ast_walker import index_quotients
 from .msl_ast_walker import read_only_buffers
 from .msl_ast_walker import select_masked_loads
 from .msl_expr import PHILOX_UNIFORM
+from .msl_expr import _is_cast
 from .msl_expr import is_atomic_add
 from .msl_phases import PHASE_ACCESS_GLOBAL
 from .msl_phases import PHASE_PREAMBLE
@@ -452,6 +453,8 @@ class _MetalKernel:
             key = (*key, tuple(_overlaps_itself(arg) for arg in args))
         if self._keys_spans:
             key = (*key, _spans_fit(args))
+        if self._wide_lane_loads:
+            key = (*key, self._narrow_loads(args))
         if by_value and self._counter_stops:
             key = (*key, self._small_stops(args, by_value))
         # Straight-line runs move accesses only between buffers apart and read
@@ -467,6 +470,57 @@ class _MetalKernel:
                     _wide(names, args),
                 )
         return key
+
+    @functools.cached_property
+    def _wide_lane_loads(self) -> tuple[int, ...]:
+        """Only check storage sizes for loads using wide lane coordinates.
+
+        A device loop can add each lane to its origin in ulong and convert
+        back to long for the mask. This is a profitability filter, not the
+        proof that the address fits.
+        """
+        fn = self._fn_def()
+        wide = {
+            target.id
+            for stmt in ast.walk(fn)
+            if isinstance(stmt, ast.Assign)
+            and _is_cast(stmt.value, "long")
+            and any(
+                isinstance(n, ast.Call) and _is_cast(n, "ulong")
+                for n in ast.walk(stmt.value)
+            )
+            for target in stmt.targets
+            if isinstance(target, ast.Name)
+        }
+        if not wide:
+            return ()
+        buffers = read_only_buffers(fn.body, frozenset(self._param_names))
+        loads = {
+            pointer_base(load.args[0])
+            for node in ast.walk(fn)
+            if (load := tl_load(node)) is not None
+            and any(
+                isinstance(n, ast.Name) and n.id in wide for n in ast.walk(load.args[0])
+            )
+        }
+        return tuple(
+            i
+            for i, name in enumerate(self._param_names)
+            if name in buffers and name in loads
+        )
+
+    def _narrow_loads(self, args: tuple[object, ...]) -> frozenset[str]:
+        """Native launches only. A valid load from the start of a storage
+        of at most 2**32 elements has a nonnegative offset that fits uint.
+        Count storage, not numel: a small strided view can span more.
+        """
+        return frozenset(
+            self._param_names[i]
+            for i in self._wide_lane_loads
+            if (type(arg := args[i]) is _TENSOR or type(arg) is _PARAMETER)
+            and _constant_base(arg)
+            and _extent(arg) <= 2**32
+        )
 
     @functools.cached_property
     def _counter_stops(self) -> tuple[int, ...]:
@@ -683,6 +737,7 @@ class _MetalKernel:
             by_value,
             block_dims,
             compensate_sums=compensate_sums,
+            narrow_loads=self._narrow_loads(args),
             small_stops=frozenset(
                 self._param_names[i] for i in self._small_stops(args, by_value)
             ),
@@ -714,6 +769,7 @@ class _MetalKernel:
         *,
         compensate_sums: bool = True,
         small_stops: frozenset[str] = frozenset(),
+        narrow_loads: frozenset[str] = frozenset(),
     ) -> MSLKernel:
         """Translate the function body to MSL for ``args``; without
         ``compensate_sums``, without the (high, low) pair carries and their
@@ -785,6 +841,7 @@ class _MetalKernel:
                 apart=apart,
                 repeated=frozenset(repeated),
                 small_stops=small_stops,
+                narrow_loads=narrow_loads,
                 compensate_sums=compensate_sums,
                 layout=self._layout,
             )
@@ -1178,6 +1235,7 @@ def _generate_msl_kernel(
     *,
     repeated: frozenset[frozenset[str]] = frozenset(),
     small_stops: frozenset[str] = frozenset(),
+    narrow_loads: frozenset[str] = frozenset(),
     compensate_sums: bool = True,
     layout: tuple[int, int, int] | None = None,
 ) -> MSLKernel:
@@ -1669,6 +1727,7 @@ def _generate_msl_kernel(
         uniform=frozenset({*param_names, *fn_globals, *LAUNCH_DIM_VARS}),
         inside_slices=_read_inside_slices(fn_globals),
         lane_copies=lane_copies,
+        narrow_loads=narrow_loads,
     )
     planned_bytes = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
     stage_tile = None
