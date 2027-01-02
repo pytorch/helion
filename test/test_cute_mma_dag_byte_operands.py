@@ -13,9 +13,14 @@ from helion._testing import default_cute_mma_support
 from helion._testing import pairwise
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_mma_dag_bytes import byte_matmul
+from helion._testing.cute_mma_dag_bytes import byte_product
 from helion._testing.cute_mma_dag_bytes import byte_rhs_tiled_matmul
+from helion._testing.cute_mma_dag_bytes import largest_in_rows
 from helion._testing.cute_mma_dag_bytes import require_byte_mma_mode
+from helion._testing.cute_mma_dag_bytes import tcgen05_dag_config
 
 pytestmark = pytest.mark.cpu_only
 
@@ -128,6 +133,49 @@ def test_a_tma_operand_beside_a_scalar_pass_is_waited_for(
         i for i, node in enumerate(body) if ".tcgen05_mma(" in ast.unparse(node)
     )
     assert issue < wait < batch
+
+
+def _tcgen05_source(
+    kernel: helion.Kernel, args: tuple[object, ...], tiles: list[int], warps: int
+) -> str:
+    # (A GB300 has tiles of 8 columns, and the device of cpu_target() of 16 at least.)
+    with gb300_target():
+        bound = cpu_bind(kernel, args)
+        with bound.env:
+            config = bound.config_spec.normalized_config(
+                tcgen05_dag_config(tiles, warps)
+            )
+        source = bound.to_code(config)
+    assert ".tcgen05_mma(" in source
+    return source
+
+
+@pytest.mark.parametrize("loop, tiles", [(False, [64]), (True, [64, 64, 512])])
+def test_threads_copy_byte_rows_longer_than_a_tma_box(
+    loop: bool, tiles: list[int]
+) -> None:
+    # One TMA box loads a tile that threads convert, and a box has at most 256 elements
+    # a dim. The plan had one of 512 x 64 here,
+    #     'tma1_box': [512, 64]
+    # and the launcher refused the kernel ("invalid mma_dag tensor-map wrapper plan").
+    kernel, args, _product = byte_product(loop, torch.device("cpu"))
+    source = _tcgen05_source(kernel, args, tiles, 4)
+    (plan,) = [p for p in wrapper_plans(source) if p["kind"] == "helion_mma_dag_tma"]
+    boxes = [plan[f"tma{i}_box"] for i in range(plan["tma_count"])]
+    assert max(extent for box in boxes for extent in box) <= 256, boxes
+    assert ".ldg_s8_pred(" in source
+
+
+def test_tensor_cores_need_no_grid_of_warps() -> None:
+    # 8 warps of 16 x 8 outputs each do not fit into a tile of 64 x 8. Only the warps'
+    # MMA has such a grid, but the planner asked for one here, too, and ended in
+    #     assert best is not None
+    kernel, args, _product = byte_product(True, torch.device("cpu"))
+    _tcgen05_source(kernel, args, [64, 8, 64], 8)
+    # So did one that reduces the tile.
+    x, w = (torch.zeros(rows, 64, dtype=torch.bfloat16) for rows in (64, 512))
+    kernel = helion.kernel(largest_in_rows, backend="cute", static_shapes=True)
+    _tcgen05_source(kernel, (x, w), [64, 8], 8)
 
 
 def test_byte_to_fp32_keeps_the_generic_fallback() -> None:

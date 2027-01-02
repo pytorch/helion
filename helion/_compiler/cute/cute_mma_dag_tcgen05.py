@@ -245,6 +245,8 @@ SLAB_ALIGNMENT = 1024
 TMA_MAX_RANK = 5
 # Tensor maps the launcher passes to one kernel.
 TMA_MAX_MAPS = 16
+# Elements of a TMA box along one dim.
+TMA_MAX_BOX = 256
 # The thread issuing the TMA stores (bulk groups are tracked per thread):
 # warp 0's first lane, between the batch's MMAs and its commit -- ahead of
 # the MMAs the issue delayed them by ~15 us at s2 on the delta chains, and
@@ -549,6 +551,19 @@ def fits_tensor_map(access: Access) -> bool:
     return len(strides) <= TMA_MAX_RANK and all(
         stride == 1 if position == 0 else stride > 1
         for position, stride in enumerate(strides)
+    )
+
+
+def falls_back_to_threads(route: str, load: Access, rows: int, cols: int) -> bool:
+    """Whether threads have to copy a tile of ``rows`` x ``cols`` elements that ``route``
+    gives to TMA: no tensor map describes the source, or a box cannot hold the tile.
+
+    A tile that threads convert is loaded by one box. The others take one for each 128
+    bytes of their rows, so a box holds these however long the rows are."""
+    if route == ROUTE_SYNC:
+        return False
+    return not fits_tensor_map(load) or (
+        route == ROUTE_CONVERT and max(rows, cols) > TMA_MAX_BOX
     )
 
 
@@ -2450,9 +2465,9 @@ def plan_tcgen05(
         route = routes[(dot.node, operand.role)]
         load = operand.load
         assert load is not None
-        if route != ROUTE_SYNC and not fits_tensor_map(load):
-            route = ROUTE_SYNC
         rows, cols = sizes[operand.rows.index], sizes[operand.cols.index]
+        if falls_back_to_threads(route, load, rows, cols):
+            route = ROUTE_SYNC
         es = operand.dtype.itemsize
         if route == ROUTE_INPLACE and es == 4:
             # The in-place pass rewrites 16-bit pairs.

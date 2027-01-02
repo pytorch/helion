@@ -166,6 +166,7 @@ from .cute_mma_dag_tcgen05 import _PassEvaluator
 from .cute_mma_dag_tcgen05 import _tma_dims
 from .cute_mma_dag_tcgen05 import derived_frag_axes
 from .cute_mma_dag_tcgen05 import derived_items
+from .cute_mma_dag_tcgen05 import falls_back_to_threads
 from .cute_mma_dag_tcgen05 import fits_tensor_map
 from .cute_mma_dag_tcgen05 import pair_items
 from .cute_mma_dag_tcgen05 import produced_nodes
@@ -3297,10 +3298,16 @@ def plan_tcgen05_regions(
             route = routes[(dot.node, operand.role)]
             load = operand.load
             assert load is not None
-            if route != ROUTE_SYNC and not fits_tensor_map(load):
-                # (Never a folded tile, which the pass could not address:
-                # ``region_program_reason``.)
-                assert load.row_map is None
+            src_rows_axis, src_cols_axis = source_geometry(operand)
+            src_rows, src_cols = sizes[src_rows_axis.index], sizes[src_cols_axis.index]
+            if falls_back_to_threads(route, load, src_rows, src_cols):
+                if load.row_map is not None:
+                    # (``region_program_reason`` refuses one that no tensor map
+                    # describes.)
+                    raise _decline(
+                        f"operand {operand.value.name}: threads cannot copy a folded "
+                        f"tile, and its {src_cols} columns exceed a TMA box"
+                    )
                 route = ROUTE_SYNC
             if load.gather is not None:
                 # (``emit_packet_pass``)
@@ -3322,8 +3329,6 @@ def plan_tcgen05_regions(
                 )
             spec = raw_spec = None
             raw_offset = raw_row_bytes = 0
-            src_rows_axis, src_cols_axis = source_geometry(operand)
-            src_rows, src_cols = sizes[src_rows_axis.index], sizes[src_cols_axis.index]
             if pair and (route != ROUTE_DIRECT or item.copies != 0):
                 # (An unaligned source takes the synchronous pass, which
                 # reads global memory per CTA: the one-CTA grid's.)

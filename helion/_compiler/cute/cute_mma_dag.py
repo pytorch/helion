@@ -14223,10 +14223,15 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
             chain_groups=chain_groups,
             blocks=blocks,
         )
-    layouts, routes = solve_mma_dag_layouts(program, facts, sizes, warps)
+    layouts: Layouts = {}
+    routes: dict[tuple[Node, str], str] = {}
+    if mode == MMA_DAG_WARP:
+        # (Tensor cores keep the fragments in memory of their own. There is no grid of
+        # the warps then: 8 of them have none on a tile of 64 x 8.)
+        layouts, routes = solve_mma_dag_layouts(program, facts, sizes, warps)
+        if mma_dag_vec_violations(facts, sizes, layouts, warps):
+            raise _decline("the warp layouts cannot carry a vector reduction")
     bound_masks = mma_dag_bound_masks(program, sizes)
-    if mma_dag_vec_violations(facts, sizes, layouts, warps):
-        raise _decline("the warp layouts cannot carry a vector reduction")
     derived_routes = mma_dag_derived_routes(env, program, cast("str", loads_mode))
     for dot in program.dots:
         for operand in (dot.a, dot.b):
@@ -14249,7 +14254,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
                     # fragment.  The tensor-memory planner checks its own
                     # aux tiles.
                     routes[(dot.node, operand.role)] = ROUTE_DERIVED
-                elif exchange_mode != MMA_DAG_EXCHANGE_AUTO:
+                elif mode == MMA_DAG_TCGEN05 or exchange_mode != MMA_DAG_EXCHANGE_AUTO:
                     routes[(dot.node, operand.role)] = ROUTE_EXCHANGE
                 continue
             assert operand.load is not None
