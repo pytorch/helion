@@ -79,9 +79,7 @@ def jsd_forward(
     block_size_n = hl.register_block_size(V)
     block_size_m = hl.register_block_size(BT)
 
-    # Create output tensor for accumulating loss
     loss = torch.zeros([BT], dtype=torch.float32, device=_input.device)
-    dX = torch.empty_like(loss)
 
     one_minus_beta = 1 - beta
 
@@ -93,24 +91,31 @@ def jsd_forward(
             return torch.zeros(
                 [], dtype=_input.dtype, device=_input.device
             ), torch.zeros_like(_input)
+    # dX is per-element, shaped like the student logits like liger_kernel's
+    # gradient; allocated only once the all-ignored early return is past.
+    dX = torch.empty_like(_input)
 
     # Process each sequence position
     for tile_bt in hl.tile(BT, block_size=block_size_m):
-        # Check for label masking
+        # Computed inside the loop so an empty batch never divides by zero
+        # (the loop body does not run).
+        scale = 1.0 / n_non_ignore
+        # Label masking zeroes the loss and gradient of the ignored rows.
+        # The mask selects with where() rather than multiplying: a NaN in an
+        # ignored row would survive a multiply by 0.
         if shift_labels is not None:
-            if shift_labels[tile_bt] == ignore_index:
-                for tile_X in hl.tile(V):
-                    dX[tile_bt, tile_X] = 0.0
-                continue
+            keep = shift_labels[tile_bt] != ignore_index
         intermediate_loss = hl.zeros([tile_bt, block_size_n], dtype=torch.float32)
-        # Accumulate dX in fp32. The beta==1 branch adds the fp32 `intermediate_loss` into
-        # dX, so an _input.dtype (bf16/fp16) accumulator would mismatch the carried value at
-        # the branch merge (type propagation visits every beta branch). No-op at fp32.
-        intermediate_dX = hl.zeros([tile_bt, block_size_n], dtype=torch.float32)
         for tile_v in hl.tile(V, block_size=block_size_n):
-            # Load log probabilities and convert to float32
-            X = _input[tile_bt, tile_v]
-            Y = target[tile_bt, tile_v]
+            # Load log probabilities and convert to float32 so every beta
+            # branch produces the same dtype
+            X = _input[tile_bt, tile_v].to(torch.float32)
+            Y = target[tile_bt, tile_v].to(torch.float32)
+            if shift_labels is not None:
+                # Neutralize ignored rows before any cross-row reduction
+                # (amax below) so a NaN there cannot reach a kept row.
+                X = torch.where(keep[:, None], X, 0.0)
+                Y = torch.where(keep[:, None], Y, 0.0)
 
             if beta == 0.0:  # Forward KL: KL(P || Q)
                 Y_max = torch.amax(Y, dim=0)
@@ -119,7 +124,7 @@ def jsd_forward(
                     Y_max
                 )  # Compensate for the shift
                 intermediate_loss += Y_prob * (Y - X)
-                intermediate_dX += -Y_prob
+                delta = -Y_prob
             elif beta == 1.0:  # Reverse KL: KL(Q || P)
                 X_max = torch.amax(X, dim=0)
                 X_shift = X - X_max
@@ -127,7 +132,9 @@ def jsd_forward(
                     X_max
                 )  # Compensate for the shift
                 intermediate_loss += X_prob * (X - Y)
-                intermediate_dX += intermediate_loss + X_prob
+                # Per-element gradient of p * (x - y) in the student logit,
+                # holding the softmax cross-term aside like the general case.
+                delta = X_prob * (X - Y) + X_prob
             else:  # General JSD: beta*KL(P||M) + (1-beta)*KL(Q||M)
                 Q = torch.exp(X)  # = exp(X)
                 P = torch.exp(Y)  # = exp(Y)
@@ -140,12 +147,19 @@ def jsd_forward(
                 kl_q_m = one_minus_beta_Q * x_minus_log_m
 
                 intermediate_loss += beta_P * (Y - log_M) + kl_q_m
-                intermediate_dX += kl_q_m
+                delta = kl_q_m
+            delta = delta * scale
+            if shift_labels is not None:
+                delta = torch.where(keep[:, None], delta, 0.0)
+            dX[tile_bt, tile_v] = delta.to(dX.dtype)
 
         # Accumulate over vocabulary dimension
-        scale = 1.0 / n_non_ignore
-        loss[tile_bt] = torch.sum(intermediate_loss * scale, dim=1)
-        dX[tile_bt] = torch.sum(intermediate_dX * scale, dim=1)
+        if shift_labels is not None:
+            loss[tile_bt] = torch.sum(
+                torch.where(keep[:, None], intermediate_loss * scale, 0.0), dim=1
+            )
+        else:
+            loss[tile_bt] = torch.sum(intermediate_loss * scale, dim=1)
 
     # Normalize by number of non-ignored elements, run it on host to match liger_kernel
     final_loss = torch.sum(
@@ -234,15 +248,23 @@ class TorchJSDBaseline(nn.Module):
         log_p, log_q = log_p.to(torch.float), log_q.to(torch.float)
         log_p, log_q = log_p.view(-1, log_p.size(-1)), log_q.view(-1, log_q.size(-1))
 
-        # Mixture distribution
-        m = torch.lerp(torch.exp(log_q), torch.exp(log_p), self.beta)
+        if self.beta == 0:  # Forward KL: KL(P || Q), the kernel's convention
+            loss = self.kl(log_q, log_p).sum(dim=-1)
+        elif self.beta == 1:  # Reverse KL: KL(Q || P)
+            loss = self.kl(log_p, log_q).sum(dim=-1)
+        else:
+            # Mixture distribution
+            m = torch.lerp(torch.exp(log_q), torch.exp(log_p), self.beta)
 
-        # JSD loss
-        loss = self.beta * self.kl(torch.log(m), log_p).sum(dim=-1) + (
-            1 - self.beta
-        ) * self.kl(torch.log(m), log_q).sum(dim=-1)
+            # JSD loss
+            loss = self.beta * self.kl(torch.log(m), log_p).sum(dim=-1) + (
+                1 - self.beta
+            ) * self.kl(torch.log(m), log_q).sum(dim=-1)
 
         if label is not None:
+            assert label.shape == log_q.shape[:1], (
+                f"the shape of label must be (BT,). Got: {label.shape}"
+            )
             loss = torch.where(label != self.ignore_index, loss, 0.0)
             n_non_ignore = (label != self.ignore_index).sum().item()
             if n_non_ignore == 0:
@@ -286,9 +308,10 @@ def check_jsd_kernel(
 
     shift_labels = None
     if use_labels:
-        shift_labels = torch.randint(0, V, (B,), device=DEVICE)
+        # One label per (batch, token) row of the flattened input
+        shift_labels = torch.randint(0, V, (B * T,), device=DEVICE)
         # Randomly set some to ignore_index
-        shift_labels[torch.rand(B, device=DEVICE) < 0.1] = -100
+        shift_labels[torch.rand(B * T, device=DEVICE) < 0.1] = -100
 
     # Test forward pass only (no gradients for now)
     helion_jsd = HelionJSD(beta=beta, ignore_index=ignore_index)
