@@ -9,6 +9,9 @@ fewest bytes, if it improves on Inductor's (Traffic.improves_on()): by more than
 hundredth of the bytes or by a launch, with no more launches, and with no mean and
 variance taken out of a loop over the rows.
 
+Further runs let two reductions share a kernel that loop over the dims of x in two orders
+(choices.match_loop_order()).
+
 Sums over x can also run in the loop of a sum over r (mix_order). One more run shows which
 loops can form. Then each is tried by itself in the plan as it is by then: only the
 kernels that have some of its nodes fuse again. It stays if it pays (_Cost.pays()).
@@ -55,6 +58,7 @@ from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from .._compiler.inductor_lowering_extra import _EXACT_STEPS
 from . import config
 from .choices import OrderedFusion
 from .choices import ProducerOrder
@@ -71,6 +75,7 @@ from .mix_order import loop_term
 from .mix_order import sums_over_x
 from .refusals import Refusals
 from .support import mix_order_split
+from .support import uses_fast_math
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -433,6 +438,18 @@ def traffic(nodes: list[BaseSchedulerNode]) -> Traffic:
     return sum(_launches(groups), Traffic(launches=-joined))
 
 
+# The ops of a node whose value has the same bits wherever it is computed: under fast_math
+# those that round nothing (a random draw ends in a product), and otherwise sums, too, as
+# there is no product that the compiler could fuse into one.
+EXACT = (_EXACT_STEPS - {"rand", "randn"}) | {
+    "get_index",
+    "store",
+    "reduction",
+    "store_reduction",
+    "output",
+}
+SAME_BITS = EXACT | {"add", "sub"}
+
 # What a loop that also sums over x has to save. It takes the rows of a split one after
 # another, and a second launch adds up what the splits leave. The bytes that it saves have
 # to pay for that. In a graph of Longformer's training, the backward of a LayerNorm and of
@@ -590,13 +607,13 @@ def _kernels_with(
 def _fused(
     scheduler: Scheduler,
     nodes: list[BaseSchedulerNode],
-    order: ProducerOrder | None,
+    run: OrderedFusion,
     sums: Sequence[SchedulerNode] = (),
 ) -> list[BaseSchedulerNode]:
-    """What `nodes` fuse to in one run, in which `sums` over x wait for a loop that can
+    """What `nodes` fuse to in one `run`, in which `sums` over x wait for a loop that can
     run them."""
-    names = frozenset(node.get_name() for node in sums)
-    run = OrderedFusion(order, sums=names, waiting=bool(sums))
+    run.sums = frozenset(node.get_name() for node in sums)
+    run.waiting = bool(sums)
     backends = _backends(scheduler)
     for backend in backends:
         backend.ordered_fusion = run
@@ -643,6 +660,145 @@ def _splits_have_producers(nodes: Sequence[BaseSchedulerNode]) -> bool:
     return any(is_split(node) and node.ancestors & pointwise for node in members)
 
 
+def _reductions_in_two_orders(nodes: Sequence[BaseSchedulerNode]) -> bool:
+    """Whether two reductions can have the same loops in two orders
+    (choices.match_loop_order()): over [B, T] and [T, B], or both over [B, B]. Neither has
+    to need the other: in
+        p = a.sum(-1); q = (a.permute(1, 0, 2) * b).sum(-1); return a * (p + q.t())[..., None]
+    the kernel of one sum takes the product, which needs both."""
+    if not inductor_config.loop_ordering_after_fusion:
+        return False
+    orders = collections.defaultdict(list)
+    for group in nodes:
+        for node in group.get_nodes():
+            if isinstance(node, SchedulerNode) and node.is_reduction():
+                x, r = node._sizes
+                lengths = frozenset(collections.Counter(x).items())
+                orders[lengths, tuple(r)].append(tuple(x))
+    return any(
+        len(set(found)) > 1 or (len(found) > 1 and len(set(found[0])) < len(found[0]))
+        for found in orders.values()
+    )
+
+
+def _kernel_of_each(kernels: Iterable[BaseSchedulerNode]) -> dict[str, frozenset[str]]:
+    """By the name of each node, the names of all in its kernel."""
+    found: dict[str, frozenset[str]] = {}
+    for kernel in kernels:
+        members = frozenset(kernel.get_operation_names())
+        found |= dict.fromkeys(members, members)
+    return found
+
+
+def _joined_reads(
+    kernels: Iterable[BaseSchedulerNode], own: dict[str, frozenset[str]]
+) -> Iterator[tuple[str, str]]:
+    """What the nodes of `kernels` read from another node there, and load from memory in
+    Inductor's `own` kernels (_kernel_of_each()): the name of the node, and the buffer
+    under the name that it loads."""
+    for kernel in kernels:
+        # (A node behind an update in place depends on the update's own buffer, and loads
+        # the one that it updates.)
+        loaded = kernel.scheduler.mutation_real_name
+        writers = {
+            buffer.get_name(): node
+            for node in kernel.get_nodes()
+            for buffer in node.get_outputs()
+        }
+        for node in kernel.get_nodes():
+            if not isinstance(node, SchedulerNode):
+                continue
+            for dep in node.read_writes.reads:
+                writer = writers.get(dep.name)
+                if (
+                    writer is not None
+                    and writer is not node
+                    and writer.get_name() not in own[node.get_name()]
+                    # (Only an order of the two)
+                    and not isinstance(dep, WeakDep)
+                ):
+                    yield node.get_name(), loaded.get(dep.name, dep.name)
+
+
+def _can_miss_own_max(
+    kernels: Sequence[BaseSchedulerNode], own: dict[str, frozenset[str]]
+) -> bool:
+    """Whether a value and its own max or min can differ in other elements than with
+    Inductor's `own` kernels (_kernel_of_each()). For
+        z = x * x.mean(-1, True); t = z.permute(1, 0, 2) + 1.5; return z, t == t.amax(-1, True)
+    both the max and the comparison load z there. In one kernel the compiler can fuse the
+    product into one of the two sums, and no element may equal the max (KNOWN_GAPS.md,
+    inductor-value-compared-with-its-own-max).
+
+    What is done with the two is not asked: the root of max - t has the same defect as the
+    comparison. Nor whether the value is the one that the max is of: it can come from a
+    buffer in between, as z.double(). So no node may need a max and also, not only through
+    it, what the max is computed from, if one of `kernels` that Inductor does not have
+    computes a product for either. An argmax compares by itself."""
+    members = _kernel_of_each(kernels)
+    nodes = sorted(
+        (node for kernel in kernels for node in kernel.get_nodes()),
+        key=lambda node: node.min_order,
+    )
+    same_bits = EXACT if uses_fast_math() else SAME_BITS
+    products = {
+        node.get_name()
+        for node in nodes
+        if isinstance(node, SchedulerNode)
+        and members[node.get_name()] != own[node.get_name()]
+        and (
+            # (A @helion.kernel of the program has no body: it can compute anything.)
+            node._body is None
+            or any(
+                count and op not in same_bits
+                for op, count in node._body.op_counts.items()
+            )
+        )
+    }
+    # What another reduction computes is one value for all who read it.
+    passed_on = products - {node.get_name() for node in nodes if node.is_reduction()}
+    reads = {
+        node.get_name(): {
+            dep.name for dep in node.read_writes.reads if not isinstance(dep, WeakDep)
+        }
+        for node in nodes
+    }
+    for node in nodes if products else ():
+        name = node.get_name()
+        kind = str(
+            node.node.get_reduction_type()
+            if isinstance(node.node, ComputedBuffer)
+            else None
+        )
+        if kind.startswith(("argmax", "argmin")):
+            if name in products or passed_on & members[name] & node.ancestors:
+                return True
+            continue
+        if kind not in ("max", "min", "fmax", "online_softmax_reduce"):
+            continue
+        sources = reads[name].union(
+            *(reads[other] for other in node.ancestors if other in reads)
+        )
+        of_max = products & {name} | passed_on & node.ancestors
+        # The nodes that need a source other than through the max, and their buffers. A
+        # product elsewhere, as in the s of b - b.amax(-1, True) + s, does not count.
+        around: set[str] = set()
+        buffers: set[str] = set()
+        for other in nodes:
+            read = reads[other.get_name()]
+            if other is node or (sources.isdisjoint(read) and buffers.isdisjoint(read)):
+                continue
+            around.add(other.get_name())
+            buffers |= other.get_buffer_names()
+            if name in other.ancestors and (
+                of_max
+                or other.get_name() in products
+                or around & passed_on & other.ancestors
+            ):
+                return True
+    return False
+
+
 def _with_conditionals_as_in(
     own: Sequence[BaseSchedulerNode], unfused: SchedulerState
 ) -> SchedulerState:
@@ -668,8 +824,9 @@ def _with_conditionals_as_in(
 
 
 def _has_orders(nodes: Sequence[BaseSchedulerNode]) -> bool:
-    """Whether there is another order to try, for the producers of a split or for sums
-    in the loop of another reduction (mix_order), and the order of the fusion is what
+    """Whether there is another order to try, for the producers of a split, for the loops
+    of two reductions (choices.match_loop_order()) or for sums in the loop of another
+    reduction (mix_order), and the order of the fusion is what
     decides the kernels. Without a search it is not, and with these options of Inductor
     the fusion times kernels of its own.
 
@@ -689,7 +846,11 @@ def _has_orders(nodes: Sequence[BaseSchedulerNode]) -> bool:
         or inductor_config.benchmark_fusion
     ):
         return False
-    return _splits_have_producers(nodes) or bool(sums_over_x(nodes))
+    return (
+        _splits_have_producers(nodes)
+        or _reductions_in_two_orders(nodes)
+        or bool(sums_over_x(nodes))
+    )
 
 
 class _FusionPass(CustomSchedulerPass):
@@ -715,8 +876,9 @@ class RecordNodes(_FusionPass):
 
 
 class LeastTraffic(_FusionPass):
-    """The pass after the fusion: the fusion with the order for the splits that loads
-    and stores the least. Then GroupForeach, as the option holds a single pass."""
+    """The pass after the fusion: of the fusions with an order for the splits, and with
+    loops over x in another order, the one that loads and stores the least. Then
+    GroupForeach, as the option holds a single pass."""
 
     def __repr__(self) -> str:
         # PyTorch writes its config into the scripts that reproduce a failed compile:
@@ -746,16 +908,45 @@ class LeastTraffic(_FusionPass):
         scheduler._enforce_switch_ordering()
         best = SchedulerState(scheduler, nodes)
         least = own = traffic(nodes)
+        kernels = _kernel_of_each(nodes)
         unfused = _with_conditionals_as_in(nodes, unfused)
         before = unfused.restore()
         sums = sums_over_x(before)
-        for order in ProducerOrder if _splits_have_producers(before) else ():
-            nodes = _fused(scheduler, unfused.restore(), order)
+        orders = [*ProducerOrder] if _splits_have_producers(before) else []
+        candidates = [OrderedFusion(order) for order in orders]
+        if _reductions_in_two_orders(before):
+            candidates += [
+                OrderedFusion(order, reorders=True) for order in (None, *orders)
+            ]
+        for run in candidates:
+            nodes = _fused(scheduler, unfused.restore(), run)
+            if run.reorders and not run.reordered:
+                continue
             found = traffic(nodes).in_place_of(own)
-            if found.improves_on(own) and found < least:
+            if (
+                found.improves_on(own)
+                and found < least
+                and not (run.reordered and _can_miss_own_max(nodes, kernels))
+            ):
                 best, least = SchedulerState(scheduler, nodes), found
-        if not sums:
-            return best.restore()
+        nodes = best.restore()
+        if sums:
+            nodes = self._join_sums(scheduler, unfused, nodes, sums)
+        # What a node loads from memory in Inductor's kernels it gets as the buffer holds it.
+        loads = frozenset(_joined_reads(nodes, kernels))
+        for backend in _backends(scheduler):
+            backend.rounded_loads = loads
+        return nodes
+
+    def _join_sums(
+        self,
+        scheduler: Scheduler,
+        unfused: SchedulerState,
+        plan: list[BaseSchedulerNode],
+        sums: Sequence[SchedulerNode],
+    ) -> list[BaseSchedulerNode]:
+        """`plan` with the `sums` over x in the loops of other reductions where that pays."""
+        best = SchedulerState(scheduler, plan)
         # Only to see which nodes a loop can have. The plan itself is no candidate, as it can
         # lose a loop of Inductor's for no loop. For
         #     return x.bfloat16(), x.amax(-1), x.sum(0)
@@ -766,7 +957,9 @@ class LeastTraffic(_FusionPass):
         # that pays.
         loops = [
             (loop.get_operation_names(), [n for n in sums if n in loop.get_nodes()])
-            for loop in _loops(_fused(scheduler, unfused.restore(), None, sums))
+            for loop in _loops(
+                _fused(scheduler, unfused.restore(), OrderedFusion(None), sums)
+            )
         ]
         nodes = unfused.restore()
         waits: dict[str, OrderedSet[Dep]] = {
@@ -796,7 +989,9 @@ class LeastTraffic(_FusionPass):
             if not joined or any(kernel.is_extern() for kernel in opened):
                 continue
             state, old = SchedulerState(scheduler, opened), _Cost.of(opened)
-            made = _fused(scheduler, unfused.take_apart(opened), None, joined)
+            made = _fused(
+                scheduler, unfused.take_apart(opened), OrderedFusion(None), joined
+            )
             if not _Cost.of(made).pays(old) or any(
                 map(_stores_out_of_order, _loops(made))
             ):
