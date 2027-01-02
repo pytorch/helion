@@ -5,14 +5,19 @@ from typing import TYPE_CHECKING
 import torch
 
 from .ast_extension import expr_from_string
-from .compile_environment import CompileEnvironment
 
 if TYPE_CHECKING:
     import ast
 
 
+# Integers outside [-2**24, 2**24] may round on conversion to fp32.
+WIDE_INTEGERS = (torch.int32, torch.int64, torch.uint32, torch.uint64)
+
+
 def cast_ast(x: ast.AST, dtype: torch.dtype) -> ast.AST:
     """Return an AST that casts expression `x` to the backend dtype string."""
+    from .compile_environment import CompileEnvironment
+
     env = CompileEnvironment.current()
     dtype_str = env.backend.dtype_str(dtype)
     cast_str = env.backend.cast_expr("{x}", dtype_str)

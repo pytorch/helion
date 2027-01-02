@@ -40,6 +40,7 @@ from ..ast_read_writes import HELION_FENCE_BARRIER_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import target_names
 from ..compile_environment import _symint_expr
+from ..dtype_utils import WIDE_INTEGERS
 from ..host_function import HostFunction
 from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
@@ -347,6 +348,7 @@ def _codegen_cute_atomic_rmw(
 ) -> ast.AST:
     from ..compile_environment import CompileEnvironment
     from .emitters.memory_access import resolve_tensor_index_args
+    from .handler_ops import bf16_integer_operand
     from .handler_ops import scalar_value_dtype
     from .handler_ops import unsigned_word_numeric_expr
 
@@ -406,7 +408,14 @@ def _codegen_cute_atomic_rmw(
         # where the DSL would zero-extend it, and a ``float8_e4m3fn`` value,
         # which can be the byte of a loaded element here, through its fp32
         # value.
-        dtype = scalar_value_dtype(state.proxy_arg(position))
+        operand = state.proxy_arg(position)
+        if target.dtype is torch.bfloat16 and (
+            isinstance(operand, (int, torch.SymInt))
+            or isinstance(operand, torch.Tensor)
+            and operand.dtype in WIDE_INTEGERS
+        ):
+            return bf16_integer_operand(value, operand, state.device_function)
+        dtype = scalar_value_dtype(operand)
         return expr_from_string(
             cute_cast_text("{value}", target_dtype, dtype, byte=True),
             value=unsigned_word_numeric_expr(value, dtype, state.device_function),

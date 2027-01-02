@@ -83,6 +83,7 @@ from .compile_environment import _symint_sympy_expr
 from .device_function import DeviceFunction
 from .device_function import VarInfo
 from .device_function import contains_only_block_size_symbols
+from .dtype_utils import WIDE_INTEGERS
 from .dtype_utils import wrapped_integer
 from .helper_function import HelperCodegen
 from .helper_function import traced_on_vectors
@@ -3343,6 +3344,72 @@ _SAME_ELEMENTS = frozenset(
         torch.ops.aten.clone.default,
     }
 )
+
+
+def integer_rounds_before_bf16(
+    src_dtype: torch.dtype | None, dtype: torch.dtype, node: object = None
+) -> bool:
+    """Whether to keep the fp32 rounding of an integer on its way to bf16.
+
+    Eager rounds 16842753 to 16842752 in fp32, then to 16777216 in bf16.
+    MLIR folds even an explicit pair of casts to one that gives 16908288.
+    Add positive zero at the integer's conversion to fp32. This is exact
+    (an integer cannot give negative zero), prevents the fold and disappears
+    in LLVM. Adding it at an arbitrary fp32 user's cast could lose -0.0.
+    Preserve an explicit first conversion to double in its own precision
+    too, or integer -> double -> fp32 -> bf16 can contract the same way.
+    """
+    if src_dtype not in WIDE_INTEGERS:
+        return False
+    if dtype is torch.bfloat16:
+        return True
+    if dtype not in (torch.float32, torch.float64):
+        return False
+
+    node = V.current_node if node is None else node
+    if not isinstance(node, Node):
+        return False
+
+    if not DeviceFunction.has_current():
+        return node in _bf16_ancestors(node.graph)
+    device = DeviceFunction.current()
+    # A capture or loop carry only needs protection if another graph
+    # can consume it as bf16. Skip the walk in fp32-only kernels.
+    if device.holds_bfloat16 is None:
+        device.holds_bfloat16 = any(
+            _is_bfloat16(n) for info in device.graph_infos() for n in info.graph.nodes
+        )
+    if not device.holds_bfloat16:
+        return False
+    if node.graph not in device.bf16_ancestors:
+        device.bf16_ancestors[node.graph] = _bf16_ancestors(node.graph)
+    return node in device.bf16_ancestors[node.graph]
+
+
+def _is_bfloat16(node: Node) -> bool:
+    value = node.meta.get("val")
+    return isinstance(value, torch.Tensor) and value.dtype is torch.bfloat16
+
+
+def _bf16_ancestors(graph: torch.fx.Graph) -> set[Node]:
+    """Find all conversions that could reach bf16 in one reverse pass.
+
+    Even arithmetic (x ** 1) or a view through an integer dtype can
+    disappear between casts. Include every input of a bf16 result, a
+    control-flow call or a graph output, transitively.
+    """
+    from .device_ir import control_flow_child_graph_ids
+
+    ancestors: set[Node] = set()
+    for node in reversed(graph.nodes):
+        if (
+            _is_bfloat16(node)
+            or node.op == "output"
+            or control_flow_child_graph_ids(node)
+            or not ancestors.isdisjoint(node.users)
+        ):
+            ancestors.add(node)
+    return ancestors
 
 
 def _is_shift_node(node: Node) -> bool:

@@ -69,6 +69,7 @@ from ...language.view_ops import subscript
 
 # Its stage hook compiles Gluon kernels without LLVM's SLP vectorizer.
 from ...runtime.triton import gluon_slp  # noqa: F401
+from ...runtime.triton import helpers as device_helpers
 from ..ast_extension import ExtendedAST
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
@@ -406,6 +407,18 @@ def _same_shape(x: Any, *shape: Any) -> bool:
 def _zeros(shape, dtype, layout=None, _semantic=None):
     """``tl.zeros`` as a builtin: Gluon's is a function returning an auto value."""
     return gl.full(shape, 0, dtype, layout, _semantic=_semantic)
+
+
+@gl_builtin
+def _integer_full(shape: Any, value: Any, dtype: Any, _semantic: Any = None) -> Any:
+    # Match runtime.triton.helpers.integer_full in the caller. A separate
+    # JIT function returning an AutoLayout tensor can leave the constant
+    # without a layout even when its consumers have one.
+    value = tl.core._unwrap_if_constexpr(value)
+    dtype = tl.core._unwrap_if_constexpr(dtype)
+    if not isinstance(value, tl.tensor):
+        value = value != 0 if dtype == gl.int1 else int(cast("int | float", value))
+    return gl.full(shape, value, dtype, _semantic=_semantic)
 
 
 @gluon.jit
@@ -917,6 +930,11 @@ _TL: dict[str, object] = {
     "broadcast_to": _slot_aware(tl.broadcast_to, _same_shape),
     "reshape": _slot_aware(tl.reshape, _same_shape),
     "zeros": _zeros,
+    "integer_full": _integer_full,
+    "scalar_integer_full": device_helpers.integer_full,
+    "device_error": device_helpers.device_error,
+    "max_propagate_nan": device_helpers.max_propagate_nan,
+    "min_propagate_nan": device_helpers.min_propagate_nan,
     "cast": _slot_aware(
         tl.cast, lambda x, dtype, *_: x.dtype == tl.core._unwrap_if_constexpr(dtype)
     ),

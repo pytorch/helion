@@ -78,6 +78,8 @@ from helion._testing.gluon_kernels import wide_mm_then_ranged_attention
 from helion._testing.gluon_kernels import wx_then_scaled_vx
 from helion._testing.triton_codegen import GLUON_RING_CONFIG as _RING
 from helion._testing.triton_codegen import body_issued_dots
+from helion._testing.triton_codegen import compile_ttgir
+from helion._testing.triton_codegen import compiles_for_nvidia
 from helion._testing.triton_codegen import gluon_cpu_codegen
 from helion._testing.triton_codegen import gluon_tail_ring_config
 import helion.language as hl
@@ -346,6 +348,125 @@ def scale_prefetch_wx(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             acc = hl.dot(w[tile_n, tile_k], y[tile_m, tile_k].T, acc=acc)
         out[tile_n, tile_m] = acc
     return out
+
+
+def _compile_gluon_fill(
+    kernel: helion.Kernel, args: tuple[object, ...], path: Path
+) -> str:
+    if not compiles_for_nvidia():
+        pytest.skip("offline Gluon compilation needs the NVIDIA backend and ptxas")
+    with gluon_cpu_codegen():
+        bound = kernel.bind(args)
+        code = bound.to_code(bound.config_spec.default_config())
+        ir, _ = compile_ttgir(code, args, path)
+    return ir
+
+
+@skipIfRefEager("compiles Gluon offline")
+@pytest.mark.parametrize("fill", [0, 1.75])
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
+def test_filled_integer_indices_take_their_users_layout(
+    tmp_path: Path, fill: float, dtype: torch.dtype
+) -> None:
+    @helion.kernel(static_shapes=True, backend="gluon")
+    def update(x: torch.Tensor, value: hl.constexpr, dt: hl.constexpr) -> torch.Tensor:
+        out = torch.empty(x.size(0), dtype=torch.int32, device=x.device)
+        for row in hl.grid(x.size(0)):
+            i = hl.full([2, 1], value, dtype=dt).int()
+            old = hl.atomic_add(x, [row, i, i], 1)
+            out[row] = old.sum(0).sum(0)
+        return out
+
+    args = (torch.zeros(4, 2, 2, dtype=torch.int32), fill, dtype)
+    ir = _compile_gluon_fill(update, args, tmp_path / "index.py")
+    assert "tt.atomic_rmw" in ir
+    # Both indices truncate to one for 1.75, giving row offset 2 * 1 + 1.
+    assert ("arith.constant 3 : i32" in ir) == (fill == 1.75)
+
+
+@skipIfRefEager("compiles Gluon offline")
+def test_gluon_integer_fill_conversions(tmp_path: Path) -> None:
+    @helion.kernel(static_shapes=True, backend="gluon")
+    def fill(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        big = torch.empty_like(x, dtype=torch.int64)
+        flag = torch.empty_like(x, dtype=torch.bool)
+        runtime = torch.empty_like(x, dtype=torch.int32)
+        for tile in hl.tile(x.size(0), block_size=16):
+            big[tile] = hl.full([tile], 2**54 + 1, dtype=torch.int64)
+            flag[tile] = hl.full([tile], 0.25, dtype=torch.bool)
+            runtime[tile] = hl.full([tile], x[0], dtype=torch.int32)
+        return big, flag, runtime
+
+    ir = _compile_gluon_fill(fill, (torch.ones(16),), tmp_path / "fill.py")
+    assert f"arith.constant dense<{2**54 + 1}> : tensor<16xi64" in ir
+    # A nonzero fraction is true, stored as a byte.
+    assert "arith.constant dense<1> : tensor<16xi8" in ir
+    assert "arith.fptosi" in ir
+
+
+@skipIfRefEager("compiles Gluon offline")
+@pytest.mark.parametrize("check", [False, True])
+def test_gluon_helper_after_a_shadowing_snippet(tmp_path: Path, check: bool) -> None:
+    @helion.kernel(static_shapes=True, backend="gluon", fast_math=False)
+    def reduce_rows(x):
+        out = torch.empty(x.size(0), device=x.device, dtype=x.dtype)
+        for t in hl.tile(x.size(0)):
+            v = hl.inline_triton(
+                "helion_triton_helpers = {0}\nhelion_triton_helpers",
+                args=(x[t, :],),
+                output_like=x[t, :],
+            )
+            out[t] = torch.amax(v, dim=1) + torch.amin(v, dim=1)
+        return out
+
+    @helion.kernel(static_shapes=True, backend="gluon")
+    def scale(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=128):
+            v = hl.inline_triton(
+                "helion_triton_helpers = {0}\nhelion_triton_helpers",
+                args=(x[t],),
+                output_like=x[t],
+            )
+            out[t] = torch.add(v, x[t], alpha=t.begin)
+        return out
+
+    x = torch.ones(256, dtype=torch.int8) if check else torch.ones(32, 128)
+    ir = _compile_gluon_fill(
+        scale if check else reduce_rows, (x,), tmp_path / "helpers.py"
+    )
+    assert ("tt.assert" if check else "tt.reduce") in ir
+
+
+@skipIfRefEager("compiles Gluon offline")
+@pytest.mark.parametrize("snippet", [False, True])
+def test_gluon_scalar_integer_fill_keeps_the_previous_iteration(
+    tmp_path: Path, snippet: bool
+) -> None:
+    @helion.kernel(static_shapes=True, backend="gluon")
+    def previous(x: torch.Tensor, with_snippet: hl.constexpr) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for row in hl.grid(x.size(0)):
+            a = x[row]
+            if with_snippet:
+                # A local can take the name of the usual JIT helper module.
+                a = hl.inline_triton(
+                    "helion_triton_helpers = {0}\nhelion_triton_helpers",
+                    args=(a,),
+                    output_like=a,
+                )
+            last = hl.full([], a, dtype=torch.int32)
+            for _ in range(3):
+                last = a
+                a = a + 1
+            out[row] = last
+        return out
+
+    args = (torch.arange(4, dtype=torch.int32), snippet)
+    ir = _compile_gluon_fill(previous, args, tmp_path / "previous.py")
+    # If the fill returns a's handle, Triton omits last from the carries
+    # and the entire loop disappears, storing x[row] instead of x[row] + 2.
+    assert re.search(r"scf\.for .* -> \(i32, i32\)", ir)
 
 
 class TestMovedCodePrefetch(TestCase):

@@ -47,6 +47,7 @@ from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import mask_without_leading_ones
 from ..tile_strategy import DeviceLoopState
 from .backend import float8_e5m2_of_number
+from .backend import integer_float_operand
 from .distributed_ops import inband_load_codegen
 from .distributed_ops import inband_store_codegen
 from .distributed_ops import tagged_access
@@ -257,6 +258,7 @@ def _(state: CodegenState) -> ast.AST:
     value = state.ast_arg(2)
     # One rounding of float scalars stored to a float tensor: the float
     # rounding, with no integer in between.
+    text = None
     if isinstance(tensor, torch.Tensor) and tensor.dtype.is_floating_point:
         text = state.device_function.float_rounding_expr(state.proxy_arg(2), value)
         if text is not None:
@@ -294,6 +296,16 @@ def _(state: CodegenState) -> ast.AST:
             # infinity, where eager stores the infinity.
             assert isinstance(value, ast.AST)
             value = float8_e5m2_of_number(value, state.codegen.lift)
+    # Tensor stores trace a conversion node. Scalar stores do not.
+    # A stack tensor's destination type is its member's.
+    target = tensor[0] if isinstance(tensor, tuple) else tensor
+    if (
+        isinstance(target, torch.Tensor)
+        and target.dtype is torch.bfloat16
+        and text is None
+        and isinstance(scalar := state.proxy_arg(2), (int, torch.SymInt))
+    ):
+        value = integer_float_operand(value, scalar, target.dtype)
     value = broadcast_singleton_tail(state, 2, value)
     extra_mask = state.ast_args[3]
     assert isinstance(extra_mask, (type(None), ast.AST))

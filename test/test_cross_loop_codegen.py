@@ -3162,6 +3162,7 @@ class TestCrossLoopCodegenHelpers(TestCase):
     def test_opaque_tile_body_can_be_outlined_without_rewriting(self) -> None:
         device_function = object.__new__(DeviceFunction)
         device_function.ring = None
+        device_function._raw_inline_names = set()
         device_function.dsmem = {}
         device_function.arguments = []
         device_function.wrapper_only_params = []
@@ -3222,6 +3223,7 @@ class TestCrossLoopCodegenHelpers(TestCase):
     def test_outlined_tile_body_captures_compiler_preamble_values(self) -> None:
         device_function = object.__new__(DeviceFunction)
         device_function.ring = None
+        device_function._raw_inline_names = set()
         device_function.arguments = []
         device_function.wrapper_only_params = []
         device_function.preamble = cast(
@@ -3263,6 +3265,7 @@ class TestCrossLoopCodegenHelpers(TestCase):
     @skipIfNotTriton("outlined tile bodies are Triton helpers")
     def test_outlined_tile_body_keeps_a_pass_where_its_dead_code_goes(self) -> None:
         device_function = object.__new__(DeviceFunction)
+        device_function._raw_inline_names = set()
         device_function.arguments = []
         device_function.wrapper_only_params = []
         device_function.preamble = []

@@ -58,6 +58,7 @@ _COMMON_DEPENDENCIES = (
     "_compiler/cute/cache_hint_forms.py",
     "_compiler/cute/cutedsl_compat.py",
     "_compiler/cute/dtypes.py",
+    "_compiler/dtype_utils.py",
 )
 
 # Helper kinds that are not wrapper plans: the external device kernels keyed

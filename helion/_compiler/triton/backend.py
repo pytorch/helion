@@ -33,6 +33,7 @@ from ..backend import HandlerOpOverrides
 from ..backend import LauncherInfo
 from ..backend import ldexp_product
 from ..backend import log
+from ..dtype_utils import WIDE_INTEGERS
 from ..output_code_utils import compiled_scopes
 from ..output_code_utils import global_name_accesses
 from ..output_code_utils import inlined_module_statements
@@ -376,6 +377,14 @@ class TritonBackend(Backend):
         self, body: list[ast.stmt], device_function: DeviceFunction
     ) -> list[ast.stmt]:
         body = name_loop_starts_apart(body, lambda: surroundings(device_function))
+        # Here both the kernel and any outlined bodies have their final locals.
+        if (
+            self.name in ("triton", "tileir")
+            and "helion_triton_helpers" in device_function._raw_inline_names
+        ):
+            from .inline_triton_ops import protect_device_helpers
+
+            protect_device_helpers(body, device_function)
         # Keep Triton's pipeliner off loops holding a wait it would move
         # loads across.
         if not self.compiler_pipelines_ranges:
@@ -1131,8 +1140,10 @@ class TritonBackend(Backend):
             fold_online_softmax(fn_def)
         return super().finalize_kernel_def(fn_def, prefix, ctx)
 
+    _device_helpers: str = "helion_triton_helpers"
+
     def device_error_stmt(self, message: str) -> str:
-        return f"helion_triton_helpers.device_error({message!r})"
+        return f"{self._device_helpers}.device_error({message!r})"
 
     def double_from_bits(self, bits: str) -> str:
         # Triton's launcher can specialize a small int to int32.
@@ -1615,7 +1626,7 @@ class TritonBackend(Backend):
 
             # tl.max/tl.min drop NaN; torch.amax/amin propagate it.
             return (
-                f"helion_triton_helpers.{reduction_type}_propagate_nan"
+                f"{self._device_helpers}.{reduction_type}_propagate_nan"
                 f"({input_name}, {dim})"
             )
         if reduction_type == "prod":
@@ -1710,13 +1721,16 @@ class TritonBackend(Backend):
             )
         ]
 
+    def _integer_full(self, shape_dims: list[str]) -> str:
+        return "helion_triton_helpers.integer_full"
+
     def full_expr(
         self, shape_dims: list[str], value_expr: str, dtype: torch.dtype
     ) -> str:
         full = (
             "tl.full"
             if dtype.is_floating_point or dtype.is_complex
-            else "helion_triton_helpers.integer_full"
+            else self._integer_full(shape_dims)
         )
         return (
             f"{full}([{', '.join(shape_dims)}], {value_expr}, {self.dtype_str(dtype)})"
@@ -1782,6 +1796,11 @@ class TritonBackend(Backend):
         # of value, and is no conversion at all for some
         # (``TritonHandlerOpOverrides.to_dtype``).
         from .printer import scalar_float_type
+
+        if not rounded and dtype in (torch.bfloat16, torch.float32, torch.float64):
+            converted = integer_float_operand(value, traced, dtype)
+            if converted is not value:
+                return converted
 
         # tl.full builds a floating constant from a Python int's double.
         # tl.cast starts from the integer itself, as eager does, including
@@ -2131,6 +2150,20 @@ class GluonBackend(TritonBackend):
     ``gluon_layout`` as Triton's compiler would; a ring (``num_stages`` >= 2
     on a persistent program per SM) adds producer and MMA partitions
     (``gluon_ring``)."""
+
+    # Inline snippets can bind the usual helper module. The Gluon
+    # language namespace provides the NaN reductions and device
+    # checks alongside the integer fills.
+    _device_helpers = "tl"
+
+    def _integer_full(self, shape_dims: list[str]) -> str:
+        # Only blocks need their users' layouts. Keep the JIT call for a
+        # scalar so it has its own SSA value even when the dtype matches.
+        # Otherwise Triton's _find_carries can miss a loop update, including
+        # in kernels where name_loop_starts_apart cannot run.
+        # Resolve the helper through Gluon's existing language namespace
+        # even if inline code binds the usual Triton helper module.
+        return "tl.integer_full" if shape_dims else "tl.scalar_integer_full"
 
     @property
     def name(self) -> str:
@@ -2604,6 +2637,54 @@ def float8_e5m2_of_number(
     return _e5m2_of_byte(_e5m2_byte(value, converted))
 
 
+def _rounded_integer(value: ast.AST, dtype: torch.dtype) -> ast.AST:
+    """Keep the explicit precision of a cast, or eager's fp32 step for bf16."""
+    via = "tl.float64" if dtype is torch.float64 else "tl.float32"
+    return expr_from_string(f"tl.cast({{x}}, {via}) + 0.0", x=value)
+
+
+def integer_float_operand(
+    value: ast.AST,
+    traced: object,
+    dtype: torch.dtype,
+    node: torch.fx.Node | None = None,
+) -> ast.AST:
+    """Keep the first rounding before a fill, store, atomic or promotion.
+
+    The enclosing operation converts the result to its final dtype.
+    A scalar fill can also be rendered outside a kernel, with no graph
+    or config to consult.
+    """
+    if isinstance(traced, torch.Tensor):
+        if traced.dtype not in WIDE_INTEGERS:
+            return value
+        source = traced.dtype
+    elif isinstance(traced, torch.SymInt) or (
+        type(traced) is int and abs(traced) > 2**24 and -(2**63) <= traced < 2**64
+    ):
+        source = torch.int64
+    else:
+        return value
+
+    from ..compile_environment import CompileEnvironment
+    from ..device_function import DeviceFunction
+    from ..inductor_lowering import integer_rounds_before_bf16
+
+    if not CompileEnvironment.has_current():
+        return value
+    env = CompileEnvironment.current()
+    if not env.backend.uses_triton_compiler or not integer_rounds_before_bf16(
+        source, dtype, node
+    ):
+        return value
+    if isinstance(traced, torch.SymInt):
+        # A block size known to fit exactly in fp32 needs no cast.
+        number = env.config_value(traced, DeviceFunction.current().config)
+        if number is not None and abs(number) <= 2**24:
+            return value
+    return _rounded_integer(value, dtype)
+
+
 class TritonHandlerOpOverrides(HandlerOpOverrides):
     @staticmethod
     def _bf16_helper_extremum(
@@ -2753,6 +2834,22 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
         # naming its dtype: that conversion stays the single cast it was.
         if src_dtype is None or src_dtype == dtype:
             return None
+        if src_dtype in WIDE_INTEGERS and dtype in (
+            torch.float32,
+            torch.float64,
+            torch.bfloat16,
+        ):
+            from ..compile_environment import CompileEnvironment
+            from ..inductor_lowering import integer_rounds_before_bf16
+
+            if (
+                CompileEnvironment.current().backend.uses_triton_compiler
+                and integer_rounds_before_bf16(src_dtype, dtype)
+            ):
+                rounded = _rounded_integer(handler._to_ast(x), dtype)
+                if dtype is torch.bfloat16:
+                    rounded = handler._create_cast_expr(rounded, dtype)
+                return handler._lift(rounded)
         if dtype in _FP8:
             return self._to_fp8(handler, x, dtype, src_dtype)
         if src_dtype in _FP8:

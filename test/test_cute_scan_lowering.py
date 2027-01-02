@@ -34,7 +34,9 @@ from helion._compiler.cute.state import cute_env_state
 from helion._compiler.tile_dependency import kernel_evaluator
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_reverse_scan_kernels import (
     reverse_row_scan_after_column_bumps,
 )
@@ -81,6 +83,7 @@ from helion.runtime.ref_mode import RefMode
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from pathlib import Path
 
     from torch.fx import Node
 
@@ -532,6 +535,32 @@ def test_blocked_multi_element_thread_split_keeps_serial_fallback() -> None:
     )
     assert _SERIAL_RESCAN in body
     assert "shuffle_sync" not in body
+
+
+@skipUnlessCuteAvailable("compiles the serial reread offline")
+def test_serial_scan_replays_integer_to_bf16_rounding(tmp_path: Path) -> None:
+    from helion._testing.cute_offline import compile_offline
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, out):
+        for rows, cols in hl.tile(x.size()):
+            values = x[rows, cols].float().bfloat16()
+            out[rows, cols] = hl.associative_scan(_add, values, dim=0)
+        return out
+
+    x = torch.full((64, 128), 16842753, dtype=torch.int64)
+    args = (x, torch.empty_like(x, dtype=torch.bfloat16))
+    with cpu_target():
+        bound = cpu_bind(scan, args)
+        config = helion.Config(
+            block_sizes=[32, 128],
+            num_threads=[4, 32],
+            cute_lane_layouts=["blocked", "blocked"],
+        )
+        source = bound.to_code(config)
+    assert _SERIAL_RESCAN in source
+    ptx = compile_offline(bound, args, source, tmp_path).ptx
+    assert "cvt.rn.f32.s64" in ptx and "cvt.rn.bf16.s64" not in ptx, ptx
 
 
 def _permuted_rows(columns: int = 16) -> torch.Tensor:

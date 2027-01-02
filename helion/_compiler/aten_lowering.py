@@ -542,6 +542,24 @@ def codegen_where(ctx: LoweringContext, node: Node) -> object:
             return env.backend.cast_where_arm(expr, original, dtype)
 
         x_ast, y_ast = promote(left, x_ast), promote(right, y_ast)
+    elif env.backend.uses_triton_compiler and (
+        isinstance(output := node.meta.get("val"), torch.Tensor)
+        and output.dtype in (torch.float32, torch.float64, torch.bfloat16)
+    ):
+        # tl.where promotes a wide integer beside bf16 to fp32. A folded
+        # predicate can erase the selection and fuse that conversion with
+        # a subsequent cast or store. Keep the same selection precision.
+        from .triton.backend import integer_float_operand
+
+        left, right = node.args[1:]
+        if isinstance(left, Node):
+            x_ast = integer_float_operand(
+                x_ast, left.meta.get("val"), output.dtype, node
+            )
+        if isinstance(right, Node):
+            y_ast = integer_float_operand(
+                y_ast, right.meta.get("val"), output.dtype, node
+            )
     return expr_from_string(
         env.backend.where_expr("{cond}", "{x}", "{y}"),
         cond=ensure_ast(cond),
