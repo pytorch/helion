@@ -33,6 +33,7 @@ from ..cute_simt_gemv import SimtGemvPrologueBCastFacts
 from ..cute_simt_gemv import simt_gemv_admission_reason
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BM
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
+from ..cute_warp_mma_gemm import tiling_fills_machine
 from ..cute_warp_mma_gemm import warp_mma_admission_reason
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
 from ..dense_aligned_n import batched_transposed_pair_tile_gain
@@ -2731,12 +2732,18 @@ def _plan_cute_tcgen05_search_candidate(
     # is offered beside the tcgen05 family where it admits the shape and is
     # sure of a config that runs the kernel (``single_row_family``); any
     # other one-row GEMM (a batch of rows among them) keeps its plan without
-    # this family.
+    # this family. So does a row whose columns fill the machine: the family's
+    # tile would be its default as well, and 24 such products ran between 0.47x
+    # and 15x as fast on it (GB300, 20000 to 212000 columns).
     single_row = (
         single_row_family
         and static_m == 1
         and not has_leading_passthrough
         and warp_mma_admitted
+        and static_n is not None
+        and not tiling_fills_machine(
+            static_m, static_n, num_sms=_cuda_num_sms_or_zero(lhs.device)
+        )
     )
     if static_m == 1 and not single_row:
         warp_mma_admitted = False

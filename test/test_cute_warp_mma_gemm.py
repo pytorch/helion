@@ -1703,9 +1703,9 @@ def test_tile_reason_counts_the_ring_not_the_k_extent() -> None:
     assert not family.warp_mma_tiles_resident(tiles=256, smem_bytes=131072, num_sms=148)
 
 
-def test_few_columns_are_admitted_beyond_the_latency_bound() -> None:
-    # Each row of x is read N / 8 times at most, and w is small: neither the SMs nor the
-    # multiply-adds bound the admission of 32 columns or fewer.
+def test_few_rows_or_columns_are_admitted_beyond_the_latency_bound() -> None:
+    # One operand is small, and the other is read a few times at most: neither the SMs nor
+    # the multiply-adds bound the admission of 32 rows or columns or fewer.
     def reason(
         m: int, n: int, k: int, leading: int = 1, whole_m: bool = False
     ) -> str | None:
@@ -1725,22 +1725,27 @@ def test_few_columns_are_admitted_beyond_the_latency_bound() -> None:
 
     for m, n, k in ((262144, 16, 16), (65536, 32, 64), (2816, 24, 2048)):
         assert reason(m, n, k) is None, (m, n, k)
+        assert reason(n, m, k) is None, (n, m, k)
     filled = "the 128x128 tiling fills the machine"
-    assert reason(65536, 40, 64) == filled
-    assert reason(65536, 16, 16, leading=4) == filled
-    # Kernels of whole M tiles keep the tiles they had, and the body counts the rows in
-    # 32 bits.
-    assert reason(65536, 16, 16, whole_m=True) == filled
-    assert reason((1 << 31) - 64, 16, 16) == filled
+    assert reason(65536, 40, 64) == reason(40, 65536, 64) == filled
+    for m, n in ((65536, 16), (16, 65536)):
+        assert reason(m, n, 16, leading=4) == filled
+        # Kernels of whole M tiles keep the tiles they had.
+        assert reason(m, n, 16, whole_m=True) == filled
+    assert reason(16, 4096, 4096, whole_m=True) is None
+    # The body counts the rows and the columns in 32 bits.
+    for side, admitted in (((1 << 31) - 72, True), ((1 << 31) - 64, False)):
+        for m, n in ((side, 16), (16, side)):
+            assert reason(m, n, 16) == (None if admitted else filled), (m, n)
     # The default stays on the tcgen05 pipeline, and a search has both.
-    x, w = (torch.empty((rows, 16), dtype=torch.bfloat16) for rows in (65536, 16))
-    bound = _bind(_ordinary_gemm, x, w)
-    with bound.env:
-        spec = bound.config_spec
-        assert spec._cute_tcgen05_config.warp_mma_admitted
-        assert spec.default_config().config[FAMILY] == family.MATMUL_FAMILY_TCGEN05
-        families = {seed.config.get(FAMILY) for seed in spec.compiler_seed_configs}
-    assert family.MATMUL_FAMILY_WARP_MMA in families and len(families) > 1
+    for m, n in ((65536, 16), (16, 65536)):
+        bound = _bind(_ordinary_gemm, _bf16(m, 16), _bf16(16, n))
+        with bound.env:
+            spec = bound.config_spec
+            assert spec._cute_tcgen05_config.warp_mma_admitted
+            assert spec.default_config().config[FAMILY] == family.MATMUL_FAMILY_TCGEN05
+            families = {seed.config.get(FAMILY) for seed in spec.compiler_seed_configs}
+        assert family.MATMUL_FAMILY_WARP_MMA in families and len(families) > 1
 
 
 def test_short_m_is_admitted_beyond_the_latency_bound() -> None:
@@ -1764,10 +1769,6 @@ def test_short_m_is_admitted_beyond_the_latency_bound() -> None:
     )
     assert family.warp_mma_admission_reason(static_m=16, leading=4, **common) == (
         "the problem is beyond the latency-bound regime"
-    )
-    wide = dict(common, static_n=148 * 128, rhs_strides=(1, 4096))
-    assert family.warp_mma_admission_reason(static_m=16, leading=1, **wide) == (
-        "the 128x128 tiling fills the machine"
     )
     # The body is straight-line code over K, so the ring's K is bounded by
     # the steps it emits: 1024 of them, K = 16384 at 16 bits.
@@ -1821,8 +1822,9 @@ def test_short_m_is_admitted_beyond_the_latency_bound() -> None:
     # ``tcgen05_swap_ab`` can run the swapped tile as its default
     # (``search_surface._config_swap_default_serves``: whole 64-column N
     # tiles and 64-deep K blocks, K up to 4096, operands that pass the
-    # TensorMap proof). A longer K, a ragged N and an operand without that
-    # proof bind swapped, without the family's seeds. In the family's
+    # TensorMap proof). A longer K, a ragged N, more columns than fit one tile
+    # of 128 an SM and an operand without that proof bind swapped, without the
+    # family's seeds. In the family's
     # latency-bound regime the GEMM is plain with the plain default, as
     # before (``CuteTcgen05SearchPlan.warp_mma_latency_bound``).
     with bound.env:
@@ -1831,7 +1833,7 @@ def test_short_m_is_admitted_beyond_the_latency_bound() -> None:
         swapped = seeds._dense_swap_ab_seed_configs(state)
         assert swapped[0].config["block_sizes"] == [8, 64, 128]
         assert swapped[0].config["tcgen05_swap_ab"] is True
-    for shape in ((16, 1024, 8192), (16, 1000, 4096)):
+    for shape in ((16, 1024, 8192), (16, 1000, 4096), (16, 148 * 128, 4096)):
         swapped_bind = _bind_gemm_k_major_b(shape, torch.bfloat16)
         with swapped_bind.env:
             state = swapped_bind.config_spec._cute_tcgen05_config
@@ -2374,6 +2376,16 @@ def test_a_one_row_gemm_the_family_cannot_run_is_not_offered_it(
         assert not state.single_row_gemm and not state.warp_mma_admitted
         assert FAMILY not in spec._flat_fields()
         default = spec.default_config()
+    assert RT not in bound.to_code(default)
+
+
+def test_one_row_whose_columns_fill_the_machine_keeps_the_tcgen05_family() -> None:
+    # (The family's tile would be its default, too, and was slower for some.)
+    bound = _bind(_ordinary_gemm, _bf16(1, 16), _bf16(16, 65536))
+    with bound.env:
+        state = bound.config_spec._cute_tcgen05_config
+        assert not state.single_row_gemm and not state.warp_mma_admitted
+        default = bound.config_spec.default_config()
     assert RT not in bound.to_code(default)
 
 
@@ -4352,6 +4364,20 @@ def test_grouped_row_union_matches_the_jagged_kernel(
         _check(outs[0][covered], ref[covered].float())
 
 
+def test_grouped_row_union_keeps_the_family_in_an_aot_bundle() -> None:
+    # (It has whole M tiles alone.)
+    grouped = import_example("grouped_gemm").grouped_gemm_jagged.fn
+    offsets = torch.tensor([0, 64, 192, 384, 640], dtype=torch.int32)
+    args = _bf16(640, 128), _bf16(128, 128), offsets
+    bound = _bind(grouped, *args, cute_segmented_matmul_tiling=True)
+    with bound.env:
+        state = bound.config_spec._cute_tcgen05_config
+        problem = facts._warp_mma_problem(state)
+        assert problem is not None
+        bound.config_spec.unversioned_aot_owner = True
+        assert facts._warp_mma_problem(state) == problem
+
+
 @_sm100_gpu
 @pytest.mark.cuda
 def test_grouped_row_union_rebinds_per_shape_and_fails_closed_off_the_family() -> None:
@@ -5015,12 +5041,14 @@ def test_k_split_gemm_matches_torch(
         ((65536, 16, 16), [64, 16, 16], 4),
         ((20488, 32, 64), [64, 32, 64], 2),
         ((4096, 24, 1024), [32, 8, 128], 1),
+        ((7, 65536, 16), [16, 64, 16], 2),
+        ((24, 20000, 1024), [32, 32, 64], 2),
     ],
 )
-def test_a_grid_of_few_columns_matches_torch(
+def test_a_grid_of_few_rows_or_columns_matches_torch(
     shape: tuple[int, int, int], block_sizes: list[int], warps: int
 ) -> None:
-    # (more tiles than SMs, and a last one of 8 rows)
+    # (more tiles than SMs, and a last one of 8 rows, or all with fewer rows than a tile)
     m, n, k = shape
     torch.manual_seed(0)
     a, b = _randn(m, k, dtype=torch.bfloat16), _randn(k, n, dtype=torch.bfloat16)
