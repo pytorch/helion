@@ -1041,6 +1041,19 @@ def test_a_tensor_argument_that_a_lowering_added_is_no_argument_of_the_proof() -
     assert not facts.proven_apart(["out"]) and not facts.proven_apart()
 
 
+def test_an_element_has_one_index_only_where_rows_lie_apart() -> None:
+    """``elements_proven_apart``: the tensors are ``proven_apart`` and no stored one
+    overlaps itself.  What overlaps and is only loaded does not count."""
+    names = frozenset({"x", "out"})
+    apart = MemoryFacts(names, [names], written=frozenset({"out"}))
+    assert apart.proven_apart() and not apart.elements_proven_apart()
+    held = dataclasses.replace(apart, rows_apart=frozenset({"out"}))
+    assert held.elements_proven_apart()
+    assert not dataclasses.replace(held, disjoint=()).elements_proven_apart()
+    assert not dataclasses.replace(held, written=None).elements_proven_apart()
+    assert not dataclasses.replace(held, written=names).elements_proven_apart()
+
+
 def test_a_stages_facts_are_asked_of_the_environment_whose_code_it_is() -> None:
     """A stage is rendered in an environment of its own, entered while
     its owner's is left (a root of the companion pipeline): its code serves

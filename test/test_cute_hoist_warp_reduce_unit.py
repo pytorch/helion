@@ -360,16 +360,60 @@ class TestHoistWarpReduceRunningSum(TestCase):
                 w = cutlass.Float32(v + old)
                 sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(w, threads_in_group=32))
             """
-            self.assertEqual(
-                self._order(src),
-                [
-                    "sync_threads",
-                    f"  {one}",
-                    "  sync_threads",
-                    f"  {other}",
-                    "warp_reduction",
-                ],
-            )
+            # Without facts the two tensors of a kernel may share memory: then the
+            # barrier also runs ahead of the loop, as ahead of any other fold loop.
+            # So it does where two rows of ``x`` may be one.
+            inside = [f"  {one}", "  sync_threads", f"  {other}", "warp_reduction"]
+            x = frozenset({"x"})
+            rows_may_overlap = MemoryFacts(x, written=x)
+            for memory in (None, rows_may_overlap):
+                self.assertEqual(self._order(src, memory), ["sync_threads", *inside])
+            apart = MemoryFacts(x, written=x, rows_apart=x)
+            self.assertEqual(self._order(src, apart), inside)
+
+    def test_an_accumulator_takes_no_name_of_the_kernel(self) -> None:
+        # An argument may be called as the first accumulator would be, in the loop or
+        # under the name that the final rename gives it.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32((x.iterator + vec_lane_1).load())
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+        """
+        taken = "_helion_vfold_acc_0"
+        self.assertIn(f"{taken} = cutlass.Float32(0)", _run(src))
+        self.assertNotIn(
+            f"{taken} = ", _run(src.replace("x.iterator", f"{taken}.iterator"))
+        )
+        body = ast.parse(textwrap.dedent(src)).body
+        renamed = hoist_warp_reduce_from_vloop(body, rename_groups={"x": taken})
+        self.assertNotIn(taken, ast.unparse(ast.Module(body=renamed, type_ignores=[])))
+
+    def test_a_barrier_ahead_of_the_loop_parts_what_stands_there(self) -> None:
+        # A barrier that the lanes need in the loop stays ahead of it too, for a
+        # statement behind it that accesses memory.
+        src = """
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            (y.iterator + 0).store(total)
+            v = cutlass.Float32((x.iterator + vec_lane_1 + 1).load())
+            cute.arch.sync_threads()
+            t = (y.iterator + 1).load()
+            (x.iterator + vec_lane_1).store(cutlass.Float32(v + t))
+            sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+        """
+        names = frozenset({"x", "y"})
+        memory = MemoryFacts(names, [names], written=names, rows_apart=names)
+        self.assertEqual(
+            self._order(src, memory),
+            [
+                "store",
+                "sync_threads",
+                "load",
+                "  load",
+                "  sync_threads",
+                "  store",
+                "warp_reduction",
+            ],
+        )
 
     def test_a_barrier_stays_between_the_lanes_of_two_reductions(self) -> None:
         # The first reduction reads the load, the second one the atomic: each fold loop
@@ -504,7 +548,7 @@ class TestHoistWarpReduceRunningSum(TestCase):
         # ``sem="release"``: the lanes' stores of ``y`` come first, on every thread.
         # A relaxed atomic leaves them to what follows the loop.
         names = frozenset({"x", "y"})
-        memory = MemoryFacts(names, [names], written=names)
+        memory = MemoryFacts(names, [names], written=names, rows_apart=names)
         fence = "old = cute.arch.atomic_add((x.iterator + vec_lane_1).llvm_ptr, val=one, sem='{}')"
         src = f"""
         for vec_lane_1 in cutlass.range_constexpr(4):
@@ -517,13 +561,7 @@ class TestHoistWarpReduceRunningSum(TestCase):
         dtypes = dict.fromkeys(("old", "v"), "cutlass.Float32")
         self.assertEqual(
             self._order(src.format("release"), memory),
-            [
-                "sync_threads",
-                "  store",
-                "  sync_threads",
-                "  atomic_add",
-                "warp_reduction",
-            ],
+            ["  store", "  sync_threads", "  atomic_add", "warp_reduction"],
         )
         self.assertEqual(
             self._order(src.format("relaxed"), memory),
@@ -710,10 +748,11 @@ class TestHoistWarpReduceRunningSum(TestCase):
             v = cutlass.Float32(old)
             sum_1 = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
         """
+        stored = frozenset({"x", "y"})
+        memory = MemoryFacts(names, pairs, written=stored, rows_apart=stored)
         self.assertEqual(
-            self._order(src, MemoryFacts(names, pairs, written=frozenset({"x", "y"}))),
+            self._order(src, memory),
             [
-                "sync_threads",
                 "sync_threads",
                 "  store",
                 "  sync_threads",

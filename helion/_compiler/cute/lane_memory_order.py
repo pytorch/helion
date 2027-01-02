@@ -47,7 +47,9 @@ loops (``hoist_warp_reduce``, ``fold_lane_reductions``), the realigned
 packets and the unswitched lane loops (``affine_vector_io``) and the
 shared register cache of jammed grid lanes (``jam_grid_lanes``) ask it, of
 the facts one function reads off the device function when a pass asks
-(``device_memory_facts``).
+(``device_memory_facts``).  A pass that runs a barrier once for all lanes of
+a packet (``split_lanes_at_barriers``) asks more: that no stored tensor
+overlaps itself, either (``MemoryFacts.elements_proven_apart``).
 
 Proven means proven for the calls that the code being generated serves.
 Two tensors a caller hands the kernel are proven disjoint by the storage
@@ -88,9 +90,9 @@ the two, and they count no reduction as a barrier
 reductions these passes move.  The passes leave those barriers where they
 stand among the accesses.  A V-loop that needs a loop of its own behind
 its reductions stays as it is around a barrier (it is no register work).
-Any other V-loop whose reductions are hoisted runs a barrier that its
-lanes' accesses need in every lane, at its place, and where only what
-follows the loop needs one, one behind the loop
+Any other V-loop whose reductions are hoisted keeps a barrier that its
+lanes' accesses need at its place, and where only what follows the loop
+needs one, gets one behind the loop
 (``hoist_warp_reduce._barriers_of_the_lanes``).  A barrier behind a store
 of a folded lane body, which would run ahead of the store, rejects the
 config.  A packet store stands behind the loop that collects its lanes in
@@ -616,24 +618,54 @@ def device_memory_facts(
     not be about (``pdl_defer_wait.tensors_are_arguments``), or where
     ``statements`` do not say which tensor a name is (``MemoryFacts.of``,
     which reads them with the names the final rename folds together,
-    ``DeviceFunction.variable_renames``)."""
+    ``DeviceFunction.variable_renames``).  Of these tensors it says which
+    overlap themselves in no call.  What the bind saw of an argument's strides
+    (``CompileEnvironment.rows_lie_apart``) counts for the calls that come
+    through its key, and not for an exported module or a graph, which have
+    none: there the strides have to be known.  Both say it of the trace's tensor,
+    so it counts only where every launch has that one
+    (``promote_output_axis.traced_tensor_test``): for an argument, or a tensor
+    that the wrapper makes by what the key holds.  In ``x.unfold(1, 128, step)``
+    the trace has the literal 128 for the ``step``, the key does not hold it, and
+    the windows of a later call with 127 overlap.  A helper of the host code may
+    do the same, and a module may replace its tensor between two calls.  It says
+    so of none in a stage, which its kernel launches, nor in code that an
+    unversioned AOT bundle may hold."""
     from ..compile_environment import CompileEnvironment
     from ..device_function import TensorArg
     from .pdl_defer_wait import tensors_are_arguments
     from .pdl_defer_wait import written_tensor_arguments
+    from .promote_output_axis import traced_tensor_test
 
     codegen = fn.codegen
     tensors = {
         arg.name: arg.fake_value for arg in fn.arguments if isinstance(arg, TensorArg)
     }
-    return MemoryFacts.of(
+    env = CompileEnvironment.current()
+    facts = MemoryFacts.of(
         statements,
         frozenset(tensors),
-        pairs_proven_for_the_calls(CompileEnvironment.current(), tensors, disjoint),
+        pairs_proven_for_the_calls(env, tensors, disjoint),
         written_tensor_arguments(fn, codegen.codegen_graphs)
         if tensors_are_arguments(codegen)
         else None,
         fn.variable_renames(),
+    )
+    if not facts.written or environments_of_the_code(env) != (env,):
+        return facts
+    is_traced = traced_tensor_test()
+    lie_apart = (
+        env.rows_lie_apart
+        if env.per_call_facts_enforced
+        else env.layout_is_non_overlapping
+    )
+    return dataclasses.replace(
+        facts,
+        rows_apart=frozenset(
+            name
+            for name in tensors.keys() & facts.written
+            if is_traced(tensors[name]) and lie_apart(tensors[name])
+        ),
     )
 
 
@@ -743,12 +775,16 @@ class MemoryFacts:
     known: an access cannot be named by a tensor argument (a stack
     tensor's members), the device function takes a tensor that is no
     tensor argument, or the kernel's statements do not say which tensor a
-    name is (``of``).  Facts that are not given ``written`` prove nothing."""
+    name is (``of``).  Facts that are not given ``written`` prove nothing.
+    ``rows_apart``: those of ``written`` no two indices of which name one
+    element, at any call of the code being generated
+    (``device_memory_facts``)."""
 
     tensors: frozenset[str] = frozenset()
     disjoint: Collection[frozenset[str]] = ()
     registers: frozenset[str] = frozenset()
     written: frozenset[str] | None = None
+    rows_apart: frozenset[str] = frozenset()
 
     @staticmethod
     def of(
@@ -828,6 +864,14 @@ class MemoryFacts:
             )
             for name in names
         )
+
+    def elements_proven_apart(self) -> bool:
+        """Whether an element that the kernel may store to has one name and one
+        index: ``proven_apart``, and no stored tensor overlaps itself.  For a
+        caller that does not keep the barriers of one tensor's accesses in every
+        lane: they are placed by the subscripts, which take two rows that overlap
+        for apart."""
+        return self.proven_apart() and self.written == self.rows_apart
 
     def _bases(self, address: ast.expr) -> list[str | None]:
         """The tensor argument each alternative of ``address`` points
