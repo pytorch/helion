@@ -411,11 +411,16 @@ def _launcher_arg_positions(cg: GenerateAST) -> dict[str, int]:
     }
 
 
+def parameter_names(host: HostFunction) -> list[str]:
+    """The parameters of ``host`` in the order of a call's arguments."""
+    return [argument.arg for argument in (*host.args.posonlyargs, *host.args.args)]
+
+
 def _resolve_plan_arg_positions(
     cg: GenerateAST, host: HostFunction, plans: list[dict[str, object]]
 ) -> list[dict[str, object]]:
     launcher_arg_positions = _launcher_arg_positions(cg)
-    host_arg_positions = {arg.arg: idx for idx, arg in enumerate(host.args.args)}
+    host_arg_positions = {name: idx for idx, name in enumerate(parameter_names(host))}
     resolved_plans: list[dict[str, object]] = []
     for plan in plans:
         resolved = dict(plan)

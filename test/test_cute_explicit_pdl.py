@@ -206,6 +206,7 @@ def test_native_seed_screen_matches_generator_registry() -> None:
         "ragged_k_sm100": {"cute_ragged_k_sm100_mode": "tma"},
         "ragged_k_gemm": {"cute_ragged_k_gemm": True},
         "companion_pipeline": {"cross_loop_pipeline": "companion"},
+        "loop_launches": {"cute_loop_configs": [{}]},
     }
     assert set(witnesses) == {g.name for g in KERNEL_GENERATORS} - {
         # These generators require an actual bound source/dependency proof,

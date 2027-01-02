@@ -603,7 +603,9 @@ def test_autotuner_factories_preserve_trials_without_cache_io(trials, form):
         # The fallback is specific to real fresh-only bindings; unrelated
         # external kernel protocols keep the existing cache refusal.
         external = types.SimpleNamespace(
-            settings=bound.settings, is_cacheable=lambda: False
+            settings=bound.settings,
+            config_spec=bound.config_spec,
+            is_cacheable=lambda: False,
         )
         with pytest.raises(TypeError, match="External kernels are not cacheable"):
             factory(external, args)

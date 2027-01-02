@@ -11102,8 +11102,8 @@ inputs with two seeds, six element layouts and three loop layouts.
   Both are right with real tensors without `static_shapes`. The outer
   trace case was rendered on CPU and not run on a device.
 
-  Two root loops are ordered no better than one tile body. A root loop
-  that stores through `scratch` ahead of a GEMM over `a`:
+  Two root loops that share a launch are ordered no better than one tile
+  body. A root loop that stores through `scratch` ahead of a GEMM over `a`:
 
   ```python
   for tile_r, tile_c in hl.tile([m, k]):
@@ -11116,18 +11116,18 @@ inputs with two seeds, six element layouts and three loop layouts.
   ```
 
   called as `gemm(a, a, b)` with bf16 `a` of [777, 555] and `b` of
-  [555, 520] at the default config (the operand is read in place:
-  `stage_aligned_operands` copies no operand beside an argument that may
-  share its storage). The program returns zeros. On a GB300 the kernel
-  returned max |out| 16.0 to 23.6 in each of 7 calls, the 23.6 on
-  `main` at `aef806fc4`, and 22.1 and (on `main`) 19.5 with
-  `a.view_as(a)` as `scratch`: the two loops share a launch, and no
-  barrier stands
+  [555, 520] (the operand is read in place: `stage_aligned_operands`
+  copies no operand beside an argument that may share its storage). The
+  program returns zeros, and so does the kernel at its default config,
+  which launches each loop on its own (`cute_loop_configs`): in each of 7
+  calls on a GB300, and of 7 with `a.view_as(a)` as `scratch`. With a
+  config of one launch, as the reference config of a search is, it
+  returned max |out| 18.0 to 23.6 and 17.1 to 22.8: no barrier stands
   between the first loop's stores and the GEMM's loads through the other
   name. It returned zeros in each of 5 calls without `static_shapes`.
-  With the first loop storing through `a` itself the default config is
-  refused under `static_shapes` (no `pid_type` is left: the barrier
-  between the loops needs a persistent kernel).
+  With the first loop storing through `a` itself the kernel is refused
+  when it is bound under `static_shapes` (no `pid_type` is left: the
+  barrier between the loops needs a persistent kernel).
 - Since: on `main` when the entry was added (reproduced at `2058e0628`,
   with the same counts).
 - Why deferred: setting `orders_overlapping_inputs` for CuTe changes the

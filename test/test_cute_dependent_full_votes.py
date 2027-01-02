@@ -201,8 +201,7 @@ def test_search_keeps_dependent_launches_without_pdl(phased_source):
 
 def test_generator_requires_the_actual_bound_phase_proof(phased_source):
     bound, _ = phased_source
-    generator = KERNEL_GENERATORS[0]
-    assert generator.name == "dependent_phases"
+    (generator,) = (g for g in KERNEL_GENERATORS if g.name == "dependent_phases")
     with bound.env:
         assert generator.applies(
             bound.host_function, helion.Config(), KernelTransforms()

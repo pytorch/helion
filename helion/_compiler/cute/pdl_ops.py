@@ -15,6 +15,7 @@ from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
 from .autotune.config_keys import COMPACT_ROWS_KEY
 from .grouped_row_union import physical_schedule
+from .loop_launch_config import CONFIGS_KEY as LOOP_CONFIGS_KEY
 from .tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 
 if TYPE_CHECKING:
@@ -73,6 +74,7 @@ def config_conflicts_with_required_owner(spec: ConfigSpec, config: Config) -> bo
         or config.get("cute_ragged_k_sm100_mode", "off") != "off"
         or config.get("cute_ragged_k_gemm", False)
         or config.get("cross_loop_pipeline") == "companion"
+        or config.get(LOOP_CONFIGS_KEY) is not None
     ):
         return True
     if assertion and (

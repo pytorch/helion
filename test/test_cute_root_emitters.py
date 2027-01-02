@@ -50,6 +50,7 @@ ROOT_ORDER = (
     "computed_fragment",
 )
 GENERATOR_ORDER = (
+    "loop_launches",
     "dependent_phases",
     "precopied_gemm",
     "grouped_prefix_adaptive_n",

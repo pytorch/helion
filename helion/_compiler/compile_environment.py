@@ -7000,13 +7000,14 @@ class CompileEnvironment:
         return self
 
     @contextlib.contextmanager
-    def suspend(self) -> typing.Iterator[None]:
+    def suspend(self, *, owned: bool = True) -> typing.Iterator[None]:
         """Temporarily leave this environment while compiling an owned stage
-        (``owners`` names it to the stage's environment)."""
+        (``owners`` names it to the stage's environment), or (not ``owned``) a
+        kernel whose own key answers for the calls that its code serves."""
         assert tls.env is self
         self.__exit__(None, None, None)
         outer = tls.suspended
-        tls.suspended = (self, *outer)
+        tls.suspended = (self, *outer) if owned else ()
         try:
             yield
         finally:

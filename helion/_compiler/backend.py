@@ -12,6 +12,7 @@ import os
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import Protocol
 from typing import Sequence
 
 import torch
@@ -101,6 +102,47 @@ class LauncherInfo:
     # ``helion.runtime.<fn>`` runtime helpers the generated host wrapper calls
     # (besides the launcher); the shim re-exports these so the body runs verbatim.
     runtime_helper_names: tuple[str, ...] = ()
+
+
+class SeparateLoops(Protocol):
+    """The top-level loops of a kernel, each of which a config can launch alone
+    (``Backend.separate_loops``)."""
+
+    @property
+    def loops(self) -> Sequence[BoundKernel[Any]]:
+        """Each loop as the bound kernel that holds it alone."""
+        ...
+
+    @property
+    def defaults(self) -> list[Config]:
+        """What each of them runs with untuned."""
+        ...
+
+    def arguments(
+        self, configs: Sequence[Config], index: int, args: Sequence[object]
+    ) -> tuple[object, ...]:
+        """What a call with ``args`` passes to loop ``index``, once the loops before it
+        ran with ``configs``. Those store into ``args``."""
+        ...
+
+    def joined(self, configs: Sequence[Config]) -> Config:
+        """The kernel's config that launches each loop with its own."""
+        ...
+
+    def shared(self) -> Config | None:
+        """The starting config of one launch for all loops, if their defaults fit one."""
+        ...
+
+    @property
+    def few_elements(self) -> bool:
+        """Whether the loops have so little to compute that a launch more counts."""
+        ...
+
+    @property
+    def one_launch(self) -> Mapping[str, object]:
+        """The ``autotune_config_overrides`` under which every config of the kernel has
+        one launch for all loops."""
+        ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2076,6 +2118,12 @@ class Backend(abc.ABC):
         worker's (CuTe: the flash search, whose terminal refinement compares
         members by mirrored wall-clock sweeps in this process).
         """
+        return None
+
+    def separate_loops(self, bound_kernel: BoundKernel[Any]) -> SeparateLoops | None:
+        """The top-level loops of ``bound_kernel`` as kernels of their own, where a
+        config can launch each of them alone: a search then tunes each of them alone
+        (``LoopSearch``).  ``None`` where its loops share a launch."""
         return None
 
     def default_autotuner(

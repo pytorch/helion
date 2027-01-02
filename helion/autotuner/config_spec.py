@@ -2308,6 +2308,8 @@ class ConfigSpec:
         # kernels of their own (the backend's ``CompanionState``, read through
         # its ``companion_state_of``): ``cross_loop_pipeline="companion"``.
         self.cute_companion_pipeline: object | None = None
+        # CuTe's loops that launch in turn (``cute/loop_launch_config.py``).
+        self.cute_loop_launches: object | None = None
         # ``cute_split_k_partials="output"`` (16-bit partials) is offered when
         # a proved plain GEMM store's 16-bit output may take them
         # (``split_k_workspace.partials_admissible``).
@@ -3622,6 +3624,8 @@ class ConfigSpec:
         ``_rows_inside_lanes``."""
         surface = self.search_surface
         surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
+        if surface.is_normal(self, config):
+            return
 
         self._use_own_names(config, fix_invalid=_fix_invalid)
 
@@ -5090,7 +5094,13 @@ class ConfigSpec:
         return self._seeds
 
     def _base_default_config(self) -> helion.Config:
-        config = self.flat_config(lambda x: x.default())
+        try:
+            config = self.flat_config(lambda x: x.default())
+        except InvalidConfig:
+            other = self.search_surface.other_reference_config(self)
+            if other is None:
+                raise
+            return other
         # The transports' default is the rule picks, which the key's absence
         # means: merged into another config, the default takes that config's.
         config.config.pop("cross_loop_transport", None)

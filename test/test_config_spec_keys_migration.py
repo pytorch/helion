@@ -122,6 +122,7 @@ _BASE_VALID_KEYS = """
     cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_unrolled_lane_packets cute_owner_epilogue cute_masked_packets
+    cute_loop_configs
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
@@ -362,6 +363,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_unrolled_lane_packets cute_owner_epilogue cute_masked_packets
+    cute_loop_configs
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
@@ -687,6 +689,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_guarded_lanes cute_indexed_packets
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_quotients cute_lane_unroll cute_unrolled_lane_packets cute_owner_epilogue cute_masked_packets
+    cute_loop_configs
     cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
     cute_mixed_tile_order
