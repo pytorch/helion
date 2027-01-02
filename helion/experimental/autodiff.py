@@ -8214,6 +8214,14 @@ def _tile_sizes(bound: BoundKernel, config: Config) -> dict[int, int]:
     that, and a block whose loops all have one element is 1."""
     env, sizes = bound.env, {}
     config = bound._normalized_config_copy(config)
+    if env.config_spec.block_sizes and not config.block_sizes:
+        # Each loop launches with a config of its own.  No backward needs these: it is
+        # made from a forward of one loop.
+        loops = env.backend.separate_loops(bound)
+        one_launch = None if loops is None else loops.shared()
+        if one_launch is None:
+            raise exc.AutodiffNotSupported("multiple root graphs")
+        config = one_launch
     assert bound.host_function is not None
     with env, bound.host_function:
         for block_id in env.config_spec.block_sizes.valid_block_ids():

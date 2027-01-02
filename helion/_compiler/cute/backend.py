@@ -157,6 +157,7 @@ if TYPE_CHECKING:
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ..backend import HandlerOpOverrides
+    from ..backend import SeparateLoops
     from ..compile_environment import CompileEnvironment
     from ..device_function import Argument
     from ..device_function import DeviceBodyContext
@@ -3922,9 +3923,11 @@ class CuteBackend(Backend):
         self, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         from .autotune.heuristics import register_seed_facts
+        from .loop_launches import offer_loop_launches
         from .state import cute_env_state
 
         facts = register_seed_facts(env, device_ir)
+        offer_loop_launches(env, device_ir)
         num_sm: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
             {"config_num_sm"}
         )
@@ -4004,10 +4007,13 @@ class CuteBackend(Backend):
     def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
         from .autotune.heuristics.cute_lane_carry_rows import unsearched_row_defaults
         from .autotune.heuristics.cute_launch_bounds import unsearched_gather_default
+        from .loop_launch_config import unsearched_loop_default
 
         default = super().unsearched_default_config(bound)
         if bound.host_function is None:
             return default
+        if (apart := unsearched_loop_default(bound.config_spec)) is not None:
+            return apart
         env = bound.env
         state = cute_env_state(env)
         if state.unsearched_seed is None:
@@ -4600,10 +4606,21 @@ class CuteBackend(Backend):
     # multi-second launches). Event timing avoids charging per-launch host
     # overhead to the kernel, which the wall path does.
 
+    def separate_loops(self, bound_kernel: BoundKernel[Any]) -> SeparateLoops | None:
+        from .loop_launch_config import loop_launches_of
+        from .loop_launches import LoopsInTurn
+
+        if loop_launches_of(bound_kernel.config_spec) is None:
+            return None
+        return LoopsInTurn(bound_kernel)
+
     def default_autotuner(
         self, bound_kernel: BoundKernel[Any]
     ) -> tuple[str, Mapping[str, object]] | None:
-        """At ``autotune_effort="quick"``: HeuristicSearch with the full
+        """At every effort LoopSearch for a kernel whose top-level loops can launch
+        one after another (``separate_loops``); each loop has the search that this
+        gives its own kernel. Other kernels have, at ``autotune_effort="quick"``,
+        HeuristicSearch with the full
         effort's budget of timed configs (``HEURISTIC_SEARCH_DEFAULTS``, 100),
         under the time budget that ``autotune`` gives an effort below
         ``full``. Two kinds of kernel keep LFBOTreeSearch (``None``):
@@ -4659,6 +4676,8 @@ class CuteBackend(Backend):
         from ...autotuner.benchmark_prelude import is_followed_in_sequence
         from ...autotuner.effort_profile import HEURISTIC_SEARCH_DEFAULTS
 
+        if self.separate_loops(bound_kernel) is not None:
+            return "LoopSearch", {}
         if (
             bound_kernel.settings.autotune_effort != "quick"
             or bound_kernel.env.process_group_name is not None

@@ -1865,6 +1865,19 @@ class Config(Mapping[str, object]):
                 that holds the whole device: in one that holds a part of its
                 SMs (a green context, an MPS limit on the active threads)
                 its blocks may never all start.
+            cute_loop_configs: CuTe only. The configs of a kernel's top-level
+                loops in the order of the source, each a dict: every loop is
+                launched on its own, with its own tiles, threads and shared
+                memory, instead of one launch for all of them. It stands
+                alone: the other fields describe one launch for all loops.
+                An untuned kernel of several loops starts from it where they
+                wait for each other, have many elements or compute a matrix
+                product, and the autotuner tunes each loop (``LoopSearch``).
+                Kernels whose loops cannot
+                be told apart (a value computed beside them, a shared index
+                or a loop inside a condition) reject it; where the generated
+                code may not call other modules (ahead-of-time exports), and
+                under ``torch.compile``, the loops share one launch.
             num_sm_multiplier: Positive integer multiplier for the number of SMs
                 in persistent kernels. The autotuner searches powers of two, but
                 explicit configurations may use intermediate values.
@@ -2200,7 +2213,8 @@ class Config(Mapping[str, object]):
 
     @property
     def block_sizes(self) -> list[int]:
-        return cast("list[int]", self.config["block_sizes"])
+        # (A config with a part for each loop, ``cute_loop_configs``, has no others.)
+        return cast("list[int]", self.config.get("block_sizes", []))
 
     @property
     def loop_orders(self) -> list[list[int]]:

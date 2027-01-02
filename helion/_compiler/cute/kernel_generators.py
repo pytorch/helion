@@ -43,6 +43,8 @@ from .lane_loops.barriers import LaterBarriersRefused
 from .lane_loops.row_copies import LanesTurned
 from .lane_loops.row_copies import ScanViewsUnplaced
 from .lane_loops.split import _indexes_by_a_static_size
+from .loop_launch_config import CONFIGS_KEY as LOOP_CONFIGS_KEY
+from .loop_launch_config import one_launch_config
 from .packet_scans import PacketScanRefused
 from .register_tile_admission import RegisterTileUnsupported
 from .ring_mma_dot import RingMmaNotApplied
@@ -102,6 +104,16 @@ def _without_keys(keys: frozenset[str]) -> Callable[[Config], Config]:
         )
 
     return decline
+
+
+def _one_launch(config: Config) -> Config:
+    """The starting config of one launch for all loops."""
+    shared = one_launch_config(CompileEnvironment.current().config_spec)
+    if shared is None:
+        raise exc.BackendUnsupported(
+            "cute", f"{LOOP_CONFIGS_KEY}: a part of the kernel, or one with transforms"
+        )
+    return shared
 
 
 def _scalar_reduction_sequence(config: Config) -> Config:
@@ -277,6 +289,18 @@ def _generate_ordered_phases(
 
 
 KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
+    # (Ahead of the others, none of which reads this config.)
+    KernelGenerator(
+        "loop_launches",
+        applies=lambda func, config, transforms: (
+            config.get(LOOP_CONFIGS_KEY) is not None
+        ),
+        generate=_plain_generator("loop_launches", "generate_loop_launches"),
+        transform_policy=TransformPolicy(
+            excluded=_ALL_TRANSFORMS,
+            decline=_one_launch,
+        ),
+    ),
     KernelGenerator(
         "dependent_phases",
         applies=lambda func, config, transforms: (

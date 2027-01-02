@@ -280,6 +280,7 @@
  "test/test_cute_launcher_capture_ownership.py": 21.1,
  "test/test_cute_layout.py": 2.4,
  "test/test_cute_live_row_lanes.py": 13.3,
+ "test/test_cute_loop_launches_cuda.py": 96.0,
  "test/test_cute_lowerings.py": 194.5,
  "test/test_cute_masked_packets.py": 3.7,
  "test/test_cute_masked_rolled_cluster.py": 14.2,

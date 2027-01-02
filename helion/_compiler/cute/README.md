@@ -2054,10 +2054,10 @@ times all three per case.
 
 ### 3.3 Whole-kernel generators and regeneration
 
-`KERNEL_GENERATORS` (`kernel_generators.py`): `dependent_phases`, `grouped_prefix_adaptive_n`,
-`packed_operand`, `row_resident`, `grouped_warp_tf32`, `flat_grouped_native`,
-`bounded_cache`, `split_k_cluster`, `split_k_workspace`, `materialized_fission`,
-`ordered_phases`, `compact_carry_rows`.  Each `applies` to a config, carries a `TransformPolicy`
+`KERNEL_GENERATORS` (`kernel_generators.py`): `loop_launches`, `dependent_phases`,
+`grouped_prefix_adaptive_n`, `packed_operand`, `row_resident`, `grouped_warp_tf32`,
+`flat_grouped_native`, `bounded_cache`, `split_k_cluster`, `split_k_workspace`,
+`materialized_fission`, `ordered_phases`, `compact_carry_rows`.  Each `applies` to a config, carries a `TransformPolicy`
 saying which specializing arguments of `generate_ast` it cannot honor, and
 re-enters `generate_ast` for the kernels it composes.  `CuteRegeneration`
 regenerates after `RegisterTileUnsupported`, `VloopSinkNotApplied`,
@@ -2097,6 +2097,19 @@ A kernel that is refused with top-1s in every column that their stores name
 `materialized_fission` (and
 `ordered_phases` through it) regenerates a stage after the two vector-loop
 signals itself, from graphs it rebuilds.
+
+`loop_launches` launches each top-level loop of a kernel as the kernel that holds this loop
+alone (`loop_launches.py`).  A loop is bound beside the kernel, from the text of its function
+without the other loops, with its own config spec, default and seeds; what the host function
+allocates is a parameter of it.  `cute_loop_configs` has one config a loop and no other key
+beside it (`loop_launch_config.py`).  It is what such kernels start from, but for a few small
+loops that do not wait for each other and hold no matrix product, and `LoopSearch`
+(`helion/autotuner/loop_search.py`) tunes each loop alone.  The loops share a launch, as
+without the option, in a module whose calls no binding dispatches (a graph of
+`torch.compile`, a dependency-free export, an ahead-of-time bundle), under
+`autotune_config_overrides`, and where a loop alone would not be the loop of the kernel:
+with tunables, a block size that two loops or the host function read, an `if` or a part of
+an allocation ahead of the loops, or dependent phases.
 
 ### 3.4 Where composition is not yet complete
 

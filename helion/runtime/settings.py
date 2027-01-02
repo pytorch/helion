@@ -362,7 +362,11 @@ def default_autotuner_fn(
     the backend's search does not have, and when they ask for finishing
     rounds (``_finishing_rounds_asked``: a positive ``finishing_rounds``)
     of a search that takes the argument and runs none
-    (``BaseSearch.runs_finishing_rounds``: HeuristicSearch).
+    (``BaseSearch.runs_finishing_rounds``: HeuristicSearch). A search that cannot
+    tune the kernel for its arguments (``BaseSearch.takes``: LoopSearch, for a
+    kernel of one loop or for several inputs at once) is passed over, the one
+    that HELION_AUTOTUNER names as well. LoopSearch passes the arguments of its
+    constructor on to the search of each loop.
 
     The search's constructor arguments are, first that gives one: ``kwargs``,
     the settings, the backend's answer where its search runs, and the effort
@@ -382,13 +386,14 @@ def default_autotuner_fn(
     autotuner_cls = LFBOTreeSearch
     # The backend's arguments, which stand in for the effort profile's.
     backend_kwargs: dict[str, object] = {}
-    if autotuner_name:
-        autotuner_cls = search_algorithms.get(autotuner_name)
-        if autotuner_cls is None:
-            raise ValueError(
-                f"Unknown HELION_AUTOTUNER value: {autotuner_name}, valid options are: "
-                f"{', '.join(search_algorithms.keys())}"
-            )
+    named_cls = search_algorithms.get(autotuner_name) if autotuner_name else None
+    if autotuner_name and named_cls is None:
+        raise ValueError(
+            f"Unknown HELION_AUTOTUNER value: {autotuner_name}, valid options are: "
+            f"{', '.join(search_algorithms.keys())}"
+        )
+    if named_cls is not None and named_cls.takes(bound_kernel, args):
+        autotuner_cls = named_cls
     else:
         # (a fresh instance by the backend's registered name, as the
         # autotuner's other backend hooks are read; the hook may read the
@@ -400,8 +405,17 @@ def default_autotuner_fn(
             backend_cls = search_algorithms[backend_default[0]]
             named = [*kwargs, *_default_search_arguments_named(settings)]
             taken = inspect.signature(backend_cls.__init__).parameters
-            if all(name in taken for name in named) and (
-                backend_cls.runs_finishing_rounds or not _finishing_rounds_asked(kwargs)
+            passed_on = any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in taken.values()
+            )
+            if (
+                (passed_on or all(name in taken for name in named))
+                and (
+                    backend_cls.runs_finishing_rounds
+                    or not _finishing_rounds_asked(kwargs)
+                )
+                and backend_cls.takes(bound_kernel, args)
             ):
                 autotuner_cls = backend_cls
                 backend_kwargs = {
@@ -1218,7 +1232,10 @@ class Settings(_Settings):
             "attempt then, however long it compiles and past the share below as "
             "well, and so does the search's default. A search that starts from "
             "the results of earlier searches of its kernel times the newest of "
-            "them also when the budget is spent. A search that "
+            "them also when the budget is spent. LoopSearch leaves 8 seconds for "
+            "its last comparison, of what its searches chose and the fastest "
+            "config that it began with, and times these few also when the "
+            "searches took longer. A search that "
             "hands over another batch while none of them worked has 3 more for "
             "it: LFBOTreeSearch goes on from a from_best_available population "
             "without random padding, the one it starts from at quick effort, to "

@@ -128,23 +128,29 @@ class ConfigGeneration:
         )
         self.extension.narrow_search_choices()
         self.flat_spec: list[ConfigSpecFragment] = []
-        if self._field_view is not None:
-            config_spec._flat_config_from_fields(
-                _collect_spec,
-                self._field_view,
-                advanced_controls_files=advanced_controls_files,
-            )
-        elif self._flash_pipeline_family_override is None:
-            config_spec.flat_config(
-                _collect_spec,
-                advanced_controls_files=advanced_controls_files,
-            )
-        else:
-            config_spec._flat_config_with_flash_family(
-                _collect_spec,
-                advanced_controls_files=advanced_controls_files,
-                flash_pipeline_family=self._flash_pipeline_family_override,
-            )
+        try:
+            if self._field_view is not None:
+                config_spec._flat_config_from_fields(
+                    _collect_spec,
+                    self._field_view,
+                    advanced_controls_files=advanced_controls_files,
+                )
+            elif self._flash_pipeline_family_override is None:
+                config_spec.flat_config(
+                    _collect_spec,
+                    advanced_controls_files=advanced_controls_files,
+                )
+            else:
+                config_spec._flat_config_with_flash_family(
+                    _collect_spec,
+                    advanced_controls_files=advanced_controls_files,
+                    flash_pipeline_family=self._flash_pipeline_family_override,
+                )
+        except InvalidConfig:
+            # The values are checked once every field was asked.  The defaults of a kernel
+            # of several loops that launch in turn need not fit one launch.
+            if config_spec.search_surface.other_reference_config(config_spec) is None:
+                raise
         assert self.flat_spec, "No config values to tune"
         self.block_size_indices: list[int] = [
             i

@@ -153,6 +153,10 @@ from ..gathered_launch import GATHERED_SEED_THREADS
 from ..gathered_launch import gathered_launch_compatible
 from ..gathered_panel_layout import RING_STAGES
 from ..gathered_panel_layout import STAGED_VALUE_WIDTHS
+from ..loop_launch_config import CONFIGS_KEY as LOOP_CONFIGS_KEY
+from ..loop_launch_config import enter_loop_configs
+from ..loop_launch_config import loop_config_fields
+from ..loop_launch_config import separate_config
 from ..nested_reductions import keep_nested_reductions_whole
 from ..nested_reductions import keeps_nested_reduction_whole
 from ..nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
@@ -5921,6 +5925,9 @@ def _drop_inert_workspace_knobs(config: Config) -> None:
 def normalize_entry(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    enter_loop_configs(config_spec, config, fix_invalid=fix_invalid)
+    if config.get(LOOP_CONFIGS_KEY) is not None:
+        return
     _normalize_cute_mxfp8_root_lowering(config_spec, config, fix_invalid=fix_invalid)
     _normalize_kv_attention_root_lowering(config_spec, config)
     enter_companion_config(config_spec, config)
@@ -9897,6 +9904,7 @@ def cute_flat_fields(
         companion = companion_state_of(config_spec)
         if companion is not None and companion.roots is not None:
             fields.update(companion_search_fields(companion))
+    fields.update(loop_config_fields(config_spec))
     fields.update(config_spec.user_defined_tunables)
     if (radix := config_spec.cute_radix_selection_graph) is not None:
         fields[RADIX_ALGORITHM_KEY] = EnumFragment(choices=RADIX_ALGORITHMS)
@@ -10760,6 +10768,14 @@ class CuteSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
         normalize_entry(config_spec, config, fix_invalid=fix_invalid)
+
+    def other_reference_config(self, config_spec: ConfigSpec) -> Config | None:
+        # The defaults of two loops need not fit one block.
+        return separate_config(config_spec)
+
+    def is_normal(self, config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+        # The loops' configs are, each as a config of its own kernel.
+        return config.get(LOOP_CONFIGS_KEY) is not None
 
     def normalize_family_gates(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool

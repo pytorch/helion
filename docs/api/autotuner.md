@@ -490,6 +490,33 @@ earlier entry is read again under `HELION_AUTOTUNER=LFBOTreeSearch`. The strict 
 source as well, so they miss after any upgrade, this one included, and no setting
 brings back an entry that an earlier version stored.
 
+### Loop Search
+
+On the CuTe backend each top-level loop of a kernel can be launched on its own, with its
+own config (`cute_loop_configs`). {py:class}`~helion.autotuner.loop_search.LoopSearch`
+is the default search of such a kernel: it tunes each loop as the kernel that holds only
+this loop, with the default search of its effort. One launch for all loops is tuned as well
+where it takes at most twice as long as the separate launches, all untuned, and for loops
+over few elements (fewer than 2^18 in all) whatever it takes: the time of such a kernel is
+mostly that of its launches. These searches get equal parts of `autotune_budget_seconds`.
+Where that is less than 20 seconds each, one form alone is tuned: the one that is faster
+untuned, or one launch for loops over few elements. No search starts with fewer than 5
+seconds; the loops behind that point keep their defaults. What the searches chose is timed
+side by side, together with the fastest of the two starting configs and the user's
+`autotune_seed_configs`. The searches leave 8 seconds of the budget for that, and it runs
+also where they took longer. With `autotune_best_of_k`, each trial runs all of these
+searches.
+
+A filter, a baseline or a benchmark function that the user gives a kernel is asked about
+the configs of the kernel, not about those of its loops. Another search that
+`HELION_AUTOTUNER` names, and `Kernel.autotune_multi`, tune one launch for all loops; the
+separate launches, each loop with its default, are one choice among theirs.
+
+```{eval-rst}
+.. automodule:: helion.autotuner.loop_search
+   :members: LoopSearch
+```
+
 ### LLM-Guided Search
 
 {py:class}`~helion.autotuner.llm_search.LLMGuidedSearch` uses a large language model to

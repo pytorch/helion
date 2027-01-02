@@ -27,6 +27,7 @@ from ..cute_flash import FLASH_CONFIG_KEYS
 from ..cute_mma_dag import MMA_DAG_KEYS
 from ..cute_register_subblocks import KEYS as RSB_KEYS
 from ..flash_knobs import FLASH_BWD_CONFIG_KEYS
+from ..loop_launch_config import CONFIGS_KEY as LOOP_CONFIGS_KEY
 from ..nvfp4_attention_config import NVFP4_ATTENTION_CONFIG_KEYS
 from ..ragged_k_gemm_config import RAGGED_K_CONFIG_KEYS
 from ..ragged_k_gemm_config import RAGGED_K_SM100_CONFIG_KEYS
@@ -395,6 +396,7 @@ CUTE_CONFIG_KEYS: frozenset[str] = frozenset(
         *RAGGED_K_CONFIG_KEYS,
         *RAGGED_K_SM100_CONFIG_KEYS,
         *COMPANION_CONFIG_KEYS,
+        LOOP_CONFIGS_KEY,
         *GROUPED_RNA_CONFIG_KEYS,
         *FLASH_CONFIG_KEYS,
         *CUTE_FLASH_GATE_KEYS,

@@ -97,7 +97,9 @@ When you need more control, construct autotuners
 manually. {py:class}`~helion.autotuner.surrogate_pattern_search.LFBOTreeSearch` is the default
 autotuner (on the CuTe backend at `quick` effort the default is
 {py:class}`~helion.autotuner.heuristic_search.HeuristicSearch`, see
-[Autotuning Effort](#autotuning-effort)):
+[Autotuning Effort](#autotuning-effort); a CuTe kernel whose top-level loops are launched
+one after another is tuned loop by loop with
+{py:class}`~helion.autotuner.loop_search.LoopSearch`):
 
 ```python
 from helion.autotuner import LFBOTreeSearch

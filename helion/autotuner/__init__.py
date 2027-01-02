@@ -50,6 +50,7 @@ from .llm_seeded_lfbo import LLMSeededLFBOTreeSearch as LLMSeededLFBOTreeSearch
 from .llm_seeded_lfbo import LLMSeededSearch as LLMSeededSearch
 from .local_cache import LocalAutotuneCache as LocalAutotuneCache
 from .local_cache import StrictLocalAutotuneCache as StrictLocalAutotuneCache
+from .loop_search import LoopSearch as LoopSearch
 from .pattern_search import InitialPopulationStrategy as InitialPopulationStrategy
 from .pattern_search import PatternSearch as PatternSearch
 from .random_search import RandomSearch as RandomSearch
@@ -66,6 +67,7 @@ search_algorithms: dict[str, type[BaseSearch]] = {
     "DESurrogateHybrid": DESurrogateHybrid,
     "LFBOPatternSearch": LFBOPatternSearch,
     "LFBOTreeSearch": LFBOTreeSearch,
+    "LoopSearch": LoopSearch,
     "LLMGuidedSearch": LLMGuidedSearch,
     "LLMSeededSearch": LLMSeededSearch,
     "LLMSeededLFBOTreeSearch": LLMSeededLFBOTreeSearch,

@@ -196,6 +196,21 @@ def _pure_host_metadata(
             and isinstance(owner, LiteralType)
             and owner.value is torch
         )
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("bit_count", "bit_length")
+        and not node.args
+        and not node.keywords
+    ):
+        # ``(groups - 1).bit_length()``: a method of an integer that the bind knows.
+        owner = node.func.value
+        return (
+            isinstance(owner, ExtendedAST)
+            and isinstance(owner._type_info, LiteralType)
+            and type(owner._type_info.value) is int
+            and _pure_host_metadata(owner, tensor_names)
+        )
     # Compound nodes recurse above before the shape grammar can accept them;
     # this keeps overloaded operations on opaque literal operands out too.
     if _shape_only(node, tensor_names):
@@ -209,7 +224,8 @@ def _pure_host_metadata(
         and isinstance(node.func._type_info, CallableType)
         and _pure_callable_reference(node.func)
         and (
-            _integer_metadata_call(node, node.func._type_info)
+            node.func._type_info.value is specialize
+            or _integer_metadata_call(node, node.func._type_info)
             or _pure_scalar_call(node, node.func._type_info)
         )
     ):

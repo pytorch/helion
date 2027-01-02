@@ -148,6 +148,7 @@ if TYPE_CHECKING:
     from .._compiler.backend import Backend
     from .._process_state import Saved
     from ..runtime.config import Config
+    from ..runtime.kernel import BoundKernel
     from ..runtime.settings import Settings
     from ..runtime.structural_policy import StructuralPolicy
     from . import ConfigSpec
@@ -733,6 +734,13 @@ class BaseSearch(BaseAutotuner):
     # simpler config would be spent on a config the next stage times again.
     _simplifies_selected_config: bool = True
     _faulted: _FaultedKernels | None = None
+
+    @classmethod
+    def takes(cls, bound_kernel: BoundKernel, args: Sequence[object]) -> bool:
+        """Whether the search can tune ``bound_kernel`` for ``args``. Where it cannot
+        (LoopSearch: a kernel of one loop, or several inputs at once), a kernel whose
+        backend or ``HELION_AUTOTUNER`` names it has the next default."""
+        return True
 
     def __init__(
         self,

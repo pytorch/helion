@@ -131,6 +131,14 @@ class BackendSearchSurface:
     ) -> None:
         return
 
+    def other_reference_config(self, config_spec: ConfigSpec) -> Config | None:
+        """The reference config of a kernel whose defaults do not make a valid one."""
+        return None
+
+    def is_normal(self, config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+        """Whether ``normalize_entry`` normalized all of ``config``."""
+        return False
+
     def normalize_family_gates(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
