@@ -28,6 +28,7 @@ from ...autotuner.config_spec import LoopAxisFact
 from ...autotuner.config_spec import ReductionCategory
 from ...exc import InvalidConfig
 from ...runtime.config import Config
+from ..fx_side_effects import is_impure_node
 from ..mxfp8 import find_packed_mxfp8
 from ..mxfp8 import native_packed_mxfp8_target
 from ..variable_origin import GridOrigin
@@ -5941,6 +5942,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         default_chunk_axes: frozenset[int] = frozenset(),
         block_floors: Mapping[int, int] | None = None,
         past_default: bool = False,
+        effectful_axes: frozenset[int] = frozenset(),
     ) -> _LivenessTileAllocation:
         """Size every reduction-kernel axis from complete candidate liveness.
 
@@ -6459,6 +6461,23 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             )
             if wide_copies_fit(packed) and not grows_past_limit(packed):
                 candidate = packed
+
+        # A fixed tile or a materialized row can set a peak far past the
+        # budget. Once the row blocks are final, bring a rolled reduction
+        # whose own tiles exceed the SM's register file back to its budget.
+        for block_id in sorted(rolled_ids.intersection(descriptors_by_block)):
+            width = candidate.rolled_width(block_id)
+            if block_id in effectful_axes or width == reduction_maximums[block_id]:
+                continue
+            live = cls._reduction_peak_live_bytes(
+                env, candidate, spanning=block_id, part="over"
+            )
+            if live > cls.REGISTER_FILE_REGISTERS_PER_SM * 4:
+                limit = prev_power_of_2(cls.NORMAL_LIVE_BUDGET * width // live)
+                candidate = with_axis(
+                    candidate, block_id, max(reduction_floors[block_id], limit)
+                )
+
         rolled_loop_sizes = {
             block_id: (
                 candidate.rolled_width(block_id)
@@ -6534,7 +6553,9 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         } & {block_id for root in grid_fact.roots for block_id in root.block_ids}
         if not copied_blocks:
             return allocation
-        wide = cls.size_reduction_tiles_liveness(env, spec, pd, past_default=True)
+        wide = cls.size_reduction_tiles_liveness(
+            env, spec, pd, past_default=True, effectful_axes=effectful_axes
+        )
         block_sizes = list(allocation.block_sizes)
         for block_id in sorted(copied_blocks):
             slot = slot_of[block_id]
@@ -6566,12 +6587,27 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     def get_seed_config(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
+        from ..device_ir import ReductionLoopGraphInfo
+
         spec = env.config_spec
         pd = _primary_descriptor_selected(env)
         if pd is None:
             return None
         kf = spec.reduction_kernel_fact
         assert kf is not None
+
+        # Changing the trip count can reorder stores or repeat the effects
+        # of a branch. Keep the chunk if any loop over that axis has effects.
+        effectful_axes = frozenset(
+            block_id
+            for graph in device_ir.graphs
+            if isinstance(graph, ReductionLoopGraphInfo)
+            and any(
+                node.op == "call_function" and is_impure_node(node)
+                for node in graph.graph.nodes
+            )
+            for block_id in graph.block_ids
+        )
 
         def seed_of(
             default_chunk_axes: frozenset[int] = frozenset(),
@@ -6583,6 +6619,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 pd,
                 default_chunk_axes=default_chunk_axes,
                 block_floors=block_floors,
+                effectful_axes=effectful_axes,
             )
             return alloc, cls._seed_config(env, device_ir, pd, alloc)
 

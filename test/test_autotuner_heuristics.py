@@ -16455,6 +16455,14 @@ class TestTritonReductionHeuristic(TestCase):
         # One fp32 tile of 8 rows of 4096 is 128 KiB.
         self.assertEqual(seed["reduction_loops"], [None, 8])
 
+        # The first root's sum also fits its own budget at the final row count.
+        seed = self._meta_seed(three_roots, (8, 1048576), (2, 512, 4096), (256, 1024))
+        rows = cast("list[int]", seed["block_sizes"])[0]
+        chunk = cast("list[int]", seed["reduction_loops"])[0]
+        self.assertLessEqual(
+            rows * chunk * 4, TritonReductionHeuristic.NORMAL_LIVE_BUDGET
+        )
+
     @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
@@ -17154,6 +17162,66 @@ class TestTritonReductionHeuristic(TestCase):
         # A row of ``x`` within the budget leaves the copy its share of it.
         seed = self._meta_seed(scale_rows, (1024, 32768), (1024, 65536))
         self.assertEqual(seed["reduction_loops"], [16384])
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_rolled_sum_beside_a_wide_row(self) -> None:
+        def two_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile, :].sum(-1) + y[tile, :].sum(-1)
+            return out
+
+        # Only x can roll. Its chunk used to grow to the size of y's whole row.
+        seed = self._meta_seed(two_sums, (64, 1048576), (64, 524288))
+        self.assertEqual(seed["reduction_loops"], [32768])
+        # Keep a chunk that fits the register file, and a row that stays whole.
+        seed = self._meta_seed(two_sums, (64, 1048576), (64, 65536))
+        self.assertEqual(seed["reduction_loops"], [65536])
+        seed = self._meta_seed(two_sums, (64, 131072), (64, 262144))
+        self.assertEqual(seed["reduction_loops"], [None])
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_rolled_sum_keeps_the_chunk_of_a_store(self) -> None:
+        def copy_and_sum(
+            x: torch.Tensor, y: torch.Tensor, dst: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            for tile in hl.tile(x.size(0), block_size=1):
+                row = x[tile, :]
+                dst[tile, :] = row
+                out[tile] = row.sum(-1) + y[tile, :].sum(-1)
+            return out
+
+        # If dst starts 32768 elements into x, each smaller chunk could
+        # overwrite the next chunk before the sum reads it.
+        seed = self._meta_seed(copy_and_sum, (5, 262144), (5, 131072), (5, 262144))
+        self.assertEqual(seed["reduction_loops"], [131072])
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_rolled_sum_keeps_the_trip_count_of_a_branch(self) -> None:
+        def update(
+            x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, p: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            for tile in hl.tile(x.size(0), block_size=1):
+                out[tile] = x[tile, :].sum(-1) + y[tile, :].sum(-1)
+                if p[0, 0] < 0:
+                    z[tile, :] = z[tile, :] * 2
+                else:
+                    hl.atomic_xor(p, [0, 1], 1)
+            return out
+
+        # The branch executes once a chunk. Twelve trips would cancel the XOR.
+        seed = self._meta_seed(
+            update, (5, 196608), (5, 131072), (5, 196608), (1, 2), int64_args=(3,)
+        )
+        self.assertEqual(seed["reduction_loops"], [65536])
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
