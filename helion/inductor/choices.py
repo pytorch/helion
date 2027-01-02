@@ -61,6 +61,7 @@ from .._compiler.inductor_matmul import MatmulPlan
 from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
 from .codegen.bucketize import wave_of_threads
+from .codegen.kernel import ARG_REDUCTIONS
 from .codegen.kernel import MATMUL_WELFORD
 from .codegen.kernel import ONE_TRIP_PACKET_BYTES
 from .codegen.kernel import PARTS_KEPT_WHOLE
@@ -74,6 +75,8 @@ from .codegen.kernel import binade_sums_exact
 from .codegen.kernel import kept_whole
 from .codegen.kernel import matmul_welford_stage
 from .codegen.kernel import partial_is_result
+from .codegen.kernel import ranks_beside_index
+from .codegen.one_block import block_products
 from .codegen.overrides import upcast_compute_type
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
@@ -87,6 +90,7 @@ from .support import indexes_with_int32
 from .support import mix_order_split
 from .support import native_matmul_enabled
 from .support import python_wrapper
+from .support import rounds_products
 from .support import staged_row_seeds
 from .support import stays_in_storage
 from .support import storage_range
@@ -108,8 +112,9 @@ if TYPE_CHECKING:
 # The reductions that keep Triton's rule for a persistent rdim
 # (should_use_persistent_reduction()): a matmul's dot, whose K loop accumulates
 # into acc, and those whose loop over tile_r reads each rdim once, combining as
-# it goes, where the rdim written as one block reduces it twice (an argmax's
-# max, then the first index of it: HelionKernel.arg_reduce()).
+# it goes, where the rdim written as one block reduces it twice. An argmax or
+# argmin reduces it once in both forms, unless it is of 64 bits
+# (argmax_takes_block()).
 LOOPED_REDUCTIONS = OrderedSet(
     [
         "dot",
@@ -2953,6 +2958,38 @@ def batch_norm_in_training(node: torch.fx.Node) -> bool:
     )
 
 
+def argmax_takes_block(features: SIMDKernelFeatures) -> bool:
+    """Whether an argmax or argmin leaves the rdim of its kernel in one block, as a max
+    does: both are one pass over the rdim (HelionKernel.arg_reduce()). Not
+
+    - of a value of 64 bits, which takes two passes: in one block these round z + y with
+      z = x * 0.7 differently at most configs, and then no element equals the max
+      (KNOWN_GAPS.md, inductor-value-compared-with-its-own-max);
+    - in a kernel that would rank or decide by other values (block_products()), or where
+      nothing rounds the products that it has to round (rounds_products());
+    - beside a welford_reduce, whose loop is as fast, and scales what it sums;
+    - over a strided rdim: a softmax over dim 0 of [2048, 65536] with its argmax took
+      2.4 times as long in one block at the default config;
+    - over more than 2**30 elements, or an unknown number: CuTe counts the chunks of a
+      block with an Int32, which ends at 2**31 - 1, and no reduction of indices is split
+      into two kernels. Past 2**32 elements an argmax takes two passes."""
+    buffers = [cast("ComputedBuffer", node.node) for node in features.reduction_nodes()]
+    args = [
+        cast("Reduction", buffer.data)
+        for buffer in buffers
+        if buffer.get_reduction_type() in ARG_REDUCTIONS
+    ]
+    return (
+        bool(args)
+        and all(ranks_beside_index(arg.src_dtype) for arg in args)
+        and all(buffer.get_reduction_type() != "welford_reduce" for buffer in buffers)
+        and V.graph.sizevars.statically_known_leq(features.reduction_numel, 2**30)
+        and not HelionKernel.reads_strided_rdim(features)
+        and (products := block_products(features)) is not None
+        and (not products or rounds_products())
+    )
+
+
 class HelionChoices(InductorChoices):
     """Inductor's heuristics, with the changes the methods below make for
     cuda_backend "helion". The first: the matmuls a Helion kernel emits are
@@ -3214,7 +3251,9 @@ class HelionChoices(InductorChoices):
         online-softmax rdim of up to PERSISTENT_SOFTMAX_RDIM, and a Welford rdim
         of up to PERSISTENT_WELFORD_RDIM, is one block all the same in a kernel
         that reads each rdim again after it (rereads_rdim()), which the
-        autotuner can keep in registers across those passes. Both kernels of
+        autotuner can keep in registers across those passes. An argmax or argmin is
+        like a max, unless it takes two passes or the kernel computes other values in
+        one block than in loops (argmax_takes_block()). Both kernels of
         a matmul's column Welford split (matmul_welford_stage()) also use
         one block. Otherwise a kernel that only reduces the rdim keeps the
         loop, which reads it once. With the Metal backend, a kernel of sums,
@@ -3253,6 +3292,8 @@ class HelionChoices(InductorChoices):
                         features.reduction_numel, longest
                     ) and rereads_rdim(features, reduction_type):
                         looped = looped - OrderedSet([reduction_type])
+            if argmax_takes_block(features):
+                looped = looped - ARG_REDUCTIONS
             if not any(
                 isinstance(node.node, ComputedBuffer)
                 and (

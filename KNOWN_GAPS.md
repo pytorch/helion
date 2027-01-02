@@ -9760,15 +9760,14 @@ inputs with two seeds, six element layouts and three loop layouts.
   On a B200 the argmax gives that index for all 4,096 rdims of 100 with CuTe's default
   config, and with Triton in one of 39 random configs.
 - Since: reproduced on main at `a9fcebf24`, `bucket()` at `db5472c66`. Any other argmax
-  of such a sum had the same defect until it took one pass
-  (`HelionKernel.arg_reduce_keys()`).
+  of such a sum had the same defect until it took one pass (`HelionKernel.arg_reduce()`).
 - Why deferred: `fp_contraction=False` in the kernel that compares repairs `peaks()`,
   but breaks `(t == t.amax(0, True)) & (t == t.amax(1, True))`, which is right: the
   max over dim 0 comes from another kernel, which still fuses the product. Every
   kernel that computes `t` would have to drop its fused products, which the
   scheduler does not know when it emits the first.
   For the argmax, 64 bits leave no room for the index in the one integer that
-  `arg_reduce_keys()` reduces, nor do 32 for an index of more than 32. Storing the sum
+  `arg_reduce()` reduces, nor do 32 for an index of more than 32. Storing the sum
   first, for both passes to load, costs a launch and a buffer where the two agree, too:
   `(x * 0.7 + 1.5).argmax(-1)` in float64 at [65536, 512] goes from 55 to 130 us, and
   the argmax of `(x * 700 + 1.5).long()` from 27 to 108 (B200, CuTe, quick searches).
