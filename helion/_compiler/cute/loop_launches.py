@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 import hashlib
 import inspect
 import itertools
@@ -72,12 +73,15 @@ from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..device_ir import RootGraphInfo
+from ..device_ir import reachable_graphs
 from ..matmul_utils import matmul_operand_indices
 from ..runtime_tensor_guards import _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
 from ..runtime_tensor_guards import register_tensor_alias_specializations
 from ..type_info import BlockSizeType
 from ..type_info import TensorType
 from ..zero_fill_kernels import helper_kernel_names
+from .autotune.heuristics.cute_launch_bounds import elements_keep_places
 from .companion_pipeline import _registers_a_block_size
 from .companion_pipeline import entered
 from .host_metadata import parameter_names
@@ -86,7 +90,10 @@ from .loop_launch_config import LoopLaunches
 from .loop_launch_config import compiled_defaults
 from .loop_launch_config import loop_launches_of
 from .loop_launch_config import one_launch_config
+from .loop_launch_config import runs_over_all_axes
 from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+from .memory_order_tiles import is_written_as
+from .memory_order_tiles import over_tiles_in_memory_order
 from .ordered_phases import _capture_phase_bundle
 from .promote_output_axis import _fresh_tensors
 from .promote_output_axis import _made_tensors
@@ -94,6 +101,7 @@ from .scalar_fragment_assertion import requires_assertion_owner
 from .state import cute_env_state
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
@@ -101,10 +109,16 @@ if TYPE_CHECKING:
 
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ...runtime.settings import Settings
     from ..device_ir import DeviceIR
+    from ..device_ir import GraphInfo
     from ..host_function import HostFunction
 
 log: logging.Logger = logging.getLogger(__name__)
+
+
+# The start of the file name of a loop's source.
+_SLICE_FILE = "<helion loop "
 
 
 @dataclasses.dataclass(frozen=True)
@@ -130,6 +144,8 @@ class LoopSlice:
     name: str
     source: str
     allocations: Mapping[str, Allocation]
+    # The same over tiles of the axes that the loop takes whole, if that computes the same.
+    tiled: str | None = None
 
 
 def _names(node: ast.AST, ctx: type[ast.expr_context]) -> set[str]:
@@ -204,7 +220,7 @@ def loop_slices(env: CompileEnvironment, host: HostFunction) -> list[LoopSlice] 
     fn = host.definition.fn
     roots = [statement for statement in host.body if _is_loop(statement)]
     if (
-        len(roots) < 2
+        not roots
         or len(roots) != len(ir.root_ids)
         or not env.settings.static_shapes
         # A barrier of a process group orders the loops of every rank.
@@ -212,9 +228,20 @@ def loop_slices(env: CompileEnvironment, host: HostFunction) -> list[LoopSlice] 
         # Each loop would have a value of its own.
         or env.config_spec.user_defined_tunables
         or not isinstance(fn, types.FunctionType)
+        # It is a loop of such a kernel itself.
+        or fn.__code__.co_filename.startswith(_SLICE_FILE)
         or fn.__code__.co_freevars
         or (found := _source_lines(fn)) is None
     ):
+        return None
+    # (Whether other tiles compute the same is asked of the kernels that have them.)
+    tiles = [
+        over_tiles_in_memory_order(env, root)
+        if elements_keep_places(env, _graphs_of(ir, index), turned=True)
+        else None
+        for index, root in enumerate(roots)
+    ]
+    if len(roots) == 1 and tiles == [None]:
         return None
     try:
         bundle, _plan = _capture_phase_bundle(
@@ -269,18 +296,21 @@ def loop_slices(env: CompileEnvironment, host: HostFunction) -> list[LoopSlice] 
             live |= _names(statement, ast.Load)
         name = f"{fn.__name__}__loop_{index}"
         taken = {key: value for key, value in allocated.items() if key in live}
+        pairs = [*zip(host.body, definition.body, strict=True)]
         source = _slice_source(
             lines,
             definition,
-            [
-                written
-                for statement, written in zip(host.body, definition.body, strict=True)
-                if statement not in kept
-            ],
+            [written for statement, written in pairs if statement not in kept],
             name,
             taken,
         )
-        slices.append(LoopSlice(name, source, taken))
+        tiled = None
+        if (loop := tiles[index]) is not None:
+            (written,) = (w for statement, w in pairs if statement is root)
+            # (A pass may have rewritten the loop since.)
+            if is_written_as(root, written):
+                tiled = _with_loop(source, written, loop)
+        slices.append(LoopSlice(name, source, taken, tiled))
     return slices
 
 
@@ -308,6 +338,26 @@ def _block_sizes_belong_to_loops(
         return False
     read = [names & _names(root, ast.Load) for root in roots]
     return sum(map(len, read)) == len(set().union(*read))
+
+
+def _graphs_of(ir: DeviceIR, index: int) -> list[GraphInfo]:
+    """The graphs of the loop ``index``: its own, and those of the loops in it."""
+    root = ir.root_ids[index]
+    return reachable_graphs(
+        [
+            info
+            for info in ir.graphs
+            if info.graph_id == root or not isinstance(info, RootGraphInfo)
+        ]
+    )
+
+
+def _with_loop(source: str, written: ast.stmt, loop: ast.For) -> str:
+    """``source`` with ``loop`` in the place of its statement ``written``."""
+    lines = source.splitlines(keepends=True)
+    first, end = written.lineno - 1, written.end_lineno or written.lineno
+    text = textwrap.indent(ast.unparse(loop), lines[first][: written.col_offset])
+    return "".join([*lines[:first], text, "\n", *lines[end:]])
 
 
 def _slice_source(
@@ -338,26 +388,27 @@ def _slice_source(
 
 
 def _slice_function(
-    fn: types.FunctionType, piece: LoopSlice, first_line: int
+    fn: types.FunctionType, name: str, source: str, first_line: int
 ) -> types.FunctionType:
-    """The function of ``piece``: the globals, defaults and annotations of ``fn``, the
-    same line numbers, and a file name of its own whose end is the original's."""
+    """The function ``name`` of a slice, whose text is ``source`` and begins at
+    ``first_line``: the globals, defaults and annotations of ``fn``, and a file name of its
+    own whose end is the original's."""
     original = inspect.getsourcefile(fn) or fn.__code__.co_filename
-    text = "\n" * (first_line - 1) + piece.source
+    text = "\n" * (first_line - 1) + source
     digest = hashlib.sha256(text.encode()).hexdigest()[:16]
-    filename = os.path.join(f"<helion loop {digest}>", original.lstrip(os.sep))
+    filename = os.path.join(f"{_SLICE_FILE}{digest}>", original.lstrip(os.sep))
     lines = text.splitlines(keepends=True)
     linecache.cache[filename] = (len(text), None, lines, filename)
     module = compile(text, filename, "exec", dont_inherit=True)
     (code,) = (
         const
         for const in module.co_consts
-        if isinstance(const, types.CodeType) and const.co_name == piece.name
+        if isinstance(const, types.CodeType) and const.co_name == name
     )
-    result = types.FunctionType(code, fn.__globals__, piece.name, fn.__defaults__)
+    result = types.FunctionType(code, fn.__globals__, name, fn.__defaults__)
     result.__annotations__ = dict(fn.__annotations__)
     result.__module__ = fn.__module__
-    result.__qualname__ = piece.name
+    result.__qualname__ = name
     return result
 
 
@@ -393,13 +444,57 @@ def bind_loops(
     )
     with env.suspend(owned=False):
         for piece in slices:
-            kernel = Kernel(_slice_function(fn, piece, found[1]), settings=settings)
             stand_ins = [item.stand_in(like) for item in piece.allocations.values()]
-            loops.append(kernel._bind_isolated((*stand_ins, *args)))
+            bound = functools.partial(
+                _bind_slice, fn, piece.name, found[1], settings, (*stand_ins, *args)
+            )
+            tiled = _tiled(piece, bound)
+            if len(slices) == 1:
+                # One loop as the user wrote it is the kernel itself, which has both forms.
+                if tiled is None:
+                    return None
+                loops.append(tiled)
+                continue
+            loop = bound(piece.source)
+            if tiled is not None and runs_over_all_axes(loop, tiled):
+                loop = tiled
+            loops.append(loop)
         defaults = [dict(loop._unsearched_default_config().config) for loop in loops]
     if not all(_key_holds(env, loop.env) for loop in loops):
         return None
     return LoopLaunches(loops=loops, defaults=defaults)
+
+
+def _bind_slice(
+    fn: types.FunctionType,
+    name: str,
+    first_line: int,
+    settings: Settings,
+    args: tuple[object, ...],
+    source: str,
+) -> BoundKernel[Any]:
+    kernel = Kernel(_slice_function(fn, name, source, first_line), settings=settings)
+    return kernel._bind_isolated(args)
+
+
+def _tiled(
+    piece: LoopSlice, bound: Callable[[str], BoundKernel[Any]]
+) -> BoundKernel[Any] | None:
+    """The kernel of ``piece`` over tiles of all axes, if it computes the same."""
+    if piece.tiled is None:
+        return None
+    from .autotune.heuristics.cute import CutePointwiseVecHeuristic
+
+    try:
+        loop = bound(piece.tiled)
+        loop._unsearched_default_config()
+    except exc.Base:
+        return None
+    assert loop.host_function is not None
+    free = CutePointwiseVecHeuristic.tiles_are_free(
+        loop.env, loop.host_function.device_ir, turned=True
+    )
+    return loop if free else None
 
 
 def _key_holds(env: CompileEnvironment, loop: CompileEnvironment) -> bool:
@@ -505,18 +600,17 @@ def offer_loop_launches(env: CompileEnvironment, ir: DeviceIR) -> None:
     ):
         return
     with entered(env):
-        with host:
-            slices = loop_slices(env, host)
-        if slices is None:
-            return
         try:
-            state = bind_loops(env, host, slices)
+            with host:
+                slices = loop_slices(env, host)
+            state = None if slices is None else bind_loops(env, host, slices)
         except Exception:
             # The kernel compiles without this choice, whatever a loop fails with alone.
             log.debug("the loops of %s share a launch", host.name, exc_info=True)
             return
     if state is not None:
-        state.few_elements = _elements(env, ir) < _FEW_ELEMENTS
+        # (The only loop of a kernel has no launch to share.)
+        state.few_elements = len(state.loops) > 1 and _elements(env, ir) < _FEW_ELEMENTS
         state.starts_apart = not (state.few_elements and _can_be_one(ir))
         spec.cute_loop_launches = state
 

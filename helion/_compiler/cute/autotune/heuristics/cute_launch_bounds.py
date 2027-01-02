@@ -39,10 +39,13 @@ from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import lanes_may_reorder
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .....autotuner.config_spec import ConfigSpec
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
+    from ....device_ir import GraphInfo
     from ....host_function import HostFunction
 
 
@@ -337,6 +340,19 @@ def keeps_places(
     )
 
 
+def elements_keep_places(
+    env: CompileEnvironment, graphs: Sequence[GraphInfo], *, turned: bool = False
+) -> bool:
+    """Whether each op of ``graphs`` is known to compute an element of its result from the
+    elements at that place; with ``turned`` one that transposes them may."""
+    return all(
+        keeps_places(env, node, turned=turned)
+        for info in graphs
+        for node in info.graph.nodes
+        if node.op == "call_function"
+    )
+
+
 def same_in_any_tile(
     env: CompileEnvironment,
     device_ir: DeviceIR,
@@ -357,12 +373,7 @@ def same_in_any_tile(
     environment = contextlib.nullcontext() if env.has_current() else env
     with environment, host:
         return (
-            all(
-                keeps_places(env, node, turned=turned)
-                for info in device_ir.graphs
-                for node in info.graph.nodes
-                if node.op == "call_function"
-            )
+            elements_keep_places(env, device_ir.graphs, turned=turned)
             and not block_size_value_block_ids(device_ir.graphs)
             and not kernel_may_rebind_block_ids(device_ir.graphs)
         )

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from typing import Any
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.cute.loop_launch_config import CONFIGS_KEY
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_dense_tcgen05 import gb300_target
@@ -18,6 +20,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     import contextlib
     from pathlib import Path
+
+    from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -332,6 +336,16 @@ def _bind(
     )._bind_isolated(args)
 
 
+def _runs_over_all_axes(bound: BoundKernel[Any]) -> bool:
+    """Whether the loop runs untuned over tiles of all axes
+    (``test_cute_memory_order_tiles.py``), and not as it is written."""
+    start = bound._unsearched_default_config()
+    if CONFIGS_KEY in start.config:
+        return True
+    assert start == bound.config_spec.default_config()
+    return False
+
+
 def _pair(*shape: int, dtype: torch.dtype = torch.float32) -> list[torch.Tensor]:
     return [torch.empty(shape, dtype=dtype) for _ in range(2)]
 
@@ -358,7 +372,8 @@ def test_an_elementwise_kernel_starts_in_packets(
     target: Callable[[], contextlib.AbstractContextManager[None]],
 ) -> None:
     """The default took one thread per element of a tile of [32, 32] and loaded one
-    element at a time."""
+    element at a time.  The sum and the multiple of rows run over tiles of both axes now,
+    and have this default as they are written."""
     with target(), forbid_cuda_work():
         for kernel, args, blocks, threads, widths in (
             (_add, _pair(4096, 4096), [1, 2048], [0, 256], [1, 4]),
@@ -417,11 +432,12 @@ def test_an_elementwise_kernel_starts_in_packets(
             ),
         ):
             bound = _bind(kernel, *args)
-            config = bound._unsearched_default_config().config
-            assert config["block_sizes"] == blocks
-            assert config["num_threads"] == threads
-            assert config["cute_vector_widths"] == widths
-            assert "ir.VectorType.get(" in bound.to_code()
+            default = bound.config_spec.default_config()
+            assert default.config["block_sizes"] == blocks
+            assert default.config["num_threads"] == threads
+            assert default.config["cute_vector_widths"] == widths
+            assert "ir.VectorType.get(" in bound.to_code(default)
+            assert _runs_over_all_axes(bound) == (kernel in (_add_rows, _scale_rows))
 
 
 @pytest.mark.parametrize(
@@ -494,14 +510,24 @@ def test_a_kernel_that_loads_nothing_has_the_threads_of_a_row() -> None:
         assert config["num_threads"] == [0, 64]
 
 
-def test_the_other_elementwise_kernels_keep_their_default() -> None:
+def test_the_other_elementwise_loops_as_written_keep_their_default() -> None:
     """A few elements take as long as their launch, two loops have not been timed, a
     load that waits for its address has a default of its own, and rows of 1001 columns
     of bf16, or of any number of int16, have no packets.  The packets of the last five
     would be those of the scale or of the pairs, for each of which a thread walks whole
     rows: with dynamic shapes only the launch has the length of a row, two parts of 1001
     and 999 columns have no number of threads in common, rows of every other element have
-    no packets, and neither do real parts or rows of 1001 columns of fp32."""
+    no packets, and neither do real parts or rows of 1001 columns of fp32.  Some of these
+    run untuned over tiles of all axes instead."""
+    over_all_axes = (
+        _add_rows,
+        _scale_rows_into,
+        _scale_real_parts,
+        _double_columns,
+        _add_from_the_last_axis,
+        _add_from_the_second_axis,
+        _double_matrices,
+    )
     with gb300_target(), forbid_cuda_work():
         for kernel, args in (
             (_add, _pair(64, 64)),
@@ -511,14 +537,17 @@ def test_the_other_elementwise_kernels_keep_their_default() -> None:
             (_add_rows, _pair(4096, 4096, dtype=torch.int16)),
         ):
             bound = _bind(kernel, *args)
-            default = bound._unsearched_default_config()
+            default = bound.config_spec.default_config()
             assert default == bound.config_spec.autotune_reference_config()
+            assert _runs_over_all_axes(bound) == (kernel in over_all_axes), kernel
         ids = torch.zeros(4096, 4096, dtype=torch.int32)
         bound = _bind(_look_up, ids, torch.empty(1024))
         assert bound.config_spec.compiler_default_config is None
+        assert not _runs_over_all_axes(bound)
         rows, scale = torch.empty(4096, 4096), torch.empty(4096)
         bound = _bind(_scale_rows, rows, scale, static_shapes=False)
         assert bound.config_spec.compiler_default_config is None
+        assert not _runs_over_all_axes(bound)
         shapes = (16384 * 2000,), (16384,), (16384, 1001)
         parts = [torch.empty(shape, dtype=torch.bfloat16) for shape in shapes]
         halves = [part[:, ::2] for part in _pair(8192, 8192)]
@@ -531,9 +560,11 @@ def test_the_other_elementwise_kernels_keep_their_default() -> None:
             bound = _bind(kernel, *args)
             assert bound.config_spec.compiler_seed_configs, kernel
             assert bound.config_spec.compiler_default_config is None, kernel
+            assert _runs_over_all_axes(bound) == (kernel in over_all_axes), kernel
         # Four tiles of 2048 columns took 1330 us on a GB300, and those of 32 take 16 us.
         bound = _bind(_double_columns, torch.empty(1024, 8192))
-        assert bound._unsearched_default_config().config["block_sizes"] == [32]
+        assert bound.config_spec.default_config().config["block_sizes"] == [32]
+        assert _runs_over_all_axes(bound)
         # The packets of 64 columns are those of eight threads, where no other axis can
         # join them: 134 us instead of 55.  The flat offsets of ``j, i, k`` give no packets
         # (11.7 us instead of 4.1 with a third factor), and eight packets for each of 512
@@ -547,6 +578,7 @@ def test_the_other_elementwise_kernels_keep_their_default() -> None:
             bound = _bind(kernel, *args)
             assert bound.config_spec.compiler_seed_configs, kernel
             assert bound.config_spec.compiler_default_config is None, kernel
+            assert _runs_over_all_axes(bound) == (kernel in over_all_axes), kernel
 
 
 def test_a_kernel_that_depends_on_its_tile_keeps_its_default() -> None:

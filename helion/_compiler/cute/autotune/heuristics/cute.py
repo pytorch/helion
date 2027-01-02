@@ -17804,7 +17804,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         return not spec.unversioned_aot_code
 
     @staticmethod
-    def _tiles_are_free(
+    def tiles_are_free(
         env: CompileEnvironment, device_ir: DeviceIR, *, turned: bool = False
     ) -> bool:
         """Whether a kernel that nobody tunes may run with a seed.  A search compares the
@@ -17923,12 +17923,12 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             if all(seed.config != previous.config for previous in seeds)
         )
         state = cute_env_state(env)
-        free = bool(seeds) and cls._tiles_are_free(env, device_ir)
+        free = bool(seeds) and cls.tiles_are_free(env, device_ir)
         state.pointwise_tile_is_default = free and cls._tile_has_work(
             env, device_ir, seeds[0]
         )
         state.pointwise_tiles_are_free = tile_is_modelled(env) and (
-            free or cls._tiles_are_free(env, device_ir, turned=True)
+            free or cls.tiles_are_free(env, device_ir, turned=True)
         )
         return seeds
 

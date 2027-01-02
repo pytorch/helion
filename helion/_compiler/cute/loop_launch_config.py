@@ -45,8 +45,10 @@ class LoopLaunches:
     starts_apart: bool = True
     # Whether they have so little to compute that a launch more counts.
     few_elements: bool = False
-    # Whether each of them is known to compile (``compiled_defaults``).
+    # Whether each of them is known to compile (``compiled_defaults``), and whether one was
+    # refused and has the reference config in its place.
     compile: bool = False
+    refused: bool = False
 
 
 def loop_launches_of(config_spec: ConfigSpec) -> LoopLaunches | None:
@@ -105,26 +107,55 @@ def compiled_defaults(state: LoopLaunches) -> list[dict[str, object]]:
         with outside_the_kernel():
             for index, loop in enumerate(state.loops):
                 config = loop._unsearched_default_config()
-                facts = loop.env.codegen_facts()
-                try:
-                    loop.to_code(config)
-                except exc.Base as error:
-                    log.debug("%s refuses its default: %s", loop.kernel.name, error)
+                if not _compiles(loop, config):
                     config = loop.config_spec.autotune_reference_config()
-                finally:
-                    loop.env.restore_codegen_facts(facts)
+                    state.refused = True
                 state.defaults[index] = dict(config.config)
         state.compile = True
     return state.defaults
 
 
-def unsearched_loop_default(config_spec: ConfigSpec) -> Config | None:
+def _compiles(loop: BoundKernel[Any], config: Config) -> bool:
+    facts = loop.env.codegen_facts()
+    try:
+        loop.to_code(config)
+    except exc.Base as error:
+        log.debug("%s refuses its default: %s", loop.kernel.name, error)
+        return False
+    finally:
+        loop.env.restore_codegen_facts(facts)
+    return True
+
+
+def runs_over_all_axes(written: BoundKernel[Any], tiled: BoundKernel[Any]) -> bool:
+    """Whether a loop of several runs, and is tuned, over tiles of all axes (``tiled``): if
+    the kernel that holds it alone as it is ``written`` starts so."""
+    from .autotune.pointwise_cost import starts_over_all_axes
+
+    default = tiled._unsearched_default_config()
+    return starts_over_all_axes(written, tiled, default.config) and _compiles(
+        tiled, default
+    )
+
+
+def unsearched_loop_default(bound: BoundKernel[Any]) -> Config | None:
     """What the kernel runs with untuned, where that is a launch for each loop."""
-    state = loop_launches_of(config_spec)
+    from .autotune.pointwise_cost import starts_over_all_axes
+
+    spec = bound.config_spec
+    state = loop_launches_of(spec)
     if state is None or not state.starts_apart:
         return None
+    if len(state.loops) == 1:
+        (loop,), (default,) = state.loops, state.defaults
+        if not state.refused and not starts_over_all_axes(bound, loop, default):
+            return None
+        compiled_defaults(state)
+        if state.refused:
+            # The loop as it is written has a default of its own.
+            return None
     compiled_defaults(state)
-    return separate_config(config_spec)
+    return separate_config(spec)
 
 
 def _normalized(

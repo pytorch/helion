@@ -507,6 +507,14 @@ side by side, together with the fastest of the two starting configs and the user
 also where they took longer. With `autotune_best_of_k`, each trial runs all of these
 searches.
 
+An elementwise loop over some of the axes, or over axes in another order than the memory,
+can also run over tiles of all axes in the order of the memory. A kernel with this loop alone
+is tuned in this way as well, and its config then has one item in `cute_loop_configs`; the
+loop as written takes the place of the one launch for all loops above. Whether a loop has the
+other form depends on the shapes and strides of the arguments (with two whole slices of one
+length, or in the order of the memory already, it has none), and a kernel whose loop has
+none rejects such a config.
+
 A filter, a baseline or a benchmark function that the user gives a kernel is asked about
 the configs of the kernel, not about those of its loops. Another search that
 `HELION_AUTOTUNER` names, and `Kernel.autotune_multi`, tune one launch for all loops; the

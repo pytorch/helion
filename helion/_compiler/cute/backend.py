@@ -4031,7 +4031,7 @@ class CuteBackend(Backend):
         default = super().unsearched_default_config(bound)
         if bound.host_function is None:
             return default
-        if (apart := unsearched_loop_default(bound.config_spec)) is not None:
+        if (apart := unsearched_loop_default(bound)) is not None:
             return apart
         env = bound.env
         state = cute_env_state(env)
