@@ -29,6 +29,7 @@ from torch._inductor.scheduler import Scheduler
 from helion.inductor import config as helion_config
 from helion.inductor import fusion_plan
 from helion.inductor import refusals
+from helion.inductor.support import MIX_ORDER_FINISHES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -380,8 +381,8 @@ def test_views_of_one_array_are_loads_of_their_own(plans) -> None:
 
 def test_a_mixed_pair_loads_once_and_stores_its_partials(plans) -> None:
     # A kernel for y, one for the three sums, which loads y once though it walks it in
-    # two orders, and a launch for each sum over x that adds up its partials, one row
-    # for each 32 x (on a GB300).
+    # two orders, and a launch for both sums over x that adds up their partials, one row
+    # of each for each 32 x (on a GB300).
     def fn(x, w):
         y = x * w
         return y, y.amax(-1), (y * y).sum(0), y.sum(0)
@@ -390,13 +391,62 @@ def test_a_mixed_pair_loads_once_and_stores_its_partials(plans) -> None:
     _searched(fn, cuda_tensor(x, r), cuda_tensor(x, r))
     partials, row = x // 32 * r * FP32, r * FP32
     expected = 4 * x * r * FP32 + x * FP32 + 2 * (2 * partials + row)
-    assert plans[0] == fusion_plan.Traffic(expected, 4)
+    assert plans[0] == fusion_plan.Traffic(expected, 3 if MIX_ORDER_FINISHES else 4)
 
 
 def _launches(text: str) -> int:
     """The Helion kernels that a module calls, and the partials that PyTorch adds up."""
     calls = r"\bhelion_(?!in_sequence)\w+\(|\.sum\(dim=0\)"
     return len(re.findall(calls, text.split("def call(")[1]))
+
+
+def _two_rounded(x, w):
+    y = x * w
+    return y, y.amax(-1), (y * y).sum(0).bfloat16(), y.sum(0).bfloat16()
+
+
+def _wide_rounded(x, w):
+    y = x * w
+    return y, y.amax((1, 2)), (y * y).sum(0).bfloat16(), y.sum(0).bfloat16()
+
+
+def _a_product(x, w):
+    y = x * w
+    return y, y.amax(-1), y.prod(0), y.sum(0).bfloat16()
+
+
+def _parts_of_a_row(x, w):
+    # No part lies in one piece.
+    y = x * w
+    return y, y.amax((1, 2)), torch.cat(((y * y).sum(0), y.sum(0)), 1)
+
+
+@pytest.mark.skipif(
+    not MIX_ORDER_FINISHES, reason="this PyTorch asks no kernel to end the sums"
+)
+@pytest.mark.parametrize(
+    ("fn", "shape", "ends", "stored"),
+    [
+        # One launch ends both sums and rounds them. No kernel loads them again.
+        (_two_rounded, (65536, 384), 1, 2 * 2),
+        (_wide_rounded, (65536, 12, 32), 1, 2 * 2),
+        # torch.prod takes the partials of the product.
+        (_a_product, (65536, 384), 2, FP32 + 2),
+        (_parts_of_a_row, (65536, 12, 32), 2, 2 * FP32),
+        # A graph of two launches ends each sum of so many partials of few columns, which
+        # counts as one. Then a kernel rounds each.
+        (_two_rounded, (524320, 17), 4, 2 * (FP32 + FP32 + 2)),
+    ],
+)
+def test_the_sums_of_a_loop_end_together_where_they_can(
+    fn, shape: tuple[int, ...], ends: int, stored: int, plans
+) -> None:
+    _searched(fn, cuda_tensor(*shape), cuda_tensor(*shape))
+    x, r = shape[0], torch.Size(shape[1:]).numel()
+    partials = (x + 31) // 32 * r * FP32
+    # A kernel for y, and the loop, which loads y and stores amax() and the partials
+    expected = 4 * x * r * FP32 + x * FP32 + 2 * 2 * partials + r * stored
+    assert plans[0] == fusion_plan.Traffic(expected, 2 + ends)
 
 
 def test_a_sum_that_another_node_joined_is_read_finished(plans) -> None:

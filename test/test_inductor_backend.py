@@ -369,16 +369,19 @@ def pin_blocks(r_block: int, **short_split):
     kernel's tile_x). A split's first kernel tiles its x and
     chunks of R,
         for tile_y, tile_x in hl.tile([8, 64]):
-    its second kernel x alone. `short_split` pins more options of a mix-order kernel
-    whose last split is shorter."""
+    its second kernel x alone. Blocks that a kernel registers are 1, too. `short_split`
+    pins more options of a mix-order kernel whose last split is shorter."""
     kernel = helion.kernel
 
     def pinned(fn=None, **kwargs):
         if fn is None:  # @helion.kernel(backend=..., ...)
             return functools.partial(pinned, **kwargs)
         source = inspect.getsource(fn)
-        outer, *inner = re.findall(r"for (.*) in hl\.tile\(", source)
-        blocks = [1] * (outer.count(",") + 1) + [r_block] * len(inner)
+        loops = re.findall(r"for (.*) in hl\.tile\((?!.*block_size=)", source)
+        ones = source.count("hl.register_block_size(")
+        if not ones:
+            ones = loops.pop(0).count(",") + 1
+        blocks = [1] * ones + [r_block] * len(loops)
         more = short_split if "tile_y.id" in source else {}
         config = helion.Config(block_sizes=blocks, **more)
         return kernel(fn, config=config, **kwargs)
@@ -595,10 +598,17 @@ class InductorBackendTestCase(TestCase):
             source = partials_sum_source(97, 512)
             small_source = partials_sum_source(12, 256)
             long_source = partials_sum_source(4096, 512)
+            two = partials_sum_source(97, 512, [torch.bfloat16, torch.float32], [])
         for src, shape in ((source, (97, 512)), (small_source, (12, 256))):
             kernel = PyCodeCache.load(src).kernel
             ws = torch.randn(shape, device=DEVICE)
             torch.testing.assert_close(kernel(ws), ws.sum(0), rtol=1e-5, atol=1e-4)
+        # Both sums are 161 + 96 = 257. The first one is rounded to a bf16, 256.
+        ws = torch.ones(2, 97, 512, device=DEVICE)
+        ws[:, 0] = 161
+        results = torch.full((2, 512), torch.nan, device=DEVICE)
+        PyCodeCache.load(two).kernel(*ws, *results)
+        self.assertEqual(results.unique(dim=1).tolist(), [[256.0], [257.0]])
         tiny = torch.full((4096, 512), 2.0**-30, device=DEVICE)
         tiny[0] = 1.0
         tenths = torch.full((4096, 512), 0.1, device=DEVICE)
@@ -665,6 +675,29 @@ class InductorBackendTestCase(TestCase):
         )
         calls = re.findall(r" = partials_sum_16385_17_cuda\d+\(", self.code)
         self.assertEqual(len(calls), 2)
+
+    def check_ends_of_sums(self, backend, *shape):
+        """The launch that ends the sums over x of a loop (partial_reductions()):
+        one that is rounded, one with keepdim that is rounded and widened, one that is cast
+        to uint8, one that fp32 rounds between two integer types, and two that are parts of
+        a cat. All values are integers, so that only the casts round."""
+
+        def fn(x):
+            y = x * x.sum(-1, keepdim=True)
+            down = y.sum(0).bfloat16()
+            there_and_back = (y * x).sum(0, keepdim=True).bfloat16().float()
+            # Of negative sums, too
+            last_bits = (x * 2).sum(0).to(torch.uint8)
+            # A negative sum wraps around to 32 bits, and fp32 holds 24 of them.
+            wrapped = (x * 5).sum(0).int().to(torch.uint32).long()
+            parts = torch.cat((x.sum(0), (x * 3).sum(0)))
+            return y, down, there_and_back, last_bits, wrapped.float().long(), parts
+
+        self.skip_searches()
+        x = torch.randint(-3, 4, shape, device=DEVICE).float()
+        sources = self.compile(fn, x, expected=fn(x), atol=0, rtol=0, backend=backend)
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(sources[1].count("] = acc"), 6)
 
     def check_implicit_values(self, backend):
         """A value that no cast of the program rounds keeps its fp32 value for
@@ -5199,6 +5232,14 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         MIX_ORDER_FINISHES,
         "this PyTorch's mix-order codegen asks no kernel for its finishes",
     )
+    def test_ends_of_sums(self):
+        with pin_blocks(1):
+            self.check_ends_of_sums("cute", 65536, 384)
+
+    @unittest.skipUnless(
+        MIX_ORDER_FINISHES,
+        "this PyTorch's mix-order codegen asks no kernel for its finishes",
+    )
     def test_split_partials(self):
         self.check_split_partials("cute")
 
@@ -7512,6 +7553,14 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
     @skipIfRefEager("compile_config not supported in ref eager mode")
     def test_partials_sum(self):
         self.check_partials_sum("triton")
+
+    @unittest.skipUnless(
+        MIX_ORDER_FINISHES,
+        "this PyTorch's mix-order codegen asks no kernel for its finishes",
+    )
+    def test_ends_of_sums(self):
+        with pin_blocks(1):
+            self.check_ends_of_sums("triton", 2**18, 64)
 
     @unittest.skipUnless(
         MIX_ORDER_FINISHES,

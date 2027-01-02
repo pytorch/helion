@@ -18,6 +18,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_resident_reductions import staged_tensors
 from helion._testing.cute_source import function_from_ast
+from helion._testing.inductor_cpu import SOURCE_RE
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import fake_cuda
 from helion._testing.inductor_cpu import helion_output_code
@@ -28,6 +29,7 @@ if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
 
 from torch._inductor import config as inductor_config
+from torch._inductor import ir
 from torch._inductor import scheduler
 from torch._inductor.choices import InductorChoices
 from torch._inductor.exc import InductorError
@@ -43,6 +45,7 @@ from helion.inductor.choices import HelionChoices
 from helion.inductor.choices import is_split
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
 from helion.inductor.support import MIX_ORDER_FINISHES
+from helion.inductor.support import MIX_ORDER_LAYOUTS
 from helion.inductor.support import mix_order_split
 import helion.language as hl
 
@@ -58,6 +61,10 @@ X, R = 65536, 384
 ODD = 42875
 # Rows that no split divides
 PRIME = 65537
+
+_needs_finishes = pytest.mark.skipif(
+    not MIX_ORDER_FINISHES, reason="this PyTorch asks no kernel to end the sums"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -968,10 +975,27 @@ def test_a_loop_without_new_sums_is_not_tried() -> None:
 
 
 def test_a_loop_takes_no_more_launches() -> None:
-    # Each sum has a cast, and the second waits for the first by way of a sort. Without the
-    # loop a kernel finishes a sum with its cast. The loop leaves both casts to kernels of
-    # their own: 5 launches and not 4, for 87 MiB less.
-    assert not _mixed(_casts_in_turn, cuda_tensor(X, R), None)
+    # The values of both results come in another order than those of the partials, so that
+    # each sum has a launch of its own behind the loop, and then a kernel computes both
+    # products. Without the loop a kernel finishes the sums with their products. (From
+    # December 2026 on, PyTorch's loop takes as few launches. PyTorch 2.16 has none for
+    # partials in another order.)
+    def fn(x, a):
+        y = x * x.sum((1, 2), keepdim=True)
+        return y, y.mT.sum(0) * a, (y * x).mT.sum(0) * a
+
+    args = cuda_tensor(X, 12, 32), cuda_tensor(32, 12)
+    with _all_loops_pay():
+        looped = helion_output_code(fn, *args, autotune_effort="full")
+    found = helion_output_code(fn, *args, autotune_effort="full")
+    assert ("ws[" in looped) is MIX_ORDER_FINISHES
+    if not MIX_ORDER_FINISHES:
+        return
+    if MIX_ORDER_LAYOUTS:
+        assert "ws[" in found
+    else:
+        assert "ws[" not in found
+        assert _calls(found) == _calls(looped) - 1
 
 
 def test_two_loops_have_to_save_more_than_inductors_one() -> None:
@@ -1437,11 +1461,10 @@ def test_cute_keeps_them_apart_in_inductors_own_pair(effort: str) -> None:
     assert "in_out0" not in kernel
 
 
-@pytest.mark.skipif(not MIX_ORDER_FINISHES, reason="the partials are finished as is")
-def test_a_kernel_of_its_own_finishes_each_sum() -> None:
-    code = helion_output_code(_scaled, cuda_tensor(X, R), autotune_effort="full")
-    assert "= helion_partials_sum_1(workspace_0[" in code
-    assert ".view(2048, 384)).view([384])" in code
+def _calls(code: str) -> int:
+    """The launches of a module."""
+    calls = r"\bhelion_(?!in_sequence)\w+\(|\.sum\(dim=0\)|\.copy_\("
+    return len(re.findall(calls, code.split("def call(")[1]))
 
 
 def _two_casts(x, z):
@@ -1451,7 +1474,7 @@ def _two_casts(x, z):
 
 def _cast_and_sum(x, z):
     y = x * x.sum(-1, keepdim=True)
-    return y, y.sum(0).bfloat16(), (y * x).sum(0)
+    return y, y.sum(0).bfloat16(), (y * x).sum(0, keepdim=True)
 
 
 def _casts_in_turn(x, z):
@@ -1461,6 +1484,44 @@ def _casts_in_turn(x, z):
     return y, a, ((y * x).sum(0) + a.sort().values).bfloat16()
 
 
+def _sums_in_bfloat16(x, z):
+    # The first two are rounded, the third is not.
+    z = z.bfloat16()
+    return z.sum(1), z.sum(0), (z * 2).sum(0).float(), z.sum(0, dtype=torch.float32)
+
+
+def _joined(x, z):
+    y = x * x.sum(-1, keepdim=True)
+    return y, torch.cat((y.sum(0), (y * x).sum(0)))
+
+
+def _product(x, z):
+    y = x * x.sum(-1, keepdim=True)
+    return y, y.sum(0).bfloat16(), (y * x).sum(0) * 2
+
+
+def _two_casts_of_a_sum(x, z):
+    y = x * x.sum(-1, keepdim=True)
+    s = y.sum(0)
+    return y, s.bfloat16(), s.half()
+
+
+def _reversed(x, z):
+    y = x * x.sum(-1, keepdim=True)
+    return y, y.sum(0).flip(0).bfloat16()
+
+
+def _casts_to_other_types(x, z):
+    y = x * x.sum(-1, keepdim=True)
+    return y, y.sum(0).to(torch.uint8), (y * x).sum(0).double()
+
+
+def _cast_to_complex(x, z):
+    y = x * x.sum(-1, keepdim=True)
+    return y, y.sum(0).to(torch.complex64), (y * x).sum(0)
+
+
+@pytest.mark.skipif(MIX_ORDER_FINISHES, reason="one launch ends and casts the sums")
 @pytest.mark.parametrize(
     ("fn", "casts"),
     [
@@ -1480,6 +1541,107 @@ def test_one_kernel_casts_the_sums_of_a_loop(fn, casts: list[list[str]]) -> None
         if ".to(torch.bfloat16)" in source
     ]
     assert found == casts
+
+
+@_needs_finishes
+@pytest.mark.parametrize(
+    ("fn", "casts", "launches"),
+    [
+        (
+            _sums_in_bfloat16,
+            [".to(torch.bfloat16)", ".to(torch.bfloat16).to(torch.float32)", ""],
+            2,
+        ),
+        (_two_casts, [".to(torch.bfloat16)", ".to(torch.bfloat16)"], 2),
+        (_cast_and_sum, [".to(torch.bfloat16)", ""], 2),
+        # A kernel for the second cast
+        (_casts_in_turn, [".to(torch.bfloat16)", ""], 3),
+        (_joined, ["", ""], 2),
+        # One for the product
+        (_product, [".to(torch.bfloat16)", ""], 3),
+        # One for both casts
+        (_two_casts_of_a_sum, [""], 3),
+        (_reversed, [""], 3),
+        (_casts_to_other_types, [".to(torch.uint8)", ".to(torch.float64)"], 2),
+        # A kernel for the cast
+        (_cast_to_complex, ["", ""], 3),
+    ],
+)
+def test_one_launch_ends_the_sums_of_a_loop(
+    fn, casts: list[str], launches: int
+) -> None:
+    args = cuda_tensor(X, R), cuda_tensor(X, R)
+    with _all_loops_pay():
+        code = helion_output_code(fn, *args, autotune_effort="full")
+    (fold,) = (s for s in SOURCE_RE.findall(code) if "torch.float64" in s)
+    ends = [line.strip() for line in fold.splitlines() if "] = acc" in line]
+    assert ends == [
+        f"out{i}[tile_x] = acc{i}.to(torch.float32){cast}"
+        for i, cast in enumerate(casts)
+    ]
+    # Each sum has a loop of its own, all of the same blocks.
+    assert fold.count("for tile_x in hl.tile(384, block_size=block_x):") == len(casts)
+    assert fold.count("for tile_r in hl.tile(256, block_size=block_r):") == len(casts)
+    assert _calls(code) == launches
+
+
+@_needs_finishes
+def test_a_sum_keeps_each_rounding() -> None:
+    def fn(x):
+        y = x * x.sum(-1, keepdim=True)
+        return (
+            y,
+            y.sum(0).bfloat16().float(),
+            (y * x).sum(0).half().bfloat16(),
+            # fp32 holds each int16, but not each int64.
+            x.sum(0).short().float().short(),
+            (y + 1).sum(0).long().float().long().bfloat16(),
+        )
+
+    # Dynamo records the casts of the program. Alone, make_fx traces a pair of casts to
+    # the types that the kernel computes in, which need not round the value.
+    gm = torch._dynamo.export(fn)(torch.empty(X, R)).graph_module
+    with torch.fx.traceback.preserve_node_meta():
+        code = helion_output_code(
+            torch.fx.Interpreter(gm).run, cuda_tensor(X, R), autotune_effort="full"
+        )
+    there, back = ".to(torch.bfloat16)", ".to(torch.float32)"
+    assert f"out0[tile_x] = acc0.to(torch.float32){there}{back}\n" in code
+    half = f".to(torch.float16){back}{there}"
+    assert f"out1[tile_x] = acc1.to(torch.float32){half}\n" in code
+    assert "out2[tile_x] = acc2.to(torch.float32).to(torch.int16)\n" in code
+    wide = f".to(torch.int64){back}.to(torch.int64){there}"
+    assert f"out3[tile_x] = acc3.to(torch.float32){wide}\n" in code
+    assert _calls(code) == 2
+
+
+@_needs_finishes
+def test_a_cast_that_turns_the_values_keeps_its_kernel() -> None:
+    # It loads [12, 32] sums and stores them as [32, 12]. The launch would store them in
+    # the order of the partials.
+    def fn(x):
+        y = x * x.sum((1, 2), keepdim=True)
+        return y, y.sum(0).bfloat16().mT.contiguous()
+
+    with _all_loops_pay():
+        code = helion_output_code(fn, cuda_tensor(X, 12, 32), autotune_effort="full")
+    assert "out0[tile_x] = acc0.to(torch.float32)\n" in code
+    assert _calls(code) == 3
+
+
+@_needs_finishes
+def test_a_cast_that_is_checked_keeps_its_kernel() -> None:
+    # Inductor checks what a kernel loads and stores, but not the launch that ends a sum.
+    def fn(x):
+        y = x * x.sum(-1, keepdim=True)
+        return y, y.sum(0).half()
+
+    options = {"autotune_effort": "full", "nan_asserts": True}
+    code = helion_output_code(fn, cuda_tensor(X, R), **options)
+    assert "out0[tile_x] = acc0.to(torch.float32)\n" in code
+    (cast,) = re.findall(r"helion_fused__to_copy_\d\((\w+), (\w+)\)", code)
+    for name in cast:
+        assert f"assert not {name}.isnan()" in code
 
 
 def test_casts_that_wait_for_each_other_keep_their_kernels() -> None:
@@ -1543,15 +1705,52 @@ def test_a_kernel_may_split_arrays_of_two_sizes() -> None:
     assert _mixed(fn, cuda_tensor(32, 19, 224, 224), cuda_tensor(X, R))
 
 
-def test_a_loop_takes_two_sums_in_a_memory_pool() -> None:
+@pytest.mark.parametrize("sums", [1, 2])
+def test_a_loop_takes_sums_in_a_memory_pool(sums: int) -> None:
     def fn(x):
-        return _two_casts(x, None)
+        return _scaled(x) if sums == 1 else _two_casts(x, None)
 
     with mock.patch.object(Scheduler, "_get_node_mempool", lambda self, node: (0, 1)):
         code = helion_output_code(fn, cuda_tensor(X, R), autotune_effort="full")
-    assert "ws[1, tile_y, :]" in code
-    # The loop and the kernel for the casts allocate their results there.
-    assert code.count("use_mem_pool(") == 2
+    assert f"ws[{sums - 1}, tile_y, :]" in code
+    # The loop allocates its results there, and the launch behind it those of the sums.
+    # Nothing is left of the last kernels of the sums. (PyTorch 2.16 has no such launch,
+    # and a kernel for the casts.)
+    _, loop, behind = code.split("use_mem_pool(")
+    emptied = MIX_ORDER_FINISHES or sums == 1
+    assert (behind.splitlines()[1].strip() == "pass") is emptied
+    if MIX_ORDER_FINISHES:
+        # y, the partials and the sums
+        assert loop.count("= empty_strided_cuda(") == 2 + sums
+
+
+@pytest.mark.parametrize("casts", [False, True])
+def test_a_loop_takes_a_sum_from_behind_another_stream(casts: bool) -> None:
+    # In the order of the graph, the last kernel of the sum comes behind that of the sine,
+    # which runs on another stream. Nothing is left of it, and without a body the module
+    # is no Python:
+    #     with default_stream:
+    #     return (buf1, buf2, buf5, )
+    def fn(x):
+        y = x * x.sum(-1, keepdim=True)
+        total = y.sum(0)
+        return y, y.sin(), total.bfloat16() if casts else total
+
+    get = ir.Operation.get_stream_idx
+
+    def stream(op):
+        sine = torch.ops.aten.sin.default
+        return 7 if any(node.target is sine for node in op.origins) else get(op)
+
+    options = {"autotune_effort": "full", "reorder_for_peak_memory": False}
+    with mock.patch.object(ir.Operation, "get_stream_idx", stream):
+        code = helion_output_code(fn, cuda_tensor(X, R), **options)
+    assert "ws[0, tile_y, :]" in code
+    _, other = code.split("with stream1:")
+    _, last = other.split("with default_stream:")
+    assert ("pass" in last.split("return (")[0].split()) is (
+        MIX_ORDER_FINISHES or not casts
+    )
 
 
 def test_a_sum_in_another_memory_pool_stays_apart() -> None:

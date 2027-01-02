@@ -6545,18 +6545,19 @@ class TestMixOrderPartialsSum(TestCase):
         # 1024 splits of 16 on the GB300 stand-in. Searched, the weight's
         # gradient is helion_partials_sum_N of the workspace's [1024, 512]
         # slice, pre-summing 8 splits at a time in a float32 tree before
-        # float64 accumulation over 128 groups.
+        # float64 accumulation over 128 groups. It writes into the result.
         searched = helion_output_code(
             self.rms_norm_backward, *self.args(), autotune_effort="quick"
         )
         self.assertRegex(
             searched,
-            r"= helion_partials_sum_\d+\(workspace_0\[[^\]]*\]\.view\(1024, 512\)\)",
+            r"helion_partials_sum_\d+\(workspace_0\[[^\]]*\]\.view\(1024, 512\), "
+            r"buf\d+\.view\(-1\)\)",
         )
         self.assertNotIn(".sum(dim=0)", searched)
-        self.assertIn("head = in0[:1024].view(128, 8, 512)", searched)
-        self.assertIn("for tile_r in hl.tile(128):", searched)
-        self.assertIn("for tile_x in hl.tile(512):", searched)
+        self.assertIn("head0 = in0[:1024].view(128, 8, 512)", searched)
+        self.assertIn("for tile_r in hl.tile(128, block_size=block_r):", searched)
+        self.assertIn("for tile_x in hl.tile(512, block_size=block_x):", searched)
         self.assertIn("dtype=torch.float64", searched)
 
     @unittest.skipUnless(
@@ -6841,6 +6842,7 @@ class TestMixOrderPartialsSum(TestCase):
         with helion_config.patch(backend="cute", autotune_effort="quick"):
             rem4 = partials_sum_source(4500, 512)
             small = partials_sum_source(12, 256)
+            two = partials_sum_source(12, 256, [torch.bfloat16, torch.float32], [])
         self.assertIn("head = in0[:4496].view(562, 8, 512)", rem4)
         self.assertIn("for tile_r in hl.tile(562):", rem4)
         for j in range(4496, 4500):
@@ -6848,6 +6850,24 @@ class TestMixOrderPartialsSum(TestCase):
         self.assertNotIn(".view(", small)
         self.assertIn("for tile_r in hl.tile(12):", small)
         self.assertIn("in0[tile_r, tile_x].to(torch.float64)", small)
+        self.assertEqual(
+            two.split("def ")[1],
+            """\
+kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
+    block_x = hl.register_block_size(256)
+    block_r = hl.register_block_size(12)
+    for tile_x in hl.tile(256, block_size=block_x):
+        acc0 = hl.zeros([tile_x], dtype=torch.float64)
+        for tile_r in hl.tile(12, block_size=block_r):
+            acc0 = acc0 + torch.sum(in0[tile_r, tile_x].to(torch.float64), 0)
+        out0[tile_x] = acc0.to(torch.float32).to(torch.bfloat16).to(torch.float32)
+    for tile_x in hl.tile(256, block_size=block_x):
+        acc1 = hl.zeros([tile_x], dtype=torch.float64)
+        for tile_r in hl.tile(12, block_size=block_r):
+            acc1 = acc1 + torch.sum(in1[tile_r, tile_x].to(torch.float64), 0)
+        out1[tile_x] = acc1.to(torch.float32)
+""",
+        )
 
     def test_partials_sum_source_honors_emulate_precision_casts(self):
         with (
