@@ -34,6 +34,7 @@ from torch.utils._sympy.symbol import symbol_is_type
 
 from .. import exc
 from . import ast_extension
+from .ast_extension import ExtendedAST
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .ast_read_writes import Liveness
@@ -1270,14 +1271,27 @@ class HostFunction:
         return repr(value)
 
     def host_debug_str(self) -> str:
-        return print_ast(
-            self.location.to_ast(
-                ast.FunctionDef(self.name, self.args, self.body, [], None)
-            )
-        )
+        return self._print(self.body, origins=True)
+
+    def _print(self, body: list[ast.stmt], *, origins: bool) -> str:
+        function = ast.FunctionDef(self.name, self.args, body, [], None)
+        return print_ast(self.location.to_ast(function), origins=origins)
 
     def semantic_debug_str(self) -> str:
-        result = [self.host_debug_str()]
+        """The program that the kernel is for any layout of its arguments. For one whose
+        rows TMA cannot load, the CuTe backend puts a copy ahead of it:
+
+            a = torch.constant_pad_nd(a, [0, 61])[:, :1155]
+
+        That leaves the types behind it as they are, but not where ``a`` comes from. (The
+        other statements that the compiler inserts compute the bounds of a loop, which
+        has their types.)"""
+        body = [
+            statement
+            for statement in self.body
+            if not (isinstance(statement, ExtendedAST) and statement._compiler_inserted)
+        ]
+        result = [self._print(body, origins=False)]
         if self._device_ir is not None:
             result.append(self._device_ir.semantic_debug_str())
         return "\n\n".join(result)

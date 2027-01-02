@@ -123,10 +123,10 @@ class ExtendedAST:
         self._type_info = type_info
         return self._type_info
 
-    def debug_annotations(self) -> list[str]:
+    def debug_annotations(self, *, origins: bool) -> list[str]:
         result = []
         if self._type_info:
-            result.extend(self._type_info.debug_annotations())
+            result.extend(self._type_info.debug_annotations(origins=origins))
         if self._loop_type != LoopType.UNSET:
             result.append(f"loop_type={self._loop_type.name}")
         return result
