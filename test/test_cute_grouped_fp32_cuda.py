@@ -261,6 +261,27 @@ def test_grouped_fp32_modes_numerics_and_graph_replay(mode: str) -> None:
         _check_output(captured, expected, magnitude, rounded=rounded)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_warps_round_operands_to_tf32() -> None:
+    """The tensor core drops the low 13 bits of an FP32 word. Positive operands are all
+    too small then, and their sums 7e-4 off. Rounded, they are 3e-5 off."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("raw warp TF32 grouped GEMMs require an sm_100 device")
+    mode = "raw-warp-k-refill-n-tail"
+    _selection, reduction, columns, groups, offset_dtype = _MODES[mode]
+    lengths = _lengths(groups)
+    offsets = torch.tensor(list(accumulate(lengths, initial=0)), dtype=offset_dtype)
+    generator = torch.Generator().manual_seed(0)
+    jagged = torch.rand(sum(lengths), reduction, generator=generator)
+    dense = torch.rand(groups, reduction, columns, generator=generator)
+    bias = torch.zeros(groups, columns)
+    inputs = tuple(value.to(CUDA_DEVICE) for value in (offsets, jagged, dense, bias))
+    bound, _native = _bound(mode, inputs)
+    exact, _magnitude = _reference(lengths, jagged, dense, bias)
+    out = bound(*inputs).cpu().double()
+    assert (out - exact).norm() < 1e-4 * exact.norm()
+
+
 def _touches_around_the_row_packed_operand(
     selection: dict[str, object],
     lengths: list[int],

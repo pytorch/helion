@@ -121,9 +121,11 @@ def make_tensor_map(
     dims: cutlass.Constexpr,
     box: cutlass.Constexpr,
     swizzle: cutlass.Constexpr,
+    tf32: cutlass.Constexpr = False,
 ) -> cuda.TensorMap:
     """A tiled TMA descriptor over the tensor dims ``dims`` (innermost first)
-    with the box ``box`` (same order) and the named swizzle.
+    with the box ``box`` (same order) and the named swizzle.  With ``tf32``
+    the box holds the tensor's fp32 elements rounded to tf32, to nearest even.
 
     Runs in the host wrapper: ``tensor`` is the wrapper's view of the kernel
     argument, ``dims`` the positions of the tensor's modes in TMA order.
@@ -138,6 +140,7 @@ def make_tensor_map(
         box_dims=tuple(box),
         stride_order=tuple(range(len(dims))),
         swizzle=tma_swizzle(swizzle),
+        dtype=cutlass.TFloat32 if tf32 else None,
     )
 
 

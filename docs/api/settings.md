@@ -122,6 +122,8 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    - On Triton: ``"default"`` maps to ``"tf32"``, ``"high"`` maps to ``"tf32x3"``, and ``"highest"`` maps to ``"ieee"``.
    - On Pallas/TPU: all values currently emit JAX default precision. JAX ``"high"``/``"highest"`` fp32 dot precision is not used because it is less compatible with PyTorch eager references on the supported TPU stack.
 
+   A ``"tf32"`` dot multiplies numbers of 11 significant bits. The CuTe backend rounds FP32 operands to the nearest such number, as ``torch.matmul`` does with TF32 allowed, except under ``cute_mma_dag="tcgen05"``. There, and in the Triton backend, the tensor core drops the other bits, so that the results differ and are less accurate.
+
 .. autoattribute:: Settings.cute_rng_stream
 
    CuTe defaults to ``"auto"``. Explicit ``hl.rand`` uses all four Philox outputs:

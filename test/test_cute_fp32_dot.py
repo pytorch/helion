@@ -108,7 +108,8 @@ def test_fp32_dot_lowers_the_fragment_dot_through_mma_sync(_cpu_only: None) -> N
     assert "for fragment_mma_step in cutlass.range_constexpr(8):" in mma
     # 64 x 64 x 64 tiles exactly: no predicates on the operand reads or stores.
     assert "fragment_mma_operand = cutlass.Float32(0)" not in mma
-    assert mma.count("_helion_fragment_mma.f32_bits(") == 6
+    runtime = "_helion_fragment_mma"
+    assert mma.count(f"{runtime}.round_tf32({runtime}.f32_bits(") == 6
 
 
 def test_fp32_dot_partial_tiles_are_predicated(_cpu_only: None) -> None:
@@ -219,3 +220,17 @@ def test_batched_dot_with_accumulator_matches_reference(
     torch.testing.assert_close(out, expected, rtol=1e-2, atol=2e-2)
     exact = bound.compile_config(_config(bound, "simt"))(x, y, z)
     torch.testing.assert_close(exact, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_operands_are_rounded_to_tf32() -> None:
+    # Truncated positive operands are all too small: their sums are 7e-4 off then, and
+    # 1e-5 with rounded operands.
+    torch.manual_seed(0)
+    x, y = (torch.rand(3, 64, 64, device=DEVICE) for _ in "xy")
+    z = torch.zeros(3, 64, 64, device=DEVICE)
+    bound = batched_dot.bind((x, y, z))
+    out = bound.compile_config(_config(bound, "tf32_mma"))(x, y, z)
+    exact = x.double() @ y.double()
+    assert (out.double() - exact).norm() < 1e-4 * exact.norm()

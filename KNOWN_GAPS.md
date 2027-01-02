@@ -12829,3 +12829,52 @@ inputs with two seeds, six element layouts and three loop layouts.
   code and the timing of every CuTe kernel. A form of `//` and `%` that keeps
   ptxas from computing the quotient again has not been tried.
 - Pinned by: none.
+
+## triton-tf32-operands-truncated
+
+- Area: FP32 dots of the Triton backend with `dot_precision="tf32"`, its
+  default.
+- What is wrong: `tl.dot(a, b, input_precision="tf32")` hands FP32 words to
+  the tensor core, which drops the low 13 bits of each. `torch.matmul` rounds
+  to the nearest TF32 number. For
+
+      for i, j in hl.tile(out.shape):
+          out[i, j] = hl.dot(x[i, :], w[:, j])
+
+  with x and w of 64 x 64 and uniform in [0, 1), the norm of the error
+  against FP64 is 6.5e-4 of the norm of the product on a GB300. `x @ w` in
+  eager mode with TF32 allowed has 4.4e-5, and so has the CuTe backend.
+- Since: on `main` when the entry was added.
+- Why deferred: the results of every FP32 product of the default backend
+  would change, and each word costs a conversion. This is for the maintainers
+  to decide. `(x.to(tl.int32, bitcast=True) + 4096) & -8192`, cast back, is a
+  finite block rounded.
+- Pinned by: none. `run_triton(..., rounded_operands=True)` in
+  `helion/_testing/cute_mma_dag.py` rounds the operands of a reference.
+
+## cute-tensor-core-dataflow-tf32-operands-truncated
+
+- Area: FP32 dots of the CuTe backend with `cute_mma_dag="tcgen05"` and
+  `dot_precision="tf32"`.
+- What is wrong: the tensor core reads the operand tiles of these dots, or
+  the accumulator of a dot before, as FP32 words and drops the low 13 bits
+  of each. The warps' MMA of the same loop (`cute_mma_dag="warp"`) reads
+  rounded words, so the error of one kernel depends on its config. For
+
+      for i, j in hl.tile(out.shape):
+          acc = hl.zeros([i, j], dtype=torch.float32)
+          for k in hl.tile(x.size(1)):
+              acc = torch.addmm(acc, x[i, k] * s[i, k], w[k, j])
+          out[i, j] = acc
+
+  with x and s of 512 x 128 and w of 128 x 256, uniform in [0, 1), and
+  `block_sizes=[64, 64, 64]`, the norm of the error against FP64 is 6.8e-4 of
+  the norm of the product with `"tcgen05"` on a GB300, and 3.7e-5 with
+  `"warp"`, as in eager mode.
+- Since: on `main` when the entry was added.
+- Why deferred: the tiles reach shared memory in several ways. TMA can round
+  on its way, the threads that write the others have to, and tensor memory
+  cannot be rounded in place.
+- Pinned by: `test/test_cute_mma_dag_tcgen05.py`,
+  `test_region_programs_match_the_triton_backend`, which compares with
+  Triton's truncated operands.

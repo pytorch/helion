@@ -78,6 +78,7 @@ from .device.ptx import pack_e4m3x2  # noqa: F401
 from .device.ptx import pack_e4m3x4  # noqa: F401
 from .device.ptx import pack_s8x4  # noqa: F401
 from .device.ptx import round_bf16_f32  # noqa: F401
+from .device.ptx import round_tf32  # noqa: F401
 from .device.ptx import shfl_down_add_f32  # noqa: F401
 from .device.ptx import shfl_up_add_f32  # noqa: F401
 from .device.ptx import stg_b32  # noqa: F401

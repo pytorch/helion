@@ -631,9 +631,9 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         A rows ``g``/``g + 8`` at k ``c``/``c + 4`` and B column ``g`` at the
         same k straight from the staged fp32 operand buffers (six smem reads
         per 1024 MACs instead of two per MAC; the padded rows keep the 32
-        reads of one instruction in 32 banks), feeds their bit patterns to the
-        tensor core, which truncates them to tf32, and writes its four fp32
-        results ``(g, 2c)``, ``(g, 2c + 1)``, ``(g + 8, 2c)``, ``(g + 8, 2c + 1)``.
+        reads of one instruction in 32 banks), rounds them to tf32 for the
+        tensor core, and writes its four fp32 results
+        ``(g, 2c)``, ``(g, 2c + 1)``, ``(g + 8, 2c)``, ``(g + 8, 2c + 1)``.
         Partial tiles (M % 16, N % 8, K % k_step) read zeros past the operand and
         skip the writes past the result, so every qualifying dot of the root
         takes the mode.
@@ -753,7 +753,7 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
                 bounds,
             )
             if not half:
-                return f"{rt}.f32_bits({name})"
+                return f"{rt}.round_tf32({rt}.f32_bits({name}))"
             other = self.df.new_var("fragment_mma_operand")
             next_coords = list(coords)
             next_coords[k_axis] = f"({coords[k_axis]}) + 1"

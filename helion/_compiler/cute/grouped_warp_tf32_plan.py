@@ -1,8 +1,8 @@
 """Typed admission for a grouped warp-MMA TF32 implementation.
 
 This is an explicit approximation policy for mapped ``dot_precision='tf32'``.
-Operands retain their FP32 words until the TF32 MMA instruction; this policy
-does not promise RN, RNA, or IEEE-equivalent operand conversion. An explicit
+Shared memory holds the operands' FP32 words. Each warp rounds those that it
+reads to TF32 (to nearest, ties away from zero) in front of its MMAs. An explicit
 TMA-RN configuration remains a separate implementation.
 """
 

@@ -1488,6 +1488,8 @@ class _TmaMap:
     dims: tuple[int, ...]
     box: tuple[int, ...]
     swizzle: str
+    # The box rounds fp32 elements to tf32 on their way to shared memory.
+    tf32: bool = dataclasses.field(default=False, kw_only=True)
 
 
 TMA_KIND = "helion_mma_dag_tma"
@@ -1504,7 +1506,8 @@ def tma_wrapper_plan(
 
     The dict is ``repr``'d into the rendered module, so its insertion order
     -- ``kind``, ``tma_count``, then per map ``name`` / ``param`` / ``dims`` /
-    ``box`` / ``swizzle`` / ``elem`` -- is part of the generated text.
+    ``box`` / ``swizzle`` / ``elem``, and ``tf32`` where it is set -- is part
+    of the generated text.
     """
     wrapper: dict[str, object] = {"kind": TMA_KIND, "tma_count": len(specs)}
     for spec in specs:
@@ -1514,6 +1517,8 @@ def tma_wrapper_plan(
         wrapper[f"tma{spec.index}_box"] = list(spec.box)
         wrapper[f"tma{spec.index}_swizzle"] = spec.swizzle
         wrapper[f"tma{spec.index}_elem"] = spec.access.dtype.itemsize
+        if spec.tf32:
+            wrapper[f"tma{spec.index}_tf32"] = True
         df.wrapper_only_params.append(spec.param)
         df.wrapper_only_param_annotations[spec.param] = (
             f"cutlass.GridConstant[{_TC}.cuda.TensorMap]"

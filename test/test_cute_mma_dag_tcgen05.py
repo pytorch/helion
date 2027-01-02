@@ -12560,8 +12560,9 @@ def test_region_programs_match_the_triton_backend(
     # seeded from a pointwise value and copied from the dot's slot, the
     # widen pass into transposed fp32 tiles).  Fragment outputs (3-D) are
     # bit-equal to Triton (same K order per dot, same pointwise lowering,
-    # the tensor core's tf32 truncation) and, for the 16-bit kernels, to
-    # the warp mode; the vector outputs differ only in summation order.
+    # the tensor core's tf32 truncation), and so are the warp mode's to a
+    # reference with rounded tf32 operands; the vector outputs differ only
+    # in summation order.
     args = _m4_args(kernel, gated)
     fn = _kernel_fn(kernel)
     source, out = _run_cute(fn, args, _device_config(block_sizes, warps, stages))
@@ -12579,14 +12580,18 @@ def test_region_programs_match_the_triton_backend(
         return
     bound = helion.kernel(fn, backend="cute", static_shapes=True).bind(args)
     warp_config = dict(
-        _device_config(block_sizes, warps, min(stages, 2)).config, cute_mma_dag="warp"
+        _device_config(block_sizes, warps, min(stages, 2)).config,
+        cute_mma_dag="warp",
+        cute_mma_dag_loads="lane",  # (the reference rounds ties as registers do)
     )
     with bound.env:
         bound.config_spec.normalize(warp_config, _fix_invalid=True)
     assert warp_config["cute_mma_dag"] == "warp", warp_config
     warp = tensors(bound.compile_config(helion.Config(**warp_config))(*args))
     torch.cuda.synchronize()
-    _assert_region_outputs(kernel, out, warp)
+    if f"{RT}.prims.Tcgen05MMAKind.TF32" in source:  # (warps round the operands)
+        ref = run_triton(fn, args, block_sizes, rounded_operands=True)
+    _assert_region_outputs(kernel, warp, ref)
 
 
 @_COMPILED_PATH
