@@ -165,6 +165,7 @@ from .emitters.memory_access import protect_numeric_coordinates
 from .emitters.memory_access import resolve_tensor_index_args
 from .gathered_bounds import mask_bounded_gather_positions
 from .gathered_bounds import proven_gather_positions
+from .indexing import CUTE_GATHER_INDEX_BARRIER
 from .indexing import CUTE_SCALAR_LOAD_SITE_META
 from .indexing import CuteScalarLoadSite
 from .indexing import is_cute_direct_iota_index
@@ -213,7 +214,6 @@ if TYPE_CHECKING:
 
     from ...autotuner.config_spec import ConfigSpec
     from ...runtime.config import Config
-    from ..aten_lowering import LoweringContext
     from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
@@ -4330,7 +4330,7 @@ def _cute_reread_moved_reshape(
 ) -> ast.AST | None:
     """A moved reshape's value (``is_cute_thread_moving_reshape_value``) at
     the slot this thread stores, re-read from the loads its shape chain
-    bottoms out in (``_cute_reread_leaf``): each thread fetches the element
+    bottoms out in (``shape_chain_rereader``): each thread fetches the element
     its slot names instead of storing the one it holds.  None unless every
     value dim is addressed by its own block of the value's extent and every
     leaf is a re-readable load.
@@ -4340,6 +4340,8 @@ def _cute_reread_moved_reshape(
     from .cute_reshape import _get_tile_shape
     from .cute_reshape import _subscript_slot_dims
     from .cute_reshape import resolve_cute_shape_chain_value_at
+    from .view_ops import record_rereads
+    from .view_ops import shape_chain_rereader
 
     value = value_node.meta.get("val")
     cg = state.codegen
@@ -4368,12 +4370,16 @@ def _cute_reread_moved_reshape(
             return None
         used.add(block_id)
         coords.append(local)
-    return resolve_cute_shape_chain_value_at(
+    loads: set[torch.fx.Node] = set()
+    result = resolve_cute_shape_chain_value_at(
         state,
         value_node,
         _flat_index_from_coords(coords, shape),
-        leaf_resolver=_cute_reread_leaf,
+        leaf_resolver=shape_chain_rereader(loads, split_pair=False),
     )
+    if result is not None:
+        record_rereads(cg, *loads)
+    return result
 
 
 def _cute_reread_extents_exact(cg: GenerateAST, value_node: torch.fx.Node) -> bool:
@@ -4444,36 +4450,6 @@ def _cute_static_size(
     if not isinstance(size, torch.SymInt) or (expr := _symint_expr(size)) is None:
         return None
     return _resolve_tile_extent(env.specialize_expr(expr), env, config)
-
-
-def _cute_reread_leaf(
-    ctx: LoweringContext, node: torch.fx.Node, flat_index: str
-) -> ast.AST | None:
-    """Re-read a shape-chain leaf at ``flat_index``: a load of a tensor no
-    store can write (``_tensor_written_anywhere``) directly, a copy or a cast
-    through the chain below it."""
-    from .cute_reshape import _resolve_shape_chain_expr
-    from .view_ops import _CAST_TARGETS
-    from .view_ops import _cast_reread
-    from .view_ops import _tensor_written_anywhere
-
-    source = node.args[0] if node.args else None
-    value = node.meta.get("val")
-    if node.op != "call_function" or not isinstance(value, torch.Tensor):
-        return None
-    if isinstance(source, torch.fx.Node) and (
-        node.target is torch.ops.aten.clone.default or node.target in _CAST_TARGETS
-    ):
-        inner = _resolve_shape_chain_expr(ctx, source, flat_index, _cute_reread_leaf)
-        if inner is None or node.target is torch.ops.aten.clone.default:
-            return inner
-        return _cast_reread(ctx, inner, source, value.dtype)
-    cg = cast("GenerateAST", ctx.cg)
-    if node.target is not load or _tensor_written_anywhere(cg, node):
-        return None
-    # The slot's element has nothing to do with the thread's own one: only
-    # its own bounds gate the read.
-    return cute_reindexed_scalar_load_expr(cg, node, flat_index, keep_own_mask=False)
 
 
 def _codegen_cute_affine_reshape_store(
@@ -13035,12 +13011,12 @@ def cute_reindexed_scalar_load_expr(
     )
 
 
-def _cute_load_eviction_slot(state: CodegenState) -> int:
-    """The load_eviction_policies slot of this load site: the next one in
-    site order, or the one the node already took when it is lowered again."""
-    device_fn = state.device_function
+def _cute_load_eviction_slot(
+    device_fn: DeviceFunction, node: torch.fx.Node | None
+) -> int:
+    """Take the next slot in site order, keeping a node's slot when
+    lowering it again or after a gather moved it."""
     slots = device_fn.cute_state.load_eviction_slots
-    node = state.fx_node
     if node is not None:
         node = node.meta.get(CAPTURED_LOAD_META, node)
     if node is not None and node in slots:
@@ -13050,6 +13026,28 @@ def _cute_load_eviction_slot(state: CodegenState) -> int:
     if node is not None:
         slots[node] = slot
     return slot
+
+
+def reserve_load_eviction_slots(cg: GenerateAST) -> None:
+    """Number live sites before moving loads out of config order.
+
+    A move can cross a call into another graph. Walk the same graphs in
+    the same order as config_memory_op_fact_pairs, after rolling and
+    folding branches. Keep slots already taken, including the offset of
+    any earlier stage of a fissioned kernel.
+    """
+    from ..device_ir import memory_op_slots
+    from ..device_ir_analysis import _load_needs_eviction_tunable
+
+    df = cg.device_function
+    for _, node, _ in memory_op_slots(
+        cg.codegen_graphs,
+        cg.host_function.device_ir.root_ids,
+        unreached=False,
+        live_graph_ids=df.tile_strategy._constexpr_live_graph_ids,
+    ):
+        if node.target is load and _load_needs_eviction_tunable(node):
+            _cute_load_eviction_slot(df, node)
 
 
 _CUTE_MATMUL_TARGETS = frozenset(
@@ -13388,7 +13386,16 @@ def _(state: CodegenState) -> object:
     from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_FLUSHES_META
     from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
 
-    if state.fx_node is not None and state.fx_node.meta.get(
+    if state.fx_node is not None and CUTE_GATHER_INDEX_BARRIER in state.fx_node.meta:
+        from .lane_loops.placement import ATOMIC_SWEEP_LANES
+
+        # The barrier orders a store through another argument. It must
+        # remain here even if the index itself is otherwise read-only.
+        barrier = statement_from_string("cute.arch.sync_threads()")
+        if lanes := state.fx_node.meta[CUTE_GATHER_INDEX_BARRIER]:
+            setattr(barrier, ATOMIC_SWEEP_LANES, lanes)
+        state.add_statement(barrier)
+    elif state.fx_node is not None and state.fx_node.meta.get(
         INTRA_LOOP_RAW_BARRIER_META
     ):
         barrier = statement_from_string("cute.arch.sync_threads()")
@@ -13436,13 +13443,25 @@ def _(state: CodegenState) -> object:
         else:
             state.add_statement(barrier)
 
+    if state.fx_node is not None and any(
+        user.target is torch.ops.aten.gather.default and user.args[0] is state.fx_node
+        for user in state.fx_node.users
+    ):
+        # Remember the load's position. The gather computes the selected
+        # coordinates, including the masks of the dimensions it leaves alone.
+        body = state.codegen.statements_stack[-1]
+        cute_codegen_state(state.codegen).gather_sites[state.fx_node] = (
+            body,
+            tuple(body),
+        )
+
     # Every load without an explicit eviction policy owns a
     # load_eviction_policies slot (``_load_needs_eviction_tunable``), whichever
     # form below lowers it: take it before the early returns, as the Triton
     # lowering does, so the later loads keep their slots.
     explicit_policy = state.ast_args[3] if len(state.ast_args) > 3 else None
     eviction_slot = (
-        _cute_load_eviction_slot(state)
+        _cute_load_eviction_slot(state.device_function, state.fx_node)
         if explicit_policy is None and state.codegen.on_device
         else None
     )
@@ -13510,11 +13529,10 @@ def _(state: CodegenState) -> object:
             restored == "{value}"
             or cute_env_state(CompileEnvironment.current()).uses_unsigned_member_values
         ):
-            # A kernel that computes on unsigned members keeps their signed
-            # words and restores them where they are computed on
-            # (``handler_ops.prepare_integer_promotions``).
+            # Restore the declared unsigned type before the masked zero
+            # joins the read, and before a raw selection such as hl.join.
             return _cute_masked_value_expr(
-                read,
+                cute_unsigned_read(read, tensor[0].dtype),
                 address.mask,
                 dtype=tensor[0].dtype,
                 zero=address.target_dtype,
@@ -13644,11 +13662,19 @@ def _(state: CodegenState) -> object:
     ) is not None:
         # The tensor's element loads that stay plain take the policy after
         # every pass has run (``hint_element_loads``): the first slot of the
-        # tensor that names one decides.
-        element_hints.setdefault(
-            site.tensor_name,
-            (_cute_scalar_storage_dtype(tensor.dtype), element_hint),
-        )
+        # tensor that names one decides. A gather can lower a later
+        # slot first. An explicit exclusion above still wins.
+        assert eviction_slot is not None
+        hint_slots = state.device_function.cute_state.element_load_hint_slots
+        name = site.tensor_name
+        if name not in element_hints or (
+            element_hints[name] is not None and eviction_slot < hint_slots[name]
+        ):
+            hint_slots[name] = eviction_slot
+            element_hints[name] = (
+                _cute_scalar_storage_dtype(tensor.dtype),
+                element_hint,
+            )
     if state.fx_node is not None:
         _record_cute_scalar_load_site(
             state,

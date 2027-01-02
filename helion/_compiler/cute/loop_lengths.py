@@ -72,6 +72,7 @@ from .state import cute_codegen_state
 from .tile_packing import packed_grid_block
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Hashable
     from collections.abc import Iterable
     from collections.abc import Mapping
@@ -124,6 +125,32 @@ class DivergentCalls(NamedTuple):
     holding: frozenset[torch.fx.Node] = frozenset()
     # What ``elements_beside_dims`` gives.
     elements: Mapping[torch.fx.Node, frozenset[int]] = MappingProxyType({})
+
+
+class BarrierControl(NamedTuple):
+    # Loads of possibly written memory that control each call, by call id.
+    reads: dict[int, frozenset[torch.fx.Node]]
+    # No extra index waits in graphs controlled by one of those calls.
+    conditional: frozenset[torch.fx.Graph]
+    # Even a wait outside these graphs might hang, as in a polling loop.
+    holding: bool
+
+
+def barrier_control(codegen: GenerateAST) -> BarrierControl:
+    """Recheck which conditions depend on storage facts that the launcher
+    does not enforce. Keep the binding's proof for selecting lowerings.
+    """
+    from .view_ops import launch_storage_proof
+
+    state = cute_codegen_state(codegen)
+    if state.barrier_control is None:
+        proof = launch_storage_proof()
+        if proof is None or len(codegen.codegen_graphs) == 1:
+            state.barrier_control = BarrierControl({}, frozenset(), False)
+        else:
+            values = _Values(codegen.codegen_graphs, codegen.device_function, proof)
+            state.barrier_control = values.barrier_control()
+    return state.barrier_control
 
 
 def divergent_loops(codegen: GenerateAST) -> frozenset[torch.fx.Node]:
@@ -465,7 +492,12 @@ class _Values(Dependence[_Fact]):
     depends on.
     """
 
-    def __init__(self, graphs: Sequence[GraphInfo], function: DeviceFunction) -> None:
+    def __init__(
+        self,
+        graphs: Sequence[GraphInfo],
+        function: DeviceFunction,
+        runtime_proof: Callable[[torch.Tensor, torch.Tensor], bool] | None = None,
+    ) -> None:
         super().__init__(graphs, HostFunction.current().device_ir.root_ids)
         self._env = CompileEnvironment.current()
         self._function = function
@@ -486,7 +518,10 @@ class _Values(Dependence[_Fact]):
             node
             for node in self._nodes
             if node.target in ATOMIC_OPS
-            or (node.target in _LOADS and not loads_none_of(written, node))
+            or (
+                node.target in _LOADS
+                and not loads_none_of(written, node, runtime_proof=runtime_proof)
+            )
         )
         self._stores = [node for node in self._nodes if node.target is memory_ops.store]
         # ``_equal_values`` of each graph.
@@ -502,6 +537,20 @@ class _Values(Dependence[_Fact]):
                 for block in info.block_ids:
                     self._loops[self._env.canonical_block_id(block)].append(node)
         self._solve()
+
+    def barrier_control(self) -> BarrierControl:
+        """Include every enclosing call, even for a graph shared by rolled loops."""
+        reads: dict[int, frozenset[torch.fx.Node]] = {}
+        conditional: set[torch.fx.Graph] = set()
+        holding = False
+        for call in self._nodes:
+            if not control_flow_child_graph_ids(call):
+                continue
+            holding = holding or self.holds_threads_up(call)
+            if loaded := self._written.intersection(self._control(call)):
+                reads[id(call)] = frozenset(loaded)
+                conditional.update(node.graph for node in self._run_by(call))
+        return BarrierControl(reads, frozenset(conditional), holding)
 
     def length_differs(self, loop: torch.fx.Node) -> bool:
         """Whether threads run ``loop`` a different number of times."""

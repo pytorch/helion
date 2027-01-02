@@ -564,8 +564,7 @@ def test_literal_unsigned_slice_keeps_the_checked_load_before_widening() -> None
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_an_unsigned_slice_that_fills_its_axis_needs_no_mask() -> None:
-    """A masked load of an unsigned element through a pointer does not compile, and
-    the four elements took the mask of the tile's four rows."""
+    """The four elements used to take the mask of the tile's four rows."""
     example = torch.tensor([9, 200, 3, 255, 9], dtype=torch.uint8, device=DEVICE)
     backing = torch.full((5, 4), -777, dtype=torch.int64, device=DEVICE)
     expected = backing.clone()

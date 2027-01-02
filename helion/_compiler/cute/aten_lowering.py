@@ -486,6 +486,7 @@ def codegen_mm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
         k_block_id = cute_resolve_active_block_id(
             ctx.cg, packed_node.meta["val"].shape[0]
         )
+    remat = None
     if k_block_id is None and packed_rhs is None:
         remat = cute_rematerialize_rhs_at_contraction_block(ctx, lhs_node, rhs_node)
         if remat is not None:
@@ -586,6 +587,11 @@ def codegen_mm_cute(ctx: LoweringContext, node: Node) -> ast.AST:
         if fold_result is not None:
             return fold_result
         raise exc.BackendUnsupported("cute", _SYNTHETIC_LANE_FOLD_UNSUPPORTED)
+    if remat is not None:
+        # A collective or a lane fold above uses its own operands.
+        from .view_ops import record_rereads
+
+        record_rereads(ctx.cg, rhs_node)
     return _emit_cute_matmul(
         ctx.cg,
         lhs,
@@ -1882,6 +1888,7 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
     if not isinstance(ctx.cg, GenerateAST):
         raise exc.NotAllowedInHelperFunction
     from .loop_carries import prepare_gather_range
+    from .order_gathers import gather_snapshot_writes
 
     for active in ctx.cg.active_device_loops.values():
         for loop in active:
@@ -1951,6 +1958,17 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
     if not -len(axes) <= dim < len(axes):
         raise exc.InvalidReductionDim(dim)
     pos = axes[dim]
+    ids = _env_arg(ctx, index_node)
+    assert isinstance(ids, ast.AST)
+    index_name = ctx.cg.lift(ids, dce=True, prefix="gather_index").id
+    aliases = gather_snapshot_writes(state, node)
+    snapshot = aliases is not None
+    # tile_begin_var and the mask can emit temporaries. A saved row
+    # needs those definitions at the load too. Keep the index itself
+    # here, after the stores that may supply it.
+    statements = ctx.cg.statements_stack[-1]
+    setup_start = len(statements)
+
     # A full source slice starts at zero. With a tiled index on this axis,
     # use its local lane; two full slices share the existing load coordinate.
     full_slice_lanes: dict[int, str] = {}
@@ -1975,9 +1993,7 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
     # The gather index is relative to the source tile. The original lane's
     # mask cannot guard the selected lane at the tail of a different tile.
     # Keep the other source dimensions' coordinates and automatic masks.
-    ids = _env_arg(ctx, index_node)
-    assert isinstance(ids, ast.AST)
-    local = ctx.cg.lift(ids, dce=True, prefix="gather_index").id
+    local = ctx.cg.device_function.new_var("gather_pos") if snapshot else index_name
     selected = local
     terms = [f"({local}) >= 0"]
     if pos in blocks:
@@ -1996,11 +2012,14 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
         if end is None:
             raise exc.BackendUnsupported("cute", unsupported)
         begin = ctx.cg.tile_begin_var(block)
-        selected = ctx.cg.lift(
-            expr_from_string(f"cutlass.Int64({begin}) + cutlass.Int64({local})"),
-            dce=True,
-            prefix="gather_coord",
-        ).id
+        coord = f"cutlass.Int64({begin}) + cutlass.Int64({local})"
+        selected = (
+            f"({coord})"
+            if snapshot
+            else ctx.cg.lift(
+                expr_from_string(coord), dce=True, prefix="gather_coord"
+            ).id
+        )
         terms.append(
             f"({local}) < ({state.device_function.block_size_var(block) or '1'})"
         )
@@ -2082,12 +2101,47 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
     )
     if tensor.dtype is torch.bool:
         load_expr = f"({load_expr} != cutlass.Uint8(0))"
-        if mask_expr is None:
-            return expr_from_string(load_expr)
-        return expr_from_string(f"({load_expr} if {mask_expr} else cutlass.Boolean(0))")
-    if mask_expr is None:
-        return expr_from_string(load_expr)
-    zero = CompileEnvironment.current().backend.dtype_str(tensor.dtype)
+    zero = env.backend.dtype_str(tensor.dtype)
+    if snapshot:
+        from .scan_ops import emit_row_copy
+        from .scan_ops import row_copy_position
+
+        # Evaluate the same guarded read for every possible *local*
+        # coordinate before the write. A private copy lets a thread select
+        # an element even when another warp owned it. The row-copy rules
+        # lift this out of the selected axis's lanes and order the write.
+        df = ctx.cg.device_function
+        size = input_node.meta["val"].shape[dim]
+        extent = _resolve_tile_extent(size, env, df.config)
+        if extent == 1 and not full_slice_lanes:
+            value = _env_arg(ctx, input_node)
+            assert isinstance(value, ast.AST)
+            return expr_from_string(
+                f"({{value}} if {index_name} == 0 else {zero}(0))", value=value
+            )
+        length = str(extent) if extent is not None else df.literal_expr(size)
+        row = df.new_var("gather_row", dce=False)
+        body, ahead = cute_codegen_state(ctx.cg).gather_sites[input_node]
+        at = row_copy_position(state, body, ahead)
+        setup = statements[setup_start:]
+        del statements[setup_start:]
+        body[at:at] = setup
+        assert aliases is not None
+        emit_row_copy(
+            state,
+            body,
+            at + len(setup),
+            row,
+            local,
+            length,
+            zero,
+            f"{load_expr} if {mask_expr} else {zero}(0)",
+            aliases,
+        )
+        load_expr = cute_unsigned_read(
+            f"{row}[cutlass.Int32({index_name})]", tensor.dtype
+        )
+        mask_expr = f"{index_name} >= 0 and {index_name} < {length}"
     return expr_from_string(f"({load_expr} if {mask_expr} else {zero}(0))")
 
 

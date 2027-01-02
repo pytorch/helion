@@ -69,6 +69,7 @@ from .literal_dims import check_literal_slot_dims
 from .scalar_lowering import scalar_lowering_context
 from .split_exchange import emitted_definitions
 from .split_exchange import tile_thread_limits
+from .state import cute_env_state
 from .synthetic_axes import allocate_arange_coord
 from .tile_packing import refuse_packed_staging
 
@@ -1136,6 +1137,14 @@ def _resolve_shape_chain_expr(
         )
         if promoted is None:
             return _stack_choice_expr(input_exprs, selector=selector)
+
+        if cute_env_state(env).uses_unsigned_member_values:
+            # The pointer read now retains its unsigned type. Selecting
+            # the raw Uint8 and Int8 arms before casting would recreate
+            # a mixed-sign join even for a widened Int16 stack.
+            raw_inputs = [
+                env.backend.cast_ast(expr, value.dtype) for expr in raw_inputs
+            ]
         original = _stack_choice_expr(raw_inputs, selector=selector)
         # Validate the complete original selection at every level. Only
         # its result type is used, and the value goes through the stack's

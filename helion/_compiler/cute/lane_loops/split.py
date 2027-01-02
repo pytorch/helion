@@ -47,6 +47,8 @@ from ...tile_strategy import _clone_lane_loop_with_body
 from ...tile_strategy import _current_uniform_comparison
 from .._ast_pass_utils import _CHUNK_REDUCTION_HELPERS
 from .._ast_pass_utils import _FOLD_DOT_HELPER
+from .._ast_pass_utils import HELION_BARRIER_CONTROL_ATTR
+from .._ast_pass_utils import HELION_ROW_COPY_ATTR
 from .._ast_pass_utils import _backward_slice
 from .._ast_pass_utils import _canonical_name
 from .._ast_pass_utils import _is_proven_relocatable_assignment
@@ -113,11 +115,13 @@ from .owner_guards import _loop_invariant_scalar_definitions
 from .owner_guards import _memory_write_calls
 from .owner_guards import _scalar_uniform_names
 from .owner_guards import _statement_provenance_before
+from .owner_guards import _uniform_loop_target
 from .owner_guards import _uniform_names_within
 from .owner_guards import _update_proven_uniform_names
 from .owner_guards import _update_scalar_definitions
 from .owner_guards import _update_thread_axis_names
 from .owner_guards import _validated_idempotent_store
+from .placement import ATOMIC_SWEEP_LANES
 from .placement import pin_atomics_left_in_lane_loops
 from .statements import _address_base
 from .statements import _analyze
@@ -125,6 +129,7 @@ from .statements import _depends
 from .statements import _held_pointer_tensors
 from .statements import _is_device_loop
 from .statements import _plain_accesses
+from .statements import _tensor_accesses
 from .statements import is_barrier
 from .statements import runs_once_outside_lane
 from .tile_trips import HELION_TILE_TRIP_NEST_ATTR
@@ -3051,17 +3056,36 @@ def _lane_write_roots(
     return frozenset(roots)
 
 
+def _contains_split_marker(stmt: ast.AST, *, sweep: bool) -> bool:
+    if not sweep:
+        return _find_lane_reduce_call(stmt) is not None
+    return any(
+        getattr(child, ATOMIC_SWEEP_LANES, None) and is_barrier(child)
+        for child in ast.walk(stmt)
+    )
+
+
+def _branch_lane_loop(loop: ast.For, body: list[ast.AST]) -> ast.For:
+    # A nested guard or a following statement can still need the vector
+    # loop's owner after the outer guard has been lifted.
+    clone = _clone_lane_loop_with_body(loop, body)
+    if (owner := getattr(loop, HELION_VEC_LANE_OF_ATTR, None)) is not None:
+        setattr(clone, HELION_VEC_LANE_OF_ATTR, owner)
+    return clone
+
+
 def _lift_lane_invariant_if(
     loop: ast.For,
     lane_var: str,
     uniform_names: set[str],
     rename_groups: Mapping[str, str] | None = None,
     *,
+    sweep: bool = False,
     unlooped: Collection[str] = (),
     lane_setup: Collection[int] = (),
     proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
 ) -> list[ast.AST] | None:
-    """Lift one lane-invariant guard that hides reduction markers.
+    """Lift one lane-invariant guard that hides a lane split.
 
     Synthetic reduction lanes wrap the complete grid body.  Consequently a
     uniform runtime guard such as ``if state_index < 0`` can sit between the
@@ -3100,8 +3124,7 @@ def _lift_lane_invariant_if(
     candidates = [
         (idx, stmt)
         for idx, stmt in enumerate(body)
-        if isinstance(stmt, ast.If)
-        and any(_find_lane_reduce_call(child) is not None for child in ast.walk(stmt))
+        if isinstance(stmt, ast.If) and _contains_split_marker(stmt, sweep=sweep)
     ]
     if len(candidates) != 1:
         return None
@@ -3198,12 +3221,7 @@ def _lift_lane_invariant_if(
         ]
         if not branch_body:
             return [ast.Pass()]
-        return [
-            cast(
-                "ast.stmt",
-                _clone_lane_loop_with_body(loop, branch_body),
-            )
-        ]
+        return [_branch_lane_loop(loop, branch_body)]
 
     lifted_if = create(
         ast.If,
@@ -3213,6 +3231,8 @@ def _lift_lane_invariant_if(
     )
     if getattr(branch, HELION_BLOCK_UNIFORM_ATTR, False):
         setattr(lifted_if, HELION_BLOCK_UNIFORM_ATTR, True)
+    if call := getattr(branch, HELION_BARRIER_CONTROL_ATTR, None):
+        setattr(lifted_if, HELION_BARRIER_CONTROL_ATTR, call)
     return [*(deep_clone(stmt) for stmt in condition_nodes), lifted_if]
 
 
@@ -3222,8 +3242,13 @@ def sink_lane_loops_into_uniform_branches(
     uniform_names: set[str],
     rename_groups: Mapping[str, str],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
+    sweep: bool = False,
 ) -> list[ast.AST]:
     """Move each synthetic lane loop into the uniform branches it encloses.
+
+    With ``sweep``, look for a wait before a gather index. Otherwise
+    look for reduction markers. In either case the guarded split must
+    see the loop inside the guard.
 
     Synthetic reduction lanes wrap the complete grid body, so a reduction
     under a thread-uniform guard (``if pid == 0:`` in an ``hl.grid``) sits
@@ -3242,7 +3267,7 @@ def sink_lane_loops_into_uniform_branches(
     ``proven_disjoint_tensor_pairs`` are the tensor arguments the guard may
     read while a branch writes the other (``_lift_lane_invariant_if``).
     """
-    if not any(_find_lane_reduce_call(stmt) is not None for stmt in body):
+    if not any(_contains_split_marker(stmt, sweep=sweep) for stmt in body):
         return body
 
     def visit(
@@ -3271,15 +3296,26 @@ def sink_lane_loops_into_uniform_branches(
             if (
                 isinstance(stmt, ast.For)
                 and isinstance(stmt.target, ast.Name)
-                and stmt.target.id == lane_var
-            ):
-                sunk = _sink_lane_loop_into_branches(
-                    stmt,
-                    stmt.target.id,
-                    uniform,
-                    rename_groups,
-                    proven_disjoint_tensor_pairs,
+                and (
+                    stmt.target.id == lane_var
+                    or (
+                        sweep
+                        and getattr(stmt, HELION_VEC_LANE_OF_ATTR, None) is not None
+                    )
                 )
+            ):
+                sunk = _separate_sweep_tail(stmt, rename_groups) if sweep else None
+                if sunk is None:
+                    sunk = _sink_lane_loop_into_branches(
+                        stmt,
+                        stmt.target.id,
+                        uniform,
+                        rename_groups,
+                        proven_disjoint_tensor_pairs,
+                        sweep=sweep,
+                    )
+                if sweep and sunk is None:
+                    sunk = _sweep_inside_tiles(stmt, scalar, rename_groups)
                 if sunk is not None:
                     # A loop kept around a branch may end in that branch's
                     # own guard (an ``elif`` chain).
@@ -3295,16 +3331,120 @@ def sink_lane_loops_into_uniform_branches(
     )
 
 
+def _copied_rows(body: Sequence[ast.AST]) -> set[str]:
+    return {
+        name
+        for stmt in iter_statements(body)
+        if getattr(stmt, HELION_ROW_COPY_ATTR, False)
+        for name in _tensor_accesses(stmt)[1]
+    }
+
+
+def _can_repeat_sweep_setup(
+    loop: ast.For, setup: Sequence[ast.stmt], renames: Mapping[str, str]
+) -> bool:
+    """Only recompute pure setup with no inputs carried by the loop."""
+    if not all(
+        _is_proven_relocatable_assignment(stmt, allow_load=False)
+        and not _tensor_accesses(stmt)[0]
+        for stmt in setup
+    ):
+        return False
+    inputs = exposed_reads(setup, defined=_bound_names(loop.target), renames=renames)
+    return inputs.isdisjoint(_canonical_names(_bound_names(loop), renames))
+
+
+def _separate_sweep_tail(
+    loop: ast.For, renames: Mapping[str, str]
+) -> list[ast.AST] | None:
+    """Expose a guarded sweep or serial tile for the same lift as a final one.
+
+    Run an independent tail in its own lane loop, repeating only pure
+    coordinate setup. If the tail consumes a branch result, keep it with
+    the producing lane in each arm instead. The ordinary lift still has
+    to prove the condition uniform and stable across the whole loop.
+    """
+    for i, stmt in enumerate(loop.body[:-1]):
+        if not (isinstance(stmt, ast.If) or _is_device_loop(stmt)):
+            continue
+        if not _contains_split_marker(stmt, sweep=True):
+            continue
+        prefix, tail = loop.body[:i], loop.body[i + 1 :]
+        live = exposed_reads(tail, renames=renames)
+        selected, _ = _backward_slice([*prefix], set(live), renames)
+        setup = [prefix[j] for j in selected]
+        # No branch output may escape to a different lane, and the tail
+        # must not supply an input of the next iteration.
+        inputs = exposed_reads([*prefix, stmt], renames=renames)
+        if (
+            live.isdisjoint(_canonical_names(_bound_names(stmt), renames))
+            and inputs.isdisjoint(
+                _canonical_names(ReadWrites.from_list(tail).writes, renames)
+            )
+            and _can_repeat_sweep_setup(loop, setup, renames)
+        ):
+            loop.body = [*prefix, stmt]
+            return [
+                loop,
+                _branch_lane_loop(loop, [*(deep_clone(node) for node in setup), *tail]),
+            ]
+        if isinstance(stmt, ast.If):
+            stmt.body.extend(tail)
+            stmt.orelse.extend(deep_clone(node) for node in tail)
+            loop.body = [*prefix, stmt]
+            return [loop]
+        return None
+    return None
+
+
+def _sweep_inside_tiles(
+    loop: ast.For, scalar_names: set[str], renames: Mapping[str, str]
+) -> list[ast.AST] | None:
+    """Give each serial tile its own sweeps over the enclosing row lanes.
+
+    A lane loop around a device loop would otherwise sweep every column
+    tile before any read. Only move the lane setup inside a common trip
+    count when it is pure and no lane carries a value between tiles.
+    """
+    from ..interchanged_store_dce import carried_lane_updates
+
+    if (
+        not loop.body
+        or not isinstance(tiles := loop.body[-1], ast.For)
+        or tiles.orelse
+        or not _is_device_loop(tiles)
+        or not _contains_split_marker(tiles, sweep=True)
+        or _uniform_loop_target(
+            tiles, _uniform_names_within(loop, "body", scalar_names, renames)
+        )
+        is None
+    ):
+        return None
+    setup = loop.body[:-1]
+    if not _can_repeat_sweep_setup(loop, setup, renames):
+        return None
+    # Each marked copy fills its entire private row on every trip.
+    rows = _copied_rows(tiles.body)
+    carried = carried_lane_updates(loop, [*tiles.body], renames)
+    if any(carried(stmt) - rows for stmt in tiles.body):
+        return None
+    loop.body = [*setup, *tiles.body]
+    tiles.body = [loop]
+    return [tiles]
+
+
 def _sink_lane_loop_into_branches(
     loop: ast.For,
     lane_var: str,
     uniform_names: set[str],
     rename_groups: Mapping[str, str],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
+    *,
+    sweep: bool = False,
 ) -> list[ast.AST] | None:
     """``loop`` moved into the branches of its final guard, or None.
 
-    The guard must hold a reduction marker.  A branch runs outside the loop,
+    The guard must hold a split marker.  A branch runs outside the loop,
     without the lane setup the loop body computes before the guard, when
     that setup is pure and the branch and the rest of the loop body read
     none of the loop's coordinates (its lane and the names computed from it,
@@ -3336,8 +3476,17 @@ def _sink_lane_loop_into_branches(
                 break
     if not loop.body or not isinstance(guard := loop.body[-1], ast.If):
         return None
-    if not any(_find_lane_reduce_call(node) is not None for node in ast.walk(guard)):
+    if not _contains_split_marker(guard, sweep=sweep):
         return None
+    if (
+        sweep
+        and isinstance(guard.test, ast.Name)
+        and getattr(guard, HELION_BLOCK_UNIFORM_ATTR, False)
+    ):
+        # The FX proof also covers a condition computed by a helper
+        # outside the lane loop (such as the modulo of a tile origin).
+        # _uniform_names_within still removes names the loop rebinds.
+        uniform_names = uniform_names | {guard.test.id}
     prefix = loop.body[:-1]
     # Every iteration runs the same branch. The store in a path without a
     # reduction reads the initial value, even if the other path reduces
@@ -3375,6 +3524,7 @@ def _sink_lane_loop_into_branches(
         uniform_names,
         rename_groups,
         unlooped=unlooped,
+        sweep=sweep,
         lane_setup=lane_setup,
         proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
     )
@@ -4036,6 +4186,15 @@ def _expression_type(value: ast.AST, known: Mapping[str, str]) -> str | None:
     if path == PERSISTENT_BRANCH_VEC_LOAD:
         # The last argument is the scalar load that the packet's lane stands for.
         return common(value.args[-1:])
+    if path == "cute.arch.atomic_cas":
+        # CAS returns the old element. It has two operands so is deliberately
+        # not a plain update for _atomic_pointer_and_value.
+        pointer = value.args[0]
+        if isinstance(pointer, ast.Attribute) and pointer.attr == "llvm_ptr":
+            pointer = pointer.value
+        return known.get(_pointer_root_name(pointer) or "") or common(
+            kw.value for kw in value.keywords if kw.arg in ("cmp", "val")
+        )
     if (atomic := _atomic_pointer_and_value(value)) is not None:
         # The value that the atomic found has the type of the one it brings.
         return common(atomic[1:])
@@ -4705,6 +4864,225 @@ def _stash_write(value: _KeptValue, fragment: str, lane_var: str) -> ast.AST:
 
 def _stash_read(value: _KeptValue, fragment: str, lane_var: str) -> ast.AST:
     return statement_from_string(f"{value.name} = {fragment}[{lane_var}]")
+
+
+def split_atomic_sweeps(
+    body: list[ast.AST],
+    renames: Mapping[str, str],
+    uniform_comparison: str | None,
+    *,
+    uniform_names: set[str] | None = None,
+) -> None:
+    """Finish a tile's updates before a dependent read.
+
+    Placement kept a lane-invariant load in the loop with the atomics
+    because a nested reduction or RNG comparison still needs that nest.
+    Cut the loop after each such update, including its vector lanes.
+    The second sweep keeps the original wrapper, its packet flushes and
+    the existing barrier before the read. For a gather whose index may
+    alias a store, split at the barrier just before the index load. Keep
+    both sweeps and that barrier together in the same branch or serial
+    tile, with one saved row per lane that crosses the barrier.
+    """
+
+    def marked() -> dict[ast.stmt, frozenset[str]]:
+        return {
+            stmt: lanes
+            for stmt in iter_statements(body)
+            if (lanes := getattr(stmt, ATOMIC_SWEEP_LANES, None))
+        }
+
+    pending = marked()
+    if not pending:
+        return
+
+    if uniform_names is not None and any(map(is_barrier, pending)):
+        # A gather inside a CTA-uniform branch may have to wait for
+        # stores by later rows. Give the branch its own lane loop so
+        # the wait can separate the sweeps inside that same branch.
+        body[:] = sink_lane_loops_into_uniform_branches(
+            body,
+            uniform_names=uniform_names,
+            rename_groups=renames,
+            sweep=True,
+        )
+        pending = marked()  # The lift clones the branch's statements.
+
+    rows = {name: name for name in _copied_rows(body)}
+    row_slots: dict[str, tuple[int, str]] = {}
+
+    def divide(
+        region: list[ast.AST],
+        tail: list[ast.stmt],
+        count: int,
+        slot: str,
+        fresh: Callable[[str], str],
+        decls: list[ast.stmt],
+    ) -> tuple[list[ast.AST], list[ast.stmt]]:
+        # Register assignments such as the lane index may be recomputed.
+        # Memory reads, like the seed of a random draw, must keep their
+        # original values even when the update also writes their tensor.
+        needed = _ordered_block_reads_writes(tail).reads_before_write
+        comparisons = {
+            i
+            for i, stmt in enumerate(region)
+            if isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == uniform_comparison
+        }
+        saved, replay = _values_to_keep(
+            region,
+            rows,
+            comparisons
+            | {
+                i
+                for i, stmt in enumerate(region)
+                if _tensor_accesses(stmt)[0]
+                or _has_impure_inline_asm(stmt)
+                or _contains_unduplicatable_op(stmt)
+            },
+            needed,
+            renames,
+            _tensors_by_name(region, renames),
+            (),
+        )
+        # A row is already a register array. Give each lane its own
+        # span of that array instead of saving the array in a scalar slot.
+        # The outermost split is visited first and covers any later cuts.
+        for value in saved:
+            if value.name in rows:
+                row_slots.setdefault(value.name, (count, slot))
+        saved = [value for value in saved if value.name not in rows]
+        types = _kept_value_types(saved, region, (), region, renames)
+        before: list[ast.AST] = []
+        second: list[ast.AST] = []
+        for index, stmt in enumerate(region):
+            before.append(stmt)
+            if index in replay:
+                second.append(deep_clone(stmt))
+            for value in saved:
+                if value.index != index:
+                    continue
+                dtype = "cutlass.Boolean" if index in comparisons else types[value]
+                fragment = fresh(f"{value.name}_lanes")
+                decls.append(
+                    statement_from_string(
+                        f"{fragment} = cute.make_rmem_tensor({count}, {dtype})"
+                    )
+                )
+                before.append(_stash_write(value, fragment, slot))
+                second.append(_stash_read(value, fragment, slot))
+        return before, cast("list[ast.stmt]", [*second, *tail])
+
+    def split(loop: ast.For, update: ast.stmt) -> list[ast.stmt]:
+        # Follow the lane and its vector wrapper. Recompute only scalar
+        # setup at the outer levels, leaving packet storage with its users.
+        levels: list[tuple[ast.For, list[ast.AST], int, str]] = []
+        count = 1
+        slot = ""
+        while True:
+            extent = _literal_lane_loop_extent(loop)
+            if not extent or not isinstance(loop.target, ast.Name):
+                raise exc.BackendUnsupported(
+                    "cute", "atomic sweep through a loop without a static lane extent"
+                )
+            slot = f"({slot} * {extent} + {loop.target.id})" if slot else loop.target.id
+            count *= extent
+            if update in loop.body:
+                break
+            child = next(
+                (
+                    stmt
+                    for stmt in loop.body
+                    if isinstance(stmt, ast.For)
+                    and update in iter_statements(stmt.body)
+                ),
+                None,
+            )
+            if child is None:
+                raise exc.BackendUnsupported(
+                    "cute", "atomic sweep across conditional control flow"
+                )
+            levels.append((loop, [*loop.body[: loop.body.index(child)]], count, slot))
+            loop = child
+        at = loop.body.index(update)
+        # A barrier that orders an aliased gather index belongs between
+        # sweeps, where it covers the last lane of every thread.
+        wait = is_barrier(update)
+        region: list[ast.AST] = [*loop.body[: at if wait else at + 1]]
+        tail = loop.body[at + 1 :]
+        # A packet store has a list per vector and a flush outside the
+        # vector loop. Collect its words in the sweep that flushes them.
+        # Evaluate the word at the original site like any other live-out.
+        fresh = _fresh_names(loop, renames)
+        initialized = {
+            name: stmt.value
+            for _, prefix, _, _ in levels
+            for stmt in prefix
+            if isinstance(stmt, ast.Assign) and (name := assigned_name(stmt))
+        }
+        appends: list[ast.stmt] = []
+        for i, stmt in enumerate(region):
+            if _appends_to_own_list(stmt, initialized):
+                assert isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                (word,) = stmt.value.args
+                name = fresh("packet_word")
+                region[i] = statement_from_string(f"{name} = {{word}}", word=word)
+                stmt.value.args = [ast.Name(id=name, ctx=ast.Load())]
+                appends.append(stmt)
+        tail = [*appends, *tail]
+        decls: list[ast.stmt] = []
+        before, loop.body = divide(region, tail, count, slot, fresh, decls)
+        first = _clone_lane_loop_with_body(loop, before)
+        for parent, prefix, count, slot in reversed(levels):
+            if _copied_rows(prefix):
+                # Placement lifted a snapshot and its wait out of the
+                # column loop. They still precede the stores of this row.
+                # Only the row coordinates repeat in the second sweep.
+                before, parent.body = divide(
+                    prefix, parent.body[len(prefix) :], count, slot, fresh, decls
+                )
+            else:
+                selected, _ = _backward_slice(
+                    prefix, set(ReadWrites.from_ast(first).reads), renames
+                )
+                before = [deep_clone(prefix[i]) for i in selected]
+            first = _clone_lane_loop_with_body(parent, [*before, first])
+        return [*decls, first, update] if wait else [*decls, first]
+
+    def visit(statements: list[ast.stmt]) -> None:
+        for node in list(statements):
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                updates = [
+                    stmt
+                    for stmt in iter_statements(node.body)
+                    if node.target.id in pending.get(stmt, ())
+                ]
+                if updates:
+                    # Split from the end. A read in the first sweep can
+                    # itself depend on an earlier set of atomics.
+                    update = updates[-1]
+                    pending.pop(update)
+                    delattr(update, ATOMIC_SWEEP_LANES)
+                    before = split(node, update)
+                    if pending:
+                        visit(before)
+                    at = statements.index(node)
+                    statements[at:at] = before
+            if isinstance(node, (ast.If, ast.For, ast.While)):
+                visit(node.body)
+                visit(node.orelse)
+
+    visit(cast("list[ast.stmt]", body))
+    if pending:
+        raise exc.BackendUnsupported(
+            "cute", "atomic sweep outside its owning lane loop"
+        )
+    if row_slots:
+        from .row_copies import expand_swept_rows
+
+        expand_swept_rows(body, row_slots)
 
 
 def _split_lane_loop_with_register_stash(
@@ -7490,6 +7868,8 @@ def _interchange_one_lane_loop(
         orelse=[],
         type_comment=None,
     )
+    if call := getattr(mb_loop, HELION_BARRIER_CONTROL_ATTR, None):
+        setattr(mb_loop_a, HELION_BARRIER_CONTROL_ATTR, call)
     nest_a: list[ast.AST] = [*prefix_invariant_a, mb_loop_a]
 
     # --- Nest B (grad_w): the original lane loop with markers reverted to their

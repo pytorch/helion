@@ -15639,8 +15639,7 @@ _MAKE_PTR_STORE = (
 )
 
 
-# The table of the load exemption (KNOWN_GAPS.md,
-# cute-load-behind-per-lane-atomics-reads-early-lanes): a per-lane branch that
+# A load deferred to the second sweep (split_atomic_sweeps): a per-lane branch that
 # writes ``buf`` (rows), then a lane-invariant load of one element of ``buf``.
 # The rule: the load is exempt only when every write to ``buf`` in the branch
 # is an atomic call; a plain store to ``buf`` beside them keeps the conflict,
@@ -15699,8 +15698,7 @@ def test_load_behind_atomics_is_exempt_only_where_atomics_alone_write(
 ) -> None:
     # Rule level, beside a nested reduction.  The element loaded (the first
     # lane's, which only the first lane writes, or the second lane's) does not
-    # decide: the check cannot tell them apart, and the exemption covers both
-    # (the entry lists the second).
+    # decide: both wait for the atomic sweep over every lane.
     branch = "\n".join(f"    {line}" for line in _EXEMPTION_WRITES[writes])
     source = (
         "acc = cutlass.Float32(0.0)\n"
@@ -15719,6 +15717,10 @@ def test_load_behind_atomics_is_exempt_only_where_atomics_alone_write(
     )
     if writes in _EXEMPT_WRITES:
         assert reason is None, reason
+        assert any(
+            getattr(stmt, lane_placement.ATOMIC_SWEEP_LANES, None) == {"lane_0"}
+            for stmt in body
+        )
     elif writes == "atomic_and_store_through_make_ptr":
         # Behind the placeholder the store writes every tensor: the first
         # conflict found is the nested reduction's load of ``x``.

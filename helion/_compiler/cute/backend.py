@@ -3107,6 +3107,12 @@ class CuteBackend(Backend):
 
         prepare_cute_collective_lane_loop_suppression(cg, graph)
         prepare_cute_simt_gemm_loads(cg, graph)
+        if gathers := graph.find_nodes(
+            op="call_function", target=torch.ops.aten.gather.default
+        ):
+            from .order_gathers import order_gathers
+
+            order_gathers(cg, gathers)
 
     def tile_loop_paths(
         self, fn: DeviceFunction
@@ -5216,9 +5222,8 @@ class CuteBackend(Backend):
                 # -2**31, rather than widening both operands to Int64, and
                 # uint32(0) == 2**32 is true. So does arithmetic: an Int64
                 # literal makes x_uint32 * 4294967295 an Int64 product.
-                # A kernel whose unsigned pointer-table members keep their
-                # signed words (``uses_unsigned_member_values``) keeps those
-                # words' uint32 literals as below.
+                # A kernel that computes on unsigned pointer-table members
+                # also wraps uint32 literals at comparisons.
                 member_values = (
                     dtype is torch.uint32
                     and cute_env_state(
@@ -6094,8 +6099,13 @@ class CuteBackend(Backend):
         from ..device_function import DeviceFunction
         from .cooperative_grid_init import empty_private_counter
 
-        if arg.name == DeviceFunction.current().cute_state.private_grid_init_arg:
+        fn = DeviceFunction.current()
+        if arg.name == fn.cute_state.private_grid_init_arg:
             return empty_private_counter(arg, host_str)
+        if cute_codegen_state(fn.codegen).reread_writers:
+            from .view_ops import standalone_reread_arg
+
+            return standalone_reread_arg(fn, arg, host_str)
         return host_str
 
     def grid_barrier_scratch_words(self, config: Config, joins: int) -> int:
@@ -7788,6 +7798,11 @@ class CuteBackend(Backend):
         from .lane_loops.root_passes import run_root_lane_passes
 
         run_root_lane_passes(codegen)
+        controls = cute_codegen_state(codegen).barrier_control
+        if controls is not None and controls.reads:
+            from .order_gathers import guard_barrier_inputs
+
+            guard_barrier_inputs(codegen, controls.reads)
         # The body is complete and the launch call is rendered next: the
         # kernel gets the arguments of the sums it computes for the host.
         reserve_device_partial_sums(codegen)

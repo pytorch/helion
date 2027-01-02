@@ -17,6 +17,7 @@ import helion
 from helion import exc
 from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -144,9 +145,11 @@ def _matmul(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _atomic(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+def _atomic(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor, like: torch.Tensor
+) -> torch.Tensor:
     for rows, columns, inner in hl.tile([x.size(0), y.size(1), x.size(1)]):
-        product = hl.dot(x[rows, inner], y[inner, columns], out_dtype=torch.uint8)
+        product = hl.dot(x[rows, inner], y[inner, columns], out_dtype=like.dtype)
         hl.atomic_add(out, [rows, columns], product)
     return out
 
@@ -235,14 +238,132 @@ def test_a_tile_of_many_lanes_a_thread_is_refused(kernel: Kernel) -> None:
 
 
 @pytest.mark.parametrize("operand", [torch.float32, torch.bfloat16, torch.float16])
-def test_an_atomic_converts_each_product_as_before(operand: torch.dtype) -> None:
-    """It adds the partial sums of the lanes (KNOWN_GAPS.md,
-    cute-atomic-converts-a-product-per-lane), of which -1.0 is no 255."""
-    x, y = torch.ones(32, 64, dtype=operand), torch.ones(64, 48, dtype=operand)
-    bound = cpu_bind(_atomic, (x, y, torch.zeros(32, 48).int()))
+def test_an_atomic_converts_a_negative_tile_sum_to_uint8(operand: torch.dtype) -> None:
+    args = _args(_atomic, (operand, torch.int32, torch.uint8), "cpu")
+    bound = cpu_bind(_atomic, args)
     code = bound.to_code(bound.config_spec.default_config())
-    assert "cutlass.Uint8(" in code
-    assert "cutlass.Uint8(cutlass.Int64(" not in code
+    assert "cutlass.Uint8(cutlass.Int64(dot_sum" in code
+
+
+_ATOMIC_CASES = [
+    (INT8, 1),
+    (INT8, 8),
+    (HALF_TOTAL, 8),
+    (FP32_TOTAL, 1),
+    (FP32_TOTAL, 32),
+    ((torch.float32, torch.int32, torch.uint8), 8),
+    ((torch.float32, torch.int32, torch.float32), 1),
+    ((torch.float32, torch.int32, torch.float32), 8),
+]
+
+
+@pytest.mark.parametrize(("dtypes", "threads"), _ATOMIC_CASES)
+def test_atomic_adds_one_converted_product_per_tile(
+    dtypes: tuple[torch.dtype, ...], threads: int
+) -> None:
+    x, y, start, like = _args(_atomic, dtypes, "cpu")
+    args = (x[:8], y[:, :8].contiguous(), start[:8, :8].contiguous(), like)
+    config = _tiles(threads)
+    if dtypes == HALF_TOTAL:
+        config = helion.Config(**config.config, loop_orders=[[2, 0, 1]])
+    code = cpu_bind(_atomic, args).to_code(config)
+    expected = _atomic_reference(*args)
+    run = execute_thread_program(code, args)
+    assert torch.equal(args[2], expected)
+    assert len(run.stored) == expected.numel()
+    assert all(len(values) == 2 for values in run.stored.values())
+
+
+def _atomic_reference(
+    x: torch.Tensor, y: torch.Tensor, start: torch.Tensor, like: torch.Tensor
+) -> torch.Tensor:
+    # The inputs are multiples of 1/64, so all partial sums are exact in fp32.
+    expected = start.clone()
+    for k in range(0, x.size(1), 32):
+        tile = x[:, k : k + 32].float() @ y[k : k + 32].float()
+        expected += tile.int().to(like.dtype).int()
+    return expected
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_atomic_keeps_linear_float_partials(dtype: torch.dtype) -> None:
+    x = torch.full((8, 64), 0.5)
+    y = torch.ones((64, 8))
+    out = torch.zeros((8, 8), dtype=dtype)
+    args = (x, y, out, torch.empty(1, dtype=dtype))
+    code = cpu_bind(_atomic, args).to_code(_tiles(1))
+    assert "dot_sum" not in code
+    run = execute_thread_program(code, args)
+    assert torch.equal(out, torch.full_like(out, 32))
+    assert all(len(values) == 64 for values in run.stored.values())
+
+
+def test_promoted_atomic_output_keeps_float_partials() -> None:
+    @helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        cute_promote_half_atomic_outputs=True,
+    )
+    def promoted(x, y):
+        out = torch.zeros((x.size(0), y.size(1)), device=x.device, dtype=torch.float16)
+        for rows, columns, inner in hl.tile([x.size(0), y.size(1), x.size(1)]):
+            product = hl.dot(x[rows, inner], y[inner, columns], out_dtype=torch.float32)
+            hl.atomic_add(out, [rows, columns], product)
+        return out
+
+    args = (torch.full((8, 64), 0.5), torch.ones((64, 8)))
+    code = cpu_bind(promoted, args).to_code(_tiles(1))
+    assert "dot_sum" not in code
+    run = execute_thread_program(code, args)
+    assert torch.equal(run.result, torch.full((8, 8), 32, dtype=torch.float16))
+    assert all(len(values) == 64 for values in run.stored.values())
+
+
+@pytest.mark.parametrize("operand", [torch.float32, torch.float64])
+def test_atomic_rounds_a_double_product_before_widening(operand: torch.dtype) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def add_rounded(x, y, out, like):
+        for rows, columns, inner in hl.tile([x.size(0), y.size(1), x.size(1)]):
+            product = hl.dot(x[rows, inner], y[inner, columns], out_dtype=torch.float64)
+            hl.atomic_add(out, [rows, columns], product.float().to(like.dtype))
+        return out
+
+    x = torch.zeros((8, 32))
+    x[:, 0] = 2**24
+    x[:, 1] = 1
+    out = torch.full((8, 8), -(2**24), dtype=torch.float64)
+    args = (x, torch.ones((32, 8)), out, torch.empty(1, dtype=operand))
+    code = cpu_bind(add_rounded, args).to_code(_tiles(1))
+    run = execute_thread_program(code, args)
+    assert torch.equal(out, torch.zeros_like(out))
+    assert all(len(values) == 1 for values in run.stored.values())
+
+
+def test_atomic_converts_a_double_sum_once() -> None:
+    out = torch.zeros((8, 8), dtype=torch.int32)
+    args = (
+        torch.full((8, 64), 0.5),
+        torch.ones((64, 8)),
+        out,
+        torch.empty(1, dtype=torch.float64),
+    )
+    code = cpu_bind(_atomic, args).to_code(_tiles(1))
+    run = execute_thread_program(code, args)
+    assert torch.equal(out, torch.full_like(out, 32))
+    assert all(len(values) == 2 for values in run.stored.values())
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(("dtypes", "threads"), _ATOMIC_CASES)
+def test_atomic_converts_the_whole_k_tile_on_device(
+    dtypes: tuple[torch.dtype, ...], threads: int
+) -> None:
+    args = _args(_atomic, dtypes, "cpu")
+    expected = _atomic_reference(*args)
+    actual = _run(_atomic, tuple(arg.to(DEVICE) for arg in args), _tiles(threads))
+    assert torch.equal(actual.cpu(), expected)
 
 
 def test_a_fragment_rounds_the_product_without_the_mma() -> None:

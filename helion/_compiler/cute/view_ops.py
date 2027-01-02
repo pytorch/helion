@@ -9,6 +9,7 @@ same eager timing as before.
 from __future__ import annotations
 
 import ast
+import inspect
 import math
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,7 @@ from ...language import _decorators
 from ...language import memory_ops
 from ...language._tracing_ops import _get_symnode
 from ...language._tracing_ops import _host_tensor
+from ...language._tracing_ops import _if
 from ...language._tracing_ops import _new_var
 from ...language.atomic_ops import ATOMIC_OPS
 from ...language.inline_asm_ops import inline_asm_elementwise
@@ -34,16 +36,24 @@ from ..compile_environment import CompileEnvironment
 from .dtypes import CUTLASS_DTYPE_NAME
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .handler_ops import promoted_stack_operands
+from .handler_ops import unsigned_word_numeric_expr
+from .state import cute_codegen_state
 from .target_facts import static_smem_budget
 from .tile_packing import refuse_packed_staging
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..aten_lowering import LoweringContext
+    from ..device_function import Argument
+    from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
+    from ..helper_function import CodegenInterface
     from ..inductor_lowering import CodegenState
+    from .cute_reshape import LeafResolver
 
 # Casts keep each thread's element in place; ``hl.split`` looks through them to
 # re-read the loaded tile.
@@ -103,6 +113,28 @@ def _may_write_loaded_tensor(
     )
 
 
+def nodes_run_by(
+    cg: GenerateAST, nodes: Iterable[torch.fx.Node]
+) -> Iterator[torch.fx.Node]:
+    """Visit the loops and branches reached by this config, in program order."""
+    from ..device_ir import control_flow_child_graph_ids
+
+    for node in nodes:
+        yield node
+        children = control_flow_child_graph_ids(node)
+        if node.target is _if:
+            taken = cg.device_function.constexpr_taken_graph_id(node)
+            if taken is not None:
+                children = (taken,)
+        for graph_id in children:
+            yield from nodes_run_by(cg, cg.get_graph(graph_id).graph.nodes)
+
+
+def _kernel_accesses(cg: GenerateAST) -> Iterator[torch.fx.Node]:
+    for root in cg.host_function.device_ir.root_ids:
+        yield from nodes_run_by(cg, cg.get_graph(root).graph.nodes)
+
+
 def _tensor_written_anywhere(cg: GenerateAST, load_node: torch.fx.Node) -> bool:
     """True unless no store or atomic in the kernel can target the loaded tensor.
 
@@ -118,10 +150,175 @@ def _tensor_written_anywhere(cg: GenerateAST, load_node: torch.fx.Node) -> bool:
     if not (isinstance(tensor, torch.fx.Node) and tensor.target is _host_tensor):
         return True
     return any(
-        _may_write_loaded_tensor(node, load_node)
-        for graph_info in cg.codegen_graphs
-        for node in graph_info.graph.nodes
+        _may_write_loaded_tensor(node, load_node) for node in _kernel_accesses(cg)
     )
+
+
+def record_rereads(cg: CodegenInterface, *loads: torch.fx.Node) -> None:
+    """Commit the alias checks only once a lowering emits these reads.
+
+    Matching a shape chain can fail on its last leaf. Similarly a matmul
+    can try several schedules before it chooses one. None of the other
+    candidates may require a copy or reject an overlapping launch.
+    """
+    from ..generate_ast import GenerateAST
+
+    if calls_are_checked(CompileEnvironment.current()):
+        return
+    assert isinstance(cg, GenerateAST)
+    for node in _kernel_accesses(cg):
+        if node.target is memory_ops.store or node.target in ATOMIC_OPS:
+            for load in loads:
+                if _may_write_loaded_tensor(node, load, no_call_is_asked):
+                    record_reread_writer(cg, load, node)
+
+
+def record_reread_writer(
+    cg: GenerateAST, load: torch.fx.Node, write: torch.fx.Node
+) -> None:
+    source, target = load.args[0], write.args[0]
+    assert isinstance(source, torch.fx.Node) and isinstance(target, torch.fx.Node)
+    writers = cute_codegen_state(cg).reread_writers
+    writers.setdefault(source.meta["val"], set()).add(target.meta["val"])
+
+
+def _reads_before_writes(
+    cg: GenerateAST, source: torch.Tensor, target: torch.Tensor
+) -> bool:
+    """Whether a private launch argument can supply every read of source.
+
+    A snapshot is valid for a read-only argument loaded before the
+    destination is touched. A load in a loop could observe the preceding
+    iteration's writes. Keep the disjointness check for such a pair.
+    """
+    from ..loop_dependency_checker import implicit_index_reads
+
+    def statements(nodes: Iterable[torch.fx.Node]) -> Iterator[torch.fx.Node]:
+        # A folded branch executes its statements once in their original
+        # order. A loop or a runtime choice stays a single conservative unit.
+        for node in nodes:
+            if node.target is _if:
+                taken = cg.device_function.constexpr_taken_graph_id(node)
+                if taken is not None:
+                    yield from statements(cg.get_graph(taken).graph.nodes)
+                    continue
+            yield node
+
+    # Only visit graphs that the selected config runs. Treat a loop as
+    # one operation: an input used throughout a read-only loop can still
+    # be copied ahead of a later write, but never across loop iterations.
+    read = written = False
+    for root in cg.host_function.device_ir.root_ids:
+        for statement in statements(cg.get_graph(root).graph.nodes):
+            reads_here = False
+            for node in nodes_run_by(cg, (statement,)):
+                if (
+                    node.target is memory_ops.load
+                    and _tensor_of(node.args[0]) is source
+                ):
+                    reads_here = True
+                if any(
+                    index is source
+                    for index in implicit_index_reads(node, cg.host_function)
+                ):
+                    reads_here = True
+                if node.target is memory_ops.store or node.target in ATOMIC_OPS:
+                    dest = _tensor_of(node.args[0])
+                    if (
+                        dest is None
+                        or dest.untyped_storage() is source.untyped_storage()
+                    ):
+                        return False
+                    if dest is target:
+                        written = True
+            if reads_here:
+                if written:
+                    return False
+                read = True
+    return read and written
+
+
+# This helper is emitted into the unversioned AOT module itself. It cannot
+# import the binding's runtime guards. Check the byte spans of the views,
+# including overlapping storages with different base pointers. Copy the
+# span as a flat buffer to preserve non-dense and zero strides.
+_REREAD_INPUT = """
+{apart_source}
+
+def {span}(tensor):
+    size = 1
+    dim = 0
+    for extent in tensor.shape:
+        if extent == 0:
+            return 0
+        size += (extent - 1) * tensor.stride(dim)
+        dim += 1
+    return size
+
+def {helper}(source, writers):
+    start = source.data_ptr()
+    size = {span}(source)
+    end = start + size * source.element_size()
+    snapshot = False
+    for dest, can_copy in writers:
+        other = dest.data_ptr()
+        if (source.device != dest.device or not size or not dest.numel()
+                or end <= other or other + {span}(dest) * dest.element_size() <= start):
+            continue
+        if start != other and {apart}(source, dest):
+            continue
+        if not can_copy:
+            from builtins import ValueError
+            raise ValueError("Tensor aliasing invalidates a CuTe standalone reread")
+        snapshot = True
+    if snapshot:
+        flat = source.detach().as_strided((size,), (1,))
+        return flat.clone().as_strided(source.shape, source.stride())
+    return source
+"""
+
+
+def standalone_reread_arg(fn: DeviceFunction, arg: Argument, host_str: str) -> str:
+    """Check just the launch operands that the device rereads.
+
+    Embed the binding's proof for views as well: interleaved columns of
+    one buffer can have overlapping byte spans and no common element.
+    """
+    from ..device_function import TensorArg
+    from ..runtime_tensor_guards import elements_lie_apart
+
+    writers = cute_codegen_state(fn.codegen).reread_writers
+    if not isinstance(arg, TensorArg) or arg.fake_value not in writers:
+        return host_str
+    source = arg.fake_value
+    checks = [
+        f"({other.host_str()}, {_reads_before_writes(fn.codegen, source, other.fake_value)})"
+        for other in fn.arguments
+        if isinstance(other, TensorArg) and other.fake_value in writers[source]
+    ]
+    if not checks:
+        return host_str
+    helper = fn.reserve_module_helper_name(
+        "_cute_reread_input", "_helion_reread_input", standalone_reread_arg
+    )
+    span = fn.reserve_module_helper_name(
+        "_cute_reread_span", "_helion_reread_span", standalone_reread_arg
+    )
+    apart = ast.parse(inspect.getsource(elements_lie_apart)).body[0]
+    assert isinstance(apart, ast.FunctionDef)
+    apart.name = fn.reserve_module_helper_name(
+        "_cute_reread_apart", "_helion_reread_apart", standalone_reread_arg
+    )
+    # A host function in the exported module can shadow a builtin.
+    imports = ast.parse("from builtins import divmod, max, reversed, sorted, sum, zip")
+    apart.body[1:1] = imports.body
+    fn.codegen.ensure_module_statements(
+        _REREAD_INPUT.format(
+            helper=helper, span=span, apart=apart.name, apart_source=ast.unparse(apart)
+        ),
+        generated_helpers=True,
+    )
+    return f"{helper}({host_str}, ({', '.join(checks)},))"
 
 
 def _tensor_written_until(
@@ -599,6 +796,13 @@ def no_call_is_asked(left: torch.Tensor, right: torch.Tensor) -> bool:
     return False
 
 
+def launch_storage_proof() -> Callable[[torch.Tensor, torch.Tensor], bool] | None:
+    env = CompileEnvironment.current()
+    if calls_are_checked(env) and not env.inputs_are_graph_buffers:
+        return None
+    return no_call_is_asked
+
+
 def _loaded_from_a_tensor_the_kernel_may_store_into(
     cg: GenerateAST, node: torch.fx.Node, *, calls_asked: bool
 ) -> bool:
@@ -1057,38 +1261,50 @@ def refuse_unlisted_forms(cg: object, *, scans: bool = False) -> None:
     raise _unlisted(form, _UNSIGNED_WARP_SCAN, at_its_own=at_its_own)
 
 
-def _split_leaf_expr(
-    ctx: LoweringContext,
-    node: torch.fx.Node,
-    flat_index: str,
-) -> ast.AST | None:
-    """Resolve a shape-chain leaf at ``flat_index`` by re-reading its load."""
+def shape_chain_rereader(
+    loads: set[torch.fx.Node], *, split_pair: bool
+) -> LeafResolver:
+    """Collect the loads of one attempted split or moved reshape.
+
+    The caller records them only if the whole chain resolves. A split
+    keeps the thread's own mask and follows only compiler-inserted copies.
+    A reshape stores the slot's element under that slot's own bounds.
+    """
     from ..device_ir import copied_tensor
+    from ..generate_ast import GenerateAST
     from .cute_reshape import _resolve_shape_chain_expr
     from .memory_ops import cute_reindexed_scalar_load_expr
 
-    if node.op != "call_function":
-        return None
-    if (tile := copied_tensor(node)) is not None:
-        # A loop changes the tile, or the one that it is a view of.
-        return _resolve_shape_chain_expr(ctx, tile, flat_index, _split_leaf_expr)
-    if node.target in _CAST_TARGETS:
-        source = node.args[0]
+    def leaf(
+        ctx: LoweringContext, node: torch.fx.Node, flat_index: str
+    ) -> ast.AST | None:
         value = node.meta.get("val")
-        if not isinstance(source, torch.fx.Node) or not isinstance(value, torch.Tensor):
+        if node.op != "call_function" or not isinstance(value, torch.Tensor):
             return None
-        inner = _split_leaf_expr(ctx, source, flat_index)
-        if inner is None:
-            return None
-        return _cast_reread(ctx, inner, source, value.dtype)
-    if node.target is memory_ops.load:
-        from ..generate_ast import GenerateAST
-
+        source = node.args[0] if node.args else None
+        if isinstance(source, torch.fx.Node):
+            if node.target is torch.ops.aten.clone.default and (
+                not split_pair or copied_tensor(node) is not None
+            ):
+                return _resolve_shape_chain_expr(ctx, source, flat_index, leaf)
+            if node.target in _CAST_TARGETS:
+                inner = (
+                    leaf(ctx, source, flat_index)
+                    if split_pair
+                    else _resolve_shape_chain_expr(ctx, source, flat_index, leaf)
+                )
+                if inner is None:
+                    return None
+                return _cast_reread(ctx, inner, source, value.dtype)
         assert isinstance(ctx.cg, GenerateAST)
-        if _tensor_written_anywhere(ctx.cg, node):
+        if node.target is not memory_ops.load or _tensor_written_anywhere(ctx.cg, node):
             return None
-        return cute_reindexed_scalar_load_expr(ctx.cg, node, flat_index)
-    return None
+        loads.add(node)
+        return cute_reindexed_scalar_load_expr(
+            ctx.cg, node, flat_index, keep_own_mask=split_pair
+        )
+
+    return leaf
 
 
 def _cast_reread(
@@ -1133,16 +1349,19 @@ def _fold_split_halves(
     from .cute_reshape import resolve_cute_shape_chain_value_at
 
     halves: list[ast.AST] = []
+    loads: set[torch.fx.Node] = set()
+    leaf = shape_chain_rereader(loads, split_pair=True)
     for minor in (0, 1):
         flat_index = _flat_index_from_coords(
             [*output_coords, f"cutlass.Int32({minor})"], input_shape
         )
         half = resolve_cute_shape_chain_value_at(
-            state, input_node, flat_index, leaf_resolver=_split_leaf_expr
+            state, input_node, flat_index, leaf_resolver=leaf
         )
         if half is None:
             return None
         halves.append(half)
+    record_rereads(state.codegen, *loads)
     return halves
 
 
@@ -1416,6 +1635,10 @@ def _(state: CodegenState) -> ast.AST:
     )
 
     def select(a: ast.AST, b: ast.AST) -> ast.AST:
+        # Both arms have the same logical dtype. Materialize that width
+        # even for a quotient in a promoted register beside a raw member.
+        a = unsigned_word_numeric_expr(a, output_val.dtype, state.device_function)
+        b = unsigned_word_numeric_expr(b, output_val.dtype, state.device_function)
         return expr_from_string(
             f"(({{a}}) if ({selector}) == cutlass.Int32(0) else ({{b}}))", a=a, b=b
         )

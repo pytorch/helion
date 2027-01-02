@@ -434,6 +434,7 @@ from .tcgen05_prologue import split_barrier_init_supported
 from .tensormap_fetch_window import fetch_window_elements
 from .tensormap_fetch_window import fetch_window_rows
 from .tensormap_fetch_window import row_shift_expr
+from .view_ops import record_rereads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -45463,6 +45464,7 @@ def codegen_cute_mma_direct_mm(
     acc_dtype_str = "cutlass.Float32"
     lhs_arg_name = df.tensor_arg(lhs_fake).name
     rhs_arg_name = df.tensor_arg(rhs_fake).name
+    record_rereads(cg, lhs_load, rhs_load)
 
     tiled_mma = df.new_var("direct_tiled_mma")
     thr_mma = df.new_var("direct_thr_mma")

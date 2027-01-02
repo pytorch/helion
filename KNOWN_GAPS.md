@@ -499,107 +499,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   launches each on a B200.
 - Pinned by: none.
 
-## cute-load-behind-per-lane-atomics-reads-early-lanes
-
-- Area: CuTe backend, a load after per-lane atomics on its tensor in a
-  tile body whose lane loop nest is kept whole (nested reduction or
-  `hl.rand` comparison).
-- What is wrong: The load stands inside the lane loop behind each lane's
-  atomic, so it reads the atomics of lanes up to its own, where the
-  program loads after every atomic of the tile. With `x` of 1024 x 32
-  (bfloat16, `x[i, j] = ((32 * i + j) * 7 + 3) % 9 - 4`), `count` of 32
-  (float32, `count[j] = j + 1`), static shapes,
-  `block_sizes=[1024, 16]`, `num_threads=[1, 4]`,
-  `cute_vector_widths=[1, 4]`,
-  `cute_lane_layouts=["strided", "blocked"]` and `cute_vloop_sink=True`
-
-  ```python
-  m, n = x.size()
-  out = torch.zeros(n, dtype=torch.float32, device=x.device)
-  block_m = hl.register_block_size(m)
-  block_n = hl.register_block_size(n)
-  for tile_n in hl.tile(n, block_size=block_n):
-      old = hl.atomic_add(
-          count, [tile_n], hl.full([tile_n], 1.0, dtype=torch.float32)
-      )
-      second = count[tile_n.id * block_n + 1]
-      acc = old * second
-      for tile_m in hl.tile(m, block_size=block_m):
-          acc += torch.sum(x[tile_m, tile_n].to(torch.float32), dim=0)
-      out[tile_n] = acc
-  return out
-  ```
-
-  on a CPU model of the launch 2 of 32 elements of `out` differ with the
-  threads in order (`out[0]` is 1.0 for 2.0) and 8 in reverse order. With
-  `cute_rng_stream="word0"`, `x` and `count` of 16 (float32,
-  `x[i] = i + 1`, `count[i] = 10 * i + 3`),
-  `seeds = torch.tensor([12345])`, `block_sizes=[8]` and
-  `num_threads=[1]`
-
-  ```python
-  out = torch.empty_like(x)
-  for tile in hl.tile(x.size(0)):
-      keep = hl.rand([tile], seed=seeds[0]) > 0.1
-      hl.atomic_add(count, [tile], 1.0)
-      c = count[tile.begin + 1]
-      out[tile] = keep.to(torch.float32) * x[tile] * c
-  return out
-  ```
-
-  `out[0]` is 13.0 for 14.0 and `out[8]` 837.0 for 846.0 on the model. A
-  load of the first lane's element is right in both kernels.
-- Since: on `main` before "[cutedsl] Fix reduction kernels that failed
-  to compile or gave wrong results (#4935)" for one layout: the kernel
-  above with one thread and all 16 columns as vector lanes
-  (`num_threads=[1, 1]`, `cute_vector_widths=[1, 16]`) compiles at
-  be339aaf5, and of the variants loading `count[tile_n.id * 16 + k]`
-  the 15 with `k > 0` are wrong on the model. #4935, which keeps the
-  barrier in the tile's lane loop beside the nested reduction, admitted
-  the layouts with several threads on the columns, the reproducer's
-  among them (refused at be339aaf5).
-- Why deferred: The load must run after every lane's atomic, a
-  redistribution of the nest that the pass expanding the placeholder
-  would have to build. A refusal by form alone refuses the right loads of
-  a first lane's element.
-- Pinned by: test/test_cute_vloop_sink.py,
-  `test_a_load_of_a_later_lanes_element_after_the_atomics_runs_per_lane`
-  (the atomic, the barrier and the load in one lane loop).
-
-## cute-atomic-converts-a-product-per-lane
-
-- Area: CuTe backend's scalar matmul, `hl.atomic_add` of a product in an
-  integer dtype that cannot hold its sum over K, with more K elements
-  than threads.
-- What is wrong: Each thread walks its share of the K tile in lanes, and
-  the atomic adds every lane's partial sum on its own
-  (`CuteAtomicLaneRoute.PER_LANE`). The partial sum takes the product's
-  dtype first, so it wraps or truncates once per lane instead of once per
-  tile.
-
-  ```
-  for rows, columns, inner in hl.tile([x.size(0), y.size(1), x.size(1)]):
-      hl.atomic_add(
-          out,
-          [rows, columns],
-          hl.dot(x[rows, inner], y[inner, columns], out_dtype=torch.int16),
-      )
-  ```
-
-  With operands of 32 x 64 and 64 x 48, `out` in int32 and K tiles of 32,
-  of 1,536 elements (GB300, `main` ebd2f0080), int8 operands of 64 to 127
-  give 906 wrong on 8 K threads, all on one and none on 32. With
-  `out_dtype=torch.int32` and operands in [-2, 2), bf16 gives 1,070,
-  1,359 and none, and fp32 gives 1,378 on 8 threads and on one. Results
-  are right while sums fit int16 or products are whole numbers.
-- Since: on `main` when the entry was added.
-- Why deferred: The route that completes the sum first
-  (`CuteAtomicLaneRoute.OWNED`) has no schedule for an atomic beside the
-  K lanes of a grid's tile and refuses the config. Sending these products
-  there refuses the default config, which is right while the sums fit.
-- Pinned by: `test_an_atomic_converts_each_product_as_before`
-  (test/test_cute_dot_out_dtype.py), the conversion of a partial sum to uint8.
-
 ## cute-held-pointer-store-touches-no-tensor
 
 - Area: CuTe lane-loop nest check (`_tensor_accesses` in
@@ -633,43 +532,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_a_store_through_a_pointer_bound_from_a_tensor_writes_that_tensor`
   (the `make_ptr` case placed as above) and
   `test_a_store_of_unknown_origin_writes_every_tensor_where_origin_main_kept_the_nest`.
-
-## cute-standalone-module-reads-again-behind-an-alias
-
-- Area: CuTe lowerings that read a loaded tensor again (`hl.split`,
-  reshape between threads, matmul K loop, a sort, a top-k and the serial
-  fallback of a scan), in the standalone ahead-of-time module where
-  `storage_facts_enforced` is false.
-- What is wrong: The first three ask `_tensor_written_anywhere`, which
-  treats two arguments as two memories where the binding proved it. A bound
-  kernel binds again for an aliased call, but the module checks no call and
-  runs the same code. A sort, a top-k and a scan do not use that proof in the
-  module (`_stores_before_reread`): they read their row again where only
-  another argument is stored to, and are refused where the row also needs a
-  copy.
-
-  ```
-  for rows in hl.tile(x.size(0)):  # x is n x 2
-      value = x[rows, :]
-      y[rows, :] = 0.0
-      left[rows], right[rows] = hl.split(value)
-  ```
-
-  Code generated under `without_storage_facts()` reads `x` again for both
-  halves, behind the store to `y`. Called with `y` for `x`, 1024 x 2
-  fp32, all 2,048 elements are wrong (`block_sizes=[8]`,
-  `num_threads=[8, 2]`, measured on GB300). With two memories they are
-  right.
-- Since: on `main` when the entry was added.
-- Why deferred: Without the binding's proof, a stored argument could alias the
-  load. Rejecting every config that rereads an operand would rule out many
-  working configs. Of 40 random configs of a 64 x 64 matmul, 9 in fp32 and 29
-  in int32 read an operand again. A sort that copies its row for each store to
-  another argument would be right on one thread only: nothing orders the copy
-  and the stores of other threads
-  (`cute-static-shapes-leave-overlapping-arguments-unordered`). A fix needs call
-  checks like `_standalone_validate_aliases`.
-- Pinned by: none.
 
 ## refused-cached-winner-outside-bound-autotune
 
@@ -6552,49 +6414,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   `test_a_table_scaled_value_of_rank_two_is_refused_by_its_plan_pin` (the
   fourth).
 
-## cute-gather-rereads-loaded-tiles
-
-- Area: CuTe `torch.gather`, where a store between its two operands changes
-  the first one's tensor and the second one has to stay behind it. It is
-  computed there from more than loads and pure ATen or tile operations (the
-  value of a loop, a branch or an atomic, `hl.full`, `hl.dot`), or loads
-  behind an operation that may write its tensor: a store into that tensor or
-  one that may share its memory (a kernel bound under a `torch.compile` trace
-  cannot tell), or any other effect.
-- What is wrong: The gather reads the source buffer again instead of the
-  tile that the kernel already loaded. It runs where memory holds what it
-  loads (`order_gathers.py`), and here is no such place. The kernel below
-  should return the saved tile's value 1 and returns the stored 0.
-
-  ```python
-  import torch
-  import helion
-  import helion.language as hl
-
-  @helion.kernel(
-      backend="cute", static_shapes=True, config=helion.Config(block_sizes=[1, 1])
-  )
-  def gather_after_write(x):
-      out = torch.empty_like(x)
-      for m, n in hl.tile(x.shape):
-          saved = x[m, n]
-          x[m, n] = saved - 1
-          out[m, n] = torch.gather(saved, 0, x[m, n])
-      return out
-
-  x = torch.ones((1, 1), device="cuda", dtype=torch.int64)
-  print(gather_after_write(x))
-  ```
-- Since: The kernel above returns `[[0]]` in the CPU model
-  (`helion/_testing/cute_thread_model.py`), on `18fd45b6e` and with
-  `order_gathers.py`.
-- Why deferred: Reusing the saved tile may require moving values between
-  threads. In eager PyTorch, save `snapshot = x.clone()` before the write
-  and gather from it outside the kernel. For tile-local indices,
-  [gather each tile separately](docs/backends.md#cute-dsl).
-- Pinned by: `test_no_load_passes_an_assembly` in
-  `test/test_cute_gathers_ahead_of_stores.py` (the order of the operations).
-
 ## linear-attention-delta-rule-bf16-backward
 
 - Area: backward of `helion.experimental.linear_attention` `DELTA_RULE`
@@ -7909,29 +7728,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   reproducer) and
   `test_poison_cached_device_memory_beside_an_expandable_segment` in
   `test/test_autotuner_accuracy.py`.
-
-## cute-raw-unsigned-member-joins-use-the-native-carrier
-
-- Area: CuTe pointer-table member loads with an explicit or implicit
-  bounds mask, and raw selections of signed and unsigned carriers.
-- What is wrong: CuTe DSL 4.8.1 loads the signed native register through
-  an unsigned byte or word pointer. Joining it with the unsigned fill of
-  an inactive lane raises `TYPE_UNSTABLE_JOIN`. With
-  `bank = hl.stacktensor_like(example, dev_ptrs[0])` in an 8-wide tile,
-  both `hl.load(bank, [tile], extra_mask=enabled[0])` and
-  `hl.join(bank[tile], example[tile])` fail on GB300 before any output is
-  written. A partial final tile or a runtime bound gives the same implicit
-  mask. A bound that `cute_proven_bounds` removes keeps the unmasked
-  behavior.
-- Since: both forms were refused on main e55a682f4 before the program
-  wrote its output, as they are on the numerical consumer correction.
-- Why deferred: restoring Uint8/Uint32 at the pointer read returned the
-  right bytes in a GB300 prototype. It also admits raw joins and selected
-  pointer copies, which need proof of member coordinates, destination and
-  write ownership.
-- Pinned by: the runtime-mask, proven-bound, and raw-member-selection
-  tests in `test/test_stack_tensor.py`, including an ordinary `hl.join`
-  arm and the unmasked member/quotient arm.
 
 ## torch-compile-drops-stack-tensor-stores
 
@@ -10204,6 +10000,18 @@ inputs with two seeds, six element layouts and three loop layouts.
   backend sets `orders_overlapping_inputs`, which CuTe does not. This
   walk places no `cute.arch.sync_threads()` between a store and a load
   through the other argument. A serial scan has its own check below.
+  For a gather from a saved load, `order_gathers.py` separately orders
+  intervening stores before index loads in the same graph and in
+  folded branches. It also follows branches whose condition is uniform
+  across the block for every launch. The check excludes indices loaded
+  in a child loop, divergent control flow and polling regions. An
+  enclosing branch or loop whose test or length can change under
+  unchecked aliasing also rules out the index wait. A loaded condition
+  or bound can require a separate launch check if it controls a barrier
+  after lane placement, including a release fence or the broadcast
+  of an atomic result. A fence outside the
+  branch or loop does not trigger that check, even in a persistent
+  grid loop. The check does not order the flag load itself.
   The first repro should return the negated `x` reversed.
   On a B200, 384 to 512 of 1024 elements were wrong in each of 20
   launches.

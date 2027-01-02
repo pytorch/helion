@@ -643,8 +643,8 @@ def apply_cluster_split(
     if cluster_split_races(strategy, block_id):
         return
     if _rereads_stored_tile(strategy, block_id):
-        # Refused, not declined: without the split, too, a gather reads what its kernel
-        # has stored since the load (KNOWN_GAPS.md, cute-gather-rereads-loaded-tiles).
+        # A private row copy can order the reads against this CTA's
+        # writes only. A peer CTA could already have overwritten its slice.
         raise exc.BackendUnsupported(
             "cute",
             "cute_cluster_n > 1 would split a tile that a scan, a sort or a "

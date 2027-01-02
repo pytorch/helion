@@ -603,13 +603,17 @@ def _emit_cute_owned_product_sum(
     loop_state: object,
     k_block_id: int,
     owner_lane: str,
+    atomic_sum: bool = False,
 ) -> str:
-    """Describe a complete serial-K and physical-thread product sum in fp32, int32 or
-    int64."""
+    """Describe a complete serial-K and physical-thread product sum.
+    The ordinary reduction for an atomic also supports fp64.
+    """
     from .lane_loops.markers import _lane_reduce_marker_expr
 
     backend = CompileEnvironment.current().backend
-    if value_dtype not in (torch.float32, torch.int32, torch.int64):
+    if value_dtype not in (torch.float32, torch.int32, torch.int64) and not (
+        atomic_sum and value_dtype is torch.float64
+    ):
         raise exc.BackendUnsupported(
             "cute", "staged matmul sum requires FP32, int32 or int64"
         )
@@ -649,7 +653,10 @@ def _emit_cute_owned_product_sum(
         group_lane_expr=lane_expr,
         group_count=group_count,
         owner_lane=owner_lane,
-        matmul_contribution=True,
+        # The staged matmul scheduler handles loop-carried accumulators
+        # and rescales. A product converted at the atomic is a plain
+        # reduction with a side effect in its lane-invariant tail.
+        matmul_contribution=not atomic_sum,
     )
 
 
@@ -1209,8 +1216,7 @@ def _emit_cute_matmul(
         )
     reduction_base_acc = acc
     product_lane: str | None = None
-    # An atomic adds the partial sum of each lane, not the whole sum.
-    adds_partial_sums = False
+    atomic_sum = False
     if loop_state is not None and k_block_id is not None:
         lane_vars = getattr(loop_state.strategy, "_lane_var_by_block", None)
         lane_var = lane_vars.get(k_block_id) if isinstance(lane_vars, dict) else None
@@ -1221,7 +1227,10 @@ def _emit_cute_matmul(
             # K really is split across this lane loop, so an atomic consumer
             # of the running sum would add every prefix of the contraction.
             atomic_route = cute_atomic_consumer_lane_route(
-                fx_node, is_acc_none=acc is None, get_graph=cg.get_graph
+                fx_node,
+                reduction_dtype=reduction_dtype,
+                is_acc_none=acc is None,
+                get_graph=cg.get_graph,
             )
             if atomic_route is CuteAtomicLaneRoute.PER_LANE:
                 # Every K lane adds its own partial, so the atomic varies
@@ -1234,17 +1243,15 @@ def _emit_cute_matmul(
                     cute_per_lane_atomic_consumer(fx_node), set()
                 ).add(lane_var)
                 lane_var = None
-                adds_partial_sums = True
-                if (
-                    lhs_dtype == rhs_dtype == torch.float32
-                    and out_dtype is not None
-                    and not out_dtype.is_floating_point
-                ):
-                    # An integer takes each fp32 product on its own rather than
-                    # each lane's sum, whose fraction depends on the lanes.
-                    product = cast_ast(product, out_dtype)
-                    reduction_dtype = out_dtype
             elif atomic_route is CuteAtomicLaneRoute.OWNED:
+                # Keep the staged schedule for half-precision products.
+                # A full-width product can narrow at the atomic itself.
+                atomic_sum = out_dtype not in (torch.float16, torch.bfloat16)
+                if atomic_sum and loop_state is cg.current_grid_state:
+                    # Grid lane loops are built after the body. Put K inside
+                    # the free axes so each output gets its own complete sum
+                    # even when the grid visits the K tiles first.
+                    loop_state.lane_loops.sort(key=lambda pair: pair[0] == lane_var)
                 product_lane = lane_var
                 lane_var = None
         # Keep the running sum when its inputs are independent of the owned
@@ -1374,6 +1381,7 @@ def _emit_cute_matmul(
                         loop_state=loop_state,
                         k_block_id=k_block_id,
                         owner_lane=product_lane,
+                        atomic_sum=atomic_sum,
                     )
                 ),
                 dce=True,
@@ -1412,10 +1420,5 @@ def _emit_cute_matmul(
         )
     if acc is None and out_dtype is not None and out_dtype != reduction_dtype:
         assert reduction_dtype is not None
-        product = (
-            # KNOWN_GAPS.md, cute-atomic-converts-a-product-per-lane.
-            cast_ast(product, out_dtype)
-            if adds_partial_sums
-            else cute_cast_from(product, out_dtype, reduction_dtype)
-        )
+        product = cute_cast_from(product, out_dtype, reduction_dtype)
     return product

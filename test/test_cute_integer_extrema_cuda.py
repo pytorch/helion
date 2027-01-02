@@ -805,18 +805,6 @@ def test_the_elements_of_an_unsigned_stack_tensor_shift_as_unsigned(
     values, other = unsigned_values(dtype)
     vectors = [values, other, values[::-1].copy()]
     kernel = unsigned_stack_halves
-    if dtype is not torch.uint64:
-        # Four vectors, and tiles of 8 of their 72 elements, so that no read
-        # of the stack tensor is masked: a masked load of a uint8 or uint32
-        # member that the kernel computes on does not compile (KNOWN_GAPS.md,
-        # cute-raw-unsigned-member-joins-use-the-native-carrier).
-        vectors.append(other[::-1].copy())
-        kernel = helion.kernel(
-            unsigned_stack_halves.fn,
-            backend="cute",
-            static_shapes=True,
-            config=helion.Config(block_sizes=[8]),
-        )
     held = [torch.from_numpy(vector).to(DEVICE) for vector in vectors]
     dev_ptrs = torch.as_tensor(
         [tensor.data_ptr() for tensor in held], device=DEVICE, dtype=torch.uint64
