@@ -18,6 +18,7 @@ from helion._testing.cute_fragment_kernels import anchored_gram
 from helion._testing.cute_fragment_kernels import chunk_cumsum
 from helion._testing.cute_fragment_kernels import fragment_config
 from helion._testing.cute_fragment_kernels import gram_inputs
+from helion._testing.cute_fragment_kernels import table_row_and_matrix
 from helion._testing.cute_fragment_kernels import varlen_anchored_gram
 from helion._testing.cute_fragment_kernels import varlen_contiguous_dim_windows
 from helion._testing.cute_fragment_kernels import varlen_contiguous_inputs
@@ -211,6 +212,20 @@ def test_a_root_without_a_second_load_has_no_batching(_cpu_only: None) -> None:
     assert BATCH not in spec._flat_fields()
     assert spec.cute_fragment_vector_io_root_ids
     assert VEC in spec._flat_fields()
+
+
+def test_register_loads_are_stored_by_their_threads(_cpu_only: None) -> None:
+    args = (torch.ones(16, 8), torch.arange(8), torch.ones(8, 8))
+    bound = cpu_bind(table_row_and_matrix, args)
+    config = fragment_config(
+        bound, block_sizes=[4], cute_fragment_register_loads=True, **{VEC: True}
+    )
+    code = bound.to_code(config)
+    assert "fragment_register_load" in code
+    assert re.search(r"\(out\.iterator .*\)\.store\(", code)
+    # The matrix still leaves in packets.
+    packets = r"fragment_packet\w*, cute\.make_tensor\(\(+(\w+)\.iterator"
+    assert re.findall(packets, code) == ["scaled"]
 
 
 def test_odd_rows_decline_the_packets(_cpu_only: None) -> None:

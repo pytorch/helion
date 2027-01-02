@@ -990,8 +990,12 @@ class FragmentMemoryEmitter(FragmentContext):
                 self.row_packet_lanes(
                     tensor, indices, values, shape, output.dtype, index_coordinates
                 )
-                if not warp_owned
-                and not register_owned
+                if not register_owned
+                # A thread has loaded one element, and would store it four times:
+                # ``fragment_packet[3] = cutlass.Float32(fragment_register_load)``.
+                # With a warp's value, the first warp would write the others' elements.
+                and node not in self.register_load_users
+                and node not in self.warp_result_nodes
                 and mask_value is None
                 and self.warp_producer_recorder is None
                 else None
@@ -1262,6 +1266,11 @@ class FragmentMemoryEmitter(FragmentContext):
             # One typed scalar per active lane, in the current lexical body.
             # The graph proof forbids remapping, carries and branch escapes.
             # Keep the ordinary atomic/store element loops and their barriers.
+            pending = [*node.users]
+            while pending:
+                if (user := pending.pop()) not in self.register_load_users:
+                    self.register_load_users.add(user)
+                    pending.extend(user.users)
             name = self.df.new_var("fragment_register_load")
             self.emit(f"{name} = {self.cast('0', output.dtype)}")
             branch = statement_from_string(

@@ -927,6 +927,8 @@ class FragmentContext:
                     "register snapshot root has no eligible immutable owner slots"
                 )
 
+        # What is computed from a load of ``cute_fragment_register_loads``, and its stores.
+        self.register_load_users: set[Node] = set()
         self.local_register_nodes: set[Node] = set()
         self.local_register_slot: str | None = None
         self.iteration_local_returns: frozenset[Node] = frozenset()

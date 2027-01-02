@@ -18,6 +18,8 @@ from helion._testing.cute_fragment_kernels import fragment_config
 from helion._testing.cute_fragment_kernels import shifted_matrix_io
 from helion._testing.cute_fragment_kernels import sibling_gathers
 from helion._testing.cute_fragment_kernels import singleton_tail_scan
+from helion._testing.cute_fragment_kernels import table_row_and_matrix
+from helion._testing.cute_fragment_kernels import tickets_of_warps
 from helion._testing.cute_fragment_kernels import varlen_anchored_gram
 from helion._testing.cute_fragment_kernels import varlen_contiguous_dim_windows
 from helion._testing.cute_fragment_kernels import varlen_contiguous_inputs
@@ -61,6 +63,39 @@ def test_fragment_packet_io_checks_launch_alignment(move: bool) -> None:
     torch.testing.assert_close(
         sums, view.reshape(5, 32, 4).sum(2).reshape(5, 2, 16).sum(1), rtol=0, atol=0
     )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_register_loads_are_not_stored_in_packets(dtype: torch.dtype) -> None:
+    # A packet held the element of one thread four (fp32) or eight (bf16) times.
+    x = torch.arange(128, device=DEVICE, dtype=dtype).view(16, 8)
+    columns = torch.arange(8, device=DEVICE).flip(0)
+    scale = torch.arange(64, device=DEVICE, dtype=dtype).view(8, 8)
+    bound = table_row_and_matrix.bind((x, columns, scale))
+    config = fragment_config(
+        bound, block_sizes=[4], cute_fragment_register_loads=True, **{VEC: True}
+    )
+    out, scaled = bound.compile_config(config)(x, columns, scale)
+    torch.testing.assert_close(out, x.flip(1) * 2, rtol=0, atol=0)
+    torch.testing.assert_close(scaled, (scale * 2).expand(16, 8, 8), rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("groups", [2, 4])
+def test_values_of_warps_are_not_stored_in_packets(groups: int) -> None:
+    # The first warp wrote all packets, each element with its own ticket.
+    x = (torch.arange(64 * groups, device=DEVICE) % 3 + 1).int().view(2, 32 * groups)
+    counter = torch.full((2,), 1000, dtype=torch.int32, device=DEVICE)
+    bound = tickets_of_warps.bind((x, counter))
+    config = fragment_config(
+        bound, cute_fragment_threads=128, cute_fragment_warp_results=True, **{VEC: True}
+    )
+    tickets, starts, _ = bound.compile_config(config)(x, counter)
+    expected = (tickets[:, :, None] + torch.arange(32, device=DEVICE)).flatten(1)
+    torch.testing.assert_close(starts, expected.float(), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
