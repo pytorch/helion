@@ -1851,6 +1851,9 @@ class CuteTcgen05SearchPlan:
     # The bytes from one row of A, and of B, to the next in the direction in which its
     # elements are contiguous (``None`` where the strides are not known).
     operand_row_bytes: tuple[int | None, int | None] = (None, None)
+    # The widest step of a K loop over the elements of one head, where a search has wider
+    # ones than the default (``cute_mma.hier_k_steps``).
+    widest_step: int = 0
     # ``_pairs_clip``, and the most rows of a tile where the kernel's pairs do not.
     pairs_clip: bool = False
     unclipped_max_m: int = TCGEN05_TWO_CTA_BLOCK_M
@@ -3173,6 +3176,7 @@ def enable_cute_tcgen05_search(
     spec.tcgen05.search_enabled = True
     spec.tcgen05.epilogue_operands = "other" if radix_store else epilogue_operands
     spec.tcgen05.operand_row_bytes = plan.operand_row_bytes
+    spec.tcgen05.widest_step = plan.widest_step
     spec.tcgen05.dual_b_count = dual_b_count
     spec.tcgen05.dual_b_shared_rhs = dual_b_shared_rhs
     spec.tcgen05.dual_b_has_preact = dual_b_has_preact

@@ -1633,17 +1633,17 @@ def test_hier_k_head_merge_fwd_and_wgrad_cuda() -> None:
         ref = o_flat @ (w.T if layout == "nk" else w)
         torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
 
-    # 1b. Padded inner-K D=80 forward (exact_bk=16 < 32): execute both bk=64
-    #     (k_in_tiles=2, k % 2 / k // 2 split) and bk=128 (k_in_tiles=1, box
-    #     wider than k_in) with hardware TMA OOB zero-fill past D=80.
-    o80 = torch.randn(
-        (2, 4, 128, 80), dtype=torch.bfloat16, device=DEVICE, generator=gen
-    ) / math.sqrt(4 * 80)
-    w80 = torch.randn((256, 320), dtype=torch.bfloat16, device=DEVICE, generator=gen)
-    bk80 = _hm_nk.bind((o80, w80))
-    ref80 = o80.transpose(1, 2).reshape(2, 128, 320) @ w80.T
-    for bk_k, expect_tok in ((64, "% cutlass.Int32(2)"), (128, "tma_gA[None, 0,")):
-        cfg80 = helion.Config(
+    # 1b. Padded inner K of heads of 80 and 96, whose largest divisors are 16 and 32:
+    #     execute both bk=64 (k_in_tiles=2, k % 2 / k // 2 split) and bk=128
+    #     (k_in_tiles=1, box wider than k_in) with hardware TMA OOB zero-fill past D.
+    for d, bk_k in ((80, 64), (80, 128), (96, 64), (96, 128)):
+        o = torch.randn(
+            (2, 4, 128, d), dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ) / math.sqrt(4 * d)
+        w = torch.randn(
+            (256, 4 * d), dtype=torch.bfloat16, device=DEVICE, generator=gen
+        )
+        padded = helion.Config(
             block_sizes=[128, 128, bk_k],
             pid_type="persistent_blocked",
             tcgen05_cluster_m=2,
@@ -1651,11 +1651,26 @@ def test_hier_k_head_merge_fwd_and_wgrad_cuda() -> None:
             tcgen05_ab_stages=4,
             tcgen05_c_stages=2,
         )
-        code80 = bk80.to_triton_code(cfg80)
-        assert "'padded': True" in code80
-        assert expect_tok in code80
-        got80 = bk80.compile_config(cfg80, allow_print=False)(o80, w80)
-        torch.testing.assert_close(got80.float(), ref80.float(), atol=2e-2, rtol=2e-2)
+        bk = _hm_nk.bind((o, w))
+        code = bk.to_triton_code(padded)
+        assert "'padded': True" in code
+        assert {64: "% cutlass.Int32(2)", 128: "tma_gA[None, 0,"}[bk_k] in code
+        got = bk.compile_config(padded, allow_print=False)(o, w)
+        ref = o.transpose(1, 2).reshape(2, 128, 4 * d) @ w.T
+        torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+    # 1c. The last tiles of 16 matrices of 200 x 300 are partial, in such a step as well.
+    o = torch.randn(
+        (16, 4, 200, 96), dtype=torch.bfloat16, device=DEVICE, generator=gen
+    )
+    w = torch.randn((300, 4 * 96), dtype=torch.bfloat16, device=DEVICE, generator=gen)
+    o /= math.sqrt(4 * 96)
+    bk = _hm_nk.bind((o, w))
+    partial = helion.Config(block_sizes=[64, 128, 64], pid_type="flat")
+    assert "'padded': True" in bk.to_triton_code(partial)
+    got = bk.compile_config(partial, allow_print=False)(o, w)
+    ref = o.transpose(1, 2).reshape(16, 200, 4 * 96) @ w.T
+    torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
 
     # 2. wgrad with mid-batch output dw[tile_n, tile_h.begin, tile_d]: whole TMA
     #    store (D=64), partial SIMT edge store (D=80), and H=128 >= bm with

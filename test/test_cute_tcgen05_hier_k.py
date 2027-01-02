@@ -24,6 +24,24 @@ pytestmark = pytest.mark.cpu_only
 
 
 @helion.kernel(static_shapes=True)
+def _head_merge_mm_of_128_rows(o: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    b, h, s, d = o.size()
+    n = w.size(0)
+    h = hl.specialize(h)
+    w3 = w.view(n, h, d)
+    out = torch.empty([b, s, n], dtype=o.dtype, device=o.device)
+    for tile_b, tile_s, tile_n in hl.tile([b, s, n], block_size=[1, 128, None]):
+        acc = hl.zeros([tile_s, tile_n], dtype=torch.float32)
+        for hh in hl.grid(h):
+            for tile_d in hl.tile(d):
+                acc = torch.addmm(
+                    acc, o[tile_b.begin, hh, tile_s, tile_d], w3[tile_n, hh, tile_d].T
+                )
+        out[tile_b.begin, tile_s, tile_n] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True)
 def _head_merge_mm_nk(o: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     b, h, s, d = o.size()
     n = w.size(0)
@@ -505,7 +523,7 @@ class TestCuteTcgen05HierK(TestCase):
                 baked=True,
             )
 
-    def test_hier_k_bk_clamped_and_non_divisible_declined(self) -> None:
+    def test_a_search_has_steps_of_k_that_end_past_a_head(self) -> None:
         o = torch.empty((8, 16, 1024, 96), dtype=torch.bfloat16)
         w = torch.empty((1536, 1536), dtype=torch.bfloat16)
         with (
@@ -527,19 +545,50 @@ class TestCuteTcgen05HierK(TestCase):
                     for s in seeds
                 )
             )
-            bad = helion.Config(
+            # The default divides a head. TMA fills the end of a wider step with zeros,
+            # and the search has the same tiles on those, too.
+            default = bk.config_spec.default_config()
+            self.assertEqual(default.config["block_sizes"][-1], 32)
+            self.assertEqual(bk.config_spec.block_sizes[-1].max_size, 128)
+            steps = {
+                s.config["block_sizes"][-1]
+                for s in seeds
+                if s.config.get("block_sizes", [])[:2] == [256, 256]
+            }
+            self.assertEqual(steps, {32, 64, 128})
+            # Ranked a second time, the seeds come from the steps of the default again.
+            ranked = list(bk.config_spec.compiler_seed_configs)
+            bk._rank_compiler_seeds_again((o, w))
+            self.assertEqual(bk.config_spec.compiler_seed_configs, ranked)
+            padded = helion.Config(
                 block_sizes=[128, 128, 64],
                 pid_type="flat",
                 tcgen05_cluster_m=1,
                 tcgen05_ab_stages=2,
             )
-            # No TMA box covers the 96 columns of a head in tiles of 64. The
-            # scalar dot adds them, with a mask past the last one.
-            code = bk.to_triton_code(bad)
-            self.assertNotIn("tcgen05_warp_idx", code)
-            self.assertIn("mask_4 = indices_4 < 96", code)
+            self.assertIn("tcgen05_warp_idx", bk.to_triton_code(padded))
+            # No seed gives way to one with a wider step.
+            o16 = torch.empty((1, 8, 32, 32), dtype=torch.float16)
+            w16 = torch.empty((256, 256), dtype=torch.float16)
+            seeds = cpu_bind(_head_merge_mm_nk, (o16, w16)).config_spec
+            with mock.patch(
+                "helion._compiler.cute.tcgen05_config.surface.widen_steps_of_heads",
+                return_value=False,
+            ):
+                narrow = cpu_bind(_head_merge_mm_nk, (o16, w16)).config_spec
+            self.assertEqual(
+                {32},
+                {c.config["block_sizes"][-1] for c in narrow.compiler_seed_configs},
+            )
+            for seed in narrow.compiler_seed_configs:
+                self.assertIn(seed, seeds.compiler_seed_configs)
+            # A config has no block for the rows that this kernel fixes.
+            fixed = cpu_bind(_head_merge_mm_of_128_rows, (o, w)).config_spec
+            sizes = [c.config["block_sizes"] for c in fixed.compiler_seed_configs]
+            self.assertEqual({len(blocks) for blocks in sizes}, {2})
+            self.assertEqual({blocks[1] for blocks in sizes}, {32, 64, 128})
 
-        # FP8 e4m3 has mma_k=32; K_in=48 yields max_hier_bk=16 < mma_k and
+        # FP8 e4m3 has mma_k=32; K_in=48 has steps of 16 at most, < mma_k, and
         # cleanly declines tcgen05 search rather than producing max < min.
         o_fp8 = torch.empty((2, 8, 256, 48), dtype=torch.float8_e4m3fn)
         w_fp8 = torch.empty((256, 384), dtype=torch.float8_e4m3fn)

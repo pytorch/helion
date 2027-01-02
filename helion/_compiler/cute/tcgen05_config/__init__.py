@@ -280,6 +280,11 @@ class CuteTcgen05Config:
         self.epilogue_operands: Literal["none", "vectors", "other"] = "other"
         # From one row of A, and of B, to the next (``CuteTcgen05SearchPlan``).
         self.operand_row_bytes: tuple[int | None, int | None] = (None, None)
+        # The widest step of a K loop over one head (``CuteTcgen05SearchPlan``), and the
+        # ``max_size`` and ``default_size`` of its block for the default config, where a
+        # search has wider ones (``widen_steps_of_heads``).
+        self.widest_step = 0
+        self.narrow_steps: tuple[int, int | None] | None = None
         # Whether one CTA's persistent program may take tiles that do not divide M, N or
         # K of the product (``facts.one_cta_clips``).
         self.one_cta_clips = False
