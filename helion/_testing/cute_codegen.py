@@ -467,12 +467,16 @@ def with_index_type(
 
 
 def multi_shape_fingerprint(
-    bound_kernel: BoundKernel[Any],
+    bound_kernel: BoundKernel[Any], *beside: BoundKernel[Any]
 ) -> tuple[tuple[str | int, ...], ...]:
-    """What ``Kernel.autotune_multi`` compares of two bindings without overrides."""
-    spec = bound_kernel.config_spec
-    optional = spec.search_surface.multi_shape_optional_fields(spec)
-    return tuple(row for row in spec.structural_fingerprint() if row[0] not in optional)
+    """What ``Kernel.autotune_multi`` compares of ``bound_kernel`` in a search with the
+    bindings ``beside`` it, without overrides."""
+    optional: set[str] = set()
+    for bound in (bound_kernel, *beside):
+        spec = bound.config_spec
+        optional |= spec.search_surface.multi_shape_optional_fields(spec)
+    fingerprint = bound_kernel.config_spec.structural_fingerprint()
+    return tuple(row for row in fingerprint if row[0] not in optional)
 
 
 def cpu_bind_in_outer_trace(

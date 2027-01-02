@@ -227,6 +227,10 @@ CUTE_COLLECTIVE_KEYS: tuple[str, ...] = (
     "cute_gathered_mma_n",
     "cute_gathered_mma_stages",
 )
+# The sums that a thread holds back of each relaxed ``hl.atomic_add``
+# (``atomic_add_slots.py``).
+ATOMIC_ADD_SLOTS_KEY = "cute_atomic_add_slots"
+ATOMIC_ADD_SLOTS_CHOICES: tuple[int, ...] = (0, 2, 4, 8)
 # Lowering choices of the SIMT path (store policy, divisions, recurrences,
 # lane-loop schedule, PDL, prefetch), normalized to implicit defaults.
 CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
@@ -319,6 +323,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_pdl_detach",
     "cute_warp_aggregated_atomics",
     "cute_privatize_atomics",
+    ATOMIC_ADD_SLOTS_KEY,
     "cute_packet_prefetch",
     "cute_wide_packet_hints",
     "cute_scalar_load_hints",

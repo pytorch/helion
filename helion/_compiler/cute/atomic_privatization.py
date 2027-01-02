@@ -121,11 +121,13 @@ _PRIVATE_DTYPES: dict[torch.dtype, _PrivateDtype] = {
 }
 
 
-def privatizable_atomic_targets(
+def added_storages(
     env: CompileEnvironment, device_ir: DeviceIR, *, allow_unbound: bool = False
-) -> frozenset[int]:
-    """The storages (``id(tensor.untyped_storage())``) whose atomics
-    ``cute_privatize_atomics`` privatizes.
+) -> dict[int, tuple[torch.Tensor, ...]]:
+    """The storages (``id(tensor.untyped_storage())``) that the kernel does
+    nothing else with than relaxed atomic adds whose results it drops, each with
+    the kernel's views of it.  Nobody can tell when such an add reaches global
+    memory, as long as it does by the kernel's end.
 
     A target is disjoint from another tensor of the kernel by the kernel's
     storage rule (``tensors_have_proven_disjoint_storage``): a host
@@ -134,7 +136,7 @@ def privatizable_atomic_targets(
     binding, before the fact is recorded: it reads the fact off the
     arguments the key is built from; codegen keeps the recorded one.  The
     views of one storage must share a dtype: an int32 add and an fp32 add to
-    the same bits do not commute, so copies of the two flushed in either
+    the same bits do not commute, so sums of the two added in either
     order need not give what the global atomics do.  A kernel with an
     operation that orders memory for another observer (``_orders_memory``),
     or an access through a stack tensor's pointers, which may name any
@@ -147,7 +149,7 @@ def privatizable_atomic_targets(
     from ..loop_dependency_checker import reaches_through_pointers
 
     if env.config_spec.matmul_facts or len(device_ir.phases) > 1:
-        return frozenset()
+        return {}
     views: dict[int, dict[int, torch.Tensor]] = {}
     added: set[int] = set()
     rejected: set[int] = set()
@@ -158,7 +160,7 @@ def privatizable_atomic_targets(
                 and node.target in _MEMORY_OPS
                 and reaches_through_pointers(node.args[0])
             ):
-                return frozenset()
+                return {}
             if (
                 node.op != "call_function"
                 or node.target is not _tracing_ops._host_tensor
@@ -169,33 +171,40 @@ def privatizable_atomic_targets(
                 continue
             key = id(value.untyped_storage())
             views.setdefault(key, {})[id(value)] = value
-            if not _privatizable_shape(value) or not all(
-                _privatizable_use(user, node) for user in node.users
-            ):
+            if not all(_drops_its_add(user, node) for user in node.users):
                 rejected.add(key)
             elif node.users:
                 added.add(key)
+    first = {key: next(iter(group.values())) for key, group in views.items()}
+    return {
+        key: tuple(group.values())
+        for key, group in views.items()
+        if key in added
+        and key not in rejected
+        and len({view.dtype for view in group.values()}) == 1
+        and all(
+            tensors_have_proven_disjoint_storage(
+                env, first[key], other, allow_unbound=allow_unbound
+            )
+            for other_key, other in first.items()
+            if other_key != key
+        )
+    }
+
+
+def privatizable_atomic_targets(
+    env: CompileEnvironment, device_ir: DeviceIR, *, allow_unbound: bool = False
+) -> frozenset[int]:
+    """The storages whose atomics ``cute_privatize_atomics`` privatizes: those of
+    ``added_storages`` whose copies fit."""
     targets: set[int] = set()
     budget = PRIVATE_MAX_BYTES
-    for key, group in views.items():
-        if key not in added or key in rejected:
+    added = added_storages(env, device_ir, allow_unbound=allow_unbound)
+    for key, views in added.items():
+        if not all(map(_privatizable_shape, views)):
             continue
-        size = sum(view.numel() * view.element_size() for view in group.values())
-        target = next(iter(group.values()))
-        if (
-            size > budget
-            or len({view.dtype for view in group.values()}) > 1
-            or not all(
-                tensors_have_proven_disjoint_storage(
-                    env,
-                    target,
-                    next(iter(other.values())),
-                    allow_unbound=allow_unbound,
-                )
-                for other_key, other in views.items()
-                if other_key != key
-            )
-        ):
+        size = sum(view.numel() * view.element_size() for view in views)
+        if size > budget:
             continue
         budget -= size
         targets.add(key)
@@ -236,7 +245,7 @@ def _privatizable_shape(value: torch.Tensor) -> bool:
     )
 
 
-def _privatizable_use(user: torch.fx.Node, node: torch.fx.Node) -> bool:
+def _drops_its_add(user: torch.fx.Node, node: torch.fx.Node) -> bool:
     return bool(
         plain_relaxed_atomic_add(user)
         and user.args[0] is node

@@ -925,6 +925,8 @@ def _unroll_seeds(bound: Any) -> list[dict[str, Any]]:
         config.config
         for config in bound.config_spec.compiler_seed_configs
         if config.config.get("cute_lane_unroll", 1) > 1
+        # (The seed of ``CuteAtomicAddSlotsHeuristic`` is not for the scan.)
+        and "cute_atomic_add_slots" not in config.config
     ]
 
 

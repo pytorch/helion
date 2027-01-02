@@ -317,6 +317,7 @@ class Config(Mapping[str, object]):
         cute_pdl_detach: bool | None = None,
         cute_warp_aggregated_atomics: bool | None = None,
         cute_privatize_atomics: bool | None = None,
+        cute_atomic_add_slots: int | None = None,
         cute_packet_prefetch: int | None = None,
         cute_reduction_pipeline_depth: int | None = None,
         cute_reduction_row_values: CuteReductionRowValuesLiteral | None = None,
@@ -1773,6 +1774,22 @@ class Config(Mapping[str, object]):
                 ``hl.barrier()``, an atomic that is not relaxed, asm not
                 declared pure, an access through a stack tensor
                 (``hl.stacktensor_like``) or a remote copy or barrier.
+            cute_atomic_add_slots: Registers in which a thread adds up its relaxed
+                ``hl.atomic_add`` updates to the same elements, and adds each sum
+                to the tensor once: 2, 4 or 8 sums for each ``hl.atomic_add``, or
+                0 (the default) for none. For kernels that add many rows to a few
+                rows of a table, picked by loaded indices. This changes the order
+                of floating-point additions, and a bf16 tensor gets one rounding
+                for each sum. Offered only for tensors that the kernel touches
+                only through such adds (their results unused), proven not to alias
+                its other tensors, in kernels without a matmul, ``hl.barrier()``,
+                an atomic that is not relaxed, asm not declared pure, an access
+                through a stack tensor or a remote copy or barrier. A call
+                that leaves no such tensor, as one that passes the memory of the
+                only one as another argument, too, refuses a config that sets
+                it. A thread's sum can overflow where the single adds do not, as
+                2e38 twice to an fp32 element that holds -3e38; fp16 tensors,
+                whose numbers end at 65504, have none.
             cute_packet_prefetch: Prefetch 2, 4, or 8 independent vector packets
                 in a proved complete tile; 0 (the default) keeps the original order.
                 Requires cute_proven_bounds and storage-disjointness proof.
@@ -2013,6 +2030,7 @@ class Config(Mapping[str, object]):
             "cute_pdl_detach": cute_pdl_detach,
             "cute_warp_aggregated_atomics": cute_warp_aggregated_atomics,
             "cute_privatize_atomics": cute_privatize_atomics,
+            "cute_atomic_add_slots": cute_atomic_add_slots,
             "cute_packet_prefetch": cute_packet_prefetch,
             "cute_reduction_pipeline_depth": cute_reduction_pipeline_depth,
             "cute_reduction_row_values": cute_reduction_row_values,
@@ -2437,6 +2455,10 @@ class Config(Mapping[str, object]):
             "CuteAffineScanScheduleLiteral",
             self.config.get("cute_affine_scan_schedule", "ordinary"),
         )
+
+    @property
+    def cute_atomic_add_slots(self) -> int:
+        return cast("int", self.config.get("cute_atomic_add_slots", 0))
 
     @property
     def cute_packet_prefetch(self) -> int:
