@@ -80,6 +80,7 @@ from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import constexpr_v_loop
+from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import names_written
 from ._ast_pass_utils import tensor_roots_may_alias
@@ -1796,7 +1797,19 @@ def _try_hoist_one_vloop(
             f"for {target_text} in {iter_text}:\n    pass"
         ).body[0]
         assert isinstance(new_vloop_template, ast.For)
-        new_vloop_template.body = vloop_body
+        # Each loop has copies of its own: the passes behind this one rewrite statements in
+        # place.  With the same objects in two loops ``merge_literal_offset_loads`` made
+        #     for vec_lane_1 in cutlass.range_constexpr(4):
+        #         _helion_literal_vec_1 = cute.arch.load(x.iterator + ... + indices_1 * ...)
+        #         load = cutlass.Uint32(_helion_literal_vec_1[0]).bitcast(cutlass.Float32)
+        #         load_1 = cutlass.Uint32(_helion_literal_vec_1[1]).bitcast(cutlass.Float32)
+        #         _helion_vfold_acc_0 = _helion_vfold_acc_0 + cutlass.Float32(load + load_1)
+        #     for vec_lane_1 in cutlass.range_constexpr(4):
+        #         load = cutlass.Uint32(_helion_literal_vec_1[0]).bitcast(cutlass.Float32)
+        #         load_1 = cutlass.Uint32(_helion_literal_vec_1[1]).bitcast(cutlass.Float32)
+        #         _helion_vfold_acc_1 = cute.arch.fmax(_helion_vfold_acc_1, ...)
+        # and every lane of the second one got the elements of lane 3.
+        new_vloop_template.body = [deep_clone(stmt) for stmt in vloop_body]
         ast.copy_location(new_vloop_template, vloop)
         ast.fix_missing_locations(new_vloop_template)
         new_stmts.append(new_vloop_template)

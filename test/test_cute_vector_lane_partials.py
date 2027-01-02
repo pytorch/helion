@@ -2954,6 +2954,53 @@ def test_cuda_tile_stored_between_a_max_and_a_sum_apart_matches_eager() -> None:
     torch.testing.assert_close(row_sum, x.sum(-1), rtol=1e-5, atol=1e-4)
 
 
+@helion.kernel(backend="cute", static_shapes=True, config=_STORED_BETWEEN_CONFIG)
+def _sum_and_maximum_of_neighbors(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, n, _ = x.shape
+    row_sum = torch.empty([m], dtype=torch.float32, device=x.device)
+    row_max = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        total = hl.zeros([tile_m], dtype=torch.float32)
+        top = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n, 0] + x[tile_m, tile_n, 1]
+            v = v + x[tile_m, tile_n, 2] + x[tile_m, tile_n, 3]
+            total = total + torch.sum(v, dim=-1)
+            top = torch.maximum(top, torch.amax(v, dim=-1))
+        row_sum[tile_m] = total
+        row_max[tile_m] = top
+    return row_sum, row_max
+
+
+def test_each_fold_loop_loads_the_packet_of_its_lane() -> None:
+    """``merge_literal_offset_loads`` makes one load of the four elements, in
+    place.  While the two loops held the same statements the second one read
+    the packet that the first one had loaded, for its last lane."""
+    with mock_cuda_unavailable(), cpu_render_target():
+        bound = cpu_bind(_sum_and_maximum_of_neighbors, (torch.empty(64, 1024, 4),))
+        code = bound.to_code(
+            bound.config_spec.normalized_config(_STORED_BETWEEN_CONFIG)
+        )
+    loops = [
+        ast.unparse(node)
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.For) and ast.unparse(node.target) == "vec_lane_1"
+    ]
+    assert [loop.count(" = cute.arch.load(x.iterator") for loop in loops] == [1, 1]
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_two_reductions_of_neighboring_elements_match_eager() -> None:
+    """The maximum was that of the threads' last lanes."""
+    x = torch.randint(-999, 999, (16, 1024, 4), device=DEVICE).to(torch.float32)
+    row_sum, row_max = _sum_and_maximum_of_neighbors(x)
+    assert torch.equal(row_sum, x.sum(-1).sum(-1))
+    assert torch.equal(row_max, x.sum(-1).amax(-1))
+
+
 # A statement that the collapse takes behind the lane loop runs once where
 # it ran once a lane, behind every statement that stays: it is register
 # work.  Four packets of two lanes a thread, a grouped maximum of the lane

@@ -60,6 +60,23 @@ def _run(
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
 
 
+def test_the_fold_loops_hold_no_statement_in_common() -> None:
+    """The passes behind this one rewrite statements in place."""
+    body = ast.parse(
+        textwrap.dedent("""
+        for vec_lane_1 in cutlass.range_constexpr(4):
+            v = cutlass.Float32(_v0[vec_lane_1])
+            s = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+            m = cutlass.Float32(cute.arch.warp_reduction_max(v, threads_in_group=32))
+        """)
+    ).body
+    loops = [
+        stmt for stmt in hoist_warp_reduce_from_vloop(body) if isinstance(stmt, ast.For)
+    ]
+    first, second = ({id(stmt) for stmt in loop.body} for loop in loops)
+    assert first and second and first.isdisjoint(second)
+
+
 class TestHoistWarpReduceRunningSum(TestCase):
     # ---- (b) flagged running sum -> reduce-once, no V-fold ----
 
