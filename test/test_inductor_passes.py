@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import dataclasses
 import functools
@@ -1548,6 +1549,184 @@ class TestSoftmaxDivision(TestCase):
         block = self.sources(softmax, (16383, 131072), dtype=torch.bfloat16)
         self.assertNormalized(block)
         self.assertNotIn('float("nan")', block)
+
+
+@unittest.skipIf(torch.version.hip is not None, "AMD's GPUs keep the fp64 quotient")
+class TestRoundedQuotients(TestCase):
+    """An fp64 quotient that is rounded to fp32, compiled on the CPU
+    (helion.inductor.lowering.rounded_quotients)."""
+
+    def source(self, fn, *dtypes, backend="cute"):
+        args = (cuda_tensor(37, 130, dtype=dtype) for dtype in dtypes)
+        (source,) = helion_sources(fn, *args, backend=backend)
+        return source
+
+    def test_scale_divides_in_fp32(self):
+        def fn(x):
+            return (448.0 / torch.clamp(x.double(), min=1e-12)).float()
+
+        for backend in ("cute", "triton"):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(backend=backend, dtype=dtype):
+                    source = self.source(fn, dtype, backend=backend)
+                    self.assertNotIn("float64", source)
+                    self.assertRegex(
+                        source,
+                        r"(?s)(tmp\d+) = 448\.0\n"
+                        r" +(tmp\d+) = hl\.full\(\[\], \1, dtype=torch\.float32\)\n"
+                        r" +(tmp\d+) = hl\._div_rn\(\2, (tmp\d+)\)\n"
+                        # The fp32 number next to 1e-12 is below it.
+                        r" +(tmp\d+) = 9\.999999960041972e-13\n"
+                        r" +(tmp\d+) = \4 <= \5\n"
+                        # The fp32 number next to 448 / 1e-12.
+                        r" +(tmp\d+) = 447999985582080\.0\n"
+                        r" +(tmp\d+) = torch\.where\(\6, \7, \3\)\n"
+                        r" +(tmp\d+) = torch\.isnan\(\4\)\n"
+                        r" +tmp\d+ = torch\.where\(\9, \4, \8\)",
+                    )
+
+    def test_forms(self):
+        def both_bounds(x):
+            return (3.0 / torch.clamp(x.double(), 0.25, 1e12)).float()
+
+        def of_a_tensor(x):
+            return (torch.full((), 0.75, dtype=torch.float64) / x.double()).float()
+
+        source = self.source(both_bounds, torch.float32)
+        self.assertNotIn("float64", source)
+        # 0.25 is an fp32 number. The one next to 1e12 is below it.
+        self.assertRegex(source, r"= 0\.25\n(.*\n)? +tmp\d+ = torch\.maximum\(")
+        self.assertRegex(source, r"= 999999995904\.0\n +tmp\d+ = tmp\d+ > tmp\d+")
+        # Without a reciprocal the dividend may be less than one.
+        source = self.source(of_a_tensor, torch.float32)
+        self.assertNotIn("float64", source)
+        self.assertNotIn("torch.where(", source)
+        self.assertIn("hl._div_rn(", source)
+        # Below 1e-30 the divisor is -1e-30.
+        source = self.source(
+            lambda x: (2.0 / -torch.clamp(x.double().abs(), 1e-30, 8.0)).float(),
+            torch.float32,
+        )
+        self.assertNotIn("float64", source)
+        self.assertRegex(source, r"= -2\.0000000\d+e\+30\n")
+        # fp32 has an infinity for this bound, and 0 for the quotient there.
+        largest = torch.finfo(torch.float64).max
+        source = self.source(
+            lambda x: (2.0 / torch.clamp(x.double(), max=largest)).float(),
+            torch.float32,
+        )
+        self.assertNotIn("float64", source)
+        self.assertRegex(source, r'= float\("inf"\)\n +tmp\d+ = tmp\d+ >= tmp\d+')
+        # Both operands are values, one of them a row's. An integer is no NaN.
+        for dtype in (torch.bfloat16, torch.int16):
+            (source,) = helion_sources(
+                lambda x, y: (x.double() / torch.clamp(y.double(), min=0.5)).float(),
+                cuda_tensor(37, 130),
+                cuda_tensor(37, 1, dtype=dtype),
+            )
+            self.assertNotIn("float64", source)
+            self.assertIn("hl._div_rn(", source)
+            for op in ("torch.isnan(", "torch.where("):
+                self.assertEqual(source.count(op), int(dtype.is_floating_point))
+
+    def test_a_host_that_flushes_subnormal_numbers(self):
+        def source(flush):
+            if not torch.set_flush_denormal(flush):
+                self.skipTest("the host has no such mode")
+            return self.source(
+                lambda x: (1.0 / torch.clamp(x.double(), min=1e-38)).float(),
+                torch.float32,
+            )
+
+        # The mode is the thread's. The one of this test ends with it.
+        with ThreadPoolExecutor(max_workers=1) as thread:
+            usual, flushing = [thread.submit(source, x).result() for x in (False, True)]
+        # An _fp32() that rounds through a CPU tensor gives 0 for the bound on such a host,
+        # and the lowering would take the program there only.
+        self.assertIn("float64", usual)
+        self.assertEqual(flushing, usual)
+
+    def test_views_between_the_steps(self):
+        # A view of an fp64 value, a transpose or an expand is no op of the kernel.
+        def fn(x):
+            divisor = torch.clamp(x.double().view(-1, 10), min=1e-12).t()
+            return (448.0 / divisor)[:, None, :].expand(-1, 3, -1).float()
+
+        for backend in ("cute", "triton"):
+            with self.subTest(backend):
+                source = self.source(fn, torch.float32, backend=backend)
+                self.assertNotIn("float64", source)
+                self.assertIn("hl._div_rn(", source)
+
+    def test_declines(self):
+        def kept(x):
+            quotient = 448.0 / x.double()
+            return quotient.float(), quotient
+
+        cases = {
+            # No fp32 number.
+            "dividend": (lambda x: (448.1 / x.double()).float(), torch.float32),
+            # 147 * 2**-30 / (49 * 2**120) depends on the rounding of the reciprocal.
+            "reciprocal": (lambda x: (0.5 / x.double()).float(), torch.float32),
+            # A product with 1 / 98, which is no fp64 number.
+            "divisor": (lambda x: (x.double() / 98.0).float(), torch.float32),
+            "another reader": (kept, torch.float32),
+            "another dtype": (lambda x: (448.0 / x.double()).half(), torch.float32),
+            "beyond the bound": (
+                lambda x: (x.double() / torch.clamp(x.double(), min=1e-12)).float(),
+                torch.float32,
+            ),
+            "beyond the dividend's bound": (
+                lambda x: (torch.clamp(x.double(), max=1e-12) / x.double()).float(),
+                torch.float32,
+            ),
+            # A host that flushes subnormal numbers can write 0 for these three.
+            "subnormal bound": (
+                lambda x: (1.0 / torch.clamp(x.double(), min=2.0**-127)).float(),
+                torch.float32,
+            ),
+            "subnormal quotient at a bound": (
+                lambda x: (1.5 / torch.clamp(x.double(), min=3.3e38)).float(),
+                torch.float32,
+            ),
+            "subnormal dividend": (
+                lambda x: (
+                    torch.full((), 2.0**-127, dtype=torch.float64) / x.double()
+                ).float(),
+                torch.float32,
+            ),
+            # Such a host takes 1e-310 for a zero, and 0 / 0 is a NaN.
+            "dividend of zero": (
+                lambda x: (
+                    torch.full((), 0.0, dtype=torch.float64) / x.double()
+                ).float(),
+                torch.float32,
+            ),
+            "no fp32 divisor": (
+                lambda x: (448.0 / (x.double() + 1)).float(),
+                torch.float32,
+            ),
+            "integers": (lambda x: (448.0 / x.double()).float(), torch.int32),
+            # A GPU's maximum of -0.0 and 0.0 is either.
+            "bound of zero": (
+                lambda x: (448.0 / torch.clamp(x.double(), min=0.0)).float(),
+                torch.float32,
+            ),
+        }
+        for name, (fn, dtype) in cases.items():
+            with self.subTest(name):
+                self.assertIn("float64", self.source(fn, dtype))
+
+    def test_a_stored_fp64_value_is_read(self):
+        # Inductor stores an fp64 value that leaves the graph, as it does ahead of a write
+        # to what the value reads. From there on only the stored one is the program's.
+        def fn(x):
+            wide = x.double()
+            return (448.0 / wide).float(), wide
+
+        source = self.source(fn, torch.float32)
+        self.assertIn("torch.reciprocal(", source)
+        self.assertNotIn("_div_rn", source)
 
 
 class TestRdimParts(TestCase):
