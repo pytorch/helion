@@ -19,6 +19,8 @@ from typing import cast
 
 from ...exc import InvalidConfig
 from ...runtime.config import Config
+from .fallback_cluster import defer_dynamic_smem_rewrite
+from .fallback_cluster import rewrite_dynamic_smem_allocations_in_module
 from .grouped_prefix_adaptive_n import GroupedPrefixAdaptiveNProfile
 from .grouped_prefix_adaptive_n import GroupedPrefixNBranch
 from .grouped_prefix_adaptive_n import grouped_prefix_adaptive_n_input_domain
@@ -1436,17 +1438,16 @@ def generate_grouped_prefix_adaptive_n_candidate(
             physical.block_sizes == config.block_sizes,
             "physical reentry changed a logical block bound",
         )
-        native.append(
-            _load_native(
-                generate_ast(func, physical, emit_repro_caller), branch, profile
-            )
-        )
+        with defer_dynamic_smem_rewrite():
+            rendered = generate_ast(func, physical, emit_repro_caller)
+        native.append(_load_native(rendered, branch, profile))
     module = _compose_native_modules(
         native[0],
         native[1],
         profile,
         balanced=config.get(TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY, False) is True,
     )
+    rewrite_dynamic_smem_allocations_in_module(module)
     plan_assignment = next(
         node
         for node in module.body
