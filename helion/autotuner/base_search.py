@@ -452,6 +452,13 @@ class _AutotunableKernel(Protocol):
         nothing."""
         return False
 
+    @property
+    def takes_other_floats(self) -> bool:
+        """Whether a run on the call's inputs with other floats in them only computes
+        other values: it reaches the same memory, ends, and draws no random numbers. Not
+        an external kernel, whose code does not tell."""
+        return False
+
 
 # A code object's text in a key: as Python prints it (with its address, its
 # file and its first line), or as a key that outlives the process writes it

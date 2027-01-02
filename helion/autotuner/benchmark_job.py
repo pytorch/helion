@@ -593,10 +593,12 @@ class KernelTimerProbeJob:
             return reason
 
 
-def _load_uncached_baseline_output(path: str) -> object:
+def _load_uncached_baseline_output(path: str, device: str | None = None) -> object:
     # Uncached load for per-shape baseline overlay files so the worker never
     # retains unbounded shape-specific GPU tensors in ``@functools.cache``.
-    return resolve_portable_args(torch.load(path, weights_only=False))
+    # Onto ``device``, or where each tensor was.
+    saved = torch.load(path, map_location=device, weights_only=False)
+    return resolve_portable_args(saved)
 
 
 @functools.cache

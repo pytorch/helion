@@ -316,6 +316,13 @@ def _write_through_a_pointer(x, pointers, like):
         tensors[row, tile] = x[row, tile][None]
 
 
+@helion.kernel(autotune_effort="none")
+def _read_through_a_pointer(out, pointers, like):
+    for row, tile in hl.tile([like.size(0), like.size(1)]):
+        tensor = hl.stacktensor_like(like, pointers[0])
+        out[row, tile] = tensor[row, tile]
+
+
 _FOUR = torch.zeros(4)
 
 
@@ -353,6 +360,195 @@ def test_an_argument_that_the_code_may_write_counts_as_written(kernel, args, wri
     what a device pointer leads to: its copy would hold the same pointer."""
     with cpu_render_target():
         assert cpu_bind(kernel, args).written_arg_indices(args) == written
+
+
+@helion.kernel(autotune_effort="none")
+def _sum_in_a_loop(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile])
+        for part in hl.tile(x.size(0)):
+            acc = acc + x[part].sum() * index[tile]
+        out[tile] = acc > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _gather(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[index[tile]] > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _gather_by_a_number(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        out[tile] = index[(x[tile] * 3).long()] > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _count_by_a_number(x, count, out):
+    for tile in hl.tile(x.size(0)):
+        hl.atomic_add(count, [(x[tile] * 3).long()], 1)
+
+
+@helion.kernel(autotune_effort="none")
+def _gather_by_a_carried_index(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        at = index[tile]
+        for _step in hl.grid(2):
+            out[tile] = x[at] > 0
+            at = index[at]
+
+
+@helion.kernel(autotune_effort="none")
+def _gather_by_a_number_of_a_loop(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        at = hl.zeros([tile], dtype=torch.int64)
+        for part in hl.tile(x.size(0)):
+            at = at + (x[part].sum() * 3).long()
+        out[tile] = index[at] > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _gather_by_a_number_in_memory(x, index, out):
+    at = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        at[tile] = (x[tile] * 3).long()
+    hl.barrier()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = index[at[tile]] > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _gather_by_a_number_of_the_host(x, index, out):
+    at = (x * 3).long()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = index[at[tile]] > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _gather_by_a_number_in_an_argument(x, index, out):
+    index.copy_((x * 3).long())
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[index[tile]] > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _gather_by_the_bits_of_a_number(x, index, out):
+    bits = x.view(torch.int32)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = (x[tile] > 0) & (index[bits[tile]] > 0)
+
+
+@helion.kernel(autotune_effort="none")
+def _loop_to_a_number(x, index, out):
+    for tile in hl.grid(x.size(0)):
+        acc = hl.zeros([])
+        for part in hl.tile(0, (x[tile] * 3).long()):
+            acc = acc + index[part].sum()
+        out[tile] = acc > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _store_under_a_sign(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        hl.store(out, [tile], index[tile] > 0, extra_mask=x[tile] > 0)
+
+
+@helion.kernel(autotune_effort="none")
+def _double_in_place(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        x[tile] = x[tile] * 2
+        out[tile] = index[tile] > 0
+
+
+@helion.kernel(autotune_effort="none")
+def _largest_index(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        out[tile] = index[tile] > x[:].argmax() * 2
+
+
+@helion.kernel(autotune_effort="none")
+def _look_up_in_a_snippet(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        near = hl.inline_triton(
+            "tl.load({0} + tl.cast({1} * 3, tl.int32))",
+            (x, x[tile]),
+            output_like=x[tile],
+        )
+        out[tile] = near > index[tile]
+
+
+@helion.kernel(autotune_effort="none")
+def _count_steps(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        step = hl.zeros([], dtype=torch.int64)
+        value = x[tile]
+        while step < 3:
+            value = value / 2
+            step = step + 1
+        out[tile] = value > 0.6
+
+
+@helion.kernel(autotune_effort="none")
+def _halve_until_small(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        value = x[tile].abs().sum()
+        while value > 1:
+            value = value / 2
+        out[tile] = value > 0.6
+
+
+@helion.kernel(autotune_effort="none")
+def _drop_half(x, index, out):
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.rand_like(x[tile]) > x[tile]
+
+
+@pytest.mark.parametrize(
+    "kernel, takes",
+    # (one for each way in which a float can steer a kernel, or seems to)
+    [
+        (_sum_in_a_loop, True),
+        (_largest_index, True),
+        (_double_in_place, True),
+        (_gather, True),
+        (_gather_by_a_number_of_a_loop, False),
+        (_gather_by_a_number_in_memory, False),
+        (_gather_by_a_number_of_the_host, False),
+        (_gather_by_a_number_in_an_argument, False),
+        (_gather_by_the_bits_of_a_number, False),
+        (_loop_to_a_number, False),
+        (_store_under_a_sign, False),
+        (_gather_by_a_number, False),
+        (_count_by_a_number, False),
+        (_gather_by_a_carried_index, True),
+        (_look_up_in_a_snippet, False),
+        (_halve_until_small, False),
+        (_count_steps, True),
+        (_drop_half, False),
+    ],
+)
+@pytest.mark.skipif(
+    _get_backend() == "pallas", reason="Pallas binds no gather at such indices"
+)
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_kernel_may_take_other_floats(kernel, takes):
+    """Other floats leave the addresses and the end of a run alone."""
+    args = (_FOUR, torch.zeros(4, dtype=torch.int64), torch.zeros(4, dtype=torch.bool))
+    with cpu_render_target():
+        assert cpu_bind(kernel, args).takes_other_floats is takes
+
+
+@pytest.mark.skipif(
+    _get_backend() == "pallas",
+    reason="Pallas binds no kernel with hl.stacktensor_like",
+)
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_kernel_that_writes_through_a_pointer_takes_no_other_floats():
+    """It writes the caller's own memory, of which a run has no copy."""
+    args = torch.zeros(1, 4), torch.zeros(1, dtype=torch.uint64), torch.zeros(1, 4)
+    with cpu_render_target():
+        assert not cpu_bind(_write_through_a_pointer, args).takes_other_floats
+        assert cpu_bind(_read_through_a_pointer, args).takes_other_floats
 
 
 @helion.kernel(autotune_effort="none")

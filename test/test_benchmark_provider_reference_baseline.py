@@ -5,6 +5,7 @@ import dataclasses
 import errno
 import functools
 import gc
+from itertools import count
 import logging
 import math
 import multiprocessing as mp
@@ -47,6 +48,7 @@ from helion.autotuner import AccuracyCheck
 from helion.autotuner import benchmark_job
 from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner import config_generation
+from helion.autotuner.accuracy import Range
 from helion.autotuner.accuracy import RoundoffLimits
 from helion.autotuner.accuracy import TimeLimit
 from helion.autotuner.accuracy import _chunked_assert_close
@@ -57,6 +59,7 @@ from helion.autotuner.accuracy import in_float64
 from helion.autotuner.accuracy import relative_l2_disagreement
 from helion.autotuner.accuracy import roundoff_limits
 from helion.autotuner.accuracy import same_values
+from helion.autotuner.accuracy import shake
 from helion.autotuner.accuracy import step_toward_zero
 from helion.autotuner.accuracy import widened
 from helion.autotuner.benchmark_prelude import PreludeRefused
@@ -201,6 +204,7 @@ def _provider(
     provider.kernel = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
         compile_config=compile_config,
         host_function=SimpleNamespace(rng_seed_slot_count=0),
+        takes_other_floats=True,
         # The baseline runs poison the device's cached memory first (CUDA only).
         env=SimpleNamespace(process_group_name=None, device=torch.device("cpu")),
         format_kernel_decorator=lambda config, settings: f"@helion.kernel({config})",
@@ -556,6 +560,286 @@ def test_other_differences_are_no_rounding_errors(beside: str) -> None:
     _refuses(lambda x: fn(x, _FORWARD), lambda x: fn(x, backward), _centered_rows())
 
 
+def _rows_that_cancel() -> torch.Tensor:
+    """1,000 rows.  The sums of four of them are rounding errors."""
+    # (The bits of randn depend on the CPU.)
+    generator = torch.Generator().manual_seed(0)
+    rows = torch.randint(-(2**20), 2**20, (1000, 64), generator=generator) / 300_000
+    rows[10:14, -1] -= _sum_in_order(rows[10:14], _FORWARD)
+    return rows
+
+
+# What a kernel stores of its sums.
+_DECISIONS = {
+    "a sign": lambda total: total > 0,
+    # (A step of 1/128 changes nearly all of them, by many.)
+    "a rounded number": lambda total: (total * 1e5).round().int(),
+    # Of 0, -9 and the sum: the second is never the largest.
+    "an index": lambda total: torch.stack([total * 0, total * 0 - 9, total]).argmax(0),
+}
+
+
+def _decision(kind: str, backward: bool = False, wrong: str = "") -> Any:
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        total = _sum_in_order(x, _FORWARD.flip(0) if backward else _FORWARD)
+        if wrong == "one sum":
+            total[total.argmax()] *= -1
+        out = _DECISIONS[kind](total)
+        if wrong == "between":
+            out[10] = 1
+        return out
+
+    return fn
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("kind", list(_DECISIONS))
+def test_a_decision_may_differ_by_rounding(kind: str, swap: bool) -> None:
+    rows = _rows_that_cancel()
+    first, second = (_decision(kind, backward=b) for b in (swap, not swap))
+    assert not torch.equal(first(rows), second(rows))
+    provider, compiled = _rounding_provider(first, second, (rows,))
+    output, args = provider._compute_reference_baseline()
+    assert torch.equal(output, first(rows))
+    assert torch.equal(args[0], rows)
+    # The same inputs for both. Seven more runs of the default, and one of the other.
+    modes = [config.config["mode"] for config in compiled]
+    assert modes == ["mma", "simt", *["mma"] * 7, "simt"]
+    wrong = _decision(kind, backward=not swap, wrong="one sum")
+    for default_is_wrong in (False, True):
+        _refuses(first, wrong, rows, default_is_wrong=default_is_wrong)
+    # Wrong numbers beside it, so small that a candidate may have them.
+    _refuses(lambda x: (first(x), x * 1e-4), lambda x: (second(x), x * 1.1e-4), rows)
+
+
+def test_the_range_of_an_output() -> None:
+    def limit(*runs: list[int], dtype: torch.dtype = torch.int8) -> Range | None:
+        first, *others = (torch.tensor(run, dtype=dtype) for run in runs)
+        found = Range.of(first)
+        for run in others:
+            found.add(run)
+        return found.limit()
+
+    assert limit([1, 2, 3], [1, 2, 3]) is None
+    # Either of two values, and any between more.
+    found = limit([5, 5, 5, 5], [5, 9, 9, 1], [5, 5, 7, 9], [5, 9, 5, 5])
+    assert found is not None
+    for value, allowed in {
+        5: [1, 1, 1, 1],
+        6: [0, 0, 1, 1],
+        9: [0, 1, 1, 1],
+        1: [0, 0, 0, 1],
+        10: [0, 0, 0, 0],
+        0: [0, 0, 0, 0],
+    }.items():
+        assert found.allows(torch.full((4,), value)).tolist() == allowed, value
+    # Half of a bool tensor has to be left.
+    some, most = [1, 1, 0, 0], [1, 1, 1, 0]
+    assert limit([0] * 4, some, dtype=torch.bool) is not None
+    assert limit([0] * 4, most, dtype=torch.bool) is None
+    assert limit([0] * 4, most) is not None
+
+
+def test_an_index_is_one_of_two_numbers() -> None:
+    wrong = _decision("an index", backward=True, wrong="between")
+    _refuses(_decision("an index"), wrong, _rows_that_cancel())
+
+
+def test_signs_of_rounding_errors_are_no_decision() -> None:
+    # Any sign would pass, also that of a wrong sum.
+    first, second = (
+        lambda x, order=order: _sum_of_centered(x, order) > 0
+        for order in (_FORWARD, _FORWARD.flip(0))
+    )
+    _refuses(first, second, _centered_rows())
+
+
+@pytest.mark.parametrize("config", ["the default", "the reference"])
+def test_a_decision_that_changes_by_itself_has_no_range(config: str) -> None:
+    runs = count()
+
+    def races(x: torch.Tensor) -> torch.Tensor:
+        # (from the second run on)
+        return _decision("a sign")(x) ^ ((torch.arange(1000) == 11) & (next(runs) > 0))
+
+    right, backward = _decision("a sign"), _decision("a sign", backward=True)
+    rows = _rows_that_cancel()
+    assert right(rows)[11] != backward(rows)[11]
+    if config == "the default":
+        # (One run tells.)
+        assert len(_refuses(races, backward, rows)) == 3
+    else:
+        _refuses(right, lambda x: backward(x) ^ (right(x) ^ races(x)), rows)
+
+
+def test_floats_alone_take_no_more_run() -> None:
+    # (An index that the kernel only reads stays as it is.)
+    args = _centered_rows(), torch.arange(4)
+    provider, compiled = _rounding_provider(
+        lambda x, index: x, lambda x, index: x, args
+    )
+    provider.mutated_arg_indices = []
+    provider._baseline_output, provider._baseline_post_args = args[0], args
+    provider._ranges_from = provider.config_spec.default_config()
+    assert not provider._allow_ranges()
+    assert not compiled
+
+
+def test_a_kernel_that_floats_steer_runs_on_no_other_floats() -> None:
+    def fn(x: torch.Tensor, bits: torch.Tensor, backward: bool = False) -> torch.Tensor:
+        return _decision("a sign", backward)(x)
+
+    rows = _rows_that_cancel()
+    for bits, takes, runs in (
+        (rows.int(), True, 10),
+        (rows.int(), False, 2),
+        # (They move with x.)
+        (rows.view(torch.int32), True, 2),
+    ):
+        backward = functools.partial(fn, backward=True)
+        provider, compiled = _rounding_provider(fn, backward, (rows, bits))
+        provider.kernel.takes_other_floats = takes
+        refused = pytest.raises(helion.exc.AutotuneError, match="disagree on the")
+        with refused if runs == 2 else contextlib.nullcontext():
+            provider._compute_reference_baseline()
+        assert len(compiled) == runs
+
+
+@pytest.mark.parametrize("in_worker", [False, True])
+def test_a_candidate_may_differ_by_rounding(
+    monkeypatch: pytest.MonkeyPatch, in_worker: bool
+) -> None:
+    def writes(**how: Any) -> Any:
+        def fn(
+            x: torch.Tensor, out: torch.Tensor, index: torch.Tensor
+        ) -> tuple[torch.Tensor, ...]:
+            out.copy_(_decision("a sign", **how)(x))
+            return _decision("a rounded number", **how)(x), x.bfloat16(), x[:, 0] > 0
+
+        return fn
+
+    def arguments() -> tuple[torch.Tensor, ...]:
+        out = torch.zeros(1000, dtype=torch.bool)
+        return _rows_that_cancel(), out, torch.arange(4)
+
+    provider, _compiled = _rounding_provider(writes(), writes(), arguments())
+    provider.settings = Settings(autotune_precompile=None)
+    provider._effective_atol = provider._effective_rtol = 0.01
+    provider._scale_atol = True
+    provider._output_shape_block_indices = ()
+    provider._autotune_metrics = Mock()
+    baseline, mutated, post_args = provider._compute_baseline()
+    provider._baseline_output, provider._baseline_post_args = baseline, post_args
+    provider.mutated_arg_indices = mutated
+    load = Mock(return_value=post_args)
+    monkeypatch.setattr(
+        benchmark_provider_module, "_load_uncached_baseline_output", load
+    )
+    if in_worker:
+        # (They are in its file alone.)
+        provider._baseline_post_args = None
+    assert mutated == [1]
+
+    def run(job: benchmark_job.AccuracyCheckJob, timeout: float) -> Any:
+        # (as the worker gets it)
+        roundoff = pickle.loads(pickle.dumps(job.roundoff))
+        try:
+            job._check(output, baseline, roundoff.outputs)
+            job._check(args, post_args, roundoff.args)
+        except AssertionError:
+            return benchmark_job.AccuracyCheckResult(ok=False)
+        return benchmark_job.AccuracyCheckResult(ok=True)
+
+    monkeypatch.setattr(benchmark_provider_module, "_serialize_compiled_fn", Mock())
+    monkeypatch.setattr(provider, "_subprocess_accuracy_check_enabled", lambda: True)
+    monkeypatch.setattr(provider, "_get_benchmark_worker", lambda: Mock(run=run))
+    provider._precompile_args_path = provider._precompile_baseline_path = "here"
+    provider._precompile_baseline_post_args_path = "here"
+
+    def passes() -> bool:
+        if in_worker:
+            result = provider._run_subprocess_accuracy_check_job(Mock())
+            assert result is not None
+            return result.ok
+        return provider._validate_against_baseline(helion.Config(), output, args)
+
+    searching = []
+    compile_config = provider.kernel.compile_config
+
+    outputs: list[weakref.ref[torch.Tensor]] = []
+    left = []
+
+    def counting_compile(config: helion.Config, allow_print: bool) -> object:
+        searching.append(benchmark_provider_module._SEARCHING_CANDIDATES.get())
+
+        def run(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            output = compile_config(config, allow_print)(*args)
+            outputs.extend(map(weakref.ref, output))
+            return output
+
+        return run
+
+    provider.kernel.compile_config = counting_compile
+    poison = Mock()
+    freed = Mock(
+        side_effect=lambda: left.append(sum(ref() is not None for ref in outputs))
+    )
+    for owner, name, value in (
+        (benchmark_provider_module, "poison_cached_device_memory", poison),
+        (benchmark_provider_module, "synchronize_device", Mock()),
+        (torch.cuda, "empty_cache", freed),
+    ):
+        monkeypatch.setattr(owner, name, value)
+
+    # The first that fails looks for the ranges, in seven runs.
+    for how, ok, runs in (
+        ({}, True, 0),
+        ({"backward": True}, True, 7),
+        ({"backward": True, "wrong": "one sum"}, False, 7),
+        ({"backward": True}, True, 7),
+    ):
+        args = arguments()
+        output = writes(**how)(*args)
+        assert passes() is ok
+        assert poison.call_count == runs
+        assert searching == [True] * runs
+        # Nothing of these runs is left where their memory is freed.
+        assert left == [0] * (runs > 0)
+    output = output[0].long(), *output[1:]
+    assert not passes()
+    roundoff = provider._roundoff
+    assert roundoff.outputs is not None and roundoff.outputs[1] == (1, 2**-8)
+    # Only what changes has a range.
+    assert sorted(roundoff.outputs) == [0, 1]
+    assert roundoff.args is not None and [*roundoff.args] == [1]
+    if in_worker:
+        # (not into the memory of the GPU, which the worker takes)
+        load.assert_called_with("here", "cpu")
+
+
+def test_each_run_on_other_floats_frees_the_clones_of_the_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = {"block_sizes": [8]}
+    provider, _, _ = _provider(_Spec(cfg, cfg), lambda config: True)
+    record = _Record(_rows_that_cancel())
+    record.callback = lambda: record
+    provider.args = (record.tensor, record.callback)
+    sign = _decision("a sign")
+    provider.kernel.compile_config = lambda *args, **kwargs: (
+        lambda x, callback: (x, sign(x))
+    )
+    alive = _clones_alive_at_each_clone(
+        monkeypatch,
+        lambda: provider._integer_ranges(
+            helion.Config(),
+            {1: sign(record.tensor)},
+            lambda output, args: dict(enumerate(output)),
+        ),
+    )
+    assert alive == [0] * 7
+
+
 def test_an_output_that_changes_from_run_to_run_is_no_rounding_error() -> None:
     generator = torch.Generator().manual_seed(1)
 
@@ -745,6 +1029,20 @@ def test_a_step_toward_zero(dtype: torch.dtype) -> None:
         before = tensor.clone()
         step_toward_zero([tensor])
         assert torch.equal(tensor.view(torch.uint8), before.view(torch.uint8))
+    # The larger step: each number in one direction, and then in the other.
+    up = None
+    for flip in (False, True):
+        kept, shaken = special.clone(), values.clone()
+        shake([kept, shaken, shaken[500:]], seed=3, flip=flip)
+        assert same_values(kept, special)
+        numbers = values != values.trunc()
+        assert torch.equal(shaken != values, numbers)
+        part = ((shaken.double() - values.double()) / values.double())[numbers].abs()
+        assert part.min() > 2**-9 and part.max() < 2**-6
+        grown = (shaken.abs() > values.abs())[numbers]
+        assert 800 < int(grown.sum()) < 1200
+        assert up is None or torch.equal(grown, ~up)
+        up = grown
 
 
 def test_code_in_float64() -> None:

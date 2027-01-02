@@ -1292,6 +1292,41 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         baseline = search.benchmark_provider._baseline_output
         self.assertTrue(torch.equal(baseline, outputs[0]))
 
+    @pytest.mark.slow  # two searches, one with a worker
+    def test_configs_may_decide_otherwise_by_rounding_errors(self) -> None:
+        """A sum that is almost zero can have either sign, for each order of the additions.
+        The search of a kernel that stores the sign starts nevertheless, and takes both
+        configs."""
+        x = torch.randn([1024, 96], device=DEVICE)
+        x[:256, -1] -= x[:256].sum(-1)
+        for in_worker in (False, True):
+            with self.subTest(in_worker=in_worker):
+
+                @helion.kernel(
+                    static_shapes=True,
+                    autotune_log_level=0,
+                    autotune_benchmark_subprocess=in_worker,
+                )
+                def positive(x: torch.Tensor) -> torch.Tensor:
+                    out = torch.empty([x.size(0)], dtype=torch.bool, device=x.device)
+                    for tile in hl.tile(x.size(0)):
+                        out[tile] = x[tile, :].sum(-1) > 0
+                    return out
+
+                bound = positive.bind((x,))
+                spec = bound.config_spec
+                reference = spec.autotune_reference_config()
+                loops = {**reference.config, "reduction_loops": [8]}
+                spec.compiler_default_config = helion.Config.from_dict(loops)
+                configs = [spec.default_config(), reference]
+                outputs = [bound.compile_config(c)(x) for c in configs]
+                self.assertFalse(torch.equal(*outputs))
+                search = FiniteSearch(bound, (x,), configs=configs)
+                search.autotune()
+                self.assertEqual(search._autotune_metrics.num_accuracy_failures, 0)
+                outputs = search.benchmark_provider._roundoff.outputs
+                self.assertEqual(outputs[0].low.device.type, "cpu")
+
     def test_promoted_default_is_unchecked_when_the_reference_cannot_run(
         self,
     ) -> None:

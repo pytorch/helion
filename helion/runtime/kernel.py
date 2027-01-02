@@ -101,6 +101,7 @@ from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
 from .._compiler.kernel_compiler import KernelCompiler
 from .._compiler.loop_dependency_checker import _storage_id
 from .._compiler.loop_dependency_checker import reaches_past_arguments
+from .._compiler.loop_dependency_checker import steered_by_floats
 from .._compiler.loop_dependency_checker import written_storage_ids
 from .._compiler.output_code_utils import needs_kernel_scope
 from .._compiler.output_code_utils import scope_kernel_globals
@@ -9263,6 +9264,22 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             return False
         with self.env, host:
             return reaches_past_arguments(host.device_ir)
+
+    @property
+    def takes_other_floats(self) -> bool:
+        host = self.host_function
+        if host is None or host.rng_seed_slot_count:
+            return False
+        written = self.possibly_written_arg_indices(self.fake_args)
+        with self.env, host:
+            fixed = {
+                _storage_id(tensor)
+                for index, leaf in enumerate(tree_flatten(self.fake_args)[0])
+                if index not in written
+                for tensor in _input_tree_leaves(leaf)
+                if isinstance(tensor, torch.Tensor) and not tensor.is_floating_point()
+            }
+            return not steered_by_floats(host.device_ir, fixed)
 
     def possibly_written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
         """``written_arg_indices``, or every position if the host code may write an

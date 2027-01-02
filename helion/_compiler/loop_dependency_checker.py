@@ -14,6 +14,7 @@ import torch
 from torch.fx import Node
 from torch.fx import map_arg
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.utils._pytree import tree_leaves
 from torch.utils._sympy.functions import FloorDiv
 
 from .fx_side_effects import is_impure_node
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
 
     from torch.fx.node import Argument
 
@@ -510,6 +512,64 @@ def reaches_past_arguments(ir: DeviceIR) -> bool:
         _THROUGH_POINTERS in graph_accesses(ir.graphs, root_id).writes().storages()
         for root_id in ir.root_ids
     )
+
+
+def steered_by_floats(ir: DeviceIR, fixed: AbstractSet[int]) -> bool:
+    """Whether the device code may do more than compute other values if the floats of its
+    inputs change: reach another address, ``table[(x[i] * 8).long()]``, or run another
+    number of steps.
+
+    It does not if each bool and integer that it computes from floats ends in a store,
+    ``out[i] = x[i] > 0``, and each one that it reads is in ``fixed``: the storages (by
+    ``_storage_id``) of the integer arguments that nothing writes.  An opaque op and a
+    write through a device pointer are taken to depend on a float.  (What it reads through
+    one is the caller's own memory, which a run on other inputs leaves as it is.)"""
+    from ..language import memory_ops
+    from .device_ir import ReductionLoopGraphInfo
+
+    def holds_float(node: Node) -> bool:
+        leaves = tree_leaves(node.meta.get("val"))
+        return any(
+            isinstance(v, torch.Tensor) and v.is_floating_point() for v in leaves
+        )
+
+    for info in ir.graphs:
+        if isinstance(info, ReductionLoopGraphInfo):
+            continue  # (The graph around it holds its nodes, too.)
+        # The bools and integers that depend on a float.
+        decided: set[Node] = set()
+        for node in info.graph.nodes:
+            effects = memory_effects(node)
+            for effect in effects:
+                tensor = target_tensor(effect.target)
+                if effect.reach == "opaque" or (
+                    effect.kind != "write"
+                    and tensor is not None
+                    and not tensor.is_floating_point()
+                    and not _storage_ids(ir.graphs, info.graph_id, effect.target)
+                    <= fixed
+                ):
+                    return True
+            value = node.meta.get("val")
+            steering: list[Node] = []
+            map_arg(
+                # (all but the value)
+                (node.args[:2], node.args[3:])
+                if node.target is memory_ops.store
+                else node.args,
+                steering.append,
+            )
+            if not decided.isdisjoint(steering) and (
+                effects or not isinstance(value, torch.Tensor)
+            ):
+                return True
+            if (
+                isinstance(value, torch.Tensor)
+                and not value.is_floating_point()
+                and any(holds_float(n) or n in decided for n in steering)
+            ):
+                decided.add(node)
+    return reaches_past_arguments(ir)
 
 
 def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
