@@ -1369,10 +1369,9 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         # declares ``MMA_DAG_HINTED_CP_ASYNC_CHECK`` and the launcher
         # verifies the SASS of every LDGSTS before the kernel may run
         # (``helion.runtime.cute.sass_check``: an LDGSTS naming a uniform
-        # register the kernel never writes, and -- conservatively, until
-        # the DSL's assembler is validated on it -- the split-address form
-        # itself): a refused kernel never launches, and the autotuner drops
-        # its config.
+        # register the kernel never writes, and unless the assembler is known
+        # to encode it the split-address form itself): a refused kernel never
+        # launches, and the autotuner drops its config.
         hint = self.plan.load_hints.get(load.node)
         policy = f", {self.policy_var(hint)}" if hint is not None else ""
         suffix = "_l2" if hint is not None else ""

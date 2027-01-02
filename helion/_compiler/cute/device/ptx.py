@@ -942,8 +942,8 @@ cp_async_8_zfill = ptx_op(
 # encoded a hinted LDGSTS whose shared address it split into the
 # ``[R + UR + imm]`` form with the descriptor and address-offset fields
 # colliding (an illegal instruction at launch), so a kernel that emits them
-# declares the check and the launcher refuses the kernel when its SASS shows
-# that form (see ``cute_mma_dag_codegen.emit_issue_tile``).
+# declares the check and the launcher refuses the kernel when its SASS may do
+# that (see ``cute_mma_dag_codegen.emit_issue_tile``).
 
 cp_async_16_l2 = ptx_op(
     "cp_async_16_l2",

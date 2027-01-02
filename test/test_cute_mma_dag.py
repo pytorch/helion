@@ -13603,13 +13603,13 @@ def test_tf32_bf16_dot_checks_rounding_intervals() -> None:
 def test_the_anchored_wy_autotune_fault_config_is_verified_before_it_runs() -> None:
     skip_unless_nvdisasm_runs()
     # The candidate that died in the kda autotune renders hinted packets
-    # again, behind the launcher's SASS check: on the DSL's current
-    # assembler the check refuses the kernel before any launch (its split
+    # again, behind the launcher's SASS check: on the assembler of CuTe DSL
+    # 4.7.0 the check refuses the kernel before any launch (its split
     # packets read UR0 / UR1, registers no instruction of the kernel
-    # writes: the dropped operand fields that faulted); on an assembler
-    # that encodes it correctly the kernel runs bit-equal to the plain
-    # render. Triton can accumulate the final TF32 dots in another order;
-    # test those independently at their BF16 rounding boundaries below.
+    # writes: the dropped operand fields that faulted); on that of 4.8.1
+    # the kernel runs, bit-equal to the plain render. Triton can
+    # accumulate the final TF32 dots in another order; test those
+    # independently at their BF16 rounding boundaries below.
     t = _inputs_kda(bh=64, n=16, d=64, dv=64)
     fn = _kernel_fn("wy_anch")
     akk = _anchored_gram(t)
@@ -13728,9 +13728,9 @@ def test_the_hinted_decode_kernels_sass_has_no_collision_under_several_configs()
     # indexer decode program at the tiles the campaign reaches (one, four
     # and eight warps; 16 / 32 / 64 keys): every uniform register an LDGSTS
     # names is written by the kernel (the defect's signature is absent),
-    # every LDGSTS keeps its shared address in a vector register (the
-    # conservative form condition), and the hinted kernels run bit-equal
-    # to the plain ones.
+    # every LDGSTS keeps its shared address in a vector register (so the
+    # check needs no word of the assembler), and the hinted kernels run
+    # bit-equal to the plain ones.
     fn = _head_sum_logits_batched
     args = _head_sum_args(m=1, h=32, n=4096)
     for block_n, warps in ((16, 1), (16, 4), (32, 4), (32, 8), (64, 4)):
