@@ -9,13 +9,23 @@ offset.  For the staged operands that are copied by rows and that the
 module's copy kernel does not take (an inner stride of more than 16 bytes
 along the rows; an fp32 operand off tcgen05; FP8 and int8 operands:
 ``stage_aligned_operands.lower_host_staging_copies``), the generated host
-function calls :func:`padded_rows` in that call's place.  It returns the
-same tensor, element for element (shape, row-major strides, dtype, device,
-the operand's elements, zeros in the pad columns), and makes it with one
-launch where it can: ``torch.cat`` of the operand and a block of zero pad
-columns, whose kernel walks rows.
+function calls :func:`padded_rows` in that call's place.  It returns a
+tensor of the same shape, row-major strides, dtype and device that holds the
+operand's elements, and makes it with one launch where it can:
 
-Every operand that the concatenation would treat differently takes
+* a contiguous operand with ``torch.cat`` of the operand and a block of zero
+  pad columns, whose kernel walks rows.  This is the constant pad's tensor,
+  pad columns included;
+* any other operand (every 9th element of a row, and in an exact fp32 product
+  one stored by columns or rows of a wider matrix, too) with ``copy_`` into the
+  first columns of an uninitialized tensor.  ``torch.cat`` has fast kernels for
+  contiguous inputs only: its other one moves an element at a time and divides
+  by every extent to find it.  The bf16 ``x[:, :, 0]`` of a [205, 72015, 10]
+  took 79 us on GB300 that way, and takes 51 us with ``copy_``.  The pad
+  columns stay unwritten, as the module's copy kernel leaves them: every reader
+  addresses the operand's columns only.
+
+Every operand that these copies would treat differently takes
 ``torch.constant_pad_nd``, the program's call as it was:
 
 * a tensor of a subclass, and any tensor under a Torch function mode or
@@ -32,11 +42,13 @@ Every operand that the concatenation would treat differently takes
   whose dtype no MMA operand has (``torch.cat`` has branches per dtype);
 * a tensor of other extents than the kernel was bound with (a bound kernel
   called directly; every call through the kernel object has them);
-* a call that finds no zero columns it may read yet (next).
+* a contiguous operand in a call that finds no zero columns it may read yet
+  (next).
 
-The zero columns are not filled in every call.  A row of zeros per device
-and dtype lives across calls, as long as the longest block any call has
-needed, and a block is a view of its first elements.  Nothing writes it.
+The zero columns that ``torch.cat`` reads are not filled in every call.  A
+row of zeros per device and dtype lives across calls, as long as the longest
+block any call has needed, and a block is a view of its first elements.
+Nothing writes it.
 No call waits for it.  The call that finds none takes the constant pad and
 then allocates the row and records an event behind its fill; calls take the
 constant pad until one of them, outside CUDA-graph capture, finds the event
@@ -109,9 +121,9 @@ _LOCK = threading.Lock()
 
 
 def padded_rows(x: torch.Tensor, pad: int, shape: tuple[int, ...]) -> torch.Tensor:
-    """``torch.constant_pad_nd(x, [0, pad])``; ``shape`` is the operand's
-    that the kernel was bound with (the module docstring says which operands
-    are concatenated instead)."""
+    """``torch.constant_pad_nd(x, [0, pad])``, whose pad columns may be
+    unwritten; ``shape`` is the operand's that the kernel was bound with (the
+    module docstring says which operands are copied another way)."""
     if (
         type(x) not in _PLAIN
         or torch._C._is_torch_function_mode_enabled()
@@ -124,6 +136,12 @@ def padded_rows(x: torch.Tensor, pad: int, shape: tuple[int, ...]) -> torch.Tens
         or x.shape != shape
     ):
         return torch.constant_pad_nd(x, [0, pad])
+    if not x.is_contiguous():
+        # ``torch.cat`` would move one element at a time.
+        width = shape[-1]
+        staged = torch.empty((*shape[:-1], width + pad), dtype=x.dtype, device=x.device)
+        staged[..., :width].copy_(x)
+        return staged
     block_shape = (*shape[:-1], pad)
     block = _BLOCKS.get((x.device.index, x.dtype, block_shape))
     if block is not None:
