@@ -33,6 +33,26 @@ def _pad_n_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True)
+def _padded_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    rows = w.size(0)
+    for m, n in hl.tile(out.size()):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(x.size(1)):
+            part = hl.load(w, [n, k], extra_mask=(n.index < rows)[:, None])
+            acc = torch.addmm(acc, x[m, k], part.T)
+        out[m, n] = acc.to(out.dtype)
+
+
+@helion.kernel(static_shapes=True)
+def _single_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for m, n in hl.tile(out.size()):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(w.size(1)):
+            acc = torch.addmm(acc, x[m, 0, k], w[n, k].T)
+        out[m, n] = acc.to(out.dtype)
+
+
+@helion.kernel(static_shapes=True)
 def _pad_n_mm_wrong_bound(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     m, k = x.size()
     v = w.size(0)
@@ -171,6 +191,21 @@ class TestCuteTcgen05PaddedOperand(TestCase):
             )
             self.assertEqual(bound_plain.config_spec.allowed_pid_types, ("flat",))
             self.assertGreater(len(bound_plain.config_spec.compiler_seed_configs), 0)
+
+    def test_threads_store_the_rows_that_tma_cannot(self) -> None:
+        # TMA stores rows that start at a multiple of 16 bytes: 256 bf16, and not 252.
+        x, w = (torch.empty((rows, 128), dtype=torch.bfloat16) for rows in (256, 249))
+        single = x[:, None]
+        for kernel, left, columns in (
+            (_padded_into, x, 256),
+            (_padded_into, x, 252),
+            (_single_into, single, 249),
+        ):
+            with self.subTest(kernel=kernel.name, columns=columns), gb300_target():
+                out = torch.empty((256, columns), dtype=torch.bfloat16)
+                bound = cpu_bind(kernel, (left, w, out))
+                code = bound.to_code(helion.Config(block_sizes=[64, 64, 64]))
+                self.assertIn("cute.gemm(", code)
 
     def test_bounds_mask_soundness_rejections(self) -> None:
         with cpu_target():

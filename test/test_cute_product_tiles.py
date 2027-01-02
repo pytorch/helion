@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import os
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -920,6 +921,50 @@ def test_untuned_products_match_eager(
     out = torch.full((m, n), -99.0, device=DEVICE)
     _product(x, y, out)
     torch.testing.assert_close(out, x.float() @ y.float(), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _heads_of_k(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for m, n in hl.tile([x.size(0), w.size(2)]):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for head in hl.grid(x.size(1)):
+            for k in hl.tile(x.size(2)):
+                acc = torch.addmm(acc, x[m, head, k], w[head, k, n])
+        out[m, n] = acc.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _past_the_end_of_w(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    rows = w.size(0)
+    for m, n in hl.tile(out.size()):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(x.size(2)):
+            part = hl.load(w, [n, k], extra_mask=(n.index < rows)[:, None])
+            acc = torch.addmm(acc, x[m, 0, k], part.T)
+        out[m, n] = acc.to(out.dtype)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("columns", [300, 1001])
+def test_threads_store_the_rows_that_tma_cannot(columns: int) -> None:
+    # (TMA stores rows that start at a multiple of 16 bytes)
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randint(-3, 4, (512, 8, 64), generator=generator).float()
+    w = torch.randint(-3, 4, (columns, 8, 64), generator=generator).float()
+    want = x.flatten(1) @ w.flatten(1).T
+    first = x[:, :1].flatten(1) @ torch.cat((w[:-3, 0], torch.zeros(3, 64))).T
+    bf16 = functools.partial(torch.Tensor.to, device=DEVICE, dtype=torch.bfloat16)
+    for kernel, args, expected in (
+        (_heads_of_k, (bf16(x), bf16(w).permute(1, 2, 0)), want),
+        (_past_the_end_of_w, (bf16(x[:, :1]), bf16(w[:-3, 0])), first),
+    ):
+        out = bf16(torch.full((512, columns), -99.0))
+        bound = kernel.bind((*args, out))
+        config = helion.Config(block_sizes=[64, 64, 64])
+        assert "cute.gemm(" in bound.to_code(config)
+        bound.compile_config(config)(*args, out)
+        torch.testing.assert_close(out, bf16(expected), rtol=0, atol=0)
 
 
 @pytest.mark.cuda

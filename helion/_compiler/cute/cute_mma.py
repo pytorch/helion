@@ -21882,7 +21882,8 @@ def _tcgen05_padded_operand_planned(
     ):
         return False
     env = CompileEnvironment.current()
-    if not env.config_spec._cute_tcgen05_config.matmul_operands_tma_provable:
+    # (Threads store the output if TMA cannot, such as rows of 300 bf16.)
+    if not env.config_spec._cute_tcgen05_config.matmul_inputs_tma_provable:
         return False
     if has_padded and not env.settings.cute_flat_edge_tma:
         return False
