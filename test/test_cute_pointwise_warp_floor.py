@@ -375,7 +375,9 @@ def test_an_untuned_gather_binds_again_on_another_number_of_sms() -> None:
         for fn, args, effort, keyed in (
             (gather, grid, "none", True),
             (gather, grid, "quick", False),
-            (scale, grid, "none", False),
+            # (A pointwise loop over two axes: ``unsearched_pointwise_default``.)
+            (scale, grid, "none", True),
+            (scale, grid, "quick", False),
             # The threads of a block share its rows.
             (copy_rows, rows, "none", False),
         ):

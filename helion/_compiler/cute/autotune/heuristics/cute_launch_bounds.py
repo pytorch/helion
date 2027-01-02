@@ -78,6 +78,23 @@ _SAME_IN_ANY_TILE = frozenset(
         _rounded_ops._mul_rn,
     }
 )
+# They name the dims of a value in another order, and keep every element at its place too.
+# No seed is the default of a kernel with one of them: where the rows of an operand lie
+# along another axis of the tile, the first seed is often a bad one.
+# ``unsearched_pointwise_default`` compares the seeds.
+_TURNS = frozenset(
+    {
+        torch.ops.aten.permute.default,
+        torch.ops.aten.t.default,
+        torch.ops.aten.transpose.int,
+    }
+)
+# What a pointwise loop over several axes starts from when nobody tunes it was measured on
+# these devices: a seed (``CutePointwiseVecHeuristic``), or the one that a model of the
+# launch takes for the fastest (``pointwise_cost.py``).  Fewer elements than these take as
+# long as their launch does in any tile.
+POINTWISE_DEFAULT_CAPABILITIES = ((10, 0), (10, 3))
+POINTWISE_DEFAULT_ELEMENTS = 8192
 
 
 def _overloads(*operations: torch._ops.OpOverloadPacket) -> frozenset[object]:
@@ -198,7 +215,8 @@ class CutePointwiseMinBlocksHeuristic(AutotunerHeuristic):
     binding on it, one below the cutoff included: the kernel binds again on
     a device with fewer SMs and gets a population of its own.  So does an untuned
     kernel of ``unsearched_gather_default``, for which it decides how many values a
-    thread takes.  Under dynamic
+    thread takes, and of ``unsearched_pointwise_default``, which counts the blocks that
+    an SM gets.  Under dynamic
     shapes the first binding's extent decides, as for every seed that reads
     a size hint; both seeds stay valid at any extent, so the binding keeps
     its shape buckets (``input_tensor_metadata`` would also make its hints
@@ -218,7 +236,7 @@ class CutePointwiseMinBlocksHeuristic(AutotunerHeuristic):
         if gather and state.gather_lanes_may_meet is None:
             # Ask while the kernel binds, with its arguments at hand.
             state.gather_lanes_may_meet = lanes_may_reorder(env, device_ir, views=False)
-        if not (_pointwise_tile(env) or gather):
+        if not (_pointwise_tile(env) or gather or (untuned and tile_is_modelled(env))):
             return frozenset()
         return cls.CACHE_SPECIALIZATION_FACTS
 
@@ -291,8 +309,11 @@ def _hinted_loads(config: Config) -> dict[str, object]:
     }
 
 
-def keeps_places(env: CompileEnvironment, node: torch.fx.Node) -> bool:
-    """Whether every element of an op stays at its place in the tile, or is repeated."""
+def keeps_places(
+    env: CompileEnvironment, node: torch.fx.Node, *, turned: bool = False
+) -> bool:
+    """Whether every element of an op stays at its place in the tile, or is repeated.
+    ``turned``: or goes to the place that it has in the transposed tile."""
     target = node.target
     if (
         target is subscript
@@ -309,15 +330,23 @@ def keeps_places(env: CompileEnvironment, node: torch.fx.Node) -> bool:
             for value in (source, node)
         )
         return len(before) == len(after) and all(map(env.known_equal, before, after))
-    return target in _SAME_IN_ANY_TILE or _cute_pointwise(target)
+    return (
+        target in _SAME_IN_ANY_TILE
+        or (turned and target in _TURNS)
+        or _cute_pointwise(target)
+    )
 
 
 def same_in_any_tile(
-    env: CompileEnvironment, device_ir: DeviceIR, host: HostFunction
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    host: HostFunction,
+    *,
+    turned: bool = False,
 ) -> bool:
     """Whether another tile changes where a kernel computes its elements, and
     nothing else. Any op that is not known to keep every element at its place is
-    taken to depend on the tile.
+    taken to depend on the tile. So is a transposed value, except with ``turned``.
 
     ``torch.gather(x[t], 0, i)`` counts ``i`` from the start of the tile. In tiles
     of 512 it reads other elements of ``x`` than in tiles of 32.
@@ -329,7 +358,7 @@ def same_in_any_tile(
     with environment, host:
         return (
             all(
-                keeps_places(env, node)
+                keeps_places(env, node, turned=turned)
                 for info in device_ir.graphs
                 for node in info.graph.nodes
                 if node.op == "call_function"
@@ -402,6 +431,28 @@ def keeps_default(env: CompileEnvironment) -> bool:
         # A range that ``hl.register_block_size`` sets, for a tile that the host
         # code can read, too.
         or any(block.registered_bounds is not None for block in spec.block_sizes)
+    )
+
+
+def tile_is_modelled(env: CompileEnvironment) -> bool:
+    """Whether a model of the launch may pick the tile that a kernel runs with untuned
+    (``pointwise_cost.unsearched_pointwise_default``): that of one loop over two axes or
+    more with pointwise operations alone, whose sizes are in the key of the binding and
+    whose options nobody set."""
+    spec, settings = env.config_spec, env.settings
+    blocks = tuple(block.block_id for block in spec.block_sizes)
+    return (
+        len(blocks) > 1
+        and bool(spec.pointwise_facts)
+        and spec.cute_tile_loop_paths == ((blocks,),)
+        and not spec.reduction_block_ids
+        and spec.target_device_capability in POINTWISE_DEFAULT_CAPABILITIES
+        and settings.static_shapes
+        and not settings.disable_autotuner_heuristics
+        and not settings.autotune_config_overrides
+        and env.process_group_name is None
+        and not spec.has_explicit_pdl
+        and all(block.registered_bounds is None for block in spec.block_sizes)
     )
 
 

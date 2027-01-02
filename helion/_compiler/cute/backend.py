@@ -3923,15 +3923,33 @@ class CuteBackend(Backend):
         self, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         from .autotune.heuristics import register_seed_facts
+        from .autotune.heuristics.cute_launch_bounds import tile_is_modelled
+        from .loop_launch_config import loop_launches_of
         from .loop_launches import offer_loop_launches
         from .state import cute_env_state
 
         facts = register_seed_facts(env, device_ir)
         offer_loop_launches(env, device_ir)
-        num_sm: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
-            {"config_num_sm"}
-        )
-        return facts | num_sm if cute_env_state(env).stages_by_num_sm else facts
+        state = cute_env_state(env)
+        # What an untuned kernel runs with is a seed, and these are ranked anew.
+        state.unsearched_seed = None
+        num_sm: CompilerHeuristicSpecializationFact = "config_num_sm"
+        loops = loop_launches_of(env.config_spec)
+        if state.stages_by_num_sm or (
+            loops is not None
+            and any(
+                # (A search starts from what each loop runs with untuned.)
+                tile_is_modelled(loop.env)
+                or num_sm
+                in (
+                    extractor.fact
+                    for extractor in loop._compiler_seed_specialization_extractors
+                )
+                for loop in loops.loops
+            )
+        ):
+            return facts | {num_sm}
+        return facts
 
     def postprocess_seed_configs(
         self, env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
@@ -4007,6 +4025,7 @@ class CuteBackend(Backend):
     def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
         from .autotune.heuristics.cute_lane_carry_rows import unsearched_row_defaults
         from .autotune.heuristics.cute_launch_bounds import unsearched_gather_default
+        from .autotune.pointwise_cost import unsearched_pointwise_default
         from .loop_launch_config import unsearched_loop_default
 
         default = super().unsearched_default_config(bound)
@@ -4019,6 +4038,8 @@ class CuteBackend(Backend):
         if state.unsearched_seed is None:
             device_ir = bound.host_function.device_ir
             config = unsearched_gather_default(env, device_ir)
+            if config is None:
+                config = unsearched_pointwise_default(env, device_ir)
             configs = [config] if config else unsearched_row_defaults(env, device_ir)
             state.unsearched_seed = (
                 next((seed for seed in configs if self._renders(bound, seed)), None),
