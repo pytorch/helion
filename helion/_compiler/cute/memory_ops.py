@@ -158,6 +158,7 @@ from .emitters.memory_access import _cute_tensor_dim_size_expr
 from .emitters.memory_access import _cute_unique_graph_block_id
 from .emitters.memory_access import _matching_block_ids
 from .emitters.memory_access import _maybe_codegen_cute_packed_affine_lhs_load
+from .emitters.memory_access import cute_mask_beside_dims
 from .emitters.memory_access import protect_numeric_coordinates
 from .emitters.memory_access import resolve_tensor_index_args
 from .gathered_bounds import mask_bounded_gather_positions
@@ -2005,6 +2006,16 @@ def _cute_guarded_store(
         stmt = ast.If(test=mask_ast, body=[stmt], orelse=[])
     state.add_statement(ast.fix_missing_locations(stmt))
     return ast.Constant(value=None)
+
+
+def _cute_under_masks(state: CodegenState, stores: ast.stmt) -> ast.stmt:
+    """``stores``, a loop over the elements that a thread stores, under the masks of the
+    tiles that the store has no dim of (``elements_beside_dims``)."""
+    mask = cute_mask_beside_dims(state)
+    if mask is None:
+        return stores
+    test = cast("ast.expr", expr_from_string(mask))
+    return ast.fix_missing_locations(ast.If(test=test, body=[stores], orelse=[]))
 
 
 _PERSISTENT_BRANCH_VEC_LOAD = "_helion_persistent_branch_vec_load"
@@ -4197,10 +4208,13 @@ def _codegen_cute_affine_range_store(
         for statement in body
     ]
     if len(loops) == 1:
-        return loops[0]
+        return _cute_under_masks(state, loops[0])
     # One statement, which a loop over the lanes of the thread repeats as a whole.
-    return create(
-        ast.If, test=expr_from_string(mask_var or "True"), body=loops, orelse=[]
+    return _cute_under_masks(
+        state,
+        create(
+            ast.If, test=expr_from_string(mask_var or "True"), body=loops, orelse=[]
+        ),
     )
 
 
@@ -4495,16 +4509,19 @@ def _codegen_cute_affine_reshape_store(
             ast.If(test=mask_ast, body=[store_stmt], orelse=[])
         )
 
-    return create(
-        ast.For,
-        target=create(ast.Name, id=lane_var, ctx=ast.Store()),
-        iter=expr_from_string(f"range({factor})"),
-        body=[
-            statement_from_string(f"{value_var} = {value_expr}"),
-            store_stmt,
-        ],
-        orelse=[],
-        type_comment=None,
+    return _cute_under_masks(
+        state,
+        create(
+            ast.For,
+            target=create(ast.Name, id=lane_var, ctx=ast.Store()),
+            iter=expr_from_string(f"range({factor})"),
+            body=[
+                statement_from_string(f"{value_var} = {value_expr}"),
+                store_stmt,
+            ],
+            orelse=[],
+            type_comment=None,
+        ),
     )
 
 
@@ -4734,10 +4751,10 @@ def _codegen_cute_strided_slice_store(
         orelse=[],
         type_comment=None,
     )
-    if holding_lane is None:
-        return loop
-    guard = expr_from_string(f"{holding_lane} < 1")
-    return create(ast.If, test=guard, body=[loop], orelse=[])
+    if holding_lane is not None:
+        guard = expr_from_string(f"{holding_lane} < 1")
+        loop = create(ast.If, test=guard, body=[loop], orelse=[])
+    return _cute_under_masks(state, loop)
 
 
 def _codegen_cute_store_loaded_index_trailing_slices(

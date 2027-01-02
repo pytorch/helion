@@ -10370,7 +10370,9 @@ inputs with two seeds, six element layouts and three loop layouts.
   Nor does the pass place any in a nest where the second access of such a pair is a store of
   a thread without an element, or reads one. An element decides on the store, and it lacks
   the mask of a tile that may end ahead of its threads, as
-  `hl.tile([13, 4], block_size=[16, 4])` does (`stored_past_the_end`).
+  `hl.tile([13, 4], block_size=[16, 4])` does (`stored_past_the_end`). That is so for what
+  `cute-threads-without-an-element-leave-a-value` names: a value read behind the loop over the
+  tile, and a root loop that goes without these masks.
 - What is wrong: the threads make the two in any order, and nothing says so. The
   barrier pass places what it can for the outer dims and refuses nothing for
   them (`_add_barriers` in `helion/_compiler/cute/lane_loops/nest_check.py`).
@@ -10397,14 +10399,13 @@ inputs with two seeds, six element layouts and three loop layouts.
   The store of a thread without an element is wrong by itself. As long as it is made,
   a barrier would only make it the last one in each launch: with `if ids[c] < 1`, no
   such `c` and a tile of 13 in 16 threads, `a[i]` ended as 6 in 60 of 60 launches on a
-  B200 without the barrier, and as 9 in 60 of 60 with it.
+  B200 without the mask and the barrier, and as 9 in 60 of 60 with the barrier alone.
   The pass does not ask whether a zero passes the test, as it does not with `ids[c] > 0`.
   Nor does it ask where in the nest a barrier would stand. So such a nest keeps all the
   races that it had.
-- Pinned by: three tests,
-  `test/test_cute_outer_dims_of_a_tile.py::test_a_kernel_without_a_place_for_the_barrier_stays_as_it_is`,
-  `::test_a_store_that_a_thread_without_an_element_can_make_takes_no_barrier` and
-  `::test_a_barrier_of_a_load_still_leaves_such_a_nest`.
+- Pinned by: two tests,
+  `test/test_cute_outer_dims_of_a_tile.py::test_a_kernel_without_a_place_for_the_barrier_stays_as_it_is` and
+  `::test_a_store_that_a_thread_without_an_element_makes_takes_no_barrier`.
 
 ## cute-two-updates-where-no-barrier-can-stand
 
@@ -11737,6 +11738,119 @@ inputs with two seeds, six element layouts and three loop layouts.
   reaches a combine, and `_every_thread_names_within` does not follow
   persistent grid loops. A participation proof or an identity-masked
   lowering changes or refuses kernels that compile today.
+- Pinned by: none.
+
+## cute-threads-without-an-element-leave-a-value
+
+- Area: CuTe backend, a tile that ends ahead of its threads, and a value
+  that a branch or loop on an element makes and that is read behind the
+  loop over the tile, or that decides on a cross-thread reduction or on
+  where a `for` loop begins. Also all stores that an element of such a tile decides
+  on and that have no dim of it, in a root loop where one of them would need a
+  barrier that cannot stand, or that is refused with their masks. Where the kernel is
+  refused behind its last root loop, that holds for each of them.
+- What is wrong: a thread past the end of the tile has no element and loads
+  a zero, so it goes where a zero goes. **A `while` loop that makes such a
+  value may never end**:
+
+  ```python
+  for i in hl.grid(3):
+      steps = hl.zeros([], dtype=torch.int32)
+      for c in hl.tile(13):  # a tile of 16 threads
+          n = ids[c]
+          while n != 1:      # for ever on the threads 13 to 15
+              n, steps = n // 2, steps + 1
+      out[i, 0] = steps
+  ```
+
+  Behind a branch such a thread can hold another value than all threads with
+  an element:
+
+  ```python
+  for i in hl.grid(3):
+      v = hl.zeros([], dtype=torch.int32)
+      for c in hl.tile(11):
+          if ids[c] >= 50:   # which all elements pass
+              v = x[i, 3]
+      for d in hl.tile(16):  # the same threads
+          out[i, d] = v      # zeros in the columns 11 to 15
+  ```
+
+  With every `ids[c]` at 100 that was so in 20 of 20 launches on a B200, at
+  the default config. With `if ids[c] < 50` and every `ids[c]` at 0 the
+  zero takes the branch as well, and the result is right. A store at one
+  place, `out[i, 9] = v`, is made by all threads and was right in 200 of 200
+  launches, by which one came last.
+
+  Where the value is loaded in the branch or loop, `a[i, 0] = 4` and then
+  `v = a[i, 0]`, that store is made all the same if no element comes to it.
+
+  A store is made all the same, too, beside another access to its tensor, a store ahead
+  of it or a load behind it, if no barrier can stand between the two
+  (`cute-races-on-an-outer-dim-where-no-barrier-can-stand`): both are in one branch or
+  loop on an element of a second tile, or in two tiles of a loop in such a branch, or the
+  barrier would have to wait for a reduction. Then no store of the root loop has such a
+  mask (`MasksBesideDimsRefused` in `cute/lane_loops/barriers.py`), also if the pass takes
+  barriers back for another store that has none. In a kernel that one more barrier can hang
+  (`another_barrier_can_hang`) that holds for the store alone, as here beside the sum. There
+  it holds for a store that has no other access beside it as well, if the tile is one of
+  several and it stores a value that is no plain number: a thread without an element in the
+  last tile would leave what an earlier one gave it (`is_a_flag` in `_keep_ordered_stores`
+  knows plain numbers alone).
+
+  ```python
+  for i in hl.grid(3):
+      for c in hl.tile(13):
+          a[i, 0] = 3
+          if ids[c] < 50:      # every ids[c] is 100
+              a[i, 0] = 4      # yet a[i, 0] ends as 4
+          if ids[c] < 200:
+              out[i, 0] = x[i, c].sum(-1)
+  ```
+- Since: on `main` when the entry was added.
+- Why deferred: a mask can only take the branch or loop away from such a
+  thread, which breaks the form with `ids[c] < 50`. For this reason all that
+  such a value comes from keeps the code without the mask (`_kept` in
+  `cute/loop_lengths.py`). A `for` loop that begins at such a value can hold
+  a barrier, to which all threads have to come. A fix has to give the value
+  of a thread with an element to the others behind the loop, or to let such
+  a thread make the store. The stores of the last kernel need every thread
+  where a zero passes the test as all elements do: each makes both and ends with
+  the 4. With a mask on the second one, a thread past the end would make the first
+  one alone, and its 3 could come behind the 4 of the others. A fix has to take
+  the store of such a thread away at both places, and ahead of any other tile.
+- Pinned by: `test_threads_that_a_kernel_needs_stay` in
+  `test/test_cute_padding_in_branches.py`, for the kernels that are right.
+
+## cute-threads-without-an-element-load-outside-a-tensor
+
+- Area: CuTe backend, a tile that ends ahead of its threads, and a load
+  whose place is inside its tensor only for the elements that come to it.
+- What is wrong: a thread past the end of the tile has no element and loads
+  a zero, so it goes where a zero goes, and makes the loads there:
+
+  ```python
+  for i in hl.grid(3):
+      for c in hl.tile(13):         # a tile of 16 threads
+          if skip[i, c] == 0:       # ones in the last row
+              out[i, c] = x[i, 5]   # x has two rows
+  ```
+
+  No element of the last row takes the branch, so every access of the program
+  is inside, but the threads 13 to 15 load `x[2, 5]`. It is the same for a
+  place that a branch makes, and for a loop that begins at an element, as
+  `hl.grid(first[c], first[c] + 2)`. No result comes from such a load, but a
+  loop there can run as often as the loaded number says, and an address
+  outside of all memory of the launch ends it with an error. Such a thread
+  also runs all `n` rounds of `hl.grid(n - ids[c])`.
+- Since: on `main` when the entry was added.
+- Why deferred: a mask on every load whose place is not proven inside costs
+  speed. On a B200 sums over `range(i, n)` ran at 0.46x to 0.97x with it, and
+  two loads in a branch on an element at 0.72x to 1.00x. A mask on the loop
+  or on the test of the branch would do for all that is in it. But it sends
+  such a thread to the other side of the branch, to the loads there, and
+  gives it other results than before, on which further loads can depend. And
+  a loop or branch that some threads skip must not hold a barrier.
 - Pinned by: none.
 
 ## integer-to-bf16-above-2-24-rounds-once

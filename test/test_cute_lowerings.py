@@ -14588,6 +14588,7 @@ class TestCuteLowerings(unittest.TestCase):
         codegen = SimpleNamespace(
             active_device_loops={0: [SimpleNamespace(strategy=loop_strategy)]},
             current_grid_state=None,
+            backend_state=CuteCodegenState(),
             codegen_graphs=[
                 ForLoopGraphInfo(graph_id=0, graph=graph, node_args=[], block_ids=[0])
             ],
@@ -15966,6 +15967,7 @@ class TestCuteLowerings(unittest.TestCase):
 
     def test_cute_combined_mask_skips_none_axes(self) -> None:
         state = SimpleNamespace(
+            fx_node=None,
             codegen=_FakeMaskCodegen(_FakeMaskedLoopStrategy([1]), {1}),
             device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         )

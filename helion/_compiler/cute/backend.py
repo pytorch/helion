@@ -7868,6 +7868,7 @@ class CuteBackend(Backend):
         that got barriers for a later loop's axis is raised as one here
         (``refuse_later_barriers``).
         """
+        from .idle_threads import note_refused_root
         from .idle_threads import refuse_later_barriers
         from .kernel_generators import CuteRegeneration
         from .kernel_generators import FragmentLayoutDeclined
@@ -7876,6 +7877,7 @@ class CuteBackend(Backend):
         if isinstance(error, CuteRegeneration.explicit_signals):
             return error
         refuse_later_barriers(codegen, error)
+        note_refused_root(codegen)
         plans = codegen.device_function.cute_state.root_plans
         if plans.packet_scan:
             return PacketScanRefused("cute", str(error))
@@ -8139,6 +8141,13 @@ class CuteBackend(Backend):
         from .loop_carries import finish_while_loop_body
 
         finish_while_loop_body(state, outputs, initials)
+
+    def while_loop_condition(
+        self, state: CodegenState, condition: ast.expr
+    ) -> ast.expr:
+        from .loop_carries import while_loop_condition
+
+        return while_loop_condition(state, condition)
 
     def synthetic_thread_axis_sizes(self, codegen: GenerateAST) -> Mapping[int, int]:
         return cute_codegen_state(codegen).synthetic_arange_axis_sizes

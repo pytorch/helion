@@ -70,7 +70,9 @@ from typing import NamedTuple
 from ... import exc
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..device_function import DeviceFunction
 from ..device_function import TensorArg
+from ..host_function import NoCurrentFunction
 from ..loop_dependency_checker import _THROUGH_POINTERS
 from ..loop_dependency_checker import _reaches
 from ..loop_dependency_checker import _storage_id
@@ -110,11 +112,11 @@ from .thread_budget import thread_idx_axis
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
-    from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
 
     # Whether a call is of a kind.
@@ -170,6 +172,42 @@ def _current_root(codegen: GenerateAST) -> int:
     of root loops behind the last one."""
     pid = codegen.device_function.pid
     return len(pid.case_bodies) if isinstance(pid, ForEachProgramID) else 0
+
+
+def note_mask_beside_dims(codegen: GenerateAST, masks: Iterable[str]) -> bool:
+    """Keep that a node of the current root loop has ``masks`` of
+    ``loop_lengths.elements_beside_dims``, unless the loop goes without them (False)."""
+    state = cute_env_state(CompileEnvironment.current())
+    root = _current_root(codegen)
+    if root in state.masks_beside_dims_refused:
+        return False
+    state.masks_beside_dims.setdefault(root, set()).update(masks)
+    return True
+
+
+def current_masks_beside_dims() -> frozenset[str]:
+    """The masks that nodes of the current root loop have beside their dims."""
+    try:
+        codegen = DeviceFunction.current().codegen
+    except NoCurrentFunction:
+        return frozenset()
+    state = cute_env_state(CompileEnvironment.current())
+    return frozenset(state.masks_beside_dims.get(_current_root(codegen), ()))
+
+
+def note_refused_root(codegen: GenerateAST) -> None:
+    """The kernel is refused: if that is in a root loop, only this loop goes without its
+    masks beside dims.  Behind the last one nothing says which loop it is for, so each does."""
+    state = cute_env_state(CompileEnvironment.current())
+    if not state.masks_beside_dims:
+        return
+    root = _current_root(codegen)
+    if root < len(codegen.host_function.device_ir.root_ids):
+        state.masks_beside_dims = {
+            masked: masks
+            for masked, masks in state.masks_beside_dims.items()
+            if masked == root
+        }
 
 
 def refuse_later_barriers(codegen: GenerateAST, error: exc.BackendUnsupported) -> None:

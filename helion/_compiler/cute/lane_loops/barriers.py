@@ -1068,6 +1068,7 @@ def add_thread_barriers(
     later_root: int | None = None,
     outer_dims: bool = False,
     tile_masks: Collection[str] = (),
+    masks_beside_dims: Collection[str] = (),
 ) -> None:
     """Separate with block-wide barriers the tensor accesses threads could race on.
 
@@ -1224,6 +1225,9 @@ def add_thread_barriers(
     no barrier can order.  And it leaves the nest as the earlier rounds have it where a
     barrier would show what a thread without an element stores (``stored_past_the_end``,
     ``tile_masks`` are the masks of all tiles).
+    ``masks_beside_dims`` are those that a store or load has for the elements that decide on
+    it (``loop_lengths.elements_beside_dims``).  Where such a mask needs a barrier that this
+    run leaves out, it raises ``MasksBesideDimsRefused``.
     """
     asked = _Round.NEWER if later_root is None else _Round.LATER
     if outer_dims:
@@ -1809,10 +1813,12 @@ def add_thread_barriers(
         for tensor in leaf.statement.tensors_written | leaf.statement.opaque:
             storing[tensor].append((position, leaf.statement))
 
-    around_accesses: dict[tuple[int, str], list[frozenset[str]]] = {}
+    around_accesses: dict[tuple[int, str], list[tuple[ast.AST, frozenset[str]]]] = {}
 
-    def tests_around(statement: _Statement, tensor: str) -> list[frozenset[str]]:
-        """What a thread that makes each access of ``tensor`` in ``statement`` has found true."""
+    def accesses_around(
+        statement: _Statement, tensor: str
+    ) -> list[tuple[ast.AST, frozenset[str]]]:
+        """The parts of ``statement`` that access ``tensor``, each with what a thread that runs it has found true."""
         key = (id(statement), tensor)
         if key not in around_accesses:
             leaf = leaf_of.get(id(statement))
@@ -1821,13 +1827,21 @@ def add_thread_barriers(
             own = maps.locals[id(statement.node)].definitions
             # A name of the statement's own is another variable elsewhere.
             around_accesses[key] = [
-                outside.union(
-                    f"({test})" if names_of(test) & own.keys() else test
-                    for test in inside
+                (
+                    node,
+                    outside.union(
+                        f"({test})" if names_of(test) & own.keys() else test
+                        for test in inside
+                    ),
                 )
-                for inside in tests_inside(statement, statement.node, tensor)
-            ] or [outside]
+                for node, inside in _tested_accesses(statement.node)
+                if tensor in map(canonical, _tensor_mentions(node))
+            ] or [(statement.node, outside)]
         return around_accesses[key]
+
+    def tests_around(statement: _Statement, tensor: str) -> list[frozenset[str]]:
+        """What a thread that makes each access of ``tensor`` in ``statement`` has found true."""
+        return [found for _node, found in accesses_around(statement, tensor)]
 
     def tests_inside(
         statement: _Statement, part: ast.AST, tensor: str
@@ -1876,6 +1890,9 @@ def add_thread_barriers(
             a[i] = 6
             if ids[c] < 1:  # the threads 13 to 15 load a zero
                 a[i] = 9
+
+        In a loop around the two stores no element decides on the 6, and each store counts
+        by itself: with the mask on the 9 the loop has no such store.
         """
         if tensor not in statement.tensors_written | statement.opaque:
             return False
@@ -1885,10 +1902,13 @@ def add_thread_barriers(
                 mask not in {canonical(test.strip("()")) for test in found}
                 and any(
                     names & decided
-                    for names in (statement.reads, *map(names_of, found))
+                    for names in (
+                        _names_mentioned(node, rename_groups),
+                        *map(names_of, found),
+                    )
                 )
                 for mask, decided in ending.items()
-                for found in tests_around(statement, tensor)
+                for node, found in accesses_around(statement, tensor)
             )
         return past_the_end[key]
 
@@ -1969,6 +1989,17 @@ def add_thread_barriers(
             reached = reached.union(*(axes for axes in tied if axes & reached))
         return any(axes & reached for axes in theirs_only)
 
+    def dependents_of_loops() -> set[str]:
+        """What is computed from the variable of a loop around the nest that may run more than once."""
+        return dependents(
+            {
+                canonical(loop.target.id)
+                for loop in loop_headers
+                if isinstance(loop.target, ast.Name)
+                and ((count := maps.trip_count(loop)) is None or count > 1)
+            }
+        )
+
     def dependents(names: AbstractSet[str]) -> set[str]:
         """``names`` and the names computed from them, the tile masks included."""
         return set(names) | _dependent_names(
@@ -1976,6 +2007,51 @@ def add_thread_barriers(
             (bool(statement.reads & names) for statement in guided),
             frozenset(),
         )
+
+    of_elements = frozenset(map(canonical, masks_beside_dims))
+    # Those among them that another iteration may give another value: it has another tile.
+    changing = of_elements & dependents_of_loops() if of_elements else of_elements
+    # The pairs that this round leaves in any order, and whether the later one is in
+    # another iteration.
+    left_out: list[tuple[_Statement, _Statement, AbstractSet[str], bool]] = []
+
+    def refuse_parted(
+        pairs: Iterable[tuple[_Statement, _Statement, AbstractSet[str], bool]],
+    ) -> None:
+        """Raise ``MasksBesideDimsRefused`` if an unordered pair is right only without a mask that one of the two has beside its dims.
+
+        A thread without an element makes the 6 and not the 9, and its 6 can be the last
+        one.  Without the mask each thread ends with the 9::
+
+            a[i] = 6
+            if ids[c] < 50:  # which all elements pass, and a zero
+                if mask_1:
+                    a[i] = 9
+
+        Or it loads what no thread has stored yet, where each has stored the 9 itself::
+
+            if ids[c] < 50:
+                if mask_1:
+                    a[i] = 9
+            last = a[i]
+        """
+        for first, second, tensors, later in pairs if of_elements else ():
+            for tensor in tensors & (first.tensors_written | first.opaque):
+                mine, theirs = (
+                    [
+                        {canonical(test.strip("()")) for test in found} & of_elements
+                        for found in tests_around(statement, tensor)
+                    ]
+                    for statement in (first, second)
+                )
+                stores = tensor in second.tensors_written | second.opaque
+                loads = tensor in second.tensors_read | second.opaque
+                for here, there in itertools.product(mine, theirs):
+                    passed = changing if later else frozenset[str]()
+                    if (stores and there - (here - passed)) or (
+                        loads and here - (there - passed)
+                    ):
+                        raise MasksBesideDimsRefused
 
     def repeats(
         statement: _Statement, tensor: str, varying: Iterable[str], axes: set[int]
@@ -2352,6 +2428,7 @@ def add_thread_barriers(
                     )
                     if tensors and not outer_dims:
                         reject(tensors)
+                    left_out.append((first.statement, second.statement, tensors, False))
                     continue
                 to_order.append((first.statement, second.statement, tensors))
                 block.requests.append((after, before))
@@ -3228,6 +3305,7 @@ def add_thread_barriers(
             tensors = without_atomics(first.statement, second.statement, tensors)
             if tensors and not outer_dims:
                 reject(tensors)
+            left_out.append((first.statement, second.statement, tensors, True))
             continue
         close_iteration(first, level, tail)
         wrap_placed = True
@@ -3312,9 +3390,20 @@ def add_thread_barriers(
             if not any(itertools.starmap(rely, barriers)):
                 around.requests.append((at, behind))
         place(around.requests, around)
+
+    def asked_for() -> Iterator[tuple[_Statement, _Statement, AbstractSet[str], bool]]:
+        """The pairs of ``to_order``, as in ``left_out``."""
+        across = {(id(pair[0].statement), id(pair[1].statement)) for pair in wraps}
+        for first, second, tensors in to_order:
+            yield first, second, tensors, (id(first), id(second)) in across
+
+    refuse_parted(left_out)
     if ending and any(itertools.starmap(shows_such_a_store, to_order)):
-        for block in blocks:
-            take_back_outer_barriers(block.items or [])
+        refuse_parted(asked_for())
+        taken = [take_back_outer_barriers(block.items or []) for block in blocks]
+        if of_elements and any(taken):
+            # One of them can have kept such a pair in order, in a loop inside this nest.
+            raise MasksBesideDimsRefused
         return
     # The pass expanding a placeholder rewrites the lane loop holding it.  A
     # placeholder inside a device loop of this nest (a leaf of its own, whose
@@ -3363,6 +3452,8 @@ def add_thread_barriers(
         )
         if not (deferred or outer_dims):
             raise _unplaced_barrier(rewritten)
+        # (A barrier of this round that finds no place behind the reduction is left out.)
+        refuse_parted(asked_for())
         return
     for block in blocks:
         for position in sorted(placed[id(block)]):
@@ -3371,6 +3462,12 @@ def add_thread_barriers(
 
 
 _UNIFORM_GT_MARKER = "_helion_uniform_gt"
+
+
+class MasksBesideDimsRefused(exc.Base):
+    """The current root loop needs a barrier where none can stand, for a mask of
+    ``loop_lengths.elements_beside_dims``.  ``generate_ast`` generates the kernel again
+    without these masks in this loop."""
 
 
 class LaterBarriersRefused(exc.Base):
@@ -3573,8 +3670,11 @@ def _registers_only(stmt: ast.stmt) -> bool:
 
 def take_back_outer_barriers(
     items: list[ast.AST] | list[ast.AST | LanePlacement],
-) -> None:
-    """Take out of ``items`` what the round for the outer dims of a tile (``_Round.OUTER``) has placed or marked, and give the barriers of loads their tags back.  That round refuses nothing, so its barriers can go where one is not wanted."""
+) -> bool:
+    """Take out of ``items`` what the round for the outer dims of a tile (``_Round.OUTER``) has placed or marked, and give the barriers of loads their tags back.  That round refuses nothing, so its barriers can go where one is not wanted.
+
+    Returns whether there was any."""
+    found = False
     bodies: list[list[Any]] = [items]
     for root in items:
         for node in ast.walk(root) if isinstance(root, ast.AST) else ():
@@ -3584,23 +3684,28 @@ def take_back_outer_barriers(
                 if isinstance(body := getattr(node, name, None), list)
             ]
     for body in bodies:
-        body[:] = [
+        kept = [
             item
             for item in body
             if not (isinstance(item, ast.AST) and is_outer_barrier(item))
         ]
+        found = found or len(kept) < len(body)
+        body[:] = kept
     for root in items:
         for node in ast.walk(root) if isinstance(root, ast.AST) else ():
             # (Only this round sets the first mark, also on what an earlier one has marked.)
             if hasattr(node, HELION_STARTS_A_PAIR_ATTR):
                 delattr(node, HELION_STARTS_A_PAIR_ATTR)
             if getattr(node, HELION_BARRIER_ROUND_ATTR, None) is _Round.OUTER:
+                found = True
                 delattr(node, HELION_BARRIER_ROUND_ATTR)
                 delattr(node, HELION_BARRIER_BEFORE_ATTR)
             if hasattr(node, _TAKEN_TAG_ATTR):
+                found = True
                 tag = getattr(node, _TAKEN_TAG_ATTR)
                 setattr(node, HELION_RAW_BARRIER_TENSORS_ATTR, tag)
                 delattr(node, _TAKEN_TAG_ATTR)
+    return found
 
 
 def _defer_past_lane_reduces(

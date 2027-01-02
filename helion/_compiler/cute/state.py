@@ -321,6 +321,11 @@ class CuteEnvState:
     # kernel, None until the first of them asks.  A kernel that is refused with the
     # columns filled is generated once more without (``CuteRegeneration.run``).
     top_1s_fill_their_columns: bool | None = None
+    # The masks of ``loop_lengths.elements_beside_dims`` that the stores, loads and loops of
+    # each root loop got in this pass, by the loop's place in the kernel, and the root loops
+    # that go without these masks, as they were refused with them.
+    masks_beside_dims: dict[int, set[str]] = dataclasses.field(default_factory=dict)
+    masks_beside_dims_refused: frozenset[int] = frozenset()
     # Roots whose products over whole tiles stay in the scalar loop: set by
     # ``generate_ast`` while it regenerates a kernel in which the operand copies
     # of the tensor cores did not fit (``WholeTileProductsTooLarge``).

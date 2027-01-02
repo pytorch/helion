@@ -188,6 +188,12 @@ def loads_none_of(written: Sequence[torch.Tensor] | None, load: torch.fx.Node) -
     )
 
 
+def may_load_from(load: torch.fx.Node, store: torch.fx.Node) -> bool:
+    """Whether ``load``, also an atomic, may read the tensor that ``store`` writes."""
+    tensor = _host_value(store.args[0])
+    return not loads_none_of(None if tensor is None else [tensor], load)
+
+
 def _host_value(target: object) -> torch.Tensor | None:
     """The host tensor that ``target`` names, None for anything else."""
     if (

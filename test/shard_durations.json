@@ -360,6 +360,7 @@
  "test/test_cute_owner_epilogue.py": 27.6,
  "test/test_cute_packed_tile_refusals.py": 15.3,
  "test/test_cute_packet_scans.py": 28.0,
+ "test/test_cute_padding_in_branches.py": 6.0,
  "test/test_cute_paged_attention_base2_gpu.py": 14.1,
  "test/test_cute_paged_attention_boundaries_gpu.py": 4.3,
  "test/test_cute_paged_attention_cache_gpu.py": 17.9,

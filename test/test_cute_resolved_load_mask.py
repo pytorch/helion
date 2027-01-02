@@ -79,6 +79,7 @@ def test_full_slice_preserves_resolved_axis_mask(
     state = cast(
         "CodegenState",
         SimpleNamespace(
+            fx_node=None,
             codegen=codegen,
             device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         ),

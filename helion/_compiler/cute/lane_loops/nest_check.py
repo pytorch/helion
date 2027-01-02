@@ -51,11 +51,14 @@ from ..access_regions import block_size_constants
 from ..access_regions import block_size_symbol
 from ..access_regions import tile_begin_symbol
 from ..idle_threads import barrier_rounds
+from ..idle_threads import current_masks_beside_dims
 from ..idle_threads import later_barriers
 from ..idle_threads import note_barriers
+from ..idle_threads import note_refused_root
 from ..loop_lengths import another_barrier_can_hang
 from ..state import cute_codegen_state
 from ..thread_budget import MAX_THREAD_BLOCK_DIMS
+from .barriers import MasksBesideDimsRefused
 from .barriers import add_thread_barriers
 from .barriers import loop_starts
 from .markers import _encloses
@@ -584,13 +587,18 @@ def _add_barriers(
             )
     loops = [*loop_headers, *definitions, *_statements(items)]
     if not can_hang and (context.outer_dims or loop_starts(loops)):
-        add(
-            axis_sizes=axis_sizes,
-            definitions=[*definitions, *context.outer_dims],
-            carries=carries,
-            outer_dims=True,
-            tile_masks=_tile_masks(),
-        )
+        try:
+            add(
+                axis_sizes=axis_sizes,
+                definitions=[*definitions, *context.outer_dims],
+                carries=carries,
+                outer_dims=True,
+                tile_masks=_tile_masks(),
+                masks_beside_dims=current_masks_beside_dims(),
+            )
+        except MasksBesideDimsRefused:
+            note_refused_root(DeviceFunction.current().codegen)
+            raise
     _note_barriers(axis_sizes, of_root=of_root)
 
 

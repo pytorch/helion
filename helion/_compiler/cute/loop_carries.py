@@ -9,7 +9,9 @@ combine function of the user's own (``carried_fold_lowering``).
 finalization and the ``_cute_join_cast`` of every carried value whose DSL
 type may differ from its FX dtype (``carried_type_joins``).
 ``finish_while_loop_body`` casts the floats that a ``while`` loop carries
-(``CuteBackend.finish_while_loop_body``).
+(``CuteBackend.finish_while_loop_body``), and ``while_loop_condition`` keeps
+the threads past the end of a tile out of it
+(``CuteBackend.while_loop_condition``).
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from ..tile_strategy import NDTileStrategy
 from .device_range import INT32_RANGE_MESSAGE
 from .device_range import int32_range_guard
 from .device_range import needs_wide_increment
+from .emitters.memory_access import cute_mask_beside_dims
 from .lane_merged_carries import check_lane_merged_carries
 from .state import cute_codegen_state
 from .store_order import mark_unordered_stores
@@ -316,6 +319,24 @@ def finish_while_loop_body(
     """Cast the floats a ``while`` loop carries in ``outputs``; the tensors
     it carries stay as emitted."""
     _cast_carries(state, outputs, carried_type_joins(state, initials, tensors=False))
+
+
+def while_loop_condition(state: CodegenState, condition: ast.expr) -> ast.expr:
+    """``condition`` under the masks of the tiles whose elements decide on the loop, or on
+    what is around it, if no thread without an element is needed (``elements_beside_dims``).
+
+    A thread past the end of a tile loads a zero, and may never leave a loop on it::
+
+        for c in hl.tile(13, block_size=16):
+            n = lengths[c]
+            while n != 1:  # while_cond = mask_1 and n != 1
+                n = torch.where(n % 2 == 0, n // 2, 3 * n + 1)
+    """
+    mask = cute_mask_beside_dims(state)
+    if mask is None:
+        return condition
+    test = expr_from_string(f"{mask} and ({{condition}})", condition=condition)
+    return cast("ast.expr", test)
 
 
 def _cast_carries(

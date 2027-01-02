@@ -39,6 +39,7 @@ from ..type_info import SequenceType
 from ..type_info import TileIndexType
 from .block_uniform import block_uniform
 from .dtypes import masked_select_dtype
+from .emitters.memory_access import cute_mask_beside_dims
 from .handler_ops import extremum_result_kind
 from .state import cute_env_state
 from .synthetic_axes import branch_scope
@@ -113,10 +114,47 @@ def _cute_for_loop_step_codegen(state: CodegenState) -> list[object]:
     return _device_loop(state)
 
 
+def _without_iterations(state: CodegenState) -> CodegenState:
+    """``state`` with an empty range for the threads that have to stay out of the ``for`` loop (``elements_beside_dims``)::
+
+    bound = cutlass.Int64(rounds) if mask_1 else cutlass.Int64(0)
+    """
+    mask = cute_mask_beside_dims(state)
+    if mask is None:
+        return state
+    backend = CompileEnvironment.current().backend
+
+    def text(bound: object) -> str:
+        if isinstance(bound, ast.AST):
+            return state.codegen.lift(bound).id
+        return state.device_function.literal_expr(bound)
+
+    begins, bounds, values = *state.ast_args[1:3], state.proxy_arg(2)
+    assert isinstance(begins, list) and isinstance(bounds, list)
+    assert isinstance(values, (list, tuple))
+    ends = []
+    for begin, end, value in zip(begins, bounds, values, strict=True):
+        is_float = isinstance(value, torch.Tensor) and value.is_floating_point()
+        # (Exact for every bound that a loop can have.)
+        dtype = torch.float64 if is_float else torch.int64
+        first, last = (
+            backend.cast_ast(expr_from_string(text(bound)), dtype)
+            for bound in (begin, end)
+        )
+        bound = expr_from_string(
+            f"({{last}} if {mask} else {{first}})", last=last, first=first
+        )
+        ends.append(state.codegen.lift(bound, prefix="bound"))
+    args = [*state.ast_args]
+    args[2] = ends
+    return state._replace(ast_args=args)
+
+
 def _device_loop(state: CodegenState) -> list[object]:
     """The loop, as divergent control flow if threads run it a different number of times: some skip a barrier inside."""
     from .loop_lengths import divergent_loops
 
+    state = _without_iterations(state)
     graph = state.get_graph(state.proxy_arg(0))
     if state.fx_node not in divergent_loops(state.codegen):
         return graph.codegen(state)

@@ -25,6 +25,7 @@ import collections
 import operator
 import re
 import struct
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import cast
@@ -45,16 +46,20 @@ from ...language.tile_ops import tile_index
 from ...language.view_ops import subscript
 from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
+from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import control_flow_child_graph_ids
 from ..fx_side_effects import is_impure_node
 from ..host_function import HostFunction
+from ..indexing_strategy import is_block_size_index
 from ..inductor_lowering import SympyExprLowering
 from ..inductor_lowering import config_scalar_value
 from ..loop_dependency_checker import flat_offset_loads
 from ..loop_dependency_checker import memory_effects
+from ..utils import dim_subscripts
 from ..variable_origin import GridOrigin
 from ..variable_origin import TileCountOrigin
 from .block_uniform import loads_none_of
+from .block_uniform import may_load_from
 from .block_uniform import written_tensors
 from .dependence import FULL
 from .dependence import RESHAPES
@@ -117,6 +122,8 @@ class DivergentCalls(NamedTuple):
     loops: frozenset[torch.fx.Node] = frozenset()
     branches: frozenset[torch.fx.Node] = frozenset()
     holding: frozenset[torch.fx.Node] = frozenset()
+    # What ``elements_beside_dims`` gives.
+    elements: Mapping[torch.fx.Node, frozenset[int]] = MappingProxyType({})
 
 
 def divergent_loops(codegen: GenerateAST) -> frozenset[torch.fx.Node]:
@@ -179,6 +186,83 @@ def _roots_that_hold(codegen: GenerateAST) -> frozenset[int]:
     return state.roots_that_hold
 
 
+def elements_beside_dims(codegen: GenerateAST, node: torch.fx.Node) -> frozenset[int]:
+    """The blocks of which the store, load or loop ``node`` needs the mask although it has no dim for them.
+
+    ``a[i, 0]`` has none for ``c`` here, but each element of the tile decides on its own
+    whether it is stored::
+
+        for c in hl.tile(13, block_size=16):
+            if ids[c] < 50:
+                a[i, 0] = 4
+
+    The threads 13 to 15 have no element.  They load a zero and pass the test, so the
+    store needs the mask of the tile, ``indices_1 < 13``, too.  It is the same if an
+    element decides on what is stored, or where, and for a ``while`` loop, which such a
+    thread may never leave.  A load beside such a store takes its mask, and so does each
+    load or ``for`` loop on which a masked loop or load decides.
+
+    ``_kept`` has the exceptions: a kernel that needs these threads.  Where one is refused
+    with such masks, a root loop goes without (``CuteRegeneration``).
+    """
+    return _divergent_calls(codegen).elements.get(node, frozenset())
+
+
+def _may_meet(access: torch.fx.Node, store: torch.fx.Node) -> bool:
+    """Whether ``access`` may touch an element that ``store`` writes: not ``s[i, 0]`` beside ``s[i, 1]``."""
+    if not may_load_from(access, store):
+        return False
+    # (Each graph names a tensor with a node of its own.)
+    tensors = [_value(node.args[0]) for node in (access, store)]
+    places = [node.args[1] for node in (access, store)]
+    tensor = tensors[0]
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor is not tensors[1]
+        or not all(isinstance(place, (list, tuple)) for place in places)
+        # (An expanded view has one element at all places of a dim.)
+        or not CompileEnvironment.current().layout_is_non_overlapping(tensor)
+    ):
+        # (Maybe two views of one storage.  The place of a packed load is a number.)
+        return True
+    index, other = (
+        dict(
+            dim_subscripts(tensor.ndim, [*map(_value, cast("Sequence[object]", place))])
+        )
+        for place in places
+    )
+    return not any(
+        # (``s[i, True]`` has a mask for an index, and ``s[i, -1]`` counts from the end.)
+        type(a) is int and type(b) is int and a != b and a >= 0 and b >= 0
+        for a, b in ((index[dim], other[dim]) for dim in index.keys() & other.keys())
+    )
+
+
+def _is_one_tile(bounds: tuple[object, object, object]) -> bool:
+    """Whether a loop with these bounds and this step runs at most once."""
+    begin, end, step = bounds
+    return (
+        isinstance(begin, int)
+        and isinstance(end, int)
+        and isinstance(step, int)
+        and (end - begin <= step if step > 0 else end - begin >= step)
+    )
+
+
+def _sizes(value: object) -> set[sympy.Basic]:
+    """The symbols in the sizes of a tensor, or in a size itself; of several values together."""
+    value = _value(value)
+    if isinstance(value, torch.Tensor):
+        value = [*value.shape]
+    if isinstance(value, slice):
+        value = [value.start, value.stop]
+    if isinstance(value, (list, tuple)):
+        return set().union(*map(_sizes, value))
+    if isinstance(value, torch.SymInt):
+        return set(_tracing_ops._val_to_sympy(value).free_symbols)
+    return set()
+
+
 def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
     state = cute_codegen_state(codegen)
     if state.divergent_calls is None:
@@ -194,11 +278,18 @@ def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
             )
         ]
         state.divergent_calls = DivergentCalls()
-        if calls:
+        # A tile that gives no dim to the place of a store can decide on what it stores.
+        if calls or any(
+            node.target is memory_ops.store
+            and not _sizes(node.args[2:]) <= _sizes(node.args[1])
+            for info in codegen.codegen_graphs
+            for node in info.graph.nodes
+        ):
             values = _Values(codegen.codegen_graphs, codegen.device_function)
             loops = {
                 call for call in calls if _tracing_ops.is_for_loop_target(call.target)
             }
+            holding = frozenset(filter(values.holds_threads_up, calls))
             state.divergent_calls = DivergentCalls(
                 frozenset(filter(values.length_differs, loops)),
                 frozenset(
@@ -206,7 +297,8 @@ def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
                     for call in calls
                     if call not in loops and values.tiles_differ(call)
                 ),
-                frozenset(filter(values.holds_threads_up, calls)),
+                holding,
+                values.elements_beside_dims(bool(holding)),
             )
     return state.divergent_calls
 
@@ -350,6 +442,11 @@ def _is_scalar_assembly(node: torch.fx.Node) -> bool:
     return is_pure_scalar_assembly(assembly, node.args[1], node.args[4])
 
 
+def _value(argument: object) -> object:
+    """The value of a node, or ``argument`` itself."""
+    return argument.meta.get("val") if isinstance(argument, torch.fx.Node) else argument
+
+
 def _nodes_of(arguments: object) -> list[torch.fx.Node]:
     """The nodes in the arguments of a node."""
     found: list[torch.fx.Node] = []
@@ -362,9 +459,10 @@ class _Values(Dependence[_Fact]):
     """What each value of the kernel depends on.
 
     That is the blocks by whose elements it differs, None for the elements of a dim that
-    no block gives, as of ``hl.arange(4)``, ``_THREAD``, and each load or atomic that
-    reads what the kernel writes, perhaps between the loads of two threads.  For a
-    ``for`` loop it is what the number of its iterations depends on.
+    no block gives, as of ``hl.arange(4)``, ``_THREAD``, each load or atomic that reads
+    what the kernel writes, perhaps between the loads of two threads, and each ``while``
+    loop that it comes from.  For a ``for`` loop it is what the number of its iterations
+    depends on.
     """
 
     def __init__(self, graphs: Sequence[GraphInfo], function: DeviceFunction) -> None:
@@ -390,8 +488,11 @@ class _Values(Dependence[_Fact]):
             if node.target in ATOMIC_OPS
             or (node.target in _LOADS and not loads_none_of(written, node))
         )
+        self._stores = [node for node in self._nodes if node.target is memory_ops.store]
         # ``_equal_values`` of each graph.
         self._equal: dict[torch.fx.Graph, dict[torch.fx.Node, torch.fx.Node]] = {}
+        # ``_around`` of each graph.
+        self._outside: dict[torch.fx.Graph, frozenset[_Fact]] = {}
         # The loops over each block.
         self._loops: dict[int, list[torch.fx.Node]] = collections.defaultdict(list)
         for node in self._nodes:
@@ -427,6 +528,250 @@ class _Values(Dependence[_Fact]):
             return True
         return any(self._combined(node) & self._threaded for node in inside)
 
+    def elements_beside_dims(self, waits: bool) -> dict[torch.fx.Node, frozenset[int]]:
+        """``elements_beside_dims`` of each store, load and loop; ``waits`` as ``another_barrier_can_hang``."""
+        kept = self._kept(waits)
+
+        def missing(node: torch.fx.Node) -> frozenset[int]:
+            """The blocks beside the dims of ``node`` whose mask it needs."""
+            beside = self._decides(node) - self._own_masks(node)
+            return frozenset(
+                block
+                for block in beside
+                if isinstance(block, int) and node not in kept[block]
+            )
+
+        # Not the atomics: one thread makes such an update, which has an element, or it
+        # has the masks of all tiles.
+        found = {
+            node: blocks
+            for node in self._nodes
+            if node.target in (memory_ops.store, _tracing_ops._while_loop)
+            and (blocks := missing(node))
+        }
+        # A load without the mask of such a store would race with it.
+        stores = [node for node in found if node.target is memory_ops.store]
+        for node in self._nodes:
+            if node.target in _LOADS and node in self._written:
+                masks = [found[store] for store in stores if _may_meet(node, store)]
+                if blocks := missing(node).intersection(frozenset().union(*masks)):
+                    found[node] = blocks
+        # With its mask such a loop or load gives a thread without an element another value
+        # than before.  A load or ``for`` loop on which that value decides takes the mask
+        # too: the load could lie outside of its tensor, and the loop run for very long.
+        # Any other one stays as it is.
+        masked = {
+            node: blocks
+            for node, blocks in found.items()
+            if node.target is not memory_ops.store
+        }
+        for node in self._nodes if masked else ():
+            # (All threads run the loop of a rolled reduction to its end:
+            # ``LoopedReductionStrategy``.  The loads in it take the mask.)
+            if node.target in _LOADS or (
+                _tracing_ops.is_for_loop_target(node.target)
+                and not isinstance(
+                    self._graphs[cast("int", node.args[0])], ReductionLoopGraphInfo
+                )
+            ):
+                decides, around = self._decides(node), self._loops_around(node.graph)
+                # A ``while`` loop around it has not changed what decides yet, as such a
+                # thread evaluates the condition ahead of the loop alone.  But a loop
+                # around both can bring back what it gave.
+                changed = {
+                    item
+                    for item in masked.keys() & decides
+                    if item not in around
+                    or item in self._of(item.args[2]) | self._around(item.graph)
+                }
+                blocks = frozenset().union(*(masked[item] for item in changed))
+                # (No such thread is in the body of a loop with the mask.)
+                kept_out = [
+                    found.get(loop, ()) for loop, inside in around.items() if inside
+                ]
+                if blocks := (blocks & decides).difference(*kept_out):
+                    found[node] = found.get(node, frozenset()) | blocks
+        return found
+
+    def _decides(self, node: torch.fx.Node) -> frozenset[_Fact]:
+        """What decides on the store, load or loop ``node``: whether it runs, and on its place and operands or its iterations."""
+        around = self._around(node.graph)
+        if control_flow_child_graph_ids(node):
+            return around | self._control(node)
+        return around | self._subscript(node.args[1]) | self._of(node.args[2:])
+
+    def _own_masks(self, node: torch.fx.Node) -> frozenset[_Fact]:
+        """The blocks whose masks the store, load or loop ``node`` has from the dims in its subscript."""
+        if node.target not in (memory_ops.store, memory_ops.load):
+            return frozenset()
+        index = [_value(entry) for entry in cast("Sequence[object]", node.args[1])]
+        # (The size of a tile stands for the tile in it, ``c.begin`` for no element of it.)
+        return self._held(index) | {
+            self._env.canonical_block_id(block)
+            for size in index
+            if isinstance(size, torch.SymInt)
+            and is_block_size_index(size)
+            and (block := self._env.get_block_id(size)) is not None
+        }
+
+    def _loops_around(self, graph: torch.fx.Graph) -> dict[torch.fx.Node, bool]:
+        """The loops that ``graph`` is in by each of its calls, and whether in the body: a thread that never enters a ``while`` loop evaluates its condition once."""
+        found: dict[torch.fx.Node, bool] | None = None
+        for call in self._calls[graph]:
+            loops = self._loops_around(call.graph)
+            if call.target is not _tracing_ops._if:
+                body = 1 if call.target is _tracing_ops._while_loop else 0
+                loops[call] = self._ids[graph] == call.args[body]
+            found = (
+                loops
+                if found is None
+                else {
+                    loop: found[loop] and loops[loop] for loop in found if loop in loops
+                }
+            )
+        return found or {}
+
+    def _around(self, graph: torch.fx.Graph) -> frozenset[_Fact]:
+        """What it depends on whether and how often ``graph`` runs."""
+        if graph not in self._outside:
+            self._outside[graph] = frozenset().union(
+                *(
+                    self._control(call) | self._around(call.graph)
+                    for call in self._calls[graph]
+                )
+            )
+        return self._outside[graph]
+
+    def _kept(self, waits: bool) -> collections.defaultdict[int, set[torch.fx.Node]]:
+        """The loads, stores and ``while`` loops that stay without the mask of a tile.
+
+        With it a thread without an element loads a zero, and stays out of the loop.
+        That can break a kernel that is right without the mask: a sum in a branch or loop
+        that takes all threads, and a value that such a thread has behind the loop over
+        the tile::
+
+            for c in hl.tile(13):
+                if ids[c] < 50:  # which all elements pass, and a zero
+                    a[i, 0] = 4
+                    v = a[i, 0]
+            for d in hl.tile(16):
+                out[i, d] = v
+
+        So all that decides on that branch, and all that ``v`` comes from, stays.  So does
+        what decides on where a ``for`` loop begins: all threads may have to run it.  A
+        store beside another access to its tensor can stay, too, with what decides on it.
+        """
+        kept: collections.defaultdict[int, set[torch.fx.Node]] = (
+            collections.defaultdict(set)
+        )
+
+        def keep(facts: AbstractSet[_Fact]) -> None:
+            for block in facts:
+                if isinstance(block, int):
+                    kept[block] |= self._sources(facts, block)
+
+        for call in self._nodes:
+            if control_flow_child_graph_ids(call) and any(
+                self._combined(node) & self._threaded for node in self._run_by(call)
+            ):
+                keep(self._control(call) | self._around(call.graph))
+            if _tracing_ops.is_for_loop_target(call.target):
+                keep(self._of(call.args[1]))
+        for block, loops in self._loops.items():
+            for result in (result for loop in loops for result in loop.users):
+                # (Each result has a ``_phi``, which can be all that reads it.)
+                if block in self._known[result] and any(
+                    user.target is not _tracing_ops._phi or user.users
+                    for user in result.users
+                ):
+                    kept[block] |= self._sources(self._known[result], block)
+        if waits:
+            self._keep_ordered_stores(kept)
+        return kept
+
+    def _keep_ordered_stores(
+        self, kept: collections.defaultdict[int, set[torch.fx.Node]]
+    ) -> None:
+        """Add the stores to ``kept`` that only the order within each thread keeps right, in a kernel that one more barrier can hang.
+
+        Without the mask every thread makes both of these stores and ends with the 9.
+        With it on the second one, a thread without an element makes the first one alone,
+        and its 6 can come behind the 9 of the others::
+
+            a[i, 0] = 6
+            if ids[c] < 50:  # which all elements pass, and a zero
+                a[i, 0] = 9
+
+        No barrier stands between the two there (KNOWN_GAPS.md,
+        cute-races-where-one-more-barrier-can-hang).  So a store takes the mask only if such
+        a thread never touches its tensor: any other access to it has the mask too, and the
+        thread has no element in another tile.  Or if no order matters, as for a flag that
+        any element can set.  (In any other kernel the barrier pass finds the accesses that
+        none can order: ``MasksBesideDimsRefused``.)
+        """
+        # By store: the blocks beside its dims, and the other accesses to its tensor.
+        beside: dict[torch.fx.Node, tuple[set[int], list[torch.fx.Node]]] = {}
+        for store in self._stores:
+            decides = self._decides(store) - self._own_masks(store)
+            if blocks := {block for block in decides if isinstance(block, int)}:
+                others = {*self._stores, *self._written} - {store}
+                beside[store] = blocks, [o for o in others if _may_meet(o, store)]
+
+        def is_a_flag(store: torch.fx.Node) -> bool:
+            """Whether all that touches its elements stores the same number."""
+            stored = _value(store.args[0])
+            return isinstance(stored, torch.Tensor) and all(
+                access.target is memory_ops.store
+                and isinstance(tensor := _value(access.args[0]), torch.Tensor)
+                and tensor.dtype == stored.dtype
+                and not isinstance(access.args[2], torch.fx.Node)
+                and _literal(access.args[2]) == _literal(store.args[2])
+                for access in [store, *beside[store][1]]
+            )
+
+        def is_masked(access: torch.fx.Node, block: int) -> bool:
+            return access.target not in ATOMIC_OPS and (
+                block in self._own_masks(access)
+                or (block in self._decides(access) and access not in kept[block])
+            )
+
+        pending = True
+        while pending:
+            pending = False
+            for store, (blocks, others) in beside.items():
+                for block in blocks:
+                    if store not in kept[block] and not (
+                        is_a_flag(store)
+                        or (
+                            self._has_one_tile(block)
+                            and all(is_masked(other, block) for other in others)
+                        )
+                    ):
+                        kept[block] |= self._sources({store}, block)
+                        pending = True
+
+    def _has_one_tile(self, block: int) -> bool:
+        """Whether a thread without an element of ``block`` has none all through its root loop: every loop over it has the same tile, and no other one."""
+        tiles = [self._tile_bounds(loop, block) for loop in self._loops[block]]
+        return all(map(_is_one_tile, tiles)) and len({str(t[:2]) for t in tiles}) <= 1
+
+    def _sources(self, facts: AbstractSet[_Fact], block: int) -> set[torch.fx.Node]:
+        """The loads and ``while`` loops in ``facts``, and the stores that those loads may read, with what these come from, for a thread without an element of ``block``."""
+        found: set[torch.fx.Node] = set()
+        pending = list(facts)
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, torch.fx.Node) or node in found:
+                continue
+            found.add(node)
+            if node in self._written:
+                # (With the mask of the tile a load gives a zero, whatever is stored.)
+                if block not in self._own_masks(node):
+                    pending += [s for s in self._stores if may_load_from(node, s)]
+            elif node.target is memory_ops.store:
+                pending += self._decides(node)
+        return found
+
     def _run_by(self, call: torch.fx.Node) -> set[torch.fx.Node]:
         """The nodes of the graphs that ``call`` runs."""
         return _nodes_run_by(self._graphs, control_flow_child_graph_ids(call))
@@ -453,10 +798,11 @@ class _Values(Dependence[_Fact]):
         return held - self._held(node.meta.get("val")) or held
 
     def _control(self, call: torch.fx.Node) -> frozenset[_Fact]:
-        """As for any graph, but only the length of a ``for`` loop counts, not where it begins."""
+        """As for any graph, but only the length of a ``for`` loop counts, not where it begins, and a ``while`` loop stands for itself as well."""
         if _tracing_ops.is_for_loop_target(call.target):
             return self._known[call]
-        return super()._control(call)
+        found = super()._control(call)
+        return found | {call} if call.target is _tracing_ops._while_loop else found
 
     def _length(self, loop: torch.fx.Node) -> frozenset[_Fact]:
         """What the number of the iterations of ``loop`` depends on."""
@@ -655,8 +1001,21 @@ class _Values(Dependence[_Fact]):
             return frozenset()
         return super()._updates(call, initial)
 
+    def _tile_bounds(
+        self, loop: torch.fx.Node, block: int
+    ) -> tuple[object, object, object]:
+        """Where ``loop`` begins and ends along ``block``, and its step there."""
+        info = self._graphs[cast("int", loop.args[0])]
+        assert isinstance(info, ForLoopGraphInfo)
+        blocks = [*map(self._env.canonical_block_id, info.block_ids)]
+        return self._bounds(loop)[blocks.index(block)]
+
     def _runs_once(self, loop: torch.fx.Node) -> bool:
         """Whether ``loop`` has one tile under this config, so that no iteration sees what another one left."""
+        return all(map(_is_one_tile, self._bounds(loop)))
+
+    def _bounds(self, loop: torch.fx.Node) -> list[tuple[object, object, object]]:
+        """Where ``loop`` begins and ends, and its step, for each of its blocks."""
         info = self._graphs[cast("int", loop.args[0])]
         assert isinstance(info, ForLoopGraphInfo)
         begins, ends = (cast("Sequence[object]", bounds) for bounds in loop.args[1:3])
@@ -669,10 +1028,4 @@ class _Values(Dependence[_Fact]):
                 for block in info.block_ids
             ]
         )
-        return all(
-            isinstance(begin, int)
-            and isinstance(end, int)
-            and isinstance(step, int)
-            and (end - begin <= step if step > 0 else end - begin >= step)
-            for begin, end, step in zip(begins, ends, steps, strict=True)
-        )
+        return [*zip(begins, ends, steps, strict=True)]
