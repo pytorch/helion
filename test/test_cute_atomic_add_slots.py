@@ -1,11 +1,14 @@
 """A thread's sums of its atomic adds to the same elements (``cute_atomic_add_slots``,
-``helion/_compiler/cute/atomic_add_slots.py``)."""
+``helion/_compiler/cute/atomic_add_slots.py``), and what a kernel of such adds runs without
+a search (``CuteAtomicAddSlotsHeuristic.unsearched_config``)."""
 
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 import tempfile
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -29,6 +32,7 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_codegen import multi_shape_fingerprint
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dsl_compile import compile_launches
+from helion._testing.int_arguments import int_argument_asks
 from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
 
@@ -224,6 +228,343 @@ def _behind_a_barrier(
     return table
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_rows_of_columns(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for cols, rows in hl.tile([x.size(1), x.size(0)]):
+        hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_rows_from(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor, begin: hl.constexpr
+) -> torch.Tensor:
+    for rows, cols in hl.tile([0, begin], [x.size(0), x.size(1)]):
+        hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_slices_from(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor, begin: hl.constexpr
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(0)):
+        columns = slice(begin, x.size(1))
+        hl.atomic_add(table, [ids[rows], columns], x[rows, columns])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_to_every_other_column(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(0)):
+        columns = slice(0, x.size(1), 2)
+        hl.atomic_add(table, [ids[rows], columns], x[rows, columns])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_rows_inside_of_columns(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for cols in hl.tile(x.size(1)):
+        for rows in hl.tile(x.size(0)):
+            hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_rows_inside_of_planes(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for planes in hl.tile(x.size(0)):
+        for rows in hl.tile(x.size(1)):
+            target = ids[rows]
+            for cols in hl.tile(x.size(2)):
+                hl.atomic_add(table, [planes, target, cols], x[planes, rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _count_elements(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows, cols in hl.tile(ids.shape):
+        hl.atomic_add(table, [ids[rows, cols]], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _look_up_in_the_inner_loop(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(0)):
+        for cols in hl.tile(x.size(1)):
+            hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_at_two_tensors(
+    ids: torch.Tensor, others: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows, cols in hl.tile([x.size(0), x.size(1)]):
+        hl.atomic_add(table, [ids[rows], others[:, :], cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_rows_of_planes(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for planes, rows, cols in hl.tile([x.size(0), x.size(1), x.size(2)]):
+        hl.atomic_add(table, [planes, ids[rows], cols], x[planes, rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_to_rows_of_planes(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for cols, planes, rows in hl.tile([x.size(2), x.size(0), x.size(1)]):
+        hl.atomic_add(table, [planes, ids[rows], cols], x[planes, rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_planes(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(0)):
+        hl.atomic_add(table, [ids[rows], slice(None), slice(None)], x[rows, :, :])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_slices_in_a_loop(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(1)):
+        target = ids[rows]
+        for planes in hl.tile(x.size(0)):
+            hl.atomic_add(table, [planes, target, slice(None)], x[planes, rows, :])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_planes_in_a_loop(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows, cols in hl.tile([x.size(1), x.size(2)]):
+        target = ids[rows]
+        for planes in hl.tile(x.size(0)):
+            hl.atomic_add(table, [planes, target, cols], x[planes, rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_to_columns(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for cols, rows in hl.tile([x.size(1), x.size(0)]):
+        hl.atomic_add(table, [rows, ids[cols]], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _count_by_column(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows, cols in hl.tile(x.shape):
+        hl.atomic_add(table, [ids[rows], cols], 1)
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _look_up_in_the_middle_loop(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(1)):
+        for planes in hl.tile(x.size(0)):
+            target = ids[rows]
+            for cols in hl.tile(x.size(2)):
+                hl.atomic_add(table, [planes, target, cols], x[planes, rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _count_rows(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    for rows in hl.tile(ids.size(0)):
+        hl.atomic_add(table, [ids[rows]], 1)
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _look_up_values_in_the_inner_loop(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor, others: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(ids.size(0)):
+        target = ids[rows]
+        for cols in hl.tile(x.size(1)):
+            hl.atomic_add(table, [target, cols], x[others[rows], cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _round_in_the_inner_loop(
+    places: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(0)):
+        place = places[rows]
+        for cols in hl.tile(x.size(1)):
+            target = torch.floor(place).to(torch.int64)
+            hl.atomic_add(table, [target, cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", fast_math=True
+)
+def _add_what_is_above_zero(ids: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    sums = torch.zeros([100, x.size(1)], dtype=x.dtype, device=x.device)
+    for rows, cols in hl.tile(x.shape):
+        value = x[rows, cols]
+        hl.atomic_add(sums, [ids[rows], cols], torch.where(value > 0, value, 0.0))
+    return sums
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_remainders(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(0)):
+        target = ids[rows]
+        offset = rows.index[:, None]
+        for cols in hl.tile(x.size(1)):
+            value = x[rows, cols] + torch.fmod(-60 + offset, 8)
+            hl.atomic_add(table, [target, cols], value)
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_a_window(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor, start: int
+) -> torch.Tensor:
+    for rows in hl.tile(x.size(0)):
+        target = ids[rows]
+        for cols in hl.tile(start, start + 64):
+            hl.atomic_add(table, [target, cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_a_window_of_the_tile(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor, start: int
+) -> torch.Tensor:
+    for rows, cols in hl.tile([0, start], [x.size(0), start + 64]):
+        hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_rows_twice(
+    ids: torch.Tensor,
+    x: torch.Tensor,
+    table: torch.Tensor,
+    others: torch.Tensor,
+    y: torch.Tensor,
+) -> torch.Tensor:
+    """Two top-level loops, which launch one after another."""
+    for rows, cols in hl.tile([x.size(0), x.size(1)]):
+        hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
+    hl.barrier()
+    for rows, cols in hl.tile([y.size(0), y.size(1)]):
+        hl.atomic_add(table, [others[rows], cols], y[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _double_columns_then_add_rows(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor, doubled: torch.Tensor
+) -> torch.Tensor:
+    for cols in hl.tile(x.size(1)):
+        doubled[:, cols] = x[:, cols] * 2
+    hl.barrier()
+    for rows, cols in hl.tile([x.size(0), x.size(1)]):
+        hl.atomic_add(table, [ids[rows], cols], x[rows, cols])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_both_ways(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    """Two adds into one table."""
+    for rows, cols in hl.tile(x.shape):
+        value = x[rows, cols]
+        hl.atomic_add(table, [ids[rows], cols], value)
+        hl.atomic_add(table, [table.size(0) - 1 - ids[rows], cols], value)
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_once_a_tile(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    """(Once for each tile of the columns.)"""
+    for rows, _cols in hl.tile(x.shape):
+        hl.atomic_add(table, [ids[rows], 0], x[rows, 0])
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_tile_sizes(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    for rows, cols in hl.tile(x.shape):
+        hl.atomic_add(table, [ids[rows], cols], x[rows, cols] * rows.block_size)
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_a_count(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    """The values depend on how many tiles of columns came before."""
+    for rows in hl.tile(x.size(0)):
+        target = ids[rows]
+        tiles = hl.zeros([rows])
+        for cols in hl.tile(x.size(1)):
+            hl.atomic_add(table, [target, cols], x[rows, cols] + tiles[:, None])
+            tiles = tiles + 1
+    return table
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_and_store(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    twice = torch.empty_like(x)
+    for rows, cols in hl.tile(x.shape):
+        value = x[rows, cols]
+        twice[rows, cols] = value * 2
+        hl.atomic_add(table, [ids[rows], cols], value)
+    return twice
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_in_a_range(
+    ids: torch.Tensor, x: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    block = hl.register_block_size(16, 64)
+    for rows in hl.tile(x.size(0), block_size=block):
+        hl.atomic_add(table, [ids[rows], slice(None)], x[rows, :])
+    return table
+
+
 def _args(
     *shape: int, dtype: torch.dtype = torch.float32, table: int = 100
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -278,7 +619,8 @@ _ROWS = {"block_sizes": [256, 64], "num_threads": [4, 16], "cute_vector_widths":
 
 
 def test_a_thread_holds_its_sums_over_its_rows() -> None:
-    code = _code(_add_rows, _args(4096, 64), **_ROWS, cute_atomic_add_slots=4)
+    kernel = with_index_type(_add_rows)
+    code = _code(kernel, _args(4096, 64), **_ROWS, cute_atomic_add_slots=4)
     ((slots, loop),) = _held(code)
     assert loop.startswith("for lane_0 in range(64):")
     assert f"{slots} = _cute_atomic_add_slots(table, slots=4, copies=1, width=4)" in (
@@ -302,7 +644,8 @@ def test_each_unrolled_add_has_slots_of_its_own() -> None:
     # Single adds of four columns each: with slots in common, the first columns would
     # take them all.
     config = {"block_sizes": [256, 64], "num_threads": [4, 16], "cute_lane_unroll": 4}
-    code = _code(_add_rows, _args(4096, 64), **config, cute_atomic_add_slots=2)
+    kernel = with_index_type(_add_rows)
+    code = _code(kernel, _args(4096, 64), **config, cute_atomic_add_slots=2)
     ((slots, loop),) = _held(code)
     assert "slots=2, copies=4, width=1)" in code
     assert f"{slots}.add(lane_1, cute.crd2idx((" in loop
@@ -388,11 +731,26 @@ def test_the_file_of_an_aot_cache_keeps_single_adds(tmp_path: Path) -> None:
     assert generate_standalone_file(_histogram.name, [code], "", tmp_path).exists()
 
 
+def test_an_aot_cache_takes_the_packets_from_an_untuned_kernel() -> None:
+    # It launches its files for tables that start anywhere, and there each thread would
+    # wait for one single add of fp16 after another.
+    with cpu_render_target():
+        args = _args(4096, 64, dtype=torch.float16)
+        bound = cpu_bind(with_index_type(_add_rows_in_a_loop, torch.int32), args)
+        spec = bound.config_spec
+        assert bound._unsearched_default_config() != spec.default_config()
+        assert spec.seeds_rest_on_addresses
+        spec.unversioned_aot_owner = True
+        bound._rank_compiler_seeds_again(args)
+        assert bound._unsearched_default_config() == spec.default_config()
+
+
 def test_more_sums_than_registers_are_refused() -> None:
     # Nine sums and nine offsets for each of 16 columns.
     config = {"block_sizes": [256, 64], "num_threads": [4, 4], "cute_lane_unroll": 4}
+    kernel = with_index_type(_add_rows)
     with pytest.raises(helion.exc.InvalidConfig, match="take 288 registers"):
-        _code(_add_rows, _args(4096, 64), **config, cute_atomic_add_slots=8)
+        _code(kernel, _args(4096, 64), **config, cute_atomic_add_slots=8)
 
 
 @pytest.mark.parametrize(
@@ -659,6 +1017,457 @@ def test_other_numbers_of_slots_are_refused(value: object) -> None:
         _code(_add_rows, _args(4096, 64), **_ROWS, cute_atomic_add_slots=value)
 
 
+def _untuned(
+    kernel: helion.Kernel,
+    args: tuple[object, ...],
+    *,
+    index_dtype: torch.dtype = torch.int32,
+    **target: object,
+) -> tuple[dict[str, object], str] | None:
+    """What ``kernel`` runs without a search, with its code; None for the config that a
+    search compares the others with."""
+    kernel = with_index_type(kernel, index_dtype)
+    # As on a GPU, the kernel takes its config before the key of the binding is complete.
+    descriptors = patch("helion._compat._supports_tensor_descriptor", lambda: True)
+    with cpu_render_target(), descriptors:
+        bound = cpu_bind(kernel, args, **target)
+        spec = bound.config_spec
+        key = spec.cache_fingerprint_hash()
+        seeds = list(spec.compiler_seed_configs)
+        config = bound._unsearched_default_config()
+        # Nothing changes for a search.
+        assert spec.default_config() == spec.autotune_reference_config()
+        assert spec.compiler_seed_configs == seeds
+        assert spec.cache_fingerprint_hash() == key
+        if config == spec.default_config():
+            return None
+        return config.config, bound.to_code()
+
+
+@pytest.mark.parametrize(
+    ("kernel", "args", "layout", "add"),
+    [
+        # 2048 blocks of two threads with a row each, 1024 with two rows and 512 with four:
+        # no more than two for each of 148 SMs and four rows.
+        pytest.param(
+            _add_rows,
+            _args(4096, 64),
+            {
+                "block_sizes": [8, 64],
+                "num_threads": [2, 16],
+                "cute_vector_widths": [1, 4],
+                "cute_lane_unroll": 4,
+            },
+            "_cute_red_add_f32_vec(",
+            id="fp32",
+        ),
+        pytest.param(
+            _add_rows,
+            _args(4096, 48, dtype=torch.bfloat16),
+            {
+                "block_sizes": [8, 64],
+                "num_threads": [4, 8],
+                "cute_vector_widths": [1, 8],
+                "cute_lane_unroll": 2,
+            },
+            "_cute_red_add_bf16_vec(",
+            id="bf16",
+        ),
+        # (The option for the sums leaves fp16 out. Single adds and packets of it give
+        # the same sums.)
+        pytest.param(
+            _add_whole_rows,
+            _args(300, 64, dtype=torch.float16),
+            {
+                "block_sizes": [4],
+                "num_threads": [4, 8],
+                "cute_vector_widths": [8, 1],
+                "cute_lane_unroll": 1,
+            },
+            "_cute_red_add_f16_vec(",
+            id="whole_rows",
+        ),
+        # Not in two trips of 1024 elements, which leave one by one.
+        pytest.param(
+            _add_whole_rows,
+            _args(700, 2048, dtype=torch.bfloat16),
+            {
+                "block_sizes": [2],
+                "num_threads": [1, 256],
+                "reduction_loops": [2048],
+                "cute_lane_unroll": 2,
+            },
+            "_cute_red_add_bf16_vec(",
+            id="long_rows",
+        ),
+        pytest.param(
+            _add_rows,
+            _args(4096, 32, dtype=torch.int64),
+            {
+                "block_sizes": [4, 32],
+                "num_threads": [1, 32],
+                "cute_vector_widths": [1, 1],
+                "cute_lane_unroll": 4,
+            },
+            "cute.arch.atomic_add(",
+            id="single_adds",
+        ),
+        pytest.param(
+            _add_rows_in_a_loop,
+            _args(4096, 64, dtype=torch.bfloat16),
+            {
+                "block_sizes": [8, 64],
+                "num_threads": [4, 8],
+                "cute_vector_widths": [1, 8],
+                "cute_lane_unroll": 2,
+            },
+            "_cute_red_add_bf16_vec(",
+            id="inner_loop",
+        ),
+        # The rows are the outer loop of a thread, as the lanes of a packet are its inner.
+        pytest.param(
+            _add_rows_of_columns,
+            _args(4096, 64, dtype=torch.bfloat16),
+            {
+                "block_sizes": [64, 8],
+                "num_threads": [8, 4],
+                "cute_vector_widths": [8, 1],
+                "cute_lane_unroll": 2,
+                "loop_orders": [[1, 0]],
+            },
+            "_cute_red_add_bf16_vec(",
+            id="columns_first",
+        ),
+        # The threads of a warp take neighbors in memory, whatever the order of the loops.
+        pytest.param(
+            _add_to_rows_of_planes,
+            (
+                torch.zeros(300, dtype=torch.int64),
+                torch.zeros(70, 300, 184, dtype=torch.bfloat16),
+                torch.zeros(70, 9, 184, dtype=torch.bfloat16),
+            ),
+            {
+                "block_sizes": [256, 1, 16],
+                "num_threads": [32, 1, 1],
+                "cute_vector_widths": [8, 1, 1],
+                "cute_lane_unroll": 4,
+            },
+            "_cute_red_add_bf16_vec(",
+            id="planes_outside",
+        ),
+        # Another axis can stand ahead of the rows.
+        pytest.param(
+            _add_rows_of_planes,
+            (
+                torch.zeros(300, dtype=torch.int64),
+                torch.zeros(70, 300, 64, dtype=torch.int64),
+                torch.zeros(70, 11, 64, dtype=torch.int64),
+            ),
+            {
+                "block_sizes": [1, 16, 32],
+                "num_threads": [1, 1, 32],
+                "cute_lane_unroll": 4,
+            },
+            "cute.arch.atomic_add(",
+            id="planes_ahead",
+        ),
+    ],
+)
+def test_an_untuned_kernel_adds_in_blocks_of_one_warp(
+    kernel: helion.Kernel,
+    args: tuple[torch.Tensor, ...],
+    layout: dict[str, object],
+    add: str,
+) -> None:
+    untuned = _untuned(kernel, args)
+    assert untuned is not None
+    config, code = untuned
+    assert {key: config[key] for key in layout} == layout
+    assert "cute_atomic_add_slots" not in config
+    assert code.count(add) == 1
+    assert _HELPER not in code
+
+
+def test_a_thread_takes_more_rows_of_a_longer_kernel() -> None:
+    # Two blocks for each SM and each row of a thread. A block has two rows side by side.
+    rows = {}
+    for count, sms in ((500, 148), (2000, 148), (8000, 148), (10**6, 148), (2000, 37)):
+        untuned = _untuned(_add_rows, _args(count, 64), num_sm=sms)
+        assert untuned is not None
+        rows[count, sms] = cast("list[int]", untuned[0]["block_sizes"])[0] // 2
+    assert rows == {
+        (500, 148): 1,
+        (2000, 148): 2,
+        (8000, 148): 4,
+        (10**6, 148): 64,
+        (2000, 37): 4,
+    }
+
+
+def _twice(first: int, second: int) -> tuple[torch.Tensor, ...]:
+    return (*_args(first, 64), *_args(second, 64)[:2])
+
+
+def _layout(config: dict[str, object]) -> dict[str, object]:
+    keys = ("block_sizes", "num_threads", "cute_vector_widths", "cute_lane_unroll")
+    return {key: config[key] for key in keys}
+
+
+@functools.cache
+def _layout_alone(rows: int) -> dict[str, object]:
+    """The layout of ``_add_rows`` with so many rows of 64 columns."""
+    untuned = _untuned(_add_rows, _args(rows, 64))
+    assert untuned is not None
+    return _layout(untuned[0])
+
+
+def test_each_loop_of_a_kernel_has_the_layout_of_its_own() -> None:
+    untuned = _untuned(_add_rows_twice, _twice(60000, 500))
+    assert untuned is not None
+    config, code = untuned
+    first, second = cast("list[dict[str, object]]", config["cute_loop_configs"])
+    assert _layout(first) == _layout_alone(60000)
+    assert _layout(second) == _layout_alone(500)
+    assert code.count("_cute_red_add_f32_vec(") == 2
+    assert _HELPER not in code
+
+
+def test_the_loop_beside_the_adds_still_runs_over_tiles_of_all_axes() -> None:
+    args = (*_args(60000, 64), torch.zeros(60000, 64))
+    untuned = _untuned(_double_columns_then_add_rows, args)
+    assert untuned is not None
+    doubled, added = cast("list[dict[str, object]]", untuned[0]["cute_loop_configs"])
+    # ``memory_order_tiles.py`` gives the whole columns a tile, too.
+    assert len(cast("list[int]", doubled["block_sizes"])) == 2
+    assert _layout(added) == _layout_alone(60000)
+
+
+def test_the_binding_of_an_untuned_kernel_counts_the_sms() -> None:
+    def keyed(kernel: helion.Kernel, args: tuple[torch.Tensor, ...]) -> bool:
+        bound = cpu_bind(with_index_type(kernel), args)
+        facts = bound._compiler_seed_specialization_extractors
+        return "config_num_sm" in {fact.fact for fact in facts}
+
+    tuned = helion.kernel(_add_rows.fn, backend="cute", static_shapes=True)
+    with cpu_render_target():
+        assert keyed(_add_rows, _args(4096, 64))
+        assert keyed(_add_rows_twice, _twice(4096, 4096))
+        assert not keyed(tuned, _args(4096, 64))
+        assert not keyed(_add_rows, _args(4096, 3, dtype=torch.bfloat16))
+
+
+_BF16 = {"dtype": torch.bfloat16}
+
+
+@pytest.mark.parametrize(
+    ("kernel", "args"),
+    [
+        # A single add of bf16 or fp16 is a loop that waits for the old element. A thread
+        # with several rows would wait for one after another.
+        pytest.param(_histogram, _args(10**6, **_BF16), id="one_column"),
+        pytest.param(_add_rows, _args(4096, 65, **_BF16), id="an_odd_row"),
+        pytest.param(_add_whole_rows, _args(4096, 6, **_BF16), id="a_slice_of_six"),
+        pytest.param(
+            _add_rows,
+            (
+                *_args(4096, 64, **_BF16)[:2],
+                torch.zeros(6401, **_BF16)[1:].view(100, 64),
+            ),
+            id="a_table_between_two_packets",
+        ),
+        pytest.param(
+            _add_rows,
+            (*_args(4096, 64, **_BF16)[:2], torch.zeros(100, 67, **_BF16)[:, :64]),
+            id="rows_between_two_packets",
+        ),
+        pytest.param(
+            _add_rows_from, (*_args(4096, 64, **_BF16), 8), id="a_later_first_column"
+        ),
+        pytest.param(
+            _add_slices_from, (*_args(4096, 65, **_BF16), 1), id="a_slice_from_one_on"
+        ),
+        pytest.param(
+            _add_to_every_other_column, _args(4096, 64, **_BF16), id="a_step_of_two"
+        ),
+        # A block goes through rows that the others go through as well.
+        pytest.param(
+            _add_rows_inside_of_columns, _args(4096, 64, **_BF16), id="columns_outside"
+        ),
+        pytest.param(
+            _add_rows_inside_of_planes,
+            (
+                torch.zeros(300, dtype=torch.int64),
+                torch.zeros(4, 300, 72, **_BF16),
+                torch.zeros(4, 9, 72, **_BF16),
+            ),
+            id="planes_outside",
+        ),
+        # One of two adds can lose its packets to the other.
+        pytest.param(_add_both_ways, _args(4096, 64), id="two_adds"),
+        pytest.param(
+            _add_twice, (*_args(4096, 64), torch.zeros(100, 64)), id="two_tables"
+        ),
+        # The lanes of an inner loop compute the row for each element: a thread would wait
+        # for one lookup after another, and a packet would leave element by element.
+        pytest.param(
+            _look_up_in_the_inner_loop, _args(4096, 64, **_BF16), id="a_lookup_inside"
+        ),
+        pytest.param(
+            _look_up_in_the_middle_loop,
+            (
+                torch.zeros(300, dtype=torch.int64),
+                torch.zeros(4, 300, 72, **_BF16),
+                torch.zeros(4, 9, 72, **_BF16),
+            ),
+            id="a_lookup_in_the_middle",
+        ),
+        pytest.param(
+            _look_up_values_in_the_inner_loop,
+            (*_args(4096, 64, **_BF16), torch.zeros(4096, dtype=torch.int64)),
+            id="values_looked_up_inside",
+        ),
+        pytest.param(
+            _round_in_the_inner_loop,
+            (torch.zeros(4096), *_args(4096, 64, **_BF16)[1:]),
+            id="a_row_computed_inside",
+        ),
+        # (``fast_math`` leaves the zeros out.)
+        pytest.param(
+            _add_what_is_above_zero, _args(4096, 64, **_BF16)[:2], id="without_zeros"
+        ),
+        # A thread would go through a whole slice.
+        pytest.param(
+            _add_planes,
+            (
+                *(
+                    arg.view(-1, 4, 16) if arg.ndim == 2 else arg
+                    for arg in _args(4096, 64, **_BF16)
+                ),
+            ),
+            id="planes",
+        ),
+        # A thread would go through the inner loop again for each of its elements of a row.
+        *(
+            pytest.param(
+                kernel,
+                (
+                    torch.zeros(300, dtype=torch.int64),
+                    torch.zeros(4, 300, 64, **_BF16),
+                    torch.zeros(4, 11, 64, **_BF16),
+                ),
+                id=name,
+            )
+            for kernel, name in (
+                (_add_slices_in_a_loop, "slices_in_a_loop"),
+                (_add_planes_in_a_loop, "planes_in_a_loop"),
+            )
+        ),
+        # The reference config adds neighbors of a row already, and types of 4 and 8 bytes
+        # have no loops for the packets to replace.
+        pytest.param(_add_rows_of_columns, _args(4096, 64), id="columns_first"),
+        pytest.param(_add_whole_rows, _args(4096, 64), id="a_slice"),
+        pytest.param(_histogram, _args(10**6), id="a_histogram"),
+        pytest.param(
+            _count_rows,
+            (torch.zeros(4096, dtype=torch.int64), torch.zeros(100, dtype=torch.int32)),
+            id="a_count",
+        ),
+        # A thread would wait for the values of one row after another.
+        pytest.param(_add_rows_in_a_loop, _args(4096, 64), id="an_inner_loop"),
+        # The slice of ``others`` is no tile.
+        pytest.param(
+            _add_at_two_tensors,
+            (
+                torch.zeros(32, dtype=torch.int64),
+                torch.zeros(1, 32, dtype=torch.int64),
+                torch.zeros(32, 64),
+                torch.zeros(11, 11, 64),
+            ),
+            id="two_index_tensors",
+        ),
+        # A warp would load one element of each of 32 rows.
+        pytest.param(
+            _add_to_columns,
+            (
+                torch.zeros(300, dtype=torch.int64),
+                torch.zeros(999, 300),
+                torch.zeros(999, 7),
+            ),
+            id="columns_looked_up",
+        ),
+        pytest.param(_count_by_column, _args(4096, 64), id="a_number"),
+        pytest.param(
+            _count_elements,
+            (
+                torch.zeros(300, 64, dtype=torch.int64),
+                torch.zeros(300, 64),
+                torch.zeros(99),
+            ),
+            id="each_element_looked_up",
+        ),
+        # A loop over the rows of a thread gets such remainders wrong
+        # (``divides_an_index``).
+        pytest.param(
+            _add_remainders, _args(4096, 64, dtype=torch.int32), id="a_remainder"
+        ),
+        # Another tile would change the values.
+        pytest.param(_add_once_a_tile, _args(4096, 64), id="once_a_tile"),
+        pytest.param(_add_tile_sizes, _args(4096, 64), id="the_size_of_a_tile"),
+        pytest.param(_add_a_count, _args(4096, 64), id="a_count_of_tiles"),
+        # Not only adds to rows that the kernel looks up.
+        pytest.param(_add_and_store, _args(4096, 64), id="a_store"),
+        pytest.param(_read_back, _args(4096), id="read_back"),
+        pytest.param(_add_in_an_order, (*_args(4096), "acq_rel"), id="not_relaxed"),
+        pytest.param(_histogram_and_copy, _args(4096), id="two_nests"),
+        pytest.param(_add_elements, _element_args(4096, 64), id="a_row_an_element"),
+        pytest.param(_add_rows, _args(4096, 64, table=1), id="a_table_of_one_row"),
+        # The user chose a part of it.
+        pytest.param(_add_in_a_range, _args(4096, 64), id="a_registered_range"),
+    ],
+)
+def test_untuned_kernels_that_keep_the_reference_config(
+    kernel: helion.Kernel, args: tuple[object, ...]
+) -> None:
+    assert _untuned(kernel, args) is None
+
+
+def test_indices_of_64_bits_keep_the_reference_config() -> None:
+    # A packet of an inner loop would leave element by element, each behind ``if cols < 48``.
+    args = _args(4096, 48, **_BF16)
+    assert _untuned(_add_rows_in_a_loop, args) is not None
+    assert _untuned(_add_rows_in_a_loop, args, index_dtype=torch.int64) is None
+
+
+def test_a_window_is_not_compiled_for_the_start_of_the_first_call() -> None:
+    # ``start == 0`` would be a fact of the kernel then, and the next call at 64 would add
+    # into the first columns.
+    args = _args(4096, 128, **_BF16)
+    with cpu_render_target():
+        for start in (0, 64):
+            bound = cpu_bind(with_index_type(_add_a_window), (*args, start))
+            bound.to_code()
+            assert int_argument_asks(bound) == []
+
+
+def test_older_gpus_have_no_packets() -> None:
+    args = _args(4096, 64)
+    untuned = _untuned(_add_rows, args, capability=(8, 0))
+    assert untuned is not None
+    config, code = untuned
+    assert config["cute_vector_widths"] == [1, 1]
+    assert "cute.arch.atomic_add(" in code
+    half = tuple(arg.half() if arg.is_floating_point() else arg for arg in args)
+    assert _untuned(_add_rows, half, capability=(8, 0)) is None
+
+
+def test_a_slice_that_starts_at_half_a_packet_has_packets_of_half_the_size() -> None:
+    untuned = _untuned(_add_slices_from, (*_args(4096, 72, **_BF16), 4))
+    assert untuned is not None
+    config, code = untuned
+    assert config["cute_vector_widths"] == [4, 1]
+    assert "_cute_red_add_bf16_vec(" in code
+
+
 def _ids(rows: int, table: int) -> torch.Tensor:
     """Rows that go to row 3 of the table mostly, in runs to random ones, and to random
     ones."""
@@ -740,6 +1549,62 @@ class TestCuteAtomicAddSlots(TestCase):
             reduction_loops=[128],
             cute_atomic_add_slots=4,
         )
+
+    def test_untuned(self) -> None:
+        ids = _ids(5003, 40)
+        cases = [(_add_rows, torch.float32, 100), (_add_rows, torch.int64, 70)]
+        if torch.cuda.get_device_capability() >= (9, 0):
+            # (PTX has adds of bf16 and fp16 from sm_90 on.)
+            cases += [
+                (_add_rows, torch.bfloat16, 64),
+                (_add_whole_rows, torch.float16, 48),
+                (_add_rows_in_a_loop, torch.bfloat16, 70),
+                (_add_rows_of_columns, torch.bfloat16, 36),
+            ]
+        for kernel, dtype, columns in cases:
+            x = torch.randint(-3, 4, (5003, columns), device=DEVICE)
+            if dtype.itemsize == 2:
+                # (Above 256 a bf16 table has no odd numbers: few rows have any.)
+                x[torch.arange(5003, device=DEVICE) % 41 != 0] = 0
+            table = torch.randint(-3, 4, (40, columns), device=DEVICE)
+            sums = table.index_add(0, ids, x).to(dtype)
+            args = (ids, x.to(dtype), table.to(dtype))
+            bound = with_index_type(kernel).bind(args)
+            untuned = bound._unsearched_default_config()
+            self.assertNotEqual(untuned, bound.config_spec.default_config())
+            bound(*args)
+            # (Not the reference config in place of one that does not compile.)
+            self.assertEqual(bound._config, untuned)
+            self.assertEqual(args[2].tolist(), sums.tolist())
+
+    def test_two_loops_into_one_table(self) -> None:
+        ids, others = _ids(5003, 43), _ids(301, 43)
+        x = torch.randint(-3, 4, (5003, 64), device=DEVICE).float()
+        y = torch.randint(-3, 4, (301, 64), device=DEVICE).float()
+        result = torch.zeros(43, 64, device=DEVICE)
+        add = with_index_type(_add_rows_twice)
+        bound = add.bind((ids, x, result, others, y))
+        config = bound._unsearched_default_config()
+        self.assertEqual(len(config.config["cute_loop_configs"]), 2)
+        add(ids, x, result, others, y)
+        self.assertEqual(bound._config, config)
+        sums = torch.zeros_like(result).index_add(0, ids, x).index_add(0, others, y)
+        self.assertEqual(result.tolist(), sums.tolist())
+
+    def test_a_window_moves(self) -> None:
+        ids = _ids(5003, 43)
+        x = torch.randint(-3, 4, (5003, 131), device=DEVICE).float()
+        add = with_index_type(_add_a_window_of_the_tile)
+        for start in (0, 64, 3):
+            result = torch.zeros(43, 131, device=DEVICE)
+            bound = add.bind((ids, x, result, start))
+            untuned = bound._unsearched_default_config()
+            self.assertNotEqual(untuned, bound.config_spec.default_config())
+            add(ids, x, result, start)
+            sums = torch.zeros_like(result).index_add(0, ids, x)
+            sums[:, :start] = 0
+            sums[:, start + 64 :] = 0
+            self.assertEqual(result.tolist(), sums.tolist())
 
     def test_an_export_without_helion(self) -> None:
         # (The module has a copy of the slots.)

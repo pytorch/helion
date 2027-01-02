@@ -4022,6 +4022,9 @@ class CuteBackend(Backend):
         runtime_hooks.plan_bound_kernel(bound, args, rewrite_ast=rewrite_ast)
 
     def unsearched_default_config(self, bound: BoundKernel[Any]) -> Config:
+        from .autotune.heuristics.cute_atomic_add_slots import (
+            CuteAtomicAddSlotsHeuristic,
+        )
         from .autotune.heuristics.cute_lane_carry_rows import unsearched_row_defaults
         from .autotune.heuristics.cute_launch_bounds import unsearched_gather_default
         from .autotune.pointwise_cost import unsearched_pointwise_default
@@ -4036,9 +4039,11 @@ class CuteBackend(Backend):
         state = cute_env_state(env)
         if state.unsearched_seed is None:
             device_ir = bound.host_function.device_ir
-            config = unsearched_gather_default(env, device_ir)
-            if config is None:
-                config = unsearched_pointwise_default(env, device_ir)
+            config = (
+                unsearched_gather_default(env, device_ir)
+                or CuteAtomicAddSlotsHeuristic.unsearched_config(env, device_ir)
+                or unsearched_pointwise_default(env, device_ir)
+            )
             configs = [config] if config else unsearched_row_defaults(env, device_ir)
             state.unsearched_seed = (
                 next((seed for seed in configs if self._renders(bound, seed)), None),

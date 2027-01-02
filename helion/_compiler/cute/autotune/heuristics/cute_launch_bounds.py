@@ -39,6 +39,7 @@ from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import lanes_may_reorder
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Sequence
 
     from .....autotuner.config_spec import ConfigSpec
@@ -341,12 +342,17 @@ def keeps_places(
 
 
 def elements_keep_places(
-    env: CompileEnvironment, graphs: Sequence[GraphInfo], *, turned: bool = False
+    env: CompileEnvironment,
+    graphs: Sequence[GraphInfo],
+    *,
+    turned: bool = False,
+    judged: Collection[torch.fx.Node] = (),
 ) -> bool:
     """Whether each op of ``graphs`` is known to compute an element of its result from the
-    elements at that place; with ``turned`` one that transposes them may."""
+    elements at that place; with ``turned`` one that transposes them may. The caller has
+    looked at the ops ``judged`` itself."""
     return all(
-        keeps_places(env, node, turned=turned)
+        node in judged or keeps_places(env, node, turned=turned)
         for info in graphs
         for node in info.graph.nodes
         if node.op == "call_function"
@@ -359,6 +365,7 @@ def same_in_any_tile(
     host: HostFunction,
     *,
     turned: bool = False,
+    judged: Collection[torch.fx.Node] = (),
 ) -> bool:
     """Whether another tile changes where a kernel computes its elements, and
     nothing else. Any op that is not known to keep every element at its place is
@@ -367,13 +374,18 @@ def same_in_any_tile(
     ``torch.gather(x[t], 0, i)`` counts ``i`` from the start of the tile. In tiles
     of 512 it reads other elements of ``x`` than in tiles of 32.
     ``table[ids[t]] + t.block_size`` adds 512 instead of 32. And
-    ``x[m, n] + y[n, m]`` compiles only where both tiles have one size."""
-    if env.config_spec.pointwise_facts[0].relied_block_ids:
+    ``x[m, n] + y[n, m]`` compiles only where both tiles have one size.
+
+    The caller has looked at the ops ``judged`` itself."""
+    spec = env.config_spec
+    if any(
+        fact.relied_block_ids for fact in (*spec.pointwise_facts, *spec.memory_op_facts)
+    ):
         return False
     environment = contextlib.nullcontext() if env.has_current() else env
     with environment, host:
         return (
-            elements_keep_places(env, device_ir.graphs, turned=turned)
+            elements_keep_places(env, device_ir.graphs, turned=turned, judged=judged)
             and not block_size_value_block_ids(device_ir.graphs)
             and not kernel_may_rebind_block_ids(device_ir.graphs)
         )
@@ -386,27 +398,37 @@ def divides_an_index(device_ir: DeviceIR) -> bool:
     A loop over the elements of a thread gets some of those wrong where the dividend or the
     divisor is below zero (KNOWN_GAPS.md, ``cute-quotient-of-an-index-below-zero``), and a
     config with one element per thread has no such loop.  The remainder of a division by a
-    positive constant that is rounded down, ``i % 8``, is right for any ``i``."""
-    indices: set[object] = set()
-    for info in device_ir.graphs:
-        for node in info.graph.nodes:
-            value = node.meta.get("val")
-            if node.target is tile_index:
+    positive constant that is rounded down, ``i % 8``, is right for any ``i``.
+
+    An inner loop can divide an index of the tile around it. It has that as a placeholder,
+    and its graph comes before the one that computes the index."""
+    # The heuristics are imported while ``device_ir`` still is.
+    from ....device_ir_analysis import _placeholder_resolver
+
+    resolve = _placeholder_resolver(device_ir)
+    indices: set[torch.fx.Node] = set()
+    known = -1
+    while known != len(indices):
+        known = len(indices)
+        for info in device_ir.graphs:
+            for node in info.graph.nodes:
+                value = node.meta.get("val")
+                if node.target is tile_index:
+                    indices.add(node)
+                elif (
+                    indices.isdisjoint(map(resolve, node.all_input_nodes))
+                    # (``t.index[:, None]`` is traced as a load as well.)
+                    or (node.target is language_load and not is_tile_index_load(node))
+                    or not isinstance(value, torch.Tensor)
+                    or value.is_floating_point()
+                ):
+                    continue
+                elif node.target in _QUOTIENTS or (
+                    node.target in _REMAINDERS
+                    and not (isinstance(node.args[1], int) and node.args[1] > 0)
+                ):
+                    return True
                 indices.add(node)
-            elif (
-                indices.isdisjoint(node.all_input_nodes)
-                # (``t.index[:, None]`` is traced as a load as well.)
-                or (node.target is language_load and not is_tile_index_load(node))
-                or not isinstance(value, torch.Tensor)
-                or value.is_floating_point()
-            ):
-                continue
-            elif node.target in _QUOTIENTS or (
-                node.target in _REMAINDERS
-                and not (isinstance(node.args[1], int) and node.args[1] > 0)
-            ):
-                return True
-            indices.add(node)
     return False
 
 

@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
     from .attention_plan import AttentionScorePlan
+    from .autotune.heuristics.cute_atomic_add_slots import _Add
     from .bf16_kv_attention import Bf16KvAttentionMatch
     from .bf16_kv_attention import Bf16KvAttentionPlan
     from .block_scaled_mma import NativeBlockScaledPlan
@@ -159,6 +160,10 @@ class CuteEnvState:
     # For an untuned gather, whether two of its threads may meet at one element
     # (``CutePointwiseMinBlocksHeuristic``). None for any other kernel.
     gather_lanes_may_meet: bool | None = None
+    # The atomic add of an untuned kernel to rows that it looks up, if it does nothing
+    # else with that tensor and if no thread waits for the add
+    # (``CuteAtomicAddSlotsHeuristic``).
+    unsearched_atomic_add: _Add | None = None
     # The tiles whose size the trace took as a number, as in ``t.block_size > 64``.
     tiles_held_by_tracing: frozenset[int] = frozenset()
     # Whether an untuned pointwise kernel may run with any of its seeds, without a check
