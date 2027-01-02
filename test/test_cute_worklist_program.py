@@ -8250,7 +8250,7 @@ def test_an_instruction_the_scalar_lowering_refuses_is_no_lane_instruction() -> 
             (asm, constraints, operands, torch.float32, True, 1),
         )
         node.meta["val"] = torch.empty(4)
-        return fragment_epilogue._lane_instruction_operands(node)
+        return fragment_epilogue.lane_instruction_operands(node)
 
     assert instruction("add.f32 $0, $1, $1;", "=f,f", [value]) == (value,)
     assert instruction("add.f32 $0, $0, $1;", "+f,f", [value]) is None

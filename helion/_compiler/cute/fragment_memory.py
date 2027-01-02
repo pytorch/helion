@@ -62,6 +62,13 @@ if TYPE_CHECKING:
     from .warp_carry_packet import WarpCarryPacket
 
 
+def masks_whole_rows(mask: object) -> bool:
+    """Whether the elements of a row are all loaded or stored, or none of them."""
+    return mask is None or (
+        isinstance(mask, Fragment) and (not mask.shape or mask.shape[-1] == 1)
+    )
+
+
 class FragmentMemoryEmitter(FragmentContext):
     """Loads and stores between host tensors and staged fragments."""
 
@@ -933,7 +940,7 @@ class FragmentMemoryEmitter(FragmentContext):
                 # staged path: the sink stays unfilled.
                 if (
                     deferred_updates is not None
-                    or mask_value is not None
+                    or (mask_value is not None and not direct.masked)
                     or self.warp_result_nodes.get(node) == math.prod(shape)
                     or node in self.local_register_nodes
                 ):
@@ -1085,7 +1092,7 @@ class FragmentMemoryEmitter(FragmentContext):
                 # A packet tests the predicate of its first element alone.
                 window=(
                     HostWindow(tensor, indices, index_coordinates, address)
-                    if mask_value is None
+                    if masks_whole_rows(mask_value)
                     else None
                 ),
             )

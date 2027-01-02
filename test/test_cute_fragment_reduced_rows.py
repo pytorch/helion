@@ -18,14 +18,17 @@ pytestmark = pytest.mark.cpu_only
 
 
 def _config(bound: helion.kernel.BoundKernel) -> helion.Config:
-    """The default config on one thread axis.  (A product over pairs asks for
-    four in the default one, and a program has three.)"""
+    """The default config on one thread axis, with staged values.  (A product over pairs
+    asks for four axes in the default one, and a program has three.  The simulator has no
+    warps, which a layout in registers reduces over.)"""
     spec = bound.config_spec
-    return spec.normalized_config(
-        helion.Config.from_dict(
-            {**spec.default_config().config, "num_threads": [1] * len(spec.num_threads)}
-        )
-    )
+    config = {
+        **spec.default_config().config,
+        "num_threads": [1] * len(spec.num_threads),
+    }
+    if "cute_fragment_register_lanes" in config:
+        config["cute_fragment_register_lanes"] = 0
+    return spec.normalized_config(helion.Config.from_dict(config))
 
 
 def _render(kernel: helion.Kernel, *args: object) -> str:

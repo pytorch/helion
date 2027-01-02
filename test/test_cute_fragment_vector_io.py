@@ -319,7 +319,8 @@ def test_varlen_contiguous_dim_slab_matches_reference(vec: bool, batch: bool) ->
     config = fragment_config(bound, **knobs)
     code = bound.to_code(config)
     assert code.count("fragment_slab_scalar = cutlass.Int32(0)") == 1
-    plain = fragment_config(bound, **(knobs | {SLAB: False, VEC: False, BATCH: False}))
+    # (Registers would add the products in another order.)
+    plain = fragment_config(bound, cute_fragment_register_lanes=0)
     _check_changed_slab_bounds(
         args,
         bound.compile_config(config),

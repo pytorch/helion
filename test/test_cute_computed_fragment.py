@@ -1198,6 +1198,8 @@ def test_independent_full_reduction_fragment_codegen_and_values(
         config = bound.config_spec.default_config()
         config.config["block_sizes"][:] = [block_columns, block_rows]
         config.config["reduction_loops"] = [None]
+        # (The form whose statements are looked at below.)
+        config.config["cute_fragment_register_lanes"] = 0
         source = bound.to_code(config)
         device = next(
             node
@@ -1429,6 +1431,8 @@ def test_fragment_owned_reduction_tiles_preserve_full_producer_and_carry(
     ):
         bound = cpu_bind(_fragment_factored_tiled_reduction, (x, kind))
         config = _factored_tiled_config(bound, tile)
+        # (The form whose tiles are looked at below.  The native test runs the default.)
+        config.config["cute_fragment_register_lanes"] = 0
         with bound.env:
             effective_tiles = bound._normalized_config_copy(config).reduction_loops
         source = bound.to_code(config)
@@ -2021,8 +2025,16 @@ def _captured_reduction_reference(x, steps):
     return threshold
 
 
-def _captured_reduction_config(bound, row_tile, reduction_tile):
+def _staged_default_config(bound):
+    """The default config with the values of the fragment in shared memory: the simulator
+    runs one thread after the other, and registers exchange values between lanes."""
     config = bound.config_spec.default_config()
+    config.config["cute_fragment_register_lanes"] = 0
+    return config
+
+
+def _captured_reduction_config(bound, row_tile, reduction_tile):
+    config = _staged_default_config(bound)
     config.config["block_sizes"] = [row_tile]
     config.config["reduction_loops"] = [reduction_tile] * len(config.reduction_loops)
     # Four lanes intentionally require a synthetic lane loop in the old scalar
@@ -2060,7 +2072,7 @@ def test_captured_full_reduction_loop_default_values():
     x = torch.ones(3, 1025)
     with mock_cuda_unavailable(), _target(), forbid_native_compile():
         bound = cpu_bind(_fragment_captured_reduction, (x, 3))
-        source = bound.to_code(bound.config_spec.default_config())
+        source = bound.to_code(_staged_default_config(bound))
     actual = torch.full((3,), -1, dtype=torch.int32)
     _simulate_independent_fragment(source, {"x": x, "steps": 3}, {"out": actual}, 3)
     torch.testing.assert_close(actual, torch.ones_like(actual), rtol=0, atol=0)
@@ -2298,7 +2310,12 @@ def test_physical_capture_preserves_explicit_fragment_modes(options):
     with mock_cuda_unavailable(), _target(), forbid_native_compile():
         bound = cpu_bind(_physical_vector_capture, (torch.ones(16), 3, 3))
         config = bound.config_spec.default_config()
-        config.config.update(block_sizes=[1], num_threads=[1, 16], **options)
+        config.config.update(
+            block_sizes=[1],
+            num_threads=[1, 16],
+            cute_fragment_register_lanes=0,
+            **options,
+        )
         source = bound.to_code(config)
     assert "fragment_smem" in source
 
@@ -2715,7 +2732,7 @@ def _free_iota_reference(x, chunk, kind):
 
 
 def _free_iota_config(bound, reduction):
-    config = bound.config_spec.default_config()
+    config = _staged_default_config(bound)
     config.config["reduction_loops"] = [reduction]
     return config
 
@@ -2756,7 +2773,7 @@ def test_free_iota_large_default_reduction_values():
         ),
     ):
         bound = cpu_bind(_free_iota_vector_reduction, (x, 8192, "count"))
-        source = bound.to_code(bound.config_spec.default_config())
+        source = bound.to_code(_staged_default_config(bound))
     expected = _free_iota_reference(x, 8192, "count")
     actual = torch.full_like(expected, -999)
     _simulate_independent_fragment(source, {"x": x}, {"out": actual}, actual.numel())

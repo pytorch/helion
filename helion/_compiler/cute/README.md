@@ -235,13 +235,26 @@ each axis over the lanes of a warp, the warps of the block and the slots of a
 lane. The second walk visits the slots, reduces over the lanes with butterfly
 shuffles and exchanges partial results between the warps, and `place_barriers`
 adds the barriers, one for all accesses that wait at the same point.
-The value of the knob is the number of lanes along the axis that the root
-reduces most. The axis next to it takes the other lanes and the warps, unless
-`cute_fragment_register_warp_sums` gives the warps to the reduced axis. The
-axes must divide the lanes and the warps, and a lane holds at most 255 registers
-of one value: any other config is refused. The lanes do not wait for each other
-at a load or store: loads must be read-only and stores disjoint, and a store in
-a loop has to give an element to the same lane on every trip.
+An argmin or argmax reduces, shuffles and exchanges the best element with its
+position.
+A positive value of the knob is the number of lanes along the axis that the
+root reduces most. The axis next to it takes the other lanes and the warps,
+unless `cute_fragment_register_warp_sums` gives the warps to the reduced axis.
+Lanes and warps divide their axes evenly where they can. Otherwise some lanes
+leave slots empty, as long as more than half of the lanes of an axis have
+elements of it. A lane holds at most 255 registers of one value. Any other
+config is refused. With the value -1, `register_layout.choose_axes` takes the
+layout that `plan_cost` finds cheapest, and an uneven one only if no even one
+holds the root. A root that no layout holds stages its values after all, in a
+block of 128 threads (section 3.3). The option is offered for a root that is a
+computed fragment, or that has static shapes and reduces at least four times
+what it has reduced before. `cute_fragment_registers` starts a search with the
+value -1, where the kernel has no other root and is not one of rows that are
+read again after they were summed (`cute_resident_reductions`), and on
+Blackwell GPUs (capability 10.0 and 10.3) it is the default of these kernels.
+The lanes do not wait for each other at a load or store: loads must be
+read-only and stores disjoint, and a store in a loop has to give an element to
+the same lane on every trip.
 
 A kernel with one CTA-local fragment root can check a scalar Boolean it computed,
 for example `torch._assert_async(counts.sum() <= capacity, "capacity exceeded")`.
@@ -2076,6 +2089,9 @@ fragments that this reshape connects are reshaped lane by lane, padding included
 If only some inputs of a serial scan can be ordered
 against stores through other arguments (`ScanViewsUnplaced`), the root
 keeps its original accesses for all the streams. The layout stays the same.
+After `RegisterLayoutRefused` (`cute_fragment_register_lanes=-1`, and no layout
+holds the root's values in registers) the root stages them in shared memory, in a
+block of 128 threads, or runs the plan that another lowering has for it.
 After `PacketScanRefused` (the lowering refused a kernel with a row
 that is scanned in packets) the row has the lanes of the other scans.  After
 `LaterThreadAxes` (a loop had its barriers before a later one claimed a thread axis, and

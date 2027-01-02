@@ -51,6 +51,7 @@ from ....runtime.config import Config
 from ....runtime.config import same_config_values
 from ...autotuner_heuristics.registry import AutotunerHeuristic
 from ...compile_environment import FixedBlockSizeSource
+from ...inductor_lowering import ReductionLowering
 from ..fragment_dot_support import fragment_half_dot_supported
 from ..fragment_launch import fragment_option_fits_shared_block
 from ..fragment_storage import configured_fragment_expr
@@ -574,6 +575,9 @@ def _register_plan(ctx: CoverageContext, carrier: Carrier) -> CoveragePlan | Non
             for region in fragment_regions(ctx.device_ir)
             if region.root in spec.cute_fragment_register_lanes_root_ids
         )
+    if not spec.cute_fragment_thread_root_ids:
+        # The block of such a root is an option of this layout alone, and no group.
+        threads = 128
 
     def on_block(config: Config) -> Config:
         return Config.from_dict(
@@ -869,19 +873,42 @@ def _holds_registers(env: CompileEnvironment, region: FragmentRegion) -> bool:
     return register_layout_supported(env, region.graphs, allow_unbound=True)
 
 
+# The reductions one after another, each of what the last one yields, from which on a
+# root is offered the register layout though its lanes can compute it as they are.
+_CHAINED_REDUCTIONS = 4
+
+
+def _chains_reductions(env: CompileEnvironment, region: FragmentRegion) -> bool:
+    """Whether a root is a fragment, or reduces over and over what it has reduced.
+
+    A root of the second kind is one of a kernel with static shapes: the layout keys the
+    binding by the exact inputs, and that of any other kernel serves several sizes.
+    """
+    if discovery_supported(env, region):
+        return True
+    if not env.settings.static_shapes:
+        return False
+    chain: dict[Node, int] = {}
+    for node in region.root_graph.nodes:
+        chain[node] = max(
+            (chain[source] for source in node.all_input_nodes), default=0
+        ) + isinstance(node.meta.get("lowering"), ReductionLowering)
+    return max(chain.values()) >= _CHAINED_REDUCTIONS
+
+
 def _register_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     """The roots whose values the registers of the largest block can hold where each tile
-    has one element, and the values that they reduce."""
+    has one element, and these values."""
     from ..fragment_registers import a_lane_may_hold
-    from ..fragment_registers import reduced_values
+    from ..fragment_registers import held_values
 
     values = {
-        region.root: reduced
+        region.root: held
         for region in fragment_regions(ir)
-        if discovery_supported(env, region)
+        if _chains_reductions(env, region)
         and _holds_registers(env, region)
         and a_lane_may_hold(
-            reduced := reduced_values(env, region.graphs),
+            held := held_values(env, region.graphs),
             lambda _: 1,
             max(cute_fragment_threads.THREADS),
         )
@@ -891,7 +918,7 @@ def _register_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
         (
             (
                 "cute_fragment_register_values",
-                tuple(value for reduced in values.values() for value in reduced),
+                tuple(value for held in values.values() for value in held),
             ),
         ),
     )
@@ -1743,6 +1770,7 @@ REGISTER_LANES = FragmentKnob(
         domain=REGISTER_LANE_CHOICES,
         legacy=REGISTER_LANES_OFF,
         # A root whose values have one axis takes all 32 lanes for it.
+        # (``cute_fragment_registers`` starts a search with the automatic layout.)
         witness_values=(16, 4, 32),
         resource=False,
         plan=_register_plan,

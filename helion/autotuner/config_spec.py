@@ -2383,7 +2383,7 @@ class ConfigSpec:
         self.cute_fragment_producer_cache_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_producer_cache_search_enabled = False
         self.cute_fragment_register_lanes_root_ids: frozenset[int] = frozenset()
-        # What these roots reduce (``fragment_registers.reduced_values``).
+        # What their lanes hold (``fragment_registers.held_values``).
         self.cute_fragment_register_values: tuple[tuple[int, tuple[int, ...]], ...] = ()
         self.cute_fragment_register_lanes_search_enabled = False
         self.cute_fragment_register_warp_sums_search_enabled = False

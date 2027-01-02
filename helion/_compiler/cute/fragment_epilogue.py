@@ -807,7 +807,7 @@ def _pointwise_operands(node: Node) -> tuple[Node, ...] | None:
     return tuple(operands)
 
 
-def _lane_instruction_operands(node: Node) -> tuple[Node, ...] | None:
+def lane_instruction_operands(node: Node) -> tuple[Node, ...] | None:
     """The operands of an instruction over single lanes.
 
     ``hl.inline_asm_elementwise`` of pure scalar arithmetic
@@ -1748,14 +1748,14 @@ def _node_inputs(
     scalar operand and no ``hl.arange``
     (``_extract_region_before_the_forms``).  ``worklist`` admits what only
     the program of a grouped worklist takes: instructions over single lanes
-    (``_lane_instruction_operands``) and tensors filled with a literal."""
+    (``lane_instruction_operands``) and tensors filled with a literal."""
     if node.op != "call_function":
         return None
     if _is_literal_scalar(node) or (worklist and _is_literal_fill(node)):
         return ()
     if (selection := _where_inputs(node)) is not None:
         return selection
-    if worklist and (instruction := _lane_instruction_operands(node)) is not None:
+    if worklist and (instruction := lane_instruction_operands(node)) is not None:
         return instruction
     if (operands := _pointwise_operands(node)) is not None and (
         not before_the_forms
@@ -4140,7 +4140,7 @@ def _collect_demands(
             return frozenset(demands)
         inputs = _where_inputs(current)
         if inputs is None:
-            inputs = _lane_instruction_operands(current)
+            inputs = lane_instruction_operands(current)
         if inputs is None:
             inputs = _pointwise_inputs(current)
         if inputs is not None:
@@ -4865,7 +4865,7 @@ class _Evaluator:
                 and _is_host_tensor(source)
             ):
                 return self._host_load(current, current_flat)
-            if (instruction := _lane_instruction_operands(current)) is not None:
+            if (instruction := lane_instruction_operands(current)) is not None:
                 return self._lane_instruction(current, current_flat, instruction)
             operands = _pointwise_operands(current)
             if operands is not None:

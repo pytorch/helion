@@ -347,6 +347,7 @@ from .flash_surface import pdl_searched
 from .flash_surface import prepare_config_generation_overrides
 from .flash_surface import prepare_override_normalization
 from .heuristic_search_policy import cute_heuristic_policy
+from .heuristics.cute_fragment_register_lanes import AUTO as AUTOMATIC_LANES
 from .heuristics.cute_fragment_register_lanes import CHOICES as REGISTER_LANE_CHOICES
 from .heuristics.cute_fragment_topk_network import active_network_roots
 from .indexed_row_epilogue import reusable_row_axes
@@ -1572,13 +1573,28 @@ def _normalize_cute_fragment_register_lanes(
     _normalize_fragment_option(config_spec, config, sums, fix_invalid=fix_invalid)
     if key not in config:
         return
-    for other in CUTE_FRAGMENT_KEYS:
-        option = _FRAGMENT_OPTIONS.get(other)
-        if other in (key, sums) or option is None or other not in config:
-            continue
-        if config[other] != option.choices[0] and not fix_invalid:
+    others = {
+        other: config[other] != option.choices[0]
+        for other, option in _FRAGMENT_OPTIONS.items()
+        if other in CUTE_FRAGMENT_KEYS and other in config and other not in (key, sums)
+    }
+    if config[key] == AUTOMATIC_LANES and (
+        any(others.values())
+        or config.get("cute_reduction_schedule", "scalar") != "scalar"
+        or config.get(CUTE_AFFINE_SCAN_SCHEDULE_KEY, DIRECT_AFFINE_ORDINARY_SCHEDULE)
+        != DIRECT_AFFINE_ORDINARY_SCHEDULE
+    ):
+        # The layout is left to the compiler, which takes the one that the config names.
+        config.pop(key)
+        config.pop(sums, None)
+        return
+    for other, chosen in others.items():
+        if chosen and not fix_invalid:
             raise InvalidConfig(f"{key} replaces the phases of {other}")
         config.pop(other)
+    if config[key] == AUTOMATIC_LANES:
+        # (The cost model decides on the warps as well.)
+        config.pop(sums, None)
 
 
 def _normalize_cute_fragment_threads(
@@ -1591,7 +1607,12 @@ def _normalize_cute_fragment_threads(
         config,
         "cute_fragment_threads",
         _FragmentOption(
-            lambda spec, _: spec.cute_fragment_thread_root_ids,
+            # (A root that only the register layout takes from its lanes has this block
+            # with it.)
+            lambda spec, config: (
+                spec.cute_fragment_thread_root_ids
+                or config.get("cute_fragment_register_lanes", 0) != 0
+            ),
             "a supported computed fragment root",
             (128, *(count for count in THREADS if count != 128)),
         ),
@@ -6861,7 +6882,9 @@ def normalize_after_sequences(
     _normalize_cute_tiles_per_block(config_spec, config, fix_invalid=fix_invalid)
     # Config accepts nested per-loop block sizes; inspect the flattened tiles.
     blocks = config.get("block_sizes")
-    if config.get("cute_fragment_register_lanes") and isinstance(blocks, list):
+    if (lanes := config.get("cute_fragment_register_lanes")) and isinstance(
+        blocks, list
+    ):
         from ..fragment_registers import a_lane_may_hold
 
         if not a_lane_may_hold(
@@ -6869,10 +6892,17 @@ def normalize_after_sequences(
             lambda axis: config_spec.block_sizes.config_get(blocks, axis),
             cast("int", config.get("cute_fragment_threads", 128)),
         ):
-            if not fix_invalid:
+            # (A layout that is left to the compiler stages what no lane can hold.)
+            if not fix_invalid and lanes != AUTOMATIC_LANES:
                 raise InvalidConfig("a lane has no registers for its share of a value")
             config.pop("cute_fragment_register_lanes")
             config.pop("cute_fragment_register_warp_sums", None)
+            if (
+                lanes == AUTOMATIC_LANES
+                or not config_spec.cute_fragment_thread_root_ids
+            ):
+                # The block of the staged form (``register_layout_off_config``).
+                config.pop("cute_fragment_threads", None)
 
     if config.get("cute_fragment_row_carry"):
         if isinstance(blocks, list) and any(
@@ -8542,7 +8572,11 @@ def cute_flat_fields(
     if config_spec.cute_fragment_register_loads_search_enabled:
         fields["cute_fragment_register_loads"] = BooleanFragment()
     fields.update(_fragment_register_fields(config_spec))
-    if config_spec.cute_fragment_threads_search_enabled:
+    if config_spec.cute_fragment_threads_search_enabled or (
+        # (No group of its own: the field is there before those of the coverage.)
+        config_spec.cute_fragment_register_lanes_root_ids
+        and not config_spec.cute_fragment_thread_root_ids
+    ):
         from .heuristics.cute_fragment_threads import THREADS
 
         fields["cute_fragment_threads"] = EnumFragment(choices=THREADS)

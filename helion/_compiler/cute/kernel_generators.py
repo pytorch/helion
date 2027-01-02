@@ -37,6 +37,7 @@ from .execution_plans import VloopSinkLayoutRefused
 from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
+from .fragment_registers import register_layout_off_config
 from .fragment_reshape import PhysicalViewRequired
 from .idle_threads import LaterThreadAxes
 from .lane_loops.barriers import LaterBarriersRefused
@@ -44,6 +45,7 @@ from .lane_loops.row_copies import LanesTurned
 from .lane_loops.row_copies import ScanViewsUnplaced
 from .lane_loops.split import _indexes_by_a_static_size
 from .packet_scans import PacketScanRefused
+from .register_layout import RegisterLayoutRefused
 from .register_tile_admission import RegisterTileUnsupported
 from .ring_mma_dot import RingMmaNotApplied
 from .ring_mma_dot import ring_mma_off_config
@@ -544,6 +546,10 @@ class CuteRegeneration(RetryPolicy):
     - When the lane passes cannot order all of a root's serial scan
       inputs against writes through other arguments (``ScanViewsUnplaced``),
       leave that root's accesses as they were. The config stays the same.
+    - ``cute_fragment_register_lanes=-1`` holds the values of a computed fragment in
+      registers where a layout of its axes does; where none does, or another lowering
+      has a plan for the root (``RegisterLayoutRefused``), the kernel is generated
+      again without the option (``register_layout_off_config``).
     - A config gives a scanned row to its threads in runs of packets
       (``cute/packet_scans.py``); where the lowering refuses the kernel with such a
       row (a lane loop over several elements, where the lanes of the other scans may
@@ -574,6 +580,7 @@ class CuteRegeneration(RetryPolicy):
         LaneUnrollNotApplied,
         VloopSinkLayoutRefused,
         WholeTileProductsTooLarge,
+        RegisterLayoutRefused,
         PacketScanRefused,
         LanesTurned,
         PhysicalViewRequired,
@@ -846,6 +853,9 @@ class CuteRegeneration(RetryPolicy):
         if isinstance(signal, WholeTileProductsTooLarge):
             env_state.scalar_whole_tile_roots |= {signal.root_id}
             return config
+        if isinstance(signal, RegisterLayoutRefused):
+            log.debug("regenerating with staged values: %s", signal.__cause__)
+            return register_layout_off_config(config)
         if isinstance(signal, PacketScanRefused):
             log.debug("regenerating with the lanes of the other scans: %s", signal)
             env_state.packet_scans_disabled = True

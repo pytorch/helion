@@ -13,9 +13,11 @@ from __future__ import annotations
 import ast
 from contextlib import contextmanager
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
 import functools
+import itertools
 from itertools import pairwise
 import math
 import operator
@@ -52,9 +54,11 @@ from ..variable_origin import TileExtentOrigin
 from ..variable_origin import TileIdOrigin
 from .dead_zero_atomics import dead_zero_atomic_results
 from .dtypes import cute_cast_text
+from .fragment_domain import BroadcastAxis
 from .fragment_domain import OwnershipMask
 from .fragment_domain import OwnershipTerm
 from .fragment_domain import broadcast_ownership
+from .fragment_domain import ownership_by_axis
 from .fragment_domain import ownership_terms
 from .fragment_domain import render_ownership
 from .fragment_reshape import RESHAPES
@@ -83,6 +87,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -188,6 +193,24 @@ def subscript_reads(
     return None if None in reads else cast("frozenset[TileRead]", frozenset(reads))
 
 
+# The domains that one question about a value has asked for (``ownership_by_axis``), by the
+# identity of their values, and the numbers of the next ones. A value may be read twice in the next one
+# (``torch.where(x == best, low, x)``), and that one twice in the one after it: asked
+# anew for each read, the fifteenth would ask the first 32,768 times.
+_asked_domains: ContextVar[
+    tuple[
+        dict[
+            int,
+            tuple[
+                Fragment, tuple[tuple[BroadcastAxis, ...], tuple[OwnershipTerm, ...]]
+            ],
+        ],
+        Iterator[int],
+    ]
+    | None
+] = ContextVar("helion_cute_asked_domains", default=None)
+
+
 @dataclass(frozen=True)
 class Fragment:
     shape: tuple[int, ...]
@@ -245,7 +268,21 @@ class Fragment:
         )
 
     def broadcast_domain(self, indices: tuple[str, ...]) -> tuple[OwnershipTerm, ...]:
-        return broadcast_ownership(self.domain, self.shape, indices)
+        question = _asked_domains.get()
+        if question is None:
+            token = _asked_domains.set(({}, itertools.count()))
+            try:
+                return self.broadcast_domain(indices)
+            finally:
+                _asked_domains.reset(token)
+        asked, numbers = question
+        if id(self) not in asked:
+            # (Beside its value, which keeps its identity while it is here.)
+            asked[id(self)] = (
+                self,
+                ownership_by_axis(self.domain, len(self.shape), next(numbers)),
+            )
+        return broadcast_ownership(asked[id(self)][1], self.shape, indices)
 
 
 def broadcast_reads(
@@ -303,6 +340,9 @@ class DirectStoreSink:
     # lane then leave as one aligned vector store.
     lanes: int | None = None
     window: HostWindow | None = None
+    # Whether the consumer guards each element with the predicate of
+    # ``address``, which then carries the store's own mask as well.
+    masked: bool = False
 
 
 def _fragment_logical_shape(

@@ -159,7 +159,7 @@ def test_the_weight_of_a_row_is_computed_once(kernel, reference, before, after):
         bound = cpu_bind(kernel, (part, score, out))
         spec = bound.config_spec
         assert spec.cute_fragment_producer_cache_root_ids
-        base = spec.default_config().config
+        base = spec.default_config().config | {"cute_fragment_register_lanes": 0}
         plain, shared = (
             bound.to_code(helion.Config.from_dict(base | {KEY: on}))
             for on in (False, True)

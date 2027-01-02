@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
+from typing import Annotated
+
 import torch
 
 import helion
@@ -278,4 +281,219 @@ def balanced_rows(x: torch.Tensor) -> torch.Tensor:
     for b in hl.tile(x.size(0)):
         tile = x[b, :, :]
         out[b, :] = (tile / tile.sum(1)[:, None, :]).sum(2)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def doubling_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x [batch, rows, cols], w [batch, cols]: the centered rows of ``x * scale``, with a
+    ``scale`` that starts as ``w`` and doubles from one tile of rows to the next."""
+    out = torch.empty_like(x)
+    for b in hl.tile(x.size(0)):
+        scale = w[b, :]
+        for rows in hl.tile(x.size(1)):
+            tile = x[b, rows, :] * scale[:, None, :]
+            out[b, rows, :] = tile - tile.sum(-1, keepdim=True)
+            scale = scale * 2.0
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def best_experts(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    number: torch.Tensor,
+    count: Annotated[int, hl.constexpr],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """logits [tokens, experts]: the ``count`` experts with the largest logit + bias,
+    one after the other, and their shares of the sum of exp(logits) over them."""
+    tokens, _ = logits.shape
+    ids = torch.empty([tokens, count], dtype=torch.int32, device=logits.device)
+    shares = torch.empty([tokens, count], dtype=torch.float32, device=logits.device)
+    for t in hl.tile(tokens):
+        score = torch.exp(logits[t, :])
+        key = logits[t, :] + bias[:][None, :]
+        place = hl.arange(8)
+        picked = hl.zeros([t, 8], dtype=torch.float32)
+        total = hl.zeros([t], dtype=torch.float32)
+        for k in hl.static_range(count):
+            best = torch.argmax(key, dim=-1).to(torch.int32)
+            ids[t, k] = best
+            chosen = number[:][None, :] == best[:, None]
+            mine = torch.where(chosen, score, 0.0).sum(-1)
+            key = torch.where(chosen, float("-inf"), key)
+            total = total + mine
+            picked = torch.where(place[None, :] == k, mine[:, None], picked)
+        hl.store(
+            shares,
+            [t, place],
+            picked / total[:, None],
+            extra_mask=(place < count)[None, :],
+        )
+    return ids, shares
+
+
+def best_experts_inputs(
+    tokens: int = 5, experts: int = 96, device: torch.device = _CPU
+) -> tuple[torch.Tensor, ...]:
+    """Coarse logits: many of them are equal."""
+    return (
+        torch.randint(-6, 7, (tokens, experts), device=device) * 0.5,
+        torch.randint(-1, 2, (experts,), device=device) * 0.5,
+        torch.arange(experts, dtype=torch.int32, device=device),
+    )
+
+
+def best_experts_reference(
+    logits: torch.Tensor, bias: torch.Tensor, number: torch.Tensor, count: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    order = torch.sort(logits + bias, dim=-1, descending=True, stable=True).indices
+    ids = order[:, :count]
+    score = logits.exp().gather(1, ids)
+    return ids.to(torch.int32), score / score.sum(-1, keepdim=True)
+
+
+@helion.kernel(static_shapes=True)
+def best_paths(
+    emission: torch.Tensor, transition: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The steps of a Viterbi decoder: emission [batch, steps, states], transition
+    [states, states]: the best predecessor of every state at every step, and the scores
+    of the last one."""
+    batch, steps, states = emission.shape
+    back = torch.empty_like(emission, dtype=torch.int32)
+    last = torch.empty([batch, states], dtype=torch.float32, device=emission.device)
+    for b in hl.grid(batch):
+        weight = transition[:, :]
+        score = emission[b, 0, :]
+        for t in hl.grid(steps):
+            path = score[:, None] + weight
+            back[b, t, :] = torch.argmax(path, dim=0).to(torch.int32)
+            score = torch.amax(path, dim=0) + emission[b, t, :]
+        last[b, :] = score
+    return back, last
+
+
+def best_paths_inputs(
+    batch: int = 3, steps: int = 5, states: int = 32, device: torch.device = _CPU
+) -> tuple[torch.Tensor, ...]:
+    """Coarse scores: many paths are equally good."""
+    return (
+        torch.randint(-3, 4, (batch, steps, states), device=device) * 0.5,
+        torch.randint(-3, 4, (states, states), device=device) * 0.5,
+    )
+
+
+def best_paths_reference(
+    emission: torch.Tensor, transition: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    score, back = emission[:, 0], []
+    for t in range(emission.size(1)):
+        path = score[:, :, None] + transition
+        back.append(path.argmax(1))
+        score = path.amax(1) + emission[:, t]
+    return torch.stack(back, 1).to(torch.int32), score
+
+
+@helion.kernel(static_shapes=True)
+def extreme_places(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """x [batch, rows, cols]: the row of each column's maximum after two steps that take
+    each column's mean off, and the column of each row's minimum."""
+    batch, rows, cols = x.shape
+    high = torch.empty([batch, cols], dtype=torch.int64, device=x.device)
+    low = torch.empty([batch, rows], dtype=torch.int32, device=x.device)
+    for b in hl.grid(batch):
+        tile = x[b, :, :]
+        low[b, :] = torch.argmin(tile, 1).to(torch.int32)
+        for _ in range(2):
+            tile = tile - torch.amin(tile, 0)[None, :]
+        high[b, :] = torch.argmax(tile, 0)
+    return high, low
+
+
+def extreme_places_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    y = x
+    for _ in range(2):
+        y = y - y.amin(1, keepdim=True)
+    return y.argmax(1), x.argmin(2).to(torch.int32)
+
+
+@helion.kernel(static_shapes=True)
+def draft_attention(
+    parts: torch.Tensor,
+    weights: torch.Tensor,
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    starts: torch.Tensor,
+) -> torch.Tensor:
+    """The attention of a draft block: parts [batch, heads, splits, rows, v] merged by
+    their log weights [batch, heads, splits, rows], and that over the block's own keys.
+    Batch b has the tokens from starts[b] to starts[b + 1] of query [tokens, heads, k],
+    keys [tokens, k] and values [tokens, v]."""
+    batch, heads, splits, window, width = parts.shape
+    out = torch.zeros([query.size(0), heads, width], device=parts.device)
+    for b_tile, h_tile, r in hl.tile([batch, heads, window], block_size=[1, 1, None]):
+        b, h = b_tile.begin, h_tile.begin
+        start = starts[b]
+        count = starts[b + 1] - start
+        mine = r.index < count
+        n = hl.arange(window)
+        top = hl.full([r], float("-inf"), dtype=torch.float32)
+        merged = hl.zeros([r, width], dtype=torch.float32)
+        for s in range(splits):
+            part = weights[b, h, s, r]
+            new = torch.maximum(top, part)
+            old, share = torch.exp(top - new), torch.exp(part - new)
+            merged = merged * old[:, None] + parts[b, h, s, r, :] * share[:, None]
+            top = new
+        q = hl.load(query, [start + r.index, h, slice(None)], extra_mask=mine[:, None])
+        k = hl.load(keys, [start + n, slice(None)], extra_mask=(n < count)[:, None])
+        v = hl.load(values, [start + n, slice(None)], extra_mask=(n < count)[:, None])
+        score = hl.dot(q, k.T, out_dtype=torch.float32)
+        score = torch.where((n < count)[None, :], score, float("-inf"))
+        own = hl.dot(torch.softmax(score, -1), v.to(torch.float32))
+        hl.store(
+            out,
+            [start + r.index, h, slice(None)],
+            merged + own,
+            extra_mask=mine[:, None],
+        )
+    return out
+
+
+def draft_attention_inputs(
+    size: int = 288, width: int = 64, device: torch.device = _CPU
+) -> tuple[torch.Tensor, ...]:
+    """Three batches of 4, 2 and 3 rows."""
+    return (
+        torch.randn(3, 2, 8, 4, width, device=device),
+        torch.randn(3, 2, 8, 4, device=device),
+        torch.randn(9, 2, size, dtype=torch.bfloat16, device=device) / 8,
+        torch.randn(9, size, dtype=torch.bfloat16, device=device) / 8,
+        torch.randn(9, width, dtype=torch.bfloat16, device=device),
+        torch.tensor([0, 4, 6, 9], dtype=torch.int32, device=device),
+    )
+
+
+def draft_attention_reference(
+    parts: torch.Tensor,
+    weights: torch.Tensor,
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    starts: torch.Tensor,
+) -> torch.Tensor:
+    out = torch.zeros(query.size(0), query.size(1), values.size(1)).double()
+    parts, weights, query, keys, values = (
+        x.double().cpu() for x in (parts, weights, query, keys, values)
+    )
+    share = torch.exp(weights - weights.amax(2, keepdim=True))
+    merged = (parts * share[..., None]).sum(2)
+    for b, (start, end) in enumerate(itertools.pairwise(starts)):
+        rows = slice(int(start), int(end))
+        score = torch.softmax(query[rows].transpose(0, 1) @ keys[rows].T, -1)
+        out[rows] = (merged[b, :, : int(end - start)] + score @ values[rows]).transpose(
+            0, 1
+        )
     return out
