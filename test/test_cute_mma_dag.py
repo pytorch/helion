@@ -43,6 +43,8 @@ from helion._compiler.host_function import SymbolOrigin
 from helion._compiler.source_location import UnknownLocation
 from helion._compiler.variable_origin import BlockSizeOrigin
 from helion._compiler.variable_origin import DeviceOrigin
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_int8_kernels import nibble_linear
 from helion._testing.cute_int8_kernels import nibble_linear_folded
 from helion._testing.cute_mma_dag import CPU_DEVICE
@@ -917,6 +919,62 @@ def test_normalize_pins_the_inert_knobs_when_on() -> None:
     assert config["cute_min_blocks_per_mp"] == 2
     assert config.get("loop_orders", [[0, 1, 2]]) == [[0, 1, 2]]
     assert config["cute_mma_dag_exchange"] == "auto"
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _picked_rows(
+    idx: torch.Tensor, x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_m, tile_n in hl.tile(out.size()):
+        rows = idx[tile_m] + tile_m.index
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[rows, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _picked_rows_twice(
+    idx: torch.Tensor, x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_m, tile_n in hl.tile(out.size()):
+        rows = idx[tile_m] + tile_m.index
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[rows, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    hl.barrier()
+    for tile_m, tile_n in hl.tile(out.size()):
+        out[tile_m, tile_n] = out[tile_m, tile_n] * 2
+
+
+@pytest.mark.parametrize("kernel", [_picked_rows, _picked_rows_twice])
+def test_a_search_splits_no_store_of_the_program(
+    kernel: helion.runtime.kernel.Kernel[None],
+) -> None:
+    # A search offers epilogue_subtile from K = 1024 on. With 2 the store was split
+    # into halves of a tile before the program was matched, and the config raised "the
+    # kernel is not an MMA dataflow program the owner lowers".
+    args = (
+        torch.empty(16, dtype=torch.int32),
+        torch.empty(32, 2048, dtype=torch.bfloat16),
+        torch.empty(2048, 160, dtype=torch.bfloat16),
+        torch.empty(16, 160, dtype=torch.bfloat16),
+    )
+    descriptors = patch("helion._compat._supports_tensor_descriptor", return_value=True)
+    with gb300_target(), descriptors:
+        bound = cpu_bind(kernel, args)
+        spec = bound.config_spec
+        assert spec.epilogue_subtile_autotune_choices == (None, 2)
+        config = {
+            "block_sizes": [64] * len(spec.block_sizes),
+            "cute_mma_dag": "warp",
+            "epilogue_subtile": 2,
+        }
+        spec.normalize(config, _fix_invalid=True)
+        assert config["cute_mma_dag"] == "warp"
+        assert "epilogue_subtile" not in config
+        assert f"{RT}.mma_" in bound.to_code(helion.Config(**config))
 
 
 def test_normalize_pins_the_lead_tile_to_one_row() -> None:

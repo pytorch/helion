@@ -2752,6 +2752,10 @@ def _normalize_cute_mma_dag(
         _normalize_mma_dag_phase_owned_fields(config_spec, config)
     else:
         _normalize_mma_dag_owned_fields(config_spec, config)
+    # The option splits every store of the kernel into halves of its tile, and the
+    # matcher knows a store of the whole tile alone:
+    #     out[tile_m, tile_n] = acc
+    config.pop("epilogue_subtile", None)
     if config[MMA_DAG_PASS_WARPS_KEY] in MMA_DAG_ATTENTION_PASS_WARPS:
         attention_config = config
         policies = config.get("load_eviction_policies")
