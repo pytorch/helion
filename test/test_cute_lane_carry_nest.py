@@ -3257,11 +3257,12 @@ def test_a_seed_with_one_thread_for_a_row_is_passed_over() -> None:
     lane_carry = cute_lane_carry_row(spec)
     assert lane_carry is not None
     seeds = map(spec.promoted_config, spec.compiler_seed_configs)
-    # A count of 0 is left to the compiler: the default with its adds in shared memory.
+    # A count of 0 is left to the compiler: the default with its adds in shared memory. In
+    # the last seed a thread adds up its adds first, and has a whole row, too.
     assert [
         spec.num_threads.config_get(seed.num_threads, lane_carry[1], 0)
         for seed in seeds
-    ] == [0, 1]
+    ] == [0, 1, 1]
     assert config == spec.promoted_config(helion.Config(block_sizes=[1, 1]))
 
 
@@ -5787,9 +5788,11 @@ def _added_rows(
         ws[tile_s, :] = part
 
 
-def test_the_default_tile_with_another_sum_is_no_first_seed() -> None:
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_rows_beside_the_seed_that_adds_up_adds_first(dtype: torch.dtype) -> None:
     """Where the splits are summed behind the loop, each config has a sibling that does it
-    in the kernel. That of the default is the one seed of these rows."""
+    in the kernel, here that of the default. In the other seed a thread adds up its adds
+    first. A block of one row takes its place, which adds in 16 bits do not get."""
 
     def added_rows(
         x: torch.Tensor, idx: torch.Tensor, table: torch.Tensor
@@ -5799,21 +5802,29 @@ def test_the_default_tile_with_another_sum_is_no_first_seed() -> None:
             part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
             for tile_r in hl.tile(x.size(1)):
                 row = x[tile_s, tile_r, :]
-                centered = row - row.sum(-1, keepdim=True)
+                centered = (row - row.sum(-1, keepdim=True)).to(table.dtype)
                 hl.atomic_add(table, [idx[tile_s, tile_r], slice(None)], centered)
                 part = part + row.sum(1)
             ws[tile_s, :] = part
         return ws.sum(0)
 
     index = torch.zeros(200, 32, dtype=torch.int64)
-    args = torch.empty(200, 32, 101), index, torch.empty(64, 101)
+    args = torch.empty(200, 32, 101), index, torch.empty(64, 101, dtype=dtype)
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
         bound = _kernel(added_rows).bind(args)
         config = bound._unsearched_default_config()
     spec = bound.config_spec
-    (seed,) = spec.compiler_seed_configs
-    assert seed == _with_sum(spec.default_config().config, "epilogue")
-    assert config == spec.promoted_config(helion.Config(block_sizes=[1, 1]))
+    with_sum, adds_first = spec.compiler_seed_configs
+    assert with_sum == _with_sum(spec.default_config().config, "epilogue")
+    # It has many threads for a row, and it renders.
+    lane_carry = cute_lane_carry_row(spec)
+    assert lane_carry is not None
+    assert adds_first.cute_atomic_add_slots
+    assert spec.num_threads.config_get(adds_first.num_threads, lane_carry[1], 0) > 1
+    _assert_renders(bound, adds_first)
+    ones = helion.Config(block_sizes=[1, 1])
+    expected = ones if dtype == torch.float32 else adds_first
+    assert config == spec.promoted_config(expected)
 
 
 @pytest.mark.parametrize(
@@ -5822,8 +5833,10 @@ def test_the_default_tile_with_another_sum_is_no_first_seed() -> None:
 def test_rows_of_single_adds_without_a_search(
     dtype: torch.dtype, one_row: bool
 ) -> None:
-    """Rows of an odd number of columns have no seed beside an add. All threads of a block
-    would add a row of 16-bit elements at once, two to every 32 bits."""
+    """Rows of an odd number of columns have no seed beside an add, unless the splits are
+    summed behind the loop, too, or the table is one of fp32 or int32 with at most 16 KB.
+    All threads of a block would add a row of 16-bit elements at once, two to every 32
+    bits."""
     args = (
         torch.empty(32, 32, 101),
         torch.zeros(32, 32, dtype=torch.int64),

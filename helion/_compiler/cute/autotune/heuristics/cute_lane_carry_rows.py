@@ -283,6 +283,14 @@ def unsearched_row_defaults(
     131072 rows above took 148 us instead of 9154 (bf16, GB300). Other seeds have one thread
     for a row, too: beside an atomic add one of them has 64 splits with 32 rows.
 
+    Another seed beside an atomic add has a thread add up its adds first
+    (``cute_atomic_add_slots``). That pays where the same rows of the table come up often. A
+    block of one row takes its place: 195 us and not 324 for 2250 splits of 128 rows with 97
+    columns at random indices (fp32, H100). It does so in a table of few rows, too, where it
+    is slower: 499 us and not 227 for one of 8 rows (GB300). Adds to a bf16 table do not get
+    that block, as said below, and keep the seed: 502 us for the same rows on the H100, and
+    1530 with the default. (Beside one of fp16 there is no such seed.)
+
     Some of these kernels have no such seed, as with an atomic add and rows of an odd number
     of columns, or no code with it. They get the block of one row: for 288000 rows of 97
     columns and an add in fp32 that took 173 us instead of 1931.
@@ -345,13 +353,15 @@ def unsearched_row_defaults(
         or (_computes_in_fp64(device_ir) and target_facts.fp64_is_slow(env.device))
     ):
         return []
+    takes_one_row = not _adds_halves_of_words(device_ir)
     seeds = (
         seed
         for seed in map(spec.promoted_config, spec.compiler_seed_configs)
         if spec.num_threads.config_get(seed.num_threads, row, 0) > 1
+        and not (takes_one_row and seed.cute_atomic_add_slots)
     )
     configs = [*itertools.islice(seeds, 1)]
-    if not _adds_halves_of_words(device_ir):
+    if takes_one_row:
         one_row = Config(block_sizes=[1] * len(spec.block_sizes))
         configs.append(spec.promoted_config(one_row))
     return configs
