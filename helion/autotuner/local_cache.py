@@ -159,15 +159,20 @@ def _hash_search_policy(encoded: bytes, banks: int = 1) -> str:
 
 
 def _accuracy_partition(settings: Settings) -> str:
-    """What sets an enabled accuracy check apart from the default one, whose
-    winners may have passed by its fp16/bf16 roundoff allowance. Empty for the
-    default, whose keys stay as they were. (An AccuracyCheck has its own key.)"""
+    """Keep unchecked winners out of every search that validates candidates.
+
+    Neither the default nor a disabled check may use their former shared
+    key. There is no record of which check wrote an entry under that key.
+    An enabled AccuracyCheck already has a key of its own.
+    """
+    if not settings.autotune_accuracy_check:
+        return "helion.accuracy.disabled.v1"
+    check = keyable_accuracy_check(settings)
     parts = (
         settings.autotune_baseline_atol,
         settings.autotune_baseline_rtol,
         settings.autotune_baseline_fn is not None,
-        settings.autotune_baseline_accuracy_check_fn
-        is not keyable_accuracy_check(settings),
+        settings.autotune_baseline_accuracy_check_fn is not check,
     )
     if (
         settings.autotune_fp8_accuracy == "bitwise"
@@ -178,8 +183,8 @@ def _accuracy_partition(settings: Settings) -> str:
         # within an ulp, or by the tolerances of an fp32 argument. Zero tolerances ask
         # for identical bytes too, and an own check reads neither.)
         parts = (*parts, "bitwise")
-    if not settings.autotune_accuracy_check or parts == (None, None, False, False):
-        return ""
+    if parts == (None, None, False, False):
+        return "helion.accuracy.default.v1" if check is None else ""
     return f"helion.tolerances.v1:{parts!r}"
 
 

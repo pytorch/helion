@@ -479,8 +479,14 @@ creating input banks. AOT users may need to regenerate their tuning data. Saved
 `Config` syntax, equality and loading remain unchanged, as do explicitly fixed
 configurations and the timing/search policy itself.
 
-The fp16 and bf16 roundoff check preserves default cache keys and AOT shape
-identifiers. Collect mode re-tunes shapes for searches with explicit accuracy
+Default and disabled accuracy checks used to share a cache key on ordinary
+kernels. Both now miss that ambiguous key. Retune affected kernels once.
+For AOT, collect checked winners into an empty data directory and use that
+directory for measurement and training. Avoid mixing in old measurements or
+unchecked runs. Existing `Config` values and deployed heuristics still load,
+but the upgrade does not revalidate them.
+
+Collect mode re-tunes shapes for searches with explicit accuracy
 tolerances, custom baselines or custom checks that the identifier did not name
 before. It re-tunes those with an `autotune_config_filter` or an
 `autotune_benchmark_fn` as well, once: their identifiers say now that there is one.

@@ -3791,9 +3791,10 @@ class TestAccuracyCheck(unittest.TestCase):
         self.assertNotEqual(key(peak()), key())
         self.assertEqual(key(peak()), key(peak()))
         self.assertNotEqual(key(peak()), key(peak(0.05)))
-        # Disabled checks keep the old key. Arbitrary callbacks must not
+        # Disabled checks share only an unchecked key. Arbitrary callbacks must not
         # reuse a winner that passed only the default roundoff check.
-        self.assertEqual(key(peak(), enabled=False), key())
+        self.assertEqual(key(peak(), enabled=False), key(enabled=False))
+        self.assertNotEqual(key(enabled=False), key())
         self.assertNotEqual(key(lambda actual, expected: None), key())
         self.assertNotEqual(key(Subclass(atol=0.02, rtol=0.0)), key())
 
