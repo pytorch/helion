@@ -64,6 +64,42 @@ def shifted_matrix_io(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def table_row_and_matrix(
+    x: torch.Tensor, columns: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row loaded through a table, one element a thread with
+    ``cute_fragment_register_loads``, beside a matrix in shared memory."""
+    out = torch.empty_like(x)
+    scaled = torch.empty((x.size(0), *scale.shape), dtype=x.dtype, device=x.device)
+    for row in hl.tile(x.size(0)):
+        out[row, :] = x[row, columns[:]] * 2
+        scaled[row, :, :] = scale[:, :][None, :, :] * 2
+    return out, scaled
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def tickets_of_warps(
+    x: torch.Tensor, counter: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A sum of 32 and its ticket, which a warp keeps with ``cute_fragment_warp_results``,
+    32 elements that are computed from each ticket, and a histogram of these."""
+    groups = x.size(1) // 32
+    tickets = torch.empty((x.size(0), groups), dtype=torch.int32, device=x.device)
+    starts = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+    bins = torch.empty((x.size(0), 17), dtype=torch.int32, device=x.device)
+    for row in hl.grid(x.size(0)):
+        local = hl.zeros([17], dtype=torch.int32)
+        counts = x[row, :].reshape(groups, 32).sum(-1, dtype=torch.int32)
+        ticket = hl.atomic_add(counter, [row + hl.arange(groups) * 0], counts)
+        tickets[row, :] = ticket
+        slots = (ticket[:, None] + hl.arange(32)[None, :]).reshape(groups * 32)
+        starts[row, :] = slots.to(torch.float32)
+        hl.atomic_add(local, [slots % 17], torch.ones_like(slots))
+        bins[row, :] = local
+    return tickets, starts, bins
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def varlen_anchored_gram(
     q: torch.Tensor,
     k: torch.Tensor,
