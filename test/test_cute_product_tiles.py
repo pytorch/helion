@@ -58,6 +58,27 @@ def _product(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
         out[tile_m, tile_n] = acc.to(out.dtype)
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_over_heads(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(out.size()):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for head in hl.grid(x.size(1)):
+            for tile_k in hl.tile(x.size(2)):
+                acc = torch.addmm(acc, x[tile_m, head, tile_k], w[head, tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _padded_product(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(out.size()):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            inside = (tile_n.index < w.size(0))[:, None]
+            columns = hl.load(w, [tile_n, tile_k], extra_mask=inside)
+            acc = torch.addmm(acc, x[tile_m, tile_k], columns.T)
+        out[tile_m, tile_n] = acc.to(out.dtype)
+
+
 @helion.kernel(
     backend="cute", static_shapes=True, dot_precision="tf32", autotune_effort="none"
 )
@@ -843,6 +864,52 @@ def test_untuned_products_match_eager(
     out = torch.full((m, n), -99.0, device=DEVICE)
     _product(x, y, out)
     torch.testing.assert_close(out, x.float() @ y.float(), rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("rows", [64, 128, 256])
+@pytest.mark.parametrize("sizes", [(200, 1000, 8, 48), (100, 512, 6, 64)])
+def test_partial_tiles_of_a_sum_over_heads_match_eager(
+    sizes: tuple[int, int, int, int], rows: int
+) -> None:
+    m, n, heads, k = sizes
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randint(-3, 4, (m, heads * k), generator=generator)
+    w = torch.randint(-3, 4, (n, heads * k), generator=generator)
+    want = (x.float() @ w.float().T).to(DEVICE)
+    by_heads = x.to(DEVICE, torch.bfloat16).view(m, heads, k)
+    weights = w.to(DEVICE, torch.bfloat16).view(n, heads, k).permute(1, 2, 0)
+    out = torch.full((m, n), -99.0, device=DEVICE)
+    _sum_over_heads(by_heads, weights, out)
+    torch.testing.assert_close(out, want, rtol=0, atol=0)
+    config = helion.Config(
+        block_sizes=[rows, 64, 32],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2 if rows == 256 else 1,
+    )
+    out.fill_(-99.0)
+    _sum_over_heads.bind((by_heads, weights, out)).compile_config(config)(
+        by_heads, weights, out
+    )
+    torch.testing.assert_close(out, want, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_partial_tiles_of_a_padded_operand_match_eager() -> None:
+    generator = torch.Generator().manual_seed(0)
+    x, w = (
+        torch.randint(-3, 4, (rows, 200), generator=generator).to(
+            DEVICE, torch.bfloat16
+        )
+        for rows in (300, 249)
+    )
+    # (columns 249 to 255 are padding)
+    want = torch.nn.functional.pad(x.float() @ w.float().T, (0, 7))
+    out = torch.full((300, 256), -99.0, device=DEVICE)
+    _padded_product(x, w, out)
+    torch.testing.assert_close(out, want, rtol=0, atol=0)
 
 
 @pytest.mark.cuda

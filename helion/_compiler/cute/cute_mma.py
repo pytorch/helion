@@ -21811,7 +21811,16 @@ def _tcgen05_pure_tma_schedule_admitted(
     # Mirror the persistent role-local edge/K-tail TMA admissions in
     # ``plan_tcgen05_pipeline`` so non-TMA persistent configs decline before
     # ``mma_mode`` removes the K loop's lanes.
-    two_cta = cluster_m == 2 and bm == 256
+    two_cta = cluster_m == 2 and _tcgen05_use_2cta_instrs(
+        bm=bm,
+        cluster_m=cluster_m,
+        input_dtype=analysis.lhs.mma_dtype,
+        cta_group=Tcgen05Knobs.from_config(fn.config).cta_group,
+    )
+    if cluster_m == 1 and k_size >= bk and facts.one_cta_clips(env.config_spec.tcgen05):
+        # (``tcgen05_one_cta_clips``) The last tile of 64 rows of 100: TMA fills the rows
+        # past 100 with zeros when it loads, and leaves them out when it stores.
+        return True
     has_k_tail = k_edge and k_size > bk
     two_cta_single_k = two_cta and cluster_n == 1 and k_size <= bk and k_edge
     k_tail_only = (not m_edge and not n_edge) and (has_k_tail or two_cta_single_k)
@@ -21828,7 +21837,7 @@ def _tcgen05_pure_tma_schedule_admitted(
     m_edge_only = (
         m_edge
         and not n_edge
-        and cluster_n == 1
+        and cluster_n in (1, 2)
         and (not k_edge or single_edge_k)
         and two_cta
     )

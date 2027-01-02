@@ -315,25 +315,9 @@ class TestCuteTcgen05PaddedOperand(TestCase):
             self.assertRegex(code_warp, r"operator\.lt\(indices_\d+,")
             self.assertRegex(code_warp, r"for lane_\d+ in range\(")
 
-            # Persistent one-CTA configs whose TMA schedule would drop to a
-            # scalar fallback (N-edge + K-tail, or single partial K tile) must
-            # decline before mma_mode removes K lanes and render the masked
-            # generic lowering cleanly (matching pre-padded behavior).
-            x_kt = torch.empty((4096, 4000), dtype=torch.bfloat16)
-            w_kt = torch.empty((50257, 4000), dtype=torch.bfloat16)
-            b_kt = cpu_bind(_pad_n_mm, (x_kt, w_kt))
-            code_kt_def = b_kt.to_triton_code(b_kt.config_spec.default_config())
-            self.assertTrue(code_kt_def)
-            code_kt = b_kt.to_triton_code(
-                helion.Config(
-                    block_sizes=[128, 128, 128],
-                    pid_type="persistent_blocked",
-                    tcgen05_cluster_m=1,
-                )
-            )
-            self.assertNotIn("cute.nvgpu.tcgen05", code_kt)
-            self.assertRegex(code_kt, r"operator\.lt\(indices_\d+,")
-            self.assertRegex(code_kt, r"for lane_\d+ in range\(")
+            # One persistent CTA whose only K tile is partial issues no load for
+            # it. It must decline before mma_mode removes the K lanes, and
+            # render the masked generic lowering.
             b_pk = cpu_bind(_pad_n_mm, (x, w))
             code_pk = b_pk.to_triton_code(
                 helion.Config(
@@ -346,30 +330,6 @@ class TestCuteTcgen05PaddedOperand(TestCase):
             self.assertNotIn("cute.nvgpu.tcgen05", code_pk)
             self.assertRegex(code_pk, r"operator\.lt\(indices_\d+,")
             self.assertRegex(code_pk, r"for lane_\d+ in range\(")
-
-            # Persistent one-CTA M-edge-only configs also drop TMA in the
-            # planner and must decline before mma_mode removes K lanes.
-            for m_sz, k_sz, bs in (
-                (192, 512, [128, 64, 64]),
-                (200, 128, [128, 128, 64]),
-            ):
-                b_me = cpu_bind(
-                    _pad_n_mm,
-                    (
-                        torch.empty((m_sz, k_sz), dtype=torch.bfloat16),
-                        torch.empty((249, k_sz), dtype=torch.bfloat16),
-                    ),
-                )
-                code_me = b_me.to_triton_code(
-                    helion.Config(
-                        block_sizes=bs,
-                        pid_type="persistent_blocked",
-                        tcgen05_cluster_m=1,
-                    )
-                )
-                self.assertNotIn("cute.nvgpu.tcgen05", code_me)
-                self.assertRegex(code_me, r"operator\.lt\(indices_\d+,")
-                self.assertRegex(code_me, r"for lane_\d+ in range\(")
 
             # Persistent 2x2 N-edge configs outside n_edge_cluster_schedule_config_supported
             # (bn=64 or non-default l2_groupings) must decline before mma_mode
@@ -410,6 +370,34 @@ class TestCuteTcgen05PaddedOperand(TestCase):
                 self.assertNotIn("cute.nvgpu.tcgen05", code_2x2)
                 self.assertRegex(code_2x2, r"operator\.lt\(indices_\d+,")
                 self.assertRegex(code_2x2, r"for lane_\d+ in range\(")
+
+
+# The last tiles end past N and K, past M, and past M and N. (249 columns are padded to
+# 256, and 241 to 248.)
+@pytest.mark.parametrize(
+    ("m", "n", "k", "tile"),
+    [
+        (4096, 50257, 4000, [128, 128, 128]),
+        (192, 249, 512, [128, 64, 64]),
+        (200, 241, 128, [128, 128, 64]),
+    ],
+)
+def test_one_persistent_cta_takes_the_partial_tiles_of_a_padded_operand(
+    m: int, n: int, k: int, tile: list[int]
+) -> None:
+    args = (
+        torch.empty(m, k, dtype=torch.bfloat16),
+        torch.empty(n, k, dtype=torch.bfloat16),
+    )
+    one_cta = helion.Config(
+        block_sizes=tile, pid_type="persistent_blocked", tcgen05_cluster_m=1
+    )
+    with cpu_target():
+        bound = cpu_bind(_pad_n_mm, args)
+        for config in (bound.config_spec.default_config(), one_cta):
+            code = bound.to_code(config)
+            assert "cute.gemm(" in code
+            assert "operator.lt(indices_" not in code
 
 
 @pytest.mark.parametrize("bn", [8, 64])

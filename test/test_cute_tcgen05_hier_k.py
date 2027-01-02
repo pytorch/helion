@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import pytest
@@ -11,9 +12,13 @@ from helion._compiler.cute.cute_mma import analyze_cute_mma_node
 from helion._testing import TestCase
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 from helion.runtime.cute.plan_facts import Tcgen05StaticTensorMap
+
+if TYPE_CHECKING:
+    from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -34,6 +39,36 @@ def _head_merge_mm_nk(o: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
                 )
         out[tile_b.begin, tile_s, tile_n] = acc.to(out.dtype)
     return out
+
+
+@helion.kernel(static_shapes=True)
+def _sum_over_heads(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(out.size()):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for head in hl.grid(x.size(1)):
+            for tile_k in hl.tile(x.size(2)):
+                acc = torch.addmm(acc, x[tile_m, head, tile_k], w[head, tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+
+
+def _bind_sum_over_heads(m: int, n: int, heads: int, k: int) -> BoundKernel:
+    x = torch.empty(m, heads, k, dtype=torch.bfloat16)
+    w = torch.empty(heads, n, k, dtype=torch.bfloat16).mT
+    return _sum_over_heads._bind_isolated(
+        (x, w, torch.empty(m, n, dtype=torch.bfloat16))
+    )
+
+
+@helion.kernel(static_shapes=True)
+def _relu_of_sum_over_heads(
+    x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_m, tile_n in hl.tile(out.size()):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for head in hl.grid(x.size(1)):
+            for tile_k in hl.tile(x.size(2)):
+                acc = torch.addmm(acc, x[tile_m, head, tile_k], w[head, tile_k, tile_n])
+        out[tile_m, tile_n] = torch.relu(acc + bias[tile_n]).to(out.dtype)
 
 
 @helion.kernel(static_shapes=True)
@@ -335,6 +370,59 @@ class TestCuteTcgen05HierK(TestCase):
                 self.assertIn("cute.local_tile(tma_tensor_a,", code, label)
                 # The outer K loop is a part of the product: no loop runs it again.
                 self.assertNotIn("end_pass", code, label)
+
+    def test_untuned_sums_over_heads_run_on_the_tensor_cores(self) -> None:
+        # The default tile has more rows than the output, or the last one ends past it.
+        # Without tcgen05 the K loop runs in threads, one element at a time:
+        #     tmp0 = (x.iterator + ...).load()
+        #     dot_product_0 = tmp0 * tmp1
+        for m, n, heads, k in (
+            (128, 4096, 16, 96),
+            (100, 4096, 16, 96),
+            (200, 1024, 8, 64),
+            (320, 1024, 8, 64),
+            (300, 1000, 8, 48),
+        ):
+            with self.subTest(m=m, n=n, heads=heads, k=k), gb300_target():
+                bound = _bind_sum_over_heads(m, n, heads, k)
+                code = bound.to_code(bound.config_spec.default_config())
+                self.assertIn("cute.gemm(", code)
+                self.assertNotIn("dot_product_0", code)
+
+    def test_partial_tiles_over_heads_run_where_those_of_one_k_do(self) -> None:
+        # Persistent tiles of one CTA, of a pair and of two pairs that share rows of A.
+        # (A pair of 128 rows takes K in steps of 64.)
+        for rows, depth, options in (
+            (64, 32, {}),
+            (128, 32, {}),
+            (128, 64, {"tcgen05_cluster_m": 2, "tcgen05_cta_group": "two"}),
+            (256, 32, {"tcgen05_cluster_m": 2}),
+            (256, 32, {"tcgen05_cluster_m": 2, "tcgen05_cluster_n": 2}),
+        ):
+            config = helion.Config(
+                block_sizes=[rows, 64, depth],
+                pid_type="persistent_interleaved",
+                **options,  # pyrefly: ignore[bad-argument-type]
+            )
+            # (Heads of whole steps, and heads whose last step TMA fills with zeros.)
+            for k in (64, 48):
+                with self.subTest(rows=rows, k=k, **options), gb300_target():
+                    code = _bind_sum_over_heads(200, 1024, 8, k).to_code(config)
+                    self.assertIn("cute.gemm(", code)
+
+    def test_a_bias_keeps_partial_tiles_over_heads_in_threads(self) -> None:
+        # The epilogue that stores out[tile_m, tile_n] = torch.relu(acc + bias[tile_n])
+        # cannot leave out the rows past 200. Planned for tcgen05, this tile raised
+        # BackendUnsupported: "requires pure tcgen05 TMA loading".
+        x = torch.empty(200, 8, 64, dtype=torch.bfloat16)
+        w = torch.empty(8, 1024, 64, dtype=torch.bfloat16).mT
+        bias, out = torch.empty(1024), torch.empty(200, 1024, dtype=torch.bfloat16)
+        config = helion.Config(
+            block_sizes=[64, 64, 32], pid_type="persistent_interleaved"
+        )
+        with gb300_target():
+            bound = _relu_of_sum_over_heads._bind_isolated((x, w, bias, out))
+            self.assertNotIn("cute.gemm(", bound.to_code(config))
 
     def test_hier_k_wgrad_mid_batch_output_and_narrow_n_seed(self) -> None:
         o = torch.empty((2, 32, 2048, 128), dtype=torch.bfloat16)
@@ -808,8 +896,8 @@ class TestCuteTcgen05HierK(TestCase):
                 )
             )
             self.assertNotIn("cute.nvgpu.tcgen05", code_c)
-            # Persistent one-CTA M-edge-only on collapsed (48, 1, 512) also
-            # drops TMA and must decline cleanly instead of raising.
+            # The persistent program of one CTA takes the only tile of the
+            # collapsed (48, 1, 512), which ends past row 48.
             bk_m_edge = cpu_bind(_batched_shared_w_decode, (x48, w512))
             code_m_edge = bk_m_edge.to_triton_code(
                 helion.Config(
@@ -818,7 +906,7 @@ class TestCuteTcgen05HierK(TestCase):
                     tcgen05_cluster_m=1,
                 )
             )
-            self.assertNotIn("cute.nvgpu.tcgen05", code_m_edge)
+            self.assertIn("cute.gemm(", code_m_edge)
             with mock.patch.dict(os.environ, {"HELION_CUTE_MMA_IMPL": "warp"}):
                 bk_warp = cpu_bind(_batched_shared_w_decode, (x48, w512))
                 code_w = bk_warp.to_triton_code(bk_warp.config_spec.default_config())
