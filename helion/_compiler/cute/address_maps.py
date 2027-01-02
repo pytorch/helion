@@ -631,6 +631,17 @@ class AddressMaps:
         self._translations: dict[
             tuple[int, int, frozenset[sympy.Expr]], sympy.Expr | None
         ] = {}
+        # The values of names by their definitions, each with what the model has of it
+        # approximately. A definition has another value where a loop's variable that
+        # another statement assigns is any number (``_loop_arguments``), and where a name
+        # that reads it is itself unknown: ``_cycles`` counts how often a translation met
+        # such a name. They hold as long as the variables of the loops and where the loops
+        # start do.
+        self._named: dict[
+            tuple[ast.expr, _Local, frozenset[sympy.Expr], frozenset[str]],
+            tuple[sympy.Expr | None, _Approximation],
+        ] = {}
+        self._cycles = 0
         self._proofs: dict[object, frozenset[sympy.Symbol]] = {}
         # The starts of the tensors with a flat address (``_flat_address``), and the names
         # of which another one may mean the same memory.
@@ -682,6 +693,7 @@ class AddressMaps:
             known.pop(loop_symbol(name), None)
             known[symbol] = variable
             self.iteration_values[uniform_symbol(name)] = variable.value
+            self._named.clear()
         self._settle(inside, known)
 
     # -- definitions -------------------------------------------------------
@@ -769,6 +781,7 @@ class AddressMaps:
             self.unknowns.clear()
             self._unknowns_by_node.clear()
             self._uniform.clear()
+            self._named.clear()
             told = self._read_headers(loops, known)
             if told == self._variables:
                 break
@@ -868,6 +881,7 @@ class AddressMaps:
         ):
             return None
         self._starts[name] = cast("ast.Call", loop.iter).args[0], local
+        self._named.clear()
         step = arguments[2] if len(arguments) > 2 else sympy.Integer(1)
         if step is None or not step.is_Integer or int(step) <= 0:
             return _Variable(
@@ -1304,6 +1318,7 @@ class AddressMaps:
     ) -> sympy.Expr | None:
         name = self.renames.get(name, name)
         if name in active:
+            self._cycles += 1
             return None
         # An address has a loop's variable as the loop leaves it, whatever other
         # statement assigns it (none does in a kernel).  As any number it could lose a
@@ -1345,7 +1360,22 @@ class AddressMaps:
             return self._argument(name)
         if definition is None:
             return None
-        return self._translate(definition, scope, active | {name}, bounded)
+        # Each definition is translated once.  Names that read others twice, which read
+        # others twice, would take twice as long with each step.
+        key = definition, scope, bounded, active & self._reassigned
+        if key not in self._named:
+            others, self._approximates = self._approximates, _Approximation.NONE
+            cycles = self._cycles
+            value = self._translate(definition, scope, active | {name}, bounded)
+            how, self._approximates = self._approximates, others
+            if cycles != self._cycles:
+                # (Where names read each other, a value depends on where one begins.)
+                self._approximates |= how
+                return value
+            self._named[key] = value, how
+        value, how = self._named[key]
+        self._approximates |= how
+        return value
 
     def _argument(self, name: str) -> sympy.Symbol:
         """The uniform value of ``name``.  No name carries a type here: it may be a
@@ -1383,10 +1413,14 @@ class AddressMaps:
                 and load.tensor not in self.nest
                 and load.tensor not in self.written
             ):
+                # (What is approximate in the index is not so in the element: that is an
+                # unknown, or the one of ``_argument``.)
+                approximates = self._approximates
                 self._uniform[name] = all(
                     self._uniform_value(node, local, frozenset({name}))
                     for node in (*load.terms, *load.guards)
                 )
+                self._approximates = approximates
         return self._uniform[name]
 
     def _uniform_value(
@@ -1680,6 +1714,7 @@ class AddressMaps:
             return self
         result = copy.copy(self)
         result._proofs = {}
+        result._named = {}
         result.axis_sizes = {**self.axis_sizes, **dict.fromkeys(axes, 1)}
         result.ranges = {**self.ranges, **{thread_symbol(axis): 1 for axis in axes}}
         return result

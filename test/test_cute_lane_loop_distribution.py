@@ -65,6 +65,7 @@ from helion._compiler.cute.address_maps import _MODULO
 from helion._compiler.cute.address_maps import AddressMaps
 from helion._compiler.cute.address_maps import _is_digit_of
 from helion._compiler.cute.address_maps import _tighter
+from helion._compiler.cute.address_maps import thread_symbol
 from helion._compiler.cute.address_maps import uniform_symbol
 from helion._compiler.cute.address_maps import whole_quantities
 from helion._compiler.cute.block_uniform import block_uniform
@@ -4694,6 +4695,7 @@ def _root_items(
     loop_headers: Sequence[ast.For] = (),
     grid: dict[int, int] | None = None,
     rename_groups: dict[str, str] | None = None,
+    outer_dims: bool = False,
 ) -> list[str]:
     items: list[ast.AST | LanePlacement] = list(ast.parse(body).body)
     add_thread_barriers(
@@ -4705,6 +4707,7 @@ def _root_items(
         masks=frozenset(),
         loop_headers=loop_headers,
         grid=grid,
+        outer_dims=outer_dims,
     )
     return _kinds(items)
 
@@ -4726,6 +4729,145 @@ def _loop_terms(
         outer_loops=[loop],
     )
     return maps, [maps.translate(term.value, term) for term in loop.body]
+
+
+def _named_terms(definitions: str, *terms: str) -> list[sympy.Expr | None]:
+    """``terms`` behind the ``definitions`` of 64 threads, translated one after another."""
+    leaves = ast.parse("\n".join(terms)).body
+    maps = AddressMaps(
+        axis_sizes={0: 64},
+        loop_counts={},
+        leaves=leaves,
+        definitions=ast.parse(definitions).body,
+        renames={},
+        loaded=(),
+        constants={},
+    )
+    return [maps.translate(cast("ast.Expr", leaf).value, leaf) for leaf in leaves]
+
+
+def test_a_name_is_translated_once_however_often_it_is_read() -> None:
+    """Each name reads the one before it three times.  Translated anew for each of them, ten
+    such names take 3**10 times as long as one."""
+    definitions = ["value_0 = cute.arch.thread_idx()[0]"] + [
+        f"value_{step + 1} = value_{step} + 2 - value_{step} + value_{step}"
+        for step in range(10)
+    ]
+    with patch.object(
+        AddressMaps, "_translate", autospec=True, side_effect=AddressMaps._translate
+    ) as translate:
+        (term,) = _named_terms("\n".join(definitions), "value_10")
+    assert term == thread_symbol(0) + 20
+    assert translate.call_count < 200
+
+
+def test_names_that_read_each_other_are_translated_from_where_one_begins() -> None:
+    """``first`` is unknown inside its own definition, and ``second`` inside its own: a value
+    that one of them had within the other is not its value elsewhere."""
+    definitions = "first = second + 1\nsecond = first + 3"
+    forward = _named_terms(definitions, "first", "second")
+    backward = _named_terms(definitions, "second", "first")[::-1]
+    alone = [*_named_terms(definitions, "first"), *_named_terms(definitions, "second")]
+    for terms in (forward, backward, alone):
+        for term in terms:
+            assert term is not None
+            # (an unknown number of its own, and 4)
+            assert term.as_coeff_Add()[0] == 4
+    assert forward[0] != forward[1]
+    assert backward[0] != backward[1]
+
+
+@pytest.mark.parametrize(
+    ("start", "header"),
+    [
+        ("64 * (k % 2)", "for c in range(start, 128, 64)"),
+        ("k % 2", "for c in range(start, 2)"),
+    ],
+)
+def test_the_trips_of_a_loop_do_not_rest_on_what_an_address_read_before(
+    start: str, header: str
+) -> None:
+    """``k`` is odd behind its loop, and 0 behind the other statement: the loop runs twice,
+    and not once.  An address has ``k`` as its loop leaves it, a header for any number."""
+    chunks = _loop_header(header)
+    (leaf,) = ast.parse("start").body
+    maps = AddressMaps(
+        axis_sizes={0: 64},
+        loop_counts={},
+        leaves=[leaf],
+        definitions=ast.parse(
+            f"for k in range(1, 4, 2): pass\nk = 0\nstart = {start}"
+        ).body,
+        renames={},
+        loaded=(),
+        constants={},
+        outer_loops=[chunks],
+    )
+    assert maps.translate(cast("ast.Expr", leaf).value, leaf) is not None
+    assert maps.trip_count(chunks) is None
+
+
+def test_a_start_that_reads_its_own_loop_does_not_rest_on_an_earlier_address() -> None:
+    """``x`` reads ``k``, which starts at ``2 * x`` of the iteration before the first.  Each
+    iteration has ``k`` one further, whichever of the two an address read first."""
+    for leaves in (("k",), ("x", "k"), ("k", "x")):
+        terms = ast.parse("\n".join(leaves)).body
+        maps = AddressMaps(
+            axis_sizes={0: 64},
+            loop_counts={},
+            leaves=terms,
+            definitions=ast.parse("tid = cute.arch.thread_idx()[0]\nx = k + tid").body,
+            renames={},
+            loaded=(),
+            constants={},
+            outer_loops=[_loop_header("for k in range(2 * x, 512)")],
+            starts_differ=True,
+        )
+        for leaf, name in zip(terms, leaves, strict=True):
+            term = maps.translate(cast("ast.Expr", leaf).value, leaf)
+            assert term is not None
+            assert term.coeff(uniform_symbol("k")) == 1, (leaves, name)
+            assert term.coeff(thread_symbol(0)) == (2 if name == "k" else 1)
+
+
+def test_a_loop_that_starts_at_what_it_defined_keeps_its_barrier() -> None:
+    """Thread ``t`` loads ``x[66 + 2 * t]``, which thread ``t + 1`` stores, also where another
+    address reads ``offset`` first."""
+    accesses = (
+        f"v = {_pointer('x', 'k + 3 * tid + 2')}.load()\n"
+        f"{_pointer('x', 'k + 3 * tid')}.store(v)\n"
+    )
+    definitions = (
+        "for k in range(32, 33):\n    pass\n"
+        "offset = k\n"
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])"
+    )
+    for before in ("", f"u = {_pointer('y', 'offset')}.load()\n"):
+        assert "sync" in _root_items(
+            before + accesses,
+            definitions,
+            {0: 64},
+            [_loop_header("for k in range(2 * offset - tid, 2 * offset - tid + 1)")],
+            outer_dims=True,
+        )
+
+
+def test_what_is_approximate_in_a_loaded_index_is_not_so_in_what_reads_it() -> None:
+    """``shift`` is an argument, which the model has approximately, and ``row`` an unknown
+    number whatever it is.  The digits of the threads tell their elements apart, also where
+    another address reads ``row`` first."""
+    accesses = (
+        "if tid != 0:\n"
+        f"    v = {_pointer('x', 'row', *_digits('tid'))}.load()\n"
+        f"    {_pointer('x', 'row', *_digits('tid'))}.store(v + 1)\n"
+    )
+    definitions = (
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        f"r = {_pointer('rows', 'tid + shift')}.load()\n"
+        "row = r + 1"
+    )
+    for before in ("", f"u = {_pointer('y', 'row + 1')}.load()\n"):
+        assert "sync" not in _root_items(before + accesses, definitions, {0: 64})
 
 
 @pytest.mark.parametrize(
