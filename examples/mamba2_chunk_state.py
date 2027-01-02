@@ -72,24 +72,34 @@ def helion_mamba2_chunk_state_kernel(
         ].to(accum_dtype)
         acc_o = hl.zeros([tile_m, tile_n], dtype=accum_dtype)
         for tile_k in hl.tile(chunk_size, block_size=block_k):
-            x_local = x[
-                tile_b.begin,
-                tile_k.index + tile_c.begin * chunk_size,
-                tile_h.begin,
-                tile_m,
-            ]
+            seq_idx = tile_c.begin * chunk_size + tile_k.index
+            seq_mask = seq_idx < seqlen
+            x_local = hl.load(
+                x,
+                [
+                    tile_b.begin,
+                    seq_idx,
+                    tile_h.begin,
+                    tile_m,
+                ],
+                extra_mask=seq_mask[:, None],
+            )
             dA_cumsum_local = dA_cumsum[
                 tile_b.begin, tile_h.begin, tile_c.begin, tile_k
             ].to(accum_dtype)
             dt_local = dt[tile_b.begin, tile_h.begin, tile_c.begin, tile_k]
             scale = torch.exp2(dA_cumsum_last * p - dA_cumsum_local * p) * dt_local
             xt_local = (x_local.T * scale[None, :]).to(dtype)
-            B_local = B[
-                tile_b.begin,
-                tile_c.begin * chunk_size + tile_k.index,
-                tile_h.begin // (nheads // ngroups),
-                tile_n,
-            ]
+            B_local = hl.load(
+                B,
+                [
+                    tile_b.begin,
+                    seq_idx,
+                    tile_h.begin // (nheads // ngroups),
+                    tile_n,
+                ],
+                extra_mask=seq_mask[:, None],
+            )
             acc_o = hl.dot(xt_local, B_local, acc=acc_o)
         out[tile_b.begin, tile_c.begin, tile_h.begin, tile_m, tile_n] = acc_o.to(dtype)
 

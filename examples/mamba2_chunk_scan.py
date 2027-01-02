@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 
 import torch
+import torch.nn.functional as F
 
 import helion
 from helion._testing import DEVICE
@@ -91,19 +92,25 @@ def helion_mamba2_chunk_scan_kernel(
         ].to(torch.float32)
         scale_m_local = torch.exp2(dA_cumsum_local_m * p)
 
-        C_local = C[
-            tile_b.begin,
-            tile_m.index + tile_c.begin * chunk_size,
-            tile_h.begin // (nheads // ngroups),
-            :,
-        ]
+        seq_m = tile_c.begin * chunk_size + tile_m.index
+        seq_m_mask = seq_m < seqlen
+        C_local = hl.load(
+            C,
+            [
+                tile_b.begin,
+                seq_m,
+                tile_h.begin // (nheads // ngroups),
+                slice(None),
+            ],
+            extra_mask=seq_m_mask[:, None],
+        )
         prev_states_local = prev_states[
             tile_b.begin, tile_c.begin, tile_h.begin, tile_n, :
         ]
         acc_o = hl.dot(C_local, prev_states_local.T, acc=acc_o)
         acc_o *= scale_m_local[:, None]
 
-        for tile_k in hl.tile((tile_m.id + 1) * block_m, block_size=block_k):
+        for tile_k in hl.tile(tile_m.end, block_size=block_k):
             cb_local = cb[
                 tile_b.begin,
                 tile_c.begin,
@@ -123,22 +130,33 @@ def helion_mamba2_chunk_scan_kernel(
             cb_local = (cb_local * dt_local[None, :]).to(dtype)
             pred = (tile_m.index + 0)[:, None] >= (tile_k.index + 0)[None, :]
             cb_local = torch.where(pred, cb_local, torch.zeros_like(cb_local))
-            x_local = x[
-                tile_b.begin,
-                tile_c.begin * chunk_size + tile_k.index,
-                tile_h.begin,
-                tile_n,
-            ]
+            seq_k = tile_c.begin * chunk_size + tile_k.index
+            seq_k_mask = seq_k < seqlen
+            x_local = hl.load(
+                x,
+                [
+                    tile_b.begin,
+                    seq_k,
+                    tile_h.begin,
+                    tile_n,
+                ],
+                extra_mask=seq_k_mask[:, None],
+            )
             acc_o = hl.dot(cb_local, x_local, acc=acc_o)
 
         D_local = D[tile_h.begin].to(torch.float32)
-        x_residual = x[
-            tile_b.begin, tile_c.begin * chunk_size + tile_m.index, tile_h.begin, tile_n
-        ].to(torch.float32)
+        x_residual = hl.load(
+            x,
+            [tile_b.begin, seq_m, tile_h.begin, tile_n],
+            extra_mask=seq_m_mask[:, None],
+        ).to(torch.float32)
         acc_o += x_residual * D_local
-        out[
-            tile_b.begin, tile_c.begin * chunk_size + tile_m.index, tile_h.begin, tile_n
-        ] = acc_o.to(dtype=dtype)
+        hl.store(
+            out,
+            [tile_b.begin, seq_m, tile_h.begin, tile_n],
+            acc_o.to(dtype=dtype),
+            extra_mask=seq_m_mask[:, None],
+        )
 
     return out
 
@@ -173,11 +191,14 @@ def ref_chunk_scan(
     # assert B.shape == (batch, seqlen, ngroups, dstate)
     _, _, nchunks, chunk_size = dt.shape
     dstate = C.shape[-1]
-    assert seqlen == nchunks * chunk_size
+    assert seqlen <= nchunks * chunk_size
+    pad_len = nchunks * chunk_size - seqlen
     # assert C.shape == B.shape
     # B = repeat(B, "b l g d -> b l (g h) d", h=nheads // ngroups)
     C = torch.repeat_interleave(C, nheads // ngroups, dim=2)
     cb = torch.repeat_interleave(cb, nheads // ngroups, dim=2)
+    x_padded = F.pad(x, [0, 0, 0, 0, 0, pad_len]) if pad_len > 0 else x
+    C_padded = F.pad(C, [0, 0, 0, 0, 0, pad_len]) if pad_len > 0 else C
     # CB = torch.einsum("bclhn,bcshn->bchls", rearrange(C, "b (c l) h n -> b c l h n", c=nchunks),
     #                   rearrange(B, "b (c s) h n -> b c s h n", c=nchunks))
     # (batch, nheads, nchunks, chunksize, chunksize)
@@ -193,20 +214,20 @@ def ref_chunk_scan(
         "bchls,bhcs,bcshp->bclhp",
         scores_decay.to(x.dtype),
         dt.to(x.dtype),
-        x.reshape(batch, nchunks, chunk_size, nheads, dhead),
+        x_padded.reshape(batch, nchunks, chunk_size, nheads, dhead),
     )
     # state_decay_out = torch.exp(rearrange(dA_cumsum, "b h c l -> b c l h 1"))
     state_decay_out = torch.exp(dA_cumsum.permute(0, 2, 3, 1).unsqueeze(-1))
     out_prev = (
         torch.einsum(
             "bclhn,bchpn->bclhp",
-            C.reshape(batch, nchunks, chunk_size, nheads, dstate),
+            C_padded.reshape(batch, nchunks, chunk_size, nheads, dstate),
             prev_states.to(C.dtype),
         )
         * state_decay_out
     )
     out = out + out_prev
-    out = out.reshape(batch, seqlen, nheads, dhead)
+    out = out.reshape(batch, nchunks * chunk_size, nheads, dhead)[:, :seqlen]
     if D is not None:
         if D.dim() == 1:
             D = D.unsqueeze(-1)
