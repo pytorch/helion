@@ -77,10 +77,9 @@ cuBLAS 2.62 and the Helion-Triton winner 2.27 (tcgen05 64x16 one-CTA tile
 2.85); bmm (4, 64, 128, 128) fp16 64x8 four-warp tiles 2.19 vs cuBLAS 2.66
 (tcgen05 2.58).  The family loses once the problem stops being
 latency-bound (fp16 512^3: 3.81 vs cuBLAS 3.49; 1024^3: 3-5x slower), so it
-is admitted to the search only below ``WARP_MMA_MAX_MACS`` multiply-adds, or
-for a short M (``WARP_MMA_SHORT_M``), and below one 128x128 tile per SM and
-``WARP_MMA_MAX_K_STEPS`` mma steps along K, or for a short N
-(``WARP_MMA_SHORT_N``) below those steps alone; explicit configs outside that
+is admitted to the search only below ``WARP_MMA_MAX_MACS`` multiply-adds and
+one 128x128 tile per SM, or for a short M or N (``WARP_MMA_SHORT_SIDE``), and
+below ``WARP_MMA_MAX_K_STEPS`` mma steps along K; explicit configs outside that
 region fail closed with the reason.
 
 Fissioned kernels (``cute_materialize_transformed_operands``, e.g. the
@@ -206,15 +205,14 @@ WARP_MMA_MAX_MACS = 1 << 25
 # Neither cost holds for a GEMM of one short M tile: B is read once (each
 # CTA owns its N columns over all of M), and the tcgen05 tile cannot be
 # shorter than 64 rows, so at 32 rows or fewer at least half of its A stage
-# and of every MMA is padding.  Such a GEMM is admitted whatever its
-# multiply-adds, and the K ring (``WARP_MMA_STAGES_KEY``) carries its K.
-WARP_MMA_SHORT_M = 32
-# So is a GEMM of few columns, however many tiles its rows take: each row of A
-# is read N / 8 times at most, and B is small. x[65536, 16] @ w[16, 16] takes
+# and of every MMA is padding.  Nor for one of few columns: each row of A is
+# read N / 8 times at most, and B is small.  Such a GEMM is admitted whatever
+# its multiply-adds and however many tiles its other side takes, and the K ring
+# (``WARP_MMA_STAGES_KEY``) carries its K.  x[65536, 16] @ w[16, 16] takes
 # 3.5 us on GB300 in the tcgen05 tile that a search finds, and 2.3 in warp
-# tiles of 64x16. With more columns (40 to 96, 13 sizes) a search of both
-# families finds nothing faster.
-WARP_MMA_SHORT_N = 32
+# tiles of 64x16; x[16, 16] @ w[16, 65536] 3.6 and 2.4.  With more columns (40
+# to 96, 13 sizes) a search of both families finds nothing faster.
+WARP_MMA_SHORT_SIDE = 32
 # The family's body is straight-line code: every K chunk's wait, refill and
 # ``mma.sync`` steps are emitted, so the kernel's size and its compile time
 # grow with K.  The whole-K staging bounded K by the shared memory (about
@@ -459,6 +457,11 @@ def warp_mma_tile_reason(
     return None
 
 
+def tiling_fills_machine(m: int, n: int, *, leading: int = 1, num_sms: int) -> bool:
+    """Whether the output has a tile of 128 x 128 for each SM."""
+    return leading * -(-m // 128) * -(-n // 128) >= num_sms
+
+
 def warp_mma_admission_reason(
     *,
     static_m: int | None,
@@ -489,8 +492,9 @@ def warp_mma_admission_reason(
     layouts of KNOWN_GAPS.md,
     static-layout-outlives-an-in-place-change-under-another-name). Such a
     kernel keeps the tiles the family ran before it took partial M tiles,
-    K splits and few columns past the latency-bound regime, so that none of
-    them brings a kernel to that refusal which some other lowering ran.
+    K splits, few columns past the latency-bound regime and few rows past one
+    tile an SM, so that none of them brings a kernel to that refusal which
+    some other lowering ran.
 
     ``admit_short=False`` asks about the latency-bound regime alone, where
     the family's whole-K tiles are seeds a search starts from
@@ -579,18 +583,18 @@ def warp_mma_admission_reason(
     if (
         short
         and not whole_m
-        and static_n <= WARP_MMA_SHORT_N
-        # (the body counts the rows in 32 bits)
-        and static_m + WARP_MMA_MAX_BM < 1 << 31
+        and min(static_m, static_n) <= WARP_MMA_SHORT_SIDE
+        # (the body counts the rows and the columns in 32 bits)
+        and max(static_m, static_n) + WARP_MMA_MAX_BM < 1 << 31
     ):
-        # Few columns (``WARP_MMA_SHORT_N``): more tiles than SMs are fine, too.
+        # Few rows or columns: more tiles than SMs are fine, too.
         return None
-    tiles = leading * -(-static_m // 128) * -(-static_n // 128)
-    if tiles >= num_sms:
+    if tiling_fills_machine(static_m, static_n, leading=leading, num_sms=num_sms):
         return "the 128x128 tiling fills the machine"
-    if short and static_m <= WARP_MMA_SHORT_M:
-        # One short M tile (``WARP_MMA_SHORT_M``): neither bound below
-        # applies, and a K the whole-K staging cannot hold runs on the ring.
+    if short and static_m <= WARP_MMA_SHORT_SIDE:
+        # One short M tile of a kernel that runs whole ones alone (``whole_m``):
+        # neither bound below applies, and a K the whole-K staging cannot hold
+        # runs on the ring.
         return None
     if leading * static_m * static_n * static_k > WARP_MMA_MAX_MACS:
         return "the problem is beyond the latency-bound regime"

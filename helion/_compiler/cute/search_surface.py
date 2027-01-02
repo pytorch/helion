@@ -538,6 +538,10 @@ def _config_swap_default_serves(
     (``TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION``; the device's SM count
     is known) binds swapped (bf16 16x1024x4096: 64 k-blocks and 32 CTAs
     on 148 modelled SMs, where origin/main's default runs 16 K slices).
+    So does a GEMM whose columns fill the machine (``tiling_fills_machine``): the
+    bind-time default is mostly another tile there, and a search finds nothing
+    faster among the register MMA's tiles (GB300, 6 products of 8 to 32 rows over
+    K-contiguous weights: 0.99x, and 0.91x at worst).
     The seeds are built once the surface is registered, behind gates this
     bind has to pass now, or its default
     would be the zero-filled base tile where ``origin/main`` swapped: the
@@ -562,6 +566,7 @@ def _config_swap_default_serves(
     k-blocks, as at 32x2048x1024, or a persistent tile of twice the rows
     or columns from N = 8192 on)."""
     from .cute_mma import operands_tma_provable
+    from .cute_warp_mma_gemm import tiling_fills_machine
 
     # (imported at the call: the CPU targets patch the planner's SM count on
     # its module, and the guard has to read the count the planner reads)
@@ -589,9 +594,13 @@ def _config_swap_default_serves(
     num_sms = _cuda_num_sms_or_zero(env.device)
     grid = -(-m // tile_m) * (n // tile_n)
     k_tiles = -(-k // TCGEN05_SPLIT_K_DEFAULT_TILE)
-    if num_sms <= 0 or (
-        k_tiles >= TCGEN05_SPLIT_K_DEFAULT_MIN_K_TILES
-        and grid < TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION * num_sms
+    if (
+        num_sms <= 0
+        or tiling_fills_machine(m, n, num_sms=num_sms)
+        or (
+            k_tiles >= TCGEN05_SPLIT_K_DEFAULT_MIN_K_TILES
+            and grid < TCGEN05_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION * num_sms
+        )
     ):
         return False
     specs = env.config_spec.block_sizes
