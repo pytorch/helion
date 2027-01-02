@@ -44,6 +44,33 @@ extrema, (3) the same in a loop, (4) nested cast and negation pairs,
 `torch.fmax` or `torch.fmin`. The checks used 16 × 256 int16 and int32
 inputs with two seeds, six element layouts and three loop layouts.
 
+## flex-attention-example-masked-jacobian
+
+- Area: `examples/flex_attention.py`, `helion_flex_attention_backward` on
+  paths that execute the example's partial-block loop as written.
+- What is wrong: with causal `i >= j`, `score_mod = score / (1 + i - j)`
+  and `score_mod_bwd = grad / (1 + i - j)`, a masked `j = i + 1` gives
+  `0 / 0`. The example does not mask dS again after the derivative. On
+  M5 Max, FP16 `[1, 2, 128, 64]`, sparse blocks 32, tiles 16 by 16 and one
+  warp, output and LSE were finite but dQ and dK each had 15,872 nonfinite
+  entries. Both gradients should be finite.
+- Since: present at `ac48e8fda`.
+- Why deferred: a scratch change adding the select to the example also
+  changed generated code for a *finite* softcap derivative on Metal MPP
+  (FP16, 192 by 192, D=64, window 128, sparse blocks 64, 16x16 tiles,
+  two warps). The extra select feeds both gradient dots in every partial
+  tile, extending the mask's live range. That path needs its own timing and
+  resource checks. On GB300 a post-derivative select in the analogous
+  prototype also dropped fused CuTe backward for `score * 5`. Stripping
+  the select in the general matcher affects programs beyond this example:
+  matching the predicate alone does not guarantee equivalence. The emitter
+  tests P against FLT_MIN, not the predicate; a visible key can underflow
+  and a masked key can acquire a nonzero emulated P. Preserving fusion for
+  the example needs a separately validated compiler change, not just a
+  change to the demo's registration.
+- Pinned by: none for the generic path. The fused case is covered by
+  `test/test_cute_flash_bwd_flex_gpu.py::test_masked_entries_with_an_infinite_jacobian`.
+
 ## concurrent-sessions-in-one-environment
 
 - Area: one bound kernel's `CompileEnvironment` entered by two threads at

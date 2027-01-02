@@ -297,6 +297,77 @@ PyTorch uses `device="cuda"` for GPU tensors. This experimental backend has
 a smaller configuration surface and incomplete operation coverage; Triton is
 the stable starting point on AMD.
 
+## FlexAttention with Inductor
+
+Register Helion once before compiling, then call PyTorch's `flex_attention`
+as usual. This experimental integration uses the default `torch.compile`
+backend. Importing the module alone does not register the lowerings.
+
+```python
+import torch
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+from helion.inductor.lowering.flex_attention import (
+    register_flex_attention,
+    unregister_flex_attention,
+)
+
+
+def causal(b, h, q, kv):
+    return q >= kv
+
+
+device = "cuda" if torch.cuda.is_available() else "mps"
+q, k, v = [
+    torch.randn(1, 2, 384, 64, device=device, dtype=torch.float16)
+    for _ in range(3)
+]
+mask = create_block_mask(causal, None, None, 384, 384, device="cpu").to(device)
+
+register_flex_attention()
+try:
+    attention = torch.compile(flex_attention, fullgraph=True, dynamic=False)
+    out = attention(q, k, v, block_mask=mask)
+finally:
+    unregister_flex_attention()
+```
+
+Registration covers forward and backward. Keep it active through any lazy
+backward pass. Registering again in the same context is a no-op. A single
+unregister call restores previous lowerings and cache settings. Unregistering
+again is harmless.
+
+**Requirements and fallback:**
+
+- **PyTorch and device:** This integration targets PyTorch 2.17's private
+  operator signatures. It uses CuTe on NVIDIA SM10x with CuTe DSL installed,
+  or Metal on MPS. Other devices and incompatible signatures fall through.
+- **Inputs:** Use static, contiguous FP16 or BF16 tensors with fixed layouts,
+  equal batches, head width 64, matching key/value head counts and lengths,
+  and sequence lengths divisible by 128. Other shapes or layouts fall through.
+- **Mask and modifiers:** Use an unsliced 128-by-128 `BlockMask` with both
+  full and partial block tables. Modifiers must be pointwise and capture no
+  buffers. The score modifier must use the score. Unsupported cases such as
+  sliced tables and reductions fall through to Inductor.
+- **Training:** CuTe needs a supported fused backward pattern, such as
+  additive score bias. Otherwise backward can fall back independently.
+  PyTorch rejects compiled FlexAttention training on MPS before lowering.
+- **Backend choice:** With `AUTO` or no `BACKEND`, a decline tries the
+  previous user lowering and then native Inductor. Explicit built-in choices
+  bypass Helion. If the native backend also lacks support, its error is
+  reported.
+- **Registration lifetime:** Register, compile, run backward and unregister
+  in the same execution context (thread and asyncio task). Unregistering from
+  another context raises and leaves the registration intact. Registering from
+  a fresh context also raises. Use `finally` before the owning thread or task
+  exits, or the registration can remain active for the rest of the process.
+  Do not compile concurrently: the lowerings are process-wide, but cache
+  settings are local to the execution context.
+- **Caching:** Registration disables compiler caches in that context until
+  you unregister. An `AUTO` call can have the same graph cache key with or
+  without Helion, so a cache hit can skip lowering entirely. Registration does
+  not invalidate existing Dynamo graphs. Do not reuse compiled functions
+  across changes in registration.
+
 ## Switching, Tuning and Deployment
 
 Keep the algorithm in portable `helion.language` and PyTorch operations when
