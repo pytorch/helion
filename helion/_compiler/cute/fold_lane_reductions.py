@@ -763,9 +763,8 @@ def _reject(reason: str) -> exc.BackendUnsupported:
 _PURE_CALLS = frozenset(
     {
         # Packed fp32 pair arithmetic (``factor_affine_reductions``), the
-        # direct exp2 and the per-thread register fragment of the sibling
-        # V-loop merge (``merge_sibling_v_loops``): register computations the
-        # relocatable-call proof of ``tile_strategy`` does not list.
+        # direct exp2 and a per-thread register fragment: register computations
+        # the relocatable-call proof of ``tile_strategy`` does not list.
         "cute.arch.add_packed_f32x2",
         "cute.arch.sub_packed_f32x2",
         "cute.arch.mul_packed_f32x2",
@@ -1092,10 +1091,8 @@ def _renamed(stmt: ast.stmt, mapping: Mapping[str, str]) -> ast.stmt:
     return ast.fix_missing_locations(copy)
 
 
-def _local_definitions(
-    loop: ast.For, accumulator: str
-) -> tuple[dict[str, ast.expr], dict[str, ast.expr]] | None:
-    """The single definitions of V-loop locals and cache elements.
+def _local_definitions(loop: ast.For, accumulator: str) -> dict[str, ast.expr] | None:
+    """The single definitions of V-loop locals.
 
     Except for the accumulator, a local must be defined before its reads.
     A name with several definitions can refer to different values in
@@ -1105,7 +1102,6 @@ def _local_definitions(
     # that index must keep its original value throughout the body.
     reads = target_names(loop.target)
     values: dict[str, ast.expr] = {}
-    caches: dict[str, ast.expr] = {}
     for stmt in loop.body:
         if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
             return None
@@ -1117,45 +1113,29 @@ def _local_definitions(
             if target.id in reads or target.id in values:
                 return None
             values[target.id] = stmt.value
-        elif (
-            isinstance(target, ast.Subscript)
-            and isinstance(target.value, ast.Name)
-            and isinstance(target.slice, ast.Name)
-            and isinstance(loop.target, ast.Name)
-            and target.slice.id == loop.target.id
-        ):
-            if target.value.id in reads or target.value.id in caches:
-                return None
-            caches[target.value.id] = stmt.value
         elif not (
             isinstance(target, ast.Tuple) and accumulator in target_names(target)
         ):
             return None
-    return values, caches
+    return values
 
 
 class _Fingerprint(ast.NodeTransformer):
     """The value of an expression as a function of the element: V-loop
-    locals inlined, the element index replaced by a placeholder, register
-    cache reads replaced by the fingerprint of what filled them (computed in
-    the filling loop's own scope: the two V-loops reuse local names)."""
+    locals inlined, the element index replaced by a placeholder."""
 
     def __init__(
         self,
         loop_var: str,
         locals_: Mapping[str, ast.expr],
-        caches: Mapping[str, str],
         active: frozenset[str] = frozenset(),
     ) -> None:
         self.loop_var = loop_var
         self.locals = locals_
-        self.caches = caches
         self.active = active
 
     def _inline(self, expression: ast.expr, name: str) -> ast.AST:
-        nested = _Fingerprint(
-            self.loop_var, self.locals, self.caches, self.active | {name}
-        )
+        nested = _Fingerprint(self.loop_var, self.locals, self.active | {name})
         return nested.visit(reparse_expr(expression))
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
@@ -1167,44 +1147,15 @@ class _Fingerprint(ast.NodeTransformer):
             return self._inline(self.locals[node.id], node.id)
         return node
 
-    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
-        if isinstance(node.slice, ast.Name) and node.slice.id == self.loop_var:
-            value = node.value
-            if isinstance(value, ast.Name) and value.id in self.caches:
-                # A cache fill can be a compound expression. Substitute
-                # its tree so the parent operation keeps its precedence.
-                return ast.parse(self.caches[value.id], mode="eval").body
-            return ast.Subscript(
-                value=self.visit(value),
-                slice=ast.Name(id=_ELEMENT, ctx=ast.Load()),
-                ctx=ast.Load(),
-            )
-        return self.generic_visit(node)
-
 
 def _fingerprint(
-    expression: ast.expr,
-    loop_var: str,
-    locals_: Mapping[str, ast.expr],
-    caches: Mapping[str, str],
+    expression: ast.expr, loop_var: str, locals_: Mapping[str, ast.expr]
 ) -> str:
     """Outer fp32 casts do not count: the V-fold wraps its input in one
     (``_rewrite_cast_wrapper``) that the exponential's minuend lacks."""
-    tree = _Fingerprint(loop_var, locals_, caches).visit(reparse_expr(expression))
+    tree = _Fingerprint(loop_var, locals_).visit(reparse_expr(expression))
     assert isinstance(tree, ast.expr)
     return ast.unparse(ast.fix_missing_locations(_strip_float_casts(tree)))
-
-
-def _cache_fingerprints(
-    loop: ast.For, locals_: Mapping[str, ast.expr], fills: Mapping[str, ast.expr]
-) -> dict[str, str]:
-    """Each register cache the V-loop fills, as the fingerprint of its
-    element expression in that loop's scope."""
-    assert isinstance(loop.target, ast.Name)
-    return {
-        name: _fingerprint(fill, loop.target.id, locals_, {})
-        for name, fill in fills.items()
-    }
 
 
 def _strip_float_casts(node: ast.expr) -> ast.expr:
@@ -2376,8 +2327,8 @@ def _online_pair_plan(
         return None
     if index_b <= first or ast.dump(loop_a.iter) != ast.dump(loop_b.iter):
         return None
-    # Fingerprints inline V-loop locals, but a packet, scalar or cache
-    # coming from the lane body is identified by name. Its definition
+    # Fingerprints inline V-loop locals, but a packet or scalar coming
+    # from the lane body is identified by name. Its definition
     # must still reach the second loop. The backward slice includes old
     # as well as new definitions, so membership alone cannot prove this.
     # Keep the fingerprint's position marker distinct from source names.
@@ -2399,18 +2350,15 @@ def _online_pair_plan(
             or sum(rw[i].writes.get(acc, 0) for i in member) != 2
         ):
             return None
-    definitions_a = _local_definitions(loop_a, acc_a)
-    definitions_b = _local_definitions(loop_b, acc_b)
-    if definitions_a is None or definitions_b is None:
+    locals_a = _local_definitions(loop_a, acc_a)
+    locals_b = _local_definitions(loop_b, acc_b)
+    if locals_a is None or locals_b is None:
         return None
-    locals_a, fills_a = definitions_a
-    locals_b, fills_b = definitions_b
     max_input = _max_fold_input(loop_a, acc_a)
     terms = _sum_fold_terms(loop_b, acc_b)
     if max_input is None or terms is None:
         return None
-    caches_a = _cache_fingerprints(loop_a, locals_a, fills_a)
-    wanted = _fingerprint(max_input, loop_a.target.id, locals_a, caches_a)
+    wanted = _fingerprint(max_input, loop_a.target.id, locals_a)
     maximum = body[first]
     assert isinstance(maximum, ast.Assign)
     reduced = _strip_maximum_casts(maximum.value, [wanted])
@@ -2430,7 +2378,6 @@ def _online_pair_plan(
         return None
     exp_terms = [term for term in parsed if term is not None]
     head = exp_terms[0]
-    caches = {**caches_a, **_cache_fingerprints(loop_b, locals_b, fills_b)}
     for term in exp_terms:
         if (term.func, term.keywords, term.scale, term.frame) != (
             head.func,
@@ -2439,7 +2386,7 @@ def _online_pair_plan(
             head.frame,
         ):
             return None
-        if _fingerprint(term.minuend, loop_b.target.id, locals_b, caches) != wanted:
+        if _fingerprint(term.minuend, loop_b.target.id, locals_b) != wanted:
             return None
     frame = head.frame
     # The frame's chain among the invariant statements between the sites.

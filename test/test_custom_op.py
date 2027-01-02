@@ -251,7 +251,7 @@ class TestInferFakeImpl(TestCase):
         for variable in (
             "HELION_AOT_MODE",
             "HELION_CUTE_FLASH_E2E_OFFSET",
-            "HELION_DISABLE_MERGE_VLOOPS",
+            "HELION_DISABLE_HOIST_RECIP",
         ):
             with patch.dict(os.environ, {variable: "this test's"}):
                 specs.append(spec())
@@ -373,6 +373,7 @@ class TestInferFakeImpl(TestCase):
             "HELION_AOT_VERBOSE",
             "HELION_AUTOTUNER_TRITON_FAILURE_DUMP_DIR",
             "HELION_CUTE_LAUNCH_SHAPE_LOG",
+            "HELION_DISABLE_MERGE_VLOOPS",
         ):
             assert digest_under(name, "1") == digest_under(name, "2"), name
         name = "HELION_CUTE_MMA_IMPL"

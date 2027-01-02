@@ -1,4 +1,4 @@
-"""Tests for the CuTe softmax performance changes (P1, P2, P5, P6, P7, P11, P14).
+"""Tests for the CuTe softmax performance changes (P1, P2, P5, P6, P7, P11).
 
 These tests exercise the codegen paths that lifted Helion CuTe softmax
 performance from ~0.45x ATen to ~0.66x ATen on (4096, *) shapes:
@@ -18,12 +18,6 @@ performance from ~0.45x ATen to ~0.66x ATen on (4096, *) shapes:
 - P11: ``hoist_warp_reduce`` AST pass moves ``cute.arch.warp_reduction_*``
   calls out of constexpr ``range_constexpr(V)`` loops so the reduce
   runs once per outer iter instead of V times.
-- P14: ``merge_sibling_v_loops`` AST pass caches the per-V-lane scalar
-  shared across two consecutive constexpr V-loops (online softmax max +
-  sum passes) into a small ``cute.make_rmem_tensor(V, fp32)`` so V-loop 2
-  reads the cached fp32 value rather than re-bitcasting from the
-  underlying U16 vec load. The same pass removes repeated casts to the
-  same dtype while retaining reduction-result narrowing.
 """
 
 from __future__ import annotations
@@ -198,9 +192,7 @@ class TestCuteSoftmaxVecHoist(TestCase):
 
     def test_scalar_load_when_vec_width_is_one(self) -> None:
         """When V=1 the vec hoist must NOT fire — the codegen falls back to
-        the scalar load path so the change is opt-in.  (N is not the
-        property here; shares the V=1 artifact with the P11/P14 no-op
-        gate tests.)
+        the scalar load path so the change is opt-in.
         """
         code, out, ref = _softmax_artifact(4096, vec_width=1)
         torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
@@ -355,7 +347,6 @@ class TestCuteCanonicalSoftmaxArtifact(TestCase):
 
     * P2/P5 fuser bail: trip = 99 > cache cap 64, so both sweeps load
       from gmem (guards the P8 register-pressure regression).
-    * P14 ``merge_sibling_v_loops``: vmerge cache + preserved result dtype.
     * P16 reciprocal hoist: needs the ``fast_math`` setting (its pins
       live in ``test_cute_hoist_loop_invariant_recip.py``); here the
       consume sweep keeps its IEEE divide by ``di``.
@@ -398,18 +389,9 @@ class TestCuteCanonicalSoftmaxArtifact(TestCase):
         self.assertIn("cute.arch.load(", first_sweep)
         self.assertIn("cute.arch.load(", second_sweep)
 
-    def test_vmerge_recip_and_fma_hoists(self) -> None:
-        """P14 + P16 + P17 codegen pins on the shared artifact."""
+    def test_recip_and_fma_hoists(self) -> None:
+        """P16 + P17 codegen pins on the shared artifact."""
         code, _, _ = _softmax_artifact(12672)
-        # P14: vmerge cache fragment allocated, written in V-loop 1 at
-        # the vec_lane index, and allocated as Float32 (promotes from
-        # fp16 so V-loop 2 doesn't need the redundant Float32 cast).
-        self.assertIn("_helion_vmerge_cache_", code)
-        self.assertIn("_helion_vmerge_cache_0[vec_lane_1]", code)
-        self.assertIn(
-            "_helion_vmerge_cache_0 = cute.make_rmem_tensor(4, cutlass.Float32)",
-            code,
-        )
         # Accumulation in Float32 still requires the original result cast.
         self.assertIn(
             "local_amax = cutlass.Float16(cute.arch.warp_reduction_max",

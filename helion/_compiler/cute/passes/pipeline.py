@@ -1388,17 +1388,6 @@ def _fuse_fp4_pair_dot(s: _DeviceBodyState) -> None:
     s.kernel_body = fuse_fp4_pair_dot(s.kernel_body, rename_groups=s.ctx.rename_groups)
 
 
-def _merge_sibling_v_loops(s: _DeviceBodyState) -> None:
-    # Merge adjacent constexpr V-loops that share an identical
-    # statement prefix.  Caches the last common per-V-lane value
-    # into a register fragment so V-loop 2's bitcast/cast chain
-    # disappears and the SASS scheduler can issue V-loop 2's
-    # arithmetic without waiting for V-loop 1's results.
-    from ..merge_sibling_v_loops import merge_sibling_v_loops
-
-    s.kernel_body = merge_sibling_v_loops(s.kernel_body)
-
-
 def _optimize_vector_reductions(s: _DeviceBodyState) -> None:
     from ..vector_reduction_packets import optimize_vector_reductions
 
@@ -3361,7 +3350,6 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
     DeviceBodyPass("pack_lane_adds", _always, _pack_lane_adds),
     DeviceBodyPass("merge_literal_offset_loads", _always, _merge_literal_offset_loads),
     DeviceBodyPass("fuse_fp4_pair_dot", _always, _fuse_fp4_pair_dot),
-    DeviceBodyPass("merge_sibling_v_loops", _always, _merge_sibling_v_loops),
     DeviceBodyPass(
         "optimize_vector_reductions",
         _always,

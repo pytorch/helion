@@ -317,7 +317,7 @@ def _packets(
         (("cute.arch.cluster_wait()",), 0),
         (("x[indices_0, indices_1] = cutlass.BFloat16(1)",), 0),
         (("y[indices_0, indices_1] = cutlass.BFloat16(1)",), 0),
-        (("_helion_vmerge_cache_0[vec_lane_1] = cutlass.Float32(0.0)",), 1),
+        (("lane_cache[vec_lane_1] = cutlass.Float32(0.0)",), 1),
     ],
     ids=[
         "plain",
@@ -345,7 +345,7 @@ def test_a_packet_moves_above_its_lane_loop_only_where_nothing_changes_it(
     # unchanged since they were recorded.
     # A private register fragment is known from its producing allocation,
     # not from its name. No other reference to the new allocation escaped.
-    pre = ("_helion_vmerge_cache_0 = cute.make_rmem_tensor(8, cutlass.Float32)",)
+    pre = ("lane_cache = cute.make_rmem_tensor(8, cutlass.Float32)",)
     assert _packets(*before, _LOAD, before=pre) == packets
     assert _packets(*before, _LOAD, before=pre, load_targets=True) == packets
 

@@ -78,12 +78,13 @@ _CODEGEN_VARIABLES = (
     "HELION_SKIP_CACHE",
     "HELION_TOPK_",
 )
-# Those of them that only log.
+# Those of them that only log, or that are accepted without an effect.
 _VARIABLES_LEFT_OUT = frozenset(
     {
         "HELION_AOT_VERBOSE",
         "HELION_AUTOTUNER_TRITON_FAILURE_DUMP_DIR",
         "HELION_CUTE_LAUNCH_SHAPE_LOG",
+        "HELION_DISABLE_MERGE_VLOOPS",
     }
 )
 
