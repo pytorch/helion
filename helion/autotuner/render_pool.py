@@ -259,9 +259,11 @@ def _render_in_child(
     result_path: str,
     shape_state: Callable[[BoundKernel], object] | None = None,
     launch_args: Sequence[object] | None = None,
+    search_args: Sequence[Sequence[object]] = (),
 ) -> None:
     """Fork target: render ``config`` and leave the source at ``result_path``,
-    with the kernel's ``shape_state`` after the render; then, with
+    with the kernel's ``shape_state`` after the render, and whether the source serves
+    each of ``search_args`` (``BoundKernel._code_serves``); then, with
     ``launch_args``, compile it for a launch with them as far as the backend can
     without the driver (``Backend.compile_in_render_worker``)."""
     global _in_render_worker
@@ -290,6 +292,7 @@ def _render_in_child(
                 "status": "ok",
                 "code": code,
                 "record": kernel.env.backend.render_record(kernel, config),
+                "serves": all(kernel._code_serves(args) for args in search_args),
                 "elapsed": elapsed,
                 "shape_state": None if shape_state is None else shape_state(kernel),
             },
@@ -351,6 +354,8 @@ class RenderFuture:
     # What the worker's code generation recorded for the searching process
     # (``Backend.render_record``).
     record: object = None
+    # Whether the code is right for all arguments that the search has for the kernel.
+    serves: bool = True
     # The kernel's shape state (``RenderAhead``'s ``shape_state``) in the
     # parent when the worker was forked, and in the worker after its render.
     forked_shape_state: object = None
@@ -439,6 +444,7 @@ class RenderFuture:
             if message["status"] == "ok":
                 self.code = str(message["code"])
                 self.record = message["record"]
+                self.serves = bool(message.get("serves", True))
                 self.elapsed = float(message["elapsed"])  # pyrefly: ignore[bad-argument-type]
                 self.rendered_shape_state = message.get("shape_state")
                 return None
@@ -509,6 +515,8 @@ class RenderAhead:
     with them (``Backend.compile_in_render_worker``), and ``take`` waits for
     that too: the consumer would do the same compile itself. A worker stopped
     during the compile has left its source, which is taken.
+    With ``search_args`` a worker also says whether its source serves each of them
+    (``RenderFuture.serves``).
     """
 
     def __init__(
@@ -525,9 +533,11 @@ class RenderAhead:
         shape_state: Callable[[BoundKernel], object] | None = None,
         longest_render: float = 0.0,
         launch_args: Sequence[object] | None = None,
+        search_args: Sequence[Sequence[object]] = (),
     ) -> None:
         self.kernel = kernel
         self.launch_args = launch_args
+        self.search_args = search_args
         self.longest_render = longest_render
         self.shape_state = shape_state
         self.jobs = max(1, jobs)
@@ -671,6 +681,7 @@ class RenderAhead:
                 future.result_path,
                 self.shape_state,
                 self.launch_args,
+                self.search_args,
             ),
         )
         if worker.state == "not_started":

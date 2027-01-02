@@ -874,6 +874,7 @@ class HelionTemplateBuffer(TemplateBuffer):
                     with self._call_facts(tuner):
                         tuner.ensure_config_exists(
                             self._autotune_args,  # pyrefly: ignore[bad-argument-type]
+                            stays=True,
                         )
                     cfg = self._taken(tuner._config_in_place)
                 if self._tunes_on_own_binding():

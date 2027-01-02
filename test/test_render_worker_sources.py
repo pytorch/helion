@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import contextlib
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
+from unittest.mock import patch
 
 import pytest
 import sympy
@@ -22,6 +24,9 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.render_workers import render_all
 from helion.autotuner import render_pool
+from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.benchmark_provider import _SearchedCases
+from helion.autotuner.benchmark_provider import _searching_for
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -200,6 +205,75 @@ class TestRenderWorkerSources(TestCase):
         state = render_pool.shape_env_state(pooled)  # pyrefly: ignore[bad-argument-type]
         pooled.env.keyed_size_equalities.add((sympy.Symbol("s"), sympy.Integer(4)))  # pyrefly: ignore[missing-attribute]
         self.assertNotEqual(render_pool.shape_env_state(pooled), state)  # pyrefly: ignore[bad-argument-type]
+
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_a_worker_says_whether_its_source_serves_the_arguments(self) -> None:
+        """``bias`` has one element at the bind, and that is what the code reads for every
+        row. A search with more of them timed this code, as a worker cannot publish the
+        key that says so."""
+        x = torch.randn([256])
+        # (``cpu_bind`` makes one that the kernel does not cache.)
+        kernel = _bind_resolving_a_size().kernel  # pyrefly: ignore[missing-attribute]
+        bound = kernel.bind((x, torch.randn([1])))
+        facts = len(bound._guarded_input_facts())  # pyrefly: ignore[missing-attribute]
+        same, longer = (x, torch.randn([1])), (x, torch.randn([256]))
+        for search_args, cached, serves in (
+            ([same], True, True),
+            ([longer], True, False),
+            # (Each shape of a search over several.)
+            ([same, longer], True, False),
+            # A search never leaves a binding that the kernel does not cache.
+            ([longer], False, True),
+            ([], True, True),
+        ):
+            with (
+                self.subTest(shapes=len(search_args), cached=cached, serves=serves),
+                patch.object(bound, "_cache_managed", cached),
+            ):
+                taken: list[RenderFuture] = []
+                render_all(
+                    bound,
+                    _configs(bound, 2),
+                    timeout=120,
+                    each=lambda index, future, taken=taken: taken.append(future),
+                    search_args=search_args,
+                )
+                self.assertEqual(
+                    [(future.status, future.serves) for future in taken],
+                    [("ok", serves)] * 2,
+                )
+        self.assertEqual(len(bound._guarded_input_facts()), facts)  # pyrefly: ignore[missing-attribute]
+
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_a_search_asks_its_workers_for_each_shape_of_the_binding(self) -> None:
+        """The later shapes launch the sources that the batch of the first one loaded."""
+        bound = _bind_resolving_a_size()
+        args, longer, other = (
+            (torch.randn([256]), torch.randn([rows])) for rows in (1, 256, 256)
+        )
+        cases = [(bound, args), (bound, longer), (Mock(), other)]
+        configs = _configs(bound, 2)
+        provider = object.__new__(LocalBenchmarkProvider)
+        provider.kernel, provider.args, provider.log = bound, args, Mock()  # pyrefly: ignore[bad-assignment]
+        provider.settings = bound.settings  # pyrefly: ignore[missing-attribute]
+        provider.config_spec = bound.config_spec  # pyrefly: ignore[missing-attribute]
+        provider._cuda_facts, provider._longest_render_seconds = Mock(), 0.0
+        with (
+            patch.object(provider, "_render_pool_enabled", return_value=True),
+            patch.object(provider, "_render_jobs", return_value=2),
+            patch.object(provider, "_next_precompile_result_path", return_value=""),
+        ):
+            for searched, asked in (
+                (_SearchedCases(bound.kernel, cases, 0), [args, longer]),  # pyrefly: ignore[missing-attribute]
+                # (Inductor's lowering, which goes on whatever a source says.)
+                (_SearchedCases(bound.kernel, cases, 0, stays=True), []),  # pyrefly: ignore[missing-attribute]
+                (None, []),
+            ):
+                with _searching_for(searched):
+                    pool = provider._render_ahead(configs)
+                assert pool is not None
+                pool.close()
+                self.assertEqual(list(map(id, pool.search_args)), list(map(id, asked)))
 
     @onlyBackends(["triton"])
     @skipIfTileIR("TileIR renders in the parent")

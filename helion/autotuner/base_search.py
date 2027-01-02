@@ -35,6 +35,7 @@ from .. import exc
 from .._compat import extract_device
 from .._compat import get_device_name
 from .._process_state import changed_variable
+from .._process_state import outside_of_searches
 from .._process_state import own_settings
 from .._process_state import seeded_random
 from .._process_state import settings_here
@@ -65,13 +66,16 @@ from .benchmark_provider import IsolatedBenchmarkFailure
 from .benchmark_provider import IsolatedBenchmarkTiming
 from .benchmark_provider import LocalBenchmarkProvider
 from .benchmark_provider import MultiShapeBenchmarkProvider
+from .benchmark_provider import _ArgumentsLeftBinding
 from .benchmark_provider import _baseline_faults
 from .benchmark_provider import _benchmark_status_succeeded
 from .benchmark_provider import _clone_args
 from .benchmark_provider import _failures_before_unavailable
 from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _MultiShapeAutotuneArgs
+from .benchmark_provider import _outside_of_the_search
 from .benchmark_provider import _searching_candidates
+from .benchmark_provider import _take_budget_start
 from .benchmark_provider import _unset_fn
 from .benchmark_worker import BenchmarkWorkerUnkillable
 from .benchmarking import _BENCHMARK_CUDAGRAPH_ENV
@@ -977,11 +981,9 @@ class BaseSearch(BaseAutotuner):
         if self._prepared:
             self.benchmark_provider.settings = self.settings
             if self._caller_random_state is None:
-                # Prepared before, with the caller's stream put back since
-                # (AOT ``measure`` mode prepares the search, and searches
-                # when it has no stored config to time): seeded
-                # again, so a search draws its seed's stream whatever ran
-                # on it before.
+                # Prepared before, with the caller's stream put back since (a second
+                # ``autotune`` of this search): seeded again, so a search draws its
+                # seed's stream whatever ran on it before.
                 self._seed_random()
             return
         if active_prelude() is not self._benchmark_prelude or (
@@ -1006,7 +1008,7 @@ class BaseSearch(BaseAutotuner):
             raise exc.AutotuningDisallowedInEnvironment(
                 "while megakernel_timeline is set"
             )
-        self._autotune_budget_start = time.perf_counter()
+        self._autotune_budget_start = _take_budget_start()
         self._budget_exceeded_logged = ()
         self._seed_random()
         budget = self.settings.autotune_budget_seconds
@@ -1363,7 +1365,10 @@ class BaseSearch(BaseAutotuner):
         config_filter = self.settings.autotune_config_filter
         filtered: list[Config | None] = []
         for config in configs:
-            candidate = config_filter(config) if config_filter is not None else config
+            candidate: Config | None = config
+            if config_filter is not None:
+                with outside_of_searches(), _outside_of_the_search():
+                    candidate = config_filter(config)
             if candidate is not None and not self._backend_admits(candidate):
                 candidate = None
             if (
@@ -1745,6 +1750,9 @@ class BaseSearch(BaseAutotuner):
         except _HandoffStop:
             # A find_handoff early stop is a controlled exit, not a failure.
             outcome = "handoff"
+            raise
+        except _ArgumentsLeftBinding:
+            outcome = "left"
             raise
         except Exception as error:
             # Tag the failure for the report; the exception propagates unchanged.
@@ -8292,10 +8300,17 @@ class PopulationBasedSearch(BaseSearch):
                     benchmark_function = functools.partial(
                         interleaved_benchmark, **interleaved_kwargs
                     )
-                if self.settings.autotune_progress_bar:
-                    new_timings = benchmark_function(iterator, repeat=repeat, desc=desc)
-                else:
-                    new_timings = benchmark_function(iterator, repeat=repeat)
+                described = (
+                    {"desc": desc} if self.settings.autotune_progress_bar else {}
+                )
+                with (
+                    _outside_of_the_search()
+                    if self.settings.autotune_benchmark_fn is not None
+                    else contextlib.nullcontext()
+                ):
+                    new_timings = benchmark_function(
+                        iterator, repeat=repeat, **described
+                    )
             else:
                 iterator = [
                     make_rebenchmark_callable(

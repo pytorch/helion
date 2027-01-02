@@ -52,8 +52,11 @@ from helion.autotuner.base_search import population_statistics
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
+from helion.autotuner.benchmark_provider import _ArgumentsLeftBinding
 from helion.autotuner.benchmark_provider import _compile_config_failure_source_hash
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+from helion.autotuner.benchmark_provider import _SearchedCases
+from helion.autotuner.benchmark_provider import _searching_for
 from helion.autotuner.finite_search import FiniteSearch
 from helion.autotuner.heuristic_search import HeuristicSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
@@ -782,6 +785,49 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(provider._benchmark_function.call_count, 5)
         self.assertEqual((later[0].perf, later[0].status), (1.0, "deduplicated"))
         self.assertTrue(provider.settles_source_aliases())
+
+    @pytest.mark.cpu_only
+    def test_no_config_is_timed_whose_code_does_not_serve_the_arguments(self) -> None:
+        configs = [helion.Config(block_sizes=[size]) for size in (2, 3)]
+        provider = self._deduplicating_provider([1.0, 1.0])
+        searched = Mock(spec=_SearchedCases, stay=lambda: False, cache=None)
+        for its_own in (True, False):
+            # (A search inside of another one goes on where that one's arguments move.)
+            searched.tunes.return_value = its_own
+            with (
+                _searching_for(searched),
+                self.assertRaises(_ArgumentsLeftBinding)
+                if its_own
+                else contextlib.nullcontext(),
+            ):
+                provider.benchmark(configs)
+            timed = provider._benchmark_function.call_count
+            self.assertEqual(timed, 0 if its_own else len(configs))
+
+    @pytest.mark.cpu_only
+    def test_a_source_of_a_worker_that_does_not_serve_is_not_loaded(self) -> None:
+        """A render in this process publishes what the worker could not."""
+        config = helion.Config(block_sizes=[3])
+        for serves in (False, True):
+            provider = self._deduplicating_provider([1.0])
+            provider.kernel.prime_rendered_code = Mock()
+            rendered = RenderFuture(
+                config, "", 60, status="ok", code="code", elapsed=1.0, serves=serves
+            )
+            renders = Mock(
+                kernel=provider.kernel, unavailable=False, futures=[rendered]
+            )
+            renders.take.return_value = rendered
+            renders.completion_order.return_value = iter([0])
+            renders.longest_render = 0.0
+            with (
+                self.subTest(serves=serves),
+                patch.object(provider, "_render_ahead", return_value=renders),
+            ):
+                (result,) = provider.benchmark([config])
+                self.assertEqual(result.status, "ok")
+                primed = provider.kernel.prime_rendered_code
+                self.assertEqual(primed.call_count, int(serves))
 
     @pytest.mark.cpu_only
     def test_nonpositive_times_cannot_win_or_supply_source_aliases(self) -> None:

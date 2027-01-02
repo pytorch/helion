@@ -786,7 +786,9 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
     ...
 ```
 
-The budget is checked between generations and before each config's
+The time that a call waits for another one that searches for the same
+inputs is no part of it. The budget is checked between generations and
+before each config's
 compile (with a precompile pool also before each config's timing;
 without one a config is timed right after its compile). Once it is out
 nothing further is compiled or timed, except that while no config has
@@ -809,7 +811,8 @@ one batch of random configs (not for a kernel with the CuTe flash search
 surface), and `HeuristicSearch` from its seeds to the config the kernel
 runs with untuned and to one batch of random configs. A multi-shape
 search (`Kernel.autotune_multi`) has three for all its batches, a
-further batch included, and times each of them. Backends without
+further batch included, and times each of them (three more where it starts
+again at other bindings of the kernel). Backends without
 a precompile pool (CuTe) compile and time one config at a time (CuTe
 generates and compiles each candidate in forked workers and times it once
 its worker is done, so only the module load and the timing are serial),
@@ -842,7 +845,10 @@ The report is also emitted when autotuning fails (for example when no working
 config is found and ``NoConfigFound`` is raised): coverage up to the failure is
 often exactly what is needed to diagnose it. The saved JSON then carries
 ``"outcome": "failed"`` and an ``"error_type"`` naming the exception; a
-``find_handoff`` early stop is reported as ``"outcome": "handoff"``.
+``find_handoff`` early stop is reported as ``"outcome": "handoff"``. With
+``"outcome": "left"`` the code of a config gave arguments of the search another binding of
+the kernel. The search starts again there, and reports on that one as well (in the same
+file, if kernel and shapes have the same key).
 
 Two verbosity levels are available:
 

@@ -81,6 +81,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.binding_state import with_binding_state
 from helion.autotuner.base_cache import BoundKernelInMemoryCacheKey
 from helion.autotuner.base_search import BaseSearch
+from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import _searching_candidates
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.render_pool import RenderAhead
@@ -469,6 +470,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
 
         bound = cast("Any", object.__new__(BoundKernel))
         bound._env = env
+        bound._run, bound._config_in_place = None, (None, False)
         bound._runtime_tensor_refs_by_name = {"value": weakref.ref(value)}
         bound._normalize_config = lambda config: config
         bound.format_kernel_decorator = lambda _config, _settings: "test"
@@ -1592,6 +1594,45 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
                     # The candidates of the first search were loaded from
                     # the workers' source, with the workers' records.
                     self.assertTrue(first._render_only_configs)
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    @skipUnlessBackends(["cute"])
+    def test_a_kernel_that_a_baseline_function_calls_keys_its_bucket(self) -> None:
+        """Its first call can come from the ``autotune_baseline_fn`` of a search of
+        another kernel.  The config that it gets there stays, as that of any call.  It
+        was installed as a candidate of the search around it, which keys nothing, and
+        raised its layout guard at the next call with wider rows."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def double(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :, :] = x[tile_m, :, :] * 2
+            return out
+
+        def baseline(x: torch.Tensor) -> torch.Tensor:
+            return double(x) + 1
+
+        @helion.kernel(static_shapes=True, autotune_baseline_fn=baseline)
+        def double_plus_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :, :] = x[tile_m, :, :] * 2 + 1
+            return out
+
+        small = torch.randn(48, 4, 16, device=DEVICE)
+        wider = torch.randn(48, 4, 32, device=DEVICE)
+        first = double.bind((small,))
+        self.assertIs(double.bind((wider,)), first)
+        provider = object.__new__(LocalBenchmarkProvider)
+        provider.kernel = double_plus_one.bind((small,))
+        provider.settings, provider.args = provider.kernel.settings, (small,)
+        with _searching_candidates():
+            output, *_ = provider._custom_baseline()
+        torch.testing.assert_close(output, small * 2 + 1, rtol=0, atol=0)
+        self.assertIsNotNone(first._run)
+        torch.testing.assert_close(double(wider), wider * 2, rtol=0, atol=0)
+        self.assertIsNot(double.bind((wider,)), first)
 
     @pytest.mark.cpu_only
     def test_disjoint_fact_rejects_post_bind_alias_change(self) -> None:

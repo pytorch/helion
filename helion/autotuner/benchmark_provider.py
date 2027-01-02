@@ -182,8 +182,11 @@ if TYPE_CHECKING:
     from .._compiler.backend import Backend
     from ..runtime.kernel import BoundKernel
     from ..runtime.kernel import CompiledConfig
+    from ..runtime.kernel import Kernel
     from ..runtime.settings import Settings
     from . import ConfigSpec
+    from .base_cache import AutotuneCacheBase
+    from .base_search import BaseAutotuner
     from .base_search import _AutotunableKernel
     from .logger import AutotuningLogger
     from .metrics import AutotuneMetrics
@@ -226,6 +229,183 @@ def _installing_shared_winner() -> Iterator[None]:
         yield
     finally:
         _INSTALLING_SHARED_WINNER.reset(token)
+
+
+class _SearchedCases:
+    """The bindings of ``kernel`` that a search tunes, each with its arguments, for the
+    callers that can go on at others (``BoundKernel.autotune``, ``Kernel.autotune_multi``)."""
+
+    def __init__(
+        self,
+        kernel: Kernel[Any],
+        cases: Sequence[tuple[BoundKernel[Any], tuple[object, ...]]],
+        generation: int,
+        stays: bool = False,
+    ) -> None:
+        """``generation``: the kernel's when the arguments were bound and keyed.
+        ``stays``: the caller takes a config for these bindings, whatever code shows."""
+        self.kernel = kernel
+        self.stays = stays
+        self.cases = list(cases)
+        self._searched = [bound for bound, _ in cases]
+        self._generation = generation
+        # That of the autotuner which the backend has selected, for the winner of the
+        # search that follows (``AutotuneCacheBase._save_for_left_search``).
+        self.cache: AutotuneCacheBase | None = None
+        # Whether an autotuner of another kind runs the search, which can hand it on to
+        # caches of its own.
+        self.takes_a_cache = False
+
+    def run_by(self, autotuner: BaseAutotuner) -> None:
+        """The backend has selected ``autotuner`` for this search."""
+        # Not at module level: these imports are circular.
+        from .base_cache import AutotuneCacheBase
+        from .base_search import BaseSearch
+
+        cached = isinstance(autotuner, AutotuneCacheBase)
+        self.cache = autotuner if cached else None
+        self.takes_a_cache = not cached and not isinstance(autotuner, BaseSearch)
+
+    @contextlib.contextmanager
+    def asked_by(self, cache: AutotuneCacheBase) -> Iterator[None]:
+        """While ``cache`` tunes its kernel, in this search or in another one inside of it.
+        That one is not left where the arguments of this one are moved."""
+        if self.takes_a_cache and self.tunes(cache.kernel):
+            self.cache, self.takes_a_cache = cache, False
+            try:
+                yield
+            finally:
+                self.takes_a_cache = True
+        elif self.cache is cache:
+            yield
+        else:
+            with _outside_of_the_search():
+                yield
+
+    def tunes(self, kernel: _AutotunableKernel) -> bool:
+        """Whether this is a search of ``kernel``, not one around it."""
+        return any(kernel is bound for bound in self._searched)
+
+    def rebind(self) -> list[BoundKernel[Any]]:
+        """The bindings that the arguments have by now.  (One that the kernel does not
+        cache stays.)"""
+        for index, (bound, args) in enumerate(self.cases):
+            if bound._cache_managed:
+                self.cases[index] = (self.kernel.bind(args), args)
+        return [bound for bound, _ in self.cases]
+
+    def stay(self) -> bool:
+        """Whether the arguments still have the bindings that the search tunes.  Only a new
+        key can change that.  (While torch.compile runs, every bind makes a binding.)"""
+        generation = self.kernel._specialization_generation
+        if (
+            self.stays
+            or generation == self._generation
+            or torch.compiler.is_compiling()
+        ):
+            return True
+        if self.rebind() != self._searched:
+            return False
+        # (Not before: a bind can raise, and the next config asks again then.)
+        self._generation = generation
+        return True
+
+    def keyed_anew(self) -> bool:
+        """Whether code published a key since, so that the autotune cache has the winner
+        for these arguments under another key now, whatever bindings they have."""
+        generation = self.kernel._specialization_generation
+        return generation != self._generation and (
+            self.stays or not torch.compiler.is_compiling()
+        )
+
+
+_SEARCHED_CASES: contextvars.ContextVar[_SearchedCases | None] = contextvars.ContextVar(
+    "_SEARCHED_CASES", default=None
+)
+
+
+class _ArgumentsLeftBinding(BaseException):
+    """A key that a render of the search published gives its arguments another binding.
+    With dynamic shapes, two calls of
+
+        for tile in hl.tile(x.size(0)):
+            out[tile, :] = x[tile, :]
+
+    share one until a config stores by box, whose code is right only where ``out`` has as
+    many rows as ``x``.  Unwinds the search as ``_RetryMultiShapeOnEvents`` does.
+
+    Also for a config of the autotune cache that published a key and was refused then: its
+    arguments have another entry there, and maybe the same bindings."""
+
+    def __init__(self, cache: AutotuneCacheBase | None) -> None:
+        super().__init__()
+        self.cache = cache
+
+
+@contextlib.contextmanager
+def _searching_for(cases: _SearchedCases | None) -> Iterator[None]:
+    token = _SEARCHED_CASES.set(cases)
+    try:
+        yield
+    finally:
+        _SEARCHED_CASES.reset(token)
+
+
+def _require_arguments_stay(kernel: _AutotunableKernel) -> None:
+    """Leave the search whose arguments the code that was just compiled for ``kernel``
+    does not serve: called ahead of its launch."""
+    cases = _SEARCHED_CASES.get()
+    if cases is not None and cases.tunes(kernel) and not cases.stay():
+        raise _ArgumentsLeftBinding(cases.cache)
+
+
+class _LeftSearch(NamedTuple):
+    """A search that left its binding, for the one that goes on at another
+    (``Kernel._search_on``): the cache that gets that one's winner as well, and when the
+    budget of both began."""
+
+    cache: AutotuneCacheBase | None
+    budget_start: float | None
+
+
+# When the search that was left started, for the budget of the one that follows it.
+_BUDGET_START: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "_BUDGET_START", default=None
+)
+
+
+@contextlib.contextmanager
+def _budget_since(start: float | None) -> Iterator[None]:
+    token = _BUDGET_START.set(start)
+    try:
+        yield
+    finally:
+        _BUDGET_START.reset(token)
+
+
+@contextlib.contextmanager
+def _outside_of_the_search() -> Iterator[None]:
+    """For the application's functions, such as ``autotune_baseline_fn``, which can call or
+    tune other kernels.  Theirs are searches of their own, and the configs that they get are
+    no candidates of this one.
+
+    It keeps the temporary directory, the settings and the generator of the search, which
+    ``outside_of_searches`` takes off.  ``autotune_benchmark_fn`` needs them, as it launches
+    the candidates, and ``autotuner_fn``, which makes the search."""
+    token = _SEARCHING_CANDIDATES.set(False)
+    try:
+        with _searching_for(None), _budget_since(None):
+            yield
+    finally:
+        _SEARCHING_CANDIDATES.reset(token)
+
+
+def _take_budget_start() -> float:
+    """When the budget of a search starts, for the first search that asks (each trial of
+    best-of-K has a budget of its own)."""
+    start = _BUDGET_START.get()
+    _BUDGET_START.set(None)
+    return time.perf_counter() if start is None else start
 
 
 MultiShapeAggregation = Literal["geomean", "max"]
@@ -570,6 +750,14 @@ class _MultiShapeAutotuneArgs:
     allow_resident_timing: bool = False
     # A later search stage reuses both the shape's reference and its clock.
     batched_reference_cases: tuple[int, ...] = ()
+    # The numbers of the cases in the caller's ``arg_sets``, where one was left out.
+    arg_set_indices: tuple[int, ...] = ()
+
+    def name(self, case_index: int) -> str:
+        """The case in messages, as the caller of ``Kernel.autotune_multi`` counts."""
+        if self.arg_set_indices:
+            case_index = self.arg_set_indices[case_index]
+        return f"arg_sets[{case_index}]"
 
     def __len__(self) -> int:
         return len(self.cases[0][1])
@@ -663,11 +851,11 @@ def _format_multi_shape_measurement(
         status = statuses[index] if statuses is not None else "ok"
         succeeded = _benchmark_status_succeeded(status)
         if not succeeded or not math.isfinite(timing) or timing <= 0:
-            row = f"arg_sets[{index}]{shape_text}: status={status}"
+            row = f"{args.name(index)}{shape_text}: status={status}"
             if math.isfinite(timing):
                 row += f", latency={timing:.6f} ms"
         else:
-            row = f"arg_sets[{index}]{shape_text}: latency={timing:.6f} ms"
+            row = f"{args.name(index)}{shape_text}: latency={timing:.6f} ms"
             if status != "ok":
                 row += f", status={status}"
         if (
@@ -2382,8 +2570,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             held = [_tensor_operands((leaf,)) for leaf in before]
             versions = [_versions(tensors) for tensors in held]
         try:
-            baseline_output = baseline_fn(*new_args)
-            synchronize_device()
+            with _outside_of_the_search():
+                baseline_output = baseline_fn(*new_args)
+                synchronize_device()
         except Exception as e:
             raise exc.AutotuneError(
                 "Custom baseline function failed while computing baseline.\n"
@@ -3128,8 +3317,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         (``Backend.autotune_config_is_viable``).  The search passes every
         candidate through both before it compiles it
         (``BaseSearch._apply_config_filter``)."""
-        config_filter = self.settings.autotune_config_filter
-        candidate = config_filter(config) if config_filter is not None else config
+        candidate: Config | None = config
+        if (config_filter := self.settings.autotune_config_filter) is not None:
+            with outside_of_searches(), _outside_of_the_search():
+                candidate = config_filter(config)
         if candidate is None or not self.config_spec.backend.autotune_config_is_viable(
             self.config_spec, candidate
         ):
@@ -3378,6 +3569,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._longest_render_seconds = max(
                 self._longest_render_seconds, time.perf_counter() - compile_started
             )
+        if not isinstance(compiled, Exception):
+            _require_arguments_stay(self.kernel)
         # A repeat of the last successful baseline already has its binary.
         if not share_codegen or (
             config is self._last_baseline_config
@@ -4753,7 +4946,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         try:
             custom_check = self.settings.autotune_baseline_accuracy_check_fn
             if custom_check is not None:
-                custom_check(output, baseline_output)
+                with _outside_of_the_search():
+                    custom_check(output, baseline_output)
                 if self._compared_arg_indices:
                     if type(custom_check) is AccuracyCheck:
                         # (As below. Another function gets the numbers. The baseline's
@@ -4765,7 +4959,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         baseline_post_args = without_signal_pads(
                             baseline_post_args, places
                         )
-                    custom_check(args, baseline_post_args)
+                    with _outside_of_the_search():
+                        custom_check(args, baseline_post_args)
             else:
                 _assert_close(
                     output,
@@ -5098,6 +5293,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         assert isinstance(kernel, BoundKernel)
         if self._cuda_facts is None:
             self._cuda_facts = CudaDeviceFacts.capture(kernel.env.device)
+        searched = _SEARCHED_CASES.get()
         return RenderAhead(
             kernel,
             configs,
@@ -5112,6 +5308,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             shape_state=shape_env_state if keeps_loaded_kernels else None,
             longest_render=self._longest_render_seconds,
             launch_args=self.args,
+            search_args=[
+                args
+                for bound, args in (
+                    searched.cases
+                    if searched is not None and not searched.stays
+                    else ()
+                )
+                if bound is kernel
+            ],
         )
 
     def comparison_render_jobs(self) -> int:
@@ -5547,6 +5752,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     # sets the deadline of the worker taken now.
                     renders.note_render(self._longest_render_seconds)
                 rendered = renders.take(i) if renders is not None else None
+                if (
+                    rendered is not None
+                    and rendered.status == "ok"
+                    and not rendered.serves
+                ):
+                    # (A render here publishes the key that says so.)
+                    rendered.status, rendered.code = "stale", None
                 worker_failed = rendered is not None and rendered.status in (
                     "error",
                     "timeout",
@@ -5583,8 +5795,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     self.log.debug(
                         lambda config=config: (
                             f"Render worker's source for {config!r} is not "
-                            "the one this process would render now; rendering "
-                            "in-process."
+                            "the one this process would render now, or does not "
+                            "serve the arguments of the search; rendering in-process."
                         )
                     )
                 elif rendered is not None and rendered.status == "error":
@@ -5676,6 +5888,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         # of the batch finds the error without this, but
                         # takes the batch's first one.)
                         self._no_viable_config_error = e
+                else:
+                    _require_arguments_stay(self.kernel)
                 return True
 
             # With a pool the whole batch's code is generated here before the
@@ -7542,13 +7756,16 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 )
                 child.set_budget_exceeded_fn(_never_exceeded)
                 self.children.append(child)
+        except _ArgumentsLeftBinding:
+            self._cleanup_children()
+            raise
         except Exception as error:
             self._cleanup_children()
-            if f"arg_sets[{case_index}]" in str(error):
+            if args.name(case_index) in str(error):
                 raise
             raise exc.AutotuneError(
                 "Failed to prepare multi-shape autotune "
-                f"arg_sets[{case_index}]: {error}"
+                f"{args.name(case_index)}: {error}"
             ) from error
 
     def set_budget_exceeded_fn(self, fn: Callable[[], bool]) -> None:
@@ -7636,12 +7853,16 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                     for i, child in enumerate(self.children)
                     if child.resident_baseline
                 )
+        except _ArgumentsLeftBinding:
+            self._cleanup_children()
+            raise
         except Exception as error:
             self._cleanup_children()
-            if f"arg_sets[{case_index}]" in str(error):
+            case = self.args.name(case_index)
+            if case in str(error):
                 raise
             raise exc.AutotuneError(
-                f"Failed to set up multi-shape autotune arg_sets[{case_index}]: {error}"
+                f"Failed to set up multi-shape autotune {case}: {error}"
             ) from error
 
     def cleanup(self) -> None:
@@ -7670,6 +7891,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
     def _measure_reference(
         self, child: LocalBenchmarkProvider, case_index: int
     ) -> float:
+        case = self.args.name(case_index)
         if self.args.relative_to == "default":
             result = child.benchmark(
                 [child.config_spec.default_config()],
@@ -7681,31 +7903,30 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 or result.perf <= 0
             ):
                 raise exc.AutotuneError(
-                    "Default config reference benchmark failed for "
-                    f"arg_sets[{case_index}]"
+                    f"Default config reference benchmark failed for {case}"
                 )
             return result.perf
         baseline_fn = child.settings.autotune_baseline_fn
         if baseline_fn is None:
             raise exc.AutotuneError(
-                "relative_to='baseline' requires autotune_baseline_fn for "
-                f"arg_sets[{case_index}]"
+                f"relative_to='baseline' requires autotune_baseline_fn for {case}"
             )
         backend = getattr(child.config_spec, "backend", None)
         benchmark_runner = (
             backend.get_do_bench() if backend is not None else None
         ) or do_bench
         try:
-            timing = benchmark_runner(
-                functools.partial(baseline_fn, *child.fresh_benchmark_args()),
-                return_mode="median",
-                warmup=1,
-                rep=CANDIDATE_WINDOW_MS,
-                process_group_name=child.kernel.env.process_group_name,
-            )
+            with _outside_of_the_search():
+                timing = benchmark_runner(
+                    functools.partial(baseline_fn, *child.fresh_benchmark_args()),
+                    return_mode="median",
+                    warmup=1,
+                    rep=CANDIDATE_WINDOW_MS,
+                    process_group_name=child.kernel.env.process_group_name,
+                )
         except Exception as error:
             raise exc.AutotuneError(
-                f"Baseline reference benchmark failed for arg_sets[{case_index}]"
+                f"Baseline reference benchmark failed for {case}"
             ) from error
         if isinstance(timing, tuple):
             timing = timing[0]
@@ -7719,15 +7940,16 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             # inputs a short event window measures both host dispatches.
             # Move this case's candidates and reference together, only
             # if the baseline actually produced a batched device timing.
-            batched = child.resident_batch_latency(baseline_fn)
+            with _outside_of_the_search():
+                batched = child.resident_batch_latency(baseline_fn)
             if 0 < batched < inf:
                 child.resident_baseline = True
-                self.log(f"Timing arg_sets[{case_index}] with batched CUDA graphs")
+                self.log(f"Timing {case} with batched CUDA graphs")
                 timing = batched
         if not math.isfinite(timing) or timing <= 0:
             raise exc.AutotuneError(
                 "Baseline reference benchmark returned invalid timing "
-                f"{timing!r} for arg_sets[{case_index}]"
+                f"{timing!r} for {case}"
             )
         return timing
 
@@ -8073,7 +8295,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 raise
             self.log.debug(
                 "Skipping all configs for "
-                f"arg_sets[{case_index}] after {type(error).__name__}: {error}"
+                f"{self.args.name(case_index)} after {type(error).__name__}: {error}"
             )
             return [
                 BenchmarkResult(

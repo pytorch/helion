@@ -21,6 +21,7 @@ from helion import exc
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion.autotuner.base_search import BaseSearch
+from helion.autotuner.benchmark_provider import _ArgumentsLeftBinding
 from helion.autotuner.config_spec import CompilerSeeds
 from helion.autotuner.config_spec import SearchDimensionInfo
 from helion.autotuner.handoff import _HandoffStop
@@ -820,6 +821,18 @@ class TestReportOnSearchFailure(unittest.TestCase):
         joined = "\n".join(captured.output)
         self.assertIn("Autotune Search Space Analysis", joined)
         self.assertIn("Outcome: failed (NoConfigFound)", joined)
+
+    def test_a_search_that_starts_again_elsewhere_logs_no_failure(self) -> None:
+        def leave() -> Config:
+            raise _ArgumentsLeftBinding(None)
+
+        search = _fake_search(Settings(autotune_log_search_space=True), leave)
+        with (
+            self.assertLogs(search.log._logger, level="INFO") as captured,
+            self.assertRaises(_ArgumentsLeftBinding),
+        ):
+            search.autotune()
+        self.assertIn("Outcome: left", "\n".join(captured.output))
 
     def test_handoff_stop_logs_report_with_handoff_outcome(self) -> None:
         def handoff_stop() -> Config:

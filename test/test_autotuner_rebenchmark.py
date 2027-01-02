@@ -24,6 +24,8 @@ from test._autotuner_test_utils import without_env_var
 
 import helion
 from helion import exc
+from helion._process_state import temporary_cache_directory
+from helion._process_state import variable_here
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
@@ -33,12 +35,16 @@ from helion.autotuner import PatternSearch
 from helion.autotuner import base_search as base_search_module
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
+from helion.autotuner.benchmark_provider import _SEARCHED_CASES
+from helion.autotuner.benchmark_provider import _SEARCHING_CANDIDATES
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import IsolatedBenchmarkFailure
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmark_provider import _FaultedKernels
 from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+from helion.autotuner.benchmark_provider import _searching_candidates
+from helion.autotuner.benchmark_provider import _searching_for
 from helion.autotuner.benchmark_worker import BenchmarkTimeout
 from helion.autotuner.benchmark_worker import BenchmarkWorkerUnkillable
 from helion.autotuner.benchmarking import MirroredBenchmarkTrace
@@ -105,6 +111,54 @@ def test_invalid_retimings_preserve_earlier_readings_and_failures(custom: bool) 
     """Only positive readings and the explicit failure marker update the ranking."""
     history = _retime_on_host([0.0, -1.0, math.nan, math.inf, 1.5], custom=custom)
     assert history == [[2.0], [2.0], [2.0], [2.0, math.inf], [2.0, 1.5]]
+
+
+@pytest.mark.cpu_only
+def test_the_applications_filter_and_timer_run_outside_of_the_search() -> None:
+    """They can call other kernels, whose configs are then no candidates of this one.  What
+    the filter compiles goes to the cache of the user.  The timer launches the candidates,
+    which are in the temporary directory."""
+    contexts, directories = [], []
+
+    def seen(result):
+        contexts.append((_SEARCHING_CANDIDATES.get(), _SEARCHED_CASES.get()))
+        directories.append(variable_here("THE_CACHE_DIR_OF_A_BACKEND"))
+        return result
+
+    search = _bare_search()
+    search.settings = Settings(
+        autotune_log_level=logging.CRITICAL,
+        autotune_config_filter=seen,
+        autotune_benchmark_fn=lambda fns, **_: seen([1.0] * len(fns)),
+    )
+    search.args, search.best_perf_so_far, search._faulted = (), 2.0, None
+    search.log = AutotuningLogger(search.settings)
+    search.benchmark_provider = SimpleNamespace(mutated_arg_indices=[])
+    search.kernel = SimpleNamespace(env=SimpleNamespace(process_group_name=None))
+    search._backend_admits = lambda config: True
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider.settings = search.settings
+    provider.config_spec = Mock()
+    config, searched = helion.Config(block_sizes=[1]), Mock(cache=None)
+    other = helion.Config(block_sizes=[2])
+    with (
+        temporary_cache_directory(
+            "THE_CACHE_DIR_OF_A_BACKEND", "helion_a_test_"
+        ) as own,
+        _searching_for(searched),
+        _searching_candidates(),
+    ):
+        assert search._apply_config_filter([config]) == ([config], [0])
+        assert provider._baseline_candidate(config) is config
+        search.rebenchmark(
+            [PopulationMember(lambda: None, [2.0], (), c) for c in (config, other)],
+            use_isolated=False,
+            use_interleaved=False,
+            confirm_suspicious=False,
+        )
+        assert _SEARCHING_CANDIDATES.get() and _SEARCHED_CASES.get() is searched
+    assert contexts == [(False, None)] * 3
+    assert directories == [None, None, own]
 
 
 @pytest.mark.cpu_only

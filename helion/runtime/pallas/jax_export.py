@@ -436,7 +436,8 @@ def make_jax_fn(kernel: Kernel) -> Callable[..., Any]:
         # exactly once per shape signature — the adapter is a
         # torch.Tensor subclass so this just works.
         bound = kernel.bind(tuple(adapter_args))
-        bound.ensure_config_exists(adapter_args)
+        if bound._run is None:
+            bound = kernel._binding_with_config(tuple(adapter_args))
         compiled = bound._run
         assert compiled is not None
 

@@ -745,6 +745,10 @@ class LocalAutotuneCache(AutotuneCacheBase):
             search.log(f"Found {len(winners)} earlier winner(s) of this kernel")
         return list(winners)
 
+    def _put_unlaunched(self, config: Config) -> None:
+        # (So a ``put`` of a subclass must not launch, either.)
+        self.put(config)
+
     def put(self, config: Config) -> None:
         path = self._get_local_cache_path()
         path.parent.mkdir(parents=True, exist_ok=True)

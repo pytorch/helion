@@ -19,6 +19,7 @@ from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import IsolatedBenchmarkFailure
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
+from helion.autotuner.benchmark_provider import _ArgumentsLeftBinding
 from helion.autotuner.logger import AutotuneLogEntry
 from helion.autotuner.logger import AutotuneLogSink
 from helion.autotuner.logger import AutotuningLogger
@@ -43,6 +44,15 @@ def _entry(log: AutotuningLogger, perf: float, status: str = "ok") -> AutotuneLo
     config_id = log.register_config(config)
     assert config_id is not None
     return AutotuneLogEntry(1, status, perf, None, config_id, config)
+
+
+def test_a_search_that_starts_again_elsewhere_is_no_error(tmp_path: Path) -> None:
+    base = tmp_path / "autotune"
+    log = AutotuningLogger(Settings(autotune_log=str(base), autotune_log_details=True))
+    with pytest.raises(_ArgumentsLeftBinding), log.autotune_tracing("LFBOTreeSearch"):
+        raise _ArgumentsLeftBinding(None)
+    ends = [row for row in _rows(base.with_suffix(".trace.jsonl")) if "status" in row]
+    assert [row["status"] for row in ends] == ["left", "left"]
 
 
 def test_trace_streams_shared_clock_across_hybrid_stages(tmp_path: Path) -> None:

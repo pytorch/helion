@@ -29,10 +29,12 @@ from .base_search import BaseAutotuner
 from .base_search import BaseSearch
 from .benchmark_prelude import replaced_prelude
 from .benchmark_prelude import timed_behind
+from .benchmark_provider import _SEARCHED_CASES
 from .benchmark_provider import LocalBenchmarkProvider
 from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _format_selected_multi_shape_measurement
 from .benchmark_provider import _has_valid_multi_shape_measurement
+from .benchmark_provider import _installing_shared_winner
 from .benchmark_provider import _materialize_multi_shape_config
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmarking import l2_flush_sweep
@@ -433,6 +435,12 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         ``skip_cache`` (set by HELION_FORCE_AUTOTUNE) skips reading but
         still writes back.  HELION_SKIP_CACHE skips both reading and writing.
         """
+        if (searched := _SEARCHED_CASES.get()) is None:
+            return self._autotune_or_read(skip_cache=skip_cache)
+        with searched.asked_by(self):
+            return self._autotune_or_read(skip_cache=skip_cache)
+
+    def _autotune_or_read(self, *, skip_cache: bool) -> Config:
         skip_cache_env = should_skip_cache()
         search_policy_cacheable = self._search_policy_allows_cache_io()
         skip_read = skip_cache or skip_cache_env or not search_policy_cacheable
@@ -583,6 +591,22 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             and behind._get_cache_key() != self._get_cache_key()
         ):
             behind.put(config)
+
+    def _save_for_left_search(self, config: Config) -> None:
+        """Save ``config``, the winner of a search that followed this one at another
+        binding, under the key of this one as well.  A later process asks for this key
+        first: no code has told the two bindings apart there."""
+        if should_skip_cache() or not self._search_policy_allows_cache_write():
+            return
+        # (The other binding can have a search space of its own.)
+        with contextlib.suppress(exc.InvalidConfig), _installing_shared_winner():
+            self._put_unlaunched(
+                _materialize_multi_shape_config(self.autotuner.config_spec, config)
+            )
+
+    def _put_unlaunched(self, config: Config) -> None:
+        """``put`` without a launch: the code of this binding does not serve the
+        arguments.  Nothing here, as the ``put`` of another cache can run the config."""
 
     def _release_trial_state(self) -> None:
         """Reclaim CUDA allocator state between best-of-K trials.
