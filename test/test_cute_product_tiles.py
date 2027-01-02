@@ -241,6 +241,20 @@ def _scaled_product(
         out[tile_m, tile_n] = (acc * scales[tile_n]).to(out.dtype)
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batch_with_bias(
+    x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+) -> None:
+    """A bias for each column of each matrix."""
+    k = x.size(2)
+    for tile_b, tile_m, tile_n in hl.tile(out.shape, block_size=[1, None, None]):
+        b = tile_b.begin
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[b, tile_m, tile_k], y[b, tile_k, tile_n])
+        out[b, tile_m, tile_n] = (acc + bias[b, tile_n]).to(out.dtype)
+
+
 def _bound(
     dtype: torch.dtype,
     m: int,
@@ -777,6 +791,28 @@ def test_a_k_tile_that_k_does_not_fill_keeps_its_pair_and_its_launch_for_each_ti
     assert any(sample.get("tcgen05_cluster_m") == 2 for sample in samples)
 
 
+@pytest.mark.parametrize(
+    "sizes", [(16, 7, 64, 768), (8, 1528, 64, 128), (16, 300, 64, 768)]
+)
+def test_a_batch_with_a_bias_starts_from_a_tile_for_the_tensor_cores(
+    sizes: tuple[int, int, int, int],
+) -> None:
+    """One CTA that computes several partial tiles of a batch stores nothing but the
+    product. 16 matrices of 300 x 64 with K = 768 and a bias took 1764 us on its tiles."""
+    b, m, n, k = sizes
+    args = (
+        torch.empty(b, m, k, dtype=torch.bfloat16),
+        torch.empty(b, k, n, dtype=torch.bfloat16),
+        torch.empty(b, n, dtype=torch.float32),
+        torch.empty(b, m, n, dtype=torch.bfloat16),
+    )
+    with _gb300():
+        bound = _batch_with_bias._bind_isolated(args)
+        config = bound.config_spec.default_config()
+        assert config.config["pid_type"] == "flat"
+        assert "cute.gemm(" in bound.to_code(config)
+
+
 def test_two_pairs_of_a_batch_share_whole_tiles_alone() -> None:
     """A sampled cluster of two pairs side by side for 16 products of 1000 x 1000 x 1000
     has a last tile of 232 columns: one pair each."""
@@ -826,6 +862,12 @@ def test_untuned_products_in_whole_cache_lines_match_eager(
     scales = torch.randint(1, 5, (n,), generator=generator).to(DEVICE, torch.float32)
     _scaled_product(x, y, scales, out)
     torch.testing.assert_close(out, want * scales, rtol=0, atol=0)
+    out = torch.full((2, m, n), -99.0, device=DEVICE)
+    xs, ys = torch.stack((x, x.flip(0))), torch.stack((y.T, 2 * y.T)).contiguous()
+    biases = torch.stack((scales, scales + 1))
+    _batch_with_bias(xs, ys, biases, out)
+    want = xs.float() @ ys.float() + biases[:, None]
+    torch.testing.assert_close(out, want, rtol=0, atol=0)
 
 
 @pytest.mark.cuda
