@@ -19,6 +19,19 @@ from helion._testing import distributed_diagnostics as diagnostics
 pytestmark = pytest.mark.cpu_only
 
 
+def _command(body: str) -> list[str]:
+    """The command that runs ``body`` with ``queued_copy_diagnostics`` defined.
+
+    It loads distributed_diagnostics.py by its path: to import Helion and Torch takes 12 to
+    19 s on some hosts, most of what these tests allow."""
+    return [
+        sys.executable,
+        "-c",
+        f"import runpy; helper = runpy.run_path({diagnostics.__file__!r})\n"
+        "queued_copy_diagnostics = helper['queued_copy_diagnostics']\n" + body,
+    ]
+
+
 class TestRemoteCopyDiagnostics(unittest.TestCase):
     def test_normal_return_keeps_process_watchdogs(self) -> None:
         worker = Mock()
@@ -147,15 +160,14 @@ class TestRemoteCopyDiagnostics(unittest.TestCase):
 import os
 import sys
 import threading
-from helion._testing import distributed_diagnostics as diagnostics
 rank = int(sys.argv[1])
 gate = threading.Event()
 class GatedThread(threading.Thread):
     def run(self):
         gate.wait()
         super().run()
-diagnostics.threading.Thread = GatedThread
-with diagnostics.queued_copy_diagnostics(rank, timeout=0.4) as mark:
+threading.Thread = GatedThread
+with queued_copy_diagnostics(rank, timeout=0.4) as mark:
     mark("body_work")
 # Release the reporter only after the body has returned, without requiring the
 # parent to acknowledge a sample within a short wall-clock scheduling window.
@@ -183,7 +195,7 @@ os._exit(0)
                 selector.register(read_fd, selectors.EVENT_READ, ("diagnostics", -1))
                 for rank in range(2):
                     child = subprocess.Popen(
-                        [sys.executable, "-c", script, str(rank)],
+                        [*_command(script), str(rank)],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         stderr=write_fd,
@@ -285,14 +297,14 @@ os._exit(0)
 import json
 import os
 import sys
-from helion._testing import distributed_diagnostics as diagnostics
-original_thread = diagnostics.threading.Thread
+import threading
+original_thread = threading.Thread
 workers = []
 def record_thread(*args, **kwargs):
     worker = original_thread(*args, **kwargs)
     workers.append(worker)
     return worker
-diagnostics.threading.Thread = record_thread
+threading.Thread = record_thread
 baseline_threads = [int(tid) for tid in os.listdir('/proc/self/task')]
 os.set_blocking(2, False)
 while True:
@@ -302,7 +314,7 @@ while True:
         break
 os.set_blocking(2, True)
 try:
-    with diagnostics.queued_copy_diagnostics(0, timeout=0.1):
+    with queued_copy_diagnostics(0, timeout=0.1):
         info = {'baseline_threads': baseline_threads,
                 'reporter_thread': workers[0].native_id}
         os.write(1, (json.dumps(info) + '\\n').encode())
@@ -317,7 +329,7 @@ except RuntimeError as exc:
 os._exit(0)
 """
         child = subprocess.Popen(
-            [sys.executable, "-c", script],
+            _command(script),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -374,7 +386,6 @@ os._exit(0)
         script = """
 import ctypes
 import os
-from helion._testing.distributed_diagnostics import queued_copy_diagnostics
 hold_gil = ctypes.PyDLL(None).sleep
 hold_gil.argtypes = [ctypes.c_uint]
 hold_gil.restype = ctypes.c_uint
@@ -385,9 +396,7 @@ with queued_copy_diagnostics(3, timeout=0.1) as mark:
 # main thread can crash the child after the context returned.
 os._exit(0)
 """
-        result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, timeout=30
-        )
+        result = subprocess.run(_command(script), capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         fallback = result.stderr.find(b"Timeout (")
         complete = result.stderr.find(b"REMOTE_COPY_COMPLETE ")
