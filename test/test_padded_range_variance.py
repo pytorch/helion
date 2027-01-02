@@ -16,11 +16,9 @@ import pytest
 import torch
 
 import helion
-from helion import exc
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.tensor_utils import exact_tensor_factories
 from helion._compiler.tensor_utils import patch_tensor_factories
-from helion._compiler.tensor_utils import sizes_tell_dims_apart
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEagerMark
@@ -80,18 +78,6 @@ def test_exact_tensor_factories_take_sizes_as_given() -> None:
         assert torch.empty([3, 5]).shape == (4, 8)
 
 
-def test_sizes_tell_dims_apart() -> None:
-    """The block of a literal dim is found by its size.  A size at two dims
-    of one shape names one block for both, a power of two as any other; a
-    dim of one element is no block's."""
-    assert sizes_tell_dims_apart([3])
-    assert sizes_tell_dims_apart([3, 5])
-    assert sizes_tell_dims_apart([3, 1, 1])
-    assert not sizes_tell_dims_apart([3, 3])
-    assert not sizes_tell_dims_apart([4, 3, 4])
-    assert not sizes_tell_dims_apart([5, 3, 5])
-
-
 def _variance_of_rows_of_two_lengths(results: torch.Tensor) -> torch.Tensor:
     """The variance of each row of a 3 x 5 value of two literal ranges."""
     for tile in hl.tile(results.size(0)):
@@ -130,26 +116,6 @@ def test_a_variance_along_a_dim_of_a_value_of_two_padded_sizes(
     assert results.tolist() == [7.5] * 5, results
 
 
-@skipUnlessBackends(["triton"])
-@skipIfRefEagerMark("reads the error of Triton's code generation")
-def test_a_value_with_two_dims_of_one_size_keeps_its_padded_buffer() -> None:
-    """With two dims of three elements the second range is placed at the
-    first of them (KNOWN_GAPS.md,
-    ``lower-rank-operand-placed-at-the-first-dim-of-its-size``), and the
-    value does not vary along its last dim.  The kernel is stopped by an
-    accident: the sum of the mean keeps the reduced dim, 3 x 1, and the
-    padded value of that buffer, 4 x 1, fails the broadcast check of the
-    squared deviations against the value of 3 x 3.  With the buffer's own
-    size it would compile and return a variance of 0 for each row."""
-    results = torch.zeros(5, dtype=torch.float32)
-    kernel = helion.kernel(
-        _variance_of_rows_of_one_length, backend="triton", autotune_effort="none"
-    )
-    with mock_cuda_unavailable(), pytest.raises(exc.ShapeMismatch):
-        bound = cpu_bind(kernel, (results,))
-        bound.to_code(bound.config_spec.default_config())
-
-
 def _variance_below_a_reduction_of_rows_of_one_length(
     results: torch.Tensor,
 ) -> torch.Tensor:
@@ -160,27 +126,6 @@ def _variance_below_a_reduction_of_rows_of_one_length(
         spread = values.amax(1).unsqueeze(1) * (hl.arange(5) + 1)
         results[tile] = spread.var(1).sum() + tile.index * 0
     return results
-
-
-@skipUnlessBackends(["triton"])
-@skipIfRefEagerMark("reads the error of Triton's code generation")
-def test_a_value_computed_from_two_dims_of_one_size_keeps_its_padded_buffer() -> None:
-    """A reduction takes the repeated dim of the 3 x 3 value away, and what
-    is computed from it is as wrong as the value: the largest of each row
-    is 0, 11 and 22 for 2, 12 and 22.  The variance's buffers and their
-    inputs, 3 x 5, 3 x 1 and 3, tell their dims apart; asked alone, they
-    took the buffers' own sizes, and the kernel that the padded 4 x 1 had
-    stopped compiled and returned 1512.5 for 1580.  Every value below the
-    buffer is asked, and the kernel stops as it did."""
-    results = torch.zeros(5, dtype=torch.float32)
-    kernel = helion.kernel(
-        _variance_below_a_reduction_of_rows_of_one_length,
-        backend="triton",
-        autotune_effort="none",
-    )
-    with mock_cuda_unavailable(), pytest.raises(exc.ShapeMismatch):
-        bound = cpu_bind(kernel, (results,))
-        bound.to_code(bound.config_spec.default_config())
 
 
 def _mean_of_rows_of_two_lengths(results: torch.Tensor) -> torch.Tensor:
@@ -223,26 +168,6 @@ def _variance_in_a_nested_loop_below_rows_of_one_length(
                 spread.var(1).sum() + tile.index[:, None] * 0 + inner.index[None, :] * 0
             )
     return results
-
-
-@skipUnlessBackends(["triton"])
-@skipIfRefEagerMark("reads the error of Triton's code generation")
-def test_a_value_handed_into_a_nested_loop_is_followed_to_what_it_is_computed_from() -> (
-    None
-):
-    """The nested loop's graph holds the largest of each row as a
-    placeholder of three elements; the 3 x 3 value is in the outer graph.
-    The placeholder is followed to the node it stands for, and the kernel
-    stops as it does with the variance in the outer loop's body."""
-    results = torch.zeros(5, 6, dtype=torch.float32)
-    kernel = helion.kernel(
-        _variance_in_a_nested_loop_below_rows_of_one_length,
-        backend="triton",
-        autotune_effort="none",
-    )
-    with mock_cuda_unavailable(), pytest.raises(exc.ShapeMismatch):
-        bound = cpu_bind(kernel, (results,))
-        bound.to_code(bound.config_spec.default_config())
 
 
 def _variance_below_a_branch_of_rows_of_one_length(
@@ -302,32 +227,93 @@ def _variance_below_a_branch_of_rows_of_two_lengths(
     return results
 
 
+def _variance_below_a_while(results: torch.Tensor, n: int) -> torch.Tensor:
+    for tile in hl.tile(results.size(0)):
+        values = hl.arange(3).float()
+        count = hl.full([], 0, dtype=torch.int32)
+        while count < 2:
+            values = values + 1
+            count = count + 1
+        results[tile] = values.var() + tile.index * 0
+    return results
+
+
 @skipUnlessBackends(["triton"])
-@skipIfRefEagerMark("reads the error of Triton's code generation")
+@skipIfRefEagerMark("executes generated source through Triton's CPU interpreter")
 @pytest.mark.parametrize(
-    "fn",
+    ("fn", "nested", "takes_n", "expected"),
     [
-        _variance_below_a_branch_of_rows_of_one_length,
-        _variance_below_a_loop_of_rows_of_one_length,
-        _variance_of_a_carried_value_before_its_update,
+        (_variance_of_rows_of_one_length, False, False, 3.0),
+        (_variance_below_a_reduction_of_rows_of_one_length, False, False, 1580.0),
+        (_variance_in_a_nested_loop_below_rows_of_one_length, True, False, 1580.0),
+        (_variance_below_a_branch_of_rows_of_one_length, False, True, 1580.0),
+        (_variance_below_a_loop_of_rows_of_one_length, False, True, 1580.0),
+        (_variance_of_a_carried_value_before_its_update, False, True, 1580.0),
+        (_variance_below_a_while, False, True, 1.0),
     ],
-    ids=["branch", "loop", "carried"],
 )
-def test_a_value_out_of_a_loop_or_a_branch_keeps_its_padded_buffer(
+def test_variance_keeps_logical_buffer_sizes(
     fn: object,
+    nested: bool,
+    takes_n: bool,
+    expected: float,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A value that a branch or a nested loop assigns is computed in that
-    body, and a value that a loop carries is updated in the loop's own body:
-    in the graph of the variance each is the output of the loop or the
-    branch, a merge with it, or a placeholder.  The walk stopped there, the
-    3 x 3 value in the body was not asked, and the three kernels compiled
-    and returned 1512.5 for 1580.  The bodies are asked, and the kernels
-    stop as the one without the loop or the branch does."""
-    results = torch.zeros(5, dtype=torch.float32)
+    """On the 3 x 3 grid the row maxima are 2, 12, 22. The variances
+    of their multiples by 1 to 5 sum to 1580, also across graph boundaries."""
+    results = torch.zeros((5, 6) if nested else (5,), dtype=torch.float32)
+    args = (results, 9) if takes_n else (results,)
     kernel = helion.kernel(fn, backend="triton", autotune_effort="none")
-    with mock_cuda_unavailable(), pytest.raises(exc.ShapeMismatch):
-        bound = cpu_bind(kernel, (results, 9))
-        bound.to_code(bound.config_spec.default_config())
+    with mock_cuda_unavailable():
+        bound = cpu_bind(kernel, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(code, args, tmp_path / "variance.py", monkeypatch)
+    torch.testing.assert_close(results, torch.full_like(results, expected))
+
+
+def _repeated_axes(out: torch.Tensor) -> torch.Tensor:
+    for tile in hl.tile(out.size(1)):
+        square = (hl.arange(4).unsqueeze(1) * 10 + hl.arange(4)).float()
+        out[0, tile] = square.mean(1).sum() + tile.index * 0
+        rows = hl.arange(4).unsqueeze(1).unsqueeze(2) * 100
+        last = (
+            rows + hl.arange(4).unsqueeze(0).unsqueeze(2) * 10 + hl.arange(3)
+        ).float()
+        out[1, tile] = last.var(2).sum(1).sum(0) + tile.index * 0
+        middle = (
+            rows + hl.arange(3).unsqueeze(0).unsqueeze(2) * 10 + hl.arange(4)
+        ).float()
+        out[2, tile] = middle.var(2).sum(1).sum(0) + tile.index * 0
+        small = (hl.arange(3).unsqueeze(1) * 10 + hl.arange(3)).float()
+        out[3, tile] = small.std(1).sum() + tile.index * 0
+        out[4, tile] = torch.var_mean(small, dim=1)[0].sum() + tile.index * 0
+    return out
+
+
+@skipUnlessBackends(["triton", "pallas"])
+@skipIfRefEagerMark("runs the generated kernel")
+def test_trailing_axes_of_repeated_sizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pallas = helion._testing._get_backend() == "pallas"
+    # TileIR shares Triton codegen. Exercise the CPU interpreter for that
+    # lane too. Only Pallas runs through the backend's own launcher here.
+    kernel = helion.kernel(
+        _repeated_axes,
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    out = torch.zeros(5, 5, device=DEVICE if pallas else "cpu")
+    if not pallas:
+        with mock_cuda_unavailable():
+            bound = cpu_bind(kernel, (out,))
+            code = bound.to_code(bound.config_spec.default_config())
+        interpret_triton_selection(code, (out,), tmp_path / "repeated.py", monkeypatch)
+    else:
+        out = kernel(out)
+    expected = torch.tensor([66.0, 16.0, 20.0, 3.0, 3.0], device=out.device)
+    torch.testing.assert_close(out, expected[:, None].expand_as(out))
 
 
 @skipUnlessBackends(["triton"])

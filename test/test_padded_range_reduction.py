@@ -20,12 +20,12 @@ import torch
 
 import helion
 from helion import exc
+from helion._compat import gluon_api_available
 from helion._compiler.triton.tracing_ops import _bfloat16_mask_bits
 from helion._compiler.triton.tracing_ops import _typed_mask_literal
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import cpu_render_target
-from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.padded_range_kernels import grid_offset_range_sum
@@ -36,6 +36,7 @@ from helion._testing.padded_range_kernels import grid_padded_range_sums_accumula
 from helion._testing.padded_range_kernels import grid_store_through_a_view_of_the_range
 from helion._testing.triton_codegen import compile_ttgir
 from helion._testing.triton_codegen import compiles_for_nvidia
+from helion._testing.triton_codegen import gluon_cpu_codegen
 from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
 
@@ -603,13 +604,6 @@ def test_a_full_row_sorted_beside_the_range_matches_eager() -> None:
 @pytest.mark.cuda
 @helion._testing.onlyOn(["cuda", "xpu"])
 @onlyBackends(["triton", "cute"])
-@pytest.mark.xfail(
-    _get_backend() == "triton" and not in_ref_eager_mode(),
-    reason="Triton's reverse scans fold the range's padding lanes too, as on "
-    "origin/main: their validity flag follows a tile's mask, and the range's "
-    "dim has none",
-    strict=True,
-)
 def test_reverse_scans_of_the_range_match_eager() -> None:
     x = -torch.rand(16, 8, device=helion._testing.DEVICE) - 0.5
     _, (prods, maxes) = helion._testing.code_and_output(
@@ -2357,3 +2351,2053 @@ def test_negative_zero_padding_survives_custom_product() -> None:
         product(x, backing[1:4], negative_first)
         assert backing[1:4].view(torch.uint32).tolist() == [0x80000000, 0x80000000, 0]
         assert backing[0].item() == backing[-1].item() == -377.0
+
+
+def _run_lane_kernel(
+    kernel, args, tmp_path, monkeypatch, config=None, *, libdevice=False
+):
+    with cpu_render_target():
+        bound = cpu_bind(kernel, args)
+        spec = bound.config_spec
+        source = bound.to_code(
+            spec.default_config() if config is None else spec.normalized_config(config)
+        )
+    if _get_backend() != "tileir" and compiles_for_nvidia():
+        compile_ttgir(source, args, tmp_path / "compiled.py")
+    return interpret_triton_selection(
+        source, args, tmp_path / "lanes.py", monkeypatch, libdevice=libdevice
+    )
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+@pytest.mark.parametrize("width", [5, 200, 256])
+def test_explicit_range_scan_suffix(tmp_path, monkeypatch, width):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, out):
+        for r in hl.grid(x.size(0)):
+            i = hl.arange(x.size(1))
+            v = hl.load(x, [r, i])
+            p = hl.associative_scan(torch.maximum, v, 0, reverse=True)
+            hl.store(out, [r, i], p)
+        return out
+
+    x = -torch.arange(1, 2 * width + 1, dtype=torch.float32).reshape(2, width)
+    args = (x, torch.empty_like(x))
+    result = _run_lane_kernel(scan, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, x.flip(1).cummax(1).values.flip(1))
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_explicit_range_scan_negative_zero(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, out):
+        for r in hl.grid(x.size(0)):
+            i = hl.arange(5)
+            v = hl.load(x, [r, i])
+            hl.store(out, [r, i], hl.cumsum(v, 0, reverse=True, dtype=torch.bfloat16))
+        return out
+
+    x = torch.full((2, 5), -0.0, dtype=torch.bfloat16)
+    result = _run_lane_kernel(scan, (x, torch.zeros_like(x)), tmp_path, monkeypatch)
+    torch.testing.assert_close(result.view(torch.int16), x.view(torch.int16))
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+@pytest.mark.parametrize("width", [5, 8])
+def test_scan_lanes_across_branches_and_indexed_effects(tmp_path, monkeypatch, width):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, counts, sums, words, width: hl.constexpr):
+        for r in hl.grid(x.size(0)):
+            v = hl.load(x, [r, hl.arange(5)])
+            p = hl.cumprod(v, 0, reverse=True, dtype=torch.int32)
+            hl.atomic_add(counts, [r, p], 1)
+            if x[r, 0] == 0:
+                p = hl.full([width], 1, torch.int32)
+            old = hl.atomic_add(counts, [r, p + 2], p)
+            sums[r, 0] = p.sum()
+            sums[r, 1] = p.numel()
+            sums[r, 2] = old.numel()
+            twos = hl.full([5], 2, torch.int32)
+            q = hl.cumprod(twos, 0, reverse=True, dtype=torch.int32)
+            hl.atomic_add(counts, [r, hl.full([5], 4, torch.int32)], q)
+            hl.store(words, [r, hl.arange(8)], q)
+        return counts, sums, words
+
+    args = (
+        torch.tensor([[1] * 5, [0] * 5], dtype=torch.int32),
+        torch.zeros(2, 5, dtype=torch.int32),
+        torch.zeros(2, 3, dtype=torch.int32),
+        torch.zeros(2, 8, dtype=torch.int32),
+        width,
+    )
+    counts, sums, words = _run_lane_kernel(scan, args, tmp_path, monkeypatch)
+    assert counts.tolist() == [[0, 5, 0, 5, 62], [5, 0, 0, width, 62]]
+    assert sums.tolist() == [[5] * 3, [width] * 3]
+    # An independent physical reader can still see the original suffix.
+    assert words.tolist() == [[32, 16, 8, 4, 2, 8, 4, 2]] * 2
+
+
+def _rank_sensitive_scan(a, b):
+    scalar = a.squeeze(0)
+    return scalar + b + (scalar.ndim + 1)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_squeeze_changes_a_constant(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, out):
+        for t in hl.tile(x.size(0), block_size=2):
+            out[t, :] = hl.associative_scan(_rank_sensitive_scan, x[t, :], 1)
+        return out
+
+    x = torch.tensor([[2, 3]] * 3, dtype=torch.int32)
+    args = (x, torch.empty_like(x))
+    out = _run_lane_kernel(scan, args, tmp_path, monkeypatch)
+    assert out[:, 1].tolist() == [7, 7, 6]
+
+
+def _size_sensitive_scan(a, b):
+    s = a.squeeze(0)
+    return s + b + (2 if s.numel() == 2 else 1)
+
+
+def _add_numel(a, b):
+    return a + b + a.numel()
+
+
+def _add_explicit_lengths(a, b):
+    return a + b + len(a) + int(a.numel())
+
+
+def _add_width_and_rank(a, b):
+    # Unpacking needs the whole slice rank. Both views preserve lane order.
+    _, width = a.shape
+    return a.view(a.shape) + b[:] + width + a.ndim
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_size_reads_without_squeeze(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, y, rows, tiles):
+        for t in hl.tile(x.size(0), block_size=2):
+            rows[t, :] = hl.associative_scan(_add_numel, x[t, :], 1)
+        for i, j in hl.tile([y.size(0), y.size(1)], block_size=[2, 4]):
+            tiles[i, j, :] = hl.associative_scan(_add_width_and_rank, y[i, j, :], -1)
+        return rows, tiles
+
+    x = torch.tensor([[2, 3]] * 3, dtype=torch.int32)
+    y = x[:1].repeat(3, 5, 1)
+    args = (x, y, torch.empty_like(x), torch.empty_like(y))
+    rows, tiles = _run_lane_kernel(scan, args, tmp_path, monkeypatch)
+    assert rows[:, 1].tolist() == [7, 7, 6]
+    assert tiles[..., 1].tolist() == [[11, 11, 11, 11, 8]] * 3
+
+
+def _add_slice_length(a, b):
+    return a + b + a.squeeze(0).numel()
+
+
+def _or_with_size_read(a, b):
+    v = a | b
+    return (v.byte() | v.squeeze(0)).int() + 0 * a.numel()
+
+
+def _add_squeezed_rank(a, b):
+    return a + b + a.squeeze().ndim
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_squeeze_repeated_selection_is_one_choice(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(flags, out):
+        for i in hl.grid(flags.size(0)):
+            v = hl.full([5], 1.0)
+            if flags[i] != 0:
+                v = hl.full([8], 1.0)
+            n = v.size(0) // 4
+            w = hl.full([n, n, n, n, n, n, n, 2], 1.0)
+            s = hl.associative_scan(_add_squeezed_rank, w, -1)
+            out[i] = s.amax((0, 1, 2, 3, 4, 5, 6, 7))
+        return out
+
+    # Seven surviving axes would exceed the trace budget if independent.
+    args = (torch.arange(2), torch.empty(2))
+    assert _run_lane_kernel(scan, args, tmp_path, monkeypatch).tolist() == [2, 9]
+
+
+def _add_length_and_branch(a, b, c, d):
+    s = a.squeeze(0)
+    return a + c + s.numel(), b + d + (7 if s.numel() == 128 else 9)
+
+
+def _add_wide_size(a, b, c, d):
+    offset = a.squeeze(0).numel() + 2**34
+    return a + c + offset, b + d + offset
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_squeeze_widens_before_adding_a_constant(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def scan(x, y, wide, narrow):
+        for i in hl.tile(x.size(0), block_size=128):
+            # Reverse also carries validity. Only the full-tile helper
+            # needs the dynamic size, so the two internal tuples differ.
+            a, b = hl.associative_scan(
+                _add_wide_size, (x[i, :], y[i, :]), 1, reverse=True
+            )
+            wide[i, :] = a
+            narrow[i, :] = b
+        return wide, narrow
+
+    x = torch.tensor([[2, 3]] * 129, dtype=torch.int64)
+    y = x.byte()
+    args = (x, y, torch.empty_like(x), torch.empty_like(y))
+    wide, narrow = _run_lane_kernel(scan, args, tmp_path, monkeypatch)
+    assert wide[:, 0].tolist() == [2**34 + 133] * 128 + [2**34 + 6]
+    assert narrow[:, 0].tolist() == [133] * 128 + [6]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_squeeze_of_a_dynamic_slice(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=False, autotune_effort="none")
+    def scan(x, bits, sizes, branches, plain):
+        for t in hl.tile(x.size(0)):
+            v = x[t, :]
+            bits[t, :] = hl.associative_scan(_or_with_size_read, v, 1)
+            a, b = hl.associative_scan(_add_length_and_branch, (v, v), 1)
+            sizes[t, :] = a
+            branches[t, :] = b
+            plain[t, :] = hl.associative_scan(_add_explicit_lengths, v, 1)
+        return bits, sizes, branches, plain
+
+    # A dynamic length need not be enumerable. The shape read can cancel,
+    # contribute a value, or control a branch in the Python callback.
+    x = torch.tensor([[256, 1]] * 257, dtype=torch.int32)
+    args = (x, *(torch.empty_like(x) for _ in range(4)))
+    bits, sizes, branches, plain = _run_lane_kernel(
+        scan, args, tmp_path, monkeypatch, helion.Config(block_sizes=[128])
+    )
+    assert bits[:, 1].tolist() == [257] * 256 + [1]
+    assert sizes[:, 1].tolist() == [385] * 256 + [258]
+    assert branches[:, 1].tolist() == [264] * 256 + [266]
+    assert plain[:, 1].tolist() == [513] * 256 + [259]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_squeeze_of_a_derived_slice(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(flags, out):
+        for i in hl.grid(flags.size(0)):
+            v = hl.full([33], 1.0)
+            if flags[i] != 0:
+                v = hl.full([64], 1.0)
+            w = hl.full([2, v.size(0) + 1], 1.0)
+            result = hl.associative_scan(_add_slice_length, w, 0)
+            out[i] = result.amax(0).amax(0)
+        return out
+
+    # The backing is 128 lanes, but there are only two possible lengths.
+    args = (torch.arange(2), torch.empty(2))
+    assert _run_lane_kernel(scan, args, tmp_path, monkeypatch).tolist() == [36, 67]
+
+
+def _signed_scan(a, b):
+    s = a.squeeze(0)
+    return torch.copysign(s * b, -0.0 if s.ndim else 0.0)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+@pytest.mark.parametrize("static", [True, False])
+def test_scan_squeeze_observes_the_actual_slice_size(tmp_path, monkeypatch, static):
+    @helion.kernel(static_shapes=static, autotune_effort="none")
+    def scan(x, out):
+        for t in hl.tile(x.size(0)):
+            out[t, :] = hl.associative_scan(_size_sensitive_scan, x[t, :], 1)
+        return out
+
+    # Both the full tile and its tail survive squeeze(0), but the
+    # callback takes a different branch on the last two rows.
+    x = torch.tensor([[2, 3]] * 10, dtype=torch.int32)
+    out = _run_lane_kernel(
+        scan,
+        (x, torch.empty_like(x)),
+        tmp_path,
+        monkeypatch,
+        helion.Config(block_sizes=[4]),
+    )
+    assert out[:, 1].tolist() == [6] * 8 + [7] * 2
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_squeeze_observes_an_explicit_block_wider_than_the_input(
+    tmp_path, monkeypatch
+):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(out):
+        for t in hl.tile(out.size(0)):
+            v = hl.full([t.block_size, 2], 2, out.dtype)
+            out[t, :] = hl.associative_scan(_add_slice_length, v, 1)
+        return out
+
+    # The block can exceed the autotuner's maximum for six rows.
+    out = _run_lane_kernel(
+        scan,
+        (torch.empty(6, 2, dtype=torch.int32),),
+        tmp_path,
+        monkeypatch,
+        helion.Config(block_sizes=[16]),
+    )
+    assert out[:, 1].tolist() == [20] * 6
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_squeeze_distinguishes_signed_zero(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, out):
+        for t in hl.tile(x.size(0), block_size=2):
+            out[t, :] = hl.associative_scan(_signed_scan, x[t, :], 1)
+        return out
+
+    x = torch.tensor([[2.0, 3.0]] * 3)
+    out = _run_lane_kernel(
+        scan, (x, torch.empty_like(x)), tmp_path, monkeypatch, libdevice=True
+    )
+    assert out[:, 1].tolist() == [-6, -6, 6]
+
+
+def _two_slice_axes(a, b):
+    return a + b + (a.squeeze(0).ndim + 3 * b.squeeze(-1).ndim)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_squeezes_only_singleton_slice_axes(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, rows, tiles):
+        for i in hl.tile(x.size(0), block_size=2):
+            rows[i, :, :] = hl.associative_scan(_rank_sensitive_scan, x[i, :, :], 2)
+        for i, j in hl.tile([x.size(0), x.size(1)], block_size=[2, 2]):
+            tiles[i, j, :] = hl.associative_scan(_two_slice_axes, x[i, j, :], -1)
+        return rows, tiles
+
+    x = torch.tensor([2, 3], dtype=torch.int32).repeat(3, 3, 1)
+    args = (x, torch.empty_like(x), torch.empty_like(x))
+    rows, tiles = _run_lane_kernel(scan, args, tmp_path, monkeypatch)
+    # On the last row, squeeze(0) leaves a vector. The other scan
+    # distinguishes all four shapes of a slice at the two tile tails.
+    assert rows[..., 1].tolist() == [[8] * 3, [8] * 3, [7] * 3]
+    assert tiles[..., 1].tolist() == [[13, 13, 10], [13, 13, 10], [12, 12, 9]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_branch_selects_block_or_live_tile(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(x, flags, out, counts, suffix, hits):
+        for t in hl.tile(5, block_size=4):
+            for r in hl.grid(flags.size(0)):
+                ones = torch.ones([t.block_size], dtype=x.dtype, device=x.device)
+                p = hl.cumsum(ones, 0, dtype=torch.int32)
+                idx = hl.full([t.block_size], 0, x.dtype)
+                if flags[r] != 0:
+                    p = x[t]
+                    idx = x[t]
+                out[r, t.id, hl.arange(4)] = p
+                hl.atomic_add(counts, [r, t.id, p], 1)
+                # Broadcast the tail only if the address stayed wide.
+                hl.atomic_add(hits, [r, t.id, idx], x[t] + 1)
+                suffix[r, t.id, hl.arange(4)] = hl.cumsum(
+                    p + 1, 0, reverse=True, dtype=torch.int32
+                )
+        return out, counts, suffix, hits
+
+    x = torch.arange(5, dtype=torch.int32)
+    args = (
+        x,
+        torch.arange(2),
+        x.new_empty(2, 2, 4),
+        x.new_zeros(2, 2, 5),
+        x.new_empty(2, 2, 4),
+        x.new_zeros(2, 2, 5),
+    )
+    out, counts, suffix, hits = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    assert out[:, 1].tolist() == [[1, 2, 3, 4], [4] * 4]
+    assert counts[:, 1].tolist() == [[0, 1, 1, 1, 1], [0, 0, 0, 0, 1]]
+    assert hits[:, 1].tolist() == [[20, 0, 0, 0, 0], [0, 0, 0, 0, 5]]
+    assert suffix[:, 1].tolist() == [[14, 12, 9, 5], [5] * 4]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_derived_index_needs_every_input_lane(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(x, flags, direct, merged, values):
+        for t in hl.tile(x.size(0), block_size=4):
+            for r in hl.grid(flags.size(0)):
+                a = hl.full([t.block_size], 0, x.dtype)
+                b = hl.full([t.block_size], 1, x.dtype)
+                if flags[r] % 2 != 0:
+                    a = x[t]
+                if flags[r] >= 2:
+                    b = x[t]
+                hl.atomic_add(direct, [r, t.id, a + x[t]], 1)
+                ones = hl.full([t.block_size], 1, x.dtype)
+                values[r, t.id, hl.arange(4)] = ones + a
+                idx = a + b
+                if flags[r] == 4:
+                    idx = x[t]
+                hl.atomic_add(merged, [r, t.id, idx], x[t] + 1)
+        return direct, merged, values
+
+    x = torch.arange(5, dtype=torch.int32)
+    args = (
+        x,
+        torch.arange(5),
+        x.new_zeros(5, 2, 9),
+        x.new_zeros(5, 2, 9),
+        x.new_empty(5, 2, 4),
+    )
+    direct, merged, values = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    # ref_mode.live_indices clips an address as soon as one input is
+    # live. Only the two full factories together reach all four lanes.
+    expected = torch.eye(9, dtype=x.dtype)
+    torch.testing.assert_close(direct[:, 1], expected[[4, 8, 4, 8, 4]])
+    torch.testing.assert_close(
+        merged[:, 1],
+        expected[[1, 5, 4, 8, 4]] * x.new_tensor([20, 5, 5, 5, 5])[:, None],
+    )
+    # As a value stored through an independent range, a pointwise sum
+    # with a whole block still has all four computed words.
+    assert values[1, 1].tolist() == [5, 1, 1, 1]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_loop_selects_block_or_live_tile(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(x, steps, out, counts, reverse):
+        for t in hl.tile(5, block_size=4):
+            for r in hl.grid(steps.size(0)):
+                p = hl.cumsum(
+                    hl.full([t.block_size], 1, torch.int32), 0, dtype=torch.int32
+                )
+                q = x[t]
+                for i in hl.grid(steps[r]):
+                    hl.atomic_add(counts, [r, t.id, i, p], 1)
+                    p = x[t]
+                    ones = torch.full([t.block_size], 1, device=x.device, dtype=x.dtype)
+                    q = hl.cumsum(ones, 0, dtype=torch.int32)
+                out[r, t.id, hl.arange(4)] = p
+                reverse[r, t.id, hl.arange(4)] = q
+        return out, counts, reverse
+
+    x = torch.arange(5, dtype=torch.int32)
+    args = (
+        x,
+        torch.tensor([0, 2]),
+        x.new_empty(2, 2, 4),
+        x.new_zeros(2, 2, 2, 5),
+        x.new_empty(2, 2, 4),
+    )
+    out, counts, reverse = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    assert out[:, 1].tolist() == [[1, 2, 3, 4], [4] * 4]
+    assert reverse[:, 1].tolist() == [[4] * 4, [1, 2, 3, 4]]
+    assert counts[1, 1].tolist() == [[0, 1, 1, 1, 1], [0, 0, 0, 0, 1]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("compiles generated Gluon code")
+@helion._testing.skipIfTileIR("requires native Gluon compilation")
+def test_gluon_loop_carries_a_scan_replaced_by_a_tile(tmp_path):
+    if not gluon_api_available() or not compiles_for_nvidia():
+        pytest.skip("requires Gluon and an offline NVIDIA compiler")
+
+    @helion.kernel(backend="gluon", static_shapes=True, autotune_effort="none")
+    def update(x, steps, out):
+        for t in hl.tile(5, block_size=4):
+            p = hl.cumsum(hl.full([t.block_size], 1, torch.int32), 0, dtype=torch.int32)
+            i = hl.full([], 0, torch.int32)
+            while i < steps[t.id]:
+                p = x[t]
+                i = i + 1
+            out[t.id, hl.arange(4)] = p
+        return out
+
+    # The scan already has a blocked layout. The small load needs the
+    # same layout when it becomes the next iteration's value.
+    x = torch.arange(5, dtype=torch.int32)
+    args = (x, torch.tensor([1, 0]), x.new_empty(2, 4))
+    with gluon_cpu_codegen():
+        bound = cpu_bind(update, args)
+        code = bound.to_code(bound.config_spec.default_config())
+        compile_ttgir(code, args, tmp_path / "gluon_scan_carry.py")
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_sizes_propagate_across_loop_steps(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(steps, out):
+        for r in hl.grid(out.size(0)):
+            a = hl.full([5], 1, torch.int32)
+            b = hl.full([5], 1, torch.int32)
+            c = hl.full([5], 1, torch.int32)
+            for i in hl.grid(steps[r]):
+                out[r, i] = a.numel()
+                a = b + 1
+                b = c + 1
+                c = hl.full([8], 1, torch.int32)
+        return out
+
+    args = (torch.tensor([4, 2]), torch.zeros(2, 4, dtype=torch.int32))
+    out = _run_lane_kernel(sizes, args, tmp_path, monkeypatch)
+    assert out.tolist() == [[5, 5, 5, 8], [5, 5, 0, 0]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_factory_takes_a_selected_length(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(flags, out):
+        for r in hl.grid(flags.size(0)):
+            v = hl.full([5], 1.0, torch.float32)
+            if flags[r] != 0:
+                v = hl.full([8], 2.0, torch.float32)
+            other = hl.full([v.size(0)], 2.0, torch.float32)
+            out[r, 0] = other.sum()
+            out[r, 1] = other.mean()
+            out[r, 2] = other.numel()
+            filled = torch.full((v.size(0),), 2.0, device=v.device)
+            out[r, 3] = filled.sum()
+            out[r, 4] = filled.mean()
+            out[r, 5] = filled.numel()
+            out[r, 6] = (v.new_zeros(v.shape) + 1).sum()
+            out[r, 7] = torch.empty(v.shape, device=v.device).numel()
+        return out
+
+    args = (torch.arange(2), torch.zeros(2, 8))
+    out = _run_lane_kernel(sizes, args, tmp_path, monkeypatch)
+    assert out.tolist() == [[10, 2, 5, 10, 2, 5, 5, 5], [16, 2, 8, 16, 2, 8, 8, 8]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_factory_takes_an_expression_of_a_selected_length(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(flags, out):
+        for r in hl.grid(flags.size(0)):
+            v = hl.full([2, 5], 1.0, torch.float32)
+            if flags[r] != 0:
+                v = hl.full([2, 8], 2.0, torch.float32)
+            flat = torch.full((v.numel(),), 2.0, device=v.device)
+            longer = hl.full([v.size(1) + 1], 2.0, torch.float32)
+            rest = v.new_ones((16 - v.size(1),))
+            out[r, 0] = flat.sum()
+            out[r, 1] = flat.mean()
+            out[r, 2] = flat.numel()
+            out[r, 3] = longer.sum()
+            out[r, 4] = longer.mean()
+            out[r, 5] = longer.numel()
+            out[r, 6] = rest.sum()
+            small = hl.full([v.size(1) // 4], 1.0, torch.float32)
+            if flags[r] != 0:
+                small = hl.full([2], 2.0, torch.float32)
+            out[r, 7] = small.sum()
+            scanned = hl.associative_scan(_add_slice_length, v, dim=0)
+            out[r, 8] = scanned.sum(1).sum(0)
+            out[r, 9] = hl.full([32 // v.size(1)], 1.0, torch.float32).sum()
+        return out
+
+    args = (torch.arange(2), torch.zeros(2, 10))
+    out = _run_lane_kernel(sizes, args, tmp_path, monkeypatch)
+    assert out.tolist() == [
+        [20, 2, 10, 12, 2, 6, 11, 1, 40, 6],
+        [32, 2, 16, 18, 2, 9, 8, 4, 112, 4],
+    ]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_singleton_broadcasts_before_reduction(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(flags, out, counts):
+        for r in hl.grid(flags.size(0)):
+            x = hl.full([5], 1.0)
+            y = hl.full([5], 1.0)
+            if flags[r, 0] != 0:
+                x = hl.full([8], 1.0)
+            if flags[r, 1] != 0:
+                y = hl.full([8], 1.0)
+            a = hl.full([x.size(0) // 4], 1.0)
+            b = torch.full((y.size(0) // 4,), 2.0, device=y.device)
+            both = hl.full([2], 1.0)
+            out[r, 0] = (a + both).sum()
+            out[r, 1] = (both + a).numel()
+            out[r, 2] = (a + 1).sum()
+            out[r, 3] = (a + b).numel()
+            # The second physical word of a scan is different. Extending
+            # only the result mask would use it on a singleton path.
+            prefix = hl.cumsum(a, 0)
+            out[r, 4] = (prefix + b).sum()
+            out[r, 5] = (hl.cumsum(b, 0) + a).sum()
+            hl.atomic_add(counts, [r, hl.full([2], 0, torch.int32)], prefix)
+        return out, counts
+
+    flags = torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]])
+    args = (flags, torch.empty(4, 6), torch.zeros(4, 1))
+    out, counts = _run_lane_kernel(sizes, args, tmp_path, monkeypatch)
+    assert out.tolist() == [
+        [4, 2, 2, 1, 3, 3],
+        [4, 2, 2, 2, 6, 8],
+        [4, 2, 4, 2, 7, 6],
+        [4, 2, 4, 2, 7, 8],
+    ]
+    assert counts[:, 0].tolist() == [2, 2, 3, 3]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_singletons_in_broadcast_indices(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, table, repeated, counts, out):
+        for r in hl.grid(flags.size(0)):
+            x = hl.full([5], 1.0)
+            y = hl.full([5], 1.0)
+            if flags[r, 0] != 0:
+                x = hl.full([8], 1.0)
+            if flags[r, 1] != 0:
+                y = hl.full([8], 1.0)
+            a = hl.full([x.size(0) // 4, 1], 0, torch.int32)
+            b = hl.full([2, 1], 0, torch.int32)
+            old = hl.atomic_add(repeated, [r, a, b], 1)
+            # Lane one physically holds 1 even when the only index is 0.
+            i = hl.cumsum(a + 1, 0, dtype=torch.int32) - 1
+            c = hl.full([y.size(0) // 4, 1], 1, torch.int32)
+            j = hl.cumsum(c, 0, dtype=torch.int32) - 1
+            pair = hl.atomic_add(counts, [r, i, j], 1)
+            selected = hl.load(table, [i, j])
+            out[r, 0] = old.numel()
+            out[r, 1] = old.sum(0).sum(0)
+            out[r, 2] = hl.load(table, [b, i]).sum(0).sum(0)
+            out[r, 3] = pair.numel()
+            out[r, 4] = selected.sum(0).sum(0)
+            out[r, 5] = hl.full([selected.size(0)], 3, torch.int32).sum()
+        return repeated, counts, out
+
+    flags = torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]])
+    table = torch.tensor([[3, 4], [5, 6]], dtype=torch.int32)
+    args = (
+        flags,
+        table,
+        table.new_zeros(4, 1, 1),
+        table.new_zeros(4, 2, 2),
+        table.new_empty(4, 6),
+    )
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    result = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[0].flatten().tolist() == [2, 2, 2, 2]
+    assert result[2][:, 3].tolist() == [1, 2, 2, 2]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_index_shares_a_padded_axis(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def store(flags, out):
+        for r in hl.grid(flags.size(0)):
+            x = hl.full([5], 1.0)
+            if flags[r] != 0:
+                x = hl.full([7], 1.0)
+            a = hl.full([1, x.size(0) - 4], 1, torch.int32)
+            rows = hl.cumsum(a, 1, dtype=torch.int32) - 1
+            hl.store(out, [r, rows, hl.arange(3)], 1)
+        return out
+
+    # The shorter index broadcasts from the right. Neither index can
+    # authorize a write through the fourth, padded lane.
+    args = (torch.arange(2), torch.zeros(2, 4, 4, dtype=torch.int32))
+    out = _run_lane_kernel(store, args, tmp_path, monkeypatch)
+    expected = torch.zeros_like(out)
+    expected[0, 0, :3] = 1
+    expected[1, :3, :3] = torch.eye(3)
+    torch.testing.assert_close(out, expected)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_broadcast_indices_with_a_selected_block_width(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, counts, table, sizes):
+        for t in hl.tile(13, block_size=4):
+            x = hl.full([5], 1.0)
+            y = hl.full([5], 1.0)
+            if flags[t.id, 0] != 0:
+                x = hl.full([8], 1.0)
+            if flags[t.id, 1] != 0:
+                y = hl.full([8], 1.0)
+            a = hl.full([t.block_size + 5 - x.size(0), 1], 0, torch.int32)
+            # Same backing as a after the block has been resolved.
+            b = hl.full([9 - y.size(0), 1], 0, torch.int32)
+            old = hl.atomic_add(counts, [t.id, a, b], 1)
+            sizes[t.id, 0] = old.size(0)
+            sizes[t.id, 1] = old.sum(0).sum(0)
+            sizes[t.id, 2] = table[b, a].sum(0).sum(0)
+            # On the last tile b supplies four lanes. Only an index
+            # whose own length equals the block owns a reduction mask.
+            c = hl.full([t.block_size + 5 - y.size(0), 1], 0, torch.int32)
+            sizes[t.id, 3] = table[b, c].sum(0).sum(0)
+        return counts, sizes
+
+    flags = torch.tensor([[0, 0], [0, 1], [1, 1], [1, 0]])
+    args = (
+        flags,
+        flags.new_zeros(4, 1, 1),
+        flags.new_ones(2, 2),
+        flags.new_empty(4, 4),
+    )
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    counts, sizes = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    torch.testing.assert_close((counts, sizes), expected)
+    assert counts.flatten().tolist() == [4, 4, 1, 4]
+    assert sizes[-1].tolist() == [4, 6, 4, 1]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_indices_with_different_backing_widths(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, table, counts, stored, added, sizes):
+        for r in hl.grid(flags.size(0)):
+            v = hl.full([5], 1.0)
+            if flags[r] != 0:
+                v = hl.full([8], 1.0)
+            n = v.size(0)
+            # The live lengths are (1, 2) and (4, 1). The backings
+            # are always 4 and 2, in either order of the indices.
+            a = hl.full([n - 4, 1], 0, torch.int32)
+            b = hl.full([3 - n // 4, 1], 0, torch.int32)
+            hl.atomic_add(counts, [r, a, b], 1)
+            i = hl.cumsum(a + 1, 0, dtype=torch.int32) - 1
+            j = hl.cumsum(b + 1, 0, dtype=torch.int32) - 1
+            keep = j == 0
+            previous = hl.atomic_add(added, [r, j, i], j + 1, extra_mask=keep)
+            hl.store(stored, [r, i, j], j + 2, extra_mask=keep)
+            selected = hl.load(table, [j, i], extra_mask=keep)
+            sizes[r, 0] = previous.numel()
+            sizes[r, 1] = selected.sum(0).sum(0)
+            sizes[r, 2] = (table[i, j] + 1).sum(0).sum(0)
+        return counts, stored, added, sizes
+
+    table = torch.arange(1, 17, dtype=torch.int32).view(4, 4)
+    args = (
+        torch.arange(2),
+        table,
+        table.new_zeros(2, 2, 2),
+        table.new_zeros(2, 4, 4),
+        table.new_zeros(2, 4, 4),
+        table.new_empty(2, 3),
+    )
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    result = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[0][:, 0, 0].tolist() == [2, 4]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_index_broadcast_can_exceed_the_configured_block(
+    tmp_path, monkeypatch
+):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, counts, sizes, block: hl.constexpr):
+        for t in hl.tile(4, block_size=block):
+            v = hl.full([5], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([8], 1.0)
+            a = hl.full([v.size(0) - 4, 1], 1, torch.int32)
+            b = hl.full([t.block_size + 1 - v.size(0) // 4, 1], 1, torch.int32)
+            i = hl.cumsum(a, 0, dtype=torch.int32) - 1
+            j = hl.cumsum(b, 0, dtype=torch.int32) - 1
+            old = hl.atomic_add(counts, [t.id, j, i], 1)
+            sizes[t.id] = (old + 1).sum(0).sum(0)
+        return counts, sizes
+
+    flags = torch.arange(2, dtype=torch.int32)
+    args = flags, flags.new_zeros(2, 2, 4), flags.new_empty(2)
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args), 2)
+    # The old config has only the tile's block size. A wider backing
+    # doesn't introduce a rollable axis.
+    saved = helion.Config(block_sizes=[2])
+    result = _run_lane_kernel(update, (*args, None), tmp_path, monkeypatch, saved)
+    torch.testing.assert_close(result, expected)
+    assert result[1].tolist() == [2, 4]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_index_broadcast_with_a_smaller_fixed_peer(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, table, stored, out):
+        for r in hl.grid(flags.size(0)):
+            v = hl.full([5], 1.0)
+            if flags[r] != 0:
+                v = hl.full([6], 1.0)
+            # n - 4 is one or two on a four-lane backing. The fixed
+            # index, predicate and data each have just two lanes.
+            a = hl.full([v.size(0) - 4, 1], 1, torch.int32)
+            i = hl.cumsum(a, 0, dtype=torch.int32) - 1
+            j = hl.arange(2)[:, None]
+            hl.store(stored, [r, i, j], j + 1, extra_mask=j == 1)
+            selected = hl.load(table, [j, i], extra_mask=j == 0)
+            out[r, 0] = selected.numel()
+            out[r, 1] = (selected + 1).sum(0).sum(0)
+        return stored, out
+
+    table = torch.arange(1, 5, dtype=torch.int32).view(2, 2)
+    args = torch.arange(2), table, table.new_zeros(2, 2, 2), table.new_empty(2, 2)
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    result = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_configured_index_with_a_smaller_literal(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, table, counts, stored, out, block: hl.constexpr):
+        for t in hl.tile(5, block_size=block):
+            v = hl.full([5], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([6], 1.0)
+            n = v.size(0)
+            # One or two elements on BLOCK lanes, beside two on two.
+            a = hl.full([t.block_size + n - 8, 1], 0, torch.int32)
+            b = hl.full([2, 1], 0, torch.int32)
+            old = hl.atomic_add(counts, [t.id, a, b], 1)
+            out[t.id, 0] = old.numel()
+            out[t.id, 1] = (old + 1).sum(0).sum(0)
+            # One or three on BLOCK + 3 rounded to eight lanes. The
+            # fixed index and its predicate have four physical lanes.
+            c = hl.full([t.block_size + 2 * n - 13, 1], 1, torch.int32)
+            i = hl.cumsum(c, 0, dtype=torch.int32) - 1
+            d = hl.full([3, 1], 1, torch.int32)
+            j = hl.cumsum(d, 0, dtype=torch.int32) - 1
+            hl.store(stored, [t.id, i, j], j + 1, extra_mask=j != 1)
+            values = hl.load(table, [j, i], extra_mask=j != 0)
+            out[t.id, 2] = values.numel()
+            out[t.id, 3] = (values + 1).sum(0).sum(0)
+        return counts, stored, out
+
+    table = torch.arange(1, 10, dtype=torch.int32).view(3, 3)
+    args = (
+        torch.arange(2),
+        table,
+        table.new_zeros(2, 2, 2),
+        table.new_zeros(2, 3, 3),
+        table.new_empty(2, 4),
+    )
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args), 4)
+    saved = helion.Config(block_sizes=[4])
+    result = _run_lane_kernel(update, (*args, None), tmp_path, monkeypatch, saved)
+    torch.testing.assert_close(result, expected)
+    assert result[0][:, 0, 0].tolist() == [2, 2]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_single_selected_index_resizes_values_and_predicates(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, table, counts, stored, out):
+        for r in hl.grid(flags.size(0)):
+            a = hl.full([5], 1.0)
+            b = hl.full([5], 1.0)
+            if flags[r, 0] != 0:
+                a = hl.full([8], 1.0)
+            if flags[r, 1] != 0:
+                b = hl.full([6], 1.0)
+            n = a.size(0)
+            idx = hl.full([(n + 1) % 3 + 2], 0, torch.int32)
+            hl.atomic_add(counts, [r, idx], hl.arange(2))
+            # Both 5 and 6 give two indices. The backing uses the
+            # upper bound 8 // 4 + 1, rounded to four lanes.
+            words = hl.full([b.size(0) // 4 + 1], 1, torch.int32)
+            i = hl.cumsum(words, 0, dtype=torch.int32) - 1
+            j = hl.arange(2)
+            hl.atomic_add(counts, [r, i], j + 1, extra_mask=j == 1)
+            # The leading singleton comes off after resizing the lanes.
+            row = j[None, :]
+            hl.store(stored, [r, i], row + 2, extra_mask=row == 0)
+            out[r] = hl.load(table, [i], extra_mask=j == 1).sum()
+        return counts, stored, out
+
+    flags = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=torch.int32)
+    args = (
+        flags,
+        torch.tensor([5, 7], dtype=torch.int32),
+        torch.zeros_like(flags),
+        torch.zeros_like(flags),
+        flags.new_empty(4),
+    )
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    result = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[0].tolist() == [[1, 2]] * 4
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+@pytest.mark.parametrize("literal_first", [True, False])
+@pytest.mark.parametrize(
+    "reassign, kind",
+    [(False, "literal"), (True, "literal"), (True, "singleton"), (True, "expand")],
+)
+def test_selected_index_keeps_saved_reduction_slot(
+    tmp_path, monkeypatch, literal_first, reassign, kind
+):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(
+        flags,
+        counts,
+        out,
+        block: hl.constexpr,
+        first: hl.constexpr,
+        branch: hl.constexpr,
+        index_kind: hl.constexpr,
+    ):
+        for t in hl.tile(3, block_size=block):
+            v = hl.full([7], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([8], 1.0)
+            i = hl.full([t.block_size + v.size(0) - 8, 1], 0, torch.int32)
+            # The old size read returned eight. A leading 9 - 8 let
+            # i supply the axis even though j now needs two lanes.
+            j = hl.full(
+                [2 if index_kind == "literal" else 9 - v.size(0), 1], 0, torch.int32
+            )
+            if index_kind == "expand":
+                # Expanding the old singleton supplied its own axis.
+                # The backing now has two lanes before the expand too.
+                j = j.expand(2, 1)
+            a = hl.atomic_add(counts, [t.id, 0, j, i], 1)
+            b = hl.atomic_add(counts, [t.id, 1, i, j], 1)
+            if branch:
+                if flags[t.id] != 0:
+                    a = a + 1
+                    b = b + 1
+            if first:
+                out[t.id] = (a + 1).sum(0).sum(0)
+            else:
+                out[t.id] = (b + 1).sum(0).sum(0)
+        return counts, out
+
+    flags = torch.arange(2, dtype=torch.int32)
+    args = flags, flags.new_zeros(2, 2, 2, 2), flags.new_empty(2)
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    options = literal_first, reassign, kind
+    expected = reference(*(arg.clone() for arg in args), 2, *options)
+    slots = [None] if literal_first and kind != "singleton" else []
+    saved = helion.Config(block_sizes=[2], reduction_loops=slots)
+    inputs = (*args, None, *options)
+    with cpu_render_target():
+        assert len(cpu_bind(update, inputs).config_spec.reduction_loops) == len(slots)
+    result = _run_lane_kernel(update, inputs, tmp_path, monkeypatch, saved)
+    torch.testing.assert_close(result, expected)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+@pytest.mark.parametrize("width", [2, 3])
+def test_expand_a_selected_singleton(tmp_path, monkeypatch, width):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def expand(flags, counts, out, n: hl.constexpr):
+        for r in hl.grid(flags.size(0)):
+            v = hl.full([9 - n], 1.0)
+            if flags[r] != 0:
+                v = hl.full([8], 1.0)
+            ones = hl.full([9 - v.size(0)], 1, torch.int32)
+            # Inactive scan lanes hold different values. Unmasking
+            # them without repeating the first word changes the index.
+            a = hl.cumsum(ones, 0, dtype=torch.int32)
+            j = a.expand(n)
+            hl.atomic_add(counts, [r, j], 1)
+            out[r, 0] = j.numel()
+            out[r, 1] = j.sum()
+            out[r, 2] = a.expand(2, -1).numel()
+            if flags[r] != 0:
+                # Only the singleton reaches this larger expansion.
+                out[r, 3] = a.expand(8).sum()
+            # expand_as receives the backing at dispatch, even when
+            # the requested length is one or a padded literal.
+            out[r, 4] = a.expand_as(ones).sum()
+            out[r, 5] = hl.full([1], 2).expand_as(v).numel()
+        return counts, out
+
+    flags = torch.arange(2, dtype=torch.int32)
+    args = flags, flags.new_zeros(2, width + 1), flags.new_zeros(2, 6)
+    reference = helion.kernel(expand.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args), width)
+    result = _run_lane_kernel(expand, (*args, width), tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[0][1, 1].item() == width
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_nested_index_keeps_the_inner_broadcast_axis(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, table, counts, out, block: hl.constexpr):
+        for t in hl.tile(3, block_size=block):
+            v = hl.full([7], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([8], 1.0)
+            i = hl.full([t.block_size + v.size(0) - 8, 1], 0, torch.int32)
+            j = hl.full([9 - v.size(0), 1], 0, torch.int32)
+            k = hl.full([2, 1], 0, torch.int32)
+            # Both lookups originally had i's axis, even though the
+            # second lookup now has a constant logical length of two.
+            a = hl.atomic_add(counts, [t.id, 0, table[i, j], j], 1)
+            b = hl.atomic_add(counts, [t.id, 1, table[i, k], k], 1)
+            out[t.id, 0] = (a + 1).sum(0).sum(0)
+            out[t.id, 1] = (b + 1).sum(0).sum(0)
+        return counts, out
+
+    flags = torch.arange(2, dtype=torch.int32)
+    args = (
+        flags,
+        flags.new_zeros(2, 2),
+        flags.new_zeros(2, 2, 2, 2),
+        flags.new_empty(2, 2),
+    )
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args), 2)
+    inputs = (*args, None)
+    with cpu_render_target():
+        assert not cpu_bind(update, inputs).config_spec.reduction_loops
+    result = _run_lane_kernel(
+        update, inputs, tmp_path, monkeypatch, helion.Config(block_sizes=[2])
+    )
+    torch.testing.assert_close(result, expected)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_constant_selected_offset_keeps_its_reduction_slot(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(flags, counts, out, block: hl.constexpr):
+        for t in hl.tile(13, block_size=block):
+            v = hl.full([5], 1.0)
+            w = hl.full([5], 1.0)
+            if flags[t.id, 0] != 0:
+                v = hl.full([8], 1.0)
+            if flags[t.id, 1] != 0:
+                w = hl.full([8], 1.0)
+            # All four paths give BLOCK - 2, the original reduction dim.
+            offset = (v.size(0) + w.size(0) + 2) % 3 - 2
+            idx = hl.full([t.block_size + offset], 0, torch.int32)
+            old = hl.atomic_add(counts, [t.id, idx], hl.full([2], 1, torch.int32))
+            out[t.id] = (old + 1).sum()
+        return counts, out
+
+    flags = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=torch.int32)
+    args = flags, flags.new_zeros(4, 2), flags.new_empty(4)
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args), 4)
+    saved = helion.Config(block_sizes=[4], reduction_loops=[None])
+    result = _run_lane_kernel(update, (*args, None), tmp_path, monkeypatch, saved)
+    torch.testing.assert_close(result, expected)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+@pytest.mark.parametrize("offset, gather", [(8, False), (6, False), (6, True)])
+def test_decreasing_factory_preserves_saved_reduction_slots(
+    tmp_path, monkeypatch, offset, gather
+):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(
+        flags,
+        out,
+        rows,
+        sums,
+        x,
+        indices,
+        aux,
+        block: hl.constexpr,
+        c: hl.constexpr,
+        use_gather: hl.constexpr,
+    ):
+        for t in hl.tile(5, block_size=block):
+            v = hl.full([5 if c == 8 else 6], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([8], 1.0)
+            a = hl.full([t.block_size + c - v.size(0)], 1.0)
+            out[t.id] = a.sum()
+            if use_gather:
+                # Gathering along BLOCK never prevented a loop over BLOCK - 2.
+                aux[t] = torch.gather(x[t], 0, indices[t])
+        for r in hl.grid(rows.size(0)):
+            sums[r] = rows[r, :].sum()
+        return out, sums, aux
+
+    rows = torch.arange(512, dtype=torch.float32).reshape(2, 256)
+    x = torch.arange(5, dtype=torch.float32)
+    args = (
+        torch.arange(2),
+        rows.new_empty(2),
+        rows,
+        rows.new_empty(2),
+        x,
+        torch.zeros(5, dtype=torch.long),
+        torch.zeros_like(x),
+        None,
+        offset,
+        gather,
+    )
+    # The factory used to read v's backing width of eight. BLOCK had
+    # no slot and BLOCK - 2 had one after the full slice of rows.
+    slots = [32] if offset == 8 else [32, None]
+    saved = helion.Config(block_sizes=[4], reduction_loops=slots)
+    with cpu_render_target():
+        spec = cpu_bind(sizes, args).config_spec
+        assert len(spec.reduction_loops) == len(slots)
+        assert spec.normalized_config(saved).reduction_loops == slots
+    out, sums, aux = _run_lane_kernel(sizes, args, tmp_path, monkeypatch, saved)
+    assert out.tolist() == ([7, 1] if offset == 8 else [4, 2])
+    torch.testing.assert_close(sums, rows.sum(1))
+    if gather:
+        assert aux.tolist() == [0, 0, 0, 0, 4]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_gather_reduces_the_index_extent_without_a_scan(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(x, indices, out, counts):
+        for t in hl.tile(5, block_size=4):
+            idx = hl.full([t.block_size], 0, torch.int64)
+            wide = torch.gather(x[t], 0, idx)
+            live = torch.gather(x[t], 0, indices[t])
+            out[t.id, 0] = wide.sum()
+            out[t.id, 1] = live.sum()
+            out[t.id, 2] = (wide + live).sum()
+            j = hl.full([1], 0, torch.int64)
+            out[t.id, 3] = torch.gather(x[t], 0, j.expand(t.block_size)).sum()
+            out[t.id, 4] = torch.gather(x[t], 0, j.expand_as(indices[t])).sum()
+            k = hl.arange(t.block_size).long() * 0
+            out[t.id, 5] = torch.gather(x[t], 0, k).sum()
+            hl.atomic_add(counts, [t.id, torch.gather(indices[t], 0, k)], 1)
+            for r in hl.grid(2):
+                chosen = wide
+                if r == 1:
+                    chosen = live
+                out[t.id, 6 + r] = chosen.sum()
+        return out, counts
+
+    args = (
+        torch.ones(5),
+        torch.zeros(5, dtype=torch.long),
+        torch.empty(2, 8),
+        torch.zeros(2, 1, dtype=torch.int32),
+    )
+    reference = helion.kernel(sizes.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    result = _run_lane_kernel(sizes, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[0][1].tolist() == [4, 1, 8, 4, 1, 4, 4, 1]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_gather_keeps_the_selected_index_length_and_slot(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(flags, x, out, block: hl.constexpr):
+        for t in hl.tile(5, block_size=block):
+            v = hl.full([6], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([8], 1.0)
+            idx = hl.full([t.block_size + 6 - v.size(0)], 0, torch.int64)
+            values = torch.gather(x[t], 0, idx)
+            out[t.id, 0] = values.sum()
+            out[t.id, 1] = values.numel()
+        return out
+
+    # The last tile has one input word and four indices reading that word.
+    args = torch.tensor([1, 0]), torch.ones(5), torch.empty(2, 2), None
+    saved = helion.Config(block_sizes=[4], reduction_loops=[None])
+    out = _run_lane_kernel(sizes, args, tmp_path, monkeypatch, saved)
+    assert out.tolist() == [[2, 2], [4, 4]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_factory_with_a_shared_backing_keeps_its_slot(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(flags, out, block: hl.constexpr):
+        for t in hl.tile(5, block_size=block):
+            v = hl.full([5], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([8], 1.0)
+            # Both upper bounds are BLOCK + 4. Only b had this width
+            # before the change. The other was the tile itself.
+            n = v.size(0)
+            a = hl.full([t.block_size + 4 * ((8 - n) // 3)], 1.0)
+            b = hl.full([t.block_size + 4 * ((n - 5) // 3)], 1.0)
+            out[t.id, 0] = a.sum()
+            out[t.id, 1] = b.sum()
+        return out
+
+    args = torch.arange(2), torch.empty(2, 2), None
+    saved = helion.Config(block_sizes=[4], reduction_loops=[None])
+    out = _run_lane_kernel(sizes, args, tmp_path, monkeypatch, saved)
+    assert out.tolist() == [[8, 4], [1, 8]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_fixed_factory_on_a_shared_rounded_backing(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(flags, out, counts, block: hl.constexpr):
+        for t in hl.tile(5, block_size=block):
+            # Both factory APIs use the same eight-lane allocation width,
+            # even for a factory traced before the selected size.
+            b = torch.ones([t.block_size + 3], device=flags.device)
+            v = hl.full([5], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([8], 1.0)
+            a = hl.full([t.block_size + 8 - v.size(0)], 1.0)
+            fixed = hl.full([t.block_size + 3], 1.0)
+            out[t.id, 0] = a.sum()
+            out[t.id, 1] = fixed.sum()
+            out[t.id, 2] = b.mean()
+            out[t.id, 3] = hl.cumsum(fixed, 0).sum()
+            idx = hl.full([t.block_size + 3], 0, torch.int32)
+            hl.atomic_add(counts, [t.id, idx], 1)
+        return out, counts
+
+    args = (
+        torch.arange(2),
+        torch.empty(2, 4),
+        torch.zeros(2, 1, dtype=torch.int32),
+        None,
+    )
+    out, counts = _run_lane_kernel(
+        sizes, args, tmp_path, monkeypatch, helion.Config(block_sizes=[4])
+    )
+    assert out.tolist() == [[7, 7, 1, 28], [1, 7, 1, 28]]
+    assert counts.tolist() == [[7], [7]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_configured_sum_rounds_the_factory_and_mask_together(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(x, flags, out):
+        for t in hl.tile(x.size(0)):
+            v = hl.full([5], 1.0)
+            if flags[t.id] != 0:
+                v = hl.full([8], 1.0)
+            w = hl.full([12 + t.block_size - v.size(0)], 2.0)
+            out[t.id, 0] = w.mean()
+            out[t.id, 1] = w.sum()
+            out[t.id, 2] = w.numel()
+            # Here the upper bound simplifies to the block symbol. The
+            # actual size can still be one, even in a complete tile.
+            a = hl.full([5 + t.block_size - v.size(0)], 1.0)
+            b = hl.full([t.block_size], 1.0)
+            out[t.id, 3] = a.sum()
+            out[t.id, 4] = (a + b).numel()
+            widened = hl.cumsum(a, 0) + b
+            out[t.id, 5] = widened.sum()
+            rows = hl.full([5 + t.block_size - v.size(0), 2], 1.0)
+            scan = hl.associative_scan(_add_slice_length, rows, 1)
+            out[t.id, 6] = scan.amax(1).amax(0)
+            out[t.id, 7] = widened.mean()
+            out[t.id, 8] = (hl.cumsum(hl.full([1], 1.0), 0) + b).sum()
+        return out
+
+    args = (torch.arange(9), torch.tensor([0, 1, 1]), torch.empty(3, 9))
+    out = _run_lane_kernel(
+        sizes, args, tmp_path, monkeypatch, helion.Config(block_sizes=[4])
+    )
+    assert out.tolist() == [
+        [2, 22, 11, 4, 4, 14, 6, 3.5, 8],
+        [2, 16, 8, 1, 4, 8, 3, 2, 8],
+        [2, 16, 8, 1, 4, 2, 3, 2, 2],
+    ]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_block_and_scan_have_distinct_reduction_masks(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def stats(x, flags, out):
+        for i in hl.tile(x.size(0), block_size=4):
+            for j in hl.grid(flags.size(0)):
+                v = hl.full([8], 1.0)
+                if flags[j] != 0:
+                    v = hl.full([6], 1.0)
+                a = hl.full([i.block_size + 6 - v.size(0)], 1.0)
+                b = hl.cumsum(a, 0)
+                out[i.id, j, 0] = a.sum()
+                out[i.id, j, 1] = a.mean()
+                out[i.id, j, 2] = b.sum()
+                out[i.id, j, 3] = b.mean()
+                out[i.id, j, 4] = b.var(correction=0)
+        return out
+
+    args = (torch.arange(5), torch.arange(2), torch.empty(2, 2, 5))
+    result = _run_lane_kernel(stats, args, tmp_path, monkeypatch)
+    # A reduction clips the original block on the tail. A two-element
+    # factory owns an independent axis, as does the result of the scan.
+    assert result.tolist() == [
+        [[2, 1, 3, 1.5, 0.25], [4, 1, 10, 2.5, 1.25]],
+        [[2, 1, 3, 1.5, 0.25], [1, 1, 10, 2.5, 1.25]],
+    ]
+    reference = helion.kernel(stats.fn, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(result, reference(*args[:2], torch.empty_like(result)))
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_branch_selects_scan_reduction_mask(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def stats(x, flags, out):
+        for t in hl.tile(5, block_size=4):
+            for r in hl.grid(flags.size(0)):
+                p = hl.cumsum(hl.full([t.block_size], 1.0), 0)
+                total = p.sum()
+                q = hl.cumsum(hl.full([t.block_size], 2.0), 0)
+                live = hl.cumsum(x[t], 0, reverse=True)
+                if flags[r] != 0:
+                    p = hl.full([t.block_size], 2.0)
+                    q = x[t]
+                    live = hl.full([t], 3.0)
+                # Both arms of p have block width. Only the original
+                # factory takes the tile mask. q also changes width.
+                out[t.id, r, 0] = p.sum() - total
+                out[t.id, r, 1] = p.mean()
+                out[t.id, r, 2] = p.var(correction=0)
+                out[t.id, r, 3] = hl.reduce(torch.add, p, 0, other=0.0)
+                out[t.id, r, 4] = q.sum()
+                out[t.id, r, 5] = q.mean()
+                out[t.id, r, 6] = (p + x[t]).sum()
+                out[t.id, r, 7] = (p * x[t]).sum()
+                # The short scan broadcasts. A live factory already
+                # has values in all its lanes and keeps its mask.
+                out[t.id, r, 8] = (p + live).sum()
+                out[t.id, r, 9] = (p * live).sum()
+        return out
+
+    args = (
+        torch.arange(1, 6, dtype=torch.float32),
+        torch.arange(2),
+        torch.empty(2, 2, 10),
+    )
+    reference = helion.kernel(stats.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    result = _run_lane_kernel(stats, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[1, :, 0].tolist() == [0, -8]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_selected_load_beside_a_scan_in_an_index(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(x, flags, counts, table, out):
+        for t in hl.tile(5, block_size=4):
+            for r in hl.grid(flags.size(0)):
+                p = hl.cumsum(
+                    hl.full([t.block_size], 1, torch.int32), 0, dtype=torch.int32
+                )
+                q = hl.full([t.block_size], 0, torch.int32)
+                if flags[r, 0] != 0:
+                    q = x[t]
+                hl.atomic_add(counts, [t.id, r, 0, p + q], 1)
+                hl.atomic_add(counts, [t.id, r, 1, p + q], x[t] + 1)
+                # A factory keeps its own reduction mask. A live scan
+                # broadcasts its singleton and has no tile origin.
+                if flags[r, 1] == 1:
+                    p = hl.full([t.block_size], 2, torch.int32)
+                elif flags[r, 1] == 2:
+                    p = hl.cumsum(x[t], 0, dtype=torch.int32)
+                idx = p + q
+                if flags[r, 2] != 0:
+                    idx = p * q
+                hl.atomic_add(counts, [t.id, r, 2, idx], 1)
+                out[t.id, r] = table[idx].sum()
+        return counts, out
+
+    flags = torch.tensor(
+        [[1, 0, 0], [1, 0, 1], [0, 1, 0], [1, 1, 0], [0, 2, 1], [1, 2, 0]],
+        dtype=torch.int32,
+    )
+    args = (
+        flags.new_ones(5),
+        flags,
+        flags.new_zeros(2, 6, 3, 6),
+        torch.arange(6, dtype=torch.int32),
+        flags.new_empty(2, 6),
+    )
+    reference = helion.kernel(update.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    result = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[0][1, 0, 0].tolist() == [0, 0, 2, 1, 1, 0]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_loop_carries_scan_mask_into_indirect_loads(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def stats(x, flags, table, out):
+        for t in hl.tile(x.size(0), block_size=4):
+            p = hl.cumsum(hl.full([t.block_size], 1, torch.int32), 0, dtype=torch.int32)
+            for r in hl.grid(flags.size(0)):
+                out[t.id, r, 0] = p.sum()
+                if flags[r] == 1:
+                    p = hl.full([t.block_size], 2, torch.int32)
+                elif flags[r] == 2:
+                    p = hl.cumsum(
+                        hl.full([t.block_size], 1, torch.int32), 0, dtype=torch.int32
+                    )
+                # p always addresses a block. The sum can clip the
+                # result, and p + x[t] can clip the address too.
+                out[t.id, r, 1] = table[p].sum()
+                out[t.id, r, 2] = table[p + x[t]].sum()
+                out[t.id, r, 3] = table[p * x[t]].sum()
+            out[t.id, 0, 4] = p.sum()
+        return out
+
+    x = torch.ones(5, dtype=torch.int32)
+    args = x, torch.tensor([0, 1, 0, 2]), torch.arange(6), x.new_zeros(2, 4, 5)
+    reference = helion.kernel(stats.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*(arg.clone() for arg in args))
+    result = _run_lane_kernel(stats, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[1, :, 0].tolist() == [10, 10, 2, 2]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_captured_block_scan_reduces_all_lanes(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def stats(x, out):
+        for t in hl.tile(5, block_size=4):
+            block = hl.full([t.block_size], 1.0)
+            p = hl.cumsum(block, 0)
+            live = hl.cumsum(x[t], 0)
+            carry = p
+            total = p.sum()
+            for j in hl.grid(2):
+                out[t.id, j, 0] = (p + j).sum() - total
+                out[t.id, j, 1] = (p + j).mean()
+                out[t.id, j, 2] = (p + j).var(correction=0)
+                out[t.id, j, 3] = (live + j).sum()
+                out[t.id, j, 4] = (p * block + j).sum()
+                if j == 1:
+                    out[t.id, j, 5] = p.sum()
+                # A literal of the same width has no tile mask.
+                out[t.id, j, 6] = (p * hl.full([4], 1.0) + j).sum()
+                out[t.id, j, 7] = carry.sum()
+                carry = carry + 1
+            out[t.id, 0, 8] = carry.sum()
+        return out
+
+    args = (torch.ones(5), torch.zeros(2, 2, 9))
+    reference = helion.kernel(stats.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(args[0], torch.zeros_like(args[1]))
+    result = _run_lane_kernel(stats, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    assert result[1, :, 0].tolist() == [0, 4]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_block_scan_combined_with_a_live_tile(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def stats(x, table, out):
+        for t in hl.tile(x.size(0), block_size=4):
+            p = hl.cumsum(hl.full([t.block_size], 1.0), 0)
+            b = x[t]
+            q = hl.cumsum(b, 0)
+            out[t.id, 0] = (p + b).sum()
+            out[t.id, 1] = (p + b).sum() - p.sum()
+            out[t.id, 2] = (p * b).sum()
+            out[t.id, 3] = (p + q).sum()
+            out[t.id, 4] = (q * p).sum()
+            out[t.id, 5] = (b + p).mean()
+            out[t.id, 6] = (b + p).var(correction=0)
+            out[t.id, 7] = (p + (b + 1)).sum()
+            # A reverse scan has different words outside the prefix.
+            suffix = hl.cumsum(b, 0, reverse=True)
+            out[t.id, 8] = (suffix + p).sum()
+            for j in hl.grid(2):
+                out[t.id, 9 + j] = ((suffix + j) * p).mean()
+            # A factory retains its values in the hidden lanes even
+            # when scanning the same live view would use just one.
+            ones = hl.full([t], 1.0)
+            out[t.id, 11] = (p + (ones + b)).sum()
+            out[t.id, 12] = (p * hl.cumsum(ones, 0, reverse=True)).sum()
+            out[t.id, 13] = table[(p + b).int()].sum()
+            out[t.id, 14] = table[(p * b).int()].sum()
+            out[t.id, 15] = table[(p * q).int()].sum()
+        return out
+
+    args = (torch.ones(5), torch.arange(17, dtype=torch.float32), torch.empty(2, 16))
+    reference = helion.kernel(stats.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(*args[:2], torch.empty_like(args[2]))
+    result = _run_lane_kernel(stats, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+    # The load supplies a zero in each missing lane. Its scan stacks
+    # a fresh singleton axis and broadcasts instead.
+    assert result[-1, :5].tolist() == [11, 1, 1, 14, 10]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_block_scan_keeps_the_axes_of_its_slices(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def stats(x, out):
+        for i, j in hl.tile(x.size(), block_size=[4, 4]):
+            p = hl.cumsum(hl.full([i.block_size, j.block_size], 1.0), 0)
+            b = x[i, j]
+            q = hl.cumsum(b, 0, reverse=True)
+            out[i.id, j.id, 0] = (p + b).sum(0).sum(0)
+            out[i.id, j.id, 1] = (p * b).sum(0).sum(0)
+            out[i.id, j.id, 2] = (p + q).sum(0).sum(0)
+            out[i.id, j.id, 3] = (p * q).sum(0).sum(0)
+            out[i.id, j.id, 4] = (p + b).mean(0).sum(0)
+            out[i.id, j.id, 5] = (p + b).var(0, correction=0).sum(0)
+        return out
+
+    args = (torch.ones(5, 5), torch.empty(2, 2, 6))
+    reference = helion.kernel(stats.fn, ref_mode=helion.RefMode.EAGER)
+    expected = reference(args[0], torch.empty_like(args[1]))
+    result = _run_lane_kernel(stats, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(result, expected)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_factory_takes_a_selected_length_times_a_block(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(x, flags, out):
+        for t in hl.tile(x.size(0), block_size=4):
+            v = hl.full([5], 1.0, torch.float32)
+            if flags[t.id] != 0:
+                v = hl.full([8], 2.0, torch.float32)
+            w = hl.full([v.size(0) * t.block_size], 2.0, torch.float32)
+            out[t.id, 0] = w.sum()
+            out[t.id, 1] = w.mean()
+            out[t.id, 2] = w.numel()
+            extra = torch.ones((v.size(0) + 2 * t.block_size,), device=v.device)
+            out[t.id, 3] = extra.numel()
+        return out
+
+    args = (torch.arange(8), torch.arange(2), torch.zeros(2, 4))
+    # Older configs rolled the reduction by default. Keep its slot,
+    # with the same normalization as a literal padded range.
+    saved = helion.Config(reduction_loops=[4096], reduction_fusion=False)
+    out = _run_lane_kernel(sizes, args, tmp_path, monkeypatch, saved)
+    assert out.tolist() == [[40, 2, 20, 13], [64, 2, 32, 16]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_flattened_live_width_reduction(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def reduce(x, flags, custom, total, mean, short):
+        for i, j in hl.tile([x.size(0), x.size(1)]):
+            for r in hl.grid(flags.size(0)):
+                v = hl.full([5], 1.0, torch.float32)
+                if flags[r] != 0:
+                    v = hl.full([8], 2.0, torch.float32)
+                row = x[i, j, :] * v[None, None, :]
+                custom[r, i, j] = hl.reduce(torch.add, row, dim=-1, other=0.0)
+                total[r, i, j] = row.sum(-1)
+                mean[r, i, j] = row.mean(-1)
+            fixed = hl.full([5], 1.0, torch.float32)
+            short[i, j] = (x[i, j, :] * fixed[None, None, :]).sum(-1)
+        return custom, total, mean, short
+
+    # Broadcast one column against both logical widths. The two tile
+    # axes share one physical dimension in all four reductions.
+    x = torch.arange(16.0).reshape(4, 4, 1)
+    args = (
+        x,
+        torch.arange(2),
+        *(torch.empty(2, 4, 4) for _ in range(3)),
+        torch.empty(4, 4),
+    )
+    custom, total, mean, short = _run_lane_kernel(
+        reduce, args, tmp_path, monkeypatch, _FLATTENED
+    )
+    rows = x.squeeze(-1)
+    expected = torch.stack([rows * 5, rows * 16])
+    torch.testing.assert_close(custom, expected)
+    torch.testing.assert_close(total, expected)
+    torch.testing.assert_close(mean, torch.stack([rows, rows * 2]))
+    torch.testing.assert_close(short, rows * 5)
+
+
+def _narrow_after_or(a, b):
+    v = a | b
+    # This second byte cast aliases on a singleton slice only.
+    return (v.byte() | v.squeeze(0)).byte().int()
+
+
+def _or_with_squeezed_int(a, b):
+    v = a | b
+    return (v.byte() | v.squeeze(0)).int()
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+@pytest.mark.parametrize("rows", [1, 3])
+def test_scan_squeeze_promotes_by_live_slice(tmp_path, monkeypatch, rows):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, y, z, narrow):
+        for i in hl.tile(x.size(0), block_size=2):
+            v = x[i, :]
+            y[i, :] = hl.associative_scan(_or_with_squeezed_int, v, 1)
+            z[i, :] = hl.associative_scan(_where_with_vector_int, v, 1)
+            narrow[i, :] = hl.associative_scan(_narrow_after_or, v, 1)
+        return y, z, narrow
+
+    x = torch.tensor([[256, 1]] * rows, dtype=torch.int32)
+    args = (x, *(torch.empty_like(x) for _ in range(3)))
+    y, z, narrow = _run_lane_kernel(scan, args, tmp_path, monkeypatch)
+    expected = [[256, 257]] * (rows - 1) + [[256, 1]]
+    assert y.tolist() == z.tolist() == expected
+    assert narrow.tolist() == x.tolist()
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_singleton_tail_broadcasts_to_indexed_writes(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(x, counts, old_sizes, data, partial):
+        for t in hl.tile(5, block_size=4):
+            idx = hl.full([4], 0, torch.int32)
+            values = x[t] + 1
+            old = hl.atomic_add(counts, [idx], values)
+            old_sizes[t.id] = old.numel()
+            hl.atomic_add(counts, [idx + 1], values, extra_mask=hl.arange(4) % 2 == 0)
+            hl.atomic_add(counts, [idx + 2], values, extra_mask=x[t] > 0)
+            hl.store(data, [t.id, hl.arange(4)], values)
+            block = hl.full([t.block_size], 3, torch.int32)
+            hl.atomic_add(counts, [block], values)
+            hl.atomic_add(partial, [t], values)
+        return counts, old_sizes, data, partial
+
+    x = torch.tensor([0, 0, 0, 0, 7], dtype=torch.int32)
+    args = (
+        x,
+        x.new_zeros(4),
+        x.new_zeros(2),
+        x.new_zeros(2, 4),
+        x.new_zeros(5),
+    )
+    counts, sizes, data, partial = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    assert counts.tolist() == [36, 18, 32, 36]
+    assert sizes.tolist() == [4, 4]
+    assert data.tolist() == [[1] * 4, [8] * 4]
+    torch.testing.assert_close(partial, x + 1)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_factory_and_stack_indexed_effects(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(x, counts, table, out):
+        for r in hl.grid(x.size(0)):
+            idx = hl.full([3], 0, torch.int32)
+            old = hl.atomic_add(counts, [r, idx], 1)
+            v = x[r]
+            derived = idx + v
+            hl.atomic_add(counts, [r, derived + 1], 1)
+            i = torch.stack((v, v, v))
+            _unused = hl.atomic_add(counts, [r, i + 2], 1)
+            hl.atomic_add(counts, [r, i + 3], 1)
+            prev = hl.atomic_add(counts, [r, i + 4], 0)
+            if old.numel() == 3:
+                out[r, 0] = old.numel()
+            else:
+                out[r, 0] = -1
+            out[r, 1] = old.size(0) - derived.numel()
+            out[r, 2] = prev.amin()
+            out[r, 3] = (old.reshape(old.numel()) + 1).sum()
+            out[r, 4] = hl.load(table, [r, i]).sum()
+            hl.store(table, [r, i], 7)
+            for _ in hl.grid(1):
+                out[r, 5] = prev.shape[0]
+                out[r, 6] = len(derived)
+            out[r, 7] = old.view(1, old.size(0)).squeeze(0).amin()
+        return counts, table, out
+
+    args = (
+        torch.zeros(2, dtype=torch.int32),
+        torch.full((2, 5), 7, dtype=torch.int32),
+        torch.full((2, 1), 5, dtype=torch.int32),
+        torch.zeros(2, 8, dtype=torch.int32),
+    )
+    counts, table, out = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    assert counts.tolist() == [[10, 10, 10, 10, 7]] * 2
+    assert table.tolist() == [[7]] * 2
+    assert out.tolist() == [[3, 0, 7, 27, 15, 3, 3, 7]] * 2
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_multidimensional_atomic_keeps_surviving_axes(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(counts, out):
+        for r in hl.grid(counts.size(0)):
+            index = torch.zeros([3, 5], device=counts.device, dtype=torch.int32)
+            old = hl.atomic_add(counts, [r, index], 1)
+            out[r, 0] = old.numel()
+            out[r, 1] = old.amin(1).amin(0)
+            out[r, 2] = old.sum(1).sum(0)
+        return counts, out
+
+    args = (
+        torch.full((2, 2), 7, dtype=torch.int32),
+        torch.zeros(2, 3, dtype=torch.int32),
+    )
+    counts, out = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    assert counts.tolist() == [[22, 7]] * 2
+    assert out.tolist() == [[15, 7, sum(range(7, 22))]] * 2
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_statistics_count_the_lanes_of_the_taken_branch(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def stats(x, out):
+        for r in hl.grid(x.size(0)):
+            v = hl.full([5], 2.0, torch.float32)
+            if x[r, 0] == 0:
+                v = hl.full([8], 3.0, torch.float32)
+            out[r, 0] = v.mean()
+            variance, mean = torch.var_mean(v)
+            out[r, 1] = mean
+            out[r, 2] = variance
+            out[r, 3] = hl.reduce(torch.add, v, dim=0, other=0.0)
+            out[r, 4] = v.view(v.size(0), -1).numel() - 8
+        return out
+
+    args = (torch.tensor([[1.0], [0.0]]), torch.empty(2, 5))
+    out = _run_lane_kernel(stats, args, tmp_path, monkeypatch)
+    torch.testing.assert_close(
+        out, torch.tensor([[2.0, 2.0, 0.0, 10.0, -3.0], [3.0, 3.0, 0.0, 24.0, 0.0]])
+    )
+
+
+def _factory_counts(v):
+    return v.nelement() + v.shape[0] + len(v) + int(v.numel())
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_factory_size_spellings(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(x, out):
+        for r in hl.grid(x.size(0)):
+            v = hl.zeros([3], dtype=x.dtype)
+            # The type pass can fold these tests before device tracing.
+            if v.nelement() == 3:
+                out[r, 0] = getattr(v, "shape")[0]  # noqa: B009
+            else:
+                out[r, 0] = -1
+            if getattr(v, "shape", ())[0] == 3:
+                out[r, 1] = v.nelement()
+            else:
+                out[r, 1] = -1
+
+            # Both lengths use four lanes. A concrete ATen size query
+            # must not specialize the symbol shared by the other reads.
+            if x[r] != 0:
+                v = hl.zeros([4], dtype=x.dtype)
+            count = getattr(v, "nelement", None)
+            out[r, 2] = count()
+            out[r, 3] = torch.Tensor.nelement(v)
+            out[r, 4] = torch.numel(input=v)
+            out[r, 5] = getattr(v, "size")(0)  # noqa: B009
+            out[r, 6] = v.__len__()
+            out[r, 7] = v.nbytes
+            out[r, 8] = torch.ops.aten.size.int(self=v, dim=0)
+            out[r, 9] = torch.ops.aten.numel.default(v)
+            out[r, 10] = _factory_counts(v)
+        return out
+
+    x = torch.arange(2, dtype=torch.int32)
+    out = _run_lane_kernel(sizes, (x, x.new_zeros(2, 11)), tmp_path, monkeypatch)
+    assert out.tolist() == [[3, 3, *([n] * 5), 4 * n, n, n, 4 * n] for n in (3, 4)]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_a_view_of_a_factory_has_its_declared_shape_at_both_passes(
+    tmp_path, monkeypatch
+):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(out):
+        for r in hl.grid(out.size(0)):
+            v = hl.zeros([3], dtype=torch.float32)
+            if v[:, None].size(0) == 3:
+                out[r, 0] = 1
+            else:
+                out[r, 0] = 2
+            u = hl.zeros([1, 5], dtype=torch.float32)
+            out[r, 1] = u.expand(3, -1).numel()
+            out[r, 2] = v.unsqueeze(0).permute(1, 0).size(0)
+            out[r, 3] = torch.stack((v, v), dim=1).numel()
+            out[r, 4] = v.view(v.size(0), -1).numel()
+            out[r, 5] = (u.expand(3, -1) + 1).mean(0).sum()
+            out[r, 6] = (v.reshape(-1, v.size(0)) + 1).sum(1).sum(0)
+        return out
+
+    out = _run_lane_kernel(sizes, (torch.empty(2, 7),), tmp_path, monkeypatch)
+    torch.testing.assert_close(
+        out, torch.tensor([[1.0, 15.0, 3.0, 6.0, 3.0, 5.0, 3.0]] * 2)
+    )
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_expanded_index_masks_the_new_axis(tmp_path, monkeypatch):
+    # No reduction over 3 here. Its reduction block would hide a missing mask.
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(counts, sizes):
+        for r in hl.grid(counts.size(0)):
+            idx = hl.full([1], 0, torch.int32).expand(3)
+            old = hl.atomic_add(counts, [r, idx], 1)
+            sizes[r] = old.numel()
+        return counts, sizes
+
+    args = (torch.zeros(2, 2, dtype=torch.int32), torch.zeros(2, dtype=torch.int32))
+    counts, sizes = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    assert counts.tolist() == [[3, 0]] * 2
+    assert sizes.tolist() == [3, 3]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_full_block_scan_and_tile_range_on_a_singleton_tail(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, out, partial):
+        for t in hl.tile(x.size(0), block_size=4):
+            ones = hl.full([t.block_size], 1, torch.int32)
+            hl.store(out, [t.id, hl.arange(4)], hl.cumsum(ones, 0))
+            # As an index this range still takes the tile's mask.
+            idx = t.begin + hl.arange(t.block_size)
+            hl.store(partial, [0, idx], x[t] + 1)
+            hl.store(partial, [1, idx + ones - 1], x[t] + 1)
+        return out, partial
+
+    args = (
+        torch.arange(5),
+        torch.empty(2, 4, dtype=torch.int64),
+        torch.full((2, 8), -7),
+    )
+    out, partial = _run_lane_kernel(scan, args, tmp_path, monkeypatch)
+    assert out.tolist() == [[1, 2, 3, 4]] * 2
+    assert partial.tolist() == [[1, 2, 3, 4, 5, -7, -7, -7]] * 2
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+@pytest.mark.parametrize("columns", [1, 6])
+def test_a_whole_singleton_tile_stores_to_every_column(tmp_path, monkeypatch, columns):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def store(r, v, simple, indexed, repeated):
+        for t in hl.tile(r.size(0), block_size=8):
+            c = r[t]
+            a = hl.arange(simple.size(1))
+            hl.store(simple, [0, a], v[t])
+            hl.store(indexed, [c, a], v[t])
+            hl.store(repeated, [c, c, a], v[t])
+        return simple, indexed, repeated
+
+    args = (
+        torch.tensor([0]),
+        torch.tensor([7.0]),
+        torch.zeros(1, columns),
+        torch.zeros(1, columns),
+        torch.zeros(1, 1, columns),
+    )
+    for out in _run_lane_kernel(store, args, tmp_path, monkeypatch):
+        torch.testing.assert_close(out, torch.full_like(out, 7.0))
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_reductions_keep_the_remaining_logical_shape(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def stats(out):
+        for r in hl.grid(out.size(0)):
+            v = hl.full([3, 5], 1.0, torch.float32)
+            if v.sum(1).numel() == 3:
+                out[r, 0] = v.sum(1).numel()
+            else:
+                out[r, 0] = -1
+            out[r, 1] = v.mean(-1).sum()
+            out[r, 2] = v.sum(1, keepdim=True).size(0)
+            out[r, 3] = hl.reduce(torch.add, v, dim=1, other=0.0).numel()
+            out[r, 4] = torch.var_mean(v, dim=1)[1].sum()
+            out[r, 5] = v.reshape(-1, v.size(1)).numel()
+        return out
+
+    out = _run_lane_kernel(stats, (torch.empty(2, 6),), tmp_path, monkeypatch)
+    assert out.tolist() == [[3.0, 3.0, 3.0, 3.0, 3.0, 15.0]] * 2
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_multiple_branch_outputs_feed_a_scan_and_an_index(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(x, out, counts):
+        for r in hl.grid(x.size(0)):
+            a = hl.full([5], 1, torch.int32)
+            b = hl.full([5], 2, torch.int32)
+            if x[r] == 0:
+                a = hl.full([8], 2, torch.int32)
+                b = hl.full([8], 3, torch.int32)
+            v = a + b
+            suffix = hl.cumsum(v, 0, reverse=True, dtype=torch.int32)
+            old = hl.atomic_add(counts, [r, v], 1)
+            out[r, 0] = suffix.sum()
+            if old.numel() == 5:
+                out[r, 1] = -old.numel()
+            else:
+                out[r, 1] = old.numel()
+            for _ in hl.grid(1):
+                out[r, 2] = v.numel()
+                out[r, 3] = v.sum()
+                out[r, 4] = v.float().mean()
+        return out, counts
+
+    args = (torch.arange(2), torch.zeros(2, 5), torch.zeros(2, 6, dtype=torch.int32))
+    out, counts = _run_lane_kernel(update, args, tmp_path, monkeypatch)
+    assert out.tolist() == [[180.0, 8.0, 8.0, 40.0, 5.0], [45.0, -5.0, 5.0, 15.0, 3.0]]
+    assert counts.tolist() == [[0, 0, 0, 0, 0, 8], [0, 0, 0, 5, 0, 0]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_a_loop_carries_the_live_size_even_with_zero_trips(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(steps, out):
+        for r in hl.grid(steps.size(0)):
+            v = hl.full([5], 1, torch.int32)
+            for i in hl.grid(steps[r]):
+                out[r, i, 0] = v.view(v.numel(), -1).numel()
+                out[r, i, 1] = v.sum()
+                out[r, i, 2] = v.float().mean()
+                v = hl.full([8], 2, torch.int32)
+            out[r, 2, 0] = v.size(0)
+            out[r, 2, 1] = v.sum()
+            out[r, 2, 2] = v.float().mean()
+            other = torch.zeros((3, v.size(0)), device=v.device)
+            out[r, 3, 0] = other.numel()
+            out[r, 3, 1] = (other + 1).sum(1).sum(0)
+            out[r, 3, 2] = other.size(1)
+        return out
+
+    args = (torch.arange(3), torch.zeros(3, 4, 3))
+    out = _run_lane_kernel(sizes, args, tmp_path, monkeypatch)
+    empty, short, full = [0.0, 0.0, 0.0], [5.0, 5.0, 1.0], [8.0, 16.0, 2.0]
+    assert out.tolist() == [
+        [empty, empty, short, [15, 15, 5]],
+        [short, empty, full, [24, 24, 8]],
+        [short, full, full, [24, 24, 8]],
+    ]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_a_while_loop_carries_two_branch_selected_sizes(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def sizes(steps, out):
+        for r in hl.grid(steps.size(0)):
+            a = hl.full([5], 1.0, torch.float32)
+            b = hl.full([5], 2.0, torch.float32)
+            i = hl.full([], 0, torch.int32)
+            while i < 3:
+                v = a + b
+                out[r, i, 0] = v.numel()
+                out[r, i, 1] = v.sum()
+                out[r, i, 2] = v.mean()
+                if i == steps[r]:
+                    a = hl.full([8], 2.0, torch.float32)
+                    b = hl.full([8], 3.0, torch.float32)
+                i = i + 1
+        return out
+
+    args = (torch.arange(2), torch.zeros(2, 3, 3))
+    out = _run_lane_kernel(sizes, args, tmp_path, monkeypatch)
+    short, full = [5.0, 15.0, 3.0], [8.0, 40.0, 5.0]
+    assert out.tolist() == [[short, full, full], [short, short, full]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("inspects generated code")
+@pytest.mark.parametrize("backend", ["tileir", "gluon"])
+def test_shared_triton_codegen_preserves_index_and_value_widths(monkeypatch, backend):
+    if backend == "gluon" and not gluon_api_available():
+        pytest.skip("Gluon requires Triton >= 3.8")
+    if backend == "tileir":
+        monkeypatch.setenv("ENABLE_TILE", "1")
+
+    @helion.kernel(backend=backend, static_shapes=True, autotune_effort="none")
+    def update(x, counts):
+        for t in hl.tile(x.size(0), block_size=4):
+            idx = hl.full([3], 0, torch.int32)
+            hl.atomic_add(counts, [idx], 1)
+            hl.atomic_add(counts, [hl.full([4], 1, torch.int32)], x[t] + 1)
+        return counts
+
+    args = (torch.arange(5, dtype=torch.int32), torch.zeros(2, dtype=torch.int32))
+    with gluon_cpu_codegen() if backend == "gluon" else cpu_render_target():
+        bound = cpu_bind(update, args)
+        code = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    assert "tl.arange(0, 4) < 3" in code
+    assert "tl.gather(" in code
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets implicit tile placement")
+def test_implicit_tile_axis_precedes_a_repeated_size(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def rows(x, bias, out):
+        for i, j in hl.tile(x.size(), block_size=[4, 4]):
+            out[i, j] = x[i, j] + bias[i]
+        return out
+
+    x = torch.ones(4, 4)
+    bias = torch.arange(4.0)
+    out = _run_lane_kernel(rows, (x, bias, torch.empty_like(x)), tmp_path, monkeypatch)
+    torch.testing.assert_close(out, x + bias[:, None])

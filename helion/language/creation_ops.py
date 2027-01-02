@@ -9,9 +9,10 @@ from .._compiler.ast_extension import expr_from_string
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.fill_value import fill_masked_value
 from .._compiler.fill_value import fill_value_ast
+from .._compiler.tensor_utils import factory_backing_shape
+from .._compiler.tensor_utils import record_factory_axes
 from ..exc import NotInsideKernel
 from . import _decorators
-from .tile_ops import _EXPLICIT_BLOCK_SIZE
 
 if TYPE_CHECKING:
     import ast
@@ -83,6 +84,13 @@ def full(
         Only use within ``hl.tile()`` loops for creating local tensors.
         For output tensor creation, use ``torch.full()`` with proper device placement.
 
+        On Triton, suppose a branch selects a tensor of length 5 or 8
+        at run time and ``n`` is its length. With a block size of 4,
+        ``hl.full([tile.block_size + 8 - n], 1.0).sum()`` counts the live
+        tile elements when ``n`` is 8 and all seven elements when ``n`` is 5.
+        A second factory of length ``tile.block_size + 3`` sharing this
+        eight-lane backing counts seven elements on both paths.
+
     Args:
         shape: A list of sizes (or tile indices which are implicitly converted to sizes)
         value: The number or zero-dimensional tensor to fill the tensor with
@@ -118,13 +126,7 @@ def full(
 def _record_block_axes(
     node: torch.fx.Node, shape: Sequence[object], *args: object
 ) -> None:
-    # Only an explicit tile.block_size declares the entire block. Both
-    # full([tile]) and full(x[tile].shape) keep the tile's live extent.
-    node.meta["full_block_axes"] = tuple(
-        axis
-        for axis, dim in enumerate(shape)
-        if isinstance(dim, torch.SymInt) and getattr(dim, _EXPLICIT_BLOCK_SIZE, False)
-    )
+    record_factory_axes(node, shape)
 
 
 @_decorators.register_fake(full)
@@ -137,12 +139,16 @@ def _full_fake(
     if not isinstance(shape, (list, tuple)):
         raise TypeError(f"Expected list[SymInt], got {type(shape).__name__}")
     env = CompileEnvironment.current()
-    env.add_kernel_tensor_size(shape)
-    return torch.empty(
-        [*shape],
+    physical = factory_backing_shape(shape)
+    env.add_kernel_tensor_size(physical)
+    result = torch.empty(
+        [*physical],
         dtype=dtype,
         device=env.device if device is None else device,
     )
+    if physical is not shape and env.typing_root_id is not None:
+        env.logical_factory_shapes[result] = torch.Size(cast("list[int]", shape))
+    return result
 
 
 @_decorators.codegen(full, "common")

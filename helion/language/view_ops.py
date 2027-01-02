@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
+from torch.fx.experimental import proxy_tensor
 
 from .. import exc
 from .._compiler.ast_extension import expr_from_string
@@ -19,6 +20,30 @@ if TYPE_CHECKING:
     from .._compiler.inductor_lowering import CodegenState
 
 __all__ = ["join", "split", "subscript"]
+
+
+@_decorators.device_func_replacement(torch.Tensor.expand_as)
+def _torch_expand_as(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
+    """Keep the target's logical shape when ATen expands to its backing."""
+    from .._compiler.indexing_strategy import padding_lengths
+    from .._compiler.tensor_utils import logical_shape
+
+    result = self.expand_as(other)
+    env = CompileEnvironment.current()
+    if env.codegen_name != "triton":
+        return result
+    if env.typing_root_id is not None:
+        if other in env.logical_factory_shapes:
+            env.logical_factory_shapes[result] = env.logical_factory_shapes[other]
+    elif (mode := proxy_tensor.get_proxy_mode()) is not None:
+        target = mode.tracer.tensor_tracker.get(other)
+        if isinstance(target, proxy_tensor._ProxyTensor):
+            lengths = padding_lengths(target.proxy.node)
+            if lengths and len(lengths) == other.ndim and any(lengths):
+                node = proxy_tensor.get_proxy_slot(result, mode.tracer).proxy.node
+                node.meta["declared_shape"] = tuple(logical_shape(other.shape, lengths))
+                node.meta["live_axes"] = lengths
+    return result
 
 
 def _split_dim(tensor: torch.Tensor, dim: int, op: str) -> tuple[int, int]:
@@ -178,6 +203,9 @@ def _(state: CodegenState) -> ast.AST:
             output_keys.append(":")
         else:
             raise exc.InvalidIndexingType(repr(val))
+    if not output_keys:
+        # A rank-zero tensor indexed by () already has the requested shape.
+        return state.ast_arg(0)
     output = state.fake_value
     assert isinstance(output, torch.Tensor)
     value = state.proxy_arg(0)
@@ -197,9 +225,10 @@ def _(state: CodegenState) -> ast.AST:
 
 
 @_decorators.ref(subscript)
-def _(tensor: torch.Tensor, indices: list[object]) -> torch.Tensor:
-    # pyrefly: ignore [bad-index]
-    return tensor[indices]
+def _(tensor: torch.Tensor, index: list[object]) -> torch.Tensor:
+    # Each entry is a separate dimension. In particular [] denotes (),
+    # whereas indexing with the list itself selects an empty tensor.
+    return tensor[tuple(index)]  # pyrefly: ignore[bad-index]
 
 
 @_decorators.get_masked_value(subscript)

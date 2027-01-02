@@ -477,7 +477,7 @@ def _dim_operand(call: ast.Call) -> object:
 def test_flattened_tile_ops_use_physical_dims() -> None:
     # The flattened [tile_a, tile_b] is physical dim 0 of a row, so ops along
     # the row's dim 2 run along physical dim 1; it is the last physical dim
-    # of a column, so dim -3 is -2 (the scan normalizes that to 0).
+    # of a column, so dim -3 maps to -2. Both operations normalize it to 0.
     flat = helion.Config(block_sizes=[2, 4], flatten_loops=[True])
     x = torch.randn(4, 8, 32)
     cases = [
@@ -495,7 +495,7 @@ def test_flattened_tile_ops_use_physical_dims() -> None:
         (
             _flat_tile_column_ops,
             (x.permute(2, 0, 1),),
-            {"reduce": -2, "associative_scan": 0},
+            {"reduce": 0, "associative_scan": 0},
         ),
     ]
     for fn, args, expected in cases:

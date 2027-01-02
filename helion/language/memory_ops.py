@@ -421,6 +421,10 @@ def load(
     `eviction_policy` which is forwarded to the underlying Triton `tl.load`
     call to control the cache eviction behavior (e.g., "evict_last").
 
+    For example, two adjacent index tensors of shapes ``[1, 1]`` and
+    ``[2, 1]`` broadcast to ``[2, 1]``. Both loads use the first tensor's
+    sole index. The same rule applies to stores and atomics.
+
     Args:
         tensor: The tensor / stack tensor to load from
         index: The indices to use to index into the tensor
@@ -502,7 +506,9 @@ def _(
                 else extent
                 for i, (key, extent) in enumerate(zip(index, target_shape, strict=True))
             ]
-        return env.new_index_result(tensor, target_shape)
+        return SubscriptIndexing.with_index_lengths(
+            env.new_index_result(tensor, target_shape), index
+        )
     if isinstance(tensor, tuple):
         tensor_like, dev_ptrs = tensor
         assert isinstance(tensor_like, torch.Tensor)
@@ -561,6 +567,25 @@ def _(node: torch.fx.Node) -> int | None:
     # A coordinate view also holds indices outside the logical extent.
     # A reduction must keep its own padding mask for these lanes.
     if is_tile_index_load(node):
+        return None
+    env = CompileEnvironment.current()
+    if (
+        env.logical_widths
+        and (env.has_padded_factories or env.has_scan_or_gather)
+        and isinstance(indices := node.args[1], (tuple, list))
+        and any(
+            isinstance(idx, torch.fx.Node)
+            and isinstance(value := idx.meta.get("val"), torch.Tensor)
+            and any(
+                (block := env.lane_block_id(size)) is not None
+                and not env.block_sizes[block].reduction
+                for size in value.shape
+            )
+            for idx in indices
+        )
+    ):
+        # A selected index may read the entire block even when its
+        # result still carries the tile's reduction mask.
         return None
     mask = node.args[2] if len(node.args) > 2 else None
     tensor = node.args[0]

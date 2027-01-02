@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 import sympy
 import torch
+from torch.fx.experimental import proxy_tensor
 
 from .. import exc
 from .._compiler.ast_extension import expr_from_string
@@ -219,11 +221,24 @@ _EXPLICIT_BLOCK_SIZE = "_helion_explicit_block_size"
 
 @_decorators.register_fake(tile_block_size)
 def _(tile: torch.SymInt) -> torch.SymInt:
-    # FX keys symbols by SymNode, so this still lowers via _get_symnode.
-    # Mark only the fresh wrapper. The tile and x[tile].size(0) share the
-    # node but describe live lanes when used as factory sizes.
-    size = torch.SymInt(tile.node)
-    setattr(size, _EXPLICIT_BLOCK_SIZE, True)
+    return torch.SymInt(tile.node)
+
+
+@_decorators.register_to_device_ir(tile_block_size)
+def _(tracer: proxy_tensor.PythonKeyTracer, tile: torch.SymInt) -> torch.SymInt:
+    # ATen rebuilds SymInt wrappers before factory dispatch. Mark a
+    # private copy of the node so that x[tile].size(0), which shares the
+    # original symbol, still names the live tile. Both lower through the
+    # original proxy, including when the size is read in a nested graph.
+    if CompileEnvironment.current().codegen_name != "triton":
+        # Other backends still use the marker on the wrapper for
+        # hl.full. Keep their original SymNode and proxy identity.
+        size = torch.SymInt(tile.node)
+        setattr(size, _EXPLICIT_BLOCK_SIZE, True)
+        return size
+    size = torch.SymInt(copy.copy(tile.node))
+    setattr(size.node, _EXPLICIT_BLOCK_SIZE, True)
+    proxy_tensor.set_proxy_slot(size, tracer, proxy_tensor.get_proxy_slot(tile, tracer))
     return size
 
 

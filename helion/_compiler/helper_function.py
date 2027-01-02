@@ -105,6 +105,18 @@ def create_combine_function_wrapper(
 ) -> CombineFunction:
     """Adapt a Python combine to the argument layout used by its caller."""
     actual_fn = extract_helper_function(combine_fn)
+    if (
+        target_format == "unpacked"
+        and (operands[0] if isinstance(operands, (tuple, list)) else operands).ndim > 1
+        and CompileEnvironment.current().codegen_name == "triton"
+    ):
+        # Adapt the scan callback before the argument wrapper hides
+        # its direct reads of the slice lengths.
+        from .type_info import LogicalShapeReads
+
+        actual_fn = cast(
+            "types.FunctionType", LogicalShapeReads(actual_fn).shape_function(scan=True)
+        )
     if not isinstance(operands, (tuple, list)):
         # FX gets exactly the two operands, including for a callback with
         # keyword-only defaults or **kwargs.
@@ -186,6 +198,7 @@ def trace_combine_graph(
     inputs: torch.Tensor | tuple[torch.Tensor, ...],
     *,
     reduction: bool,
+    slice_shape: tuple[int | torch.SymInt, ...] | None = None,
 ) -> torch.fx.Graph:
     """Match eager's operand rank before FX chooses dtypes and elides casts.
 
@@ -193,15 +206,21 @@ def trace_combine_graph(
     along the scan dimension, which is scalar only for a 1-D input.
     """
     from .device_ir import combine_decomp_table
+    from .tensor_utils import exact_tensor_factories
 
     packed = isinstance(inputs, (tuple, list))
     operands = tuple(inputs) if packed else (inputs,)
 
-    def trace(shape: tuple[int, ...]) -> torch.fx.Graph:
-        left, right = (
-            tuple(torch.empty(shape, dtype=t.dtype, device=t.device) for t in operands)
-            for _ in range(2)
-        )
+    def trace(shape: tuple[int | torch.SymInt, ...]) -> torch.fx.Graph:
+        # These are the callback's logical slices. Device factory
+        # padding would change a static length before the callback runs.
+        with exact_tensor_factories():
+            left, right = (
+                tuple(
+                    torch.empty(shape, dtype=t.dtype, device=t.device) for t in operands
+                )
+                for _ in range(2)
+            )
         # The reduction wrapper takes two tuples for a tuple reduction.
         # The scan wrapper always takes the left slots then the right slots.
         args = (left, right) if reduction and packed else (*left, *right)
@@ -209,6 +228,8 @@ def trace_combine_graph(
             combine_fn, decomposition_table=combine_decomp_table()
         )(*args).graph
 
+    if slice_shape is not None:
+        return trace(slice_shape)
     if CompileEnvironment.current().backend.trace_scalar_combines and (
         reduction or operands[0].ndim == 1
     ):

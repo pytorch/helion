@@ -33,6 +33,7 @@ from ..indexing_strategy import SubscriptIndexing
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import size1_reduction_positions
 from ..rebound_dims import matmul_product_sizes
+from ..tensor_utils import broadcast_positions
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -237,10 +238,8 @@ def _operand_positions(
     Right-aligned, so a negative position is a dim the consumer lacks.  With
     *pointwise_placement* (an element-wise operand of another rank), a
     lower-rank operand is placed the way
-    ``TileStrategyDispatch.broadcast_expand_dims`` expands it: each dim at the
-    consumer dim of its block, else at an unused dim without one of equal
-    size, else at the last unused dim, then in the operand's own order.  A
-    higher-rank one, the input of a reduction over extent-1 dims, is placed
+    ``TileStrategyDispatch.broadcast_expand_dims`` expands it. A higher-rank
+    one, the input of a reduction over extent-1 dims, is placed
     by ``size1_reduction_positions``.
     """
     env = CompileEnvironment.current()
@@ -251,21 +250,7 @@ def _operand_positions(
     if not (pointwise_placement and 0 < len(value) < len(consumer)):
         offset = len(consumer) - len(value)
         return [dim + offset for dim in range(len(value))]
-    consumer_blocks = [canonical_block(size) for size in consumer]
-    matched: list[int] = []
-    for size in value:
-        block = canonical_block(size)
-        free = [p for p in range(len(consumer)) if p not in matched]
-        if block is not None:
-            candidates = [p for p in free if consumer_blocks[p] == block]
-        else:
-            candidates = [
-                p
-                for p in free
-                if consumer_blocks[p] is None and env.known_equal(size, consumer[p])
-            ]
-        matched.append(candidates[0] if candidates else free[-1])
-    return sorted(matched)
+    return broadcast_positions(env, value, consumer)
 
 
 def canonical_block(size: int | torch.SymInt) -> int | None:

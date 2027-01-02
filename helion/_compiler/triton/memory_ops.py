@@ -60,6 +60,7 @@ from .prefetch import TENSOR_MAP_ACQUIRE_ASM
 from .prefetch import prefetch_asm
 from .prefetch import tensor_prefetch_asm
 from .reduction_split import split_reduction_strategy
+from .tracing_ops import broadcast_singleton_tail
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -293,8 +294,11 @@ def _(state: CodegenState) -> ast.AST:
             # infinity, where eager stores the infinity.
             assert isinstance(value, ast.AST)
             value = float8_e5m2_of_number(value, state.codegen.lift)
+    value = broadcast_singleton_tail(state, 2, value)
     extra_mask = state.ast_args[3]
     assert isinstance(extra_mask, (type(None), ast.AST))
+    if isinstance(extra_mask, ast.AST):
+        extra_mask = broadcast_singleton_tail(state, 3, extra_mask)
     extra_mask = mask_without_leading_ones(
         state, extra_mask, state.proxy_arg(3), tensor, subscript
     )
@@ -453,6 +457,8 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
     assert isinstance(ast_subscript, (list, tuple))
     extra_mask = state.ast_args[2]
     assert isinstance(extra_mask, (type(None), ast.AST))
+    if isinstance(extra_mask, ast.AST):
+        extra_mask = broadcast_singleton_tail(state, 2, extra_mask)
     extra_mask = mask_without_leading_ones(
         state, extra_mask, state.proxy_arg(2), tensor, subscript
     )

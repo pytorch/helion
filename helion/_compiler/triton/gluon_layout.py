@@ -273,6 +273,8 @@ class _Loop:
 
     ip: tuple[Any, Any]
     invariant: set[int]
+    body: list[ast.stmt]
+    yield_layouts: dict[str, Any] = dataclasses.field(default_factory=dict)
     open: bool = True
     ahead: dict[object, list[Any]] = dataclasses.field(default_factory=dict)
     taken: collections.Counter[object] = dataclasses.field(
@@ -1645,12 +1647,16 @@ def install(enabled: Any) -> None:
     def _verify_loop_carried_variable(
         self: Any, name: str, loop_val: Any, live_val: Any
     ) -> None:
-        if (
-            isinstance(self.semantic, HelionGluonSemantic)
-            and not _is_auto(loop_val)
-            and _relayout(loop_val, live_val)
+        if isinstance(self.semantic, HelionGluonSemantic) and _relayout(
+            loop_val, live_val
         ):
-            self._hl_carry[name] = loop_val
+            if _is_auto(loop_val):
+                # A scan can give the initial value a concrete layout
+                # while a small load in the body still has auto. Keep the
+                # initial layout and anchor the update in the real body.
+                self._hl_loops[-1].yield_layouts[name] = live_val.type.layout
+            else:
+                self._hl_carry[name] = loop_val
             return
         verify(self, name, loop_val, live_val)
 
@@ -1667,7 +1673,14 @@ def install(enabled: Any) -> None:
 
     def visit_compound_statement(self: Any, stmts: Any) -> None:
         compound(self, stmts)
-        if not isinstance(self.semantic, HelionGluonSemantic) or self._hl_if is None:
+        if not isinstance(self.semantic, HelionGluonSemantic):
+            return
+        if self._hl_loops and stmts is (loop := self._hl_loops[-1]).body:
+            for name, layout in loop.yield_layouts.items():
+                self.set_value(
+                    name, self.semantic.convert_layout(self.lscope[name], layout)
+                )
+        if self._hl_if is None:
             return
         node, liveins, parent = self._hl_if
         if stmts is node.body or stmts is node.orelse:
@@ -1695,7 +1708,7 @@ def install(enabled: Any) -> None:
                 self.visit(remainder)
                 return None
             invariant = {v.handle.id() for v in self.lscope.values() if _is_block(v)}
-            loop = _Loop(self._get_insertion_point_and_loc(), invariant)
+            loop = _Loop(self._get_insertion_point_and_loc(), invariant, node.body)
             loop.lent, self._hl_lent = self._hl_lent, None
             self._hl_loops.append(loop)
             try:

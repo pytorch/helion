@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import math
 from typing import TYPE_CHECKING
+from typing import cast
 
+import sympy
 import torch
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.utils import triton_type
@@ -20,14 +22,290 @@ from ...language._tracing_ops import _mask_select
 from ...language._tracing_ops import _mask_to
 from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
+from ..indexing_strategy import LiveLength
+from ..indexing_strategy import SubscriptIndexing
+from ..indexing_strategy import broadcast_width
+from ..indexing_strategy import index_axes
+from ..indexing_strategy import lane_extent
+from ..indexing_strategy import padding_lengths
+from ..indexing_strategy import reduction_uses_tile
+from ..indexing_strategy import scan_broadcasts
+from ..indexing_strategy import selected_index_axes
+from ..indexing_strategy import subscript_value_dims
+from ..tensor_utils import logical_bounds
 
 if TYPE_CHECKING:
     import ast
     from collections.abc import Collection
     from collections.abc import Sequence
 
+    from ..aten_lowering import LoweringContext
     from ..device_function import DeviceFunction
+    from ..helper_function import CodegenInterface
+    from ..indexing_strategy import Padding
     from ..inductor_lowering import CodegenState
+
+
+def tile_length_expr(state: CodegenState, block: int) -> str | None:
+    """Live length when a block can have a shorter tail."""
+    mask = state.codegen.mask_var(block)
+    env = CompileEnvironment.current()
+    if mask is None or env.is_jagged_tile(block):
+        return None
+    width = state.device_function.resolved_block_size(block)
+    if isinstance(width, int) and width == 1:
+        return None
+    loop = state.codegen.active_device_loops[block][-1]
+    if loop.block_id_to_info[block].end_var_name is not None:
+        return state.device_function.tile_extent_expr(block)
+    return f"tl.sum({mask}.to(tl.int32), 0)"
+
+
+def broadcast_scan_inputs(
+    ctx: LoweringContext, node: torch.fx.Node
+) -> dict[torch.fx.Node, ast.AST]:
+    """Align a fresh scan axis and a live tile before pointwise arithmetic."""
+    from ...language.memory_ops import load
+    from ..inductor_lowering import CodegenState
+
+    fn = ctx.cg.device_function
+    env = CompileEnvironment.current()
+    result: dict[torch.fx.Node, ast.AST] = {}
+    for axis, size in enumerate(node.meta["val"].shape):
+        block = env.get_block_id(size)
+        if (
+            block is None
+            or env.block_sizes[block].reduction
+            or env.is_jagged_tile(block)
+            or (mask := fn.codegen.mask_var(block)) is None
+        ):
+            continue
+        for arg, dim, repeat, condition in scan_broadcasts(node, axis):
+            shape = arg.meta["val"].shape
+            if repeat:
+                physical = fn.tile_strategy.physical_dim(shape, dim)
+                length = tile_length_expr(CodegenState(fn.codegen, node), block)
+                if length is None:
+                    continue
+                expr = (
+                    f"tl.where({length} == 1, "
+                    f"tl.gather({{v}}, tl.full({{v}}.shape, 0, tl.int32), axis={physical}), {{v}})"
+                )
+            else:
+                # A direct load already supplies zero in inactive lanes.
+                if arg.target is load:
+                    continue
+                expand = fn.tile_strategy.expand_str(shape, dim)
+                expr = f"tl.where({mask}{expand}, {{v}}, tl.full([], 0, {{v}}.dtype))"
+            if condition is not sympy.true:
+                when = fn.sympy_expr(cast("sympy.Expr", condition))
+                expr = f"tl.where({when}, {expr}, {{v}})"
+            value = ctx.cg.lift(
+                result.get(arg, cast("ast.AST", ctx.env[arg])), prefix="scan_operand"
+            )
+            result[arg] = expr_from_string(expr, v=value)
+    return result
+
+
+def broadcast_selected_singletons(
+    cg: CodegenInterface,
+    operand: torch.fx.Node,
+    value: ast.AST,
+    result: torch.fx.Node | None = None,
+    *,
+    lengths: Padding | None = None,
+    widths: dict[int, int] | None = None,
+) -> ast.AST:
+    """Replicate lane zero when a selected singleton meets a wider operand.
+
+    A fill already has the right value everywhere. A scan or masked
+    load can have different words in the inactive lanes.
+    """
+    from ...language.creation_ops import full
+
+    fill = operand.target in (full, torch.ops.aten.full.default)
+    if fill and not widths:
+        return value
+    fn = cg.device_function
+    env = CompileEnvironment.current()
+    if lengths is None:
+        lengths = padding_lengths(operand)
+    for axis, length in enumerate(reversed(lengths or ()), 1):
+        shape = operand.meta["val"].shape
+        dim = len(shape) - axis
+        if widths and dim in widths:
+            # The index and its mask must span the same lanes even for
+            # fills. Never read outside the smaller backing, including
+            # on lanes the access will subsequently mask out.
+            width = widths[dim]
+            physical = fn.tile_strategy.physical_dim(shape, dim)
+            dims = [
+                str(width) if i == physical else f"{{v}}.shape[{i}]"
+                for i in range(len(fn.tile_strategy.physical_dims(shape)))
+            ]
+            target_shape = f"[{', '.join(dims)}]"
+            if fill:
+                indices = f"tl.full({target_shape}, 0, tl.int32)"
+            else:
+                lanes = f"tl.arange(0, {width}) % {{v}}.shape[{physical}]"
+                if (
+                    isinstance(length, LiveLength)
+                    and logical_bounds(env, length.expr).lower <= 1
+                ):
+                    lanes = f"tl.where({length.singleton_test(fn)}, 0, {lanes})"
+                expand = fn.tile_strategy.expand_str(shape, dim)
+                indices = f"tl.broadcast_to(({lanes}){expand}, {target_shape})"
+            value = expr_from_string(
+                f"tl.gather({{v}}, {indices}, axis={physical})",
+                v=cg.lift(value, prefix="index_operand"),
+            )
+            continue
+        if fill:
+            continue
+        if not isinstance(length, LiveLength) or length.width == 1:
+            continue
+        if result is not None:
+            target = padding_lengths(result)
+            if target and len(target) >= axis and target[-axis] == length:
+                continue
+        if logical_bounds(env, length.expr).lower > 1:
+            continue
+        physical = fn.tile_strategy.physical_dim(shape, dim)
+        original = cg.lift(value, prefix="singleton_operand")
+        value = expr_from_string(
+            f"tl.where({length.singleton_test(fn)}, "
+            f"tl.gather({{v}}, tl.full({{v}}.shape, 0, tl.int32), axis={physical}), {{v}})",
+            v=original,
+        )
+    return value
+
+
+def broadcast_singleton_tail(
+    state: CodegenState, argument: int, value: ast.AST
+) -> ast.AST:
+    """A tile operand may become a singleton while the address stays wide.
+
+    Broadcast its first element on that iteration only. A store through
+    the tile itself still takes the usual destination mask.
+    """
+    node = state.fx_node
+    env = CompileEnvironment.current()
+    if node is None or env.codegen_name != "triton":
+        return value
+    operand = node.args[argument]
+    index = node.args[1]
+    if not isinstance(operand, torch.fx.Node) or not isinstance(index, (list, tuple)):
+        return value
+    fake = operand.meta.get("val")
+    if not isinstance(fake, torch.Tensor) or not fake.ndim:
+        return value
+    if not any(
+        isinstance(entry, torch.fx.Node)
+        and isinstance(entry.meta.get("val"), torch.Tensor)
+        for entry in index
+    ):
+        if env.logical_widths:
+            value = broadcast_selected_singletons(state.codegen, operand, value)
+        return value
+    rank, positions = index_axes(index, node)
+    if env.logical_widths and env.has_padded_factories:
+        lengths = padding_lengths(operand) or (None,) * fake.ndim
+        # Even a single index can have a wider backing than a fixed
+        # value or predicate with the same logical length.
+        varying = {i for i, n in enumerate(lengths) if isinstance(n, LiveLength)}
+        varying.update(
+            dest + fake.ndim - rank for dest in selected_index_axes(index, positions)
+        )
+        if varying:
+            sizes = SubscriptIndexing.node_shape(node)
+            widths = {}
+            for dim in sorted(varying):
+                axis = dim + len(sizes) - fake.ndim
+                if dim < 0 or axis < 0:
+                    continue
+                dst = broadcast_width(fake.size(dim), sizes[axis], state.config)
+                if dst is not None:
+                    widths[dim] = dst
+            value = broadcast_selected_singletons(
+                state.codegen, operand, value, lengths=lengths, widths=widths
+            )
+    for position, axes in positions.items():
+        entry = index[position]
+        assert isinstance(entry, torch.fx.Node)
+        for i, dest in enumerate(axes):
+            if dest is None:
+                # A lone one-element index contributes a unit dimension
+                # even though no nontrivial axis sizes it in index_axes.
+                if len(axes) != 1 or not env.known_equal(entry.meta["val"].size(0), 1):
+                    continue
+                made = subscript_value_dims(index)[position]
+                if len(made) != 1 or any(
+                    made[0] in other for other in positions.values()
+                ):
+                    continue
+                dest = made[0]
+            # The destination has a declared width, independent of this
+            # tile. A tile-derived index must keep its own mask.
+            size = entry.meta["val"].size(i)
+            axis = dest + fake.ndim - rank
+            if axis < 0 or (block := env.get_block_id(fake.size(axis))) is None:
+                continue
+            if env.block_sizes[block].reduction:
+                continue
+            extent = env.block_sizes[block].size
+            singleton = isinstance(extent, (int, torch.SymInt)) and env.known_equal(
+                extent, 1
+            )
+            destination = []
+            if isinstance(size, int):
+                if size < 1 or (size == 1 and not singleton):
+                    continue
+            elif (
+                not isinstance(
+                    lane_extent(entry, i, role="index", selections=destination), str
+                )
+                and not destination
+            ):
+                continue
+            if (length := tile_length_expr(state, block)) is None:
+                continue
+            condition = f"({length} == 1)"
+            # A shared block symbol alone is not proof of a live tile.
+            selections = []
+            if not isinstance(
+                lane_extent(operand, axis, role="value", selections=selections),
+                torch.SymInt,
+            ):
+                continue
+            if destination:
+                if set(destination).intersection(selections):
+                    continue
+                full = " & ".join(
+                    f"({state.device_function.sympy_expr(flag.expr)} == 0)"
+                    for flag in destination
+                )
+                condition += f" & ({full})"
+            for flag in selections:
+                condition += f" & ({state.device_function.sympy_expr(flag.expr)} != 0)"
+            physical = state.tile_strategy.physical_dim(fake.shape, axis)
+            if state.tile_strategy.physical_dims(fake.shape)[physical] != [axis]:
+                continue
+            original = state.codegen.lift(value, prefix="tail_operand")
+            # A whole axis of length one can also be backed by a different
+            # physical width than its destination. Keep only one lane then.
+            if singleton and not selections and not destination:
+                dims = state.tile_strategy.shape_dims(fake.shape)
+                dims[physical] = "1"
+                value = expr_from_string(
+                    f"tl.gather({{v}}, tl.full([{', '.join(dims)}], 0, tl.int32), axis={physical})",
+                    v=original,
+                )
+            else:
+                value = expr_from_string(
+                    f"tl.where({condition}, tl.gather({{v}}, tl.full({{v}}.shape, 0, tl.int32), axis={physical}), {{v}})",
+                    v=original,
+                )
+    return value
 
 
 def _tile_mask_expr(
@@ -36,6 +314,7 @@ def _tile_mask_expr(
     block_ids: Collection[int] | None = None,
     *,
     operand: str,
+    source: torch.fx.Node | None = None,
 ) -> str | None:
     """The mask of the active tiles over the dims of ``sizes`` (of the
     canonical ``block_ids`` only, if given), broadcast to that shape, or None
@@ -44,8 +323,16 @@ def _tile_mask_expr(
     input_sizes = [*sizes]
     env = CompileEnvironment.current()
     for dim, size in enumerate(input_sizes):
+        widened = (
+            env.widened_block_ids.get(size._sympy_())
+            if source is not None
+            and env.widened_block_ids
+            and isinstance(size, torch.SymInt)
+            else None
+        )
+        index = widened if widened is not None else env.resolve_block_id(size)
         if (
-            (index := env.resolve_block_id(size)) is not None
+            index is not None
             and (block_ids is None or env.canonical_block_id(index) in block_ids)
             and (mask_var := fn.codegen.mask_var(index)) is not None
         ):
@@ -59,6 +346,20 @@ def _tile_mask_expr(
                 )
 
             expr = f"({mask_var}{expand})"
+            if widened is not None:
+                # The tile's mask can be shorter than the common backing.
+                (width,) = fn.tile_strategy.shape_dims([size])
+                expr = f"(tl.arange(0, {width}) < {fn.tile_extent_expr(index)}){expand}"
+            if source is not None and not env.block_sizes[index].reduction:
+                lengths = padding_lengths(source) if env.logical_widths else None
+                use = reduction_uses_tile(
+                    source, dim, lengths[dim] if lengths else None
+                )
+                if use is False:
+                    continue
+                if use is not True:
+                    condition = fn.sympy_expr(cast("sympy.Expr", use))
+                    expr = f"({expr} | (~({condition})))"
             if expr not in mask_exprs:
                 mask_exprs.append(expr)
     if not mask_exprs:
@@ -196,11 +497,24 @@ def _typed_mask_select(
 
 @_decorators.codegen(_mask_to, "triton")
 def _(state: CodegenState) -> ast.AST:
+    from ...language.reduce_ops import _reduce
+    from ..inductor_lowering import ReductionLowering
+
     tensor = state.proxy_arg(0)
     assert isinstance(tensor, torch.Tensor)
     other = state.proxy_arg(1)
     assert isinstance(other, (int, float, bool))
-    mask_expr = _tile_mask_expr(state.device_function, tensor.size(), operand="{expr}")
+    source = None
+    if state.fx_node is not None and all(
+        user.target is _reduce
+        or isinstance(user.meta.get("lowering"), ReductionLowering)
+        for user in state.fx_node.users
+    ):
+        source = state.fx_node.args[0]
+        assert isinstance(source, torch.fx.Node)
+    mask_expr = _tile_mask_expr(
+        state.device_function, tensor.size(), operand="{expr}", source=source
+    )
     if mask_expr is None:
         return state.ast_arg(0)
     selection = f"tl.where({mask_expr}, {{value}}, {{other}})"

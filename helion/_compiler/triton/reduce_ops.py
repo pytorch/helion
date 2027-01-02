@@ -117,9 +117,11 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     is_tuple_input = state.proxy_arg(4)
     reduced_dim = dim
     if dim is not None:
-        dim = state.tile_strategy.physical_dim(
-            [*state.proxy_tensor_arg(1).size()], cast("int", dim)
-        )
+        shape = [*state.proxy_tensor_arg(1).size()]
+        dim = state.tile_strategy.physical_dim(shape, cast("int", dim))
+        if dim < 0:
+            # Triton's interpreter needs the positive physical axis.
+            dim += len(state.tile_strategy.physical_dims(shape))
 
     # The inputs come masked on their tiles' masks; the lanes of a padded
     # hl.arange take their masked value below (_mask_padded_range_lanes).
@@ -186,7 +188,7 @@ def _mask_input(
     reduction is persistent."""
     from ...language._tracing_ops import _mask_to
     from ..compile_environment import CompileEnvironment
-    from ..indexing_strategy import _padded_iota_dims
+    from ..indexing_strategy import codegen_padding
     from .tracing_ops import _typed_mask_select
 
     if not isinstance(node, torch.fx.Node) or node.target is not _mask_to:
@@ -194,7 +196,7 @@ def _mask_input(
     source, other = node.args
     fake = node.meta["val"]
     assert isinstance(other, (int, float, bool))
-    found = _padded_iota_dims(source, through_loads=True) or ()
+    assert isinstance(source, torch.fx.Node)
     if not isinstance(fake, torch.Tensor):
         return value
     env = CompileEnvironment.current()
@@ -202,6 +204,10 @@ def _mask_input(
     # The mask indexes the value's physical dims: a flattened tile's dims
     # share one.
     physical_dims = state.tile_strategy.physical_dims(sizes)
+    found = (
+        codegen_padding(source, state.device_function, physical_dims=physical_dims)
+        or ()
+    )
     offset = fake.ndim - len(found)
     for reduced in range(fake.ndim) if dim is None else [cast("int", dim) % fake.ndim]:
         length = found[reduced - offset] if reduced >= offset else None
@@ -223,6 +229,10 @@ def _mask_input(
             # width is the next power of two; the caller's identity belongs in
             # those inactive lanes at the dtype of the actual operand.
             length = extent
+        elif isinstance(length, str):
+            selection = env.backend.where_expr(length, "{value}", "{other}")
+            value = _typed_mask_select(state, selection, value, other, fake.dtype)
+            continue
         elif block_id is not None and env.block_sizes[block_id].size == length:
             continue
         selection = env.backend.mask_padded_range_lanes(

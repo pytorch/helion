@@ -664,19 +664,11 @@ def test_a_range_with_a_start_and_a_step_is_masked_by_its_lanes(
 
 
 @pytest.mark.parametrize("subscripted", [False, True])
-def test_a_dim_that_the_indexs_code_does_not_have_is_left_as_it_was(
+def test_both_axes_of_a_range_added_to_its_column_are_masked(
     subscripted: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The masks follow the lanes of the generated code.  The lowering lays
-    a pointwise operand of fewer dims out by its block or size
-    (``broadcast_expand_dims``): both operands of ``a[:, None] * 0 + a``
-    lie along the first dim of the sum, whose second dim, six elements by
-    its type, is one lane of the code.  No axis of the access holds lanes
-    there, so the dim takes no padding term (the range as it is) and no
-    mask of its own block (a subscript of the range, whose dim is the
-    reduction dim): a mask of more lanes than the pointer is an error in
-    Triton, and the store compiled before.  A tile of one element, where
-    the store is PyTorch's."""
+    """Adding a range to its column gives two independently padded axes.
+    The index tensor of the tile shares the last axis with the range."""
     kernel = (
         _a_subscript_of_a_range_added_to_its_column
         if subscripted
@@ -686,7 +678,12 @@ def test_a_dim_that_the_indexs_code_does_not_have_is_left_as_it_was(
         kernel, 1, tmp_path / "lanes.py", monkeypatch, elements=1, shape=(6, 6)
     )
     store = _access(code, "tl.store(")
-    assert re.search(r", mask_\d+\[:, None\]\)$", store), store
+    last = (
+        r"mask_\d+\[None, :\]"
+        if subscripted
+        else r"\(tl.arange\(0, 8\) < 6\)\[None, :\]"
+    )
+    assert re.search(rf", mask_\d+\[:, None\] & {last}\)$", store), store
     every = torch.arange(6)
     expected = torch.zeros(6, 6)
     expected[r.long(), every[:, None] * 0 + every] = 1.0
@@ -695,26 +692,22 @@ def test_a_dim_that_the_indexs_code_does_not_have_is_left_as_it_was(
 
 
 @pytest.mark.parametrize("between", ["a loop", "a permute", "a stack"])
-def test_the_lanes_of_an_index_are_followed_or_left_alone(
+def test_both_axes_remain_masked_through_views_and_captures(
     between: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Where the lanes of such an index lie has to be known at the access,
-    whatever stands between.  Through a loop body that captures the index
-    and through a ``permute`` the lanes are followed (the permuted index is
-    one lane along its first dim).  Behind a node that does not say where
-    the lanes went (a ``stack``) no dim of the index is known, and each is
-    left as it was.  Each store compiled before with one mask, and is
-    PyTorch's for a tile of one element."""
-    kernel, mask = {
-        "a loop": (_the_column_sum_stored_inside_a_loop, r"mask_\d+\[:, None\]"),
-        "a permute": (_the_column_sum_permuted, r"mask_\d+\[None, :\]"),
-        "a stack": (_the_column_sum_stacked, r"mask_\d+\[None, :, None\]"),
+    """Both axes must stay masked after a loop capture, permute or stack."""
+    kernel, first, second = {
+        "a loop": (_the_column_sum_stored_inside_a_loop, "[:, None]", "[None, :]"),
+        "a permute": (_the_column_sum_permuted, "[None, :]", "[:, None]"),
+        "a stack": (_the_column_sum_stacked, "[None, :, None]", "[None, None, :]"),
     }[between]
     code, base, view, _, r = _on_views(
         kernel, 1, tmp_path / "between.py", monkeypatch, elements=1, shape=(6, 6)
     )
     store = _access(code, "tl.store(")
-    assert re.search(rf", {mask}\)$", store), store
+    assert re.search(
+        rf", (mask_\d+){re.escape(first)} & \1{re.escape(second)}\)$", store
+    ), store
     every = torch.arange(6)
     m = every[:, None] * 0 + every
     expected = torch.zeros(6, 6)

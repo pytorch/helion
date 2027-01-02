@@ -37,6 +37,7 @@ from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import mask_without_leading_ones
 from ..indexing_strategy import operand_without_leading_ones
 from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
+from .tracing_ops import broadcast_singleton_tail
 
 if TYPE_CHECKING:
     from ..inductor_lowering import CodegenState
@@ -131,6 +132,7 @@ def _codegen_common(
     device_fn = state.device_function
     if target.dtype.is_floating_point:
         value_exprs = [_float_operand(state, target.dtype, 2, value_exprs[0])]
+    value_exprs[0] = broadcast_singleton_tail(state, 2, value_exprs[0])
     _sync_before(state, target)
     fx_node = state.fx_node
     epilogue_subtile_group_id = (
@@ -157,6 +159,8 @@ def _codegen_common(
     mask = atomic_extra_mask(state.proxy_args)
     extra_mask = state.ast_args[-1] if mask is not None else None
     assert isinstance(extra_mask, (type(None), ast.AST))
+    if isinstance(extra_mask, ast.AST):
+        extra_mask = broadcast_singleton_tail(state, -1, extra_mask)
     extra_mask = mask_without_leading_ones(state, extra_mask, mask, target, index)
     return _sync_after_acquire(
         state,
@@ -300,6 +304,8 @@ def _(state: CodegenState) -> ast.AST:
             f"tl.broadcast_to(tl.cast({{value}}, {dtype}), {shape})", value=value
         )
 
+    exp_ast = broadcast_singleton_tail(state, 2, exp_ast)
+    val_ast = broadcast_singleton_tail(state, 3, val_ast)
     exp_ast = as_operand(state.proxy_arg(2), exp_ast)
     val_ast = as_operand(state.proxy_arg(3), val_ast)
     if indices.has_mask():

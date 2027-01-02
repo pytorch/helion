@@ -175,64 +175,14 @@ def tile_axes(shape: Iterable[str | int] | None) -> list[str]:
     return [TILE_AXES[str(dim)] for dim in shape or () if dim != 1]
 
 
-def scope_shape(
-    axes: Iterable[str], scope: Sequence[str], *, full_rank: bool = False
-) -> TileShape:
+def scope_shape(axes: Iterable[str], scope: Sequence[str]) -> TileShape:
     """Shape of a value over `axes` that broadcasts against the tiles of `scope`,
-    e.g. (tile_y, 1) for {y} in (y, x). With `full_rank`, a shape that holds a 1
-    has the leading 1s as well: (1, tile_y, 1) in (z0_, y, x)."""
+    e.g. (tile_y, 1) for {y} in (y, x)."""
     present = [axis for axis in scope if axis in axes]
     if not present:
         return ()
     start = scope.index(present[0])
-    if full_rank and len(present) < len(scope) - start:
-        start = 0
     return tuple(TILE_NAMES[axis] if axis in present else 1 for axis in scope[start:])
-
-
-def misplaces_a_term(
-    index: sympy.Basic,
-    term_axes: Mapping[sympy.Symbol, Collection[str]],
-    scope: Sequence[str],
-) -> bool:
-    """Whether Helion takes a term of the flat index `index` for one over other
-    tiles of `scope`, with the shape of each symbol (over its `term_axes`) from
-    scope_shape().
-
-    Helion places an operand of a lower rank dim by dim: a tile at its own dim,
-    and a 1 at the first dim of size 1 (TileStrategyDispatch.broadcast_expand_dims();
-    KNOWN_GAPS.md, lower-rank-operand-placed-at-the-first-dim-of-its-size, whose
-    fix makes this function needless). That dim is ahead of the operand's own
-    where the sum so far skips an axis there. For (x + z.t()).sum(0) over 1025
-    rows, the index is
-        tile_z.index.reshape([tile_z, 1, 1, 1])
-            + 128*tile_r.index.reshape([tile_r, 1])
-            + 13184*tile_x.index
-            + 26240*tile_y.index.reshape([tile_y, 1, 1])
-    and tile_y joins last. In [tile_z, 1, tile_r, 1], the 1 behind tile_r goes to
-    tile_y's dim: Triton got v[None, :, :, None], with tile_r where tile_y belongs,
-    and no config compiled ("Loop-carried variable acc has initial type
-    <1, 1, 1> but is re-assigned to <1, 128, 1>")."""
-    summed: set[int] = set()
-    for arg in index.args:  # in the order that the printer writes them
-        if misplaces_a_term(arg, term_axes, scope):
-            return True
-        symbols = arg.free_symbols
-        term = {
-            scope.index(axis)
-            for symbol, axes in term_axes.items()
-            if symbol in symbols
-            for axis in axes
-        }
-        if summed and term:
-            higher, lower = sorted((summed, term), key=min)
-            first = min(lower)
-            if len(lower) < len(scope) - first and not higher.issuperset(
-                range(min(higher), first)
-            ):
-                return True
-        summed |= term
-    return False
 
 
 def feeds_only_dots(node: torch.fx.Node | None) -> bool:
@@ -2440,24 +2390,20 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         [tile_r, tile_x]; align_args() reshapes values as ops combine them."""
         return tuple(TILE_NAMES[axis] for axis in self.axes if axis in axes)
 
-    def index_tensor(
-        self, axis: str, scope: Sequence[str], *, full_rank: bool = False
-    ) -> str:
+    def index_tensor(self, axis: str, scope: Sequence[str]) -> str:
         name = f"{TILE_NAMES[axis]}.index"
         if axis == "r0_" and self.persistent_reduction:
             # The whole row's indices, e.g. for a flat index:
             #     in1[1024*tile_x.index.reshape([tile_x, 1]) + hl.arange(rdim)]
             name = f"hl.arange({self.rdim_code()})"
-        shape = scope_shape([axis], scope, full_rank=full_rank)
+        shape = scope_shape([axis], scope)
         if len(shape) == 1:
             return name
         # reshape() rather than slicing: Helion's tcgen05 store path proves the
         # layout of a store subscript only through reshape, +, *, // and %.
         return f"{name}.reshape([{self.dims_code(shape)}])"
 
-    def align(
-        self, value: CSEVariable, target: TileShape, *, full_rank: bool = False
-    ) -> str:
+    def align(self, value: CSEVariable, target: TileShape) -> str:
         shape = tuple(value.shape or ())
         present = tile_axes(shape)
         target_axes = tile_axes(target)
@@ -2467,7 +2413,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             raise NotImplementedError(f"Cannot broadcast Helion {shape} to {target}")
         if not present:
             return str(value)
-        aligned = scope_shape(present, target_axes, full_rank=full_rank)
+        aligned = scope_shape(present, target_axes)
         if aligned == shape:
             return str(value)
         return f"{value}.reshape([{self.dims_code(aligned)}])"
@@ -4779,29 +4725,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # in1[tmp1, :], gather_subscript().)
         shape = self.value_shape(scope)
 
-        def written(*, full_rank: bool) -> dict[sympy.Symbol, sympy.Symbol]:
-            terms = {
-                self.symbols[axis]: self.index_tensor(axis, scope, full_rank=full_rank)
-                + suffix
-                for axis in axes
-            }
-            for symbol, var in indirect.items():
-                terms[symbol] = self.align(var, shape, full_rank=full_rank)
-            return {symbol: sympy.Symbol(term) for symbol, term in terms.items()}
-
-        terms = written(full_rank=False)
-        # In CuTe and Metal each thread computes the address of its own element,
-        # and no operand is placed.
-        if helion_config.backend == "triton":
-            term_axes: dict[sympy.Symbol, Collection[str]] = {
-                terms[self.symbols[axis]]: [axis] for axis in axes
-            }
-            for symbol, var in indirect.items():
-                term_axes[terms[symbol]] = tile_axes(var.shape)
-            if misplaces_a_term(index.xreplace(terms), term_axes, scope):
-                # An operand of the full rank is not placed. The terms without a
-                # 1 keep their shape: they lie on the last axes.
-                terms = written(full_rank=True)
+        terms = {
+            self.symbols[axis]: sympy.Symbol(self.index_tensor(axis, scope) + suffix)
+            for axis in axes
+        }
+        for symbol, var in indirect.items():
+            terms[symbol] = sympy.Symbol(self.align(var, shape))
         expr = HelionPrinter().doprint(index.xreplace(terms), simplify=False)
         # Broadcast to the tiles of `axes` the index skips, e.g. those of a store's
         # value or a load's mask: (tile_x.index // 2).expand(tile_y, tile_x), or

@@ -16,7 +16,6 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
-from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import output_only
@@ -29,7 +28,6 @@ from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessTensorDescriptor
-from helion._testing import xfailIfFn
 from helion._testing import xfailIfPallasTpu
 from helion._testing.floor_division import same_floats
 from helion._testing.max_min_dim_kernels import extremum_rows
@@ -3720,11 +3718,6 @@ class TestReductions(RefEagerTestBase, TestCase):
                 )
 
     @onlyBackends(["triton", "cute"])
-    @xfailIfFn(
-        lambda: _get_backend() in ("triton", "tileir") and not in_ref_eager_mode(),
-        "Triton lowers the view as a tl.reshape of the range's 8 padded lanes "
-        "to its length, 5, which does not compile",
-    )
     def test_grid_store_through_a_view_of_a_padded_range(self) -> None:
         """A view of a padded range in its own shape, beside the sum of the
         row that gives it the row's 8 lanes, loads and stores only the range's

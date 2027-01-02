@@ -10,13 +10,25 @@ from __future__ import annotations
 
 import ast
 import inspect
+import itertools
+import logging
+import math
 import operator
 from typing import TYPE_CHECKING
-from typing import Literal
+from typing import Any
+from typing import Callable
 from typing import cast
 
+import sympy
 import torch
+from torch._dynamo.source import LocalSource
 from torch._prims_common import is_integer_dtype
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental import proxy_tensor
+from torch.fx.experimental.symbolic_shapes import DimDynamic
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.overrides import TorchFunctionMode
 
 from ...language import _decorators
 from ...language.scan_ops import _associative_scan
@@ -24,14 +36,25 @@ from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import FixedBlockSizeSource
+from ..compile_environment import LoopSpecBlockSizeSource
 from ..dtype_utils import wrapped_integer
+from ..indexing_strategy import LiveLength
+from ..indexing_strategy import codegen_padding
+from ..indexing_strategy import lane_extent
+from ..indexing_strategy import padding_lengths
+from ..indexing_strategy import selected_tile_mask
 from .reduce_ops import _register_helper_function
 from .reduce_ops import interpreter_hasattr
 from .tracing_ops import _tile_mask_expr
 from .tracing_ops import _typed_mask_literal
+from .tracing_ops import tile_length_expr
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from ..device_ir import DeviceIR
+    from ..helper_function import CombineFunction
     from ..inductor_lowering import CodegenState
 
 
@@ -49,13 +72,13 @@ def simplify_combine_views(device_ir: DeviceIR) -> None:
             _simplify_combine_views(info.graph)
 
 
+log = logging.getLogger(__name__)
 _ATEN = torch.ops.aten
+_SQUEEZES = {_ATEN.squeeze.default, _ATEN.squeeze.dim, _ATEN.squeeze.dims}
 _UNIFORM_VIEWS = frozenset(
     {
         _ATEN.unsqueeze.default,
-        _ATEN.squeeze.default,
-        _ATEN.squeeze.dim,
-        _ATEN.squeeze.dims,
+        *_SQUEEZES,
         _ATEN.view.default,
         _ATEN.reshape.default,
         _ATEN._unsafe_view.default,
@@ -70,6 +93,488 @@ _UNIFORM_VIEWS = frozenset(
         _ATEN.detach.default,
     }
 )
+
+
+def _combine_signature(graph: torch.fx.Graph) -> tuple[object, ...]:
+    # A squeeze can change a Python constant or a choice of operands
+    # even when all the promoted dtypes stay the same. Number nodes
+    # by definition order so names from independent traces don't matter.
+    numbers = {node: i for i, node in enumerate(graph.nodes)}
+    return tuple(
+        (
+            node.op,
+            node.target if node.op == "call_function" else None,
+            # Match HelperFunctionManager's literal comparison. Python
+            # equality would merge -0.0 with 0.0 (and integers with floats).
+            repr(
+                torch.fx.map_arg(
+                    (node.args, node.kwargs), lambda arg: ("node", numbers[arg])
+                )
+            ),
+            node.meta["val"].dtype if node.op != "output" else None,
+            node.meta.get("slice_size"),
+        )
+        for node in graph.nodes
+    )
+
+
+class _SliceSizeReads(TorchFunctionMode):
+    """Distinguish rank queries from reads that can depend on a tail length."""
+
+    observed = False
+    rank = False
+
+    def __torch_function__(
+        self,
+        func: Callable[..., Any],
+        types: tuple[type, ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> object:
+        result = func(*args, **(kwargs or {}))
+        if isinstance(result, (int, tuple, list)):
+            if (
+                func is torch.Tensor.dim
+                or getattr(func, "__self__", None) is torch.Tensor.ndim
+            ):
+                self.rank = True
+            else:
+                self.observed = True
+        return result
+
+
+# Keep a size-dependent callback with many tunable axes from generating
+# a Cartesian product of helper graphs during binding.
+_MAX_SLICE_TRACES = 64
+
+
+def _slice_lengths(
+    node: torch.fx.Node | None, axis: int, live: LiveLength | None
+) -> tuple[int, ...] | None:
+    """Possible block and tail lengths across configs."""
+    from ...language.memory_ops import load
+
+    env = CompileEnvironment.current()
+    if live is not None:
+        # A bound on the backing does not describe its reachable lengths.
+        # n + 1 for n in (33, 64) has two choices, even on 128 lanes.
+        expr = env.specialize_expr(live.expr)
+        symbols = list(expr.free_symbols)
+        if all(s in env.logical_choices for s in symbols):
+            choices = [env.logical_choices[s] for s in symbols]
+            if math.prod(map(len, choices)) <= _MAX_SLICE_TRACES:
+                values = {
+                    expr.xreplace(dict(zip(symbols, items, strict=True)))
+                    for items in itertools.product(*choices)
+                }
+                if all(isinstance(n, (int, sympy.Integer)) for n in values):
+                    return tuple(sorted(map(int, values)))
+        if isinstance(live.width, int) and live.width <= _MAX_SLICE_TRACES:
+            return tuple(range(1, live.width + 1))
+        return None
+    if node is None:
+        return None
+    block = env.get_block_id(node.meta["val"].size(axis))
+    if block is None or env.is_jagged_tile(block):
+        return None
+    extent = lane_extent(node, axis, role="value")
+    tile_load = node.target is load and isinstance(extent, torch.SymInt)
+    info = env.block_sizes[block]
+    source = info.block_size_source
+    if isinstance(source, FixedBlockSizeSource) and isinstance(source.value, int):
+        widths = {source.value}
+    elif isinstance(source, LoopSpecBlockSizeSource):
+        # A saved config can exceed the search range. A load clips to
+        # its axis, but a factory can expose the entire configured block.
+        limit = env.backend.max_tensor_numel
+        if limit is None:
+            return None
+        widths = {1 << i for i in range(limit.bit_length())}
+    else:
+        return None
+    if isinstance(extent, str):
+        return tuple(sorted(widths))
+    if isinstance(info.size, int) and info.size > 0:
+        tails = {info.size % w for w in widths}
+        if tile_load:
+            widths = {min(info.size, w) for w in widths}
+        return tuple(sorted((widths | tails) - {0}))
+    # Any tail can occur on a dynamic input.
+    if max(widths) <= _MAX_SLICE_TRACES:
+        return tuple(range(1, max(widths) + 1))
+    return None
+
+
+# Each entry gives a slice axis and the first length of a case. The
+# case lasts until the next entry for that axis. For a rank-only
+# callback the only breakpoints are 1 and 2.
+_SliceKey = tuple[tuple[int, int], ...]
+
+
+def _slice_keys(choices: dict[int, set[int]]) -> Iterator[_SliceKey]:
+    """Guards can introduce new breakpoints during a trace. Visit each
+    case once, lazily, so the same budget bounds both tracing passes.
+    """
+    seen: set[_SliceKey] = set()
+    while len(seen) < math.prod(map(len, choices.values())):
+        axes = [sorted(lengths) for lengths in choices.values()]
+        for lengths in itertools.product(*axes):
+            key = tuple(zip(choices, lengths, strict=True))
+            if key not in seen:
+                seen.add(key)
+                yield key
+
+
+def _drop_identity_views(graph: torch.fx.Graph) -> None:
+    # Reading a.shape to spell a.view(a.shape) should neither obstruct a
+    # size-dependent trace nor add a size slot to an ordinary combine.
+    changed = False
+    for node in graph.nodes:
+        if node.target not in (
+            _ATEN.view.default,
+            _ATEN.reshape.default,
+            _ATEN._unsafe_view.default,
+            _ATEN.slice.Tensor,
+        ):
+            continue
+        source = node.all_input_nodes[0]
+        before, after = source.meta["val"].shape, node.meta["val"].shape
+        if len(before) == len(after) and all(
+            statically_known_true(a == b) for a, b in zip(before, after, strict=True)
+        ):
+            node.replace_all_uses_with(source)
+            graph.erase_node(node)
+            changed = True
+    if changed:
+        graph.eliminate_dead_code()
+
+
+def _supports_slice(g: torch.fx.Graph) -> bool:
+    for node in g.nodes:
+        if node.op in ("placeholder", "output"):
+            continue
+        op = node.target
+        if (
+            not isinstance(op, torch._ops.OpOverload)
+            or op._schema.is_mutable
+            or torch.Tag.nondeterministic_seeded in op.tags
+            or not isinstance(node.meta.get("val"), torch.Tensor)
+            or (
+                op not in _SQUEEZES
+                and op
+                not in (
+                    _ATEN.unsqueeze.default,
+                    torch.ops.prims.convert_element_type.default,
+                    _ATEN.alias.default,
+                    _ATEN.detach.default,
+                )
+                and not (op is _ATEN.full.default and not node.meta["val"].ndim)
+                and torch.Tag.pointwise not in op.tags
+            )
+        ):
+            return False
+    return True
+
+
+def _try_trace_slice(
+    combine_fn: CombineFunction,
+    inputs: torch.Tensor | tuple[torch.Tensor, ...],
+    shape: tuple[int | torch.SymInt, ...],
+) -> torch.fx.Graph | None:
+    from ... import exc
+    from ..helper_function import trace_combine_graph
+
+    try:
+        graph = trace_combine_graph(
+            combine_fn, inputs, reduction=False, slice_shape=shape
+        )
+    except exc.Base:
+        raise
+    except Exception:
+        # A vector-only callback can signal that requirement with any
+        # exception. Keep the fallback local to tracing the callback.
+        log.debug("Could not trace scan combine on slice %s", shape, exc_info=True)
+        return None
+    _drop_identity_views(graph)
+    return graph
+
+
+def _symbolic_slice(
+    combine_fn: CombineFunction,
+    inputs: torch.Tensor | tuple[torch.Tensor, ...],
+    sizes: dict[int, int],
+    dynamic: set[int],
+    choices: dict[int, set[int]],
+    shared: dict[int, int],
+) -> torch.fx.Graph | None:
+    """Trace non-singletons without guessing a length for a Python size read.
+
+    Use a private shape environment. A guard describes a branch *inside*
+    this program, never a constraint on the kernel's inputs or configs.
+    A comparison against a constant splits the axis at that constant.
+    """
+    env = ShapeEnv()
+    symbols: dict[sympy.Expr, int] = {}
+    shape: dict[int, int | torch.SymInt] = {}
+    for axis, size in sizes.items():
+        if axis in shared:
+            shape[axis] = shape[shared[axis]]
+            continue
+        if axis not in dynamic or size <= 1:
+            shape[axis] = size
+            continue
+        source = LocalSource(f"slice_{axis}")
+        symbol = env.create_symbol(size, source, dynamic_dim=DimDynamic.DYNAMIC)
+        symbols[symbol] = axis
+        shape[axis] = env.create_symintnode(symbol, hint=size, source=source)
+    with FakeTensorMode(shape_env=env):
+        graph = _try_trace_slice(combine_fn, inputs, tuple(shape.values()))
+    if graph is None:
+        return None
+    for guard in env.guards:
+        test = guard.expr
+        if not isinstance(test, sympy.core.relational.Relational):
+            return None
+        if test.lhs not in symbols:
+            test = test.reversed
+        if test.lhs not in symbols or not isinstance(test.rhs, sympy.Integer):
+            return None
+        bound = int(test.rhs)
+        choices[symbols[test.lhs]].update(n for n in (bound, bound + 1) if n > 1)
+
+    # A surviving size read is uniform in a program, but Triton's scan
+    # region cannot capture a device scalar. Carry it as an extra slot
+    # and pass the left copy through every combine.
+    tensor = inputs[0] if isinstance(inputs, (list, tuple)) else inputs
+    placeholders = graph.find_nodes(op="placeholder")
+    middle = placeholders[len(placeholders) // 2]
+    extra: dict[tuple[int, int, tuple[int, ...]], torch.fx.Node] = {}
+    for node in list(graph.nodes):
+        if not isinstance(value := node.meta.get("val"), torch.SymInt):
+            continue
+        if all(isinstance(user.meta.get("val"), torch.SymInt) for user in node.users):
+            continue
+        # A size or numel is a product of known and live slice lengths.
+        # Include a constant offset, which FX can fold into the same read.
+        expr = value._sympy_()
+        assert isinstance(expr, sympy.Expr)
+        offset, product = expr.as_coeff_Add()
+        factors = sympy.Mul.make_args(product)
+        if not all(isinstance(f, sympy.Integer) or f in symbols for f in factors):
+            return None
+        scale = math.prod(int(f) for f in factors if isinstance(f, sympy.Integer))
+        axes = tuple(sorted(symbols[f] for f in factors if f in symbols))
+        key = (int(offset), scale, axes)
+        if key in extra:
+            node.replace_all_uses_with(extra[key])
+            continue
+        # Even a small tile can have a large Python offset or multiplier.
+        # Widen before the arithmetic, not just at the final splat.
+        limit = CompileEnvironment.current().backend.max_tensor_numel
+        if limit is None or (bound := abs(int(offset)) + abs(scale) * limit) >= 2**63:
+            return None
+        dtype = torch.int64 if bound >= 2**31 else torch.int32
+        with graph.inserting_before(middle):
+            left = graph.placeholder(f"slice_size_{len(extra)}")
+        with graph.inserting_after(placeholders[-1]):
+            right = graph.placeholder(f"other_size_{len(extra)}")
+        placeholders.append(right)
+        left.meta["val"] = right.meta["val"] = tensor.new_empty((), dtype=dtype)
+        left.meta["slice_size"] = key
+        node.replace_all_uses_with(left)
+        extra[key] = left
+    if extra:
+        output = graph.output_node()
+        values = output.args[0]
+        if not isinstance(values, (tuple, list)):
+            values = (values,)
+        output.args = ((*values, *extra.values()),)
+        graph.eliminate_dead_code()
+    # Discard the private shape environment before lowering.
+    for node in graph.nodes:
+        if isinstance(value := node.meta.get("val"), torch.Tensor):
+            node.meta["val"] = tensor.new_empty(
+                (1,) if value.ndim else (), dtype=value.dtype
+            )
+    return graph
+
+
+def trace_slice_combines(
+    combine_fn: CombineFunction,
+    inputs: torch.Tensor | tuple[torch.Tensor, ...],
+    dim: int,
+    tracer: proxy_tensor.PythonKeyTracer,
+) -> dict[_SliceKey, torch.fx.Graph]:
+    """Specialize size reads and squeezes before FX folds them away.
+
+    Static axes already have known lengths. Most callbacks need just the
+    original graph, even when a tile ends in a singleton.
+    """
+    from ..helper_function import trace_combine_graph
+
+    tensor = inputs[0] if isinstance(inputs, (tuple, list)) else inputs
+    reads = _SliceSizeReads()
+
+    def observed_combine(*args: torch.Tensor) -> object:
+        # Only watch the callback. FX itself reads every tensor's sizes.
+        with reads:
+            return combine_fn(*args)
+
+    observed = cast("CombineFunction", observed_combine)
+    initial = (1,)
+    try:
+        graph = trace_combine_graph(observed, inputs, reduction=False)
+    except (IndexError, ValueError) as error:
+        if tensor.ndim <= 2 or (isinstance(error, ValueError) and not reads.observed):
+            raise
+        # A vector has no second axis to index, squeeze or unpack.
+        initial = (1,) * (tensor.ndim - 1)
+        graph = trace_combine_graph(
+            observed, inputs, reduction=False, slice_shape=initial
+        )
+    squeezes = [node for node in graph.nodes if node.target in _SQUEEZES]
+    if not squeezes and not reads.observed and not (reads.rank and tensor.ndim > 2):
+        return {(): graph}
+
+    _drop_identity_views(graph)
+    if not _supports_slice(graph):
+        return {(): graph}
+    env = CompileEnvironment.current()
+    sizes = {
+        axis: env.static_kernel_tensor_extent(size)
+        for axis, size in enumerate(tensor.shape)
+        if axis != dim % tensor.ndim
+    }
+    slot = tracer.tensor_tracker.get(tensor)
+    source = slot.proxy.node if isinstance(slot, proxy_tensor._ProxyTensor) else None
+    live: dict[int, LiveLength] = {}
+    if source is not None:
+        for axis, length in enumerate(padding_lengths(source) or ()):
+            if axis in sizes and length is not None:
+                if isinstance(length, LiveLength):
+                    live[axis] = length
+                    sizes[axis] = None
+                else:
+                    sizes[axis] = length
+    # Repeated uses of the same selection (e.g. full([n, n, ...]))
+    # can never disagree. Enumerate and dispatch on that choice once.
+    representatives: dict[LiveLength, int] = {}
+    shared = {
+        axis: first
+        for axis, length in live.items()
+        if (first := representatives.setdefault(length, axis)) != axis
+    }
+    varying = [axis for axis, size in sizes.items() if size is None]
+    # A direct squeeze(dim) can only change rank at that one position.
+    # With intervening views or a bare squeeze(), consider every axis.
+    if len(varying) > 1 and all(
+        node.target is _ATEN.squeeze.dim and node.all_input_nodes[0].op == "placeholder"
+        for node in squeezes
+    ):
+        axes = list(sizes)
+        affected = {axes[cast("int", node.args[1])] for node in squeezes}
+        varying = [axis for axis in varying if axis in affected]
+    varying = list(dict.fromkeys(shared.get(axis, axis) for axis in varying))
+    traced = {initial: graph}
+    remaining = _MAX_SLICE_TRACES - 1
+    choices = {axis: {1, 2} for axis in varying}
+    dynamic: set[int] = set()
+    if math.prod(map(len, choices.values())) > remaining:
+        # A bare squeeze can name many axes that are never singletons.
+        # Prune them before forming the Cartesian product.
+        for axis in varying:
+            lengths = _slice_lengths(source, axis, live.get(axis))
+            if lengths is not None:
+                choices[axis] = {1 if n == 1 else 2 for n in lengths}
+
+    def trace(key: _SliceKey) -> torch.fx.Graph | None:
+        nonlocal remaining
+        selected = dict(key)
+        dims = {
+            axis: size if size is not None else selected.get(shared.get(axis, axis), 2)
+            for axis, size in sizes.items()
+        }
+        shape = tuple(dims.values())
+        symbolic = any(dims[axis] != 1 for axis in dynamic)
+        if not symbolic and shape in traced:
+            return traced[shape]
+        if not remaining:
+            return None
+        remaining -= 1
+        if symbolic:
+            return _symbolic_slice(combine_fn, inputs, dims, dynamic, choices, shared)
+        variant = _try_trace_slice(observed, inputs, shape)
+        if variant is not None:
+            traced[shape] = variant
+        return variant
+
+    for retry in (False, True):
+        # A size read in the initial trace already rules out the rank-only
+        # shortcut. A later variant may be the first to take that branch.
+        exact = retry or reads.observed
+        if exact:
+            # A Python size read can observe even an axis not directly
+            # squeezed. Prefer known lengths. Trace unbounded axes
+            # symbolically, including products too large to enumerate.
+            choices = {}
+            for axis, size in sizes.items():
+                if size is not None or axis in shared:
+                    continue
+                possible = _slice_lengths(source, axis, live.get(axis))
+                if possible is None:
+                    dynamic.add(axis)
+                choices[axis] = set(possible or (1, 2))
+            if math.prod(map(len, choices.values())) > _MAX_SLICE_TRACES:
+                dynamic.update(choices)
+                choices = {axis: {1, 2} for axis in choices}
+
+        if math.prod(map(len, choices.values())) > _MAX_SLICE_TRACES:
+            return {(): graph}
+        variants: dict[_SliceKey, torch.fx.Graph] = {}
+        unique: dict[tuple[object, ...], torch.fx.Graph] = {}
+        for key in _slice_keys(choices):
+            variant = trace(key)
+            if variant is None or not _supports_slice(variant):
+                return {(): graph}
+            if reads.observed and not exact and None in sizes.values():
+                break
+            variants[key] = unique.setdefault(_combine_signature(variant), variant)
+        else:
+            break
+
+    for variant in unique.values():
+        for node in variant.nodes:
+            if node.op == "output":
+                continue
+            value = node.meta["val"]
+            # A concrete slice length can exceed the operand's dtype.
+            # PyTorch wraps an integer in this arithmetic. A literal
+            # outside the dtype's range cannot be built by tl.full.
+            if node.target in (
+                _ATEN.add.Tensor,
+                _ATEN.sub.Tensor,
+                _ATEN.mul.Tensor,
+                _ATEN.bitwise_and.Tensor,
+                _ATEN.bitwise_or.Tensor,
+                _ATEN.bitwise_xor.Tensor,
+            ) and is_integer_dtype(value.dtype):
+                for i, arg in enumerate(node.args):
+                    if type(arg) is int:
+                        node.update_arg(i, wrapped_integer(arg, value.dtype))
+            if value.ndim:
+                node.meta["val"] = value.new_empty((1,))
+            node.meta.pop("tensor_meta", None)
+            node.meta["slice_combine"] = True
+    # Drop tests on axes that never change the helper.
+    for axis in choices:
+        reduced: dict[_SliceKey, torch.fx.Graph] = {}
+        for key, helper in variants.items():
+            rest = tuple(item for item in key if item[0] != axis)
+            if reduced.setdefault(rest, helper) is not helper:
+                break
+        else:
+            variants = reduced
+    return variants
 
 
 def _source_lane(node: torch.fx.Node, source: torch.fx.Node, lane: int) -> int:
@@ -148,7 +653,11 @@ def _simplify_combine_views(graph: torch.fx.Graph) -> None:
         # singleton views when every operand stays dimensioned. A squeeze
         # to rank zero in the trace may leave the real slice dimensioned,
         # which changes type promotion (notably for torch.where).
-        if slice_input and (not value.ndim or value.numel() != 1):
+        if (
+            slice_input
+            and not node.meta.get("slice_combine")
+            and (not value.ndim or value.numel() != 1)
+        ):
             return
         if node.op == "placeholder":
             continue
@@ -233,19 +742,160 @@ def _promote_combine_where(graph: torch.fx.Graph, node: torch.fx.Node) -> None:
 def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     """Generate code for associative scan with combine function."""
 
-    combine_graph_id = state.proxy_arg(0)
+    assert state.fx_node is not None
+    helper = cast("int", state.proxy_arg(0))
+    variants = state.fx_node.meta.get("slice_combines")
+    if not variants:
+        return _scan_results(state, _scan_expression(state, helper))
+
+    lengths: dict[int, set[int]] = {}
+    for key in variants:
+        for axis, length in key:
+            lengths.setdefault(axis, set()).add(length)
+    tests = {
+        axis: _slice_axis_cases(state, axis, choices)
+        for axis, choices in lengths.items()
+    }
+    cases: dict[int, list[str]] = {}
+    for key, graph_id in variants.items():
+        terms = []
+        for axis, length in key:
+            if length not in tests[axis]:
+                break
+            if test := tests[axis][length]:
+                terms.append(f"({test})")
+        else:
+            cases.setdefault(graph_id, []).append(" & ".join(terms))
+    if len(cases) == 1:
+        return _scan_results(state, _scan_expression(state, next(iter(cases))))
+
+    # All tests are uniform over the program. Emit one copy of each
+    # distinct helper and execute only the scan for this slice.
+    name = state.device_function.new_var("scan_result")
+    statements = []
+    expressions = {}
+    # Put the most common helper last, where the else needs no test.
+    for i, (graph_id, alternatives) in enumerate(
+        sorted(cases.items(), key=lambda pair: len(pair[1]))
+    ):
+        if i == len(cases) - 1:
+            statements.append("else:")
+        else:
+            keyword = "if" if i == 0 else "elif"
+            statements.append(f"{keyword} {' | '.join(alternatives)}:")
+        statements.append(f"    {name} = {{scan_{i}}}")
+        expressions[f"scan_{i}"] = _scan_expression(state, graph_id)
+    state.add_statement(statement_from_string("\n".join(statements), **expressions))
+    return _scan_results(state, expr_from_string(name))
+
+
+def _slice_axis_length(
+    state: CodegenState,
+    axis: int,
+) -> tuple[int | str, int | None, int | None]:
+    """Return the live length and any known full and last tile lengths."""
+    assert state.fx_node is not None
+    inputs = state.fx_node.args[1]
+    source = inputs[0] if isinstance(inputs, (list, tuple)) else inputs
+    assert isinstance(source, torch.fx.Node)
+    env = CompileEnvironment.current()
+    fn = state.device_function
+    size = source.meta["val"].size(axis)
+    block = env.get_block_id(size)
+    if block is None or env.logical_widths:
+        padding = padding_lengths(source)
+        if padding and isinstance(live := padding[axis], LiveLength):
+            return fn.sympy_expr(live.expr), None, None
+    if block is None:
+        return fn.literal_expr(size), None, None
+    width = fn.resolved_block_size(block)
+    if isinstance(width, int) and width == 1:
+        return 1, None, None
+    flags = []
+    whole = isinstance(lane_extent(source, axis, role="value", selections=flags), str)
+    extent = None if whole else tile_length_expr(state, block)
+    full = width if isinstance(width, int) else fn.block_size_var(block) or 1
+    if extent is None:
+        return full, None, None
+    if flags:
+        live_tile = " & ".join(f"({fn.sympy_expr(flag.expr)} != 0)" for flag in flags)
+        extent = f"tl.where({live_tile}, {extent}, {full})"
+    size = env.block_sizes[block].size
+    if not isinstance(width, int) or env.block_sizes[block].reduction:
+        return extent, None, None
+    tail = size % width if isinstance(size, int) else None
+    return extent, width, tail
+
+
+def _slice_axis_cases(
+    state: CodegenState, axis: int, choices: set[int]
+) -> dict[int, str]:
+    """Fold configuration constants before dispatching on live lengths."""
+    extent, full, tail = _slice_axis_length(state, axis)
+
+    def case(length: int) -> int:
+        return max((n for n in choices if n <= length), default=min(choices))
+
+    if isinstance(extent, int):
+        return {case(extent): ""}
+    if full is not None:
+        if tail is None:
+            choices = {n for n in choices if n <= full} or {min(choices)}
+        else:
+            choices = {case(full), case(tail or full)}
+    if len(choices) == 1:
+        return {next(iter(choices)): ""}
+    cases = {}
+    ordered = sorted(choices)
+    for i, n in enumerate(ordered):
+        if i == len(ordered) - 1:
+            cases[n] = f"({extent}) >= {n}"
+        elif ordered[i + 1] == n + 1:
+            cases[n] = f"({extent}) == {n}"
+        elif i == 0:
+            cases[n] = f"({extent}) < {ordered[i + 1]}"
+        else:
+            cases[n] = f"(({extent}) >= {n}) & (({extent}) < {ordered[i + 1]})"
+    return cases
+
+
+def _scan_expression(state: CodegenState, combine_graph_id: int) -> ast.AST:
     dim = state.proxy_arg(2)
     reverse = state.proxy_arg(3)
     is_tuple_input = state.proxy_arg(4)
-
     input_tensor = _get_input_tensor_ast(state, bool(is_tuple_input))
-    helper_func_name = _register_helper_function(state, cast("int", combine_graph_id))
+    helper_func_name = _register_helper_function(state, combine_graph_id)
+    size_slots = [
+        node
+        for node in state.get_graph(combine_graph_id).graph.find_nodes(op="placeholder")
+        if "slice_size" in node.meta
+    ]
+    if size_slots:
+        values: list[ast.AST] = (
+            list(input_tensor.elts)
+            if isinstance(input_tensor, ast.Tuple)
+            else [input_tensor]
+        )
+        for slot in size_slots:
+            offset, scale, axes = slot.meta["slice_size"]
+            dtype = "tl.int64" if slot.meta["val"].dtype == torch.int64 else "tl.int32"
+            factors = [f"({_slice_axis_length(state, axis)[0]})" for axis in axes]
+            size = " * ".join(factors) or "1"
+            if scale != 1 or offset:
+                size = f"tl.cast({size}, {dtype}) * {scale}"
+            if offset:
+                size = f"{size} + {offset}"
+            values.append(
+                expr_from_string(
+                    f"tl.full({{value}}.shape, {size}, {dtype})", value=values[0]
+                )
+            )
+        input_tensor = create(ast.Tuple, elts=values, ctx=ast.Load())
+    packed = bool(is_tuple_input or size_slots)
     valid, suffix = _scan_valid_lanes(state, cast("int", dim), bool(reverse))
-    combine = (
-        None if is_tuple_input else _plain_combine(state, cast("int", combine_graph_id))
-    )
+    combine = None if packed else _plain_combine(state, combine_graph_id)
     helper_func_name = _register_interpreted_arithmetic(
-        state, cast("int", combine_graph_id), helper_func_name
+        state, combine_graph_id, helper_func_name
     )
     if (
         valid is not None
@@ -259,7 +909,7 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         # A flag beside each value keeps the lanes that hold no element out
         # of the combine.
         input_tensor, helper_func_name = _with_validity(
-            state, input_tensor, valid, helper_func_name, bool(is_tuple_input)
+            state, input_tensor, valid, helper_func_name, packed
         )
     if suffix is not None:
         # Keep the preceding registered or jagged semantics in the padded
@@ -269,7 +919,7 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
             input_tensor,
             suffix,
             helper_func_name,
-            bool(is_tuple_input) or valid is not None,
+            packed or valid is not None,
             preserve_suffix=True,
         )
     shape = [*state.proxy_tensor_arg(1).size()]
@@ -285,13 +935,22 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         bool(reverse),
     )
 
-    if is_tuple_input:
-        # One bound scan serves every result.
-        inputs = state.proxy_arg(1)
-        assert isinstance(inputs, (tuple, list))
+    if size_slots or valid is not None or suffix is not None:
+        if not is_tuple_input:
+            return expr_from_string("{scan}[0]", scan=scan_expr)
+        # All dispatch arms must return the same tuple type, even when
+        # one carries a size and another has only a validity flag.
+        if state.fx_node is not None and "slice_combines" in state.fx_node.meta:
+            slots = state.proxy_arg(1)
+            assert isinstance(slots, (list, tuple))
+            return expr_from_string(f"{{scan}}[:{len(slots)}]", scan=scan_expr)
+    return scan_expr
+
+
+def _scan_results(state: CodegenState, scan_expr: ast.AST) -> ast.AST | list[ast.AST]:
+    inputs = state.proxy_arg(1)
+    if isinstance(inputs, (tuple, list)):
         return state.tuple_results(scan_expr, len(inputs), prefix="scan_tuple")
-    if valid is not None or suffix is not None:
-        return expr_from_string("{scan}[0]", scan=scan_expr)
     return scan_expr
 
 
@@ -393,89 +1052,6 @@ def _with_validity(
     return operands, name
 
 
-def _scan_extent(
-    node: object, dim: int
-) -> int | torch.SymInt | Literal["block"] | None:
-    """Recover a declared literal width or a tile's live axis.
-
-    An operand's tile symbol alone is ambiguous. A factory declared
-    with tile.block_size uses the same symbol as a load of the live tile.
-    Only use that symbol when the axis comes from actual tile positions.
-    """
-    from ...language.creation_ops import full
-    from ...language.memory_ops import load
-    from ...language.tile_ops import tile_index
-    from ..indexing_strategy import LANE_PRESERVING_OPS
-    from ..indexing_strategy import _captured_value
-    from ..indexing_strategy import is_tile_subscript
-    from ..indexing_strategy import value_dim_positions
-
-    if not isinstance(node, torch.fx.Node):
-        return None
-    env = CompileEnvironment.current()
-    block = env.get_block_id(node.meta["val"].size(dim))
-    pending = [(node, dim)]
-    seen: set[tuple[torch.fx.Node, int]] = set()
-    lengths: set[int] = set()
-    block_factory = False
-    while pending:
-        current, axis = pending.pop()
-        if (current, axis) in seen:
-            continue
-        seen.add((current, axis))
-        value = current.meta.get("val")
-        if not isinstance(value, torch.Tensor) or axis < 0:
-            continue
-        if current.target in (load, tile_index):
-            size = value.size(axis)
-            if block is None or env.get_block_id(size) != block:
-                continue
-            if current.target is tile_index:
-                return size
-            index = current.args[1]
-            assert isinstance(index, (tuple, list))
-            positions = value_dim_positions(index)
-            if len(positions) == value.ndim and is_tile_subscript(
-                index[positions[axis]]
-            ):
-                return size
-        elif current.target in (full, _ATEN.full.default):
-            shape = current.args[0]
-            if isinstance(shape, (list, tuple)) and axis < len(shape):
-                size = shape[axis]
-                if isinstance(size, int) and size > 1:
-                    lengths.add(size)
-                elif (
-                    block is not None
-                    and env.get_block_id(value.size(axis)) == block
-                    and "full_block_axes" in current.meta
-                ):
-                    if axis not in current.meta["full_block_axes"]:
-                        return value.size(axis)
-                    block_factory = True
-        elif (capture := _captured_value(current)) is not None:
-            if capture[1] is None:
-                pending.append((capture[0], axis))
-        elif current.target in LANE_PRESERVING_OPS:
-            source = current.args[0]
-            assert isinstance(source, torch.fx.Node)
-            original = source.meta["val"]
-            if value.ndim == original.ndim and env.known_equal(
-                value.size(axis), original.size(axis)
-            ):
-                pending.append((source, axis))
-        elif (
-            isinstance(current.target, torch._ops.OpOverload)
-            and torch.Tag.pointwise in current.target.tags
-        ):
-            for arg in current.all_input_nodes:
-                if isinstance(source := arg.meta.get("val"), torch.Tensor):
-                    pending.append((arg, axis + source.ndim - value.ndim))
-    if lengths:
-        return lengths.pop() if len(lengths) == 1 else None
-    return "block" if block_factory else None
-
-
 def _scan_valid_lanes(
     state: CodegenState, dim: int, reverse: bool
 ) -> tuple[str | None, str | None]:
@@ -529,25 +1105,42 @@ def _scan_valid_lanes(
             for operand in compatible.values()
             if (predicate := _literal_scan_mask(state, operand, dim)) is not None
         }
+        assert state.fx_node is not None
+        inputs = state.fx_node.args[1]
+        if not isinstance(inputs, (list, tuple)):
+            inputs = (inputs,)
+        for i, operand in compatible.items():
+            source = inputs[i]
+            assert isinstance(source, torch.fx.Node)
+            lengths = codegen_padding(
+                source, state.device_function, physical_dims=physical_axes
+            )
+            if lengths is None or len(lengths) != operand.ndim:
+                continue
+            length = lengths[dim]
+            if isinstance(length, str):
+                literals.add(f"tl.broadcast_to({length}, {{value}}.shape)")
+            elif length is not None:
+                mask = _literal_scan_mask(state, operand, dim, extent=length)
+                if mask is not None:
+                    literals.add(mask)
         if any(
             env.get_block_id(operand.size(dim)) is not None
             for operand in compatible.values()
         ):
-            assert state.fx_node is not None
-            inputs = state.fx_node.args[1]
-            if not isinstance(inputs, (list, tuple)):
-                inputs = (inputs,)
-            extents = {i: _scan_extent(inputs[i], dim) for i in compatible}
-            # A block-sized factory never proves a live tile mask.
-            # A different slot may still contribute one below.
-            if isinstance(extents[0], str):
-                registered_scan = None
             tile_masks: dict[str, None] = {}
             for i, operand in compatible.items():
-                extent = extents[i]
+                flags = []
+                extent = lane_extent(inputs[i], dim, selections=flags)
+                if i == 0 and isinstance(extent, str):
+                    # Another slot can still contribute a tile predicate.
+                    registered_scan = None
                 if isinstance(extent, torch.SymInt):
                     if (mask := _scanned_lanes_valid(state, operand, dim)) is not None:
+                        mask = selected_tile_mask(mask, flags, state.device_function)
                         tile_masks[mask] = None
+                        if i == 0:
+                            registered_scan = mask
                 elif (
                     isinstance(extent, int)
                     and (mask := _literal_scan_mask(state, operand, dim, extent=extent))

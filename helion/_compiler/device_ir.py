@@ -119,9 +119,9 @@ from .inductor_lowering import ConditionalAlias
 from .inductor_lowering import ReductionLowering
 from .inductor_lowering import codegen_call_with_graph
 from .inductor_lowering import float_operand_dtype
-from .inductor_lowering import outer_nodes_of_placeholders
 from .inductor_lowering import prepare_graph_lowerings
 from .inductor_lowering import replays_a_config_scalar
+from .inductor_lowering import to_symint
 from .inductor_lowering_extra import DEVICE_SCALE_CHECK
 from .inductor_lowering_extra import HOST_SCALAR_CHECKS
 from .inductor_lowering_extra import INTEGER_POWER_SCALAR
@@ -153,6 +153,9 @@ from .source_location import current_location
 from .source_location import nodes_have_locations
 from .static_loop_unroller import static_step
 from .symbolic_method_checks import replaced_in_this_thread
+from .tensor_utils import SHAPE_ATTRIBUTES
+from .tensor_utils import shape_attribute
+from .tensor_utils import tensor_for_shape_read
 from .type_info import BlockSizeType
 from .type_info import CallableType
 from .type_info import ClassType
@@ -163,6 +166,7 @@ from .type_info import GridIndexType
 from .type_info import IterType
 from .type_info import JaggedTileIndexType
 from .type_info import LiteralType
+from .type_info import LogicalShapeReads
 from .type_info import NestedFunctionType
 from .type_info import NumericType
 from .type_info import SequenceType
@@ -217,6 +221,7 @@ if TYPE_CHECKING:
     from .cute.execution_plans import CuTeGridExecutionPlan
     from .device_function import DeviceFunction
     from .device_ir_analysis import DeviceIRAnalysis
+    from .indexing_strategy import Padding
     from .tile_dependency import TaskFamily
     from .tile_dependency import TileDependencyGraph
 
@@ -1098,6 +1103,45 @@ class NodeArgsGraphInfo(GraphInfo):
                     yield cast("int", user.args[1]), initial.id, phi
 
 
+def _name_lengths(state: CodegenState) -> None:
+    """Make the names available to both arms and the enclosing graph."""
+    from .device_function import VarInfo
+
+    if (node := state.fx_node) is not None:
+        fn = state.device_function
+        for length in node.meta.get("length_changes", ()):
+            fn.expr_to_var_info[length.expr] = VarInfo(fn.new_var("live_length"), node)
+
+
+def _emit_lengths(state: CodegenState, side: int) -> None:
+    """Assign only extents that differ at a join, in parallel for a swap.
+
+    The two sides are the two arms of an if, or the value before a loop
+    and its update. The symbol also names the live count in a statistic.
+    """
+    node = state.fx_node
+    if node is None or not (changes := node.meta.get("length_changes")):
+        return
+    from .indexing_strategy import TileFlags
+
+    fn = state.device_function
+    targets, values = [], []
+    for length, alternatives in changes.items():
+        targets.append(fn.expr_to_var_info[length.expr].name)
+        source = alternatives[side]
+        if isinstance(source, TileFlags):
+            values.append(source.codegen(fn))
+            continue
+        values.append(
+            CompileEnvironment.current().backend.full_expr([], str(source), torch.int32)
+            if isinstance(source, int)
+            else fn.sympy_expr(source.expr)
+        )
+    state.add_statement(
+        statement_from_string(f"{', '.join(targets)} = {', '.join(values)}")
+    )
+
+
 @dataclasses.dataclass
 class ForLoopGraphInfo(NodeArgsGraphInfo):
     block_ids: list[int]
@@ -1146,6 +1190,8 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
                 self, state, device_loop
             )
             initials = self._carried_initials(state)
+            _name_lengths(state)
+            _emit_lengths(state, 0)
             with (
                 state.codegen.carrying(initials.values()),
                 state.codegen.add_device_loop(
@@ -1161,6 +1207,7 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
                         args,
                     )
                 ]
+                _emit_lengths(state, 1)
                 CompileEnvironment.current().backend.finish_device_loop_body(
                     state, device_loop, outputs, initials
                 )
@@ -2449,10 +2496,12 @@ class IfGraphInfo(NodeArgsGraphInfo):
                 return state.codegen.divergent_control_flow()
             return contextlib.nullcontext()
 
+        _name_lengths(state)
         with divergent(), state.codegen.set_statements(body_stmts):
             if_outputs = codegen_call_with_graph(state.codegen, self.graph, if_args)
             if_outputs = self.copy_outer_outputs(state, if_outputs, 0)
             if_outputs = self.join_reassigned_live_ins(state, if_outputs, 0, self.graph)
+            _emit_lengths(state, 0)
 
         else_outputs = []
         if self.else_branch is not None:
@@ -2466,6 +2515,7 @@ class IfGraphInfo(NodeArgsGraphInfo):
                 else_outputs = self.join_reassigned_live_ins(
                     state, else_outputs, 1, else_graph.graph
                 )
+                _emit_lengths(state, 1)
 
         graph_info = state.get_graph(state.proxy_arg(1))
         assert isinstance(graph_info, IfGraphInfo)
@@ -2615,6 +2665,8 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
                 )
             )
 
+        _name_lengths(state)
+        _emit_lengths(state, 0)
         condition_statements: list[ast.AST] = []
         cond_expr = emit_condition(condition_statements)
         cond_var = state.device_function.new_var("while_cond")
@@ -2649,6 +2701,7 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             )
             self._move_results(state, outputs, copies, initials)
             _results_apart(state, outputs, _output_nodes(self.graph), initials)
+            _emit_lengths(state, 1)
             loop_condition_update: list[ast.AST] = []
             cond_expr_loop = emit_condition(loop_condition_update)
         body_statements.extend(loop_condition_update)
@@ -3081,7 +3134,7 @@ class DeviceIR:
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_BLOCK_IDS_REGISTERED, self.host_function, self
         )
-        if not rdims:
+        if not rdims and not env.factory_reduction_positions:
             return
         num_original_graphs = len(self.graphs)
 
@@ -3097,7 +3150,22 @@ class DeviceIR:
         tile_dims = {
             node.meta["lowering"].block_index for node in tile_reductions(self.graphs)
         }
+
+        widened: set[int] = set()
+        if env.widened_block_ids:
+            widened = {
+                rdim.block_id
+                for rdim in rdims
+                if isinstance(rdim.size, torch.SymInt)
+                and env.widened_block_ids.get(rdim.size._sympy_()) is not None
+            }
+        factory_positions: dict[int, int] = {}
+        if widened or env.factory_reduction_positions:
+            factory_positions = self._legacy_factory_loops(widened, retired)
         for rdim in rdims:
+            if rdim.block_id in widened:
+                # A widened backing is materialized as a whole.
+                continue
             graph_to_info: dict[int, RolledReductionInfo] = {}
             allow_loop = False
 
@@ -3267,7 +3335,9 @@ class DeviceIR:
                 if (allow_loop or reason is not None)
                 and rdim.block_id not in newly_rolled
             }
-            self._record_legacy_reduction_loops(rolled, retired, num_original_graphs)
+            self._record_legacy_reduction_loops(
+                rolled, retired, num_original_graphs, factory_positions
+            )
             if (
                 env.backend.gives_rolled_stores_loops()
                 or env.backend.runs_rolled_stores_by_lane()
@@ -3536,6 +3606,53 @@ class DeviceIR:
             refusals.append(_PLACES_REASON)
         return refusals[0] if refusals else None
 
+    def _legacy_factory_loops(
+        self, widened: set[int], retired: dict[int, set[int]]
+    ) -> dict[int, int]:
+        """Recover the original dimensions of reductions sharing a backing.
+
+        BLOCK + 6 - n for n in (6, 8) used to have a separate BLOCK - 2
+        dimension. Rolling the tile itself would pick up unrelated uses
+        such as a gather along BLOCK. Only the reductions that used the
+        original dimension belong to its loop.
+        """
+        from .indexing_strategy import legacy_reduction_size
+
+        env = CompileEnvironment.current()
+        positions = {
+            block: block for block in widened
+        } | env.factory_reduction_positions
+        reductions: dict[int, set[torch.fx.Node]] = {}
+        slot_positions: dict[int, int] = {}
+        first_new = len(env.block_sizes)
+        for info in self.graphs:
+            for node in info.graph.nodes:
+                if not (
+                    isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
+                    and lowering.block_index in positions
+                    and (size := legacy_reduction_size(node)) is not None
+                ):
+                    continue
+                old = env.allocate_reduction_dimension(
+                    to_symint(size), guard=False
+                ).block_id
+                if old < first_new and old not in widened:
+                    # An unchanged reduction already owns this dimension.
+                    continue
+                reductions.setdefault(old, set()).add(node)
+                position = positions[lowering.block_index]
+                slot_positions[old] = min(position, slot_positions.get(old, position))
+        for block_id, nodes in reductions.items():
+            if block_id >= first_new:
+                # A dimension created only for saved configs has an ID
+                # but must never acquire a codegen strategy.
+                env.block_sizes[block_id].retire_reduction()
+            if graphs := self._old_loop_graphs(
+                block_id, len(self.graphs), factory_reductions=nodes
+            ):
+                retired[block_id] = graphs
+        return slot_positions
+
     def _legacy_loop_graphs(self, block_id: int, num_original_graphs: int) -> set[int]:
         """The original graphs of the loop an older version offered the
         reduction dim ``block_id``, which the roller now refuses.
@@ -3574,7 +3691,12 @@ class DeviceIR:
         return self._old_loop_graphs(block_id, num_original_graphs)
 
     def _old_loop_graphs(
-        self, block_id: int, num_original_graphs: int, *, subscript_extent: bool = False
+        self,
+        block_id: int,
+        num_original_graphs: int,
+        *,
+        subscript_extent: bool = False,
+        factory_reductions: set[torch.fx.Node] | None = None,
     ) -> set[int]:
         """The original graphs of the loop older versions offered the reduction
         dim ``block_id``, rolling it as they did: replaying in a later loop
@@ -3589,7 +3711,11 @@ class DeviceIR:
         rdim = CompileEnvironment.current().block_sizes[block_id]
         if any(
             ReductionRoller(
-                self, rdim, {}, subscript_extent=subscript_extent
+                self,
+                rdim,
+                {},
+                subscript_extent=subscript_extent,
+                factory_reductions=factory_reductions,
             ).cannot_roll_graph(
                 graph_info.graph, free_ranges=False, reductions=not subscript_extent
             )
@@ -3606,6 +3732,7 @@ class DeviceIR:
                     graph_to_info,
                     subscript_extent=subscript_extent,
                     legacy_control_flow=True,
+                    factory_reductions=factory_reductions,
                 )
                 # The roller finishes the graph before refusing a replay,
                 # which older versions rolled.
@@ -3624,6 +3751,7 @@ class DeviceIR:
         rolled: dict[int, set[int]],
         retired: dict[int, set[int]],
         num_original_graphs: int,
+        factory_positions: dict[int, int],
     ) -> None:
         """Lay out the reduction_loops slots as older versions did when they
         offered a loop to dims this one keeps persistent: each such dim keeps
@@ -3664,7 +3792,10 @@ class DeviceIR:
         # with the earliest key older versions allocated them at.
         refused: set[int] = set()
         joined_graphs: dict[int, set[int]] = {}
-        joined_keys: dict[int, tuple[int, bool, int]] = {}
+        joined_keys: dict[int, tuple[int, bool, int]] = {
+            block_id: (position, False, i)
+            for i, (block_id, position) in enumerate(factory_positions.items())
+        }
         for size, block_ids in self._padded_range_dims(num_original_graphs).items():
             old_graphs = [
                 self._old_loop_graphs(
@@ -5013,6 +5144,7 @@ class WalkDeviceAST(NodeVisitor):
         *,
         graph_info_cls: type[NodeArgsGraphInfo],
         copy_tensor_args: bool = True,
+        loop_lengths: dict[str, Padding] | None = None,
         **graph_kwargs: object,
     ) -> tuple[int, LiftGraphArgs]:
         outputs_holder: LiftGraphArgs | None = None
@@ -5061,7 +5193,36 @@ class WalkDeviceAST(NodeVisitor):
                         # - 1e18 has e's symbol but can have a different value.
                         invariant.add(value._sympy_())
             subgraph_walker.scope.update(scope)
+            # A nested shape query runs before add_graph associates these
+            # placeholders with their outer arguments. Keep the links only
+            # while tracing the body, before loop updates are available.
+            captured: list[torch.fx.Node] = []
+            if CompileEnvironment.current().codegen_name == "triton":
+                mode = proxy_tensor.get_proxy_mode()
+                assert mode is not None
+                for arg, outer in zip(args, inputs.get_graph_args(), strict=True):
+                    if not isinstance(arg, torch.Tensor) or not isinstance(
+                        outer, torch.Tensor
+                    ):
+                        continue
+                    source = tracer.tensor_tracker.get(outer)
+                    if isinstance(source, proxy_tensor._ProxyTensor):
+                        placeholder = proxy_tensor.get_proxy_slot(
+                            arg, mode.tracer
+                        ).proxy.node
+                        placeholder.meta["tracing_input"] = source.proxy.node
+                        captured.append(placeholder)
+                if loop_lengths:
+                    for name, lengths in loop_lengths.items():
+                        value = scope[name]
+                        assert isinstance(value, torch.Tensor)
+                        current = proxy_tensor.get_proxy_slot(
+                            value, mode.tracer
+                        ).proxy.node
+                        current.meta["live_axes"] = lengths
             result, outputs_holder = build_fn(subgraph_walker)
+            for placeholder in captured:
+                placeholder.meta.pop("tracing_input", None)
             return result
 
         with self.disable_tracing() as tracer:
@@ -5602,9 +5763,11 @@ class WalkDeviceAST(NodeVisitor):
                 ):
                     self.device_ir.noncanonical_task_origin_block_ids.add(block_id)
 
+            lengths = self._loop_lengths(node)
             graph_idx, outputs = self._trace_graph(
                 inputs,
                 build_subgraph,
+                loop_lengths=lengths,
                 graph_info_cls=ForLoopGraphInfo,
                 block_ids=block_ids,
             )
@@ -5647,6 +5810,8 @@ class WalkDeviceAST(NodeVisitor):
                     self.scope[name] = self._merge(name, self.scope[name], value)
                 else:
                     self.scope[name] = value
+            if lengths:
+                self._join_lengths(proxy_out.node, lengths)
         else:
             raise AssertionError(f"Unexpected loop type {node._loop_type}")
 
@@ -5707,9 +5872,11 @@ class WalkDeviceAST(NodeVisitor):
             result = subgraph_walker._visit_truth(node.test)
             return [result], LiftGraphArgs({})
 
+        lengths = self._loop_lengths(node)
         cond_graph_id, _ = self._trace_graph(
             inputs,
             build_condition,
+            loop_lengths=lengths,
             graph_info_cls=WhileConditionGraphInfo,
             copy_tensor_args=False,
         )
@@ -5736,6 +5903,7 @@ class WalkDeviceAST(NodeVisitor):
         body_graph_id, outputs = self._trace_graph(
             inputs,
             build_body,
+            loop_lengths=lengths,
             graph_info_cls=WhileLoopGraphInfo,
             cond_graph_id=cond_graph_id,
             copy_tensor_args=False,
@@ -5806,6 +5974,8 @@ class WalkDeviceAST(NodeVisitor):
             self._aliased_counters[counter.untyped_storage()] = counter
             for alias in aliases:
                 self.scope[alias] = counter
+        if lengths:
+            self._join_lengths(proxy_out.node, lengths)
 
     def visit_If(self, node: ast.If) -> object:
         test = node.test
@@ -6018,7 +6188,94 @@ class WalkDeviceAST(NodeVisitor):
             else_output_index = get_output_idx(name, else_outputs)
             if_graph.branches_outputs.append((name, else_output_index))
 
+        env = CompileEnvironment.current()
+        if env.has_padded_factories:
+            self._join_lengths(proxy_out.node, dict.fromkeys(if_graph.output_variables))
         return if_graph_idx
+
+    def _loop_lengths(self, node: ast.For | ast.While) -> dict[str, Padding]:
+        """Give a changing axis its own symbol before tracing any reads."""
+        from .indexing_strategy import LiveLength
+        from .indexing_strategy import padding_lengths
+
+        result: dict[str, Padding] = {}
+        axes = CompileEnvironment.current().loop_length_axes.get(node)
+        if not axes:
+            return result
+        mode = proxy_tensor.get_proxy_mode()
+        assert mode is not None
+        for name, changed in axes.items():
+            value = self.scope.get(name)
+            if not isinstance(value, torch.Tensor):
+                continue
+            slot = mode.tracer.tensor_tracker.get(value)
+            if not isinstance(slot, proxy_tensor._ProxyTensor):
+                continue
+            initial = padding_lengths(slot.proxy.node) or (None,) * value.ndim
+            result[name] = tuple(
+                LiveLength.new(width)
+                if i in changed and isinstance(width, int)
+                else initial[i]
+                for i, width in enumerate(value.shape)
+            )
+        return result
+
+    def _join_lengths(
+        self, control: torch.fx.Node, carried: Mapping[str, Padding | None]
+    ) -> None:
+        """Share one length for identical branch choices, including when
+        several merged tensors subsequently feed the same operation."""
+        from .indexing_strategy import LiveLength
+        from .indexing_strategy import PaddingMemo
+        from .indexing_strategy import _merged_dims
+
+        mode = proxy_tensor.get_proxy_mode()
+        assert mode is not None
+        choices: dict[tuple[int | LiveLength, int | LiveLength], LiveLength] = {}
+        memo = PaddingMemo()
+        for name, held in carried.items():
+            value = self.scope[name]
+            if not isinstance(value, torch.Tensor) or not any(
+                isinstance(width, int) and width > 1 for width in value.shape
+            ):
+                continue
+            phi = proxy_tensor.get_proxy_slot(value, mode.tracer).proxy.node
+            if phi.target is not _tracing_ops._phi:
+                continue
+            left, right = phi.args
+            if held is None:
+                # The if returns all then results before all else results,
+                # regardless of the order of the operands of the phi.
+                assert isinstance(left, torch.fx.Node) and isinstance(
+                    right, torch.fx.Node
+                )
+                lhs, rhs = left.args[1], right.args[1]
+                assert isinstance(lhs, int) and isinstance(rhs, int)
+                if lhs > rhs:
+                    left, right = right, left
+            before = _merged_dims(left, True, memo) or (None,) * value.ndim
+            after = _merged_dims(right, True, memo) or (None,) * value.ndim
+            dims = list(before)
+            for i, width in enumerate(value.shape):
+                if not isinstance(width, int):
+                    continue
+                a, b = before[i] or width, after[i] or width
+                if held is not None:
+                    length = held[i]
+                    if not isinstance(length, LiveLength) or length == a:
+                        continue
+                elif a != b:
+                    if (a, b) not in choices:
+                        choices[a, b] = LiveLength.new(width)
+                    length = choices[a, b]
+                else:
+                    continue
+                control.meta.setdefault("length_changes", {})[length] = (a, b)
+                if isinstance(a, int) and isinstance(b, int):
+                    CompileEnvironment.current().logical_choices[length.expr] = (a, b)
+                dims[i] = length
+            if any(isinstance(n, LiveLength) for n in dims):
+                phi.meta["live_axes"] = tuple(dims)
 
     @staticmethod
     def _merge(name: str, lhs: object, rhs: object) -> object:
@@ -6891,6 +7148,19 @@ class WalkDeviceAST(NodeVisitor):
             return result_type_info.value
         if (rounded := device_scalar_conversion(func, args, kwargs)) is not None:
             return rounded
+        if func is len and len(args) == 1 and not kwargs:
+            operand = tensor_for_shape_read(args[0])
+            if operand is not args[0] and isinstance(operand, torch.Tensor):
+                return operand.size(0)
+        if (
+            func is getattr
+            and len(args) in (2, 3)
+            and not kwargs
+            and isinstance(args[0], torch.Tensor)
+            and isinstance(args[1], str)
+            and args[1] in SHAPE_ATTRIBUTES
+        ):
+            return shape_attribute(args[0], args[1])
         offset_tensor = self._named_tensor(storage_offset_receiver(func, args, kwargs))
         if isinstance(offset_tensor, torch.Tensor):
             return offset_tensor.storage_offset()
@@ -6961,8 +7231,10 @@ class WalkDeviceAST(NodeVisitor):
             ) as (call_args, call_kw, reads),
         ):
             try:
-                # pyrefly: ignore [bad-argument-type]
-                result = _CheckForIndexCalls.retry_call(func, call_args, call_kw)
+                target = cast("Callable[..., object]", func)
+                if opaque_call and env.has_padded_factories:
+                    target = LogicalShapeReads(target)
+                result = _CheckForIndexCalls.retry_call(target, call_args, call_kw)
                 if reads is not None:
                     reads.guard_layout(result)
             except TypeError:
@@ -7049,6 +7321,8 @@ class WalkDeviceAST(NodeVisitor):
             )
         ):
             return functools.partial(replacement, value)
+        if node.attr in SHAPE_ATTRIBUTES:
+            return shape_attribute(value, node.attr)
         if node.attr in _LAYOUT_READS:
             value = self._named_tensor(value)
         return getattr(value, node.attr)
@@ -8219,6 +8493,9 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
     device_ir.host_function = func
     with func, device_ir, compile_lock:
         env = CompileEnvironment.current()
+        # From this point the FX value edges supply each logical shape.
+        env.has_padded_factories = bool(env.logical_factory_shapes)
+        env.logical_factory_shapes.clear()
         env.renew_pinned_subscript_extents()
         env.renew_factory_pinned_extents()
         visitor = WalkHostAST(device_ir)
@@ -8229,6 +8506,10 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         visitor.flush_phases()
         device_ir.phases = visitor.phases
         device_ir.root_nodes = visitor.root_nodes
+        if env.codegen_name == "triton":
+            from .indexing_strategy import track_tile_selections
+
+            track_tile_selections(device_ir.graphs)
         func.compiler_state.updates_in_place |= any(
             isinstance(node.target, torch._ops.OpOverload)
             and node.target._schema.is_mutable
@@ -8277,33 +8558,8 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func, device_ir)
         # After the backend's rewrites: a native plan they prove may ignore the setting.
         warn_fast_math_unused(fast_math_ops)
-        # The placeholders of a nested graph stand for its arguments one for
-        # one (``placeholder_to_outer_arg``).  A graph that has other
-        # placeholders too names no outer node here, and neither does a
-        # graph of a ``while`` loop, whose arguments are the loop's state.
-        outer_nodes: dict[torch.fx.Node, torch.fx.Node] = {}
-        nested_graphs: dict[torch.fx.Node, list[torch.fx.Graph]] = {}
-        graphs_by_id = {graph.graph_id: graph.graph for graph in device_ir.graphs}
         for graph in device_ir.graphs:
-            for node in graph.graph.nodes:
-                if (
-                    _tracing_ops.is_for_loop_target(node.target)
-                    or node.target is _tracing_ops._if
-                ):
-                    # Only with every graph that the node runs: a node whose
-                    # graphs are not all found is not entered.
-                    child_ids = control_flow_child_graph_ids(node)
-                    if child_ids and all(i in graphs_by_id for i in child_ids):
-                        nested_graphs[node] = [graphs_by_id[i] for i in child_ids]
-            if isinstance(graph, NodeArgsGraphInfo) and not isinstance(
-                graph, (WhileConditionGraphInfo, WhileLoopGraphInfo)
-            ):
-                placeholders = graph.graph.find_nodes(op="placeholder")
-                if len(placeholders) == len(graph.node_args):
-                    outer_nodes.update(zip(placeholders, graph.node_args, strict=True))
-        with outer_nodes_of_placeholders(outer_nodes, nested_graphs):
-            for graph in device_ir.graphs:
-                prepare_graph_lowerings(graph.graph)
+            prepare_graph_lowerings(graph.graph)
         settle_host_scalar_checks(device_ir)
         backend.rewrite_device_ir(DeviceIRStage.AFTER_GRAPH_LOWERINGS, func, device_ir)
         pin_unflattened_loops(device_ir)

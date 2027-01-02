@@ -660,7 +660,7 @@ def _(
     if local is not None:
         return local
     target_shape = SubscriptIndexing.compute_shape(target, index)
-    return target.new_empty(target_shape)
+    return SubscriptIndexing.with_index_lengths(target.new_empty(target_shape), index)
 
 
 @_decorators.ref(atomic_add)
@@ -738,7 +738,7 @@ def _(
     extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
-    return target.new_empty(target_shape)
+    return SubscriptIndexing.with_index_lengths(target.new_empty(target_shape), index)
 
 
 @_decorators.ref(atomic_xchg)
@@ -805,7 +805,7 @@ def _(
     extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
-    return target.new_empty(target_shape)
+    return SubscriptIndexing.with_index_lengths(target.new_empty(target_shape), index)
 
 
 @_decorators.ref(atomic_and)
@@ -869,7 +869,7 @@ def _(
     extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
-    return target.new_empty(target_shape)
+    return SubscriptIndexing.with_index_lengths(target.new_empty(target_shape), index)
 
 
 @_decorators.ref(atomic_or)
@@ -933,7 +933,7 @@ def _(
     extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
-    return target.new_empty(target_shape)
+    return SubscriptIndexing.with_index_lengths(target.new_empty(target_shape), index)
 
 
 @_decorators.ref(atomic_xor)
@@ -1001,7 +1001,7 @@ def _(
     extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
-    return target.new_empty(target_shape)
+    return SubscriptIndexing.with_index_lengths(target.new_empty(target_shape), index)
 
 
 @_decorators.ref(atomic_max)
@@ -1066,7 +1066,7 @@ def _(
     extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
-    return target.new_empty(target_shape)
+    return SubscriptIndexing.with_index_lengths(target.new_empty(target_shape), index)
 
 
 @_decorators.ref(atomic_min)
@@ -1155,7 +1155,7 @@ def _(
     extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
-    return target.new_empty(target_shape)
+    return SubscriptIndexing.with_index_lengths(target.new_empty(target_shape), index)
 
 
 @_decorators.ref(atomic_cas)

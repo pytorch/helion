@@ -232,6 +232,8 @@ class TestBarrier(RefEagerTestBase, TestCase):
             backend_name="triton",
             backend=fake_backend,
             subscript_extent_reductions={},
+            widened_block_ids={},
+            factory_reduction_positions={},
         )
 
         # The fake roller adds an empty subgraph (only an output node), so the

@@ -21,6 +21,7 @@ from helion._compiler.indexing_strategy import SubscriptIndexing
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing import zero_dim_index_kernels
+from helion._testing.cpu_generated_code import eager_reference
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.triton_codegen import interpret_triton_selection
@@ -146,6 +147,35 @@ def _assert_interpreted(
         torch.testing.assert_close(
             got, want, rtol=0, atol=0, msg=f"{name}, output {position}"
         )
+
+
+@helion.kernel(backend="triton", static_shapes=True)
+def _empty_tuple_on_scalar(x: torch.Tensor) -> torch.Tensor:
+    def snapshot(counter: torch.Tensor) -> torch.Tensor:
+        return counter[()] + hl.subscript(counter, []) + 1
+
+    out = torch.empty_like(x)
+    for rows in hl.tile(x.size(0)):
+        i = torch.full([], 3, dtype=torch.int32, device=x.device)
+        out[rows] = x[rows] + snapshot(i)
+    return out
+
+
+def test_empty_tuple_preserves_a_scalar_in_a_device_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    x = torch.arange(4.0)
+    expected = eager_reference(_empty_tuple_on_scalar.fn, (x,))
+    torch.testing.assert_close(expected, x + 7)
+    _assert_interpreted(
+        _empty_tuple_on_scalar,
+        (x,),
+        (expected,),
+        x.numel(),
+        None,
+        tmp_path,
+        monkeypatch,
+    )
 
 
 def _host_index_code(kernel: helion.Kernel, args: tuple[object, ...]) -> str:
