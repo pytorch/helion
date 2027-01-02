@@ -14,8 +14,11 @@ from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_mma_dag_bytes import byte_loop_matmul
 from helion._testing.cute_mma_dag_bytes import byte_matmul
+from helion._testing.cute_mma_dag_bytes import byte_product
 from helion._testing.cute_mma_dag_bytes import byte_rhs_tiled_matmul
+from helion._testing.cute_mma_dag_bytes import largest_in_rows
 from helion._testing.cute_mma_dag_bytes import require_byte_mma_mode
+from helion._testing.cute_mma_dag_bytes import tcgen05_dag_config
 
 
 @skipIfNotCUDA()
@@ -72,6 +75,40 @@ def test_byte_operand_numerics(
         reference = other.cpu().float()
         expected = (reference @ values if byte_rhs else values @ reference) * 2
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((8, 0))
+@pytest.mark.parametrize(
+    "loop, tiles, warps",
+    # Rows of w that no TMA box holds, twice, and a tile that 8 warps have no grid on.
+    [(False, [64], 4), (True, [64, 64, 512], 4), (True, [64, 8, 64], 8)],
+)
+def test_byte_products_on_tensor_cores(
+    loop: bool, tiles: list[int], warps: int
+) -> None:
+    require_byte_mma_mode("tcgen05")
+    kernel, args, product = byte_product(loop, torch.device(DEVICE))
+    bound = kernel.bind(args)
+    with bound.env:
+        config = bound.config_spec.normalized_config(tcgen05_dag_config(tiles, warps))
+    actual = bound.compile_config(config)(*args)
+    torch.testing.assert_close(actual, product, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((8, 0))
+def test_tensor_cores_reduce_a_tile_without_a_grid_of_warps() -> None:
+    require_byte_mma_mode("tcgen05")
+    x = (torch.arange(64 * 64) * 7 % 5 - 2).view(64, 64).to(DEVICE, torch.bfloat16)
+    w = (torch.arange(512 * 64) * 11 % 7 - 3).view(512, 64).to(DEVICE, torch.bfloat16)
+    kernel = helion.kernel(largest_in_rows, backend="cute", static_shapes=True)
+    bound = kernel.bind((x, w))
+    with bound.env:
+        config = bound.config_spec.normalized_config(tcgen05_dag_config([64, 8], 8))
+    actual = bound.compile_config(config)(x, w)
+    expected = (x.float() @ w.float().T).amax(1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 # The stress below queues its launches in batches until the clock or the
