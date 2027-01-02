@@ -47,7 +47,7 @@ def unpack(
         q, k, v, out, lse, do, dlse, score, joint, blocks, scale, opts, sc, mc = args
     else:
         q, k, v, score, blocks, scale, opts, sc, mc = args
-    if len(blocks) != 17 or opts.get("BACKEND", "AUTO") != "AUTO":
+    if len(blocks) != 17 or opts.get("BACKEND", "AUTO") not in ("AUTO", "HELION"):
         return None
     if sc or mc or not isinstance(scale, (float, int)):
         return None

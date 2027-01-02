@@ -17,6 +17,7 @@ from helion._testing import skipUnlessBackends
 if not requires_torch_version("2.17"):
     pytest.skip("requires the torch 2.17 FlexAttention HOP", allow_module_level=True)
 
+from torch._inductor.exc import InductorError
 from torch._inductor.lowering import user_lowerings
 from torch._inductor.utils import run_and_get_code
 from torch.nn.attention.flex_attention import AuxRequest
@@ -24,6 +25,7 @@ from torch.nn.attention.flex_attention import BlockMask
 from torch.nn.attention.flex_attention import create_block_mask
 from torch.nn.attention.flex_attention import flex_attention
 
+from helion.inductor.lowering.flex_attention import _HAS_NAMED_LOWERINGS
 from helion.inductor.lowering.flex_attention import use_flex_attention
 from helion.inductor.lowering.flex_attention._kernels import get_kernel
 
@@ -84,9 +86,18 @@ def _check(actual, reference, tol=0.003):
     )
 
 
+requires_named = pytest.mark.skipif(
+    not _HAS_NAMED_LOWERINGS,
+    reason="requires named Inductor lowerings",
+)
+
+
+@pytest.mark.parametrize(
+    "backend", ["AUTO", pytest.param("HELION", marks=requires_named)]
+)
 @pytest.mark.slow
 @pytest.mark.timeout(180)
-def test_compiled_flex_attention():
+def test_compiled_flex_attention(backend):
     xs, mask = _inputs()
     grad = DEVICE.type == "cuda"
     args = [x.to(DEVICE).requires_grad_(grad) for x in xs]
@@ -101,7 +112,7 @@ def test_compiled_flex_attention():
             score_mod=_bias,
             block_mask=bm,
             enable_gqa=True,
-            kernel_options={"BACKEND": "AUTO"},
+            kernel_options={"BACKEND": backend},
             return_aux=AuxRequest(lse=True, max_scores=not grad),
         )
 
@@ -147,6 +158,31 @@ def test_unsupported_width_uses_previous_then_native():
         assert previous.called
         assert "_helion_flex_attention_forward" not in "\n".join(code)
         _check(out, gold, 0.004)
+
+
+@requires_named
+def test_forced_helion_does_not_fall_back():
+    xs, mask = _inputs(width=32)
+    previous = Mock(return_value=None)
+    op = torch.ops.higher_order.flex_attention
+
+    def fn(q, k, v, bm):
+        return flex_attention(
+            q,
+            k,
+            v,
+            score_mod=_bias,
+            block_mask=bm,
+            enable_gqa=True,
+            kernel_options={"BACKEND": "HELION"},
+        )
+
+    with patch.dict(user_lowerings, {op: previous}), use_flex_attention():
+        with pytest.raises(InductorError, match="HELION declined"):
+            torch.compile(fn, fullgraph=True, dynamic=False)(
+                *(x.to(DEVICE) for x in xs), mask
+            )
+        previous.assert_not_called()
 
 
 @skipUnlessBackends(["metal"])
