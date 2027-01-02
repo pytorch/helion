@@ -58,6 +58,7 @@ from ..device_function import TensorSizeArg
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import replace_node
+from .access_regions import block_size_constants
 from .affine_vector_io import _i32_offset
 from .dtypes import CUTLASS_DTYPE_NAME
 from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
@@ -312,12 +313,7 @@ class ResidentPassContext:
             uniform_names={argument.name for argument in fn.arguments}
             | set(extra_params),
             new_var=fn.new_var,
-            constexpr_values={
-                name: size
-                for block_ids, name in fn.block_size_var_cache.items()
-                if len(block_ids) == 1
-                and isinstance(size := fn.resolved_block_size(block_ids[0]), int)
-            },
+            constexpr_values=block_size_constants(fn),
             tensor_size_names=frozenset(
                 arg.name for arg in fn.arguments if isinstance(arg, TensorSizeArg)
             ),

@@ -10157,9 +10157,10 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 ## cute-lane-loop-runs-accesses-lane-by-lane
 
-- Area: CuTe lane loops of several scalar lanes per thread
-  (`helion/_compiler/cute/lane_loops/`), and thread barriers, for stores
-  or a load and a store through two arguments that share storage.
+- Area: CuTe lane loops of several lanes per thread, scalar ones or the
+  packets of a flattened tile (`helion/_compiler/cute/lane_loops/`), and
+  thread barriers, for stores or a load and a store through two arguments
+  that share storage.
 - What is wrong: a thread runs loads and stores once per lane, where the
   program finishes each statement over a tile first.
   `_lane_split_reorders_aliasing_memory` compares no store with another

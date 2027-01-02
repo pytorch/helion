@@ -12,12 +12,17 @@ load or store call the same way (``access_address``).
 from __future__ import annotations
 
 import ast
+import math
+from typing import TYPE_CHECKING
 from typing import Protocol
 
 import sympy
 
 from .packet_access import PERSISTENT_BRANCH_VEC_LOAD
 from .packet_access import PERSISTENT_BRANCH_VEC_STORE
+
+if TYPE_CHECKING:
+    from ..device_function import DeviceFunction
 
 # The DSL's own load and store, whose address is their first argument.
 _ARCH_ACCESS_CALLS = ("cute.arch.load", "cute.arch.store")
@@ -64,6 +69,23 @@ def tile_begin_symbol(block_id: int, loop: LoopInstance | None) -> sympy.Symbol:
     """
     suffix = "" if loop is None else f"_{loop.region_instance}"
     return sympy.Symbol(f"_helion_tile_begin_{block_id}{suffix}", integer=True)
+
+
+def block_size_constants(fn: DeviceFunction) -> dict[str, int]:
+    """The values of the constants ``_BLOCK_SIZE_...`` of ``fn`` that its config fixes, by
+    name.  A flattened tile has one constant for the elements of all its blocks, which each
+    of them names as its own in ``block_size_var_cache``."""
+    names = fn.block_size_var_cache
+    of_tiles = {name for blocks, name in names.items() if len(blocks) > 1}
+    constants = {}
+    for blocks, name in names.items():
+        if len(blocks) == 1 and name in of_tiles:
+            continue
+        sizes = [fn.resolved_block_size(block) for block in blocks]
+        known = [size for size in sizes if isinstance(size, int)]
+        if len(known) == len(sizes):
+            constants[name] = math.prod(known)
+    return constants
 
 
 def block_size_symbol(var: str | None) -> sympy.Expr:
