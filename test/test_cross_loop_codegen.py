@@ -1915,6 +1915,38 @@ class TestCoordinateReadsAcrossRoots(TestCase):
         self.assertLess(root.index("ld.acquire"), root.index("tl.load(i)"))
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _store_then_load_from_the_end(x: torch.Tensor, back: hl.constexpr) -> torch.Tensor:
+    """Row ``tile.begin - back`` counts from the end for the first ``back`` tiles."""
+    rows = x.size(0)
+    between = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(rows, block_size=1):
+        between[tile.begin, :] = x[tile.begin, :] + 1
+    for tile in hl.tile(rows, block_size=1):
+        out[tile.begin, :] = between[tile.begin - back, :] * 2
+    return out
+
+
+@skipIfNotCUDA()
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+@pytest.mark.parametrize("pipeline", ["static", "dynamic"])
+@pytest.mark.parametrize("back", [1, 32, 64])
+def test_rows_from_the_end_wait_for_their_store(back: int, pipeline: str) -> None:
+    """The first ``back`` tiles waited for no store, as their index is below zero."""
+    x = torch.randn(64, 4096, device=DEVICE)
+    bound = _store_then_load_from_the_end.bind((x, back))
+    config = {
+        **bound.config_spec.default_config().config,
+        "pid_type": "persistent_blocked",
+        "cross_loop_pipeline": pipeline,
+    }
+    out = bound.compile_config(helion.Config(**config))(x, back)
+    assert torch.equal(out, (x + 1).roll(back, 0) * 2)
+
+
 _TOKEN_CONFIG = {
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "static",
@@ -6608,6 +6640,7 @@ _ORACLE_ARGS = {
     ),
     "_two_roots_reading": lambda: (torch.randn(64, 128), torch.randn(64, 128)),
     "_snippet_then_read": lambda: (torch.randn(256), True),
+    "_store_then_load_from_the_end": lambda: (torch.randn(64, 128), 32),
     "_store_then_coordinate": lambda: (
         torch.randn(256),
         torch.randn(8, 256),
@@ -6764,6 +6797,9 @@ _ORACLE_INEXACT = {
     # A snippet may write anywhere in tmp: no keyed form.
     "_snippet_then_read/dynamic": (0, 0, 1),
     "_snippet_then_read/static": (0, 0, 1),
+    # A scalar that counts from the end where it is negative: no keyed form.
+    "_store_then_load_from_the_end/dynamic": (0, 0, 1),
+    "_store_then_load_from_the_end/static": (0, 0, 1),
     # A coordinate is read whole: no keyed form.
     "_store_then_coordinate/dynamic": (0, 0, 1),
     "_store_then_coordinate/static": (0, 0, 1),

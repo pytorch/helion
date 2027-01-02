@@ -5920,7 +5920,9 @@ class Range:
     vary along; ranges varying along disjoint axes add as an outer sum.
     ``wraps``: the integer dtype the device computes the values in, where
     they may leave it (a sum, difference or product): the device's are
-    these modulo its ``2**bits``."""
+    these modulo its ``2**bits``.  ``from_end``, in a memory op's range for
+    the barrier walk: the size of the dimension, where a negative value
+    counts from its end (``ways``)."""
 
     lo: sympy.Expr
     hi: sympy.Expr
@@ -5930,6 +5932,18 @@ class Range:
     cap: sympy.Expr | None = None
     wraps: torch.dtype | None = None
     tile: int | None = None
+    from_end: sympy.Expr | None = None
+
+    @property
+    def ways(self) -> tuple[Range, ...]:
+        """The indices that the values are, one range for each way to take them: as
+        they are or, for ``x[i - 4]``, row ``i`` of four, with the size added."""
+        if self.from_end is None:
+            return (self,)
+        plain = dataclasses.replace(self, from_end=None)
+        # pyrefly: ignore [unsupported-operation]
+        lo, hi = self.lo + self.from_end, self.hi + self.from_end
+        return plain, dataclasses.replace(plain, lo=lo, hi=hi)
 
     @property
     def point(self) -> bool:
@@ -5963,6 +5977,7 @@ class Range:
             lo=self.lo.xreplace(values),
             hi=self.hi.xreplace(values),
             cap=None if self.cap is None else self.cap.xreplace(values),
+            from_end=None if self.from_end is None else self.from_end.xreplace(values),
         )
 
 
@@ -7486,7 +7501,9 @@ def _index_range(
     contract, so the range is clipped to the dimension; one of lanes past a
     loop's end no mask cuts (lanes the program has not), or one that
     ``wraps``, must lie within it (the language keeps every dimension in the
-    index dtype, so its values there are the device's)."""
+    index dtype, so its values there are the device's).  No clip for a scalar
+    that counts from the end where it is negative: only the barrier walk
+    takes both of its ways (``Range.ways``)."""
     domain = evaluator.domain
     size = sympy.sympify(size).xreplace(evaluator.renames)
     entry = slice(None) if entry is None else entry
@@ -7503,7 +7520,10 @@ def _index_range(
         # An index of opaque values (``_Evaluator.opaque_symbol``): no bound
         # places it in the dimension, so no clip; where it ``wraps``, the
         # device's indices are its values modulo 2**32 (the barrier walk's
-        # ``_disjoint``).
+        # ``_disjoint``).  A loaded number may be below 0, where the device code counts
+        # from the end.
+        if _counts_from_the_end(evaluator, entry):
+            return dataclasses.replace(item, kind="bounded", from_end=size)
         return item
     if item.wraps and not (
         item.wraps.itemsize >= evaluator.env.index_dtype.itemsize
@@ -7516,6 +7536,10 @@ def _index_range(
         # Within the dimension the values are the device's.
         item = dataclasses.replace(item, wraps=None)
     if not _holds(item.lo, domain):
+        if _counts_from_the_end(evaluator, entry):
+            if evaluator.opaque is None:
+                raise Unsupported("a scalar index that counts from the end if negative")
+            return dataclasses.replace(item, kind="bounded", from_end=size)
         item = dataclasses.replace(item.folded(), lo=sympy.Max(item.lo, 0))
     # pyrefly: ignore [unsupported-operation]
     if item.cap is not None and _holds(item.cap - item.hi, domain):
@@ -7530,6 +7554,19 @@ def _index_range(
     if rank_invariant and not _rank_free(evaluator, item, size):
         item = Range(sympy.Integer(0), size, 1, "bounded")
     return item
+
+
+def _counts_from_the_end(evaluator: _Evaluator, entry: object) -> bool:
+    """Whether the device code counts an index ``entry`` from the end of its dimension
+    where it is negative (``indexing_strategy.scalar_index_from_the_end``)."""
+    from .indexing_strategy import scalar_index_may_be_negative
+
+    value = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else entry
+    return (
+        isinstance(value, torch.SymInt)
+        and _tile_of(evaluator.env, value) is None
+        and scalar_index_may_be_negative(value)
+    )
 
 
 def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:

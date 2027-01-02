@@ -530,19 +530,6 @@ def _run_by(state: CodegenState, nodes: Iterable[Node]) -> Iterator[Node]:
             yield from _run_by(state, state.get_graph(graph_id).graph.nodes)
 
 
-def counts_from_the_end(entry: object) -> bool:
-    """Whether ``entry`` of a subscript is a scalar that may be negative when the kernel
-    runs: ``x[row.begin - 4]`` is the fourth row from the end in the first tile."""
-    from ..indexing_strategy import scalar_index_may_be_negative
-
-    value = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else entry
-    return (
-        isinstance(value, torch.SymInt)
-        and CompileEnvironment.current().get_block_id(value) is None
-        and scalar_index_may_be_negative(value)
-    )
-
-
 def _lie_apart(evaluator: _Evaluator, load: Node, store: Node) -> bool:
     """Whether ``store`` writes no element that ``load`` read, in one iteration of the
     loops around the two, which access one storage.
@@ -600,8 +587,9 @@ def _lie_apart(evaluator: _Evaluator, load: Node, store: Node) -> bool:
                     (start, end, size, entry.step) if known else (0, size, size, 1)
                 )
                 continue
-            # (One element is taken at any index.)
-            anywhere = item is None or size == 1 or counts_from_the_end(entry)
+            # (One element is taken at any index.  ``x[row.begin - 4]`` has no item: it is
+            # the fourth row from the end in the first tile.)
+            anywhere = item is None or size == 1
             result.append(
                 (0, size, size, 1)
                 if anywhere

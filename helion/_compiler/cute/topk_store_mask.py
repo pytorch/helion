@@ -53,7 +53,6 @@ from .cute_fx_walk import build_inner_outputs_index
 from .cute_reshape import _resolve_dim_block_id
 from .cute_reshape import _subscript_slot_dims
 from .emitters.memory_access import _cute_active_index_var
-from .scan_ops import counts_from_the_end
 from .scan_ops import cute_serial_axis
 from .scan_ops import stores_of_the_result
 from .state import cute_codegen_state
@@ -1074,14 +1073,7 @@ def _is_alone(
     register tile they do not refuse.  So nothing else may touch these elements."""
     own = target_tensor(store.args[0])
     return own is None or all(
-        node.graph is store.graph is root
-        and accesses_apart(store, node, graphs)
-        # The proof takes ``tile.begin - 6`` for no column at all in the first tile.
-        and not any(
-            counts_from_the_end(entry)
-            for access in (store, node)
-            for entry in cast("Sequence[object]", access.args[1])
-        )
+        node.graph is store.graph is root and accesses_apart(store, node, graphs)
         for node, *_ in launch
         if node is not store and target_tensor(node.args[0]) is own
     )
