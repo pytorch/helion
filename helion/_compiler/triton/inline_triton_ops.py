@@ -41,6 +41,7 @@ from ...language.inline_triton_ops import _validate_args
 from ...language.inline_triton_ops import inline_triton
 from ...language.inline_triton_ops import triton_kernel
 from .. import loop_dependency_checker
+from ..ast_extension import ExtendedAST
 from ..ast_extension import convert
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
@@ -50,6 +51,7 @@ from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
 from ..output_code_utils import inlined_module_body
 from ..output_header import SOURCE_MODULE
+from .loop_starts import InlineStatement
 from .loop_starts import is_arithmetic
 
 if TYPE_CHECKING:
@@ -982,11 +984,16 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     if statements or not is_arithmetic(cast("ast.expr", result_expr)):
         function.has_snippet_beyond_arithmetic = True
     for stmt in statements:
+        for part in ast.walk(stmt):
+            if isinstance(part, ast.stmt):
+                assert isinstance(part, ExtendedAST)
+                part._plan = InlineStatement()
         state.add_statement(stmt)
 
     if output_like is None:
         if result_expr is not None:
-            state.add_statement(create(ast.Expr, value=result_expr))
+            expression = create(ast.Expr, value=result_expr, _plan=InlineStatement())
+            state.add_statement(expression)
         return create(ast.Constant, value=None)
 
     result_name = state.device_function.new_var("inline_triton_result")
@@ -995,6 +1002,9 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         targets=[create(ast.Name, id=result_name, ctx=ast.Store())],
         value=result_expr,
     )
+    if any(isinstance(node, ast.NamedExpr) for node in ast.walk(assign)):
+        assert isinstance(assign, ExtendedAST)
+        assign._plan = InlineStatement()
     state.add_statement(assign)
 
     dtypes, output_nodes, is_multi = _collect_output_metadata(

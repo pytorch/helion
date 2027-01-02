@@ -3272,6 +3272,7 @@ class TestCrossLoopCodegenHelpers(TestCase):
         device_function.triton_outlined_helper_constexprs = {}
         device_function._variable_renames = {}
         device_function.sync_roles = {}
+        device_function.merged_values = {}
         device_function.dce_vars = ["unused"]
         cast("Any", device_function).tile_strategy = SimpleNamespace(strategies=[])
         device_function.has_snippet_beyond_arithmetic = False

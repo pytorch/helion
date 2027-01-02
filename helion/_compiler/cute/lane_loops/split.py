@@ -3311,14 +3311,42 @@ def _sink_lane_loop_into_branches(
     across iterations too) and keep their effect run once instead of once
     per lane (``runs_once_outside_lane``).
     """
+    # A conditional reduction may feed arithmetic and one final store
+    # of the joined value. Put that tail at the end of each path, so
+    # the same uniformity, memory and lane-dependence proofs below see
+    # the entire path. Only the taken path executes the store.
+    store_paths: list[str] = []
+    if len(loop.body) >= 2 and _is_isolated_plain_store(loop.body[-1]):
+        for i in reversed(range(len(loop.body) - 1)):
+            stmt = loop.body[i]
+            if isinstance(stmt, ast.If) and _find_lane_reduce_call(stmt) is not None:
+                branch = deep_clone(stmt)
+                for field in ("body", "orelse"):
+                    arm = getattr(branch, field)
+                    if not any(_find_lane_reduce_call(s) for s in arm):
+                        store_paths.append(field)
+                    arm.extend(deep_clone(s) for s in loop.body[i + 1 :])
+                loop = _clone_lane_loop_with_body(loop, [*loop.body[:i], branch])
+                break
+            if (
+                not isinstance(stmt, ast.Assign)
+                or not all(isinstance(t, ast.Name) for t in stmt.targets)
+                or any(isinstance(n, (ast.Call, ast.Subscript)) for n in ast.walk(stmt))
+            ):
+                break
     if not loop.body or not isinstance(guard := loop.body[-1], ast.If):
         return None
     if not any(_find_lane_reduce_call(node) is not None for node in ast.walk(guard)):
         return None
     prefix = loop.body[:-1]
-    # The guard is lane-invariant: every iteration runs the same branch.
+    # Every iteration runs the same branch. The store in a path without a
+    # reduction reads the initial value, even if the other path reduces
+    # into a name that will merge with it.
+    paths = store_paths or ["body", "orelse"]
     coordinates = _forward_live_names(
-        [*prefix, *guard.body, *guard.orelse], {lane_var}, rename_groups
+        [*prefix, *(stmt for field in paths for stmt in getattr(guard, field))],
+        {lane_var},
+        rename_groups,
     )
 
     def reads_lane(stmt: ast.AST) -> bool:
@@ -3338,9 +3366,9 @@ def _sink_lane_loop_into_branches(
     if not any(_has_side_effect(prefix[idx]) for idx in lane_setup) and runs_outside(
         stmt for idx, stmt in enumerate(prefix) if idx not in lane_setup
     ):
-        unlooped = [
-            field for field in ("body", "orelse") if runs_outside(getattr(guard, field))
-        ]
+        unlooped = [field for field in paths if runs_outside(getattr(guard, field))]
+    if store_paths and not unlooped:
+        return None
     return _lift_lane_invariant_if(
         loop,
         lane_var,

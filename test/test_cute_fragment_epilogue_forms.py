@@ -1223,13 +1223,13 @@ def test_program_in_no_later_form_under_an_if_on_a_block_size_is_planned() -> No
 
 @helion.kernel(backend="cute", static_shapes=True)
 def branch_sum(x: torch.Tensor, edges: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    """A reduction over a full slice that stands alone in a branch: a body
-    that reduction rolling rolls together with its caller."""
+    """A branch returning a row for its caller to reduce. The sweep has
+    to run the branch once per chunk, unlike one returning a total."""
     for t in hl.tile(x.shape[0]):
-        total = hl.zeros([t], dtype=torch.float32)
+        row = x[t, 0, :]
         if t.begin < edges[0]:
-            total = x[t, 0, :].sum(-1)
-        out[t, 0] = total
+            row = row + 1
+        out[t, 0] = row.sum(-1)
     return out
 
 

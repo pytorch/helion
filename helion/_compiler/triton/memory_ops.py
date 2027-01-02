@@ -20,6 +20,7 @@ import torch
 
 from ...language import _decorators
 from ...language.matmul_ops import dot
+from ...language.memory_ops import CAPTURED_LOAD_META
 from ...language.memory_ops import PREFETCH_SLOT_META
 from ...language.memory_ops import _maybe_materialize_tile_index_load
 from ...language.memory_ops import coordinate_view_mask
@@ -459,12 +460,32 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
 
     device_fn = state.device_function
 
+    # A captured row may be recomputed in several branches. Give all
+    # copies of the load the first copy's slots (see memory_op_slots).
+    source = (
+        state.fx_node.meta.get(CAPTURED_LOAD_META)
+        if state.fx_node is not None
+        else None
+    )
+    slots = None
+    if source is not None:
+        slots = device_fn.captured_load_slots.get(source)
+        if slots is None:
+            device_fn.captured_load_slots[source] = (
+                device_fn.device_load_index,
+                device_fn.device_load_cache_modifier_index,
+                device_fn.device_memory_op_index,
+            )
+
     # If no explicit eviction_policy and we're in device code, use tunable.
     # Only such loads own a load_eviction_policies slot (see
     # _load_needs_eviction_tunable).
     if eviction_policy is None and state.codegen.on_device:
-        load_idx = device_fn.device_load_index
-        device_fn.device_load_index += 1
+        if slots is None:
+            load_idx = device_fn.device_load_index
+            device_fn.device_load_index += 1
+        else:
+            load_idx = slots[0]
         policies = state.config.load_eviction_policies
         if isinstance(policies, str):
             policy_value = policies
@@ -481,8 +502,11 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
 
     cache_modifier = None
     if state.codegen.on_device:
-        modifier_idx = device_fn.device_load_cache_modifier_index
-        device_fn.device_load_cache_modifier_index += 1
+        if slots is None:
+            modifier_idx = device_fn.device_load_cache_modifier_index
+            device_fn.device_load_cache_modifier_index += 1
+        else:
+            modifier_idx = slots[1]
         modifiers = state.config.load_cache_modifiers
         if modifier_idx < len(modifiers) and modifiers[modifier_idx]:
             cache_modifier = ast.Constant(value=modifiers[modifier_idx])
@@ -498,8 +522,11 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
             )
 
         # Use the shared memory op index for indexing strategy
-        indexing_idx = device_fn.device_memory_op_index
-        device_fn.device_memory_op_index += 1
+        if slots is None:
+            indexing_idx = device_fn.device_memory_op_index
+            device_fn.device_memory_op_index += 1
+        else:
+            indexing_idx = slots[2]
         strategy = device_fn.get_indexing_strategy(indexing_idx)
 
         codegen_load = dsmem_load_codegen(

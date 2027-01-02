@@ -122,14 +122,10 @@ def _loop_carry_slots(node: Node) -> dict[int, int]:
     slots: dict[int, int] = {}
     for getitem in node.users:
         if getitem.target is not operator.getitem:
-            # The loop's results are handed on whole: the call stands in the
-            # graph of a rolled reduction, whose sweep the roller put around
-            # a loop that binds the reduction to the variable it carries
-            # (``KNOWN_GAPS.md``,
-            # ``rolled-reduction-bound-by-a-for-loop-or-a-branch``).
+            # The carry map needs a getitem for each loop result.
             raise exc.BackendUnsupported(
                 "cute",
-                "a loop that binds a reduction whose sweep would enclose the loop",
+                "a loop whose results are used without selecting a carry slot",
             )
         output_index = cast("int", getitem.args[1])
         for user in getitem.users:

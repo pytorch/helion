@@ -3455,6 +3455,224 @@ def _unpack_opsvalue(value: object) -> str:
     return value
 
 
+CONDITIONAL_ALIAS = "conditional_alias"
+
+
+class AliasName:
+    """The name assigned to a holder or to one of its local copies."""
+
+    name: str
+
+    def emit(self, ctx: GraphInterpreter, node: Node, result: object) -> None:
+        assert isinstance(result, ast.Name)
+        self.name = result.id
+
+
+class AliasHolder(AliasName):
+    """One tensor binding in the kernel. Views with their own layout
+    have a separate holder, even when they share storage."""
+
+    def __init__(self, graph: torch.fx.Graph) -> None:
+        self.graph = graph
+        # A plain link (None) connects two names in the same layout.
+        self.links: dict[AliasHolder, ConditionalAlias | AliasView | None] = {}
+
+    def copied(self, node: Node, *, update: bool) -> AliasHolder:
+        """Keep two names for one tensor and replay any in-place
+        update to the names already bound ahead of the reduction."""
+        other = AliasHolder(node.graph)
+        self.links[other] = other.links[self] = None
+        receiver = node.all_input_nodes[0]
+        receiver.meta.setdefault(CONDITIONAL_ALIAS, []).append(self)
+        if update:
+            other.record_write(node, {})
+        else:
+            node.meta.setdefault(CONDITIONAL_ALIAS, []).append(other)
+        return other
+
+    def view(self, node: Node) -> AliasHolder:
+        # Only no-op views and the tracer's copies can share a holder.
+        # The caller has already ruled out a kernel's own clone by storage.
+        from ..language._tracing_ops import _new_var
+
+        if node.target in (
+            _new_var,
+            torch.ops.aten.alias.default,
+            torch.ops.aten.clone.default,
+            torch.ops.aten.detach.default,
+        ) or is_full_slice(node):
+            return self
+        if node.target not in (
+            torch.ops.aten.unsqueeze.default,
+            torch.ops.aten.squeeze.default,
+            torch.ops.aten.squeeze.dim,
+            torch.ops.aten.squeeze.dims,
+            torch.ops.aten.permute.default,
+            torch.ops.aten.view.default,
+            torch.ops.aten.reshape.default,
+            torch.ops.aten.expand.default,
+            torch.ops.aten.view.dtype,
+        ):
+            # Sharing storage alone does not establish a mapping between
+            # elements. Never broadcast a write across an unknown view.
+            return AliasHolder(node.graph)
+        other = AliasHolder(node.graph)
+        self.links[other] = other.links[self] = AliasView(node, self, other)
+        return other
+
+    def record_write(
+        self, node: Node, captures: dict[AliasHolder, tuple[AliasName, ...]]
+    ) -> None:
+        # Two holders still share a tensor exactly when every conditional
+        # binding on the unique path between them was skipped. On a view
+        # edge, convert the written value to the next holder's layout.
+        if node.graph is self.graph:
+            node.meta.setdefault(CONDITIONAL_ALIAS, []).append(self)
+        pending: list[tuple[AliasHolder, Node, tuple[ConditionalAlias, ...]]] = [
+            (self, node, ())
+        ]
+        visited: set[AliasHolder] = {self}
+        while pending:
+            source, value, path = pending.pop()
+            for target, edge in source.links.items():
+                if target in visited:
+                    continue
+                visited.add(target)
+                if edge is None:
+                    converted, edges = value, path
+                elif isinstance(edge, AliasView):
+                    converted = edge.convert(value, target)
+                    if converted is None:
+                        continue
+                    edges = path
+                else:
+                    edge.track()
+                    converted = value
+                    edges = (*path, edge)
+                pending.append((target, converted, edges))
+                converted.meta.setdefault(CONDITIONAL_ALIAS, []).append(
+                    AliasWrite(target, edges, captures.get(target, ()))
+                )
+
+
+@dataclasses.dataclass(eq=False)
+class AliasView:
+    """Replay a view or its inverse with the backend's normal lowering.
+    In particular a permutation is a relabel on a scalar-per-thread
+    backend, but moves elements on a backend with block tensors."""
+
+    node: Node
+    base: AliasHolder
+    view: AliasHolder
+
+    def convert(self, value: Node, target: AliasHolder) -> Node | None:
+        forward = target is self.view
+        view = self.node
+        base = cast("Node", view.args[0])
+        val = (view if forward else base).meta["val"]
+        op = torch.ops.aten
+        arg: object
+        if view.target is op.permute.default:
+            dims = cast("list[int]", view.args[1])
+            fn, arg = (
+                op.permute.default,
+                dims if forward else sorted(range(len(dims)), key=dims.__getitem__),
+            )
+        elif view.target is op.view.dtype:
+            fn, arg = op.view.dtype, val.dtype
+        elif view.target is op.expand.default and forward:
+            fn, arg = op.expand.default, list(val.shape)
+        elif (
+            view.target in (op.squeeze.dim, op.unsqueeze.default)
+            and view.meta["val"].ndim != base.meta["val"].ndim
+        ):
+            insert = (view.target is op.unsqueeze.default) == forward
+            fn, arg = (op.unsqueeze.default if insert else op.squeeze.dim), view.args[1]
+        else:
+            # A squeeze can leave the shape unchanged. A writable expand
+            # can keep it too, or add leading singleton dimensions.
+            if (
+                view.target is op.expand.default
+                and not CompileEnvironment.current().known_equal(
+                    view.meta["val"].numel(), val.numel()
+                )
+            ):
+                # An expansion that repeats elements isn't writable.
+                return None
+            fn, arg = op.reshape.default, list(val.shape)
+        with value.graph.inserting_after(value):
+            converted = value.graph.call_function(fn, (value, arg))
+        converted.meta.update(
+            val=val,
+            location=value.meta["location"],
+            lowering=aten_lowering_dispatch[fn](converted),
+        )
+        events = view.meta.setdefault(CONDITIONAL_ALIAS, [])
+        if self not in events:
+            events.append(self)
+        return converted
+
+    def emit(self, ctx: GraphInterpreter, node: Node, result: object) -> None:
+        if self.base.graph is node.graph:
+            self.base.emit(ctx, node, ctx.env[cast("Node", node.args[0])])
+        self.view.emit(ctx, node, result)
+
+
+@dataclasses.dataclass(eq=False)
+class ConditionalAlias:
+    """An edge between two holders until the assignment runs. Set the
+    flag in the body itself: testing the condition a second time would
+    repeat its effects and could give a different answer."""
+
+    start: Node
+    outputs: tuple[Node, ...]
+    original: AliasHolder
+    fresh: AliasHolder
+    flag: str = ""
+
+    def track(self) -> None:
+        # No flag in kernels that merely read a saved value.
+        events = self.start.meta.setdefault(CONDITIONAL_ALIAS, [])
+        if self not in events:
+            events.append(self)
+            for output in self.outputs:
+                output.meta.setdefault(CONDITIONAL_ALIAS, []).append(self)
+
+    def emit(self, ctx: GraphInterpreter, node: Node, result: object) -> None:
+        if node is self.start:
+            initial = ctx.env[cast("Node", node.args[0])]
+            assert isinstance(initial, ast.Name) and isinstance(result, ast.Name)
+            self.original.name = initial.id
+            self.fresh.name = result.id
+            self.flag = ctx.cg.device_function.new_var("rebound")
+        value = CompileEnvironment.current().backend.full_expr(
+            [], "0" if node is self.start else "1", torch.int32
+        )
+        ctx.cg.add_statement(statement_from_string(f"{self.flag} = {value}"))
+
+
+@dataclasses.dataclass
+class AliasWrite:
+    target: AliasHolder
+    path: tuple[ConditionalAlias, ...]
+    captures: tuple[AliasName, ...]
+
+    def emit(self, ctx: GraphInterpreter, node: Node, result: object) -> None:
+        assert isinstance(result, ast.Name)
+        # A local can already have changed in this iteration. Where the
+        # holders no longer alias, preserve each local's own current value.
+        rebound = " | ".join(f"({edge.flag} != 0)" for edge in self.path)
+        for target in (self.target, *self.captures):
+            other = target.name
+            value = result.id
+            if other != value:
+                if rebound:
+                    value = CompileEnvironment.current().backend.where_expr(
+                        rebound, other, value
+                    )
+                ctx.cg.add_statement(statement_from_string(f"{other} = {value}"))
+
+
 class GraphInterpreter(LoweringContext, Interpreter):
     def __init__(self, graph: torch.fx.Graph, cg: CodegenInterface) -> None:
         from ..language._tracing_ops import TUNABLE_INTEGER
@@ -3659,7 +3877,10 @@ class GraphInterpreter(LoweringContext, Interpreter):
         def is_result(value: object) -> bool:
             return isinstance(value, ast.Name) and value.id == result.id
 
-        updates_in_place = HostFunction.current().compiler_state.updates_in_place
+        state = HostFunction.current().compiler_state
+        if CONDITIONAL_ALIAS in node.meta and state.is_kernels_clone(node):
+            return True
+        updates_in_place = state.updates_in_place
         val = node.meta.get("val")
         if isinstance(val, torch.Tensor) and any(
             codegen.rolled_reduction_index_var(size) == result.id for size in val.shape
@@ -3676,10 +3897,7 @@ class GraphInterpreter(LoweringContext, Interpreter):
                 for other in others
                 for statement in statements_that_part(node, other, codegen.get_graph)
             )
-            and (
-                not updates_in_place
-                or HostFunction.current().compiler_state.is_kernels_clone(node)
-            )
+            and (not updates_in_place or state.is_kernels_clone(node))
             and all(value.target is not tile_index for value in (node, *others))
         )
 
@@ -3688,6 +3906,8 @@ class GraphInterpreter(LoweringContext, Interpreter):
 
         from .generate_ast import GenerateAST
 
+        for alias in node.meta.get(CONDITIONAL_ALIAS, ()):
+            alias.emit(self, node, result)
         if isinstance(self.cg, GenerateAST) and self.cg._track_statement_owners:
             self.cg.record_codegen_result(node, result)
 
@@ -3756,7 +3976,7 @@ class GraphInterpreter(LoweringContext, Interpreter):
                         self._record_final_codegen_result(n, result)
                         return result
                     assert isinstance(result, ast.expr)
-                    if len(n.users) > 0:
+                    if len(n.users) > 0 or CONDITIONAL_ALIAS in n.meta:
                         val = n.meta["val"]
                         named_float = isinstance(val, torch.SymFloat) and any(
                             _reads_by_name(user) for user in n.users
@@ -3858,7 +4078,11 @@ class GraphInterpreter(LoweringContext, Interpreter):
                     raise InductorLoweringError(
                         f"Error in codegen for node {n.name} ({n.target}): {e}"
                     ) from e
-        return super().run_node(n)
+        result = super().run_node(n)
+        if n.op == "placeholder":
+            for alias in n.meta.get(CONDITIONAL_ALIAS, ()):
+                alias.emit(self, n, result)
+        return result
 
 
 def codegen_call_with_graph(

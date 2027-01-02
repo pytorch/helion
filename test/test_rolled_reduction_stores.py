@@ -59,27 +59,27 @@ def _assert_runs_as_eager(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     static_shapes: bool = True,
+    *,
+    other_args: tuple[object, ...] | None = None,
     **config: object,
 ) -> BoundKernel[object]:
     """Run the code of ``fn`` for its default config with ``config`` on the CPU."""
-
-    def copies() -> tuple[object, ...]:
-        # (Views of one tensor stay that.)
-        return copy.deepcopy(args)
-
-    expected, actual = copies(), copies()
-    helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(*expected)
     with cpu_render_target():
         bound = cpu_bind(
             helion.kernel(fn, static_shapes=static_shapes, autotune_effort="none"),
-            copies(),
+            copy.deepcopy(args),
         )
         values = {**bound.config_spec.default_config().config, **config}
         code = bound.to_code(helion.Config.from_dict(values))
-    interpret_triton_selection(code, actual, tmp_path / "kernel.py", monkeypatch)
-    for got, want in zip(actual, expected, strict=True):
-        if isinstance(got, torch.Tensor):
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    eager = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)
+    for inputs in (args,) if other_args is None else (args, other_args):
+        # Copy the whole tuple so views of one tensor stay that.
+        expected, actual = copy.deepcopy(inputs), copy.deepcopy(inputs)
+        eager(*expected)
+        interpret_triton_selection(code, actual, tmp_path / "kernel.py", monkeypatch)
+        for got, want in zip(actual, expected, strict=True):
+            if isinstance(got, torch.Tensor):
+                torch.testing.assert_close(got, want, rtol=0, atol=0)
     return bound
 
 
@@ -208,6 +208,69 @@ def test_a_branch_inside_the_rows_loop_adds_its_chunk(
     args = (_numbers(5, 24), torch.zeros(5, 24), _numbers(5, 24, seed=1), first, 0)
     bound = _assert_runs_as_eager(fn, args, tmp_path, monkeypatch, reduction_loops=[8])
     assert [slot.pinned for slot in bound.config_spec.reduction_loops] == [False]
+
+
+def _reduce_a_capture_or_add(
+    x: torch.Tensor, z: torch.Tensor, p: torch.Tensor, stacked: hl.constexpr
+) -> None:
+    for r in hl.tile(x.size(0)):
+        row = x[r, :]
+        if x[0, 0] > 99:
+            total = row.sum(-1)
+        else:
+            total = x[r, 0]
+            if stacked:
+                value = torch.stack([total, total + 1, total + 2, total + 3], dim=1)
+            else:
+                value = total[:, None].expand(-1, x.size(1))
+            hl.atomic_add(p, [r, slice(None)], value)
+        z[r] = total
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_a_broadcast_atomic_beside_a_captured_sum(
+    stacked: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Moving the load into the arm that reduces it leaves the other arm
+    # outside the sweep. Its atomic needs a loop of its own, unless each
+    # trip would add the same members of a stack.
+    columns, chunk = (4, 2) if stacked else (24, 8)
+    x = _numbers(5, columns).abs() + 1
+    rest = (torch.zeros(5), _numbers(5, columns, seed=1), stacked)
+    bound = _assert_runs_as_eager(
+        _reduce_a_capture_or_add,
+        (x, *rest),
+        tmp_path,
+        monkeypatch,
+        other_args=(x + 100, *rest),
+        reduction_loops=[chunk],
+    )
+    assert _pins(bound) == [stacked]
+
+
+def test_a_store_alongside_a_captured_sum_can_overlap_the_next_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def kernel(
+        x: torch.Tensor, src: torch.Tensor, dst: torch.Tensor, z: torch.Tensor
+    ) -> None:
+        for r in hl.tile(x.size(0)):
+            row = x[r, :]
+            if x[0, 0] > 0:
+                total = row.sum(-1)
+                dst[r, :] = src[r, :] * 2
+            else:
+                total = x[r, 0]
+            z[r] = total
+
+    # The captured load is disjoint from the write, but the store itself
+    # would overwrite a column before the next chunk of src reads it.
+    buf = _numbers(5, 25)
+    args = (torch.ones(5, 24), buf[:, :24], buf[:, 1:], torch.zeros(5))
+    bound = _assert_runs_as_eager(
+        kernel, args, tmp_path, monkeypatch, reduction_loops=[8]
+    )
+    assert _pins(bound) == [True]
 
 
 def _store_the_places_of_a_sort(
@@ -800,10 +863,7 @@ def _sum_along_a_number_as_long_as_the_row(
 @pytest.mark.parametrize(
     ("fn", "shared"),
     [
-        # Rolled, the arm would add once per chunk of ``x``'s row.
-        (_branch_that_adds_in_the_other_arm, False),
-        # Rolled, the second loses its sum, and the first does not compile.
-        (_sum_in_an_arm, False),
+        # The check still excludes loops that return a reduction.
         (_sum_that_a_loop_binds, False),
         (_update_in_place, False),
         (_reduce_a_stack_that_a_loop_changed, False),
@@ -1505,17 +1565,95 @@ def _sum_beside_a_branch_that_adds(
         s[r, :] = y[r, :] * 2
 
 
-def test_a_row_that_stays_whole_ignores_its_chunk() -> None:
+@pytest.mark.usefixtures("rows_that_no_tile_holds")
+@pytest.mark.parametrize(
+    "fn",
+    [
+        _branch_that_adds_in_the_other_arm,
+        _sum_in_an_arm,
+        _sum_beside_a_branch_that_adds,
+    ],
+)
+def test_a_branch_completes_its_sweep_beside_another_row(
+    fn: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both predicates run the same code. The sum must see every chunk
+    # and the scalar atomic must add just once per row.
+    y = _numbers(5, 24, seed=1)
+    rest = (y, torch.zeros(5, 4), torch.zeros_like(y))
+    if fn is _sum_beside_a_branch_that_adds:
+        x = _numbers(5, 4, 16)
+        rest = (*rest, torch.zeros_like(y))
+    else:
+        x = _numbers(5, 4)
+    x = x.abs() + 1
+    z = torch.zeros(5)
+    bound = _assert_runs_as_eager(
+        fn,
+        (x, *rest, z),
+        tmp_path,
+        monkeypatch,
+        other_args=(x + 100, *rest, z),
+        reduction_loops=[2, 8],
+    )
+    assert _pins(bound) == [False, False]
+
+
+@pytest.mark.usefixtures("rows_that_no_tile_holds")
+def test_a_branch_keeps_overlapping_chunks_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Even with a sweep inside the branch, its first store must not
+    # change what the second chunk loads.
+    buf = _numbers(5, 5) + 120
+    args = (buf[:, :4], _numbers(5, 24), buf[:, 1:], torch.zeros(5, 24), torch.zeros(5))
+    bound = _assert_runs_as_eager(
+        _branch_that_adds_in_the_other_arm,
+        args,
+        tmp_path,
+        monkeypatch,
+        reduction_loops=[2, 8],
+    )
+    assert _pins(bound) == [True, False]
+
+
+def _sum_beside_an_update_in_place(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    out: torch.Tensor,
+    p: torch.Tensor,
+    s: torch.Tensor,
+    z: torch.Tensor,
+) -> None:
+    for r in hl.tile(x.size(0)):
+        first = y[r, 1] + 0.0
+        first += 1
+        z[r] = first
+        out[r, :] = x[r, :, :].sum(-1)
+        p[r, :] = y[r, 0][:, None].expand(-1, y.size(1))
+    for r in hl.tile(y.size(0)):
+        s[r, :] = y[r, :] * 2
+
+
+@pytest.mark.parametrize(
+    ("fn", "pinned"),
+    [(_sum_beside_a_branch_that_adds, False), (_sum_beside_an_update_in_place, True)],
+)
+def test_a_large_row_beside_a_branch_or_an_update(
+    fn: Callable[..., None], pinned: bool
+) -> None:
     # KNOWN_GAPS.md, narrower-row-stays-whole-in-tiles-that-are-too-large
     shapes = ((8, 512, 4096), (8, 1024), (8, 512), (8, 1024), (8, 1024), (8,))
     with cpu_render_target():
         bound = cpu_bind(
-            helion.kernel(_sum_beside_a_branch_that_adds, static_shapes=True),
+            helion.kernel(fn, static_shapes=True),
             tuple(torch.empty(shape) for shape in shapes),
         )
         config = helion.Config(block_sizes=[1, 1], reduction_loops=[8, 8])
         loops = bound.config_spec.normalized_config(config).reduction_loops
-    assert loops == [None, 8]
+        assert loops == [None if pinned else 8, 8]
+        if not pinned:
+            bound.to_code(config)
 
 
 def _store_beside_stacked_tensors(
