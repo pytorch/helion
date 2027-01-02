@@ -29,6 +29,7 @@ from ..tcgen05_constants import TCGEN05_MAX_TMEM_COLS
 from ..tcgen05_constants import TCGEN05_TMEM_A_STAGES
 from ..tcgen05_constants import TCGEN05_TMEM_A_TWO_CTA_ACC_COLS
 from .operand_prologue import dtype_str as _cutlass_dtype_str
+from .operand_prologue import wait_for_other_group
 from .pointwise_epilogue import emit_fx_dag
 from .side_k_reduction import _host_tensor_arg_name
 from .side_k_reduction import _try_build_unified_xform_dag
@@ -686,6 +687,9 @@ def build_tmem_a_xform_role_stmts(
                     mn_row_inputs_k[r_idx][gv_leaf.load_node] = gv_v
         lines_mn.extend(
             (
+                *wait_for_other_group(
+                    ind_m, a_pipe_var, a_cons_state, ab_stages, n_groups_w
+                ),
                 f"{ind_m}{a_pipe_var}.consumer_wait({a_cons_state})",
                 f"{ind_m}{t_pipe_var}.producer_acquire({t_prod_state})",
                 f"{ind_m}{s_st_var} = {s_ring_var} + {a_cons_state}.index * cutlass.Int32({s_stage_bytes})",
@@ -1155,6 +1159,7 @@ def build_tmem_a_xform_role_stmts(
             gvec_val_vars.append(gv_v)
     lines.extend(
         (
+            *wait_for_other_group(ind, a_pipe_var, a_cons_state, ab_stages, n_groups_w),
             f"{ind}{a_pipe_var}.consumer_wait({a_cons_state})",
             (
                 f"{ind}cute.autovec_copy({sA_u32_var}[(None, {xt_var}, {a_cons_state}.index)], {rA_u32_var})"

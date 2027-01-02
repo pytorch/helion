@@ -2986,6 +2986,38 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             ast.parse(code_i4_16m)
             self.assertIn("cache_policy=", code_i4_16m)
 
+    @onlyBackends(["cute"])
+    def test_two_groups_wait_on_an_odd_number_of_stages(self) -> None:
+        """Two groups of warps write A to TMEM in turn. With 3 stages in shared
+        memory, a stage passes from one group to the other."""
+        n, k, group = 4096, 4096, 64
+        x = torch.empty((16, k), dtype=torch.bfloat16)
+        w = torch.empty((k, n), dtype=torch.int8)
+        pairs = torch.empty((n, k // 2), dtype=torch.uint8).T
+        s = torch.empty((k // group, n), dtype=torch.bfloat16)
+        with gb300_target(), forbid_cuda_work():
+            for kernel, stored in ((k_grp_kn_b, w), (k_i4sym_b, pairs)):
+                bound = cpu_bind(kernel, (x, stored, s))
+                seed = next(
+                    seed.config
+                    for seed in bound.config_spec.compiler_seed_configs
+                    if seed.config.get("tcgen05_a_source") == "tmem"
+                )
+                for stages, waits in ((3, 1), (4, 0)):
+                    with self.subTest(kernel=kernel.name, stages=stages):
+                        code = bound.to_code(
+                            helion.Config.from_dict(
+                                {
+                                    **seed,
+                                    "tcgen05_ab_stages": stages,
+                                    "tcgen05_prologue_xform_warps": 8,
+                                }
+                            )
+                        )
+                        self.assertEqual(
+                            code.count("tmem_a_pipe.sync_object_empty.wait("), waits
+                        )
+
     def test_simt_gemv_b_cast_prologue_admission_and_codegen(self) -> None:
         """Pure K-major fp32->bf16/fp16 B-cast prologues admit simt_gemv at M<=4
         while keeping tcgen05 prologues persistent and rejecting non-cast / MN-major

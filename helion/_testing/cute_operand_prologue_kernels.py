@@ -113,6 +113,20 @@ def k_chan_nk_b(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> torch.Tens
 
 
 @helion.kernel(static_shapes=True, backend="cute")
+def k_chan_kn_b(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, nn = w.size()
+    out = torch.empty([m, nn], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, nn]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            wt = w[tk, tn].to(torch.float32) * s[tn].to(torch.float32)
+            acc = torch.addmm(acc, x[tm, tk], wt.to(x.dtype))
+        out[tm, tn] = acc.to(x.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="cute")
 def k_grp_nk_b(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     m, k = x.size()
     nn, _ = w.size()
