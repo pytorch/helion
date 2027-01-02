@@ -159,9 +159,11 @@ class CuteEnvState:
     gather_lanes_may_meet: bool | None = None
     # The tiles whose size the trace took as a number, as in ``t.block_size > 64``.
     tiles_held_by_tracing: frozenset[int] = frozenset()
-    # Whether a pointwise kernel may run in another tile, and in packets, without a check
-    # of its results (``CutePointwiseVecHeuristic``).
-    pointwise_tile_is_free: bool = False
+    # Whether an untuned pointwise kernel may run with any of its seeds, without a check
+    # of its results, so that a model picks one (``unsearched_pointwise_default``), and
+    # whether its first seed is the default (``CutePointwiseVecHeuristic``).
+    pointwise_tiles_are_free: bool = False
+    pointwise_tile_is_default: bool = False
     # An unsigned pointer-table word is consumed numerically in this bind.
     uses_unsigned_member_values: bool = False
     # A member or virtual integer stack can change previously live indices.

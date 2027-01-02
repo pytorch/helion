@@ -12,6 +12,7 @@ import helion
 from helion import exc
 from helion._compat import supports_torch_compile_template_lowering
 from helion._compiler.cute.address_maps import AddressMaps
+from helion._compiler.cute.autotune import pointwise_cost
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
@@ -53,6 +54,13 @@ _PACKETS = helion.Config(
     flatten_loops=[True],
 )
 _REFUSAL = "an access of out"
+
+
+@pytest.fixture(autouse=True)
+def _no_other_tile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The model of a launch would run ``_add_into`` in tiles that give each thread one
+    packet, which CuTe does not refuse."""
+    monkeypatch.setattr(pointwise_cost, "tile_is_modelled", lambda _env: False)
 
 
 def _kernel(**settings: object) -> helion.Kernel:

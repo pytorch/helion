@@ -275,9 +275,12 @@ from ..search_surface import loads_take_packets
 from ..search_surface import packet_tile_storage_order
 from ..search_surface import predicated_element_loads_offered
 from ..search_surface import realigned_load_lanes
+from .cute_launch_bounds import POINTWISE_DEFAULT_CAPABILITIES
+from .cute_launch_bounds import POINTWISE_DEFAULT_ELEMENTS
 from .cute_launch_bounds import divides_an_index
 from .cute_launch_bounds import loads_addresses
 from .cute_launch_bounds import same_in_any_tile
+from .cute_launch_bounds import tile_is_modelled
 from .cute_nest_storage import accesses_traced_tensors
 from .cute_nest_storage import addresses_are_traced
 from .cute_nest_storage import host_tensor_accesses
@@ -17771,15 +17774,14 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     NT = 256  # threads per CTA
     MASKED_FLAT_THREADS = 128  # full-CTA thread target for flattened seeds
     UNROLL = 2  # vectors per thread (outer lane iters)
-    # The first seed is the default of a kernel with this many elements.  Fewer take
-    # as long as their launch does in either layout.
-    DEFAULT_ELEMENTS = 8192
+    # The first seed is the default of a kernel with this many elements.
+    DEFAULT_ELEMENTS = POINTWISE_DEFAULT_ELEMENTS
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:
         """The default of one loop over all tiles that computes the same in any of them
-        (``pointwise_tile_is_free``).  A loop with a load that waits for its address has its
-        own (``unsearched_gather_default``)."""
+        (``pointwise_tile_is_default``).  A loop with a load that waits for its address
+        has its own (``unsearched_gather_default``)."""
         spec = env.config_spec
         blocks = tuple(block.block_id for block in spec.block_sizes)
         elements = sum(
@@ -17789,11 +17791,11 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         if not (
             super().should_promote(env)
             # (the chip that the kernel is compiled for, which a CPU bind models)
-            and spec.target_device_capability in ((10, 0), (10, 3))
+            and spec.target_device_capability in POINTWISE_DEFAULT_CAPABILITIES
             and spec.cute_tile_loop_paths == ((blocks,),)
             and not loads_addresses(spec)
             and elements >= cls.DEFAULT_ELEMENTS
-            and cute_env_state(env).pointwise_tile_is_free
+            and cute_env_state(env).pointwise_tile_is_default
         ):
             return False
         # An unversioned AOT bundle launches its code for inputs at any address, and keeps
@@ -17802,13 +17804,13 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         return not spec.unversioned_aot_code
 
     @staticmethod
-    def _tile_is_free(
-        env: CompileEnvironment, device_ir: DeviceIR, seed: Config
+    def _tiles_are_free(
+        env: CompileEnvironment, device_ir: DeviceIR, *, turned: bool = False
     ) -> bool:
-        """Whether ``seed`` may be the default.  A search compares the results of each seed
-        with those of the reference config; without one nothing does.
+        """Whether a kernel that nobody tunes may run with a seed.  A search compares the
+        results of each seed with those of the reference config; without one nothing does.
 
-        - Another tile computes the same (``same_in_any_tile``): not
+        - Another tile computes the same (``same_in_any_tile``, which has ``turned``): not
           ``torch.gather(x[i, j], 0, k)``, which counts ``k`` from the start of the tile.
           Nor is it ``x[t] + (t.block_size > 64)``, of which the trace keeps the 0 of its
           own tile and no operation (``CuteEnvState.tiles_held_by_tracing``).
@@ -17820,7 +17822,32 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         - The packets are where the trace has them (``addresses_are_traced``), so not in
           ``x.as_strided(size, stride, 5)`` of an argument that starts at any address, and
           as far apart (``accesses_traced_tensors``), so not in the rows of
-          ``x.new_zeros((32, 2048 + (n > 64)))``: the key of the binding has no ``n``.
+          ``x.new_zeros((32, 2048 + (n > 64)))``: the key of the binding has no ``n``."""
+        host = device_ir.host_function
+        grid = env.config_spec.kernel_grid_fact
+        if (
+            host is None
+            or grid is None
+            or len(grid.roots) != 1
+            or cute_env_state(env).tiles_held_by_tracing
+        ):
+            return False
+        # (The seeds of a bound kernel can be asked for outside its bind.)
+        with contextlib.nullcontext() if env.has_current() else env, host:
+            return (
+                same_in_any_tile(env, device_ir, host, turned=turned)
+                and not divides_an_index(device_ir)
+                and not lanes_may_meet(env, device_ir, grid)
+                and addresses_are_traced(env, device_ir, views=True)
+                and accesses_traced_tensors(device_ir)
+            )
+
+    @staticmethod
+    def _tile_has_work(
+        env: CompileEnvironment, device_ir: DeviceIR, seed: Config
+    ) -> bool:
+        """Whether ``seed`` is a good default.
+
         - Half of the threads of a block or more have work.  The packets of one axis may be
           few, where the loops are in an order that joins no other axis to it (``for j, i in
           hl.tile([64, 262144])`` with ``x[i, j]``), or the kernel uses their indices.
@@ -17834,16 +17861,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
           rows took 65 to 80 us instead of 186 to 7557 on GB300, and those of 512 rows 239
           to 300 instead of 78 to 829."""
         host = device_ir.host_function
-        spec = env.config_spec
-        grid = spec.kernel_grid_fact
-        if (
-            host is None
-            or grid is None
-            or len(grid.roots) != 1
-            or cute_env_state(env).tiles_held_by_tracing
-        ):
-            return False
-        # (The seeds of a bound kernel can be asked for outside its bind.)
+        assert host is not None
         with contextlib.nullcontext() if env.has_current() else env, host:
             threads, walked = _block_work(env, device_ir, seed)
             vec = CutePointwiseVecHeuristic
@@ -17853,14 +17871,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 else vec.NT // 2
             )
             return (
-                same_in_any_tile(env, device_ir, host)
-                and not divides_an_index(device_ir)
-                and not lanes_may_meet(env, device_ir, grid)
-                and addresses_are_traced(env, device_ir, views=True)
-                and accesses_traced_tensors(device_ir)
-                and threads >= least
+                threads >= least
                 and walked <= _WALKED_ELEMENTS
-                and _flattens_in_memory_order(spec, seed)
+                and _flattens_in_memory_order(env.config_spec, seed)
             )
 
     @classmethod
@@ -17909,8 +17922,13 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             for seed in proven_flat
             if all(seed.config != previous.config for previous in seeds)
         )
-        cute_env_state(env).pointwise_tile_is_free = bool(seeds) and cls._tile_is_free(
+        state = cute_env_state(env)
+        free = bool(seeds) and cls._tiles_are_free(env, device_ir)
+        state.pointwise_tile_is_default = free and cls._tile_has_work(
             env, device_ir, seeds[0]
+        )
+        state.pointwise_tiles_are_free = tile_is_modelled(env) and (
+            free or cls._tiles_are_free(env, device_ir, turned=True)
         )
         return seeds
 
