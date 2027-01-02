@@ -1155,9 +1155,8 @@ def _tile_from_tensor(
 
 def _sized_host_tensor_apis() -> frozenset[object]:
     # Host-tensor ops whose accesses are recorded as tiles, or that access none.
-    return frozenset(
-        {hl.load, hl.store, hl.prefetch, _tracing_ops._phi, _tracing_ops._new_var}
-    )
+    # A prefetch builds addresses but leaves no value tile to size them by.
+    return frozenset({hl.load, hl.store, _tracing_ops._phi, _tracing_ops._new_var})
 
 
 def _base_is_aligned(fake: torch.Tensor, env: CompileEnvironment) -> bool:
@@ -1474,9 +1473,7 @@ class GraphAnalysis:
     # tile is None for a reduction to a scalar.
     reduction_operands: tuple[tuple[int, LiveTile, LiveTile | None], ...]
     # Whether a value has a dimension that is neither a block nor a known
-    # extent, or the graph has inline asm or an API other than load, store and
-    # prefetch that may take a host tensor: either way no tile records the
-    # per-program size of a value or of a global memory access.
+    # extent, or a global memory access has no recorded tile (e.g. a prefetch).
     has_unsized_value_or_access: bool
     # Each load's value tile, the elements a thread reads in one 16-byte access
     # along its last dimension (``_load_vector_elements``), and the positions in
@@ -1606,10 +1603,8 @@ class GraphAnalysis:
                 and node.target._allow_host_tensor
                 and node.target not in sized_apis
             ):
-                # Inline asm, or an API that may take a host tensor other than
-                # load, store and prefetch (a packed fp4 load, an atomic, inline
-                # Triton): it may access global memory, through any alias or
-                # computed address, without a recorded tile.
+                # Inline asm, a prefetch, an atomic, etc. may access global
+                # memory without a recorded tile.
                 has_unsized_value_or_access = True
             value = node.meta.get("val")
             if isinstance(value, torch.Tensor) and not _extents_are_exact(value, env):
@@ -1927,8 +1922,8 @@ class DeviceIRAnalysis:
         follows a later iteration's store of an earlier chunk.
 
         The live tiles show every tile that the chunk sizes. They do not show
-        the region of a store wider than its value (a constant, a broadcast) or
-        of a prefetch, nor any access of ``kernel_has_unsized_value_or_access``.
+        the region of a store wider than its value (a constant, a broadcast)
+        or any access of ``kernel_has_unsized_value_or_access``.
         """
         from .device_ir import control_flow_child_graph_ids
 
@@ -1938,10 +1933,10 @@ class DeviceIRAnalysis:
         def accesses(
             graph_id: int, in_loop: bool = False
         ) -> Iterator[tuple[torch.fx.Node, bool]]:
-            """The loads, stores and prefetches of a graph and of the graphs it
+            """The loads and stores of a graph and of the graphs it
             runs, each with whether a loop below ``graph_id`` repeats it."""
             for node in self.by_id[graph_id].nodes:
-                if node.target in (hl.load, hl.store, hl.prefetch):
+                if node.target in (hl.load, hl.store):
                     yield node, in_loop
                 repeats = in_loop or (
                     node.op == "call_function"
@@ -1986,8 +1981,6 @@ class DeviceIRAnalysis:
         for graph in self.non_reduction_graphs:
             found = tuple(accesses(graph.graph_id))
             nodes = tuple(node for node, _in_loop in found)
-            if any(node.target is hl.prefetch for node in nodes):
-                return False
             for store, in_loop in found:
                 if store.target is hl.store and (
                     in_loop
