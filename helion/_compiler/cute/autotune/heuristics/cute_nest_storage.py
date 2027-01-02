@@ -25,6 +25,7 @@ import torch
 
 from .....language import _tracing_ops
 from .....language.atomic_ops import ATOMIC_OPS
+from .....language.atomic_ops import plain_relaxed_atomic_add
 from .....language.memory_ops import is_tile_index_load
 from .....language.memory_ops import load as language_load
 from .....language.memory_ops import store as language_store
@@ -413,6 +414,8 @@ class _Access(NamedTuple):
     write: bool
     # Whether it stands in a loop inside the root loop.
     repeated: bool
+    # Whether it is an atomic add whose old value nobody reads.
+    adds: bool
 
 
 def _place(env: CompileEnvironment, index: int | torch.fx.Node) -> _Place:
@@ -512,8 +515,21 @@ def _lanes_meet(
     return sliced or not named & lanes <= alike
 
 
+def _commute(left: _Access, right: _Access, tensors: dict[str, torch.Tensor]) -> bool:
+    """Whether two accesses are atomic adds of one type."""
+    return (
+        left.adds
+        and right.adds
+        and tensors[left.name].dtype == tensors[right.name].dtype
+    )
+
+
 def lanes_may_meet(
-    env: CompileEnvironment, device_ir: DeviceIR, grid: KernelGridFact
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    grid: KernelGridFact,
+    *,
+    adds_meet: bool = True,
 ) -> bool:
     """Whether two lanes of a thread may meet at an element that one of them writes: a
     finer ``lanes_may_reorder``, which reads the places that the accesses name.
@@ -530,7 +546,8 @@ def lanes_may_meet(
 
     The last two ask that the tensor's elements have an address each, which those of a
     view need not have.  A write in an inner loop may meet itself, in another turn
-    (``x[i + step] = ...``).
+    (``x[i + step] = ...``).  Without ``adds_meet`` two atomic adds of one type to an
+    element do not count: their order changes no more than the rounding of the sum.
     """
     # The heuristics are imported while ``device_ir`` still is.
     from ....device_ir import control_flow_child_graph_ids
@@ -580,12 +597,19 @@ def lanes_may_meet(
                     if index is not None
                 )
             accesses.setdefault(root, []).append(
-                _Access(name, places, write, info.graph_id != root)
+                _Access(
+                    name,
+                    places,
+                    write,
+                    repeated=info.graph_id != root,
+                    adds=plain_relaxed_atomic_add(node) and not node.users,
+                )
             )
     apart = proven_apart(env, device_ir, tensors)
     return apart is None or any(
         (left.write or right.write)
         and (left is not right or left.repeated)
+        and (adds_meet or not _commute(left, right, tensors))
         and frozenset((left.name, right.name)) not in apart
         and (
             left.name != right.name

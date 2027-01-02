@@ -416,8 +416,8 @@ def test_a_gather_over_two_axes_binds_with_its_tile() -> None:
         for m, n in hl.tile(ids.size()):
             out[m, n] = table[ids[m, n]]
 
-    # As on a GPU, the kernel takes its config before the key of the binding is
-    # complete: which descriptors its two dims would need follows from the config.
+    # As on a GPU, the key of the binding asks for a config before it is complete: which
+    # descriptors the two dims need follows from that. It must not fix the choice.
     descriptors = patch("helion._compat._supports_tensor_descriptor", lambda: True)
     with cpu_target(), descriptors:
         for rows, columns, width in (

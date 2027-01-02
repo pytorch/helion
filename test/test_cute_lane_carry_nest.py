@@ -28,6 +28,7 @@ import ast
 from contextlib import ExitStack
 from contextlib import contextmanager
 import functools
+import inspect
 from itertools import combinations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -43,6 +44,7 @@ from torch import as_strided as place
 import helion
 from helion import exc
 from helion._compiler import tile_strategy
+from helion._compiler.cute import target_facts
 from helion._compiler.cute.autotune import search_surface
 from helion._compiler.cute.autotune.heuristics import cute as cute_seeds
 from helion._compiler.cute.autotune.heuristics import cute_lane_carry_rows
@@ -74,6 +76,10 @@ from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
 from helion._compiler.cute.autotune.heuristics.cute_resident_sequence import (
     CuteResidentSequenceHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_row_folds import (
+    same_rows_in_any_tile,
+)
+from helion._compiler.cute.autotune.search_surface import cute_lane_carry_row
 from helion._compiler.cute.interchanged_store_dce import _reordered_instances_never_meet
 from helion._compiler.cute.interchanged_store_dce import _serial_mixed_radix_never_meets
 from helion._compiler.cute.interchanged_store_dce import (
@@ -2188,19 +2194,20 @@ def _args(
     hidden: int,
     device: torch.device | str = "cpu",
     rows: int = _SERIAL_ROWS,
+    splits: int = _SPLITS,
 ) -> tuple[Any, ...]:
     generator = torch.Generator().manual_seed(hidden)
 
     def rand(*shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         return torch.randn(shape, generator=generator).to(dtype).to(device)
 
-    shape = (_SPLITS, rows, hidden)
+    shape = (splits, rows, hidden)
     if name == "_mix_order":
         return (
             rand(*shape, dtype=torch.bfloat16),
             rand(hidden),
             rand(*shape),
-            rand(_SPLITS, rows),
+            rand(splits, rows),
             rand(*shape),
         )
     if name == "_mix_order_into":
@@ -2209,33 +2216,33 @@ def _args(
             rand(hidden),
             rand(*shape),
             torch.empty(shape, device=device),
-            torch.empty(_SPLITS, hidden, device=device),
+            torch.empty(splits, hidden, device=device),
         )
     if name == "_doubled_factor":
         return rand(*shape), 1.5
     if name == "_row_sums":
         return rand(*shape), rand(*shape), rand(*shape, dtype=torch.bfloat16)
     if name == "_in_place":
-        return rand(*shape), torch.empty(_SPLITS, hidden, device=device)
+        return rand(*shape), torch.empty(splits, hidden, device=device)
     if name == "_picked_splits":
-        return rand(*shape), torch.randperm(_SPLITS, device=device)
+        return rand(*shape), torch.randperm(splits, device=device)
     if name == "_scaled_splits":
-        return rand(*shape), rand(_SPLITS)
+        return rand(*shape), rand(splits)
     if name == "_absolute_rows":
         # The rows start 12 bytes into their storage, and those of the kernel 20.
-        storage = torch.empty(_SPLITS * rows * hidden + 5, device=device)
+        storage = torch.empty(splits * rows * hidden + 5, device=device)
         return (storage[3:-2].view(shape),)
     if name == "_dropout_rows":
         return (
             rand(*shape, dtype=torch.bfloat16),
             rand(*shape),
-            rand(_SPLITS, rows),
+            rand(splits, rows),
             (rand(*shape) > 0.0),
         )
     if name == "_into_argument":
         return rand(*shape), torch.empty(shape, device=device)
     if name == "_scaled_rows":
-        return rand(*shape), rand(*shape), rand(_SPLITS, rows)
+        return rand(*shape), rand(*shape), rand(splits, rows)
     if name in (
         "_stored_row_sums",
         "_summed_rows",
@@ -2245,25 +2252,27 @@ def _args(
         "_large_tiles_summed",
         "_first_row_summed",
     ):
-        return rand(*shape), rand(_SPLITS, rows)
+        return rand(*shape), rand(splits, rows)
     if name == "_odd_streams":
         return (
             rand(2, *shape),
             rand(*shape),
             rand(*shape),
-            rand(_SPLITS, rows, hidden + 8),
+            rand(splits, rows, hidden + 8),
             rand(*shape),
             torch.arange(hidden - 1, -1, -1, device=device),
-            rand(_SPLITS + 1, rows, hidden),
+            rand(splits + 1, rows, hidden),
             rand(*shape),
         )
     return (rand(*shape),)
 
 
 @functools.cache
-def _bind(name: str, hidden: int, rows: int = _SERIAL_ROWS) -> BoundKernel:
+def _bind(
+    name: str, hidden: int, rows: int = _SERIAL_ROWS, splits: int = _SPLITS
+) -> BoundKernel:
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
-        return _KERNELS[name].bind(_args(name, hidden, rows=rows))
+        return _KERNELS[name].bind(_args(name, hidden, rows=rows, splits=splits))
 
 
 def _per_block(
@@ -2761,28 +2770,28 @@ def test_the_seeds_follow_what_the_lowering_proves(
                 bound.to_code(bound.config_spec.normalized_config(seed))
 
 
+def _known_columns(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    splits, rows, hidden = x.shape
+    hidden = hl.specialize(hidden)
+    norm = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row * row, dim=-1)
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return norm, partial
+
+
 def test_short_rows_of_a_loop_of_unknown_length_get_no_seed() -> None:
     """No store of it has an address that the lowering knows."""
-
-    def known_columns(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        splits, rows, hidden = x.shape
-        hidden = hl.specialize(hidden)
-        norm = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
-        partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
-        for tile_s in hl.tile(splits):
-            acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
-            for tile_r in hl.tile(rows):
-                row = x[tile_s, tile_r, :]
-                norm[tile_s, tile_r] = torch.sum(row * row, dim=-1)
-                acc = acc + torch.sum(row, dim=1)
-            partial[tile_s, :] = acc
-        return norm, partial
-
     x = torch.empty(_SPLITS, _TILED_ROWS, 16)
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
         for static in (True, False):
             kernel = helion.kernel(
-                known_columns,
+                _known_columns,
                 backend="cute",
                 static_shapes=static,
                 autotune_effort="none",
@@ -2845,6 +2854,835 @@ def test_an_output_that_may_alias_an_input_gets_no_seed() -> None:
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
         bound = _KERNELS["_into_argument"].bind((x, x))
     assert not _seeds(bound)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_mix_order",
+        # That ``out`` is none of the inputs is known from the arguments of the call alone.
+        "_mix_order_into",
+        # The maximum along a row, and its mean, are the same in any tile of the rows.
+        "_row_maxima",
+    ],
+)
+def test_without_a_search_a_loop_over_rows_runs_its_first_seed(name: str) -> None:
+    bound = _bind(name, 768, 32, 32)
+    spec = bound.config_spec
+    seed = spec.compiler_seed_configs[0]
+    assert seed.config["block_sizes"] == [1, 1]
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        config = bound._unsearched_default_config()
+    assert config == spec.promoted_config(seed)
+    # A search starts from the same configs as before.
+    assert spec.default_config() == spec.autotune_reference_config() != config
+
+
+def test_a_block_has_one_row_where_the_first_seed_has_no_code() -> None:
+    bound = _bind("_centered_partials", 96, 32, 32)
+    spec = bound.config_spec
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        with pytest.raises(exc.BackendUnsupported, match="a partial store"):
+            bound.to_code(spec.promoted_config(spec.compiler_seed_configs[0]))
+        config = bound._unsearched_default_config()
+    assert config == spec.promoted_config(helion.Config(block_sizes=[1, 1]))
+
+
+def _sums_halved_by_alpha(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The same as ``torch.sum(row, 1) + acc * 0.5``."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    partial = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row.to(torch.float32), dim=-1)
+            acc = torch.add(torch.sum(row, dim=1), acc, alpha=0.5)
+        partial[tile_s, :] = acc
+    return norm, partial
+
+
+def _sums_of_a_first_row(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Each tile of a split adds the first row's sum."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    partial = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row.to(torch.float32), dim=-1)
+            acc = acc + torch.sum(x[tile_s, 0, :], dim=-1, keepdim=True)
+        partial[tile_s, :] = acc
+    return norm, partial
+
+
+def _sums_of_one_row(x: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The sum of a dim of one element, which is no reduction, once for each tile."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    partial = torch.empty_like(state)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            norm[tile_s, tile_r] = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            acc = acc + torch.sum(state[tile_s, None, :], dim=1)
+        partial[tile_s, :] = acc
+    return norm, partial
+
+
+def _sums_read_by_rows(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """A row stores less the partials behind its update."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    partial = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row.to(torch.float32), dim=-1)
+            acc = acc + torch.sum(row, dim=1)
+            norm[tile_s, tile_r] = torch.sum(row - acc[:, None, :], dim=-1)
+        partial[tile_s, :] = acc
+    return norm, partial
+
+
+def _sums_in_bf16(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """A thousand rows of ones, added one by one, end at 256."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    partial = torch.empty([x.size(0), x.size(2)], dtype=torch.bfloat16, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.bfloat16)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row.to(torch.float32), dim=-1)
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return norm, partial
+
+
+def _sums_that_wrap(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The int32 sum of four rows of ``2**30`` is 0, and those of each row ``2**32``."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    partial = torch.empty([x.size(0), x.size(2)], dtype=torch.int64, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.int64)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row.to(torch.float32), dim=-1)
+            acc = acc + torch.sum(row, dim=1, dtype=torch.int32)
+        partial[tile_s, :] = acc
+    return norm, partial
+
+
+def _rows_less_their_sums(x: torch.Tensor) -> torch.Tensor:
+    """A tile's sums are carried and read by its rows."""
+    out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            sums = torch.sum(row, dim=1)
+            acc = acc + sums
+            out[tile_s, tile_r, :] = row - row.sum(-1, True) - sums[:, None, :]
+    return out
+
+
+def _added_maxima(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """One maximum for each tile."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    total = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            acc = acc + torch.amax(row, dim=1)
+        total[tile_s, :] = acc
+    return norm, total
+
+
+def _rows_less_their_maxima(x: torch.Tensor) -> torch.Tensor:
+    """The maxima of a tile's rows."""
+    out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            most = torch.amax(row, dim=1, keepdim=True)
+            out[tile_s, tile_r, :] = row - row.sum(-1, True) - most
+    return out
+
+
+def _rows_times_their_number(x: torch.Tensor) -> torch.Tensor:
+    """The size of the tile as a value."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1) * tile_r.block_size
+    return norm
+
+
+def _rows_beside_turned_ones(x: torch.Tensor) -> torch.Tensor:
+    """``x[i, j]`` and ``x[j, i]`` in tiles of one element, ``x[i, j]`` twice in one of all."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row * x[tile_r, tile_s, :], dim=-1)
+    return norm
+
+
+def _rows_stored_turned(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tiles of one element store ``x[i, j]`` at ``[j, i]``, and one of all at ``[i, j]``."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    turned = torch.empty([x.size(1), x.size(0), x.size(2)], device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            turned[tile_r, tile_s, :] = row
+    return norm, turned
+
+
+def _sums_added_turned(x: torch.Tensor, total: torch.Tensor) -> torch.Tensor:
+    """The same for a sum and an atomic add."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            sums = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            norm[tile_s, tile_r] = sums
+            hl.atomic_add(total, [tile_r, tile_s], sums)
+    return norm
+
+
+def _rows_at_turned_indices(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """The same for the two indices of a load."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            other = x[index[tile_s, tile_r], index[tile_r, tile_s], 0]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1) + other
+    return norm
+
+
+def _rows_at_a_known_size(x: torch.Tensor) -> torch.Tensor:
+    """The trace makes a number of the comparison, for the size that it assumes."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, -1) + ((tile_r.block_size > 2) + 1)
+    return norm
+
+
+def _adds_at_pairs(
+    x: torch.Tensor, index: torch.Tensor, state: torch.Tensor
+) -> torch.Tensor:
+    """Two index tensors pair the splits with the rows of a tile."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            norm[tile_s, tile_r] = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            split, row = index[0, tile_s], index[0, tile_r]
+            hl.atomic_add(state, [split[None, :], row[None, :]], 1.0)
+    return norm
+
+
+def _adds_beside_their_rows(
+    x: torch.Tensor, index: torch.Tensor, state: torch.Tensor
+) -> torch.Tensor:
+    """Each row adds at the indices of all rows of its tile."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            norm[tile_s, tile_r] = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            hl.atomic_add(state, [tile_r, index[tile_s, tile_r]], 1.0)
+    return norm
+
+
+def _adds_at_all_sums(
+    x: torch.Tensor, index: torch.Tensor, state: torch.Tensor
+) -> torch.Tensor:
+    """One index tensor pairs all rows of a tile."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            norm[tile_s, tile_r] = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            rows = index[0, tile_r]
+            hl.atomic_add(state, [tile_s, 4 * rows[:, None] + rows[None, :]], 1.0)
+    return norm
+
+
+def _maxima_that_wrap(x: torch.Tensor, index: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The int64 maximum of 7 and ``2**32`` is 0 in int32, that of 7 alone is 7."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    most = torch.empty([x.size(0), 96], dtype=torch.int32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, 96], dtype=torch.int32)
+        for tile_r in hl.tile(x.size(1)):
+            norm[tile_s, tile_r] = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            acc = torch.maximum(acc, torch.amax(index[0, tile_r], dim=0))
+        most[tile_s, :] = acc
+    return norm, most
+
+
+def _counted_tiles(x: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+    """The atomic add counts the tiles of a split."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            hl.atomic_add(state, [tile_s, 0], 1.0)
+    return norm
+
+
+def _halved_states(x: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+    """Each tile of a split halves its state."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            state[tile_s, :] = state[tile_s, :] * 0.5
+    return norm
+
+
+def _adds_of_two_types(
+    x: torch.Tensor, index: torch.Tensor, words: torch.Tensor, floats: torch.Tensor
+) -> torch.Tensor:
+    """A tile adds to the integers for all its rows first, then to the same bytes as floats."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            hl.atomic_add(words, [index[tile_s, tile_r]], 0x3F800000)
+            hl.atomic_add(floats, [index[tile_s, tile_r]], 1.0)
+    return norm
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        # What the loop carries changes once for each tile, or a row reads it.
+        _decaying_partials,
+        _sums_halved_by_alpha,
+        _added_maxima,
+        _doubled_factor,
+        _sums_of_a_first_row,
+        _sums_of_one_row,
+        _running_rows,
+        _sums_read_by_rows,
+        # What belongs to a tile goes into its rows, or into the last one's store.
+        _two_folds,
+        _stored_tile_sums,
+        _rows_less_their_sums,
+        _rows_less_their_maxima,
+        _rows_times_their_number,
+        _rows_at_a_known_size,
+        # Smaller tiles round more often, or wrap later.
+        _sums_in_bf16,
+        _sums_that_wrap,
+        _maxima_that_wrap,
+        # Two tiles cross.
+        _rows_beside_turned_ones,
+        _rows_stored_turned,
+        _sums_added_turned,
+        _rows_at_turned_indices,
+        _adds_at_pairs,
+        _adds_beside_their_rows,
+        _adds_at_all_sums,
+        # Two tiles, or two rows, may write to one element.
+        _counted_tiles,
+        _halved_states,
+        _adds_of_two_types,
+        _picked_norms,
+    ],
+)
+def test_a_loop_whose_values_depend_on_the_tile_keeps_it(
+    fn: Callable[..., Any],
+) -> None:
+    """In the default tile, all 32 rows of a split, ``run[0, :, 0]`` of ``_running_rows``
+    is ``[1, 1, 1, ...]`` for ones. Blocks of one row would give ``[1, 2, 3, ...]``."""
+    words = torch.empty(64, dtype=torch.int32)
+    types = {_sums_in_bf16: torch.bfloat16, _sums_that_wrap: torch.int32}
+    values = {
+        "x": torch.empty(32, 32, 96, dtype=types.get(fn)),
+        "index": torch.empty(32, 32, dtype=torch.int64),
+        "state": torch.empty(32, 96),
+        "total": torch.empty(32, 32),
+        "words": words,
+        "floats": words.view(torch.float32),
+    }
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        if fn.__name__ in _KERNELS:
+            bound = _bind(fn.__name__, 96, 32, 32)
+        else:
+            names = inspect.signature(fn).parameters
+            bound = _kernel(fn).bind([values[name] for name in names])
+        device_ir = bound.host_function.device_ir
+        host = device_ir.host_function
+        assert host is not None
+        # (A limit on the sizes, or a loop that keeps no row, would keep it, too.)
+        assert not same_rows_in_any_tile(bound.env, device_ir, host)
+        assert not cute_lane_carry_rows.unsearched_row_defaults(bound.env, device_ir)
+    assert cute_lane_carry_row(bound.config_spec) is not None
+
+
+def test_a_seed_with_one_thread_for_a_row_is_passed_over() -> None:
+    """Beside an atomic add a seed has blocks of 64 splits with 32 rows. They took 1.9 ms
+    for a loop that the default config runs in 142 us (GB300)."""
+
+    def counted_norms(
+        x: torch.Tensor, index: torch.Tensor, count: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+        partial = torch.empty([x.size(0), x.size(2)], device=x.device)
+        for tile_s in hl.tile(x.size(0)):
+            acc = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+            for tile_r in hl.tile(x.size(1)):
+                row = x[tile_s, tile_r, :]
+                norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+                acc = acc + torch.sum(row, dim=1)
+            partial[tile_s, :] = acc
+            hl.atomic_add(count, [index[tile_s]], 1.0)
+        return norm, partial
+
+    index = torch.zeros(64, dtype=torch.int64)
+    args = torch.empty(64, 32, 128), index, torch.empty(7)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(counted_norms).bind(args)
+        config = bound._unsearched_default_config()
+    spec = bound.config_spec
+    lane_carry = cute_lane_carry_row(spec)
+    assert lane_carry is not None
+    seeds = map(spec.promoted_config, spec.compiler_seed_configs)
+    # A count of 0 is left to the compiler: the default with its adds in shared memory.
+    assert [
+        spec.num_threads.config_get(seed.num_threads, lane_carry[1], 0)
+        for seed in seeds
+    ] == [0, 1]
+    assert config == spec.promoted_config(helion.Config(block_sizes=[1, 1]))
+
+
+def test_a_histogram_of_the_columns_keeps_the_default() -> None:
+    """Each column adds at an index of its own, and the adds wait for each other."""
+
+    def histogram(x: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
+        norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+        for tile_s in hl.tile(x.size(0)):
+            for tile_r in hl.tile(x.size(1)):
+                row = x[tile_s, tile_r, :]
+                norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+                hl.atomic_add(count, [row.to(torch.int64)], 1.0)
+        return norm
+
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(histogram).bind((torch.empty(32, 32, 96), torch.empty(7)))
+        configs = cute_lane_carry_rows.unsearched_row_defaults(
+            bound.env, bound.host_function.device_ir
+        )
+    assert cute_lane_carry_row(bound.config_spec) is not None
+    assert not configs
+
+
+def _only_norms(x: torch.Tensor) -> torch.Tensor:
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            norm[tile_s, tile_r] = torch.sum(x[tile_s, tile_r, :], dim=-1)
+    return norm
+
+
+def _norms_and_their_sums(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A carried value without a column."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    total = torch.empty(x.shape[:1], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            sums = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            norm[tile_s, tile_r] = sums
+            acc = acc + torch.sum(sums, dim=1)
+        total[tile_s] = acc
+    return norm, total
+
+
+def _norms_behind_a_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The loop has nothing to do with the row that is stored ahead of it."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    first = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        first[tile_s, :] = x[tile_s, 0, :] * 2
+        for tile_r in hl.tile(x.size(1)):
+            norm[tile_s, tile_r] = torch.sum(x[tile_s, tile_r, :], dim=-1)
+    return norm, first
+
+
+def _norms_beside_their_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    out = torch.empty_like(x)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            out[tile_s, tile_r, :] = row * 2
+    return norm, out
+
+
+def _norms_in_registered_tiles(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_norms_beside_their_rows`` with eight splits or more in a tile of the grid."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    out = torch.empty_like(x)
+    for tile_s in hl.tile(x.size(0), block_size=hl.register_block_size(8, 16)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            out[tile_s, tile_r, :] = row * 2
+    return norm, out
+
+
+def _norms_of_stacked_rows(
+    x: torch.Tensor, pointers: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    out = torch.empty_like(x)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = hl.stacktensor_like(x, pointers[0])[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            out[tile_s, tile_r, :] = row * 2
+    return norm, out
+
+
+def _norms_beside_stacked_rows(x: torch.Tensor, pointers: torch.Tensor) -> torch.Tensor:
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            out = hl.stacktensor_like(x, pointers[0])
+            out[tile_s, tile_r, :] = row * 2
+    return norm
+
+
+@pytest.mark.parametrize("fn", [_norms_of_stacked_rows, _norms_beside_stacked_rows])
+def test_rows_of_stacked_tensors_keep_the_default(fn: Callable[..., object]) -> None:
+    """What lies behind a pointer may be any storage."""
+    args = torch.empty(32, 32, 96), torch.empty(1, dtype=torch.uint64)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(fn).bind(args)
+        config = bound._unsearched_default_config()
+    assert cute_lane_carry_row(bound.config_spec) is not None
+    assert config == bound.config_spec.default_config()
+
+
+def _norms_beside_a_carried_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Of the row behind the loop only its sum is stored."""
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    total = torch.empty(x.shape[:1], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            acc = acc + torch.sum(row, dim=1)
+        total[tile_s] = torch.sum(acc * acc, dim=-1)
+    return norm, total
+
+
+@pytest.mark.parametrize(
+    ("fn", "keeps"),
+    [
+        (_only_norms, True),
+        (_norms_and_their_sums, True),
+        (_norms_behind_a_row, True),
+        (_norms_beside_their_rows, False),
+        (_norms_beside_a_carried_row, False),
+    ],
+)
+def test_loops_without_a_value_for_each_column_keep_the_default(
+    fn: Callable[..., object], keeps: bool
+) -> None:
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(fn).bind([torch.empty(32, 32, 96)])
+        configs = cute_lane_carry_rows.unsearched_row_defaults(
+            bound.env, bound.host_function.device_ir
+        )
+    assert cute_lane_carry_row(bound.config_spec) is not None
+    assert (not configs) is keeps
+
+
+def _rows_less_their_sums(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            out[tile_s, tile_r, :] = row - torch.sum(row, dim=-1, keepdim=True)
+    return out
+
+
+def _rows_and_their_places(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    place = torch.empty(x.shape[:2], dtype=torch.int64, device=x.device)
+    out = torch.empty_like(x)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            place[tile_s, tile_r] = torch.argmax(row, dim=-1)
+            out[tile_s, tile_r, :] = row * 2
+    return place, out
+
+
+def _rows_scaled_in_fp64(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    out = torch.empty_like(x)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            out[tile_s, tile_r, :] = (row.to(torch.float64) * 1.1).to(x.dtype)
+    return norm, out
+
+
+@pytest.mark.parametrize(
+    ("fn", "dtype", "slow", "keeps"),
+    [
+        (_rows_less_their_sums, torch.float64, True, True),
+        (_wide_partials, torch.float32, True, True),
+        (_rows_and_their_places, torch.float64, True, True),
+        (_rows_scaled_in_fp64, torch.float32, True, True),
+        (_rows_less_their_sums, torch.float64, False, False),
+        (_rows_less_their_sums, torch.int64, True, False),
+        (_rows_less_their_sums, torch.float32, True, False),
+    ],
+)
+def test_rows_in_fp64_keep_the_default_where_it_is_slow(
+    fn: Callable[..., object], dtype: torch.dtype, slow: bool, keeps: bool
+) -> None:
+    with (
+        patch.object(target_facts, "fp64_is_slow", return_value=slow),
+        cpu_render_target(reduction_smem_budget_bytes=_SMEM),
+    ):
+        bound = _kernel(fn).bind([torch.empty(32, 32, 96, dtype=dtype)])
+        configs = cute_lane_carry_rows.unsearched_row_defaults(
+            bound.env, bound.host_function.device_ir
+        )
+    assert (not configs) is keeps
+
+
+def _rows_less_their_sums_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            out[tile_s, tile_r, :] = row - torch.sum(row, dim=-1, keepdim=True)
+    return out
+
+
+_OUT = torch.empty(32, 32, 96)
+
+
+@pytest.mark.parametrize(
+    ("x", "out", "apart"),
+    [
+        (torch.empty(32, 32, 96), _OUT, False),
+        # The splits lie inside of the rows, with a gap behind each.
+        (torch.empty(32, 32, 128).transpose(0, 1)[:, :, :96], _OUT, False),
+        (torch.empty(32, 32, 192)[:, :, ::2], _OUT, True),
+        (torch.empty(96, 32, 32).permute(1, 2, 0), _OUT, True),
+        (torch.empty(32, 32, 96), torch.empty(96, 32, 32).permute(1, 2, 0), True),
+    ],
+)
+def test_rows_that_lie_apart_keep_the_default(
+    x: torch.Tensor, out: torch.Tensor, apart: bool
+) -> None:
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(_rows_less_their_sums_into).bind((x, out))
+        configs = cute_lane_carry_rows.unsearched_row_defaults(
+            bound.env, bound.host_function.device_ir
+        )
+    assert (not configs) is apart
+
+
+def _every_second_column(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    out = torch.empty([*x.shape[:2], x.size(2) // 2], device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, ::2]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            out[tile_s, tile_r, :] = row * 2
+    return norm, out
+
+
+def _columns_by_an_index(
+    x: torch.Tensor, columns: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    out = torch.empty([*x.shape[:2], 96], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, columns[:]]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            out[tile_s, tile_r, :] = row * 2
+    return norm, out
+
+
+def _norms_and_added_rows(
+    x: torch.Tensor, index: torch.Tensor, table: torch.Tensor
+) -> torch.Tensor:
+    norm = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(x.size(0)):
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            norm[tile_s, tile_r] = torch.sum(row, dim=-1)
+            hl.atomic_add(table, [index[tile_s, tile_r], slice(None)], row)
+    return norm
+
+
+def test_only_slices_without_gaps_leave_the_default() -> None:
+    x, index = torch.empty(32, 32, 96), torch.empty(32, 32, dtype=torch.int64)
+    columns = torch.empty(96, dtype=torch.int64)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        for fn, args, apart in (
+            (_every_second_column, (torch.empty(32, 32, 192),), True),
+            (_columns_by_an_index, (torch.empty(32, 32, 192), columns), True),
+            (_norms_and_added_rows, (x, index, torch.empty(50, 96)), False),
+            (_norms_and_added_rows, (x, index, torch.empty(96, 50).T), True),
+        ):
+            bound = _kernel(fn).bind(args)
+            configs = cute_lane_carry_rows.unsearched_row_defaults(
+                bound.env, bound.host_function.device_ir
+            )
+            assert cute_lane_carry_row(bound.config_spec) is not None
+            assert (not configs) is apart
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_rows_of_one_warp_summed_in_16_bits_keep_the_default(
+    dtype: torch.dtype,
+) -> None:
+    """32 threads with one value each add the 16-bit values themselves. Those of a longer
+    row add in fp32, and a maximum is exact in any type."""
+
+    def less_maximum(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile_s in hl.tile(x.size(0)):
+            for tile_r in hl.tile(x.size(1)):
+                row = x[tile_s, tile_r, :]
+                out[tile_s, tile_r, :] = row - torch.amax(row, dim=-1, keepdim=True)
+        return out
+
+    for fn, hidden, keeps in (
+        (_rows_less_their_sums, 32, True),
+        (_rows_less_their_sums, 33, False),
+        (less_maximum, 32, False),
+    ):
+        with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+            bound = _kernel(fn).bind([torch.empty(32, 32, hidden, dtype=dtype)])
+            config = bound._unsearched_default_config()
+        assert (config == bound.config_spec.default_config()) is keeps
+
+
+def test_maxima_over_the_rows_may_have_16_bits() -> None:
+    def maxima(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        top = torch.empty(x.shape[:2], dtype=torch.float32, device=x.device)
+        most = torch.empty([x.size(0), x.size(2)], dtype=x.dtype, device=x.device)
+        for tile_s in hl.tile(x.size(0)):
+            acc = hl.full([tile_s, x.size(2)], -1e30, dtype=x.dtype)
+            for tile_r in hl.tile(x.size(1)):
+                row = x[tile_s, tile_r, :]
+                top[tile_s, tile_r] = torch.amax(row.to(torch.float32), dim=-1)
+                acc = torch.maximum(acc, torch.amax(row, dim=1))
+            most[tile_s, :] = acc
+        return top, most
+
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(maxima).bind([torch.empty(32, 32, 96, dtype=torch.bfloat16)])
+        config = bound._unsearched_default_config()
+    assert config.block_sizes != bound.config_spec.default_config().block_sizes
+
+
+@pytest.mark.parametrize(
+    ("splits", "rows", "hidden", "keeps"),
+    [
+        # A block of the default has 256 to 480 rows, with 2 threads or more for each.
+        (16, 16, 768, True),
+        (15, 128, 768, True),
+        (1024, 15, 768, True),
+        # Rows that do not fill a warp.
+        (1024, 128, 31, True),
+        # One row of each split has fewer than 1024 columns.
+        (16, 128, 63, True),
+        (32, 16, 32, False),
+        (16, 32, 64, False),
+        # Two or three warps with a thread for each column. Where a quarter of them or more
+        # is idle, the default stays.
+        (32, 16, 33, True),
+        (32, 16, 48, True),
+        (32, 16, 49, False),
+        (16, 32, 72, True),
+        (16, 32, 73, False),
+        # A thread for each row of 17 in a split.
+        (32, 17, 33, False),
+        # The default tile of such long rows has but 256 of them.
+        (32, 16, 4096, False),
+    ],
+)
+def test_small_loops_keep_the_default(
+    splits: int, rows: int, hidden: int, keeps: bool
+) -> None:
+    bound = _bind("_row_norms", hidden, rows, splits)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        config = bound._unsearched_default_config()
+    assert (config == bound.config_spec.default_config()) is keeps
+
+
+@pytest.mark.parametrize(
+    ("fn", "settings"),
+    [
+        (_norms_beside_their_rows, {}),
+        (_known_columns, {}),
+        (_known_columns, {"static_shapes": False}),
+        (_known_columns, {"disable_autotuner_heuristics": True}),
+        (_known_columns, {"autotune_config_overrides": {"cute_lane_unroll": 1}}),
+        # The code of the host may read the size of these tiles.
+        (_norms_in_registered_tiles, {}),
+    ],
+)
+def test_other_kernels_keep_their_default(
+    fn: Callable[..., Any], settings: dict[str, Any]
+) -> None:
+    """(The first two leave it.)"""
+    args = (torch.empty(32, 32, 768),)
+    options = {"static_shapes": True, "autotune_effort": "none", **settings}
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = helion.kernel(fn, backend="cute", **options).bind(args)
+        config = bound._unsearched_default_config()
+    leaves = fn is not _norms_in_registered_tiles and not settings
+    assert (config != bound.config_spec.default_config()) is leaves
+
+
+def test_a_binding_leaves_the_choice_to_the_call() -> None:
+    """Its cache key asks for a config, too, to drop guards of tensor descriptors. Which
+    arguments share storage is not known yet then, and the first seed would be refused."""
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        args = _args("_mix_order_into", 768, rows=32, splits=32)
+        bound = _kernel(_mix_order_into).bind(args)
+        spec = bound.config_spec
+        facts = bound.env.bound_runtime_input_specialization_results
+        with patch.object(bound.env, "bound_runtime_input_specialization_results", {}):
+            assert bound._fixed_config_for_td_layout_guards() == spec.default_config()
+        assert facts
+        config = bound._unsearched_default_config()
+    assert config == spec.promoted_config(spec.compiler_seed_configs[0])
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(("name", "hidden"), [("_mix_order", 768), ("_mix_order", 101)])
+def test_without_a_search_the_rows_match_eager(name: str, hidden: int) -> None:
+    args = _args(name, hidden, DEVICE, rows=32, splits=32)
+    _check(_KERNELS[name](*args), _expected(name, args))
 
 
 def test_an_output_that_is_the_input_is_refused() -> None:
@@ -4930,6 +5768,75 @@ def _mix_order_returning_atomic_add(
             )
             out[tile_s, tile_r, :] = (centered + prev).to(out.dtype)
         ws[tile_s, :] = part
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _added_rows(
+    x: torch.Tensor, idx: torch.Tensor, table: torch.Tensor, ws: torch.Tensor
+) -> None:
+    """The loop of ``x.sum(0)`` and ``table.index_put((idx,), x - x.sum(-1, True), ...)``."""
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            centered = row - row.sum(-1, keepdim=True)
+            hl.atomic_add(
+                table, [idx[tile_s, tile_r], slice(None)], centered.to(table.dtype)
+            )
+            part = part + row.sum(1)
+        ws[tile_s, :] = part
+
+
+def test_the_default_tile_with_another_sum_is_no_first_seed() -> None:
+    """Where the splits are summed behind the loop, each config has a sibling that does it
+    in the kernel. That of the default is the one seed of these rows."""
+
+    def added_rows(
+        x: torch.Tensor, idx: torch.Tensor, table: torch.Tensor
+    ) -> torch.Tensor:
+        ws = torch.empty([x.size(0), x.size(2)], dtype=torch.float32, device=x.device)
+        for tile_s in hl.tile(x.size(0)):
+            part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+            for tile_r in hl.tile(x.size(1)):
+                row = x[tile_s, tile_r, :]
+                centered = row - row.sum(-1, keepdim=True)
+                hl.atomic_add(table, [idx[tile_s, tile_r], slice(None)], centered)
+                part = part + row.sum(1)
+            ws[tile_s, :] = part
+        return ws.sum(0)
+
+    index = torch.zeros(200, 32, dtype=torch.int64)
+    args = torch.empty(200, 32, 101), index, torch.empty(64, 101)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _kernel(added_rows).bind(args)
+        config = bound._unsearched_default_config()
+    spec = bound.config_spec
+    (seed,) = spec.compiler_seed_configs
+    assert seed == _with_sum(spec.default_config().config, "epilogue")
+    assert config == spec.promoted_config(helion.Config(block_sizes=[1, 1]))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "one_row"), [(torch.float32, True), (torch.bfloat16, False)]
+)
+def test_rows_of_single_adds_without_a_search(
+    dtype: torch.dtype, one_row: bool
+) -> None:
+    """Rows of an odd number of columns have no seed beside an add. All threads of a block
+    would add a row of 16-bit elements at once, two to every 32 bits."""
+    args = (
+        torch.empty(32, 32, 101),
+        torch.zeros(32, 32, dtype=torch.int64),
+        torch.empty(64, 101, dtype=dtype),
+        torch.empty(32, 101),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _added_rows.bind(args)
+        config = bound._unsearched_default_config()
+    spec = bound.config_spec
+    assert not spec.compiler_seed_configs
+    ones = spec.promoted_config(helion.Config(block_sizes=[1, 1]))
+    assert config == (ones if one_row else spec.default_config())
 
 
 def test_mix_order_relaxed_void_atomic_add_seeds_and_rejects_unsafe_forms() -> None:

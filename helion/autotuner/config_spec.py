@@ -5109,10 +5109,14 @@ class ConfigSpec:
         """
         if self.compiler_default_config is None:
             return self.autotune_reference_config()
+        return self.promoted_config(self.compiler_default_config)
+
+    def promoted_config(self, seed: helion.Config) -> helion.Config:
+        """``seed`` as the config of a kernel that runs without a search."""
         # A promoted seed only specifies the knobs it cares about (e.g. block_sizes); layer it over
         # the full base defaults so every other key — including user register_tunable defaults — is
         # preserved rather than dropped.
-        merged = self.promoted_default_values(self.compiler_default_config.config)
+        merged = self.promoted_default_values(seed.config)
         loops = merged.get("reduction_loops")
         marked = [spec.override_persistent for spec in self.reduction_loops]
         if isinstance(loops, list) and any(marked):

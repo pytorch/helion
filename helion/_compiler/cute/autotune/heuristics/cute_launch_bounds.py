@@ -216,9 +216,7 @@ class CutePointwiseMinBlocksHeuristic(AutotunerHeuristic):
         gather = untuned and loads_addresses(env.config_spec)
         state = cute_env_state(env)
         if gather and state.gather_lanes_may_meet is None:
-            # Ask while the kernel binds, with its arguments at hand. One over two
-            # axes takes its config before the key of the binding is complete, when
-            # no tensor is known to be apart from another.
+            # Ask while the kernel binds, with its arguments at hand.
             state.gather_lanes_may_meet = lanes_may_reorder(env, device_ir, views=False)
         if not (_pointwise_tile(env) or gather):
             return frozenset()
@@ -293,6 +291,27 @@ def _hinted_loads(config: Config) -> dict[str, object]:
     }
 
 
+def keeps_places(env: CompileEnvironment, node: torch.fx.Node) -> bool:
+    """Whether every element of an op stays at its place in the tile, or is repeated."""
+    target = node.target
+    if (
+        target is subscript
+        or target in _CUTE_RESHAPES
+        or (target is language_load and is_tile_index_load(node))
+    ):
+        # ``t.index[:, None]`` adds a dim of one element. Any other change of
+        # the dims, as in ``v.view(2, t.block_size // 2)``, sorts the elements
+        # by where they are in the tile.
+        source = node.args[0]
+        assert isinstance(source, torch.fx.Node)
+        before, after = (
+            [n for n in value.meta["val"].shape if not env.known_equal(n, 1)]
+            for value in (source, node)
+        )
+        return len(before) == len(after) and all(map(env.known_equal, before, after))
+    return target in _SAME_IN_ANY_TILE or _cute_pointwise(target)
+
+
 def same_in_any_tile(
     env: CompileEnvironment, device_ir: DeviceIR, host: HostFunction
 ) -> bool:
@@ -304,35 +323,13 @@ def same_in_any_tile(
     of 512 it reads other elements of ``x`` than in tiles of 32.
     ``table[ids[t]] + t.block_size`` adds 512 instead of 32. And
     ``x[m, n] + y[n, m]`` compiles only where both tiles have one size."""
-
-    def keeps_places(node: torch.fx.Node) -> bool:
-        target = node.target
-        if (
-            target is subscript
-            or target in _CUTE_RESHAPES
-            or (target is language_load and is_tile_index_load(node))
-        ):
-            # ``t.index[:, None]`` adds a dim of one element. Any other change of
-            # the dims, as in ``v.view(2, t.block_size // 2)``, sorts the elements
-            # by where they are in the tile.
-            source = node.args[0]
-            assert isinstance(source, torch.fx.Node)
-            before, after = (
-                [n for n in value.meta["val"].shape if not env.known_equal(n, 1)]
-                for value in (source, node)
-            )
-            return len(before) == len(after) and all(
-                map(env.known_equal, before, after)
-            )
-        return target in _SAME_IN_ANY_TILE or _cute_pointwise(target)
-
     if env.config_spec.pointwise_facts[0].relied_block_ids:
         return False
     environment = contextlib.nullcontext() if env.has_current() else env
     with environment, host:
         return (
             all(
-                keeps_places(node)
+                keeps_places(env, node)
                 for info in device_ir.graphs
                 for node in info.graph.nodes
                 if node.op == "call_function"
@@ -391,6 +388,23 @@ def loads_addresses(spec: ConfigSpec) -> bool:
     )
 
 
+def keeps_default(env: CompileEnvironment) -> bool:
+    """Whether a kernel without a search runs its default config whatever it computes: one
+    of dynamic shapes, one whose config the settings or another heuristic decides, or one
+    that the ranks of a process group have to agree on."""
+    spec = env.config_spec
+    return (
+        not env.settings.static_shapes
+        or env.settings.disable_autotuner_heuristics
+        or bool(env.settings.autotune_config_overrides)
+        or env.process_group_name is not None
+        or spec.compiler_default_config is not None
+        # A range that ``hl.register_block_size`` sets, for a tile that the host
+        # code can read, too.
+        or any(block.registered_bounds is not None for block in spec.block_sizes)
+    )
+
+
 def unsearched_gather_default(
     env: CompileEnvironment, device_ir: DeviceIR
 ) -> Config | None:
@@ -422,15 +436,8 @@ def unsearched_gather_default(
     blocks = tuple(block.block_id for block in spec.block_sizes)
     if (
         host is None
-        or not env.settings.static_shapes
-        or env.settings.disable_autotuner_heuristics
-        or env.settings.autotune_config_overrides
-        or env.process_group_name is not None
-        or spec.compiler_default_config is not None
+        or keeps_default(env)
         or spec.has_explicit_pdl
-        # A range that ``hl.register_block_size`` sets, for a tile that the host
-        # code can read, too.
-        or any(block.registered_bounds is not None for block in spec.block_sizes)
         or not loads_addresses(spec)
         or not same_in_any_tile(env, device_ir, host)
         or divides_an_index(device_ir)
