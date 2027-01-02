@@ -1375,6 +1375,9 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
             per_call_facts_released=False,
             backend=SimpleNamespace(reads_aot_export_facts=False),
         ),
+        host_function=SimpleNamespace(
+            device_ir=SimpleNamespace(rows_beside_wider_ones=set())
+        ),
         # The spec of a binding whose kernel has the AOT cache by default.
         config_spec=SimpleNamespace(
             cute_flash_search_enabled=False,
@@ -1436,8 +1439,9 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
 
 @pytest.mark.parametrize("reads", [False, True])
 @pytest.mark.parametrize("dtypes_enforced", [False, True])
+@pytest.mark.parametrize("rows", [set(), {1}])
 def test_an_aot_hold_drops_compiled_code_only_where_code_generation_reads_it(
-    reads: bool, dtypes_enforced: bool
+    reads: bool, dtypes_enforced: bool, rows: set[int]
 ) -> None:
     """An AOT cache holds a binding to the code that an export launches.
     What the binding compiled before is dropped where code generation reads
@@ -1445,7 +1449,8 @@ def test_an_aot_hold_drops_compiled_code_only_where_code_generation_reads_it(
     compiled again.  The backend says whether it reads the residue, the
     guard-fact and the per-call-fact switches; host code generation, which
     every backend shares, reads the dtype switch, so the hold that first
-    takes the dtypes drops the code of any backend."""
+    takes the dtypes drops the code of any backend.  So does a kernel with
+    ``rows`` that roll beside a wider one: an export refuses their loop."""
     bound = SimpleNamespace(
         config_spec=SimpleNamespace(
             unversioned_aot_code=False,
@@ -1459,6 +1464,9 @@ def test_an_aot_hold_drops_compiled_code_only_where_code_generation_reads_it(
             per_call_facts_released=False,
             backend=SimpleNamespace(reads_aot_export_facts=reads),
         ),
+        host_function=SimpleNamespace(
+            device_ir=SimpleNamespace(rows_beside_wider_ones=rows)
+        ),
         _forget_compiled_configs=Mock(),
     )
     cache = object.__new__(AOTAutotuneCache)
@@ -1468,8 +1476,9 @@ def test_an_aot_hold_drops_compiled_code_only_where_code_generation_reads_it(
     assert not bound.env.guard_facts_enforced
     assert not bound.env.input_dtypes_enforced
     assert bound.env.per_call_facts_released
-    assert bound._forget_compiled_configs.call_count == int(reads or dtypes_enforced)
-    # The Triton backend generates the same device code either way.
+    dropped = reads or dtypes_enforced or bool(rows)
+    assert bound._forget_compiled_configs.call_count == int(dropped)
+    # The Triton backend generates the same device code either way, but for those rows.
     assert not get_backend("triton").reads_aot_export_facts
 
 

@@ -994,8 +994,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
         flag, the guard facts or the per-call facts
         (``Backend.reads_aot_export_facts``), and for every backend when the
         hold first takes the dtypes: host code generation, which reads that
-        switch, is shared.  A config is then compiled again as it is
-        exported.  A callable that the binding already runs (``set_config``
+        switch, is shared.  Also for a kernel with a row that rolls beside a
+        wider one: an export refuses that loop.  A config is then compiled
+        again as it is exported.  A callable that the binding already runs (``set_config``
         before the cache was made) stays installed.
         """
         spec = bound.config_spec
@@ -1019,7 +1020,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
         if not bound.env.per_call_facts_released:
             bound.env.per_call_facts_released = True
             changed = True
-        if dtypes_released or (changed and bound.env.backend.reads_aot_export_facts):
+        # (None in reference mode, which compiles nothing.)
+        host = bound.host_function
+        reads_facts = bound.env.backend.reads_aot_export_facts or bool(
+            host is not None and host.device_ir.rows_beside_wider_ones
+        )
+        if dtypes_released or (changed and reads_facts):
             bound._forget_compiled_configs()
 
     def _can_reuse(self, config: Config) -> bool:

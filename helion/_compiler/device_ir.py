@@ -55,6 +55,7 @@ from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import ConfigSpecFragment
 from ..autotuner.config_fragment import EnumFragment
 from ..autotuner.config_fragment import ListOfChoices
+from ..autotuner.config_spec import EPILOGUE_SUBTILE_EXTENDED_CHOICES
 from ..autotuner.config_spec import FULL_EXTENT_CATEGORIES
 from ..autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
 from ..autotuner.config_spec import TRANSPORTS
@@ -94,17 +95,20 @@ from .compile_environment import DESCRIPTOR_BASE_ALIGNMENT
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_expr
+from .compile_environment import warn_dropped
 from .compile_environment import warning
 from .container_identity import compare_container_identity
 from .container_identity import record_opaque_container_result
 from .cross_loop_dsmem import dsmem_slab_facts
 from .device_assertion import device_assertion_context
+from .epilogue_subtiling import trace_pointwise_chain
 from .fragment_call import guard_fragment_call_input
 from .fragment_comparison import guard_fragment_comparison
 from .fx_side_effects import is_impure_node
 from .host_function import HostFunction
 from .host_function import SymbolOrigin
 from .host_function import named_symbol
+from .indexing_strategy import SubscriptIndexing
 from .inductor_lowering import APIFuncLowering
 from .inductor_lowering import CodegenState
 from .inductor_lowering import ReductionLowering
@@ -121,6 +125,7 @@ from .inductor_lowering_extra import in_place_overload
 from .inductor_lowering_extra import scale_expression
 from .infinity_comparisons import drop_ruled_out_infinities
 from .logical_reduction_dims import install_logical_reduction_decompositions
+from .loop_dependency_checker import memory_write_target
 from .matmul_utils import tensor_matmul_replacement
 from .matmul_utils import torch_matmul_replacement
 from .merge_reduction_dims import _MERGE_OPS
@@ -2279,6 +2284,7 @@ _PLACES_REASON = (
 _ANOTHER_DIMS_LOOP_REASON = (
     "a store or an atomic along one reduction dim stands beside a loop over another one"
 )
+_OTHER_VALUES_REASON = "a loop over the reduction dim may compute other values"
 
 
 def _reduction_loop_spec(
@@ -2313,6 +2319,8 @@ class DeviceIR:
         self.rolled_reductions: list[RolledReductionInfo] = []
         # The dims that some graph reduces over twice (``_RdimRollAnalysis.fusible``)
         self.fusible_reduction_block_ids: set[int] = set()
+        # The rows that roll beside a wider one (``_pin_unplaced_followers``).
+        self.rows_beside_wider_ones: set[int] = set()
         self.phases: list[KernelPhase] = []
         self.implicit_dependency_starts: frozenset[int] = frozenset()
         self.tile_dependency_graph: TileDependencyGraph | None = None
@@ -2830,13 +2838,12 @@ class DeviceIR:
 
     def _followers(self, roller: ReductionRoller) -> dict[int, list[torch.fx.Node]]:
         """The stores and atomics that need a loop over the dim of ``roller`` of their
-        own (``ReductionRoller.is_follower``), by their graph, before any dim rolls.  Not
-        those in the body of a branch or a loop that runs in a loop over the dim: they
-        cover the elements of that loop."""
+        own (``ReductionRoller.is_follower``), by their graph.  Not those in the body of a
+        branch or a loop that runs in a loop over the dim: they cover the elements of that
+        loop."""
         infos = roller.graph_id_to_info
         swept: set[int] = set()
-        # A graph's id is above those of the graphs that it calls.
-        for graph_id in sorted(infos, reverse=True):
+        for graph_id in reversed(self._callees_first()):
             for call in control_flow_calls(self.graphs[graph_id].graph):
                 if graph_id in swept or roller.should_go_in_inner_graph(call):
                     swept.update(control_flow_child_graph_ids(call))
@@ -2853,7 +2860,10 @@ class DeviceIR:
         (``ReductionRoller.takes_places``).
 
         Where such a store gets a loop in a graph that the loop over another dim
-        changes, pin one of the two: the narrower, which may have no such store."""
+        changes, pin one of the two: the narrower, which may have no such store.  Unless
+        no config compiles with it whole (``_no_tile_holds_the_rows``): then each of the
+        kernel's rows rolls whose loop surely computes the same
+        (``ReductionRoller.computes_the_same_rolled``)."""
         env = CompileEnvironment.current()
         rdims_by_block = {rdim.block_id: rdim for rdim in rdims}
         slots = [spec for spec in env.config_spec.reduction_loops if not spec.pinned]
@@ -2880,20 +2890,7 @@ class DeviceIR:
                     for call in control_flow_calls(self.graphs[graph_id].graph)
                 ):
                     changed.add(graph_id)
-            refusals = [
-                reason
-                for nodes in followers.values()
-                for node in nodes
-                if (reason := roller.follower_refusal(node)) is not None
-            ]
-            in_loop = {
-                node
-                for graph_id in rolled[spec.block_id]
-                for node in self.graphs[graph_id].graph.nodes
-                if roller.should_go_in_inner_graph(node)
-            }
-            if roller.takes_places(in_loop, itertools.chain(*followers.values())):
-                refusals.append(_PLACES_REASON)
+            refusal = self._loop_refusal(roller, rolled[spec.block_id], followers)
             clashes = [
                 other
                 for other in slots
@@ -2902,16 +2899,177 @@ class DeviceIR:
                 and not other.pinned
                 and not changed.isdisjoint(rolled[other.block_id])
             ]
-            if refusals:
-                spec.persistent_reason = refusals[0]
+            if refusal is not None:
+                spec.persistent_reason = refusal
             elif any(other.size_hint >= spec.size_hint for other in clashes):
                 spec.persistent_reason = _ANOTHER_DIMS_LOOP_REASON
             else:
-                # The second dim's roller does not know the loops that the first one made
-                # of the graph.  The wider of the two rows rolls.
                 for other in clashes:
                     other.persistent_reason = _ANOTHER_DIMS_LOOP_REASON
                 rolled[spec.block_id] |= changed
+        narrower = [
+            spec
+            for spec in slots
+            if spec.persistent_reason == _ANOTHER_DIMS_LOOP_REASON
+        ]
+        if not narrower or not self._no_tile_holds_the_rows():
+            return
+
+        def computes_the_same(spec: ReductionLoopSpec) -> bool:
+            roller = ReductionRoller(
+                self,
+                rdims_by_block[spec.block_id],
+                self._rolled_infos(spec.block_id),
+                allow_unbound_alias_facts=True,
+            )
+            followers = self._followers(roller)
+            return (
+                self._loop_refusal(roller, rolled[spec.block_id], followers) is None
+                and roller.computes_the_same_rolled()
+            )
+
+        for spec in filter(computes_the_same, narrower):
+            spec.persistent_reason = None
+            self.rows_beside_wider_ones.add(spec.block_id)
+        if not self.rows_beside_wider_ones:
+            return
+        # Nor may a wider row's loop give this kernel, which did not compile, wrong values.
+        for spec in slots:
+            if not (
+                spec.pinned
+                or spec.block_id in self.rows_beside_wider_ones
+                or computes_the_same(spec)
+            ):
+                spec.persistent_reason = _OTHER_VALUES_REASON
+
+    def _no_tile_holds_the_rows(self) -> bool:
+        """Whether Triton refuses each config with the pinned rows whole: a tile that the
+        code always has (``_tiles_of_every_config``) takes more than
+        ``Backend.max_tensor_numel`` elements at the least block sizes and chunks, too.
+
+        A size that only a tunable or a call tells counts as 1: with dynamic shapes the
+        binding also serves calls with shorter rows."""
+        env = CompileEnvironment.current()
+        limit = env.backend.max_tensor_numel
+        if limit is None:
+            return False
+        spec = env.config_spec
+        config = Config.from_dict(
+            {
+                "block_sizes": [block.shrink_minimum for block in spec.block_sizes],
+                "reduction_loops": [
+                    None if loop.pinned else 2 for loop in spec.reduction_loops
+                ],
+            }
+        )
+        least: dict[int, object] = {}
+        for block in env.block_sizes:
+            source = block.block_size_source
+            if isinstance(source, FixedBlockSizeSource):
+                least[block.block_id] = source.value
+            elif isinstance(block.size, int):
+                least[block.block_id] = block.from_config(config)
+
+        def length(size: object) -> int:
+            # (Code generation takes the 8192 of ``.expand(-1, 8192)`` for the dim of a row
+            # of that length, too, which can have a chunk: ``compact_shape``.)
+            block_id = env.resolve_block_id(size)
+            known = size if block_id is None else least.get(block_id)
+            return known if isinstance(known, int) else 1
+
+        pieces = max(filter(None, EPILOGUE_SUBTILE_EXTENDED_CHOICES))
+        return any(
+            math.prod(map(length, shape)) > limit * (pieces if may_be_cut else 1)
+            for shape, may_be_cut in self._tiles_of_every_config()
+        )
+
+    def _tiles_of_every_config(
+        self,
+    ) -> Iterator[tuple[Sequence[int | torch.SymInt], bool]]:
+        """The shapes of the tiles that the code has at any config, and whether
+        ``Config.epilogue_subtile`` may cut each of them."""
+
+        def always_runs(call: torch.fx.Node) -> bool:
+            """Not if a block size or a tunable decides, and no loop without a trip:
+            ``tl.static_range`` leaves it out (``Config.static_ranges``)."""
+            if call.target is _tracing_ops._if:
+                test = call.args[0]
+                return isinstance(test, torch.fx.Node) and isinstance(
+                    test.meta.get("val"), torch.Tensor
+                )
+            if not _tracing_ops.is_for_loop_target(call.target):
+                return True
+            begins, ends = cast("list[list[object]]", call.args[1:3])
+            steps = (
+                cast("list[int | None]", call.args[4])
+                if call.target is _tracing_ops._for_loop_step
+                else [None] * len(begins)
+            )
+            return all(
+                isinstance(begin, int)
+                and isinstance(end, int)
+                and (step is None or isinstance(step, int))
+                and bool(range(begin, end, 1 if step is None else step))
+                for begin, end, step in zip(begins, ends, steps, strict=True)
+            )
+
+        pending = [*self.root_ids]
+        while pending:
+            graph = self.graphs[pending.pop()].graph
+            used: set[torch.fx.Node] = set()
+            cut: set[torch.fx.Node] = set()
+            for node in reversed(graph.nodes):
+                if node.op == "output" or is_impure_node(node) or node in used:
+                    used.update(node.all_input_nodes)
+                if (
+                    memory_write_target(node) is not None
+                    and isinstance(value := node.args[2], torch.fx.Node)
+                    and (chain := trace_pointwise_chain(value)) is not None
+                ):
+                    cut.update((node, *chain[1]))
+            for node in graph.nodes:
+                tile = node.meta.get("val")
+                if (
+                    node in used
+                    and node.target is not _tracing_ops._host_tensor
+                    and isinstance(tile, torch.Tensor)
+                ):
+                    yield tile.shape, node in cut
+                if memory_write_target(node) is not None and isinstance(
+                    target := node.args[0], torch.fx.Node
+                ):
+                    # It has an address for each element, also where all get one value.
+                    index = torch.fx.node.map_arg(node.args[1], lambda n: n.meta["val"])
+                    shape = SubscriptIndexing.compute_shape(
+                        target.meta["val"], [*cast("Sequence[object]", index)]
+                    )
+                    yield shape, node in cut
+            for call in filter(always_runs, control_flow_calls(graph)):
+                pending.extend(control_flow_child_graph_ids(call))
+
+    def _loop_refusal(
+        self,
+        roller: ReductionRoller,
+        rolled: set[int],
+        followers: dict[int, list[torch.fx.Node]],
+    ) -> str | None:
+        """Why no loop over the dim of ``roller`` can run its ``followers``, or what it runs
+        in the graphs ``rolled``, or None."""
+        refusals = [
+            reason
+            for nodes in followers.values()
+            for node in nodes
+            if (reason := roller.follower_refusal(node)) is not None
+        ]
+        in_loop = {
+            node
+            for graph_id in rolled
+            for node in self.graphs[graph_id].graph.nodes
+            if roller.should_go_in_inner_graph(node)
+        }
+        if roller.takes_places(in_loop, itertools.chain(*followers.values())):
+            refusals.append(_PLACES_REASON)
+        return refusals[0] if refusals else None
 
     def _legacy_loop_graphs(self, block_id: int, num_original_graphs: int) -> set[int]:
         """The original graphs of the loop an older version offered the
@@ -3664,21 +3822,27 @@ class DeviceIR:
         ]
 
     def _apply_rolling(self, config: Config) -> None:
-        """Apply reduction rolling on the graph copies."""
+        """Apply reduction rolling on the graph copies, a dim at a time.  The loops over the
+        first dim are graphs of their own for the second one, which can have a store to run
+        in a loop inside them:
+
+            for roffset_1 in tl.range(0, 512, 8):
+                row = tl.sum(..., 2)
+                for roffset_3 in tl.range(0, 1024, 8):
+                    # q[r, :, :] = row[:, :, None].expand(-1, -1, 1024)
+                    tl.store(q + ..., row[:, :, None])
+        """
         env = CompileEnvironment.current()
         enabled_reduction_blocks = self._rolled_reduction_block_ids(config)
         if not enabled_reduction_blocks:
             return
+        if self._rolls_beside_a_wider_row(config) and not env.per_call_facts_enforced:
+            raise env.backend.unsupported(
+                "a loop over a row beside a wider one in an export, as the loop computes "
+                "the same only if no two tensors of a call overlap"
+            )
 
         rdims_by_block = {bs.block_id: bs for bs in env.block_sizes if bs.reduction}
-        num_original_graphs = len(self.graphs)
-        followers: dict[int, dict[int, list[torch.fx.Node]]] = {}
-        if env.backend.gives_rolled_stores_loops():
-            for block_id in enabled_reduction_blocks & rdims_by_block.keys():
-                roller = ReductionRoller(
-                    self, rdims_by_block[block_id], self._rolled_infos(block_id)
-                )
-                followers[block_id] = self._followers(roller)
 
         for block_id in enabled_reduction_blocks:
             rdim = rdims_by_block.get(block_id)
@@ -3686,6 +3850,18 @@ class DeviceIR:
                 continue
 
             graph_to_info = self._rolled_infos(block_id)
+            followers: dict[int, list[torch.fx.Node]] = {}
+            if env.backend.gives_rolled_stores_loops():
+                num_graphs = len(self.graphs)
+                for graph_id in self._callees_first():
+                    if graph_id not in graph_to_info:
+                        roller = ReductionRoller(self, rdim, graph_to_info)
+                        roller.process(self.graphs[graph_id].graph)
+                        graph_to_info[graph_id] = _rolled_reduction_info(
+                            roller, graph_id
+                        )
+                del self.graphs[num_graphs:]
+                followers = self._followers(ReductionRoller(self, rdim, graph_to_info))
 
             # A child that fits entirely in one sweep can run in its caller's
             # sweep. Keep its original body for that context: the standalone
@@ -3696,10 +3872,9 @@ class DeviceIR:
                 if info.used_rdim and info.can_be_rolled_by_caller
             }
             inner_graph_ids: list[int] = []
-            for graph_id in range(num_original_graphs):
-                info = graph_to_info.get(graph_id)
-                graph_followers = followers.get(block_id, {}).get(graph_id, [])
-                if info is None or not (info.used_rdim or graph_followers):
+            for graph_id, info in sorted(graph_to_info.items()):
+                graph_followers = followers.get(graph_id, [])
+                if not (info.used_rdim or graph_followers):
                     continue
                 graph_info = self.graphs[graph_id]
                 enable_fusion = bool(
@@ -3722,6 +3897,26 @@ class DeviceIR:
                 graph_info.graph = self.graphs[new_graph_id].graph
 
             self._bind_caller_rolled_graphs(caller_bodies, inner_graph_ids)
+
+    def _rolls_beside_a_wider_row(self, config: Config) -> bool:
+        return not self.rows_beside_wider_ones.isdisjoint(
+            self._rolled_reduction_block_ids(config)
+        )
+
+    def _callees_first(self) -> list[int]:
+        """The graphs that the code runs, each behind those that it calls."""
+        order: dict[int, None] = {}
+
+        def visit(graph_id: int) -> None:
+            for call in control_flow_calls(self.graphs[graph_id].graph):
+                for child in control_flow_child_graph_ids(call):
+                    if child not in order:
+                        visit(child)
+            order[graph_id] = None
+
+        for root_id in self.root_ids:
+            visit(root_id)
+        return [*order]
 
     def _bind_caller_rolled_graphs(
         self, caller_bodies: dict[int, GraphInfo], inner_graph_ids: list[int]
@@ -3783,6 +3978,14 @@ class DeviceIR:
         """Apply epilogue subtiling on the graph copies if enabled."""
         split_factor = config.epilogue_subtile
         if not split_factor:
+            return
+        if self._rolls_beside_a_wider_row(config):
+            # (The length of a piece could name a rolled row of that length as well.)
+            warn_dropped(
+                "epilogue_subtile",
+                split_factor,
+                "a row rolls beside a wider one, and a chunk of it has no pieces",
+            )
             return
 
         from ..language import memory_ops

@@ -196,7 +196,7 @@ def _iter_eligible_epilogue_chains(
         if not isinstance(value_node, torch.fx.Node):
             continue
 
-        chain = _trace_pointwise_chain(value_node)
+        chain = trace_pointwise_chain(value_node)
         if chain is None:
             continue
 
@@ -743,7 +743,7 @@ def _reshape_split_factor_dim_coord_meta(
     ]
 
 
-def _trace_pointwise_chain(
+def trace_pointwise_chain(
     value_node: torch.fx.Node,
 ) -> tuple[torch.fx.Node, list[torch.fx.Node]] | None:
     """Return the tensor-producing boundary and pointwise nodes feeding a store.

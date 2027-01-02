@@ -44,6 +44,7 @@ from helion._compat import torch_uses_template_producer_fusion
 from helion._compiler._dynamo.variables import _TRUNC_OF_FLOAT_REMAINDER_DROPPED
 from helion._compiler._dynamo.variables import torch_compile_captures_kernel_hop
 from helion._compiler.backend_registry import get_backend_class
+from helion._compiler.device_ir import DeviceIR
 from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import RefEagerTestDisabled
@@ -573,6 +574,28 @@ def k_add_inplace(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     for tile in hl.tile(x.size()):
         x[tile] = x[tile] + y[tile]
     return x
+
+
+def _store_a_row(out: torch.Tensor, rows: torch.Tensor, value: torch.Tensor) -> None:
+    out[rows, :] = value
+
+
+@helion.kernel(
+    static_shapes=True,
+    config=helion.Config(block_sizes=[1, 1], reduction_loops=[2, None]),
+)
+def k_add_one_beside_a_wider_row(
+    src: torch.Tensor,
+    y: torch.Tensor,
+    dst: torch.Tensor,
+    p: torch.Tensor,
+    s: torch.Tensor,
+) -> None:
+    for rows in hl.tile(src.size(0)):
+        _store_a_row(dst, rows, src[rows, :] + 1)
+        p[rows, :] = y[rows, 0][:, None].expand(-1, y.size(1))
+    for rows in hl.tile(y.size(0)):
+        s[rows, :] = y[rows, :] * 2
 
 
 def k_add_inplace_ref(x, y):
@@ -5873,6 +5896,31 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             allow_torch_compile_fusion=allow_torch_compile_fusion,
             expected_num_kernels=5 if allow_torch_compile_fusion else 6,
         )
+
+    @onlyBackends("triton")
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    @skipIfViewWritesLost
+    def test_a_row_in_chunks_reads_no_store_through_another_view(self):
+        """A call that stores through a helper keeps its inputs, which overlap here.
+
+        In chunks of 2 of the 4 columns, the second one would load what the first one
+        has stored a column further."""
+
+        def f(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            p, s = torch.zeros_like(y), torch.zeros_like(y)
+            k_add_one_beside_a_wider_row(x[:, :4], y, x[:, 1:], p, s)
+            return x * 1, p, s
+
+        y = torch.arange(120.0, device=DEVICE).view(5, 24)
+        # (Two rows this short do not roll beside each other.)
+        with patch.object(DeviceIR, "_no_tile_holds_the_rows", lambda device_ir: True):
+            self._run_compile_test(
+                f,
+                (torch.zeros(5, 5, device=DEVICE), y),
+                kernels=[k_add_one_beside_a_wider_row],
+                rtol=0,
+                atol=0,
+            )
 
     @parametrize("allow_torch_compile_fusion", (True, False))
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
