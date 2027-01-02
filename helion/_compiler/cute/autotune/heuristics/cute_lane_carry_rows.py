@@ -30,6 +30,7 @@ from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fits_row_packets
 from ...reduction_lanes import unrolled_masked_row_lanes
 from ...thread_budget import MAX_THREADS_PER_BLOCK
+from ..config_keys import ATOMIC_ADD_SLOTS_KEY
 from ..search_surface import cute_lane_carry_row
 from .cute import _cute_static_block_extent
 from .cute import _device_l2_bytes
@@ -283,9 +284,13 @@ def unsearched_row_defaults(
     131072 rows above took 148 us instead of 9154 (bf16, GB300). Other seeds have one thread
     for a row, too: beside an atomic add one of them has 64 splits with 32 rows.
 
-    Some of these kernels have no such seed, as with an atomic add and rows of an odd number
-    of columns, or no code with it. They get the block of one row: for 288000 rows of 97
-    columns and an add in fp32 that took 173 us instead of 1931.
+    Some of these kernels have no such seed, or no code with it. They get the block of one
+    row: with it 288000 rows of 97 columns and an atomic add in fp32 took 173 us instead of
+    1931.
+
+    With ``cute_atomic_add_slots`` a thread adds up what it has for an element of a table, and
+    that sum may be out of range where the element is not. That is for a search, which checks
+    the results. A seed that has them gives its tile here, without the slots.
 
     The default config stays for
 
@@ -345,12 +350,13 @@ def unsearched_row_defaults(
         or (_computes_in_fp64(device_ir) and target_facts.fp64_is_slow(env.device))
     ):
         return []
-    seeds = (
-        seed
-        for seed in map(spec.promoted_config, spec.compiler_seed_configs)
-        if spec.num_threads.config_get(seed.num_threads, row, 0) > 1
-    )
-    configs = [*itertools.islice(seeds, 1)]
+    configs: list[Config] = []
+    for seed in map(spec.promoted_config, spec.compiler_seed_configs):
+        if spec.num_threads.config_get(seed.num_threads, row, 0) > 1:
+            if seed.cute_atomic_add_slots:
+                seed = spec.normalized_config({**seed.config, ATOMIC_ADD_SLOTS_KEY: 0})
+            configs.append(seed)
+            break
     if not _adds_halves_of_words(device_ir):
         one_row = Config(block_sizes=[1] * len(spec.block_sizes))
         configs.append(spec.promoted_config(one_row))
