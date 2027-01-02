@@ -185,13 +185,15 @@ def refuse_row_of_ranks(cg: GenerateAST, strategy: TileStrategy, what: str) -> N
 
         values, indices = torch.topk(y[s, :], 24)  # 32 columns
         out[s, :] = values
-        flags[s, :] = (z[s, :] > 0).view(torch.uint8)  # 24 columns
+        hl.atomic_add(counts, [s, slice(None)], z[s, :])  # 24 columns
 
-    The view exchanges bytes between the 8 threads of a row of 24. Threads 8
-    to 23, which hold ranks, would store a zero over the flag of thread 0. An
-    atomic would add an element once for each thread that repeats it. Loads
-    and pointwise operations give the same value on each of them, and stores
-    of a scan leave them out (``row_of_ranks_guard``).
+    The atomic would add an element once for each thread that repeats it:
+    of a row of 24 on 8 threads, threads 8 to 23 hold ranks. From an exchange
+    through shared memory they would read a zero back and store it over the
+    element of thread 0.
+    Loads and pointwise operations, the view of a computed bool among them,
+    give the same value on each of them, and stores of a scan leave them out
+    (``row_of_ranks_guard``).
     ``_reject_multi_root_reduction_surplus`` refuses reductions over the row in
     a kernel without an MMA.
     """

@@ -973,20 +973,18 @@ def _the_byte_of_a_comparison_in_an_uneven_loop(a, ids, x, out):
 
 
 @pytest.mark.parametrize(
-    ("kernel", "tiles", "barriers"),
+    ("kernel", "tiles"),
     [
-        (_the_byte_of_a_comparison, 1, 1),
-        # The memory between the two types would be that of one tile.
-        (_the_byte_of_a_comparison, 4, 0),
-        (_the_byte_of_a_comparison_in_an_uneven_loop, 1, 0),
+        (_the_byte_of_a_comparison, 1),
+        (_the_byte_of_a_comparison, 4),
+        (_the_byte_of_a_comparison_in_an_uneven_loop, 1),
     ],
 )
-def test_a_bool_as_byte_takes_a_barrier_only_where_all_threads_meet(
-    kernel: helion.Kernel, tiles: int, barriers: int
-) -> None:
+def test_a_bool_as_byte_takes_no_barrier(kernel: helion.Kernel, tiles: int) -> None:
+    # Each thread converts its own bool: nothing passes through shared memory.
     code = _code(kernel, tiles=tiles)
-    assert code.count("cute.arch.sync_threads()") == barriers, code
-    assert ("view_dtype_smem" in code) == bool(barriers), code
+    assert "cute.arch.sync_threads()" not in code, code
+    assert "view_dtype_smem" not in code, code
 
 
 # Kernels that one more barrier can hang.
