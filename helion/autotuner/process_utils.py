@@ -2478,14 +2478,14 @@ def fork_precompile_worker(
 
 
 class WorkerGroup:
-    """The workers that a pool has in flight: started here, and let go of
-    here, one by one (``finish``) or all that are left (``close``).
+    """Own the workers a pool has in flight.
 
-    The group has a worker from before its start until it was let go of,
-    whatever interrupts its caller (Ctrl-C) in between: a caller that
-    closes its group leaves no worker running and no supervisor unreaped,
-    and keeps no worker for that itself. One thread at a time calls a
-    group's methods.
+    The group tracks each worker from before it starts until the caller
+    lets it go with ``finish`` or ``close``, even if an interrupt arrives
+    during startup. ``close`` bounds the waits for workers and supervisors.
+    A worker can outlive its deadline and a supervisor can still be
+    reaping it when ``close`` returns. Call the group's methods from one
+    thread at a time.
     """
 
     def __init__(self, workers: Iterable[SupervisedWorker] = ()) -> None:
@@ -2545,18 +2545,17 @@ class WorkerGroup:
             mp_connection.wait(handles, timeout)  # pyrefly: ignore[bad-argument-type]
 
     def close(self) -> None:
-        """Kill the workers that are in flight and let go of every one
-        (``SupervisedWorker.discard``); each has its ``outcome`` then.
+        """Request termination of all workers before waiting for any.
 
-        Every worker is killed before any is waited for, and they share
-        one deadline: a batch of stuck workers holds the caller for
-        ``KILL_WAIT_SECONDS``, not for that long each. No other call may
-        follow this one, so a step that raises (an interrupt, a signal
-        handler's exception) does not keep the other workers from theirs,
-        and a worker that such a step left is let go of in a second pass.
-        The first error is raised afterwards. Ends with the wait for the
-        supervisors that were let go last
-        (``release_retired_supervisors``)."""
+        The workers share a deadline of ``KILL_WAIT_SECONDS``. Discard each
+        worker and record its outcome, making a second pass if an error
+        interrupted the first. Raise the first error after cleanup.
+
+        Finally, ``release_retired_supervisors`` waits up to
+        ``RETIRED_SUPERVISOR_SECONDS`` for the retired supervisors. A later
+        release pass can reap one that exits after this wait. Without
+        another pass it can remain unreaped until this process exits.
+        """
         error: BaseException | None = None
         for worker in list(self._workers):
             try:

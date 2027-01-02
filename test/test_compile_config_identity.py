@@ -585,11 +585,11 @@ def _elementwise():
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 @pytest.mark.parametrize("alias", ["_source_module", "_global_source0"])
 def test_two_modules_of_one_name_keep_their_globals(tmp_path, alias):
-    # The two files have one text, and both modules have this name.
-    name = f"rows{alias}"
+    # The two files have identical text and load under one module name.
+    names = set()
     codes = []
     for number in range(2):
-        path = tmp_path / str(number) / f"{name}.py"
+        path = tmp_path / str(number) / f"rows{alias}.py"
         path.parent.mkdir()
         path.write_text(_READS_ITS_MODULE)
         module = load_generated_module(path)
@@ -604,10 +604,12 @@ def test_two_modules_of_one_name_keep_their_globals(tmp_path, alias):
         assert wrapper.__globals__[alias] is module
         # The worker of a search gets the file of that module.
         shipped = _serialize_compiled_fn(wrapper).source_modules
-        assert shipped == [(name, str(path))]
+        names.add(module.__name__)
+        assert shipped == [(module.__name__, str(path))]
         # ``torch.compile`` and exported files load the text by themselves.
         (tmp_path / "text.py").write_text(codes[-1])
         assert vars(load_generated_module(tmp_path / "text.py"))[alias] is module
+    (name,) = names
     first, second = (
         next(line for line in code.splitlines() if line.startswith(f"import {name} "))
         for code in codes

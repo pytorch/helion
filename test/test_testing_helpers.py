@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import decimal
 import errno
 import functools
 import inspect
@@ -65,10 +66,10 @@ pytestmark = pytest.mark.cpu_only
 
 
 def test_generated_module_reloads_equal_length_source(tmp_path):
-    path = tmp_path / "generated_equal_size.py"
+    path = tmp_path / "decimal.py"
     # A test can render two specializations to the same file within
     # one clock tick. Triton reads the source of the loaded function.
-    try:
+    with patch.dict(sys.modules):
         for value in (0, 1, 0):
             source = f"def kernel():\n    return {value}\n"
             path.write_text(source)
@@ -76,8 +77,8 @@ def test_generated_module_reloads_equal_length_source(tmp_path):
             module = load_generated_module(path)
             assert module.kernel() == value
             assert inspect.getsource(module.kernel) == source
-    finally:
-        sys.modules.pop(path.stem, None)
+            assert sys.modules[module.__name__] is module
+            assert sys.modules["decimal"] is decimal
 
 
 @onlyBackends(["cute"])

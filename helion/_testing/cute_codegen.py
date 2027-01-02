@@ -202,7 +202,9 @@ class _HostModules:
 
 def load_generated_module(path: Path) -> ModuleType:
     """Execute a generated module anew, including repeated uses of one stem."""
-    spec = importlib.util.spec_from_file_location(path.stem, path)
+    # Triton needs the generated module to be importable. A test file
+    # such as decimal.py must leave the worker's other imports intact.
+    spec = importlib.util.spec_from_file_location(f"_helion_test_{path.stem}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
