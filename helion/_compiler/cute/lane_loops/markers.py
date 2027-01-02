@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import enum
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -208,6 +209,37 @@ def _reverse_lane_loop_iter(loop: ast.For) -> bool:
 # stores.  The loads-first lane unroll (``cute/unroll_lane_loads.py``) hoists
 # those loads too, not only the vector packets hoisted above the V-loop.
 HELION_REDUCTION_VLOOP_ATTR = "_helion_reduction_vloop"
+
+# On a barrier, and on a statement that needs one ahead of it: the round of the barrier
+# pass that asks for it, unless that is the first one.
+HELION_BARRIER_ROUND_ATTR = "_helion_barrier_round"
+
+
+class _Round(enum.IntEnum):
+    """The rounds in which a body gets its barriers.  Each only adds to those before it."""
+
+    # By the older rules (``barriers._Race``).
+    OLDER = 0
+    # By the newer ones.
+    NEWER = 1
+    # For the threads along an axis that a later root loop claims (``idle_threads.py``).
+    LATER = 2
+    # For the index of an outer dim of a tile, and for a loop whose threads begin at
+    # different places (``nest_check._add_barriers``).
+    OUTER = 3
+
+
+def is_outer_barrier(node: ast.AST) -> bool:
+    """Whether ``node`` is a barrier that only the last round asks for.
+
+    That round refuses nothing, so the passes behind it must not refuse a nest for its
+    barriers.  One can stay where it is, as every thread of the block comes to it."""
+    return (
+        isinstance(node, ast.Expr)
+        and getattr(node, HELION_BARRIER_ROUND_ATTR, None) is _Round.OUTER
+        and ast.unparse(node) == "cute.arch.sync_threads()"
+    )
+
 
 # A wrapper-checked constexpr trip count for an opaque producer snapshot.
 HELION_SNAPSHOT_LANES_ATTR = "_helion_snapshot_lanes"

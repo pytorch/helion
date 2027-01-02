@@ -754,8 +754,8 @@ class CuteRegeneration(RetryPolicy):
             return self._drop_later_barriers(signal, signal.roots, config)
         if later and isinstance(signal, ScanViewsUnplaced):
             # One of these barriers can stand in the way of an order that the loop has
-            # without it: ``separate_scan_stores`` moves a store ahead of a scan only past
-            # assignments.
+            # without it: ``separate_scan_stores`` does not move a store ahead of a scan
+            # past it.
             return self._drop_later_barriers(signal, frozenset(later), config)
         repaired = self._repair_config(signal, config, caller_graphs=caller_graphs)
         if repaired is None:

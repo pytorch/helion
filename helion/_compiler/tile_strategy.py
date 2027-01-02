@@ -397,6 +397,27 @@ class DeviceLoopState(DeviceLoopOrGridState):
                 tails[:0] = after
         return loops, frozenset(targets), definitions, tails
 
+    def outer_dim_definitions(self) -> list[ast.AST]:
+        """What this loop runs ahead of the loops inside it, for a tile over several dims:
+        the index of each outer dim, and its mask.
+
+        Here ``indices_1`` stands ahead of the loop over the second dim::
+
+            for tile_offset_1 in range(0, 64, 64):
+                indices_1 = tile_offset_1 + thread_idx()[0]
+                for tile_offset_2 in range(0, 4, 4):
+                    indices_2 = tile_offset_2 + thread_idx()[1]
+                    <the body>
+        """
+        return [
+            statement
+            for (_loop, before, _after), (inner, *_) in itertools.pairwise(
+                self._loops_to_body()
+            )
+            if not _is_per_thread_loop(inner)
+            for statement in before
+        ]
+
     def loop_variables(self) -> frozenset[str]:
         """The names the device loops around ``inner_statements`` redefine per iteration."""
         return frozenset(

@@ -16,8 +16,10 @@ statement list of the nest runs on every thread with the same trip counts
 never the structure), so every thread reaches the barrier.  In a branch or a
 loop that some threads may skip (``divergent_control_flow_depth``) none is
 placed, and accesses that need one are refused, but for two atomics
-(``without_atomics``) and for a packet of a rolled row beside any access
-(``packet_body``).  A store whose
+(``without_atomics``), for a packet of a rolled row beside any access
+(``packet_body``) and for a pair that only the index of an outer dim of a tile,
+or the place where a loop begins on each thread, tells apart (``outer_dims``).
+A store whose
 address and value ignore the shared axes needs none against a later load
 or an identical store, if every thread that makes the one makes the other:
 each thread's own copy of it precedes its read, and identical stores win in
@@ -169,7 +171,9 @@ tensor (cute-barrier-pass-keeps-the-addresses-of-one-name); races in a kernel th
 more barrier can hang (cute-races-where-one-more-barrier-can-hang); two atomics where
 no barrier can stand (cute-two-updates-where-no-barrier-can-stand); a packet of a
 rolled row and another access where none can stand
-(cute-packets-of-a-row-in-a-loop-that-threads-may-leave).
+(cute-packets-of-a-row-in-a-loop-that-threads-may-leave); two accesses that an outer
+dim of a tile, or the place where a loop begins on each thread, tells apart where none
+can stand (cute-races-on-an-outer-dim-where-no-barrier-can-stand).
 """
 
 from __future__ import annotations
@@ -183,6 +187,7 @@ import itertools
 import logging
 import operator
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import cast
 
 from .... import exc
@@ -211,14 +216,16 @@ from ..address_maps import whole_quantities
 from ..persistent_branch_vec import _memory_load_calls
 from ..thread_budget import MAX_THREAD_BLOCK_DIMS
 from .markers import _HELION_LANE_REDUCE_MARKER
+from .markers import HELION_BARRIER_ROUND_ATTR
 from .markers import _find_lane_reduce_call
 from .markers import _is_lane_reduce_marker_assign
+from .markers import _Round
+from .markers import is_outer_barrier
 from .owner_guards import _lane_reduce_axis
 from .owner_guards import _lane_reduce_owner_expr
 from .owner_guards import _lane_reduction_owner_exprs_for_statement
 from .owner_guards import _statement_provenance_before
 from .statements import _BARRIER_CALL
-from .statements import HELION_BARRIER_ROUND_ATTR
 from .statements import HELION_LATER_ROOT_ATTR
 from .statements import LOGGER_NAME
 from .statements import LanePlacement
@@ -272,15 +279,22 @@ log = logging.getLogger(LOGGER_NAME)
 # (``_defer_past_lane_reduces``): ``insert_deferred_barriers`` puts the barrier
 # before it once the nest is expanded.
 HELION_BARRIER_BEFORE_ATTR = "_helion_barrier_before"
+# On such a statement that starts another pair: the barrier ahead of it does not do for the
+# second statement of that one.
+HELION_STARTS_A_PAIR_ATTR = "_helion_starts_a_pair"
+# On a load's barrier whose tag (``HELION_RAW_BARRIER_TENSORS_ATTR``) the last round has
+# taken, as it relies on it: the tag.
+_TAKEN_TAG_ATTR = "_helion_taken_raw_barrier_tensors"
 
 
-def _rely(block: _Block, positions: Sequence[int]) -> bool:
+def _rely(block: _Block, positions: Sequence[int], *, keep_tag: bool = False) -> bool:
     """Whether a barrier at one of ``positions`` in ``block`` orders a pair.
 
     When every one of them is a load's read-after-write barrier, tagged with
     the tensors whose stores it orders (``HELION_RAW_BARRIER_TENSORS_ATTR``),
     the first loses its tag: it orders this pair too, so no later pass may
-    treat it as ordering only those stores.
+    treat it as ordering only those stores.  ``keep_tag`` keeps the tag for
+    ``take_back_outer_barriers`` (``_TAKEN_TAG_ATTR``).
     """
     if not positions:
         return False
@@ -294,8 +308,28 @@ def _rely(block: _Block, positions: Sequence[int]) -> bool:
         and getattr(items[position], HELION_RAW_BARRIER_TENSORS_ATTR, None) is not None
     ]
     if len(tagged) == len(positions):
-        delattr(items[tagged[0]], HELION_RAW_BARRIER_TENSORS_ATTR)
+        barrier = items[tagged[0]]
+        if keep_tag:
+            tag = getattr(barrier, HELION_RAW_BARRIER_TENSORS_ATTR)
+            setattr(barrier, _TAKEN_TAG_ATTR, tag)
+        delattr(barrier, HELION_RAW_BARRIER_TENSORS_ATTR)
     return True
+
+
+def _stayed(block: _Block, positions: Iterable[int]) -> bool:
+    """Whether a barrier at one of ``positions`` in ``block`` stood there before this round
+    and would stay there without it.  One of a load would not, as
+    ``hoist_reload_barriers`` can take it out of a loop."""
+    return any(
+        position in block.existing
+        and (
+            block.items is None
+            or not hasattr(block.items[position], _TAKEN_TAG_ATTR)
+            and getattr(block.items[position], HELION_RAW_BARRIER_TENSORS_ATTR, None)
+            is None
+        )
+        for position in positions
+    )
 
 
 _REGISTER_ARRAYS = (
@@ -476,17 +510,6 @@ class _Race(enum.Flag):
     NO = 0
     OLDER = enum.auto()
     NEWER = enum.auto()
-
-
-class _Round(enum.IntEnum):
-    """The rounds in which a body gets its barriers.  Each only adds to those before it."""
-
-    # By the older rules (``_Race``).
-    OLDER = 0
-    # By the newer ones.
-    NEWER = 1
-    # For the threads along an axis that a later root loop claims (``idle_threads.py``).
-    LATER = 2
 
 
 @dataclasses.dataclass
@@ -983,6 +1006,40 @@ def _below(
     ]
 
 
+def loop_starts(nodes: Iterable[ast.AST]) -> list[ast.AST]:
+    """An assignment ``variable = start`` for each loop in ``nodes`` that begins at no literal, as for ``hl.grid(c.index, c.index + 2)``::
+
+    for tile_offset_2 in range(cutlass.Int32(indices_1), cutlass.Int32(v_0)):
+    """
+    return [
+        statement_from_string(f"{loop.target.id} = {ast.unparse(loop.iter.args[0])}")
+        for node in nodes
+        for loop in ast.walk(node)
+        if isinstance(loop, ast.For)
+        and isinstance(loop.target, ast.Name)
+        and isinstance(loop.iter, ast.Call)
+        and len(loop.iter.args) > 1
+        and any(isinstance(sub, ast.Name) for sub in _operands(loop.iter.args[0]))
+    ]
+
+
+def _operands(node: ast.AST) -> list[ast.AST]:
+    """What ``node`` computes with: its nodes, but for the functions of its calls."""
+    found: list[ast.AST] = []
+    pending = [node]
+    while pending:
+        node = pending.pop()
+        found.append(node)
+        pending += (
+            node.args if isinstance(node, ast.Call) else ast.iter_child_nodes(node)
+        )
+        if isinstance(node, ast.Call) and not isinstance(
+            node.func, (ast.Name, ast.Attribute)
+        ):
+            pending.append(node.func)
+    return found
+
+
 def add_thread_barriers(
     items: list[ast.AST | LanePlacement],
     scopes: Sequence[LaneScope],
@@ -1009,6 +1066,8 @@ def add_thread_barriers(
     tensor_dtypes: Mapping[str, torch.dtype] | None = None,
     grid: Mapping[int, int] | None = None,
     later_root: int | None = None,
+    outer_dims: bool = False,
+    tile_masks: Collection[str] = (),
 ) -> None:
     """Separate with block-wide barriers the tensor accesses threads could race on.
 
@@ -1156,7 +1215,19 @@ def add_thread_barriers(
     ``later_root``: a run without it has given the nest its barriers for fewer axes, and
     these stay where they are (``_Round.LATER``).  This one adds those for the axes that a
     later loop claims, in the root loop at this place in the kernel.
+
+    ``outer_dims``: runs without the index of an outer dim of a tile among the
+    ``definitions`` have given the nest its barriers, which stay, too (``_Round.OUTER``).
+    They take the variable of a loop for one value on all threads, and this one knows that
+    it depends on where the loop begins.
+    The kernel compiles without this one, so it refuses nothing: it leaves out a pair that
+    no barrier can order.  And it leaves the nest as the earlier rounds have it where a
+    barrier would show what a thread without an element stores (``stored_past_the_end``,
+    ``tile_masks`` are the masks of all tiles).
     """
+    asked = _Round.NEWER if later_root is None else _Round.LATER
+    if outer_dims:
+        asked = _Round.OUTER
     unsized = {axis for axis, size in axis_sizes.items() if size is None}
     # With ``waits`` as the older rules take it, so that no nest is refused for it either.
     sizes = {
@@ -1210,6 +1281,15 @@ def add_thread_barriers(
     carry_links = [_analyze(-1, node, rename_groups) for node in carries]
     everything.extend(carry_links)
     carried_values = frozenset().union(*(link.writes for link in carry_links))
+    # (Two loops can have one variable: these links are no second assignment of it.)
+    assignments = [*everything]
+    if outer_dims:
+        everything.extend(
+            _analyze(-1, link, rename_groups)
+            for link in loop_starts(
+                (*loop_headers, *definitions, *(leaf.statement.node for leaf in leaves))
+            )
+        )
     # A thread takes and releases a lock in one lane after the other, so where a
     # ``while`` loop may take one, two statements that hold atomics may run in the order
     # of the lanes.
@@ -1236,7 +1316,7 @@ def add_thread_barriers(
             for statement in everything
         )
     )
-    counted = collections.Counter(name for part in everything for name in part.writes)
+    counted = collections.Counter(name for part in assignments for name in part.writes)
     reassigned = {name for name, count in counted.items() if count > 1}
     reassigned |= carried_values
 
@@ -1445,6 +1525,7 @@ def add_thread_barriers(
         loaded=loaded_names,
         constants=constants or {},
         outer_loops=loop_headers,
+        starts_differ=outer_dims,
         loads=loads,
         carried=carried_values,
         written=written_tensors,
@@ -1758,6 +1839,71 @@ def add_thread_barriers(
             for node, found in _tested_accesses(statement.node)
             if id(node) in inside and tensor in map(canonical, _tensor_mentions(node))
         ]
+
+    # By the mask of each tile that may end ahead of its threads, the names on which its
+    # elements decide.  (A loop that begins at an element, and has a mask, too, has no
+    # threads of its own: its index does not come from ``thread_idx()`` itself.)
+    ending: dict[str, AbstractSet[str]] = {}
+    of_tiles = frozenset(map(canonical, tile_masks)) if outer_dims else frozenset[str]()
+    of_threads = (
+        frozenset[str]().union(
+            *(
+                part.writes
+                for part, axes in zip(everything, own_axis_reads, strict=True)
+                if axes
+            )
+        )
+        if of_tiles
+        else frozenset[str]()
+    )
+    for part in everything if of_tiles else ():
+        for mask in part.writes & of_tiles:
+            index = part.reads & of_threads
+            reading = [bool(other.reads & index) for other in guided]
+            decided = index | _dependent_names(guided, reading, masks)
+            ending[mask] = ending.get(mask, frozenset()) | decided
+    past_the_end: dict[tuple[int, str], bool] = {}
+    # The pairs that this round orders, each with the tensors: those with no barrier between
+    # them that ``_stayed``.  It also orders a pair by a barrier that it places for another
+    # one, and by one of a load, which it holds in its place (``_rely``).
+    to_order: list[tuple[_Statement, _Statement, AbstractSet[str]]] = []
+    rely = functools.partial(_rely, keep_tag=outer_dims)
+
+    def stored_past_the_end(statement: _Statement, tensor: str) -> bool:
+        """Whether a thread without an element may store ``tensor`` in ``statement``, which an element decides on and which lacks the mask of the tile::
+
+        for c in hl.tile(13):  # a tile of 16 threads
+            a[i] = 6
+            if ids[c] < 1:  # the threads 13 to 15 load a zero
+                a[i] = 9
+        """
+        if tensor not in statement.tensors_written | statement.opaque:
+            return False
+        key = (id(statement), tensor)
+        if key not in past_the_end:
+            past_the_end[key] = any(
+                mask not in {canonical(test.strip("()")) for test in found}
+                and any(
+                    names & decided
+                    for names in (statement.reads, *map(names_of, found))
+                )
+                for mask, decided in ending.items()
+                for found in tests_around(statement, tensor)
+            )
+        return past_the_end[key]
+
+    def shows_such_a_store(
+        first: _Statement, second: _Statement, tensors: Iterable[str]
+    ) -> bool:
+        """Whether a barrier between the two would make a store of ``stored_past_the_end`` the last one in each launch, or the one that is read."""
+        return any(
+            stored_past_the_end(second, tensor)
+            or (
+                tensor in second.tensors_read | second.opaque
+                and stored_past_the_end(first, tensor)
+            )
+            for tensor in tensors
+        )
 
     def skipped_along(
         one: _Statement, other: _Statement, tensor: str, varying: Iterable[str]
@@ -2190,25 +2336,24 @@ def add_thread_barriers(
             tensors = {tensor for tensor, race in races.items() if race}
             if tensors and not _exclusive_sides(first, second):
                 block, after, before = _common_block(first, second)
-                if _rely(
-                    block,
-                    [
-                        barrier
-                        for barrier in block.existing
-                        if after < barrier <= before
-                    ],
-                ):
+                between = [
+                    barrier for barrier in block.existing if after < barrier <= before
+                ]
+                if rely(block, between):
                     # Ordered already, by a barrier the lowering emitted
                     # itself (a scan's, between its shared-memory phases, or
                     # a load's read-after-write barrier).
+                    if not _stayed(block, between):
+                        to_order.append((first.statement, second.statement, tensors))
                     continue
                 if block.divergent or after == before:
                     tensors = without_atomics(
                         first.statement, second.statement, tensors
                     )
-                    if not tensors:
-                        continue
-                    reject(tensors)
+                    if tensors and not outer_dims:
+                        reject(tensors)
+                    continue
+                to_order.append((first.statement, second.statement, tensors))
                 block.requests.append((after, before))
                 if any(_Race.OLDER in race for race in races.values()):
                     block.older_requests.add((after, before))
@@ -2730,7 +2875,7 @@ def add_thread_barriers(
             for other in theirs
         )
 
-    if lanes:
+    if lanes and not outer_dims:
         lane_iterations = iterations_of(lanes)
         for first, second, tensor, varying in candidates(lanes):
             if not conflicting(first, second, tensor, {}) or same_ticket(
@@ -2750,7 +2895,7 @@ def add_thread_barriers(
         if isinstance(loop.target, ast.Name) and canonical(loop.target.id) in chunks
     ]
     one_chunk = bool(walks) and all(count is not None and count <= 1 for count in walks)
-    if chunk_shifts is not None and not one_chunk:
+    if chunk_shifts is not None and not one_chunk and not outer_dims:
         chunk_iterations = iterations_of(chunks)
         # A buffer each chunk allocates for itself (a rebinding's exchange
         # through shared memory) holds nothing from one chunk to the next:
@@ -2827,6 +2972,8 @@ def add_thread_barriers(
     # Those pairs that race by the older rules (``_Race``).
     older_wraps: list[tuple[_Leaf, _Leaf, _Block, _Block]] = []
     for level, seeds, variables, tail, sequential in levels:
+        if outer_dims and sequential and one_chunk:
+            continue  # The loop has one iteration.
         varying, older_varying = (
             seeds
             | _dependent_names(
@@ -2868,7 +3015,7 @@ def add_thread_barriers(
                     continue
                 if second is first and not sequential:
                     # A device loop with a part of the reduction is the split's.
-                    if not split or not _rebuilt_loops_of(first):
+                    if not outer_dims and (not split or not _rebuilt_loops_of(first)):
                         repeated_whole(
                             first,
                             variables,
@@ -2942,7 +3089,8 @@ def add_thread_barriers(
                             ),
                         )
                     }
-                if tensors:
+                # (No barrier orders two lanes of a thread.)
+                if tensors and (sequential or not outer_dims):
                     wraps.append((first, second, level, tail, sequential, tensors))
             if sequential or split or waits:
                 continue
@@ -2992,24 +3140,22 @@ def add_thread_barriers(
     def barriers_of(block: _Block) -> list[int]:
         return [*block.existing, *placed[id(block)]]
 
-    def separated(first: _Leaf, second: _Leaf, level: _Block) -> bool:
-        # A barrier after ``first``'s subtree or before ``second``'s in a
+    def between_the_two(
+        first: _Leaf, second: _Leaf, level: _Block
+    ) -> Iterator[tuple[_Block, list[int]]]:
+        # The barriers after ``first``'s subtree and those before ``second``'s in each
         # statement list of the loop every thread runs, within one iteration.
         for block, index in _below(first.path, level):
             if block.divergent:
                 break
-            if _rely(
-                block, [barrier for barrier in barriers_of(block) if barrier > index]
-            ):
-                return True
+            yield block, [barrier for barrier in barriers_of(block) if barrier > index]
         for block, index in _below(second.path, level):
             if block.divergent:
                 break
-            if _rely(
-                block, [barrier for barrier in barriers_of(block) if barrier <= index]
-            ):
-                return True
-        return False
+            yield block, [barrier for barrier in barriers_of(block) if barrier <= index]
+
+    def separated(first: _Leaf, second: _Leaf, level: _Block) -> bool:
+        return any(itertools.starmap(rely, between_the_two(first, second, level)))
 
     def close_iteration(first: _Leaf, level: _Block, tail: _Block) -> None:
         """Place a barrier behind ``first`` at the end of an iteration of ``level``."""
@@ -3038,6 +3184,11 @@ def add_thread_barriers(
     #     if row > 4:
     #         b[i, c] = 5
     #     hl.atomic_add(a, [i, c], 1)
+    to_order += [
+        (first.statement, second.statement, tensors)
+        for first, second, level, _tail, _sequential, tensors in wraps
+        if not any(itertools.starmap(_stayed, between_the_two(first, second, level)))
+    ]
     for block in blocks:
         place(block.older_requests, block)
     for first, second, level, tail in older_wraps:
@@ -3045,7 +3196,7 @@ def add_thread_barriers(
             close_iteration(first, level, tail)
             wrap_placed = True
     older_placed = {
-        block: frozenset(positions) if later_root is None else frozenset[int]()
+        block: frozenset(positions) if asked is _Round.NEWER else frozenset[int]()
         for block, positions in placed.items()
     }
     for block in blocks:
@@ -3075,9 +3226,9 @@ def add_thread_barriers(
             )
         if tail.divergent:
             tensors = without_atomics(first.statement, second.statement, tensors)
-            if not tensors:
-                continue
-            reject(tensors)
+            if tensors and not outer_dims:
+                reject(tensors)
+            continue
         close_iteration(first, level, tail)
         wrap_placed = True
     if packets and packet_body is not None and allow_barriers:
@@ -3104,10 +3255,10 @@ def add_thread_barriers(
         placed[id(around)], older_placed[id(around)] = [], frozenset()
         vloop = next(at for at, node in enumerate(packet_body) if is_vloop(node))
 
-        def is_ordered(
+        def beside_or_in_the_vloop(
             first: _Statement, at: int, second: _Statement, behind: int
-        ) -> bool:
-            """Whether a barrier beside the V-loop or in its body stands between the two::
+        ) -> list[tuple[_Block, list[int]]]:
+            """The barriers beside the V-loop and in its body that stand between the two::
 
             for v in cutlass.range_constexpr(2):
                 load = (x.iterator + ...).load()
@@ -3124,8 +3275,8 @@ def add_thread_barriers(
                 between += [(block, index, block.count) for block, index in path]
             elif at < vloop < behind:
                 between.append((blocks[0], -1, blocks[0].count))
-            return any(
-                _rely(
+            return [
+                (
                     block,
                     [
                         barrier
@@ -3136,7 +3287,7 @@ def add_thread_barriers(
                 for block, after, before in itertools.takewhile(
                     lambda part: not part[0].divergent, between
                 )
-            )
+            ]
 
         beside = [
             (packets[id(node)], at)
@@ -3153,10 +3304,18 @@ def add_thread_barriers(
                 for tensor in (first.tensors & second.tensors) - private
                 if _Race.NEWER in racing(first, second, tensor, shifts={})
             }
-            if not tensors or is_ordered(first, at, second, behind):
+            if not tensors:
                 continue
-            around.requests.append((at, behind))
+            barriers = beside_or_in_the_vloop(first, at, second, behind)
+            if not any(itertools.starmap(_stayed, barriers)):
+                to_order.append((first, second, tensors))
+            if not any(itertools.starmap(rely, barriers)):
+                around.requests.append((at, behind))
         place(around.requests, around)
+    if ending and any(itertools.starmap(shows_such_a_store, to_order)):
+        for block in blocks:
+            take_back_outer_barriers(block.items or [])
+        return
     # The pass expanding a placeholder rewrites the lane loop holding it.  A
     # placeholder inside a device loop of this nest (a leaf of its own, whose
     # lane loops were emitted and given their barriers with its body) leaves
@@ -3191,27 +3350,24 @@ def add_thread_barriers(
         marker for marker in rewritten if not marker.startswith(_UNIFORM_GT_MARKER)
     }
     if rewritten:
-        if any(placed[id(block)] for block in blocks) and (
-            wrap_placed
-            or not _defer_past_lane_reduces(
-                items,
-                scopes,
-                blocks,
-                rewritten,
-                rename_groups,
-                later_root=later_root,
-            )
-        ):
+        if not any(placed[id(block)] for block in blocks):
+            return
+        deferred = (outer_dims or not wrap_placed) and _defer_past_lane_reduces(
+            items,
+            scopes,
+            blocks,
+            rewritten,
+            rename_groups,
+            asked,
+            later_root=later_root,
+        )
+        if not (deferred or outer_dims):
             raise _unplaced_barrier(rewritten)
         return
     for block in blocks:
         for position in sorted(placed[id(block)]):
             log.debug("thread barrier placed %s", _describe(block, position))
-        block.insert(
-            placed[id(block)],
-            older_placed[id(block)],
-            _Round.NEWER if later_root is None else _Round.LATER,
-        )
+        block.insert(placed[id(block)], older_placed[id(block)], asked)
 
 
 _UNIFORM_GT_MARKER = "_helion_uniform_gt"
@@ -3254,21 +3410,22 @@ def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
     inside it.  Marks below a device loop or a CTA-uniform branch are
     visited in its body, after the barrier before the statement when it is
     marked too.  Marked statements in a row share one barrier when nothing
-    between them may touch memory: the deferral marks no statement that
-    starts a pair of its own.  A statement that one round (``_Round``) has marked
+    between them may touch memory and none of them starts a pair of its own
+    (``HELION_STARTS_A_PAIR_ATTR``).  A statement that one round (``_Round``) has marked
     gets its own behind one that only a later round has.  A
     mark anywhere else (inside a lane loop, under a branch a thread may skip
     other than in such a guard) is refused, as the barrier pass would have
     refused it before, or, if only the round for later axes has set it, as
-    ``LaterBarriersRefused`` for its root loop.
+    ``LaterBarriersRefused`` for its root loop.  One of the round for the outer dims
+    of a tile (``_Round.OUTER``) is left out.
 
     All threads take the branches alike that pick a root loop or guard a phase, too::
 
         if pid_shared < 32:
             ...  # the first root loop
 
-    But only marks of the round for later axes are visited there.  One of an older round
-    is refused, as it was before there was such a round."""
+    But only marks of the two last rounds are visited there.  One of an older round is
+    refused, as it was before there were such rounds."""
 
     def marked(node: ast.AST) -> bool:
         return any(
@@ -3332,7 +3489,7 @@ def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
                 # touch memory (arithmetic on registers does not).
                 if is_barrier(stmt):
                     asked = getattr(stmt, HELION_BARRIER_ROUND_ATTR, _Round.OLDER)
-                    fence = asked if asked == _Round.LATER else _Round.OLDER
+                    fence = asked if asked >= _Round.LATER else _Round.OLDER
                 elif not _registers_only(stmt):
                     fence = None
                 result.append(stmt)
@@ -3344,12 +3501,18 @@ def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
             if own(stmt) or holder(stmt):
                 if fence is None or fence > asked:
                     result.append(statement_from_string(f"{_BARRIER_CALL}()"))
-                # The fence holds past a marked simple statement, which starts
+                # The fence holds past a marked simple statement that starts
                 # no pair of its own, and past a guard of such statements and
                 # register arithmetic; not past a marked compound statement.
-                fenced = holder(stmt) or (
-                    own(stmt)
-                    and not isinstance(stmt, (ast.For, ast.While, ast.If, ast.With))
+                fenced = (
+                    holder(stmt)
+                    or (
+                        own(stmt)
+                        and not isinstance(stmt, (ast.For, ast.While, ast.If, ast.With))
+                    )
+                ) and not any(
+                    getattr(sub, HELION_STARTS_A_PAIR_ATTR, False)
+                    for sub in ast.walk(stmt)
                 )
                 fence = asked if fenced else None
                 if holder(stmt) or not deeper:
@@ -3365,7 +3528,7 @@ def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
             elif isinstance(stmt, ast.If) and (
                 getattr(stmt, HELION_BLOCK_UNIFORM_ATTR, False)
                 or (
-                    asked == _Round.LATER
+                    asked >= _Round.LATER
                     and (selects_a_root_loop(stmt) or id(stmt) in phase_guards)
                 )
             ):
@@ -3373,14 +3536,16 @@ def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
                 stmt.orelse = visit(stmt.orelse)
             else:
                 refusal = _unplaced_barrier({_HELION_LANE_REDUCE_MARKER})
-                if asked != _Round.LATER:
+                if asked < _Round.LATER:
                     raise refusal
                 roots = {
                     getattr(sub, HELION_LATER_ROOT_ATTR)
                     for sub in ast.walk(stmt)
                     if getattr(sub, HELION_BARRIER_BEFORE_ATTR, False)
+                    and getattr(sub, HELION_BARRIER_ROUND_ATTR) == _Round.LATER
                 }
-                raise LaterBarriersRefused(str(refusal), roots) from refusal
+                if roots:
+                    raise LaterBarriersRefused(str(refusal), roots) from refusal
             result.append(stmt)
         return result
 
@@ -3406,12 +3571,45 @@ def _registers_only(stmt: ast.stmt) -> bool:
     return True
 
 
+def take_back_outer_barriers(
+    items: list[ast.AST] | list[ast.AST | LanePlacement],
+) -> None:
+    """Take out of ``items`` what the round for the outer dims of a tile (``_Round.OUTER``) has placed or marked, and give the barriers of loads their tags back.  That round refuses nothing, so its barriers can go where one is not wanted."""
+    bodies: list[list[Any]] = [items]
+    for root in items:
+        for node in ast.walk(root) if isinstance(root, ast.AST) else ():
+            bodies += [
+                body
+                for name in ("body", "orelse")
+                if isinstance(body := getattr(node, name, None), list)
+            ]
+    for body in bodies:
+        body[:] = [
+            item
+            for item in body
+            if not (isinstance(item, ast.AST) and is_outer_barrier(item))
+        ]
+    for root in items:
+        for node in ast.walk(root) if isinstance(root, ast.AST) else ():
+            # (Only this round sets the first mark, also on what an earlier one has marked.)
+            if hasattr(node, HELION_STARTS_A_PAIR_ATTR):
+                delattr(node, HELION_STARTS_A_PAIR_ATTR)
+            if getattr(node, HELION_BARRIER_ROUND_ATTR, None) is _Round.OUTER:
+                delattr(node, HELION_BARRIER_ROUND_ATTR)
+                delattr(node, HELION_BARRIER_BEFORE_ATTR)
+            if hasattr(node, _TAKEN_TAG_ATTR):
+                tag = getattr(node, _TAKEN_TAG_ATTR)
+                setattr(node, HELION_RAW_BARRIER_TENSORS_ATTR, tag)
+                delattr(node, _TAKEN_TAG_ATTR)
+
+
 def _defer_past_lane_reduces(
     items: list[ast.AST | LanePlacement],
     scopes: Sequence[LaneScope],
     blocks: list[_Block],
     rewritten: set[str],
     rename_groups: Mapping[str, str],
+    asked: _Round = _Round.NEWER,
     *,
     later_root: int | None = None,
 ) -> bool:
@@ -3470,11 +3668,14 @@ def _defer_past_lane_reduces(
     the expanded nest holding it, in a list every thread runs: every
     thread's first access then precedes every thread's second.  A pair whose
     first is itself the second of a pair is not deferred (a leader's atomic
-    that the other threads then read): the two barriers would merge.  False,
+    that the other threads then read).  False,
     and nothing marked, unless every barrier the nest needs defers so, in a
     lane loop of the nest whose only placeholders are lane reductions; a
     barrier between the iterations of a device loop (a wrap) is the
-    caller's to refuse."""
+    caller's to refuse.  The last round (``_Round.OUTER``) defers those that it can,
+    and leaves out the others.  It takes a first that is a second, too, and
+    marks it (``HELION_STARTS_A_PAIR_ATTR``), so that its pair gets a barrier of
+    its own."""
     if rewritten != {_HELION_LANE_REDUCE_MARKER}:
         return False
     lane_vars = {
@@ -3483,7 +3684,9 @@ def _defer_past_lane_reduces(
         if isinstance(item, LanePlacement)
     }
     scope_names = {scope.lane_var: scope.names for scope in scopes}
+    all_or_none = asked is not _Round.OUTER
     marks: dict[int, tuple[ast.AST, _Round]] = {}
+    starts: list[ast.AST] = []
     for block in blocks:
         separated = [*block.existing]
         pending = [
@@ -3493,19 +3696,18 @@ def _defer_past_lane_reduces(
         ]
         if not pending:
             continue
+        stmts = block.items or []
         lane_var = None if block.items is None else lane_vars.get(id(block.items))
-        if lane_var is None or block.divergent:
-            return False
-        stmts = block.items
-        assert stmts is not None
         markers = [
             index
             for index, item in enumerate(stmts)
             if isinstance(item, ast.AST)
             and _HELION_LANE_REDUCE_MARKER in _structural_markers([item])
         ]
-        if not markers:
-            return False
+        if lane_var is None or block.divergent or not markers:
+            if all_or_none:
+                return False
+            continue
         last = markers[-1]
         runs_per_lane = _runs_per_lane(
             (
@@ -3529,29 +3731,44 @@ def _defer_past_lane_reduces(
                 and runs_once_outside_lane(item, lane)
             )
 
-        seconds = {before for _after, before in pending}
+        # (A run that knows an outer dim can miss the pair for which an earlier one has
+        # marked a statement.)
+        seconds = {before for _after, before in pending} | {
+            index
+            for index, item in enumerate(stmts)
+            if getattr(item, HELION_BARRIER_BEFORE_ATTR, False)
+        }
         for after, before in pending:
             first, second = stmts[after], stmts[before]
-            if before <= last or not invariant(second):
-                return False
-            if not (after < last or invariant(first)):
-                return False
-            if after in seconds:
-                return False
+            if (
+                before <= last
+                or not invariant(second)
+                or not (after < last or invariant(first))
+                or (all_or_none and after in seconds)
+            ):
+                if all_or_none:
+                    return False
+                continue
             assert isinstance(second, ast.AST)
-            asked = _Round.NEWER
-            if later_root is not None:
-                asked = _Round.LATER
-            elif (after, before) in block.older_requests:
-                asked = _Round.OLDER
-            _, first_asked = marks.get(id(second), (second, asked))
-            marks[id(second)] = second, min(asked, first_asked)
-    for node, asked in marks.values():
-        # (What an earlier run has marked keeps its round.)
-        if not getattr(node, HELION_BARRIER_BEFORE_ATTR, False):
-            setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
-            setattr(node, HELION_BARRIER_ROUND_ATTR, asked)
-            setattr(node, HELION_LATER_ROOT_ATTR, later_root)
+            if after in seconds:
+                assert isinstance(first, ast.AST)
+                starts.append(first)
+            older = asked is _Round.NEWER and (after, before) in block.older_requests
+            first_asked = _Round.OLDER if older else asked
+            _, earlier = marks.get(id(second), (second, first_asked))
+            marks[id(second)] = second, min(first_asked, earlier)
+    # (What an earlier run has marked keeps its round.)
+    new = [
+        (node, first_asked)
+        for node, first_asked in marks.values()
+        if not getattr(node, HELION_BARRIER_BEFORE_ATTR, False)
+    ]
+    for node in starts:
+        setattr(node, HELION_STARTS_A_PAIR_ATTR, True)
+    for node, first_asked in new:
+        setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
+        setattr(node, HELION_BARRIER_ROUND_ATTR, first_asked)
+        setattr(node, HELION_LATER_ROOT_ATTR, later_root)
     return True
 
 

@@ -36,8 +36,10 @@ from helion._compiler.cute.lane_loops.barriers import LaterBarriersRefused
 from helion._compiler.cute.lane_loops.barriers import _Block
 from helion._compiler.cute.lane_loops.barriers import _defer_past_lane_reduces
 from helion._compiler.cute.lane_loops.barriers import insert_deferred_barriers
+from helion._compiler.cute.lane_loops.barriers import take_back_outer_barriers
 from helion._compiler.cute.lane_loops.markers import _HELION_LANE_REDUCE_MARKER
-from helion._compiler.cute.lane_loops.statements import HELION_BARRIER_ROUND_ATTR
+from helion._compiler.cute.lane_loops.markers import HELION_BARRIER_ROUND_ATTR
+from helion._compiler.cute.lane_loops.markers import _Round
 from helion._compiler.cute.lane_loops.statements import HELION_LATER_ROOT_ATTR
 from helion._compiler.cute.lane_loops.statements import LanePlacement
 from helion._compiler.cute.lane_loops.statements import LaneScope
@@ -480,14 +482,15 @@ def test_the_older_rules_keep_their_barrier_behind_one_of_the_newer_rules() -> N
 
 @pytest.mark.parametrize(
     ("placed", "marked", "barriers"),
-    [(0, 0, 1), (1, 0, 1), (2, 0, 2), (2, 1, 2), (2, 2, 1)],
+    [(0, 0, 1), (1, 0, 1), (2, 0, 2), (2, 1, 2), (2, 2, 1), (3, 0, 2), (3, 2, 2)],
 )
 def test_a_barrier_for_a_later_axis_does_for_no_other_statement(
     placed: int, marked: int, barriers: int
 ) -> None:
     """A barrier stands ahead of a statement that needs one.  If it is there for an axis
     that a later root loop claims (round 2), and the statement needs one without that
-    axis too (rounds 0 and 1), the statement gets its own."""
+    axis too (rounds 0 and 1), the statement gets its own.  So it does behind one for the
+    outer dim of a tile (round 3)."""
     sync = statement_from_string("cute.arch.sync_threads()")
     store = statement_from_string("(a.iterator + 0).store(total)")
     setattr(sync, HELION_BARRIER_ROUND_ATTR, placed)
@@ -540,6 +543,30 @@ def test_a_barrier_without_a_place_is_refused_for_its_own_root_loop(where: str) 
     with pytest.raises(LaterBarriersRefused) as refusal:
         insert_deferred_barriers(_two_root_loops(where, second_in_a_branch=True))
     assert refusal.value.roots == {1}
+
+
+def test_the_refusal_passes_over_a_barrier_of_the_same_round() -> None:
+    """It stands in the branch already, and names no root loop."""
+    first, branch = _two_root_loops(_PLACES[0], second_in_a_branch=True)
+    sync = statement_from_string("cute.arch.sync_threads()")
+    setattr(sync, HELION_BARRIER_ROUND_ATTR, 2)
+    cast("ast.If", branch).body.insert(0, sync)
+    with pytest.raises(LaterBarriersRefused) as refusal:
+        insert_deferred_barriers([first, branch])
+    assert refusal.value.roots == {1}
+
+
+@pytest.mark.parametrize("where", _PLACES)
+def test_a_barrier_for_an_outer_dim_without_a_place_is_left_out(where: str) -> None:
+    """The kernel compiled without the round for the outer dims of a tile (round 3).  The
+    first root loop still gets its barrier."""
+    body = _two_root_loops(where, second_in_a_branch=True, asked=3)
+    code = "\n".join(map(ast.unparse, insert_deferred_barriers(body)))
+    lines = [line.strip() for line in code.splitlines()]
+    assert lines.count("cute.arch.sync_threads()") == 1, code
+    assert lines[lines.index("(a.iterator + 0).store(total)") - 1] == (
+        "cute.arch.sync_threads()"
+    )
 
 
 @pytest.mark.parametrize("where", _PLACES[1:])
@@ -606,6 +633,72 @@ def test_a_pair_from_a_deferred_statement_keeps_the_refusal() -> None:
         )
         marked = [getattr(node, HELION_BARRIER_BEFORE_ATTR, False) for node in body]
         assert marked == [False, False, defers, defers]
+
+
+@pytest.mark.parametrize(
+    ("asked", "placed"), [(_Round.NEWER, False), (_Round.OUTER, True)]
+)
+def test_the_last_round_defers_two_pairs_that_share_a_statement(
+    asked: _Round, placed: bool
+) -> None:
+    """The first store has a mark from an earlier round, which has found no race between it
+    and the next one.  The barrier ahead of it does not order these two, so the last round
+    adds a second one.  The older rounds refuse the kernel."""
+    lines = (
+        "load_0 = (t.iterator + indices_0).load()",
+        "load_1 = (u.iterator + indices_0).load()",
+        "s = _helion_lane_reduce(v, 'sum', 0.0, threads_in_group=32)",
+        "(t.iterator + indices_0).store(s)",
+        "(t.iterator + indices_1).store(9)",
+        "(u.iterator + indices_0).store(s)",
+    )
+    body = [statement_from_string(line) for line in lines]
+    setattr(body[3], HELION_BARRIER_BEFORE_ATTR, True)
+    block = _Block(divergent=False, items=list(body), requests=[(3, 4), (1, 5)])
+    assert block.items is not None
+    found = _defer_past_lane_reduces(
+        [LanePlacement("synthetic_lane_1", block.items)],
+        [LaneScope("synthetic_lane_1", frozenset())],
+        [block],
+        {_HELION_LANE_REDUCE_MARKER},
+        {},
+        asked,
+    )
+    assert found is placed
+    marked = [getattr(node, HELION_BARRIER_BEFORE_ATTR, False) for node in body]
+    assert marked == [False, False, False, True, placed, placed]
+    code = [ast.unparse(node) for node in insert_deferred_barriers(body)]
+    barrier = "cute.arch.sync_threads()"
+    own = [barrier] if placed else []
+    assert code == [*lines[:3], barrier, lines[3], *own, lines[4], lines[5]]
+
+
+def test_what_the_last_round_marks_can_be_taken_back() -> None:
+    """Both stores have a mark from one earlier round, whose pairs share a barrier.  The last
+    round wants one between them, too, as above."""
+    lines = (
+        "load = (t.iterator + indices_0).load()",
+        "s = _helion_lane_reduce(v, 'sum', 0.0, threads_in_group=32)",
+        "(t.iterator + indices_0).store(s)",
+        "(t.iterator + indices_1).store(9)",
+    )
+    body = [statement_from_string(line) for line in lines]
+    for node in body[2:]:
+        setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
+        setattr(node, HELION_BARRIER_ROUND_ATTR, _Round.NEWER)
+    block = _Block(divergent=False, items=list(body), requests=[(2, 3)])
+    assert block.items is not None
+    assert _defer_past_lane_reduces(
+        [LanePlacement("synthetic_lane_1", block.items)],
+        [LaneScope("synthetic_lane_1", frozenset())],
+        [block],
+        {_HELION_LANE_REDUCE_MARKER},
+        {},
+        _Round.OUTER,
+    )
+    take_back_outer_barriers(body)
+    code = [ast.unparse(node) for node in insert_deferred_barriers(body)]
+    assert code == [*lines[:2], "cute.arch.sync_threads()", *lines[2:]]
 
 
 @pytest.mark.parametrize(

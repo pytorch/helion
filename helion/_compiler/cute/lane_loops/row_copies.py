@@ -51,6 +51,7 @@ from .._ast_pass_utils import exposed_reads
 from .._ast_pass_utils import tensor_roots_may_alias
 from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import HELION_REDUCTION_VLOOP_ATTR
+from .markers import is_outer_barrier
 from .owner_guards import _bound_names
 from .placement import _prepare
 from .placement import unplaceable_nest_error
@@ -104,7 +105,9 @@ def separate_scan_stores(
     def independent(node: ast.stmt, written: frozenset[str]) -> bool:
         # A packet load can already stand in front of a vector. Cross
         # or repeat only reads through known, disjoint arguments.
-        return (
+        # A barrier that only the last round of the barrier pass asks for orders
+        # other accesses. Without it the store goes to the same place.
+        return is_outer_barrier(node) or (
             _is_proven_relocatable_assignment(node, allow_load=True)
             and all(
                 _addressed_tensors(_address_base(address))
