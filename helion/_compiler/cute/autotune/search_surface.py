@@ -7825,6 +7825,7 @@ def normalize_after_defaults(
         available=config_spec.cute_bf16_kv_attention_available,
         fix_invalid=fix_invalid,
         kv_format=config_spec.cute_bf16_kv_attention_kv_format,
+        capability=config_spec.target_device_capability,
     )
     normalize_ragged_k_sm100_config(
         config,

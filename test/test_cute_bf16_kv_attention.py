@@ -10,8 +10,8 @@ over several pool, ring, column and window sizes take the plan with the constant
 differ from the source in one captured scalar, the positions or the segment they read, the pool addressing, the
 softmax base, the masks, the root grid or the head tile are not proved; the knobs of the lowering the plan displaces
 collapse to their defaults.  A modelled RTX 4090 (capability 8.9) takes the plan too, as its runtime's cp.async,
-bf16 ``mma.sync`` and ``cvt.rn.bf16x2`` are sm_80 instructions; other capabilities do not.  The CPU tests also compile
-the kernels the GPU tests run for sm_120a without a device.
+bf16 ``mma.sync`` and ``cvt.rn.bf16x2`` are sm_80 instructions.  Native SM100 and SM103 bindings are covered in
+``test_cute_kv_pool_capabilities``.  The CPU tests here also compile the GPU tests' kernels for sm_120a without a device.
 The GPU tests (SM120, SM89, and SM100, where the kernels bind as for SM120 and the plan's runtime, which has no
 SM120-only instruction, compiles for the device) compare the plan with an fp32 reference of ``triton::sdpa_varlen``'s semantics
 and with eager Helion, at the model's shapes too (Lq 4096, a 6143-slot ring for window 2048, a flat history of

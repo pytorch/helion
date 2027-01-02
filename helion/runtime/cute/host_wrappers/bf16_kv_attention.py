@@ -10,13 +10,15 @@ scalar argument, or the value of a constant of the source, which leaves the laun
 
 from __future__ import annotations
 
+import torch
+
 from .... import exc
 from ...._compiler.cute.bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
 from ...._compiler.cute.bf16_kv_attention_config import KV_FORMAT_BF16
 from ...._compiler.cute.bf16_kv_attention_config import KV_FORMAT_NVFP4
 from ...._compiler.cute.bf16_kv_attention_config import KV_FORMAT_Q4_GS32_ZPF16
-from ...._compiler.cute.bf16_kv_attention_config import MAX_SHARED_KIB_PER_SM
 from ...._compiler.cute.bf16_kv_attention_config import MAX_WARPS_PER_SM
+from ...._compiler.cute.bf16_kv_attention_config import attention_shared_budget_kib
 from ...._compiler.cute.bf16_kv_attention_config import bf16_kv_attention_shared_kib
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
@@ -47,6 +49,13 @@ def _varlen_geometry_ok(ctx: HostWrapperContext, plan: dict[str, object]) -> boo
 
 def emit_bf16_kv_attention(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     """Re-prove the wrapper geometry; the host call replaces the launch."""
+    # A live device takes precedence over the offline compilation target.
+    target_sm = ctx.plan_optional_int("target_sm")
+    capability = None
+    if ctx.device is None and target_sm is not None:
+        capability = divmod(target_sm, 10)
+    elif ctx.device is not None and ctx.device.type == "cuda":
+        capability = torch.cuda.get_device_capability(ctx.device)
     varlen = plan.get("varlen") is True
     if (
         ctx.plan_int("bn") not in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_bn"]
@@ -63,7 +72,7 @@ def emit_bf16_kv_attention(ctx: HostWrapperContext, plan: dict[str, object]) -> 
         * bf16_kv_attention_shared_kib(
             ctx.plan_int("bn"), ctx.plan_int("tail"), ctx.plan_int("kv_format")
         )
-        > MAX_SHARED_KIB_PER_SM
+        > attention_shared_budget_kib(capability, ctx.plan_int("kv_format"))
         or ctx.plan_int("kv_format")
         not in (KV_FORMAT_BF16, KV_FORMAT_Q4_GS32_ZPF16, KV_FORMAT_NVFP4)
         or ctx.plan_int("window") < 0

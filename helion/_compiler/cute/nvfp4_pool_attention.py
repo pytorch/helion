@@ -1,4 +1,4 @@
-"""SM120 prefill attention over a global layer's NVFP4 KV pool: the BF16-KV attention plan's NVFP4 mode.
+"""SM100, SM103 and SM12x prefill attention over a global layer's NVFP4 KV pool: the BF16-KV attention plan's NVFP4 mode.
 
 ``helion._testing.nvfp4_pool_attention.nvfp4_pool_prefill_attention`` is the segmented BF16-KV pool attention source
 (``bf16_kv_attention``) over a global layer's flat history, line for line, with each K and V tile decoded from
@@ -20,7 +20,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .bf16_kv_attention import KV_FORMAT_NVFP4
+from .bf16_kv_attention import NVFP4_POOL_CAPABILITIES
 from .bf16_kv_attention import plan_bf16_kv_attention
+
+PLAN_CAPABILITIES = NVFP4_POOL_CAPABILITIES
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -41,5 +44,6 @@ def plan_nvfp4_pool_attention(
 
 __all__ = [
     "KV_FORMAT_NVFP4",
+    "PLAN_CAPABILITIES",
     "plan_nvfp4_pool_attention",
 ]
