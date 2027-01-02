@@ -521,7 +521,12 @@ def _region_two_cta_schedule_supported(
 def _warp_mma_problem(
     state: CuteTcgen05Config,
 ) -> tuple[int, int, int, torch.dtype] | None:
-    """``(m, n, k, dtype)`` of the admitted register-MMA GEMM, or None."""
+    """``(m, n, k, dtype)`` of the admitted register-MMA GEMM, or None.
+
+    Also None once an AOT cache without a structural policy took the binding
+    (``_warp_mma_whole_m``) of a GEMM that only a kernel free of whole M
+    tiles is admitted for: x[65536, 16] @ w[16, 16] ran the tcgen05 family's
+    code there, which the bundle's export takes."""
     extents = state.matmul_compile_time_static_extents
     if extents is None or any(value is None for value in extents):
         extents = state.warp_mma_grouped_extents
@@ -529,6 +534,10 @@ def _warp_mma_problem(
     if (
         not state.search_enabled
         or not state.warp_mma_admitted
+        or (
+            state.config_spec.unversioned_aot_owner
+            and not state.warp_mma_admitted_whole_m
+        )
         or extents is None
         or dtype is None
         or any(value is None or value <= 0 for value in extents)
@@ -629,7 +638,7 @@ def register_grouped_row_union_warp_mma(
     )
     if reason is not None:
         return
-    state.warp_mma_admitted = True
+    state.warp_mma_admitted = state.warp_mma_admitted_whole_m = True
     state.warp_mma_grouped_extents = (m, n, k)
     m_block_id, n_block_id, _k_block_id = state.matmul_block_ids
     for block_id, min_size in (
