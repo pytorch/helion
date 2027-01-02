@@ -236,12 +236,13 @@ def grpo_loss_forward(
             per_token_loss *= completion_mask[tile_b, tile_l]
 
         kl = hl.zeros([tile_b, tile_l], dtype=torch.float32)
-        if beta != 0.0 and ref_logp is not None:
-            ref_logp_val = ref_logp[tile_b, tile_l]
-            kl = torch.exp(ref_logp_val - logp) - (ref_logp_val - logp) - 1
-            if completion_mask is not None:
-                kl *= completion_mask[tile_b, tile_l]
-            per_token_loss += beta * kl
+        if ref_logp is not None:
+            if beta != 0.0:
+                ref_logp_val = ref_logp[tile_b, tile_l]
+                kl = torch.exp(ref_logp_val - logp) - (ref_logp_val - logp) - 1
+                if completion_mask is not None:
+                    kl *= completion_mask[tile_b, tile_l]
+                per_token_loss += beta * kl
         kl_loss[tile_b, tile_l] = kl
 
         loss[tile_b, tile_l] = per_token_loss
@@ -331,9 +332,10 @@ def grpo_loss_backward(
 
         dlogp = -per_token_loss1 * mask
 
-        if beta != 0.0 and ref_logp is not None:
-            ref_logp_val = ref_logp[tile_b, tile_l]
-            dlogp += beta * (1 - torch.exp(ref_logp_val - logp))
+        if ref_logp is not None:
+            if beta != 0.0:
+                ref_logp_val = ref_logp[tile_b, tile_l]
+                dlogp += beta * (1 - torch.exp(ref_logp_val - logp))
 
         dlogp = dlogp * grad_output[tile_b, tile_l] / temperature
 
@@ -502,6 +504,8 @@ def helion_grpo_loss(
         Tuple of (loss, kl_loss, is_clipped)
     """
     assert logits.is_contiguous() and completion_ids.is_contiguous()
+    if beta != 0.0 and ref_logp is None:
+        raise ValueError("ref_logp is required when beta is nonzero")
     result = cast(
         "tuple[torch.Tensor, torch.Tensor, torch.Tensor]",
         GrpoLossFunction.apply(
