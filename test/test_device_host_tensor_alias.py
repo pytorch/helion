@@ -138,6 +138,40 @@ def test_selected_call_can_receive_a_tensor_in_the_other_arm() -> None:
         assert spec[_EFFECTFUL]
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _fill_each(x, y):
+    for t in hl.tile(x.numel()):
+        for dst in (x, y):
+            dst[t] = 9.0
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _fill_each_selected(x, y):
+    op = torch.clone if x.storage_offset() == 0 else torch.detach
+    a, b = op(x), op(y)
+    for t in hl.tile(x.numel()):
+        for dst in (a, b):
+            dst[t] = 9.0
+
+
+@pytest.mark.skipif(
+    not supports_torch_compile_template_lowering(),
+    reason="requires functional Helion HOP capture",
+)
+@pytest.mark.parametrize("fill", [_fill_each, _fill_each_selected])
+def test_a_graph_keeps_a_store_to_a_tensor_named_by_a_loop(fill) -> None:
+    """Code generation refuses such a store.  It has to see the call: a graph leaves out one
+    that writes no input, and the store was gone without an error."""
+
+    def step(x, y):
+        fill(x, y)
+        return y + 1
+
+    for call in (step, torch.compile(step, backend="aot_eager", fullgraph=True)):
+        with cpu_render_target(), pytest.raises(exc.TypeInferenceError):
+            call(torch.zeros(4), torch.zeros(4))
+
+
 @pytest.mark.parametrize("split", [False, True])
 def test_selected_call_follows_views_to_possible_input_owners(split: bool) -> None:
     @helion.kernel(static_shapes=True, autotune_effort="none")

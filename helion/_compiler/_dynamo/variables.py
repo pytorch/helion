@@ -425,6 +425,13 @@ def _bound_memory_destinations(
 
     def record_view_write(value: torch.Tensor) -> None:
         nonlocal computed_view_write, unsafe, unknown_write
+        if sources := host.compiler_state.ssa_inputs.get(value.untyped_storage()):
+            # A name that device code gives to a tensor is a copy of it (``_new_var``):
+            # ``dst = x``, or ``for t in (x, out): t[i] = ...``, which is unrolled to such
+            # assignments.
+            for source in sources:
+                record_view_write(source)
+            return
         origins = bound.env.tensor_storage_provenance(value)
         if origins is None or any(
             not fresh and storage not in storage_to_names for storage, fresh in origins
