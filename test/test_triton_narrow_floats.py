@@ -53,6 +53,7 @@ from helion._compiler.triton.backend import TritonHandlerOpOverrides
 from helion._compiler.triton.overrides import compared_fp8_number
 from helion._compiler.triton.overrides import stored_fp8_number
 from helion._testing import DEVICE
+from helion._testing import matchesBackends
 from helion._testing import patch_target_facts
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEagerMark
@@ -2164,12 +2165,15 @@ def test_a_16_bit_quotient_that_fills_a_tile_of_another_dtype_is_rounded_first(
     value of the 16-bit dtype, and an int32 tile the integer below a
     quotient that the dtype rounds up to one.  The quotient is cast to its
     dtype first; into a tile of that dtype the fill's own conversion is the
-    rounding."""
+    rounding.  Into a tile of the other 16-bit dtype it goes on through fp32
+    where ptxas compiles it (``TritonHandlerOpOverrides.to_dtype``)."""
     x = torch.zeros(64, dtype=dtype)
     y = torch.zeros(4, dtype=source)
     quotient = "load / load"
     if source != dtype:
         quotient = f"tl.cast({quotient}, {_tl(source)})"
+    if {source, dtype} == set(_HALVES) and not matchesBackends(["tileir"]):
+        quotient = f"tl.cast({quotient}, tl.float32)"
     code = _code(_fill_with_a_quotient, x, y, x.clone())
     # An integer tile is filled by a helper of the runtime.
     filled = re.findall(

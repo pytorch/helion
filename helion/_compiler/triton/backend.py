@@ -1149,6 +1149,14 @@ class TritonBackend(Backend):
     def cast_where_arm(
         self, value: ast.AST, original: torch.dtype, dtype: torch.dtype
     ) -> ast.AST:
+        if (
+            {original, dtype} == _HALVES
+            and lowers_to_ptx()
+            and (self.name != "triton" or dtype is torch.bfloat16)
+        ):
+            # (For the reason in ``TritonHandlerOpOverrides.to_dtype``.  The other direction
+            # goes through fp32 below.)
+            value = self.cast_ast(value, torch.float32)
         if self.name != "triton" or torch.bfloat16 not in (original, dtype):
             return super().cast_where_arm(value, original, dtype)
 
@@ -1759,6 +1767,9 @@ class TritonBackend(Backend):
             # tile of the value's own dtype the fill's conversion is that
             # rounding.
             value = cg.lift(self.cast_ast(value, traced.dtype))
+            if dtype in _HALVES and lowers_to_ptx():
+                # (For the reason in ``TritonHandlerOpOverrides.to_dtype``.)
+                value = cg.lift(self.cast_ast(value, torch.float32))
         if dtype not in _FP8:
             return value
         if rounded:
@@ -2359,6 +2370,16 @@ _TESTED_IN_FP32 = {
 }
 
 
+def lowers_to_ptx() -> bool:
+    """Whether the kernel that is compiled becomes PTX: not for ROCm, XPU and TileIR."""
+    from ..compile_environment import CompileEnvironment
+
+    return (
+        CompileEnvironment.has_current()
+        and CompileEnvironment.current().ptx_capability is not None
+    )
+
+
 # The float dtypes that Triton converts an fp8 value to and from.
 _FP8_PARTNERS = frozenset({torch.float16, torch.bfloat16, torch.float32})
 # The floats whose conversion to uint8 goes through int64, as eager's does.
@@ -2683,6 +2704,13 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
             return self._from_fp8(handler, x, dtype, src_dtype)
         if dtype == torch.uint8 and src_dtype in _FLOATS_OF_STANDARD_WIDTH:
             return self._float_to_uint8(handler, x)
+        if {dtype, src_dtype} == _HALVES and lowers_to_ptx():
+            # In ``x[i].to(torch.float16).to(torch.int32)`` of a bfloat16 tensor, ptxas
+            # merges ``cvt.rn.f16.bf16`` and the ``cvt.rzi.s32.f16`` behind it into one
+            # instruction, which reads the bits of the bf16 value as an fp16 one: 7 gives
+            # 2.  It does not merge the conversions through fp32.
+            widened = handler._lift(handler._create_cast_expr(x, torch.float32))
+            return handler._lift(handler._create_cast_expr(widened, dtype))
         return None
 
     def _from_fp8(

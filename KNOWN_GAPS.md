@@ -4655,9 +4655,10 @@ inputs with two seeds, six element layouts and three loop layouts.
   compile in its CPU interpreter. The original Float16 tile and Float32
   element probes with a wider store now pass.
 
-  The Triton lowerings and Pallas convert mixed byte arms, fp16/bf16
-  pairs and scalar/tile pairs within the integer (signed types and UInt8) or floating
-  (fp16, bf16, fp32 and fp64) category in chains of selections over loads
+  The Triton lowerings and Pallas convert an fp16 arm beside a bf16 one
+  in every selection. Mixed byte arms and scalar/tile pairs within the
+  integer (signed types and UInt8) or floating
+  (fp16, bf16, fp32 and fp64) category they convert in chains of selections over loads
   and simple integer arithmetic on a load with a literal. Readers
   must be covered selections, stores, conversions or sums, including
   padding masks before a sum. Triton's scalar callbacks for reductions

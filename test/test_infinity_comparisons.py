@@ -157,13 +157,13 @@ def product_under_an_infinite_bound(x: torch.Tensor, y: torch.Tensor) -> torch.T
 
 
 def selection_between_two_types(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    # Triton selects bf16 or fp16 in fp16, where 300 * 300 is infinite.
+    # Triton selects int8 or uint8 in uint8, where 16 * 16 is 0.
     out = torch.empty_like(x)
     for i in hl.tile(x.size(0)):
         v = x[i].clamp(-5.0, 5.0)
-        half = torch.where(y[i] == y[i], 300.0, 1.0).half()
-        w = torch.where(v < 0, v.bfloat16(), half)
-        w = torch.where(v == float("inf"), 1.0, w)
+        small = hl.full([i], 3, dtype=torch.int8)
+        w = torch.where(v < 0, small, hl.full([i], 16, dtype=torch.uint8))
+        w = torch.where(v == float("inf"), 1, w)
         out[i] = w * w
     return out
 

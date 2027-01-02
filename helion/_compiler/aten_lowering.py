@@ -508,7 +508,11 @@ def _where_promotion(ctx: LoweringContext, node: Node) -> torch.dtype | None:
         seen: set[Node] = set()
         eligible = _where_loads_and_readers(node, seen, cache)
         cache.update(dict.fromkeys(seen, eligible))
-    return node.meta["val"].dtype if cache[node] else None
+    # Triton selects between two tiles of the two halves in fp16, which holds no 1e30 of a bf16
+    # one.  It converts a 0-d arm of one half to the other in one step, which ptxas can merge
+    # with an integer cast of the selection (``TritonHandlerOpOverrides.to_dtype``).
+    halves = {a.dtype, b.dtype} == {torch.float16, torch.bfloat16}
+    return node.meta["val"].dtype if halves or cache[node] else None
 
 
 @where_lowering.register_codegen("common")

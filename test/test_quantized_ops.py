@@ -299,7 +299,7 @@ class TestTritonQuantizedOps(RefEagerTestDisabled, TestCase):
         self.assertIn("tl.pointer_type(tl.uint64)", code)
         if torch.version.hip is None:
             self.assertIn("[bf16_qword_", code)
-            self.assertIn("cvt.rn.f16.bf16", code)
+            self.assertIn("cvt.rn.f16.f32", code)
         else:
             self.assertIn("bf16_qword_", code)
             self.assertNotIn("tl.inline_asm_elementwise", code)

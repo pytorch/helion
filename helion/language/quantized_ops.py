@@ -29,7 +29,8 @@ def load_float4_e2m1fn_x16_to_float16(
     """Load 8 packed FP4 bytes and unpack them into 16 FP16 lanes.
 
     ``group_offsets`` indexes 8-byte groups relative to the start of contiguous
-    ``torch.uint8`` or ``torch.float4_e2m1fn_x2`` storage.
+    ``torch.uint8`` or ``torch.float4_e2m1fn_x2`` storage, which has to lie at a
+    multiple of 8 bytes.
     """
     raise exc.NotInsideKernel
 
@@ -43,7 +44,8 @@ def load_bfloat16_x16_to_float16(
     """Load 16 contiguous BF16 values and convert them to FP16 lanes.
 
     ``group_offsets`` indexes 16-value groups relative to the start of contiguous
-    BF16 storage.
+    BF16 storage, which has to lie at a multiple of 8 bytes: each group takes four
+    64-bit loads.
     """
     raise exc.NotInsideKernel
 

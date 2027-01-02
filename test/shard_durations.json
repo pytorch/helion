@@ -623,6 +623,7 @@
  "test/test_global_device_float_gpu.py": 1.9,
  "test/test_graph_module.py": 1.4,
  "test/test_grid.py": 4.5,
+ "test/test_half_to_integer_casts.py": 15.7,
  "test/test_handoff_bundle.py": 21.0,
  "test/test_handoff_gpu_timing.py": 1.0,
  "test/test_host_block_size_order.py": 4.1,
