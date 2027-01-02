@@ -132,8 +132,8 @@ def _only_chooses(
         v_7 = v_3 * v_6
         where = cutlass.Float32(scalar_tensor) if v_5 else cutlass.Float32(v_7)
 
-    And Triton has another type than PyTorch for a selection between two types, fp16 for
-    bf16 and fp16 (``KNOWN_GAPS.md``,
+    And Triton has another type than PyTorch for a selection between two types, uint8 for
+    int8 and uint8 (``KNOWN_GAPS.md``,
     ``where-arms-of-two-dtypes-selected-in-the-device-languages-promotion``).
 
     So an arm has to be a number, a maximum or minimum that bounds its value, or another

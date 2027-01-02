@@ -21,16 +21,14 @@ from ...language.quantized_ops import load_float4_e2m1fn_x16_to_float16
 from .. import loop_dependency_checker
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
-from ..compile_environment import CompileEnvironment
+from .backend import lowers_to_ptx
 
 if TYPE_CHECKING:
     from ..inductor_lowering import CodegenState
 
 
-def _lowers_to_ptx() -> bool:
-    """The decodes below are PTX; every target that does not lower to PTX
-    (ROCm, XPU, TileIR) gets plain arithmetic instead."""
-    return CompileEnvironment.current().ptx_capability is not None
+# The decodes below are PTX; every target that does not lower to PTX (ROCm, XPU,
+# TileIR) gets plain arithmetic instead (``lowers_to_ptx``).
 
 
 def _decode_e2m1(state: CodegenState, nibble: ast.AST, dtype: str) -> ast.AST:
@@ -74,7 +72,7 @@ def _(state: CodegenState) -> list[ast.AST]:
         dce=True,
         prefix="fp4_packed",
     )
-    if not _lowers_to_ptx():
+    if not lowers_to_ptx():
         byte = state.codegen.lift(
             expr_from_string(f"{value.id}.to(tl.int32) & 0xFF"),
             dce=True,
@@ -147,7 +145,7 @@ def _(state: CodegenState) -> list[ast.AST]:
             mask=mask_ast,
         )
     qword = state.codegen.lift(load_call, dce=True, prefix="fp4_qword")
-    if not _lowers_to_ptx():
+    if not lowers_to_ptx():
         # Lane i is nibble i, least significant first, as with the PTX unpack.
         return [
             _decode_e2m1(
@@ -171,26 +169,28 @@ def _(state: CodegenState) -> list[ast.AST]:
     return state.tuple_results(call, 16, prefix="fp4_lanes")
 
 
-_BF16X16_TO_F16_ASM = """
+_BF16X16_TO_F16_ASM = (
+    """
 {
     .reg .b32 w0,w1,w2,w3,w4,w5,w6,w7;
     .reg .b16 b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,b10,b11,b12,b13,b14,b15;
+    .reg .f32 f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15;
     mov.b64 {w0,w1}, $16; mov.b64 {w2,w3}, $17;
     mov.b64 {w4,w5}, $18; mov.b64 {w6,w7}, $19;
     mov.b32 {b0,b1}, w0; mov.b32 {b2,b3}, w1;
     mov.b32 {b4,b5}, w2; mov.b32 {b6,b7}, w3;
     mov.b32 {b8,b9}, w4; mov.b32 {b10,b11}, w5;
     mov.b32 {b12,b13}, w6; mov.b32 {b14,b15}, w7;
-    cvt.rn.f16.bf16 $0, b0; cvt.rn.f16.bf16 $1, b1;
-    cvt.rn.f16.bf16 $2, b2; cvt.rn.f16.bf16 $3, b3;
-    cvt.rn.f16.bf16 $4, b4; cvt.rn.f16.bf16 $5, b5;
-    cvt.rn.f16.bf16 $6, b6; cvt.rn.f16.bf16 $7, b7;
-    cvt.rn.f16.bf16 $8, b8; cvt.rn.f16.bf16 $9, b9;
-    cvt.rn.f16.bf16 $10, b10; cvt.rn.f16.bf16 $11, b11;
-    cvt.rn.f16.bf16 $12, b12; cvt.rn.f16.bf16 $13, b13;
-    cvt.rn.f16.bf16 $14, b14; cvt.rn.f16.bf16 $15, b15;
+"""
+    + "\n".join(
+        # Through fp32, for the reason in ``TritonHandlerOpOverrides.to_dtype``.
+        f"    cvt.f32.bf16 f{i}, b{i}; cvt.rn.f16.f32 ${i}, f{i};"
+        for i in range(16)
+    )
+    + """
 }
 """
+)
 
 
 @_decorators.codegen(load_bfloat16_x16_to_float16, "triton")
@@ -222,7 +222,7 @@ def _(state: CodegenState) -> list[ast.AST]:
                 mask=extra_mask,
             )
         qwords.append(state.codegen.lift(load_call, dce=True, prefix="bf16_qword"))
-    if not _lowers_to_ptx():
+    if not lowers_to_ptx():
         # Lane i is the i-th 16-bit word, least significant first.
         return [
             state.codegen.lift(
