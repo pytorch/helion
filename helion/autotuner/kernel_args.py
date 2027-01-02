@@ -1081,6 +1081,30 @@ def _clone_restore_pairs(
     return pairs
 
 
+def _compact_clone(tensor: torch.Tensor) -> torch.Tensor:
+    """A copy of a contiguous ``tensor`` without the rest of its storage, as far from a
+    multiple of 32 bytes as ``tensor`` is, with the bytes from there in its storage.
+
+    A kernel is compiled for that distance, and for a multiple of 16 bytes ahead of
+    ``tensor`` in its storage. One that loads rows of ``x = buf[1:64001].view(64, 1000)``
+    by TMA starts there, and refuses ``x.clone()``, the start of a storage of its own."""
+    if (
+        tensor.layout is not torch.strided
+        or tensor.is_quantized
+        # (the address of a tensor on MPS or XLA is none)
+        or tensor.device.type not in ("cpu", "cuda", "xpu")
+    ):
+        return tensor.clone()
+    # (CuTe compiles vector loads of up to 32 bytes for a known address.)
+    distance = tensor.data_ptr() % 32
+    first, rest = divmod(distance, tensor.element_size())
+    if distance == 0 or rest:
+        return tensor.clone()
+    storage = tensor.new_empty(first + tensor.numel()).untyped_storage()
+    compact = tensor.new_empty(0).set_(storage, first, tensor.shape, tensor.stride())
+    return compact.copy_(tensor)
+
+
 def _clone_args(
     args: Sequence[object],
     process_group_name: str | None,
@@ -1231,7 +1255,7 @@ def _clone_args(
         if not preserve_storage and len(tensors) == 1 and first.is_contiguous():
             # Keep the compact clone for a contiguous singleton, including
             # slices of a larger allocation.
-            clones = [first.detach().clone()]
+            clones = [_compact_clone(first.detach())]
         elif kind == "storage" and all(map(_plain_mps_tensor, tensors)):
             # MPS Tensor.__deepcopy__ clones views independently, which can
             # repack strides and split aliases. Copy the storage once instead.

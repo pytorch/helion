@@ -3767,9 +3767,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     ) -> str | None:
         """The arguments file of the baseline's spawned precompiles: the
         arguments as each attempt clones them (``_clone_args`` gives a lone
-        contiguous view a fresh, aligned allocation; the candidates' file
-        keeps the view's offset, and Triton specializes on the pointer's
-        alignment).  Written once, and removed once the baseline is computed
+        contiguous view a storage of its own, and on some devices another
+        alignment, which a kernel can be compiled for; the candidates' file
+        keeps the view's whole storage).  Written once, and removed once the
+        baseline is computed
         (``_drop_baseline_precompile_args``). If the copy or write fails,
         later attempts of this baseline skip the file. A peer that wrote
         its file would not join another copy's rendezvous."""
